@@ -16,8 +16,13 @@ use futures::executor::block_on;
 use kvproto::raft_serverpb::RaftMessage;
 use pd_client::PdClient;
 use raft::eraftpb::MessageType;
+<<<<<<< HEAD
 use raftstore::{store::ReadIndexContext, Result};
 use test_pd_client::PdClientExt;
+=======
+use raftstore::store::ReadIndexContext;
+use raftstore::Result;
+>>>>>>> c7cbaf4d3... raftstore: ignore stale read states (#12300)
 use test_raftstore::*;
 use tikv_util::{config::*, time::Instant, HandyRwLock};
 use txn_types::{Key, Lock, LockType};
@@ -523,14 +528,22 @@ fn test_read_local_after_snapshpot_replace_peer() {
     assert_eq!(exp_value, b"v3");
 }
 
+<<<<<<< HEAD
 /// The case checks if a malformed request should not corrupt the leader's read
 /// queue.
+=======
+/// The case checks if a malformed request should not corrupt the leader's read queue.
+>>>>>>> c7cbaf4d3... raftstore: ignore stale read states (#12300)
 #[test]
 fn test_malformed_read_index() {
     let mut cluster = new_node_cluster(0, 3);
     configure_for_lease_read(&mut cluster, Some(50), None);
     cluster.cfg.raft_store.raft_log_gc_threshold = 12;
+<<<<<<< HEAD
     cluster.cfg.raft_store.raft_log_gc_count_limit = Some(12);
+=======
+    cluster.cfg.raft_store.raft_log_gc_count_limit = 12;
+>>>>>>> c7cbaf4d3... raftstore: ignore stale read states (#12300)
     cluster.cfg.raft_store.hibernate_regions = true;
     cluster.cfg.raft_store.check_leader_lease_interval = ReadableDuration::hours(10);
     let pd_client = Arc::clone(&cluster.pd_client);
