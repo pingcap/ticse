@@ -53,6 +53,9 @@ impl Worker {
     /// It's possible a rotation task is interrupted due to crash, we should rerun it.
     fn rerun_compact(&mut self) {
         // Don't compact the last epoch because it's highly probable to truncate raft logs in it soon.
+        if self.epoches.len() < 2 {
+            return;
+        }
         for i in 0..self.epoches.len() - 1 {
             if self.epoches[i].has_wal_file {
                 if let Err(err) = self.compact(i) {
