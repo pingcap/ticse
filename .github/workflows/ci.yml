@@ -40,7 +40,29 @@ jobs:
           key: cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
                         cargo-
-      - name: Run clippy and rustfmt then build and test
+      - name: Run format and clippy
+        env:
+          RUSTFLAGS: -Dwarnings
+          FAIL_POINT: "1"
+          ROCKSDB_SYS_SSE: "1"
+          RUST_BACKTRACE: "1"
+          LOG_LEVEL: INFO
+          EXTRA_CARGO_ARGS: --no-run
+        working-directory: ./
+        run: |
+          make format clippy
+      - name: Run build
+        env:
+          RUSTFLAGS: -Dwarnings
+          FAIL_POINT: "1"
+          ROCKSDB_SYS_SSE: "1"
+          RUST_BACKTRACE: "1"
+          LOG_LEVEL: INFO
+          EXTRA_CARGO_ARGS: --no-run
+        working-directory: ./
+        run: |
+          make build
+      - name: Run kvengine test
         env:
           RUSTFLAGS: -Dwarnings
           FAIL_POINT: "1"
@@ -51,6 +73,4 @@ jobs:
           EXTRA_CARGO_ARGS: --no-run
         working-directory: ./
         run: |
-          make format clippy
-          make build
-          make test
+          cargo test -p kvengine
