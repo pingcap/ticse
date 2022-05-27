@@ -1,7 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-// TODO(youjiali1995): fix lint
-#![allow(unused)]
 #![feature(box_patterns)]
 #![recursion_limit = "400"]
 
@@ -31,21 +29,3 @@ mod tikv_server;
 mod transport;
 
 pub use tikv_server::run_tikv;
-
-#[cfg(test)]
-mod tests {
-    use tikv::config::TiKvConfig;
-
-    use crate::tikv_server::run_tikv;
-
-    #[test]
-    fn test_run() {
-        println!("run")
-    }
-
-    #[test]
-    fn test_run_tikv() {
-        let config = TiKvConfig::default();
-        run_tikv(config);
-    }
-}
