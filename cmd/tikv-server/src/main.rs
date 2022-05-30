@@ -186,7 +186,8 @@ fn main() {
         println!("config check successful");
         process::exit(0)
     }
-    let tikv = TiKVServer::new(config);
+    let mut tikv = TiKVServer::new(config);
+    tikv.run();
     signal_handler::wait_for_signal();
     tikv.stop();
 }
