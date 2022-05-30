@@ -5,6 +5,7 @@
 use std::{path::Path, process};
 
 use clap::{crate_authors, App, Arg};
+use cloud_server::signal_handler;
 use server::setup::{ensure_no_unrecognized_config, validate_and_persist_config};
 use tikv::config::TiKvConfig;
 
@@ -185,5 +186,9 @@ fn main() {
         println!("config check successful");
         process::exit(0)
     }
-    cloud_server::run_tikv(config);
+    let (security_mgr, env, pd_client) = cloud_server::prepare_server(&mut config);
+    let mut tikv = cloud_server::TiKVServer::new(config, security_mgr, env, pd_client);
+    tikv.run();
+    signal_handler::wait_for_signal();
+    tikv.stop();
 }
