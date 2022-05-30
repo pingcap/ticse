@@ -28,4 +28,4 @@ mod status_server;
 mod tikv_server;
 mod transport;
 
-pub use tikv_server::run_tikv;
+pub use tikv_server::*;
