@@ -4,7 +4,6 @@ use std::{
     cmp::Ordering::*,
     iter::Iterator as StdIterator,
     ops::Deref,
-    ptr,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering, Ordering::*},
         Arc, Mutex,

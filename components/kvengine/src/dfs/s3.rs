@@ -336,8 +336,7 @@ mod tests {
 
     use bytes::Buf;
     use rusoto_mock::{
-        MockCredentialsProvider, MockRequestDispatcher, MockResponseReader,
-        MultipleMockRequestDispatcher,
+        MockCredentialsProvider, MockRequestDispatcher, MultipleMockRequestDispatcher,
     };
 
     use super::*;
