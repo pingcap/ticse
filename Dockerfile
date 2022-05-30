@@ -101,7 +101,7 @@ ENV TIKV_BUILD_GIT_BRANCH=${GIT_BRANCH}
 RUN source /opt/rh/devtoolset-8/enable && make build_dist_release
 
 # Export to a clean image
-FROM pingcap/alpine-glibc
+FROM pingcap/alpine-glibc:alpine-3.14.6-gcompat
 COPY --from=builder /tikv/target/release/tikv-server /tikv-server
 COPY --from=builder /tikv/target/release/tikv-ctl /tikv-ctl
 
