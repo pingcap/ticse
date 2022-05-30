@@ -80,45 +80,6 @@ use crate::{
     status_server::StatusServer,
 };
 
-pub fn prepare_server(
-    config: &mut TiKvConfig,
-) -> (Arc<SecurityManager>, Arc<Environment>, Arc<dyn PdClient>) {
-    // Sets the global logger ASAP.
-    // It is okay to use the config w/o `validate()`,
-    // because `initial_logger()` handles various conditions.
-    initial_logger(config);
-
-    // Print version information.
-    let build_timestamp = option_env!("TIKV_BUILD_TIME");
-    tikv::log_tikv_info(build_timestamp);
-
-    // Print resource quota.
-    SysQuota::log_quota();
-    CPU_CORES_QUOTA_GAUGE.set(SysQuota::cpu_cores_quota());
-
-    // Do some prepare works before start.
-    pre_start();
-
-    let _m = Monitor::default();
-    tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
-    // It is okay use pd config and security config before `init_config`,
-    // because these configs must be provided by command line, and only
-    // used during startup process.
-    let security_mgr = Arc::new(
-        SecurityManager::new(&config.security)
-            .unwrap_or_else(|e| fatal!("failed to create security manager: {}", e)),
-    );
-    let env = Arc::new(
-        EnvBuilder::new()
-            .cq_count(config.server.grpc_concurrency)
-            .name_prefix(thd_name!(GRPC_THREAD_PREFIX))
-            .build(),
-    );
-    let pd_client =
-        TiKVServer::connect_to_pd_cluster(config, env.clone(), Arc::clone(&security_mgr));
-    (security_mgr, env, pd_client)
-}
-
 const RESERVED_OPEN_FDS: u64 = 1000;
 
 const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
@@ -161,7 +122,51 @@ struct Servers {
 }
 
 impl TiKVServer {
-    pub fn new(
+    pub fn new(mut config: TiKvConfig) -> TiKVServer {
+        let (security_mgr, env, pd) = Self::prepare(&mut config);
+        Self::setup(config, security_mgr, env, pd)
+    }
+
+    pub fn prepare(
+        config: &mut TiKvConfig,
+    ) -> (Arc<SecurityManager>, Arc<Environment>, Arc<dyn PdClient>) {
+        // Sets the global logger ASAP.
+        // It is okay to use the config w/o `validate()`,
+        // because `initial_logger()` handles various conditions.
+        initial_logger(config);
+
+        // Print version information.
+        let build_timestamp = option_env!("TIKV_BUILD_TIME");
+        tikv::log_tikv_info(build_timestamp);
+
+        // Print resource quota.
+        SysQuota::log_quota();
+        CPU_CORES_QUOTA_GAUGE.set(SysQuota::cpu_cores_quota());
+
+        // Do some prepare works before start.
+        pre_start();
+
+        let _m = Monitor::default();
+        tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
+        // It is okay use pd config and security config before `init_config`,
+        // because these configs must be provided by command line, and only
+        // used during startup process.
+        let security_mgr = Arc::new(
+            SecurityManager::new(&config.security)
+                .unwrap_or_else(|e| fatal!("failed to create security manager: {}", e)),
+        );
+        let env = Arc::new(
+            EnvBuilder::new()
+                .cq_count(config.server.grpc_concurrency)
+                .name_prefix(thd_name!(GRPC_THREAD_PREFIX))
+                .build(),
+        );
+        let pd_client =
+            TiKVServer::connect_to_pd_cluster(config, env.clone(), Arc::clone(&security_mgr));
+        (security_mgr, env, pd_client)
+    }
+
+    pub fn setup(
         mut config: TiKvConfig,
         security_mgr: Arc<SecurityManager>,
         env: Arc<Environment>,
