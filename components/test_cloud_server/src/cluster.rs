@@ -37,7 +37,7 @@ impl ServerCluster {
         let pd_client = Arc::new(TestPdClient::new(1, true));
         let mut servers = HashMap::new();
         let mut kv_clients = HashMap::new();
-        for node_id in &nodes {
+        for node_id in nodes {
             let config = new_test_config(tmp_dir.path(), *node_id);
             let mut server = TiKVServer::setup(config, security_mgr.clone(), env.clone(), pd_client.clone());
             server.run();
