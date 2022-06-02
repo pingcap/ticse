@@ -19,6 +19,8 @@ pub mod table;
 pub mod write;
 
 #[macro_use]
+extern crate serde_derive;
+#[macro_use]
 extern crate slog_global;
 extern crate core;
 
