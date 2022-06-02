@@ -49,13 +49,25 @@ impl Worker {
         }
     }
 
-    pub(crate) fn run(&mut self) {
-        loop {
-            let res = self.task_rx.recv();
-            if res.is_err() {
-                return;
+    /// Reruns compaction tasks if needed.
+    /// It's possible a rotation task is interrupted due to crash, we should rerun it.
+    fn rerun_compact(&mut self) {
+        // Don't compact the last epoch because it's highly probable to truncate raft logs in it soon.
+        if self.epoches.len() < 2 {
+            return;
+        }
+        for i in 0..self.epoches.len() - 1 {
+            if self.epoches[i].has_wal_file {
+                if let Err(err) = self.compact(i) {
+                    error!("failed to compact epoch {} {:?}", self.epoches[i].id, err);
+                }
             }
-            let task = res.unwrap();
+        }
+    }
+
+    pub(crate) fn run(&mut self) {
+        self.rerun_compact();
+        while let Ok(task) = self.task_rx.recv() {
             match task {
                 Task::Rotate { epoch_id } => {
                     self.handle_rotate_task(epoch_id);
@@ -76,6 +88,7 @@ impl Worker {
         let mut epoch = Epoch::new(epoch_id);
         epoch.has_wal_file = true;
         self.epoches.push(epoch);
+        // Don't compact the last epoch because it's highly probable to truncate raft logs in it soon.
         if self.epoches.len() >= 2 {
             let idx = self.epoches.len() - 2;
             let compact_id = self.epoches[idx].id;
@@ -87,6 +100,8 @@ impl Worker {
 
     fn write_all_states(&mut self, epoch_id: u32) -> Result<()> {
         self.buf.truncate(0);
+        let header = StatesHeader::default();
+        header.encode_to(&mut self.buf);
         for (id, region_states) in &self.all_states {
             for (k, v) in region_states {
                 self.buf.put_u64_le(*id);
@@ -96,7 +111,7 @@ impl Worker {
                 self.buf.extend_from_slice(v.chunk());
             }
         }
-        let crc32 = crc32fast::hash(&self.buf);
+        let crc32 = crc32fast::hash(&self.buf[StatesHeader::len()..]);
         self.buf.put_u32_le(crc32);
         let filename = states_file_name(&self.dir, epoch_id);
         self.writer.write_to_file(&self.buf, &filename)?;
@@ -112,8 +127,7 @@ impl Worker {
     fn get_region_states(&mut self, region_id: u64) -> &mut BTreeMap<Bytes, Bytes> {
         self.all_states
             .entry(region_id)
-            .or_insert_with(|| BTreeMap::new());
-        self.all_states.get_mut(&region_id).unwrap()
+            .or_insert_with(|| BTreeMap::new())
     }
 
     fn compact(&mut self, epoch_idx: usize) -> Result<()> {
@@ -147,9 +161,31 @@ impl Worker {
             epoch_id, generated_files,
         );
         self.write_all_states(epoch_id)?;
+        let _ = file_system::sync_dir(self.dir.as_path());
+
+        if let Err(e) = self.recycle_wal_file(epoch_id) {
+            warn!("failed to recycle wal file"; "epoch_id" => epoch_id, "err" => %e);
+        }
+        Ok(())
+    }
+
+    fn recycle_wal_file(&self, epoch_id: u32) -> Result<()> {
+        let wal_filename = wal_file_name(self.dir.as_path(), epoch_id);
+        let recycled_count = self.dir.read_dir()?.count();
+        if recycled_count >= 3 {
+            fs::remove_file(wal_filename)?;
+            let _ = file_system::sync_dir(self.dir.as_path());
+            return Ok(());
+        }
+
         let wal_filename = wal_file_name(self.dir.as_path(), epoch_id);
         let recycle_filename = recycle_file_name(self.dir.as_path(), epoch_id);
-        fs::rename(wal_filename, recycle_filename)?;
+        fs::rename(wal_filename.as_path(), recycle_filename).map_err(|e| {
+            let _ = fs::remove_file(wal_filename);
+            e
+        })?;
+        let _ = file_system::sync_dir(self.dir.as_path());
+        let _ = file_system::sync_dir(self.dir.join(RECYCLE_DIR).as_path());
         Ok(())
     }
 
@@ -165,8 +201,10 @@ impl Worker {
             end,
         );
         self.buf.truncate(0);
+        let header = RlogHeader::default();
+        header.encode_to(&mut self.buf);
         region_batch.encode_to(&mut self.buf);
-        let checksum = crc32fast::hash(&self.buf);
+        let checksum = crc32fast::hash(&self.buf[RlogHeader::len()..]);
         self.buf.put_u32_le(checksum);
         self.writer.write_to_file(&self.buf, &filename)?;
         self.epoches[epoch_idx]
@@ -209,6 +247,9 @@ impl Worker {
                 }
             }
         }
+        if let Err(e) = file_system::sync_dir(self.dir.as_path()) {
+            error!("failed to sync directory: {}", e);
+        }
         info!(
             "region {} truncate raft log to {}, remove {} files, retain {} files",
             region_id, truncated_index, remove_cnt, retain_cnt
@@ -234,8 +275,110 @@ pub(crate) fn raft_log_file_name(
     ))
 }
 
+/// Magic Number of rlog files. It's picked by running
+///    echo rfengine.rlog | sha1sum
+/// and taking the leading 64 bits.
+const RLOG_MAGIC_NUMBER: u64 = 0x50ed2c1e89d6aa91;
+
+#[derive(Clone, Copy)]
+#[repr(u64)]
+enum RlogVersion {
+    V1 = 1,
+}
+
+pub(crate) struct RlogHeader {
+    version: RlogVersion,
+}
+
+impl Default for RlogHeader {
+    fn default() -> Self {
+        Self {
+            version: RlogVersion::V1,
+        }
+    }
+}
+
+impl RlogHeader {
+    pub(crate) const fn len() -> usize {
+        16 // magic number + version
+    }
+
+    fn encode_to(&self, buf: &mut Vec<u8>) {
+        buf.put_u64_le(RLOG_MAGIC_NUMBER);
+        buf.put_u64_le(self.version as u64)
+    }
+
+    pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
+        if buf.len() < Self::len() {
+            return Err(Error::Corruption("states header mismatch".to_owned()));
+        }
+        let magic_number = buf.get_u64_le();
+        if magic_number != RLOG_MAGIC_NUMBER {
+            return Err(Error::Corruption("states magic number mismatch".to_owned()));
+        }
+        let version = buf.get_u64_le();
+        if version != StatesVersion::V1 as u64 {
+            return Err(Error::Corruption("states version mismatch".to_owned()));
+        }
+        Ok(Self {
+            version: RlogVersion::V1,
+        })
+    }
+}
+
 pub(crate) fn states_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     dir.join(format!("{:08x}.states", epoch_id))
+}
+
+/// Magic Number of states files. It's picked by running
+///    echo rfengine.states | sha1sum
+/// and taking the leading 64 bits.
+const STATES_MAGIC_NUMBER: u64 = 0xde2d5fe79dea8188;
+
+#[derive(Clone, Copy)]
+#[repr(u64)]
+enum StatesVersion {
+    V1 = 1,
+}
+
+pub(crate) struct StatesHeader {
+    version: StatesVersion,
+}
+
+impl Default for StatesHeader {
+    fn default() -> Self {
+        Self {
+            version: StatesVersion::V1,
+        }
+    }
+}
+
+impl StatesHeader {
+    pub(crate) const fn len() -> usize {
+        16 // magic number + version
+    }
+
+    fn encode_to(&self, buf: &mut Vec<u8>) {
+        buf.put_u64_le(STATES_MAGIC_NUMBER);
+        buf.put_u64_le(self.version as u64)
+    }
+
+    pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
+        if buf.len() < Self::len() {
+            return Err(Error::Corruption("states header mismatch".to_owned()));
+        }
+        let magic_number = buf.get_u64_le();
+        if magic_number != STATES_MAGIC_NUMBER {
+            return Err(Error::Corruption("states magic number mismatch".to_owned()));
+        }
+        let version = buf.get_u64_le();
+        if version != StatesVersion::V1 as u64 {
+            return Err(Error::Corruption("states version mismatch".to_owned()));
+        }
+        Ok(Self {
+            version: StatesVersion::V1,
+        })
+    }
 }
 
 pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {

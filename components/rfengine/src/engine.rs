@@ -70,7 +70,7 @@ use crate::{
 pub struct RfEngine {
     pub dir: PathBuf,
 
-    pub(crate) writer: Arc<Mutex<WALWriter>>,
+    pub(crate) writer: Arc<Mutex<WalWriter>>,
 
     pub(crate) regions: Arc<dashmap::DashMap<u64, RwLock<RegionData>>>,
 
@@ -86,7 +86,7 @@ impl RfEngine {
         let epoch_id = epoches.last().map(|e| e.id).unwrap_or(1);
 
         let (tx, rx) = std::sync::mpsc::sync_channel(1024);
-        let writer = WALWriter::new(dir, epoch_id, wal_size)?;
+        let writer = WalWriter::new(dir, epoch_id, wal_size)?;
         let mut en = Self {
             dir: dir.to_owned(),
             regions: Arc::default(),
@@ -166,8 +166,7 @@ impl RfEngine {
         for data in wb.regions.values() {
             writer.append_region_data(data);
         }
-        let size = writer.buf_size();
-        let rotated = writer.flush()?;
+        let (size, rotated) = writer.flush()?;
         drop(writer);
         if rotated {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
@@ -359,6 +358,7 @@ pub(crate) fn maybe_create_recycle_dir(dir: &Path) -> Result<()> {
     let recycle_path = dir.join(RECYCLE_DIR);
     if !recycle_path.exists() {
         fs::create_dir_all(recycle_path)?;
+        file_system::sync_dir(dir)?;
     } else if !recycle_path.is_dir() {
         return Err(Error::Open(String::from("recycle path is not dir")));
     }

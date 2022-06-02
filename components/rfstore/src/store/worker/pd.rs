@@ -258,12 +258,9 @@ impl Display for Task {
     }
 }
 
-pub struct Runner<T>
-where
-    T: PdClient + 'static,
-{
+pub struct Runner {
     store_id: u64,
-    pd_client: Arc<T>,
+    pd_client: Arc<dyn PdClient>,
     router: RaftRouter,
     region_peers: HashMap<u64, PeerStat>,
     store_stat: StoreStat,
@@ -311,22 +308,20 @@ fn hotspot_query_num_report_threshold() -> u64 {
     HOTSPOT_QUERY_RATE_THRESHOLD * 10
 }
 
-impl<T> Runner<T>
-where
-    T: PdClient + 'static,
-{
+impl Runner {
+    #[allow(unused)]
     const INTERVAL_DIVISOR: u32 = 2;
 
     pub fn new(
         store_id: u64,
-        pd_client: Arc<T>,
+        pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
         scheduler: Scheduler<Task>,
-        store_heartbeat_interval: Duration,
+        _store_heartbeat_interval: Duration,
         concurrency_manager: ConcurrencyManager,
         remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
-    ) -> Runner<T> {
+    ) -> Runner {
         // TODO(x): support stats monitor.
         Runner {
             store_id,
@@ -348,7 +343,7 @@ where
     // be called in an asynchronous context.
     fn handle_ask_batch_split(
         router: RaftRouter,
-        scheduler: Scheduler<Task>,
+        _scheduler: Scheduler<Task>,
         pd_client: Arc<dyn PdClient>,
         mut region: metapb::Region,
         split_keys: Vec<Vec<u8>>,
@@ -440,7 +435,7 @@ where
         &mut self,
         mut stats: pdpb::StoreStats,
         store_info: StoreInfo,
-        send_detailed_report: bool,
+        _send_detailed_report: bool,
     ) {
         let disk_stats = match fs2::statvfs(store_info.kv_engine.path()) {
             Err(e) => {
@@ -545,14 +540,13 @@ where
 
         // TODO(x): set slow score
 
-        let mut optional_report = None;
-        let router = self.router.clone();
+        let optional_report = None;
         let scheduler = self.scheduler.clone();
         let stats_copy = stats.clone();
         let resp = self.pd_client.store_heartbeat(stats, optional_report, None);
         let f = async move {
             match resp.await {
-                Ok(mut resp) => {
+                Ok(resp) => {
                     // TODO(x): UpdateReplicationMode
                     if resp.get_require_detailed_report() {
                         info!("required to send detailed report in the next heartbeat");
@@ -661,7 +655,7 @@ where
         let store_id = self.store_id;
 
         let fut = self.pd_client
-            .handle_region_heartbeat_response(self.store_id, move |mut resp| {
+            .handle_region_heartbeat_response(self.store_id, Box::new(move |mut resp: pdpb::RegionHeartbeatResponse| {
                 let region_id = resp.get_region_id();
                 let epoch = resp.take_region_epoch();
                 let peer = resp.take_target_peer();
@@ -738,7 +732,7 @@ where
                 } else {
                     PD_HEARTBEAT_COUNTER_VEC.with_label_values(&["noop"]).inc();
                 }
-            });
+            }));
         let f = async move {
             match fut.await {
                 Ok(_) => {
@@ -803,6 +797,7 @@ where
         }
     }
 
+    #[allow(unused)]
     fn handle_store_infos(
         &mut self,
         cpu_usages: RecordPairVec,
@@ -895,10 +890,7 @@ where
     }
 }
 
-impl<T> Runnable for Runner<T>
-where
-    T: PdClient + 'static,
-{
+impl Runnable for Runner {
     type Task = Task;
 
     fn run(&mut self, task: Task) {
@@ -936,7 +928,7 @@ where
                     written_keys_delta,
                     last_report_ts,
                     query_stats,
-                    cpu_usage,
+                    _cpu_usage,
                 ) = {
                     let region_id = hb_task.region.get_id();
                     let peer_stat = self
@@ -1101,8 +1093,6 @@ fn send_admin_request(
     request: AdminRequest,
     callback: Callback,
 ) {
-    let cmd_type = request.get_cmd_type();
-
     let mut req = RaftCmdRequest::default();
     req.mut_header().set_region_id(region_id);
     req.mut_header().set_region_epoch(epoch);
