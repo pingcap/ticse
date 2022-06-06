@@ -135,7 +135,8 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
 
     // Following seek_write read the previous write.
     let (prev_write_loaded, mut prev_write) = (true, None);
-    let can_use_get_newer = !should_not_exist && !need_value && !need_old_value;
+    let can_use_get_newer =
+        !need_check_existence && !should_not_exist && !need_value && !need_old_value;
     let res = if can_use_get_newer && reader.cloud_reader.is_some() {
         let cloud_reader = reader.cloud_reader.as_mut().unwrap();
         cloud_reader.get_newer(&key, reader.start_ts)?
