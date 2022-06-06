@@ -24,7 +24,7 @@ pub const TYPE_ROLLBACK: CustomRaftlogType = 3;
 pub const TYPE_PESSIMISTIC_LOCK: CustomRaftlogType = 4;
 pub const TYPE_PESSIMISTIC_ROLLBACK: CustomRaftlogType = 5;
 pub const TYPE_ONE_PC: CustomRaftlogType = 6;
-pub const TYPE_ENGINE_META: CustomRaftlogType = 10;
+pub const TYPE_ENGINE_META: CustomRaftlogType = 7;
 
 const HEADER_SIZE: usize = 2;
 

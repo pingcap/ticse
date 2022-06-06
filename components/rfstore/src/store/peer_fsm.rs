@@ -226,7 +226,8 @@ impl<'a> PeerMsgHandler<'a> {
             CasualMessage::DeletePrefix {
                 region_version,
                 prefix,
-            } => self.on_delete_prefix(region_version, prefix),
+                callback,
+            } => self.on_delete_prefix(region_version, prefix, callback),
         }
     }
 
@@ -877,13 +878,15 @@ impl<'a> PeerMsgHandler<'a> {
         Ok(())
     }
 
-    fn on_delete_prefix(&mut self, region_version: u64, prefix: Vec<u8>) {
+    fn on_delete_prefix(&mut self, region_version: u64, prefix: Vec<u8>, callback: Callback) {
         if !self.peer.is_leader() {
+            callback.invoke_with_response(RaftCmdResponse::default());
             return;
         }
         let id_ver = self.peer.tag();
         if region_version != id_ver.ver() {
             warn!("{} delete prefix version not match", id_ver);
+            callback.invoke_with_response(RaftCmdResponse::default());
             return;
         }
         let meta = self.get_peer().get_store().shard_meta.as_ref().unwrap();
@@ -899,7 +902,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, Callback::None);
+        self.propose_raft_command(cmd, callback);
     }
 
     fn on_pd_heartbeat_tick(&mut self) {

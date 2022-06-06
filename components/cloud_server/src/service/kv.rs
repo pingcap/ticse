@@ -269,13 +269,22 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         sink: UnarySink<UnsafeDestroyRangeResponse>,
     ) {
         let begin_instant = Instant::now_coarse();
-        // DestroyRange is a very dangerous operation. We don't allow passing MIN_KEY as start, or
-        // MAX_KEY as end here.
-        assert!(!req.get_start_key().is_empty());
-        assert!(!req.get_end_key().is_empty());
         let start = req.take_start_key();
         let end = req.take_end_key();
-        assert!(tidb_query_common::util::is_prefix_next(&start, &end));
+        // DestroyRange is a very dangerous operation. We don't allow passing MIN_KEY as start, or
+        // MAX_KEY as end here.
+        if start.is_empty()
+            || end.is_empty()
+            // All unsafe destroy range issued by TiDB are prefix range.
+            // To simplify the logic, we only handle prefix delete range.
+            || !tidb_query_common::util::is_prefix_next(&start, &end)
+        {
+            ctx.spawn(
+                sink.fail(RpcStatus::new(RpcStatusCode::INVALID_ARGUMENT))
+                    .unwrap_or_else(|e| error!("kv rpc failed"; "err" => ?e)),
+            );
+            return;
+        }
         let prefix = start.clone();
         let (callback, future) = paired_future_callback();
         self.ch.send_store_msg(StoreMsg::GetRegionsInRange {
@@ -287,27 +296,33 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let kv = self.storage.get_engine().kv_engine();
         let task = async move {
             let mut resp = UnsafeDestroyRangeResponse::default();
-            let regions = future.await.unwrap();
+            let regions = future.await?;
+            let mut region_futures = vec![];
             for region in &regions {
                 if let Some(snap) = kv.get_snap_access(region.id()) {
                     if !snap.has_data_in_prefix(&prefix) {
                         continue;
                     }
                 }
+                let (cb, fu) = paired_future_callback();
+                let callback = Callback::write(Box::new(move |_| {
+                    cb(());
+                }));
+                region_futures.push(fu);
                 ch.send_casual_msg(
                     region.id(),
                     CasualMessage::DeletePrefix {
                         region_version: region.ver(),
                         prefix: prefix.clone(),
+                        callback,
                     },
                 );
             }
+            let _ = futures::future::join_all(region_futures).await;
             // Wait and check if all regions have applied delete prefix.
             let mut regions_applied = false;
             for i in 1..=5 {
                 let mut applied = true;
-                let deadline = std::time::Instant::now() + Duration::from_secs(i);
-                let _ = GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.is_ok();
                 for region in &regions {
                     if let Some(snap) = kv.get_snap_access(region.id()) {
                         if snap.has_data_in_prefix(&prefix) {
@@ -317,6 +332,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     }
                 }
                 if !applied {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(i);
+                    let _ = GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.is_ok();
                     continue;
                 }
                 regions_applied = true;

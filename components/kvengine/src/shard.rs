@@ -803,7 +803,7 @@ impl DeletePrefixes {
     }
 
     pub fn marshal(&self) -> Vec<u8> {
-        let mut buf = Vec::<u8>::new();
+        let mut buf = Vec::new();
         for prefix in &self.prefixes {
             buf.put_u16_le(prefix.len() as u16);
             buf.extend_from_slice(prefix);
@@ -811,36 +811,30 @@ impl DeletePrefixes {
         buf
     }
 
-    pub fn unmarshal(data: &[u8]) -> Self {
+    pub fn unmarshal(mut data: &[u8]) -> Self {
         let mut prefixes = vec![];
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let len = LittleEndian::read_u16(&data[offset..]) as usize;
-            offset += 2;
-            prefixes.push(data[offset..offset + len].to_vec());
-            offset += len;
+        while !data.is_empty() {
+            let len = data.get_u16_le() as usize;
+            prefixes.push(data[..len].to_vec());
+            data.advance(len);
         }
         Self { prefixes }
     }
 
     pub fn build_split(&self, start: &[u8], end: &[u8]) -> Self {
-        let mut prefixes = vec![];
-        for old_prefix in &self.prefixes {
-            let prefix = old_prefix.as_slice();
-            if (start <= prefix && prefix < end) || start.starts_with(prefix) {
-                prefixes.push(prefix.to_vec());
-            }
-        }
+        let prefixes = self
+            .prefixes
+            .iter()
+            .filter(|prefix| {
+                (start <= prefix.as_slice() && prefix.as_slice() < end) || start.starts_with(prefix)
+            })
+            .cloned()
+            .collect();
         Self { prefixes }
     }
 
     pub fn cover_prefix(&self, prefix: &[u8]) -> bool {
-        for old_prefix in &self.prefixes {
-            if prefix.starts_with(old_prefix) {
-                return true;
-            }
-        }
-        false
+        self.prefixes.iter().any(|old| prefix.starts_with(old))
     }
 }
 

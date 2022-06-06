@@ -2,7 +2,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    ops::{Deref, DerefMut},
+    ops::{
+        Bound::{Excluded, Unbounded},
+        Deref, DerefMut,
+    },
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -1326,7 +1329,11 @@ impl<'a> StoreMsgHandler<'a> {
         callback: Box<dyn FnOnce(Vec<RegionIDVer>) + Send>,
     ) {
         let mut regions = vec![];
-        for (region_end_key, region_id) in self.ctx.store_meta.region_ranges.range(start.clone()..)
+        for (region_end_key, region_id) in self
+            .ctx
+            .store_meta
+            .region_ranges
+            .range((Excluded(start.clone()), Unbounded))
         {
             if *region_end_key <= start {
                 break;

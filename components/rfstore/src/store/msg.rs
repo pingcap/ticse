@@ -303,6 +303,7 @@ pub enum CasualMessage {
     DeletePrefix {
         region_version: u64,
         prefix: Vec<u8>,
+        callback: Callback,
     },
 }
 
