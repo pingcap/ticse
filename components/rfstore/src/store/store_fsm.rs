@@ -1329,15 +1329,12 @@ impl<'a> StoreMsgHandler<'a> {
         callback: Box<dyn FnOnce(Vec<RegionIDVer>) + Send>,
     ) {
         let mut regions = vec![];
-        for (region_end_key, region_id) in self
+        for (_, region_id) in self
             .ctx
             .store_meta
             .region_ranges
             .range((Excluded(start.clone()), Unbounded))
         {
-            if *region_end_key <= start {
-                break;
-            }
             let region = self.ctx.store_meta.regions.get(region_id).unwrap();
             let region_start_key = raw_start_key(region);
             if region_start_key >= end {
