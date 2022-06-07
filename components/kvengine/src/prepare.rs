@@ -69,15 +69,13 @@ impl EngineCore {
         let runtime = self.fs.get_runtime();
         let opts = dfs::Options::new(shard_id, shard_ver);
         let mut msg_count = 0;
-        for (id, is_l0) in &ids {
-            if let Ok(file) = self.open_sstable_file(*id) {
-                cs.add_file(*id, file, *is_l0, self.cache.clone())?;
+        for (&id, &is_l0) in &ids {
+            if let Ok(file) = self.open_sstable_file(id) {
+                cs.add_file(id, file, is_l0, self.cache.clone())?;
                 continue;
             }
             let fs = self.fs.clone();
             let tx = result_tx.clone();
-            let id = *id;
-            let is_l0 = *is_l0;
             runtime.spawn(async move {
                 let res = fs.read_file(id, opts).await;
                 tx.send(res.map(|data| (id, is_l0, data))).unwrap();
