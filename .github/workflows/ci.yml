@@ -40,6 +40,17 @@ jobs:
           key: cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
                         cargo-
+      - name: Run clippy
+        env:
+          RUSTFLAGS: -Dwarnings
+          FAIL_POINT: "1"
+          ROCKSDB_SYS_SSE: "1"
+          RUST_BACKTRACE: "1"
+          LOG_LEVEL: INFO
+          EXTRA_CARGO_ARGS: --no-run
+        working-directory: ./
+        run: |
+          make clippy
 #      - name: Run format and clippy
 #        env:
 #          RUSTFLAGS: -Dwarnings
