@@ -340,7 +340,7 @@ impl<'a> PrewriteMutation<'a> {
         &self,
         reader: &mut SnapshotReader<S>,
     ) -> Result<Option<(Write, TimeStamp)>> {
-        // The get_newer API returns None if there is on conflict,
+        // The get_newer API returns None if there is no conflict,
         // so it can not be used to check if key exists or get the value of the key.
         let can_use_get_newer = self.assertion == Assertion::None
             && !self.should_not_exist
