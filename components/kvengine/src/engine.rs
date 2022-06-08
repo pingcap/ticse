@@ -427,6 +427,46 @@ impl EngineCore {
         }
         Ok(cs)
     }
+
+    // get_all_shard_id_vers collects all the id and vers of the engine.
+    // To prevent the shard change during the iteration, we iterate twice and make sure there is
+    // no change during the iteration.
+    // Use this method first, then get each shard by id to reduce lock contention.
+    pub fn get_all_shard_id_vers(&self) -> Vec<IDVer> {
+        loop {
+            let id_vers = self.collect_shard_id_vers();
+            let mut id_vers_set = HashSet::with_capacity(id_vers.len());
+            id_vers.iter().for_each(|&id_ver| {
+                id_vers_set.insert(id_ver);
+            });
+            let recheck = self.collect_shard_id_vers();
+            if recheck.len() == id_vers.len()
+                && recheck.iter().all(|id_ver| id_vers_set.contains(id_ver))
+            {
+                return id_vers;
+            }
+        }
+    }
+
+    fn collect_shard_id_vers(&self) -> Vec<IDVer> {
+        let mut id_vers = Vec::with_capacity(self.shards.len());
+        self.shards
+            .iter()
+            .for_each(|x| id_vers.push(IDVer::new(x.id, x.ver)));
+        id_vers
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub struct IDVer {
+    pub id: u64,
+    pub ver: u64,
+}
+
+impl IDVer {
+    pub fn new(id: u64, ver: u64) -> Self {
+        Self { id, ver }
+    }
 }
 
 pub fn new_filename(file_id: u64) -> PathBuf {

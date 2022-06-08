@@ -276,6 +276,10 @@ pub struct Config {
     pub reactive_memory_lock_timeout_tick: usize,
     // Interval of scheduling a tick to report region buckets.
     pub report_region_buckets_tick_interval: ReadableDuration,
+
+    // cloud engine configs
+    pub local_file_gc_tick_interval: ReadableDuration,
+    pub local_file_gc_timeout: ReadableDuration,
 }
 
 impl Default for Config {
@@ -366,6 +370,10 @@ impl Default for Config {
             check_leader_lease_interval: ReadableDuration::secs(0),
             renew_leader_lease_advance_duration: ReadableDuration::secs(0),
             report_region_buckets_tick_interval: ReadableDuration::secs(10),
+
+            // cloud engine configs
+            local_file_gc_tick_interval: ReadableDuration::minutes(10),
+            local_file_gc_timeout: ReadableDuration::minutes(30),
         }
     }
 }
