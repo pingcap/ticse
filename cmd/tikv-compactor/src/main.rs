@@ -34,7 +34,6 @@ fn main() {
     info!("config is {:?}", &config);
     let dfs = Arc::new(kvengine::dfs::S3FS::new(
         config.prefix,
-        0,
         config.s3_endpoint,
         config.s3_key_id,
         config.s3_secret_key,
