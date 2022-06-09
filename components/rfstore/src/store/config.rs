@@ -115,7 +115,7 @@ impl Default for Config {
             region_split_size: ReadableSize::mb(640),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
-            local_file_gc_timeout: ReadableDuration::minutes(20),
+            local_file_gc_timeout: ReadableDuration::minutes(30),
             local_file_gc_tick_interval: ReadableDuration::minutes(10),
             update_safe_ts_interval: ReadableDuration::secs(60),
             // Disable consistency check by default as it will hurt performance.

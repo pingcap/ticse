@@ -232,7 +232,6 @@ impl RaftBatchSystem {
         for handle in self.join_handles.drain(..) {
             handle.join().unwrap();
         }
-        // TODO(x): stop the raft and apply worker.
         let mut workers = self.workers.take().unwrap();
         // Wait all workers finish.
         workers.gc_worker.stop();

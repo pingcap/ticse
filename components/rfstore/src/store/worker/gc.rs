@@ -60,7 +60,7 @@ impl GcRunner {
     fn collect_kv_file_ids(&self) -> HashSet<u64> {
         loop {
             if let Some(all_file_ids) = self.try_collect_kv_file_ids() {
-                return all_file_ids
+                return all_file_ids;
             }
         }
     }
@@ -69,14 +69,8 @@ impl GcRunner {
         let shard_id_vers = self.kv.get_all_shard_id_vers();
         let mut all_file_ids = HashSet::default();
         for &id_ver in &shard_id_vers {
-            let shard_res = self.kv.get_shard_with_ver(id_ver.id, id_ver.ver);
-            if shard_res.is_err() {
-                return None;
-            }
-            let shard = shard_res.unwrap();
-            for file_id in shard.get_all_files() {
-                all_file_ids.insert(file_id);
-            }
+            let shard = self.kv.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
+            all_file_ids.extend(shard.get_all_files());
         }
         Some(all_file_ids)
     }

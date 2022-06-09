@@ -632,6 +632,18 @@ impl Config {
             self.renew_leader_lease_advance_duration = self.raft_store_max_leader_lease / 4;
         }
 
+        if self.local_file_gc_timeout.as_millis() < self.local_file_gc_tick_interval.as_millis() {
+            return Err(box_err!(
+                "local file gc timeout should be no less than local_file_gc_tick_interval"
+            ));
+        }
+
+        if self.local_file_gc_tick_interval.as_millis() < self.raft_base_tick_interval.as_millis() {
+            return Err(box_err!(
+                "local_file_gc_tick_interval should be at lest than raft_base_tick_interval"
+            ));
+        }
+
         Ok(())
     }
 

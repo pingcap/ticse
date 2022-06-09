@@ -314,16 +314,7 @@ impl ApplyWorker {
 
     pub(crate) fn run(&mut self) {
         let mut loop_cnt = 0u64;
-        loop {
-            let res = self.receiver.recv();
-            if res.is_err() {
-                return;
-            }
-            let batch = res.unwrap();
-            if batch.is_none() {
-                return;
-            }
-            let mut batch = batch.unwrap();
+        while let Ok(Some(mut batch)) = self.receiver.recv() {
             let timer = tikv_util::time::Instant::now();
             self.ctx.apply_wait.observe(duration_to_sec(
                 timer.saturating_duration_since(batch.send_time),
@@ -370,19 +361,8 @@ impl IOWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        loop {
-            let res = self.receiver.recv_timeout(Duration::from_secs(1));
-            match res {
-                Ok(msg) => {
-                    if msg.is_none() {
-                        return;
-                    }
-                    let msg = msg.unwrap();
-                    self.handle_task(msg)
-                }
-                Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => {}
-            }
+        while let Ok(Some(task)) = self.receiver.recv() {
+            self.handle_task(task);
         }
     }
 
