@@ -50,7 +50,7 @@ jobs:
         working-directory: ./
         run: |
           make format
-          git diff --quite
+          git diff --quiet
       - name: Run clippy
         working-directory: ./
         run: make clippy
