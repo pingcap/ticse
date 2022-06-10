@@ -43,14 +43,10 @@ impl EngineStats {
 
 impl super::Engine {
     pub fn get_all_shard_stats(&self) -> Vec<ShardStats> {
-        let shard_ids = self.get_all_shard_id_vers();
-        let mut shard_stats = Vec::with_capacity(self.shards.len());
-        for id_ver in shard_ids {
-            if let Some(shard) = self.get_shard(id_ver.id) {
-                shard_stats.push(shard.get_stats())
-            }
-        }
-        shard_stats
+        self.get_all_shard_id_vers()
+            .into_iter()
+            .filter_map(|id_ver| self.get_shard(id_ver.id).map(|shard| shard.get_stats()))
+            .collect()
     }
 
     pub fn get_shard_stat(&self, region_id: u64) -> ShardStats {

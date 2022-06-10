@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::{Debug, Formatter},
-    iter::Iterator,
+    iter::{FromIterator, Iterator},
     ops::Deref,
     path::PathBuf,
     sync::{
@@ -435,12 +435,9 @@ impl EngineCore {
     pub fn get_all_shard_id_vers(&self) -> Vec<IDVer> {
         loop {
             let id_vers = self.collect_shard_id_vers();
-            let mut id_vers_set = HashSet::with_capacity(id_vers.len());
-            id_vers.iter().for_each(|&id_ver| {
-                id_vers_set.insert(id_ver);
-            });
+            let id_vers_set = HashSet::<_>::from_iter(id_vers.iter());
             let recheck = self.collect_shard_id_vers();
-            if recheck.len() == id_vers.len()
+            if recheck.len() == id_vers_set.len()
                 && recheck.iter().all(|id_ver| id_vers_set.contains(id_ver))
             {
                 return id_vers;
@@ -449,11 +446,10 @@ impl EngineCore {
     }
 
     fn collect_shard_id_vers(&self) -> Vec<IDVer> {
-        let mut id_vers = Vec::with_capacity(self.shards.len());
         self.shards
             .iter()
-            .for_each(|x| id_vers.push(IDVer::new(x.id, x.ver)));
-        id_vers
+            .map(|x| IDVer::new(x.id, x.ver))
+            .collect()
     }
 }
 
