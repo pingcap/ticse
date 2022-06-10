@@ -1222,14 +1222,8 @@ impl Applier {
     }
 
     fn on_role_changed(&mut self, ctx: &mut ApplyContext, new_role: StateRole) {
-        if let Some(shard) = ctx.engine.get_shard(self.region.get_id()) {
-            info!("shard set active {} on role changed", new_role == StateRole::Leader;
-                "region" => self.tag());
-            shard.set_active(new_role == StateRole::Leader);
-            if new_role == StateRole::Leader {
-                ctx.engine.trigger_flush(&shard);
-            }
-        }
+        ctx.engine
+            .set_shard_active(self.region.get_id(), new_role == StateRole::Leader);
     }
 
     fn handle_apply(&mut self, ctx: &mut ApplyContext, mut apply: MsgApply) {

@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Buf;
 use fail::fail_point;
-use kvengine::{DeletePrefixes, ShardMeta, DEL_PREFIXES_KEY};
+use kvengine::{ChangeSet, DeletePrefixes, ShardMeta, DEL_PREFIXES_KEY};
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
@@ -1045,15 +1045,38 @@ impl<'a> PeerMsgHandler<'a> {
             );
         }
         let cs = res.unwrap();
+        if self.peer.is_applying_snapshot() && cs.has_snapshot() {
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::ApplyChangeSet(cs));
+            return;
+        }
+        if !self
+            .peer
+            .scheduled_change_sets
+            .iter()
+            .any(|&seq| seq == cs.sequence)
+        {
+            info!(
+                "{} prepared change set is discarded by previous apply snapshot {:?}",
+                self.peer.tag(),
+                &cs.change_set
+            );
+            return;
+        }
         self.peer.prepared_change_sets.insert(cs.sequence, cs);
-        while let Some(front) = self.peer.scheduled_change_sets.pop_front() {
-            if let Some(cs) = self.peer.prepared_change_sets.remove(&front) {
-                self.ctx.apply_msgs.msgs.push(ApplyMsg::ApplyChangeSet(cs));
-            } else {
-                self.peer.scheduled_change_sets.push_front(front);
-                break;
+        while let Some(cs) = self.take_prepared_change_set() {
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::ApplyChangeSet(cs));
+        }
+    }
+
+    pub(crate) fn take_prepared_change_set(&mut self) -> Option<ChangeSet> {
+        let peer = &mut self.peer;
+        if let Some(sequence) = peer.scheduled_change_sets.first() {
+            if let Some(cs) = peer.prepared_change_sets.remove(sequence) {
+                peer.scheduled_change_sets.drain(..1);
+                return Some(cs);
             }
         }
+        None
     }
 }
 

@@ -446,7 +446,7 @@ pub(crate) struct Peer {
     /// Check whether this proposal can be proposed based on its epoch.
     cmd_epoch_checker: CmdEpochChecker,
 
-    pub(crate) scheduled_change_sets: VecDeque<u64>,
+    pub(crate) scheduled_change_sets: Vec<u64>,
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
 
     /// lead_transferee if the peer is in a leadership transferring.
@@ -1340,6 +1340,7 @@ impl Peer {
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         let mut cs = custom_log.get_change_set().unwrap();
         cs.set_sequence(entry.get_index());
+        ctx.global.engines.kv.meta_committed(&cs);
         let region_id = self.region_id;
         let tag = self.tag();
         let shard_meta = self.mut_store().mut_engine_meta();
@@ -1748,7 +1749,13 @@ impl Peer {
     fn schedule_prepare_change_set(&mut self, ctx: &mut RaftContext, cs: kvenginepb::ChangeSet) {
         let kv = ctx.global.engines.kv.clone();
         let router = ctx.global.router.clone();
-        self.scheduled_change_sets.push_back(cs.sequence);
+        if cs.has_snapshot() {
+            // To avoid the conflict between new snapshot and old change set.
+            self.scheduled_change_sets.clear();
+            self.prepared_change_sets.clear();
+        } else {
+            self.scheduled_change_sets.push(cs.sequence);
+        }
         let is_leader = self.is_leader();
         std::thread::spawn(move || {
             let id = cs.shard_id;
