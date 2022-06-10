@@ -33,9 +33,9 @@ impl Ticker {
     }
 
     pub(crate) fn new_store(config: &Config) -> Self {
-        let base_interval = config.raft_base_tick_interval.as_millis();
+        let base_interval = config.pd_store_heartbeat_tick_interval.as_millis();
         let schedules = vec![
-            TickSchedule::new(config.pd_store_heartbeat_tick_interval.as_millis() / base_interval),
+            TickSchedule::new(1),
             TickSchedule::new(config.update_safe_ts_interval.as_millis() / base_interval),
         ];
         Self { tick: 0, schedules }
