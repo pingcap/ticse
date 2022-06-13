@@ -28,6 +28,7 @@ jobs:
           free -m
           grep -i huge /proc/meminfo
           cat /sys/kernel/mm/transparent_hugepage/enabled
+          echo never > /sys/kernel/mm/transparent_hugepage/enabled
           exit 1
       - uses: actions/checkout@v2
       - uses: lukka/get-cmake@latest
