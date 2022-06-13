@@ -23,6 +23,9 @@ jobs:
       LOG_LEVEL: INFO
       EXTRA_CARGO_ARGS: --no-run
     steps:
+      - name: Echo memory
+        run: |
+          free -m
       - uses: actions/checkout@v2
       - uses: lukka/get-cmake@latest
       - name: Configure git for private modules
