@@ -3,7 +3,7 @@
 use std::mem;
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::BufMut;
+use bytes::{Buf, BufMut};
 use kvproto::raft_cmdpb::{CustomRequest, RaftCmdRequest};
 use protobuf::Message;
 
@@ -25,6 +25,7 @@ pub const TYPE_PESSIMISTIC_LOCK: CustomRaftlogType = 4;
 pub const TYPE_PESSIMISTIC_ROLLBACK: CustomRaftlogType = 5;
 pub const TYPE_ONE_PC: CustomRaftlogType = 6;
 pub const TYPE_ENGINE_META: CustomRaftlogType = 7;
+pub const TYPE_RESOLVE_LOCK: CustomRaftlogType = 8;
 
 const HEADER_SIZE: usize = 2;
 
@@ -147,6 +148,34 @@ impl CustomRaftLog<'a> {
         cs.merge_from_bytes(&self.data[HEADER_SIZE..])?;
         Ok(cs)
     }
+
+    pub(crate) fn iterate_resolve_lock(
+        &self,
+        mut f: impl FnMut(CustomRaftlogType, &[u8], u64, bool),
+    ) {
+        let mut data = &self.data[HEADER_SIZE..];
+        while !data.is_empty() {
+            let tp = data.get_u8() as CustomRaftlogType;
+            match tp {
+                TYPE_COMMIT => {
+                    let key_len = data.get_u16_le() as usize;
+                    let key = &data[..key_len];
+                    data = &data[key_len..];
+                    let commit_ts = data.get_u64_le();
+                    f(tp, key, commit_ts, true);
+                }
+                TYPE_ROLLBACK => {
+                    let key_len = data.get_u16_le() as usize;
+                    let key = &data[..key_len];
+                    data = &data[key_len..];
+                    let start_ts = data.get_u64_le();
+                    let del = data.get_u8() > 0;
+                    f(tp, key, start_ts, del);
+                }
+                _ => unreachable!("unexpected custom raft log type: {:?}", tp),
+            }
+        }
+    }
 }
 
 pub struct CustomBuilder {
@@ -230,6 +259,12 @@ impl CustomBuilder {
 
     pub fn get_type(&self) -> CustomRaftlogType {
         self.buf[0] as CustomRaftlogType
+    }
+
+    // Some custom logs may contains multiple types of logs, e.g., resolve-lock can contain both
+    // commit and rollback. We use type to distinguish them.
+    pub fn append_type(&mut self, tp: CustomRaftlogType) {
+        self.buf.push(tp as u8);
     }
 
     pub fn build(&mut self) -> CustomRequest {
