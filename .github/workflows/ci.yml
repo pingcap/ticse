@@ -26,6 +26,8 @@ jobs:
       - name: Echo memory
         run: |
           free -m
+          cat /sys/fs/cgroup/memory/memory.limit_in_bytes
+          cat /sys/fs/cgroup/memory.max
       - uses: actions/checkout@v2
       - uses: lukka/get-cmake@latest
       - name: Configure git for private modules
