@@ -224,9 +224,10 @@ impl SSTableCore {
     }
 
     pub fn load_block(&self, pos: usize, buf: &mut Vec<u8>) -> Result<Bytes> {
-        let addr = self.idx.block_addrs[pos];
+        let addr = self.idx.get_block_addr(pos);
         let length = if pos + 1 < self.idx.num_blocks() {
-            (self.idx.block_addrs[pos + 1].curr_off - addr.curr_off) as usize
+            let next_addr = self.idx.get_block_addr(pos + 1);
+            (next_addr.curr_off - addr.curr_off) as usize
         } else {
             self.start_off as usize + self.footer.data_len() - addr.curr_off as usize
         };
@@ -303,9 +304,10 @@ impl SSTableCore {
     }
 
     pub fn load_old_block(&self, pos: usize, buf: &mut Vec<u8>) -> Result<Bytes> {
-        let addr = self.old_idx.block_addrs[pos];
+        let addr = self.old_idx.get_block_addr(pos);
         let length = if pos + 1 < self.old_idx.num_blocks() {
-            (self.old_idx.block_addrs[pos + 1].curr_off - addr.curr_off) as usize
+            let next_addr = self.old_idx.get_block_addr(pos + 1);
+            (next_addr.curr_off - addr.curr_off) as usize
         } else {
             self.footer.index_offset as usize - addr.curr_off as usize
         };
@@ -357,7 +359,7 @@ pub struct Index {
     bin: Bytes,
     common_prefix: Bytes,
     block_key_offs: &'static [u32],
-    block_addrs: &'static [BlockAddress],
+    block_addrs: &'static [u8],
     block_keys: Bytes,
     filter: Option<Arc<BinaryFuse8>>,
 }
@@ -378,8 +380,8 @@ impl Index {
         offset += 4 * num_blocks;
 
         let block_addrs = unsafe {
-            let ptr = data[offset..].as_ptr() as *mut BlockAddress;
-            slice::from_raw_parts(ptr, num_blocks)
+            let ptr = data[offset..].as_ptr() as *mut u8;
+            slice::from_raw_parts(ptr, num_blocks * 16)
         };
         offset += BLOCK_ADDR_SIZE * num_blocks;
         let common_prefix_len = LittleEndian::read_u16(&data[offset..]) as usize;
@@ -397,6 +399,11 @@ impl Index {
             block_keys,
             filter: None,
         })
+    }
+
+    pub(crate) fn get_block_addr(&self, pos: usize) -> BlockAddress {
+        let off = pos * 16;
+        BlockAddress::from_slice(&self.block_addrs[off..off + 16])
     }
 
     fn set_filter(&mut self, filter: Arc<BinaryFuse8>) {
