@@ -2,7 +2,6 @@
 
 use std::{
     borrow::Cow,
-    cmp::Ordering,
     fmt::{self, Debug, Display, Formatter},
     io::Error as IoError,
     mem,
@@ -12,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CfName, KvEngine, MvccProperties, CF_LOCK, CF_WRITE};
 use kvproto::{
@@ -699,7 +698,7 @@ fn build_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
             Modify::Delete(CF_WRITE, _) => {
                 // No need to collapse rollback write due to the EXTRA_CF.
             }
-            _ => unreachable!(),
+            _ => unreachable!("unexpected modify: {:?}", m),
         }
     }
 }
@@ -728,40 +727,26 @@ fn build_check_txn_status(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     };
 }
 
-fn build_resolve_lock(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
-    while !modifies.is_empty() {
-        // Find the index of commit.
-        let mut commit_idx = -1;
-        for (i, m) in modifies.iter().enumerate() {
-            if let Modify::Put(CF_WRITE, _, v) = m {
-                let write = WriteRef::parse(v).unwrap();
+fn build_resolve_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+    // Group modifies by key.
+    let mut grouped = HashMap::<Vec<_>, Vec<_>>::default();
+    for m in modifies {
+        let k = m.key().to_raw().unwrap();
+        grouped.entry(k).or_default().push(m);
+    }
+    for (_, modifies) in grouped {
+        if modifies.len() == 2 {
+            if let Modify::Put(CF_WRITE, _, v) = &modifies[0] {
+                let write = WriteRef::parse(&v).unwrap();
                 if write.write_type != WriteType::Rollback {
-                    commit_idx = i as isize;
-                    break;
+                    assert!(matches!(&modifies[1], Modify::Delete(CF_LOCK, _)));
+                    builder.append_type(rlog::TYPE_COMMIT);
+                    build_commit(builder, modifies);
+                    continue;
                 }
             }
-        }
-        match commit_idx.cmp(&0) {
-            Ordering::Less => {
-                // All left are rollback.
-                builder.append_type(rlog::TYPE_ROLLBACK);
-                build_rollback(builder, modifies);
-                return;
-            }
-            Ordering::Equal => {
-                // Commit is at the beginning.
-                let left = modifies.split_off(2);
-                builder.append_type(rlog::TYPE_COMMIT);
-                build_commit(builder, modifies);
-                modifies = left;
-            }
-            Ordering::Greater => {
-                // Now modifies contains rollback modifications.
-                let left = modifies.split_off(commit_idx as usize);
-                builder.append_type(rlog::TYPE_ROLLBACK);
-                build_rollback(builder, modifies);
-                modifies = left;
-            }
+            builder.append_type(rlog::TYPE_ROLLBACK);
+            build_rollback(builder, modifies);
         }
     }
     builder.set_type(rlog::TYPE_RESOLVE_LOCK);
