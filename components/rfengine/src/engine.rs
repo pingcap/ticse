@@ -888,22 +888,21 @@ mod tests {
                 wal_epoches.push(ep);
             }
         }
-        assert!(wal_epoches.len() > 0);
+        assert!(!wal_epoches.is_empty());
         for ep in &wal_epoches {
             let filename = wal_file_name(dir_path, ep.id);
             let mut it = WALIterator::new(dir_path.to_owned(), ep.id);
             let fd = fs::File::open(filename.clone()).unwrap();
             let mut buf_reader = BufReader::new(fd);
             let wal_header = it.check_wal_header(&mut buf_reader).unwrap();
-            let mut offsets = Vec::new();
-            offsets.push(it.offset);
+            let mut offsets = vec![it.offset];
             loop {
                 match it.read_batch(&mut buf_reader, &wal_header) {
                     Err(err) => {
                         if let Error::EOF = err {
                             break;
                         }
-                        assert!(false);
+                        panic!("{:?}", err);
                     }
                     Ok(_data) => offsets.push(it.offset),
                 }
@@ -919,12 +918,12 @@ mod tests {
                             .unwrap();
                         let mut buf = [0u8; 4096];
                         fd.read_exact_at(&mut buf, *offset).unwrap();
-                        let buf_clone = buf.clone();
                         buf[*pos] += 1;
                         fd.write_all_at(buf.as_ref(), *offset).unwrap();
                         fd.sync_data().unwrap();
                         assert!(RfEngine::open(dir_path, wal_size).is_err());
-                        fd.write_all_at(buf_clone.as_ref(), *offset).unwrap();
+                        buf[*pos] -= 1;
+                        fd.write_all_at(buf.as_ref(), *offset).unwrap();
                         fd.sync_data().unwrap();
                     }
                 }
