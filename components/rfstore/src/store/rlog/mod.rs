@@ -34,21 +34,21 @@ const HEADER_SIZE: usize = 2;
 //
 // It reduces the cost of marshal/unmarshal and avoid DB lookup during apply.
 #[derive(Debug)]
-pub(crate) struct CustomRaftLog<'a> {
+pub struct CustomRaftLog<'a> {
     pub(crate) data: &'a [u8],
 }
 
 impl CustomRaftLog<'a> {
-    pub(crate) fn new_from_data(data: &'a [u8]) -> Self {
+    pub fn new_from_data(data: &'a [u8]) -> Self {
         Self { data }
     }
 
-    pub(crate) fn get_type(&self) -> CustomRaftlogType {
+    pub fn get_type(&self) -> CustomRaftlogType {
         self.data[0] as CustomRaftlogType
     }
 
     // F: (key, val)
-    pub(crate) fn iterate_lock<F>(&self, mut f: F)
+    pub fn iterate_lock<F>(&self, mut f: F)
     where
         F: FnMut(&[u8], &[u8]),
     {
@@ -67,7 +67,7 @@ impl CustomRaftLog<'a> {
     }
 
     // F: (key, commit_ts)
-    pub(crate) fn iterate_commit<F>(&self, mut f: F)
+    pub fn iterate_commit<F>(&self, mut f: F)
     where
         F: FnMut(&[u8], u64),
     {
@@ -83,8 +83,8 @@ impl CustomRaftLog<'a> {
         }
     }
 
-    // F: (key, val, is_extra, start_ts, commit_ts)
-    pub(crate) fn iterate_one_pc<F>(&self, mut f: F)
+    // F: (key, val, is_extra, del_lock, start_ts, commit_ts)
+    pub fn iterate_one_pc<F>(&self, mut f: F)
     where
         F: FnMut(&[u8], &[u8], bool, bool, u64, u64),
     {
@@ -111,7 +111,7 @@ impl CustomRaftLog<'a> {
     }
 
     // F: (key, start_ts, delete_lock)
-    pub(crate) fn iterate_rollback<F>(&self, mut f: F)
+    pub fn iterate_rollback<F>(&self, mut f: F)
     where
         F: FnMut(&[u8], u64, bool),
     {
@@ -129,7 +129,7 @@ impl CustomRaftLog<'a> {
         }
     }
 
-    pub(crate) fn iterate_del_lock<F>(&self, mut f: F)
+    pub fn iterate_del_lock<F>(&self, mut f: F)
     where
         F: FnMut(&[u8]),
     {
@@ -149,10 +149,7 @@ impl CustomRaftLog<'a> {
         Ok(cs)
     }
 
-    pub(crate) fn iterate_resolve_lock(
-        &self,
-        mut f: impl FnMut(CustomRaftlogType, &[u8], u64, bool),
-    ) {
+    pub fn iterate_resolve_lock(&self, mut f: impl FnMut(CustomRaftlogType, &[u8], u64, bool)) {
         let mut data = &self.data[HEADER_SIZE..];
         while !data.is_empty() {
             let tp = data.get_u8() as CustomRaftlogType;

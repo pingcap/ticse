@@ -769,6 +769,12 @@ fn build_heartbeat(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        iter::FromIterator,
+        sync::{mpsc, Mutex},
+    };
+
+    use tikv_kv::RocksEngine;
     use uuid::Uuid;
 
     use super::*;
@@ -787,5 +793,324 @@ mod tests {
 
         checker.on_step(&mut m, raft::StateRole::Leader);
         assert_eq!(m.get_entries()[0].get_data(), uuid.as_bytes());
+    }
+
+    // It saves the write data of the last request for testing custom raft log.
+    #[derive(Clone)]
+    struct MockEngine {
+        base: RocksEngine,
+        last_write_data: Arc<Mutex<Option<WriteData>>>,
+    }
+
+    impl MockEngine {
+        fn new(base: RocksEngine) -> Self {
+            Self {
+                base,
+                last_write_data: Arc::default(),
+            }
+        }
+
+        fn take_last_write_data(&self) -> Option<WriteData> {
+            self.last_write_data.lock().unwrap().take()
+        }
+
+        fn set_write_data(&self, data: &WriteData) {
+            let clone = WriteData::new(data.modifies.clone(), data.extra.clone());
+            *self.last_write_data.lock().unwrap() = Some(clone);
+        }
+    }
+
+    impl Engine for MockEngine {
+        type Snap = <RocksEngine as Engine>::Snap;
+        type Local = <RocksEngine as Engine>::Local;
+
+        fn kv_engine(&self) -> Self::Local {
+            self.base.kv_engine()
+        }
+
+        fn snapshot_on_kv_engine(
+            &self,
+            start_key: &[u8],
+            end_key: &[u8],
+        ) -> kv::Result<Self::Snap> {
+            self.base.snapshot_on_kv_engine(start_key, end_key)
+        }
+
+        fn modify_on_kv_engine(&self, modifies: Vec<Modify>) -> kv::Result<()> {
+            self.base.modify_on_kv_engine(modifies)
+        }
+
+        fn async_snapshot(&self, ctx: SnapContext<'_>, cb: Callback<Self::Snap>) -> kv::Result<()> {
+            self.base.async_snapshot(ctx, cb)
+        }
+
+        fn async_write(
+            &self,
+            ctx: &Context,
+            batch: WriteData,
+            write_cb: Callback<()>,
+        ) -> kv::Result<()> {
+            self.async_write_ext(ctx, batch, write_cb, None, None)
+        }
+
+        fn async_write_ext(
+            &self,
+            ctx: &Context,
+            batch: WriteData,
+            write_cb: Callback<()>,
+            proposed_cb: Option<ExtCallback>,
+            committed_cb: Option<ExtCallback>,
+        ) -> kv::Result<()> {
+            self.set_write_data(&batch);
+            self.base
+                .async_write_ext(ctx, batch, write_cb, proposed_cb, committed_cb)
+        }
+    }
+
+    #[test]
+    fn test_custom_raft_log() {
+        use kvproto::kvrpcpb::AssertionLevel;
+        use tikv::storage::{
+            kv::TestEngineBuilder, lock_manager::DummyLockManager, test_util::expect_ok_callback,
+            txn::commands, TestStorageBuilderApiV1,
+        };
+        use txn_types::Mutation;
+
+        let engine = MockEngine::new(TestEngineBuilder::new().build().unwrap());
+        let storage =
+            TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine.clone(), DummyLockManager {})
+                .build()
+                .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let get_modify_value = |modify: &_| match modify {
+            Modify::Put(_, _, v) => v.clone(),
+            Modify::PessimisticLock(_, lock) => lock.to_lock().to_bytes(),
+            _ => unreachable!("unexpected modify: {:?}", modify),
+        };
+
+        // Prewrite
+        storage
+            .sched_txn_command(
+                commands::Prewrite::with_context(
+                    vec![
+                        Mutation::make_put(Key::from_raw(b"k1"), b"v1".to_vec()),
+                        Mutation::make_put(Key::from_raw(b"k2"), b"v2".to_vec()),
+                    ],
+                    b"k1".to_vec(),
+                    10.into(),
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 1),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        let mut data = engine.take_last_write_data().unwrap();
+        let modifies = data.modifies.clone();
+        assert_eq!(data.extra.req_type, ReqType::Prewrite);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(custom_log.get_type(), rlog::TYPE_PREWRITE);
+        let mut iter = modifies.into_iter();
+        custom_log.iterate_lock(|k, v| {
+            let modify = iter.next().unwrap();
+            assert_eq!(k, modify.key().to_raw().unwrap());
+            assert_eq!(v, &get_modify_value(&modify));
+        });
+
+        // Commit
+        storage
+            .sched_txn_command(
+                commands::Commit::new(
+                    vec![Key::from_raw(b"k1"), Key::from_raw(b"k2")],
+                    10.into(),
+                    20.into(),
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 1),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        let mut data = engine.take_last_write_data().unwrap();
+        assert_eq!(data.extra.req_type, ReqType::Commit);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(custom_log.get_type(), rlog::TYPE_COMMIT);
+        let mut keys = [b"k1", b"k2"].iter();
+        custom_log.iterate_commit(|k, ts| {
+            assert_eq!(k, keys.next().unwrap().as_slice());
+            assert_eq!(ts, 20);
+        });
+
+        // 1PC
+        storage
+            .sched_txn_command(
+                commands::Prewrite::new(
+                    vec![Mutation::make_put(Key::from_raw(b"k1"), b"v1".to_vec())],
+                    b"k1".to_vec(),
+                    30.into(),
+                    3000,
+                    false,
+                    0,
+                    31.into(),
+                    40.into(),
+                    None,
+                    true,
+                    AssertionLevel::Off,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 1),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        let mut data = engine.take_last_write_data().unwrap();
+        assert!(data.extra.one_pc);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(custom_log.get_type(), rlog::TYPE_ONE_PC);
+        custom_log.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+            assert_eq!(k, b"k1");
+            assert_eq!(v, b"v1");
+            assert!(!is_extra);
+            assert!(!del_lock);
+            assert_eq!(start_ts, 30);
+            assert_eq!(commit_ts, 31);
+        });
+
+        // PessimisticLock
+        storage
+            .sched_txn_command(
+                commands::AcquirePessimisticLock::new(
+                    vec![(Key::from_raw(b"k1"), false)],
+                    b"k1".to_vec(),
+                    40.into(),
+                    3000,
+                    true,
+                    40.into(),
+                    None,
+                    false,
+                    40.into(),
+                    Default::default(),
+                    false,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 1),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        let mut data = engine.take_last_write_data().unwrap();
+        let modifies = data.modifies.clone();
+        assert_eq!(data.extra.req_type, ReqType::PessimisticLock);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(custom_log.get_type(), rlog::TYPE_PESSIMISTIC_LOCK);
+        custom_log.iterate_lock(|k, v| {
+            assert_eq!(k, &modifies[0].key().to_raw().unwrap());
+            assert_eq!(v, &get_modify_value(&modifies[0]));
+        });
+
+        // Pessimistic 1PC
+        storage
+            .sched_txn_command(
+                commands::PrewritePessimistic::new(
+                    vec![
+                        (
+                            Mutation::make_put(Key::from_raw(b"k1"), b"v1".to_vec()),
+                            true,
+                        ),
+                        (Mutation::make_lock(Key::from_raw(b"k2")), false),
+                    ],
+                    b"k1".to_vec(),
+                    40.into(),
+                    3000,
+                    40.into(),
+                    0,
+                    41.into(),
+                    50.into(),
+                    Some(vec![b"k2".to_vec()]),
+                    true,
+                    AssertionLevel::Off,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 1),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        let mut data = engine.take_last_write_data().unwrap();
+        assert!(data.extra.one_pc);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(custom_log.get_type(), rlog::TYPE_ONE_PC);
+        custom_log.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+            match k {
+                b"k1" => {
+                    assert_eq!(v, b"v1");
+                    assert!(!is_extra);
+                    assert!(del_lock);
+                }
+                b"k2" => {
+                    assert!(v.is_empty());
+                    assert!(is_extra);
+                    assert!(!del_lock);
+                }
+                _ => unreachable!("unexpected key: {:?}", k),
+            };
+            assert_eq!(start_ts, 40);
+            assert_eq!(commit_ts, 41)
+        });
+
+        // ResolveLock
+        storage
+            .sched_txn_command(
+                commands::Prewrite::with_context(
+                    vec![Mutation::make_put(Key::from_raw(b"k1"), b"v1".to_vec())],
+                    b"k1".to_vec(),
+                    50.into(),
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 1),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        storage
+            .sched_txn_command(
+                commands::Prewrite::with_context(
+                    vec![Mutation::make_put(Key::from_raw(b"k2"), b"v1".to_vec())],
+                    b"k2".to_vec(),
+                    60.into(),
+                    Context::default(),
+                ),
+                expect_ok_callback(tx.clone(), 1),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        let txn_status = HashMap::from_iter(
+            [(50.into(), 51.into()), (60.into(), 0.into())]
+                .iter()
+                .cloned(),
+        );
+        storage
+            .sched_txn_command(
+                commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                expect_ok_callback(tx.clone(), 1),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+        let mut data = engine.take_last_write_data().unwrap();
+        assert_eq!(data.extra.req_type, ReqType::ResolveLock);
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(custom_log.get_type(), rlog::TYPE_RESOLVE_LOCK);
+        custom_log.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
+            rlog::TYPE_COMMIT => {
+                assert_eq!(k, b"k1");
+                assert_eq!(ts, 51);
+            }
+            rlog::TYPE_ROLLBACK => {
+                assert_eq!(k, b"k2");
+                assert_eq!(ts, 60);
+                assert!(del_lock);
+            }
+            _ => unreachable!("unexpected type: {:?}", tp),
+        });
     }
 }
