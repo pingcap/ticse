@@ -916,6 +916,7 @@ mod tests {
             assert_eq!(k, modify.key().to_raw().unwrap());
             assert_eq!(v, &get_modify_value(&modify));
         });
+        assert!(iter.next().is_none());
 
         // Commit
         storage
@@ -940,6 +941,7 @@ mod tests {
             assert_eq!(k, keys.next().unwrap().as_slice());
             assert_eq!(ts, 20);
         });
+        assert!(keys.next().is_none());
 
         // 1PC
         storage
@@ -967,6 +969,7 @@ mod tests {
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::TYPE_ONE_PC);
+        let mut cnt = 0;
         custom_log.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
             assert_eq!(k, b"k1");
             assert_eq!(v, b"v1");
@@ -974,7 +977,9 @@ mod tests {
             assert!(!del_lock);
             assert_eq!(start_ts, 30);
             assert_eq!(commit_ts, 31);
+            cnt += 1;
         });
+        assert_eq!(cnt, 1);
 
         // PessimisticLock
         storage
@@ -1003,10 +1008,13 @@ mod tests {
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::TYPE_PESSIMISTIC_LOCK);
+        let mut cnt = 0;
         custom_log.iterate_lock(|k, v| {
             assert_eq!(k, &modifies[0].key().to_raw().unwrap());
             assert_eq!(v, &get_modify_value(&modifies[0]));
+            cnt += 1;
         });
+        assert_eq!(cnt, 1);
 
         // Pessimistic 1PC
         storage
@@ -1040,6 +1048,7 @@ mod tests {
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::TYPE_ONE_PC);
+        let mut cnt = 0;
         custom_log.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
             match k {
                 b"k1" => {
@@ -1055,8 +1064,10 @@ mod tests {
                 _ => unreachable!("unexpected key: {:?}", k),
             };
             assert_eq!(start_ts, 40);
-            assert_eq!(commit_ts, 41)
+            assert_eq!(commit_ts, 41);
+            cnt += 1;
         });
+        assert_eq!(cnt, 2);
 
         // ResolveLock
         storage
@@ -1100,17 +1111,22 @@ mod tests {
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         assert_eq!(custom_log.get_type(), rlog::TYPE_RESOLVE_LOCK);
-        custom_log.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-            rlog::TYPE_COMMIT => {
-                assert_eq!(k, b"k1");
-                assert_eq!(ts, 51);
-            }
-            rlog::TYPE_ROLLBACK => {
-                assert_eq!(k, b"k2");
-                assert_eq!(ts, 60);
-                assert!(del_lock);
-            }
-            _ => unreachable!("unexpected type: {:?}", tp),
+        let mut cnt = 0;
+        custom_log.iterate_resolve_lock(|tp, k, ts, del_lock| {
+            match tp {
+                rlog::TYPE_COMMIT => {
+                    assert_eq!(k, b"k1");
+                    assert_eq!(ts, 51);
+                }
+                rlog::TYPE_ROLLBACK => {
+                    assert_eq!(k, b"k2");
+                    assert_eq!(ts, 60);
+                    assert!(del_lock);
+                }
+                _ => unreachable!("unexpected type: {:?}", tp),
+            };
+            cnt += 1
         });
+        assert_eq!(cnt, 2);
     }
 }
