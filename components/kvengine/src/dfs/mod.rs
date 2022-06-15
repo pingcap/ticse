@@ -2,7 +2,14 @@
 
 mod s3;
 
-use std::{fmt::Debug, io, result};
+use std::{
+    fmt::Debug,
+    io,
+    io::{BufReader, Read, Write},
+    path::{Path, PathBuf},
+    result,
+    sync::atomic::AtomicU64,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -68,6 +75,86 @@ impl DFS for InMemFS {
 
     async fn remove(&self, file_id: u64, _opts: Options) {
         self.files.remove(&file_id);
+    }
+
+    fn get_runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+}
+
+pub struct LocalFS {
+    dir: PathBuf,
+    tmp_file_id: AtomicU64,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl LocalFS {
+    pub fn new(dir: &Path) -> Self {
+        if !dir.exists() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        if !dir.is_dir() {
+            panic!("path {:?} is not dir", dir);
+        }
+        Self {
+            dir: dir.to_owned(),
+            tmp_file_id: AtomicU64::new(0),
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        }
+    }
+    pub fn local_file_path(&self, file_id: u64) -> PathBuf {
+        self.dir.join(self.filename(file_id))
+    }
+    pub fn filename(&self, file_id: u64) -> PathBuf {
+        PathBuf::from(format!("{:016x}.sst", file_id))
+    }
+    pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
+        let tmp_id = self
+            .tmp_file_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.dir.join(self.new_tmp_filename(file_id, tmp_id))
+    }
+    pub fn new_tmp_filename(&self, file_id: u64, tmp_id: u64) -> PathBuf {
+        PathBuf::from(format!("{:016x}.{}.tmp", file_id, tmp_id))
+    }
+}
+
+#[async_trait]
+impl DFS for LocalFS {
+    async fn read_file(&self, file_id: u64, _opts: Options) -> Result<Bytes> {
+        let local_file_name = self.local_file_path(file_id);
+        let fd = std::fs::File::open(local_file_name)?;
+        let mut reader = BufReader::new(fd);
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf)?;
+        Ok(Bytes::from(buf))
+    }
+
+    async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
+        let local_file_name = self.local_file_path(file_id);
+        let tmp_file_name = self.tmp_file_path(file_id);
+        let mut file = std::fs::File::create(&tmp_file_name)?;
+        let mut start_off = 0;
+        let write_batch_size = 256 * 1024;
+        while start_off < data.len() {
+            let end_off = std::cmp::min(start_off + write_batch_size, data.len());
+            file.write_all(&data[start_off..end_off])?;
+            file.sync_data()?;
+            start_off = end_off;
+        }
+        std::fs::rename(&tmp_file_name, &local_file_name)?;
+        Ok(())
+    }
+
+    async fn remove(&self, file_id: u64, _opts: Options) {
+        let local_file_path = self.local_file_path(file_id);
+        if let Err(err) = std::fs::remove_file(&local_file_path) {
+            error!("failed to remove local file {:?}", err);
+        }
     }
 
     fn get_runtime(&self) -> &Runtime {
