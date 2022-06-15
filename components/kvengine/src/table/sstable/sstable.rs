@@ -381,9 +381,9 @@ impl Index {
 
         let block_addrs = unsafe {
             let ptr = data[offset..].as_ptr() as *mut u8;
-            slice::from_raw_parts(ptr, num_blocks * 16)
+            slice::from_raw_parts(ptr, num_blocks * BLOCK_ADDR_SIZE)
         };
-        offset += BLOCK_ADDR_SIZE * num_blocks;
+        offset += block_addrs.len();
         let common_prefix_len = LittleEndian::read_u16(&data[offset..]) as usize;
         offset += 2;
         let common_prefix = bin.slice(offset..offset + common_prefix_len);
@@ -402,8 +402,8 @@ impl Index {
     }
 
     pub(crate) fn get_block_addr(&self, pos: usize) -> BlockAddress {
-        let off = pos * 16;
-        BlockAddress::from_slice(&self.block_addrs[off..off + 16])
+        let off = pos * BLOCK_ADDR_SIZE;
+        BlockAddress::from_slice(&self.block_addrs[off..off + BLOCK_ADDR_SIZE])
     }
 
     fn set_filter(&mut self, filter: Arc<BinaryFuse8>) {
