@@ -378,11 +378,8 @@ impl Index {
             slice::from_raw_parts(ptr, num_blocks)
         };
         offset += 4 * num_blocks;
-
-        let block_addrs = unsafe {
-            let ptr = data[offset..].as_ptr() as *mut u8;
-            slice::from_raw_parts(ptr, num_blocks * BLOCK_ADDR_SIZE)
-        };
+        let block_addrs: &'static [u8] =
+            unsafe { std::mem::transmute(&data[offset..offset + num_blocks * BLOCK_ADDR_SIZE]) };
         offset += block_addrs.len();
         let common_prefix_len = LittleEndian::read_u16(&data[offset..]) as usize;
         offset += 2;
