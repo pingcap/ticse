@@ -586,14 +586,14 @@ fn build_pessimistic_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     }
 }
 
-fn build_prewrite(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     builder.set_type(rlog::TYPE_PREWRITE);
 
     let mut default_vals = modifies
-        .iter()
+        .iter_mut()
         .filter_map(|m| {
             if let Modify::Put(CF_DEFAULT, k, v) = m {
-                Some((k.to_raw().unwrap(), v.clone()))
+                Some((k.to_raw().unwrap(), mem::take(v)))
             } else {
                 None
             }
@@ -635,24 +635,24 @@ fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     }
 }
 
-fn build_one_pc(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     builder.set_type(rlog::TYPE_ONE_PC);
 
     let deleted_lock = modifies
-        .iter()
+        .iter_mut()
         .filter_map(|m| {
             if let Modify::Delete(CF_LOCK, k) = m {
-                Some(k.clone())
+                Some(mem::replace(k, Key::from_encoded(vec![])))
             } else {
                 None
             }
         })
         .collect::<HashSet<_>>();
     let mut default_vals = modifies
-        .iter()
+        .iter_mut()
         .filter_map(|m| {
             if let Modify::Put(CF_DEFAULT, k, v) = m {
-                Some((k.to_raw().unwrap(), v.clone()))
+                Some((k.to_raw().unwrap(), mem::take(v)))
             } else {
                 None
             }
@@ -696,14 +696,14 @@ fn build_pessimistic_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>
     }
 }
 
-fn build_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     builder.set_type(rlog::TYPE_ROLLBACK);
 
     let deleted_lock = modifies
-        .iter()
+        .iter_mut()
         .filter_map(|m| {
             if let Modify::Delete(CF_LOCK, k) = m {
-                Some(k.clone())
+                Some(mem::replace(k, Key::from_encoded(vec![])))
             } else {
                 None
             }
