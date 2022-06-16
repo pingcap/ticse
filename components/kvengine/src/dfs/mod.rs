@@ -100,7 +100,7 @@ impl LocalFS {
             dir: dir.to_owned(),
             tmp_file_id: AtomicU64::new(0),
             runtime: tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+                .worker_threads(8)
                 .enable_all()
                 .build()
                 .unwrap(),
