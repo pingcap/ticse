@@ -42,12 +42,15 @@ jobs:
           profile: minimal
           components: clippy
       - uses: Swatinem/rust-cache@v1
-      - name: Run tests
-        env:
-          CARGO_INCREMENTAL: "0"
+#      - name: Run tests
+#        env:
+#          CARGO_INCREMENTAL: "0"
+#        working-directory: ./
+#        run: |
+#          make test-cloud-engine
+      - name: Run build
         working-directory: ./
-        run: |
-          make test-cloud-engine
+        run: make build
       - name: Setup TiKV cluster
         working-directory: ./
         run: |
