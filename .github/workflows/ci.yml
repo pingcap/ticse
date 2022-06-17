@@ -49,8 +49,6 @@ jobs:
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
       - name: Run tests
-        env:
-          CARGO_INCREMENTAL: "0"
         working-directory: ./
         run: |
           make test-cloud-engine
