@@ -124,7 +124,8 @@ impl ServerCluster {
         prewrite_req.set_mutations(muts.into());
         prewrite_req.primary_lock = pk;
         prewrite_req.start_version = ts.into_inner();
-        prewrite_req.lock_ttl = prewrite_req.start_version + 1;
+        prewrite_req.lock_ttl = 3000;
+        prewrite_req.min_commit_ts = prewrite_req.start_version + 1;
         let mut prewrite_resp = kv_client.kv_prewrite(&prewrite_req).unwrap();
         retry_req!(
             kv_client.kv_prewrite(&prewrite_req).unwrap(),
