@@ -318,6 +318,13 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "res" => ?res,
         );
+        if self.get_store().is_applying_snapshot() {
+            info!(
+                "{} is applying snapshot, ignore outdated apply result.",
+                self.tag()
+            );
+            return;
+        }
         self.fsm.peer.post_apply(self.ctx, &res);
         self.on_ready_result(&mut res.results);
         if self.fsm.stopped {}
