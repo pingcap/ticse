@@ -1386,6 +1386,13 @@ impl Peer {
     }
 
     pub(crate) fn post_apply(&mut self, ctx: &mut RaftContext, apply_result: &MsgApplyResult) {
+        if self.get_store().is_applying_snapshot() {
+            info!(
+                "{} is applying snapshot, ignore outdated apply result.",
+                self.tag()
+            );
+            return;
+        }
         let apply_state = apply_result.apply_state;
         let applied_index = apply_state.applied_index;
         let applied_index_term = apply_state.applied_index_term;
