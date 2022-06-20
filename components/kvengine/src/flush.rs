@@ -1,11 +1,14 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, time::Instant};
+use std::collections::{HashMap, VecDeque};
 
 use bytes::BytesMut;
 use kvenginepb as pb;
 use slog_global::info;
-use tikv_util::mpsc;
+use tikv_util::{
+    mpsc,
+    time::{monotonic_raw_now, timespec_to_ns},
+};
 
 use crate::{
     table::{memtable, memtable::CFTable, sstable, sstable::L0Builder},
@@ -312,7 +315,7 @@ pub(crate) struct ShardTaskManager {
     term: u64,
     /// task_queue contains the running tasks.
     /// Incoming flush tasks are pushed back to the queue.
-    task_queue: Vec<u64>,
+    task_queue: VecDeque<u64>,
     /// finished contains tasks that successfully flushed, but not yet notified to the meta listener.
     finished: HashMap<u64, kvenginepb::ChangeSet>,
     /// The flush notified the meta listener but not yet committed.
@@ -324,8 +327,7 @@ pub(crate) struct ShardTaskManager {
 
 impl ShardTaskManager {
     fn new() -> Self {
-        let duration = Instant::now().elapsed();
-        let term = duration.as_secs() * 1000 + duration.subsec_millis() as u64;
+        let term = timespec_to_ns(monotonic_raw_now());
         Self {
             term,
             ..Default::default()
@@ -337,13 +339,13 @@ impl ShardTaskManager {
         if new_table_version <= self.last_enqueued_table_version() {
             return false;
         }
-        self.task_queue.push(new_table_version);
+        self.task_queue.push_back(new_table_version);
         true
     }
 
     fn last_enqueued_table_version(&self) -> u64 {
         if !self.task_queue.is_empty() {
-            *self.task_queue.last().unwrap()
+            *self.task_queue.back().unwrap()
         } else if let Some(notified) = self.notified.as_ref() {
             change_set_table_version(notified)
         } else {
@@ -386,9 +388,9 @@ impl ShardTaskManager {
     }
 
     fn take_finished_task_for_notify(&mut self) -> Option<kvenginepb::ChangeSet> {
-        if let Some(table_version) = self.task_queue.first() {
+        if let Some(table_version) = self.task_queue.front() {
             if let Some(cs) = self.finished.remove(table_version) {
-                self.task_queue.drain(..1);
+                self.task_queue.pop_front();
                 self.notified = Some(cs.clone());
                 return Some(cs);
             }

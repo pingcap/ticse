@@ -190,6 +190,7 @@ pub(crate) struct ApplyBatch {
 /// The raft worker receives all the apply tasks of different Regions
 /// located at this store, and it will get the corresponding applier to
 /// handle the apply task to make the code logic more clear.
+#[derive(Default)]
 pub(crate) struct Applier {
     pub(crate) peer: metapb::Peer,
     pub(crate) term: u64,
@@ -221,7 +222,7 @@ pub(crate) struct Applier {
 
     pub(crate) ingest_callback: Option<Callback>,
 
-    pub(crate) scheduled_change_sets: Vec<u64>,
+    pub(crate) scheduled_change_sets: VecDeque<u64>,
 
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
 
@@ -239,20 +240,8 @@ impl Applier {
             peer: reg.peer,
             term: reg.term,
             region: reg.region,
-            stopped: false,
-            pending_remove: false,
-            pending_cmds: Default::default(),
             apply_state: reg.apply_state,
-            lock_cache: Default::default(),
-            snap: None,
-            metrics: ApplyMetrics::default(),
-            pending_split: Default::default(),
-            paused: false,
-            ingest_callback: None,
-            paused_apply_queue: Default::default(),
-            scheduled_change_sets: Default::default(),
-            prepared_change_sets: Default::default(),
-            role: Default::default(),
+            ..Default::default()
         }
     }
 
@@ -275,20 +264,9 @@ impl Applier {
             peer,
             term: RAFT_INIT_LOG_TERM,
             region,
-            stopped: false,
-            pending_remove: false,
-            pending_cmds: Default::default(),
             apply_state,
-            lock_cache: Default::default(),
             snap: Some(snap),
-            metrics: ApplyMetrics::default(),
-            pending_split: Default::default(),
-            paused: false,
-            ingest_callback: None,
-            paused_apply_queue: Default::default(),
-            scheduled_change_sets: Default::default(),
-            prepared_change_sets: Default::default(),
-            role: Default::default(),
+            ..Default::default()
         }
     }
 
@@ -1301,9 +1279,9 @@ impl Applier {
     }
 
     fn take_prepared_change_set(&mut self) -> Option<ChangeSet> {
-        if let Some(sequence) = self.scheduled_change_sets.first() {
+        if let Some(sequence) = self.scheduled_change_sets.front() {
             if let Some(cs) = self.prepared_change_sets.remove(sequence) {
-                self.scheduled_change_sets.drain(..1);
+                self.scheduled_change_sets.pop_front();
                 return Some(cs);
             }
         }
@@ -1364,7 +1342,7 @@ impl Applier {
             self.ingest_callback = self.find_callback(cs.sequence, ctx.exec_log_term, false);
             self.paused = true;
         }
-        self.scheduled_change_sets.push(cs.sequence);
+        self.scheduled_change_sets.push_back(cs.sequence);
         let engine = ctx.engine.clone();
         let router = ctx.router.clone().unwrap();
         let is_leader = self.is_leader();
