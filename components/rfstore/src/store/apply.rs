@@ -220,6 +220,12 @@ pub(crate) struct Applier {
     pub(crate) paused_apply_queue: Vec<MsgApply>,
 
     pub(crate) ingest_callback: Option<Callback>,
+
+    pub(crate) scheduled_change_sets: Vec<u64>,
+
+    pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
+
+    pub(crate) role: raft::StateRole,
 }
 
 impl Applier {
@@ -244,6 +250,9 @@ impl Applier {
             paused: false,
             ingest_callback: None,
             paused_apply_queue: Default::default(),
+            scheduled_change_sets: Default::default(),
+            prepared_change_sets: Default::default(),
+            role: Default::default(),
         }
     }
 
@@ -277,6 +286,9 @@ impl Applier {
             paused: false,
             ingest_callback: None,
             paused_apply_queue: Default::default(),
+            scheduled_change_sets: Default::default(),
+            prepared_change_sets: Default::default(),
+            role: Default::default(),
         }
     }
 
@@ -496,10 +508,6 @@ impl Applier {
             }
             TYPE_ENGINE_META => {
                 let cs = cl.get_change_set().unwrap();
-                if cs.has_ingest_files() {
-                    self.ingest_callback = self.find_callback(log_index, ctx.exec_log_term, false);
-                    self.paused = true;
-                }
                 if !cs.get_property_key().is_empty() {
                     wb.set_property(cs.get_property_key(), cs.get_property_value());
                 }
@@ -1222,8 +1230,13 @@ impl Applier {
     }
 
     fn on_role_changed(&mut self, ctx: &mut ApplyContext, new_role: StateRole) {
+        self.role = new_role;
         ctx.engine
-            .set_shard_active(self.region.get_id(), new_role == StateRole::Leader);
+            .set_shard_active(self.region.get_id(), self.is_leader());
+    }
+
+    fn is_leader(&self) -> bool {
+        self.role == StateRole::Leader
     }
 
     fn handle_apply(&mut self, ctx: &mut ApplyContext, mut apply: MsgApply) {
@@ -1250,26 +1263,51 @@ impl Applier {
     }
 
     fn handle_apply_change_set(&mut self, ctx: &mut ApplyContext, cs: ChangeSet) {
-        let cs_pb = cs.change_set.clone();
-        let is_ingest_files = cs.has_ingest_files();
-        let result = if cs.has_snapshot() {
-            ctx.engine.ingest(cs, false).map(|()| cs_pb)
-        } else {
-            ctx.engine.apply_change_set(cs).map(|()| cs_pb)
-        };
-        let router = ctx.router.as_ref().unwrap();
-        router.send(self.region_id(), PeerMsg::ApplyChangeSetResult(result));
-        if is_ingest_files {
-            if let Some(callback) = self.ingest_callback.take() {
-                let mut resp = RaftCmdResponse::default();
-                resp.mut_header().set_current_term(ctx.exec_log_term);
-                callback.invoke_with_response(resp);
-            }
-            self.paused = false;
-            for apply in std::mem::take(&mut self.paused_apply_queue) {
-                self.handle_apply(ctx, apply);
+        if !self
+            .scheduled_change_sets
+            .iter()
+            .any(|&seq| seq == cs.sequence)
+        {
+            info!(
+                "{} discard outdated change set {:?}",
+                self.tag(),
+                &cs.change_set
+            );
+            return;
+        }
+        self.prepared_change_sets.insert(cs.sequence, cs);
+        while let Some(cs) = self.take_prepared_change_set() {
+            let cs_pb = cs.change_set.clone();
+            let is_ingest_files = cs.has_ingest_files();
+            let result = if cs.has_snapshot() {
+                ctx.engine.ingest(cs, false).map(|()| cs_pb)
+            } else {
+                ctx.engine.apply_change_set(cs).map(|()| cs_pb)
+            };
+            let router = ctx.router.as_ref().unwrap();
+            router.send(self.region_id(), PeerMsg::ApplyChangeSetResult(result));
+            if is_ingest_files {
+                if let Some(callback) = self.ingest_callback.take() {
+                    let mut resp = RaftCmdResponse::default();
+                    resp.mut_header().set_current_term(ctx.exec_log_term);
+                    callback.invoke_with_response(resp);
+                }
+                self.paused = false;
+                for apply in std::mem::take(&mut self.paused_apply_queue) {
+                    self.handle_apply(ctx, apply);
+                }
             }
         }
+    }
+
+    fn take_prepared_change_set(&mut self) -> Option<ChangeSet> {
+        if let Some(sequence) = self.scheduled_change_sets.first() {
+            if let Some(cs) = self.prepared_change_sets.remove(sequence) {
+                self.scheduled_change_sets.drain(..1);
+                return Some(cs);
+            }
+        }
+        None
     }
 
     fn clear_all_commands_as_stale(&mut self) {
@@ -1321,6 +1359,22 @@ impl Applier {
         }
     }
 
+    fn handle_prepare_change_set(&mut self, ctx: &mut ApplyContext, cs: kvenginepb::ChangeSet) {
+        if cs.has_ingest_files() {
+            self.ingest_callback = self.find_callback(cs.sequence, ctx.exec_log_term, false);
+            self.paused = true;
+        }
+        self.scheduled_change_sets.push(cs.sequence);
+        let engine = ctx.engine.clone();
+        let router = ctx.router.clone().unwrap();
+        let is_leader = self.is_leader();
+        std::thread::spawn(move || {
+            let id = cs.shard_id;
+            let res = engine.prepare_change_set(cs, !is_leader);
+            router.send(id, PeerMsg::PrepareChangeSetResult(res));
+        });
+    }
+
     pub(crate) fn handle_msg(&mut self, ctx: &mut ApplyContext, msg: ApplyMsg) {
         match msg {
             ApplyMsg::Apply(apply) => {
@@ -1334,6 +1388,9 @@ impl Applier {
             }
             ApplyMsg::PendingSplit(pending_split) => {
                 self.pending_split = Some(pending_split);
+            }
+            ApplyMsg::PrepareChangeSet(cs) => {
+                self.handle_prepare_change_set(ctx, cs);
             }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
