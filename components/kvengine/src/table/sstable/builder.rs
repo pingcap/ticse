@@ -282,6 +282,7 @@ impl Builder {
 
 pub const FOOTER_SIZE: usize = mem::size_of::<Footer>();
 
+#[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct Footer {
     pub old_data_offset: u32,
