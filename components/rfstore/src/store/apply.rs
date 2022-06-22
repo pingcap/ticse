@@ -1365,12 +1365,12 @@ impl Applier {
     }
 
     fn mut_mem_table_state(&mut self, engine: &Engine) -> &mut MemTableState {
-        if self.mem_table_state.is_none() {
-            let shard = engine.get_shard(self.region_id()).unwrap();
+        let region_id = self.region_id();
+        self.mem_table_state.get_or_insert_with(|| {
+            let shard = engine.get_shard(region_id).unwrap();
             let mem_table_size = shard.get_writable_mem_table_size() as u64;
-            self.mem_table_state = Some(MemTableState::new(mem_table_size))
-        }
-        self.mem_table_state.as_mut().unwrap()
+            MemTableState::new(mem_table_size)
+        })
     }
 
     fn maybe_propose_switch_mem_table(&mut self, ctx: &mut ApplyContext, now: Instant) {
@@ -1471,6 +1471,7 @@ impl MemTableState {
                 return false;
             }
             // The proposal maybe failed for some reason, propose again.
+            warn!("propose switch mem-table expired, propose again");
         }
         if self.mem_table_size < MEM_TABLE_SIZE_LOWER_LIMIT {
             let idle_duration = self.get_idle_duration(now);
@@ -1484,11 +1485,9 @@ impl MemTableState {
     }
 
     fn get_idle_duration(&self, now: Instant) -> Duration {
-        if self.last_write_time.is_some() {
-            now.saturating_duration_since(self.last_write_time.unwrap())
-        } else {
-            now.saturating_duration_since(self.init_time)
-        }
+        self.last_write_time
+            .map(|time| now.saturating_duration_since(time))
+            .unwrap_or_else(|| now.saturating_duration_since(self.init_time))
     }
 
     // idle duration applies to small mem-table
@@ -1498,11 +1497,9 @@ impl MemTableState {
     }
 
     fn get_duration_since_last_switch(&self, now: Instant) -> Duration {
-        if self.last_switch_time.is_some() {
-            now.saturating_duration_since(self.last_switch_time.unwrap())
-        } else {
-            now.saturating_duration_since(self.init_time)
-        }
+        self.last_switch_time
+            .map(|time| now.saturating_duration_since(time))
+            .unwrap_or_else(|| now.saturating_duration_since(self.init_time))
     }
 
     fn set_switch_time(&mut self, t: Instant) {
