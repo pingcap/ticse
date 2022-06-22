@@ -302,7 +302,7 @@ impl SSTableCore {
             }
             None => self.read_filter_data_from_file()?,
         };
-        self.decode_filter(data.chunk())
+        self.decode_filter(&data)
     }
 
     fn read_filter_data_from_file(&self) -> Result<Bytes> {
@@ -317,8 +317,8 @@ impl SSTableCore {
         Ok(data)
     }
 
-    fn decode_filter(&self, data: &[u8]) -> Result<BinaryFuse8> {
-        bincode::deserialize::<BinaryFuse8>(data).map_err(|e| Error::Other(e.to_string()))
+    fn decode_filter(&self, data: &Bytes) -> Result<BinaryFuse8> {
+        BinaryFuse8::try_from_bytes(data).map_err(|e| Error::Other(e.to_string()))
     }
 
     pub fn id(&self) -> u64 {
@@ -970,7 +970,7 @@ mod tests {
         let t = SSTable::new(file, new_test_cache()).unwrap();
         let data = t.read_filter_data_from_file().unwrap();
         b.iter(|| {
-            test::black_box(t.decode_filter(data.chunk()).unwrap());
+            test::black_box(t.decode_filter(&data).unwrap());
         });
     }
 }
