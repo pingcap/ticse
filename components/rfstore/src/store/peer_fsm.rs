@@ -37,8 +37,9 @@ use crate::{
         util as _util, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines, ExecResult,
         MsgApplyResult, PdTask, PeerMsg, PersistReady, RaftContext, SignificantMsg, SnapState,
         StoreMsg, Ticker, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_SPLIT_CHECK,
+        PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
-    Error, RaftStoreRouter, Result,
+    DiscardReason, Error, RaftStoreRouter, Result,
 };
 
 /// Limits the maximum number of regions returned by error.
@@ -251,12 +252,16 @@ impl<'a> PeerMsgHandler<'a> {
         if self.ticker.is_on_tick(PEER_TICK_SPLIT_CHECK) {
             self.on_split_region_check_tick();
         }
+        if self.ticker.is_on_tick(PEER_TICK_SWITCH_MEM_TABLE_CHECK) {
+            self.on_switch_mem_table_check_tick();
+        }
     }
 
     fn start(&mut self) {
         self.ticker.schedule(PEER_TICK_RAFT);
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
+        self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
     }
 
     fn on_significant_msg(&mut self, msg: SignificantMsg) {
@@ -749,6 +754,7 @@ impl<'a> PeerMsgHandler<'a> {
             let region_max_size = self.ctx.cfg.region_max_size.0;
             let region_split_size = self.ctx.cfg.region_split_size.0;
             let estimated_size = shard.get_estimated_size();
+            raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM.observe(estimated_size as f64);
             if estimated_size < region_max_size {
                 return;
             }
@@ -776,6 +782,18 @@ impl<'a> PeerMsgHandler<'a> {
             };
             self.ctx.global.pd_scheduler.schedule(task).unwrap();
         }
+    }
+
+    // For idle regions, we need tick to trigger switch mem-table to reduce memory consumption.
+    // Only the applier knows how large the mem-table is and when the mem-table has been switched,
+    // so we don't need to check anything, just send a message.
+    fn on_switch_mem_table_check_tick(&mut self) {
+        self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
+        let region_id = self.region_id();
+        self.ctx
+            .apply_msgs
+            .msgs
+            .push(ApplyMsg::CheckSwitchMemTable { region_id });
     }
 
     fn on_prepare_split_region(
@@ -881,7 +899,7 @@ impl<'a> PeerMsgHandler<'a> {
             ));
         }
         if !self.peer.get_store().initial_flushed {
-            return Err(Error::RegionNotInitialized(self.region_id()));
+            return Err(Error::Transport(DiscardReason::Full));
         }
         Ok(())
     }
@@ -916,6 +934,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_pd_heartbeat_tick(&mut self) {
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
         self.fsm.peer.check_peers();
+        self.update_max_lag_metrics();
 
         if !self.fsm.peer.is_leader() {
             return;
@@ -1044,15 +1063,36 @@ impl<'a> PeerMsgHandler<'a> {
                 res.unwrap_err()
             );
         }
-        let cs = res.unwrap();
-        self.peer.prepared_change_sets.insert(cs.sequence, cs);
-        while let Some(front) = self.peer.scheduled_change_sets.pop_front() {
-            if let Some(cs) = self.peer.prepared_change_sets.remove(&front) {
-                self.ctx.apply_msgs.msgs.push(ApplyMsg::ApplyChangeSet(cs));
-            } else {
-                self.peer.scheduled_change_sets.push_front(front);
-                break;
-            }
+        self.ctx
+            .apply_msgs
+            .msgs
+            .push(ApplyMsg::ApplyChangeSet(res.unwrap()));
+    }
+
+    pub(crate) fn update_max_lag_metrics(&mut self) {
+        if !self.fsm.peer.is_leader() {
+            return;
+        }
+        let last_idx = self.peer.get_store().last_index();
+        let replicated_idx = self
+            .peer
+            .raft_group
+            .raft
+            .prs()
+            .iter()
+            .map(|(_, pr)| pr.matched)
+            .min()
+            .unwrap_or_default();
+        // When an election happened or a new peer is added, replicated_idx can be 0.
+        if replicated_idx > 0 {
+            assert!(
+                last_idx >= replicated_idx,
+                "expect last index {} >= replicated index {}",
+                last_idx,
+                replicated_idx
+            );
+            raftstore::store::metrics::REGION_MAX_LOG_LAG
+                .observe((last_idx - replicated_idx) as f64);
         }
     }
 }
