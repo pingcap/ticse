@@ -68,7 +68,6 @@ impl S3FSCore {
         region: String,
         bucket: String,
     ) -> Self {
-        let credential = rusoto_credential::StaticProvider::new(key_id, secret_key, None, None);
         let http_connector = hyper::client::connect::HttpConnector::new();
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
@@ -83,20 +82,39 @@ impl S3FSCore {
             name: region,
             endpoint: end_point,
         };
-        let mut s3c = rusoto_s3::S3Client::new_with(http_client, credential, region);
+        let mut s3c = if key_id.is_empty() {
+            rusoto_s3::S3Client::new_with(
+                http_client,
+                aws::CredentialsProvider::new().unwrap(),
+                region,
+            )
+        } else {
+            rusoto_s3::S3Client::new_with(
+                http_client,
+                rusoto_credential::StaticProvider::new(key_id, secret_key, None, None),
+                region,
+            )
+        };
         s3c.set_config(S3Config {
             addressing_style: AddressingStyle::Path,
         });
         Self::new_with_s3_client(prefix, bucket, s3c)
     }
 
-    pub fn new_with_s3_client(prefix: String, bucket: String, s3c: rusoto_s3::S3Client) -> Self {
+    pub fn new_with_s3_client(
+        mut prefix: String,
+        bucket: String,
+        s3c: rusoto_s3::S3Client,
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .thread_name("s3")
             .build()
             .unwrap();
+        if prefix.is_empty() {
+            prefix.push_str("default")
+        }
         Self {
             prefix,
             s3c,
