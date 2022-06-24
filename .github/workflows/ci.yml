@@ -53,9 +53,9 @@ jobs:
 #        working-directory: ./
 #        run: |
 #          make test-cloud-engine
-      - name: Run build
-        working-directory: ./
-        run: make build
+#      - name: Run build
+#        working-directory: ./
+#        run: make build
       - name: Setup TiKV cluster
         working-directory: ./
         run: |
@@ -64,20 +64,14 @@ jobs:
           echo -e "[pessimistic-txn]\npipelined = false\n" > tikv.toml
           echo -e "[dfs]\ns3-endpoint = \"local\"\n" >> tikv.toml
           curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | sh
-          $HOME/.tiup/bin/tiup playground v6.1.0 --mode tikv-slim --kv 1 --pd 1 --without-monitor --pd.config pd.toml --kv.config tikv.toml --kv.binpath ./target/debug/tikv-server &
+#          $HOME/.tiup/bin/tiup playground v6.1.0 --mode tikv-slim --kv 1 --pd 1 --without-monitor --pd.config pd.toml --kv.config tikv.toml --kv.binpath ./target/debug/tikv-server &
+          $HOME/.tiup/bin/tiup playground v6.1.0 --mode tikv-slim --kv 1 --pd 1 --without-monitor &
           curl --retry-connrefused --retry 5 --retry-delay 5 http://127.0.0.1:2379
-      - name: Disable THP
-        run: |
-          cat /sys/kernel/mm/transparent_hugepage/enabled
-          cat /sys/kernel/mm/transparent_hugepage/defrag
-          free -m
-          echo never > /sys/kernel/mm/transparent_hugepage/enabled
-          echo never > /sys/kernel/mm/transparent_hugepage/defrag
-          cat /sys/kernel/mm/transparent_hugepage/enabled
-          cat /sys/kernel/mm/transparent_hugepage/defrag
       - name: Run TiDB UT with cloud storage engine
         working-directory: ./
         run: |
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+          cat /sys/kernel/mm/transparent_hugepage/defrag
           free -m
           git clone --depth 1 -b release-6.1 https://github.com/pingcap/tidb.git
           cd ./tidb
@@ -85,7 +79,12 @@ jobs:
           make failpoint-enable
           free -m
           go test ./tests/realtikvtest/statisticstest -v -with-real-tikv -timeout 30m
+          free -m
           go test ./tests/realtikvtest/brietest -v -with-real-tikv -timeout 30m
+          free -m
           go test ./tests/realtikvtest/txntest -v -with-real-tikv -timeout 30m
+          free -m
           go test ./tests/realtikvtest/pessimistictest -v -with-real-tikv -timeout 30m
+          free -m
           go test ./tests/realtikvtest/sessiontest -v -with-real-tikv -timeout 30m
+          free -m
