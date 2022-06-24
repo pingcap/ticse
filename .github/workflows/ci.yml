@@ -42,25 +42,28 @@ jobs:
           profile: minimal
           components: clippy
       - uses: Swatinem/rust-cache@v1
-      - name: Check THP status
-        run: |
-          cat /sys/kernel/mm/transparent_hugepage/enabled
-          cat /sys/kernel/mm/transparent_hugepage/defrag
-          free -m
+#      - name: Run tests
+#        env:
+#          CARGO_INCREMENTAL: "0"
+#        working-directory: ./
+#        run: |
+#          make test-cloud-engine
+      - name: Run build
+        working-directory: ./
+        run: make build
       - name: Setup TiKV cluster
         working-directory: ./
         run: |
-          free -m
-          echo -e "[pessimistic-txn]\npipelined = false\n" > tikv.toml
+          echo -e "[schedule]\nmerge-schedule-limit = 0\n" > pd.toml
+          echo -e "[storage.block-cache]\ncapacity = \"1GB\"\n" > tikv.toml
+          echo -e "[pessimistic-txn]\npipelined = false\n" >> tikv.toml
+          echo -e "[dfs]\ns3-endpoint = \"local\"\n" >> tikv.toml
           curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | sh
-          $HOME/.tiup/bin/tiup playground v6.1.0 --mode tikv-slim --kv 1 --pd 1 --without-monitor --kv.config tikv.toml &
+          $HOME/.tiup/bin/tiup playground v6.1.0 --mode tikv-slim --kv 1 --pd 1 --without-monitor --pd.config pd.toml --kv.config tikv.toml --kv.binpath ./target/debug/tikv-server &
           curl --retry-connrefused --retry 5 --retry-delay 5 http://127.0.0.1:2379
       - name: Run TiDB UT with cloud storage engine
         working-directory: ./
         run: |
-          cat /sys/kernel/mm/transparent_hugepage/enabled
-          cat /sys/kernel/mm/transparent_hugepage/defrag
-          free -m
           git clone --depth 1 -b release-6.1 https://github.com/pingcap/tidb.git
           cd ./tidb
           export log_level=error
