@@ -271,7 +271,7 @@ impl ShardMeta {
     fn apply_ingest_files(&mut self, ingest_files: &pb::IngestFiles) {
         let mut min_level = 4;
         for file in self.files.values() {
-            if min_level < file.level {
+            if min_level > file.level {
                 min_level = file.level;
             }
         }
