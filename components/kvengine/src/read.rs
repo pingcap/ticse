@@ -326,7 +326,6 @@ impl SnapAccessCore {
         if self.data.del_prefixes.cover_prefix(prefix) {
             return false;
         }
-        // TODO(youjiali1995): true or false?
         let mut it = self.new_iterator(0, false, false, Some(u64::MAX), true);
         it.seek(prefix);
         if !it.valid() {

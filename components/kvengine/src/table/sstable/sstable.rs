@@ -63,7 +63,6 @@ impl SSTable {
                 return table::Value::new();
             }
         }
-        // TODO(youjiali1995): fill cache
         let mut it = self.new_iterator(false, true);
         it.seek(key);
         if !it.valid() || key != it.key() {
@@ -220,15 +219,19 @@ impl SSTableCore {
         match &self.cache {
             Some(cache) => {
                 let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
+                if fill_cache {
+                    return cache
+                        .try_get_with(cache_key, || {
+                            crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
+                            self.read_block_from_file(addr, length, buf)
+                        })
+                        .map_err(|err| err.as_ref().clone());
+                }
                 if let Some(block) = cache.get(&cache_key) {
                     return Ok(block);
                 }
                 crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
-                let block = self.read_block_from_file(addr, length, buf)?;
-                if fill_cache {
-                    cache.insert(cache_key, block.clone());
-                }
-                Ok(block)
+                self.read_block_from_file(addr, length, buf)
             }
             None => self.read_block_from_file(addr, length, buf),
         }
