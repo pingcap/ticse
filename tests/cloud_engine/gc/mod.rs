@@ -7,10 +7,12 @@ use kvengine::{new_tmp_filename, table::sstable::new_filename};
 use test_cloud_server::ServerCluster;
 use tikv_util::config::ReadableDuration;
 
+use crate::alloc_node_id;
+
 #[test]
 fn test_local_file_gc() {
     test_util::init_log_for_test();
-    let node_id = 3;
+    let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(100);
         cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(50);
