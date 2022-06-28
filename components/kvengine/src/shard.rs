@@ -161,17 +161,11 @@ impl Shard {
 
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
         let data = self.get_data();
-        let max_cf = data.get_cf(0);
-        let mut max_level = &max_cf.levels[0];
-        let mut max_level_num_tables = 0;
-        for i in 1..max_cf.levels.len() {
-            let level = &max_cf.levels[i];
-            let level_num_tables = level.tables.len();
-            if level_num_tables > max_level_num_tables {
-                max_level = level;
-                max_level_num_tables = level_num_tables;
-            }
-        }
+        let max_level = data
+            .get_cf(0)
+            .levels
+            .iter()
+            .max_by_key(|level| level.tables.len())?;
         if max_level.tables.len() == 0 {
             return None;
         }
