@@ -1348,7 +1348,6 @@ impl Peer {
         ctx.raft_wb
             .set_state(region_id, KV_ENGINE_META_KEY, &shard_meta.marshal());
         if cs.has_initial_flush() || cs.has_snapshot() {
-            self.mut_store().initial_flushed = true;
             if let Some(parent_id) = opt_parent_id {
                 ctx.global
                     .engines

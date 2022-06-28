@@ -1015,6 +1015,9 @@ impl<'a> PeerMsgHandler<'a> {
         if change.has_snapshot() {
             self.peer.mut_store().snap_state = SnapState::Relax;
         }
+        if change.has_snapshot() || change.has_initial_flush() {
+            self.peer.mut_store().initial_flushed = true;
+        }
     }
 
     fn on_persisted(&mut self, ready: PersistReady) {
