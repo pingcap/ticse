@@ -762,29 +762,23 @@ impl<'a> PeerMsgHandler<'a> {
             if estimated_size < region_max_size && estimated_entries < region_max_entries {
                 return;
             }
-            info!(
-                "region {} split,  estimated size {}, estimated entries {}, max_size {}",
-                self.peer.tag(),
-                estimated_size,
-                estimated_entries,
-                region_max_size,
-            );
-            let raw_keys = shard.get_suggest_split_keys();
-            let encoded_split_keys = raw_keys
-                .iter()
-                .map(|k| {
-                    let key = Key::from_raw(k);
-                    key.as_encoded().to_vec()
-                })
-                .collect();
-            let task = PdTask::AskBatchSplit {
-                region: self.region().clone(),
-                split_keys: encoded_split_keys,
-                peer: self.peer.peer.clone(),
-                right_derive: true,
-                callback: Callback::None,
-            };
-            self.ctx.global.pd_scheduler.schedule(task).unwrap();
+            if let Some(k) = shard.get_suggest_split_key() {
+                info!(
+                    "region {} split, estimated size {}, estimated entries {}, max_size {}",
+                    self.peer.tag(),
+                    estimated_size,
+                    estimated_entries,
+                    region_max_size,
+                );
+                let task = PdTask::AskBatchSplit {
+                    region: self.region().clone(),
+                    split_keys: vec![Key::from_raw(&k).as_encoded().to_vec()],
+                    peer: self.peer.peer.clone(),
+                    right_derive: true,
+                    callback: Callback::None,
+                };
+                self.ctx.global.pd_scheduler.schedule(task).unwrap();
+            }
         }
     }
 

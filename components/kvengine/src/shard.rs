@@ -159,38 +159,27 @@ impl Shard {
         self.set_data(new_data);
     }
 
-    pub fn get_suggest_split_keys(&self) -> Vec<Bytes> {
-        let estimated_size = load_u64(&self.estimated_size);
-        let target_size = estimated_size * 2 / 3;
-        let mut keys = Vec::new();
+    pub fn get_suggest_split_key(&self) -> Option<Bytes> {
         let data = self.get_data();
         let max_cf = data.get_cf(0);
         let mut max_level = &max_cf.levels[0];
-        let mut max_level_total_size = 0;
+        let mut max_level_num_tables = 0;
         for i in 1..max_cf.levels.len() {
             let level = &max_cf.levels[i];
-            let level_total_size = data.get_level_total_size(level);
-            if level_total_size > max_level_total_size {
+            let level_num_tables = level.tables.len();
+            if level_num_tables > max_level_num_tables {
                 max_level = level;
-                max_level_total_size = level_total_size;
+                max_level_num_tables = level_num_tables;
             }
         }
-        let level_target_size =
-            ((target_size as f64) * (max_level_total_size as f64) / (estimated_size as f64)) as u64;
-        let mut current_size = 0;
-        for i in 0..max_level.tables.len() {
-            let tbl = &max_level.tables[i];
-            if data.is_over_bound_table(max_level, i, tbl) {
-                current_size += tbl.size() / 2;
-            } else {
-                current_size += tbl.size()
-            }
-            if i != 0 && current_size > level_target_size {
-                keys.push(Bytes::copy_from_slice(tbl.smallest()));
-                current_size = 0
-            }
+        if max_level.tables.len() == 0 {
+            return None;
         }
-        keys
+        if max_level.tables.len() == 1 {
+            return max_level.tables[0].get_suggest_split_key();
+        }
+        let tbl_idx = max_level.tables.len() * 2 / 3;
+        Some(Bytes::copy_from_slice(max_level.tables[tbl_idx].smallest()))
     }
 
     pub fn overlap_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
