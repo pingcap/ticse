@@ -27,13 +27,18 @@ fn test_local_file_gc() {
     fs::write(&new_tmp_file_path, "def").unwrap();
     cluster.put_kv(0..1000, gen_key, gen_val);
     cluster.split(&gen_key(500));
-    std::thread::sleep(Duration::from_secs(2));
     let shard_ids = kv.get_all_shard_id_vers();
     assert_eq!(shard_ids.len(), 2);
     let mut all_files = HashSet::default();
-    for shard_id in shard_ids {
-        let snap = kv.get_snap_access(shard_id.id).unwrap();
-        all_files.extend(snap.get_all_files());
+    for _ in 0..10 {
+        for shard_id in shard_ids {
+            let snap = kv.get_snap_access(shard_id.id).unwrap();
+            all_files.extend(snap.get_all_files());
+        }
+        if !all_files.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
     assert!(!all_files.is_empty());
     for &file_id in &all_files {
