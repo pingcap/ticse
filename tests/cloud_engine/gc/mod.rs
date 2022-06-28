@@ -31,7 +31,7 @@ fn test_local_file_gc() {
     assert_eq!(shard_ids.len(), 2);
     let mut all_files = HashSet::default();
     for _ in 0..10 {
-        for shard_id in shard_ids {
+        for shard_id in &shard_ids {
             let snap = kv.get_snap_access(shard_id.id).unwrap();
             all_files.extend(snap.get_all_files());
         }
