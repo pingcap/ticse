@@ -209,6 +209,7 @@ pub struct PeerStat {
     pub written_bytes: u64,
     pub written_keys: u64,
     pub approximate_size: u64,
+    pub approximate_keys: u64,
     pub written_query_stats: QueryStats,
 }
 
@@ -1102,7 +1103,7 @@ impl Peer {
             written_keys: self.peer_stat.written_keys,
             written_query_stats: self.peer_stat.written_query_stats.clone(),
             approximate_size: self.peer_stat.approximate_size,
-            approximate_keys: self.peer_stat.approximate_size / 256, // TODO: use real key number.
+            approximate_keys: self.peer_stat.approximate_keys,
             replication_status: None,
         });
         if let Err(e) = ctx.global.pd_scheduler.schedule(task) {
@@ -1318,6 +1319,7 @@ impl Peer {
         ctx.global.engines.kv.meta_committed(&cs);
         let region_id = self.region_id;
         let tag = self.tag();
+        let opt_parent_id = self.mut_store().parent_id();
         let shard_meta = self.mut_store().mut_engine_meta();
         let mut rejected = false;
         if shard_meta.ver != cs.get_shard_ver() {
@@ -1346,6 +1348,14 @@ impl Peer {
         );
         ctx.raft_wb
             .set_state(region_id, KV_ENGINE_META_KEY, &shard_meta.marshal());
+        if cs.has_initial_flush() || cs.has_snapshot() {
+            if let Some(parent_id) = opt_parent_id {
+                ctx.global
+                    .engines
+                    .raft
+                    .remove_dependent(parent_id, self.region_id);
+            }
+        }
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet(cs))
     }
 
