@@ -117,7 +117,9 @@ impl GcRunner {
                 self.importer.delete(sst_meta)?;
                 info!(
                     "gc runner delete sst uuid {:?} file {:?} timeout {:?}",
-                    sst_meta.uuid, path, self.timeout
+                    sst_meta.get_uuid(),
+                    path,
+                    self.timeout
                 );
             }
         }
