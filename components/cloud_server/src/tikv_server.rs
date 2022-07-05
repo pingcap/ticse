@@ -799,6 +799,10 @@ impl TiKVServer {
     pub fn get_sst_importer(&self) -> Arc<SstImporter> {
         self.servers.as_ref().unwrap().importer.clone()
     }
+
+    pub fn get_raft_router(&self) -> RaftRouter {
+        self.router.clone()
+    }
 }
 
 impl TiKVServer {

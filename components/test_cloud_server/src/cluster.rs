@@ -7,9 +7,11 @@ use futures::executor::block_on;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use kvproto::{
     kvrpcpb::{CommitRequest, Context, Mutation, Op, PrewriteRequest, SplitRegionRequest},
+    raft_cmdpb::RaftCmdRequest,
     tikvpb::TikvClient,
 };
 use pd_client::PdClient;
+use rfstore::{store::Callback, RaftStoreRouter};
 use security::SecurityManager;
 use tempfile::TempDir;
 use test_raftstore::TestPdClient;
@@ -110,6 +112,11 @@ impl ServerCluster {
             server.stop();
         }
     }
+    pub fn stop_node(&mut self, node_id: u16) {
+        if let Some(node) = self.servers.remove(&node_id) {
+            node.stop();
+        }
+    }
 
     pub fn get_ts(&self) -> TimeStamp {
         block_on(self.pd_client.get_tso()).unwrap()
@@ -198,6 +205,11 @@ impl ServerCluster {
         server.get_kv_engine()
     }
 
+    pub fn get_rfengine(&self, node_id: u16) -> rfengine::RfEngine {
+        let server = self.servers.get(&node_id).unwrap();
+        server.get_raft_engine()
+    }
+
     pub fn get_snap(&self, node_id: u16, key: &[u8]) -> kvengine::SnapAccess {
         let engine = self.get_kvengine(node_id);
         let ctx = self.new_rpc_context(key);
@@ -222,6 +234,11 @@ impl ServerCluster {
     pub fn get_region_id(&self, key: &[u8]) -> u64 {
         let ctx = self.new_rpc_context(key);
         ctx.region_id
+    }
+
+    pub fn send_raft_command(&self, node_id: u16, cmd: RaftCmdRequest) {
+        let server = self.servers.get(&node_id).unwrap();
+        server.get_raft_router().send_command(cmd, Callback::None);
     }
 }
 

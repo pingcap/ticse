@@ -1267,7 +1267,6 @@ impl<'a> StoreMsgHandler<'a> {
         self.ctx
             .store_meta
             .set_region(region.clone(), &mut peer_fsm.peer, reason);
-        write_peer_state(&mut self.ctx.raft_wb, &region);
         for peer in region.take_peers().into_iter() {
             if peer_fsm.peer.peer_id() == peer.get_id() {
                 peer_fsm.peer.peer = peer.clone();
