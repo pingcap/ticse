@@ -484,8 +484,8 @@ impl PdRunner {
             store_info.capacity
         };
         stats.set_capacity(capacity);
-
-        let used_size = store_info.kv_engine.get_engine_used_size().expect("cf");
+        let used_size = store_info.kv_engine.get_engine_used_size().expect("cf")
+            + store_info.rf_engine.get_engine_stats().disk_size;
         stats.set_used_size(used_size);
 
         let mut available = capacity.checked_sub(used_size).unwrap_or_default();
