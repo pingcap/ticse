@@ -2,7 +2,6 @@
 
 use std::{
     cmp,
-    collections::VecDeque,
     ops::{Deref, DerefMut},
     sync::{atomic::AtomicU64, Arc},
     u64,
@@ -35,11 +34,10 @@ use crate::{
         msg::Callback,
         notify_req_region_removed,
         peer::Peer,
-        peer_storage::write_peer_state,
-        util as _util, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines, ExecResult,
-        MsgApplyResult, PdTask, PeerMsg, PersistReady, RaftContext, SignificantMsg, SnapState,
-        StoreMsg, Ticker, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
-        PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
+        util as _util, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines, MsgApplyResult,
+        PdTask, PeerMsg, PersistReady, RaftContext, SignificantMsg, SnapState, StoreMsg, Ticker,
+        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
+        PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
     DiscardReason, Error, RaftStoreRouter, Result,
 };
@@ -321,15 +319,31 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_apply_result(&mut self, mut res: MsgApplyResult) {
+    fn on_apply_result(&mut self, res: MsgApplyResult) {
         fail_point!("on_apply_res", |_| {});
+        if !self.fsm.peer.pending_apply_results.is_empty() {
+            // Apply results should be handled in order but there is a pending one, so
+            // delay to handle it.
+            self.fsm.peer.pending_apply_results.push(res);
+            return;
+        }
+        if !res.results.is_empty() {
+            self.fsm.peer.pending_apply_results.push(res);
+            // Some metadata change need to be handled by store FSM, so send the result to it
+            // and store FSM will handle all pending results of the peer.
+            self.ctx
+                .global
+                .router
+                .send_store(StoreMsg::ApplyResult(self.region_id()));
+            return;
+        }
         debug!(
             "async apply finish";
             "region_id" => self.region_id(),
             "peer_id" => self.fsm.peer_id(),
             "res" => ?res,
         );
-        self.on_ready_result(&mut res.results);
+        // TODO(x) update metrics.
         self.fsm.peer.post_apply(self.ctx, &res);
         if self.fsm.stopped {}
     }
@@ -556,36 +570,6 @@ impl<'a> PeerMsgHandler<'a> {
     fn destroy_regions_for_snapshot(&mut self, regions_to_destroy: Vec<(u64, bool)>) {
         if regions_to_destroy.is_empty() {}
         // TODO(x)
-    }
-
-    fn on_ready_result(&mut self, exec_results: &mut VecDeque<ExecResult>) {
-        // handle executing committed log results
-        while let Some(result) = exec_results.pop_front() {
-            match result {
-                ExecResult::ChangePeer(cp) => {
-                    if cp.index != raft::INVALID_INDEX {
-                        write_peer_state(&mut self.ctx.raft_wb, &cp.region);
-                        self.ctx.global.router.send_store(StoreMsg::ChangePeer(cp));
-                    }
-                }
-                ExecResult::SplitRegion { regions } => {
-                    self.ctx
-                        .global
-                        .router
-                        .send_store(StoreMsg::SplitRegion(regions));
-                }
-                ExecResult::DeleteRange { .. } => {
-                    // TODO: clean user properties?
-                }
-                ExecResult::UnsafeDestroy => {
-                    self.ctx
-                        .global
-                        .router
-                        .send_store(StoreMsg::DestroyPeer(self.region_id()));
-                }
-            }
-        }
-        // TODO(x) update metrics.
     }
 
     fn pre_propose_raft_command(

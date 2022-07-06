@@ -408,6 +408,8 @@ pub(crate) struct Peer {
     pub(crate) proposals: ProposalQueue,
     pending_reads: ReadIndexQueue,
 
+    pub(crate) pending_apply_results: Vec<MsgApplyResult>,
+
     // Index of last scheduled committed raft log.
     pub(crate) last_applying_idx: u64,
     // The index of the latest urgent proposal index.
@@ -501,6 +503,7 @@ impl Peer {
             raft_group,
             proposals: ProposalQueue::default(),
             pending_reads: Default::default(),
+            pending_apply_results: Default::default(),
             peer_cache: RefCell::new(HashMap::default()),
             peer_heartbeats: HashMap::default(),
             peers_start_pending_time: vec![],
