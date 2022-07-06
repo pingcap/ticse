@@ -240,6 +240,17 @@ impl ServerCluster {
         let server = self.servers.get(&node_id).unwrap();
         server.get_raft_router().send_command(cmd, Callback::None);
     }
+
+    pub fn wait_region_replicated(&self, key: &[u8], replica_cnt: usize) {
+        for _ in 0..10 {
+            let region_info = self.pd_client.get_region_info(key).unwrap();
+            if region_info.region.get_peers().len() >= replica_cnt {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        panic!("region is not replicated");
+    }
 }
 
 pub fn new_test_config(base_dir: &Path, node_id: u16) -> TiKvConfig {
