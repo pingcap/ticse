@@ -37,10 +37,9 @@ pub trait DFS: Sync + Send {
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
 }
 
-#[derive(Clone)]
 pub struct InMemFS {
-    files: Arc<dashmap::DashMap<u64, Bytes>>,
-    runtime: Arc<tokio::runtime::Runtime>,
+    files: dashmap::DashMap<u64, Bytes>,
+    runtime: tokio::runtime::Runtime,
 }
 
 impl Default for InMemFS {
@@ -51,19 +50,14 @@ impl Default for InMemFS {
 
 impl InMemFS {
     pub fn new() -> Self {
-        lazy_static! {
-            static ref FS: InMemFS = InMemFS {
-                files: Arc::default(),
-                runtime: Arc::new(
-                    tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(1)
-                        .enable_all()
-                        .build()
-                        .unwrap()
-                ),
-            };
+        Self {
+            files: Default::default(),
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
         }
-        FS.clone()
     }
 }
 

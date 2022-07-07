@@ -58,14 +58,21 @@ impl ServerCluster {
         let security_mgr = Arc::new(SecurityManager::new(&Default::default()).unwrap());
         let env = Arc::new(EnvBuilder::new().cq_count(2).build());
         let pd_client = Arc::new(TestPdClient::new(1, false));
+        // Always shares the same in-memory DFS for test cluster.
+        let dfs = Arc::new(kvengine::dfs::InMemFS::new());
         tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
         let mut servers = HashMap::new();
         let mut channels = HashMap::new();
         for node_id in nodes {
             let mut config = new_test_config(tmp_dir.path(), node_id);
             update_conf(node_id, &mut config);
-            let mut server =
-                TiKVServer::setup(config, security_mgr.clone(), env.clone(), pd_client.clone());
+            let mut server = TiKVServer::setup(
+                config,
+                security_mgr.clone(),
+                env.clone(),
+                pd_client.clone(),
+                dfs.clone(),
+            );
             server.run();
             let store_id = server.get_store_id();
             let addr = node_addr(node_id);
