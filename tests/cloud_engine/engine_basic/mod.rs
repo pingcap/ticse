@@ -69,6 +69,7 @@ fn test_remove_peer() {
     test_util::init_log_for_test();
     let node_ids = vec![alloc_node_id(), alloc_node_id(), alloc_node_id()];
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
+    cluster.wait_region_replicated(&[], 3);
     cluster.split(&i_to_key(5));
     // Wait for region heartbeat to update region epoch in PD.
     sleep();
