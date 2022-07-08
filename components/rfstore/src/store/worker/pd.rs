@@ -10,7 +10,7 @@ use std::{
 };
 
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::MiscExt;
+use engine_traits::{CFNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, FutureExt};
@@ -540,6 +540,17 @@ impl PdRunner {
         STORE_SIZE_GAUGE_VEC
             .with_label_values(&["used"])
             .set(used_size as i64);
+        let kv_all_shard_stats = store_info.kv_engine.get_all_shard_stats();
+        let kv_engine_stats = kvengine::Engine::get_engine_stats(kv_all_shard_stats);
+        for cf in 0..kv_engine_stats.cf_total_sizes.len() {
+            STORE_ENGINE_SIZE_GAUGE_VEC
+                .with_label_values(&["kv", store_info.kv_engine.cf_names()[cf]])
+                .set(kv_engine_stats.cf_total_sizes[cf] as i64);
+        }
+        let rf_engine_stats = store_info.rf_engine.get_engine_stats();
+        STORE_ENGINE_SIZE_GAUGE_VEC
+            .with_label_values(&["raft", "raft"])
+            .set(rf_engine_stats.disk_size as i64);
 
         // TODO(x): set slow score
 
