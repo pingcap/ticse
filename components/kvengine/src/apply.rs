@@ -97,7 +97,7 @@ impl EngineCore {
         } else if cs.has_ingest_files() {
             self.apply_ingest_files(&shard, &cs)?;
         }
-        shard.refresh_states();
+        self.refresh_shard_states(&shard);
         Ok(())
     }
 
