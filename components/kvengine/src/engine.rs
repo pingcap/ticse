@@ -482,7 +482,7 @@ impl EngineCore {
 
     pub(crate) fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
-        if shard.can_compact() && shard.get_compaction_priority().is_some() {
+        if shard.ready_to_compact() {
             self.compact_tx
                 .send(CompactMsg::Compact(IDVer::new(shard.id, shard.ver)))
                 .unwrap();

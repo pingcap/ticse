@@ -307,7 +307,7 @@ impl Engine {
         &self,
         shard: &Shard,
     ) -> Option<(CompactionRequest, Option<CompactDef>)> {
-        if !shard.can_compact() {
+        if !shard.ready_to_compact() {
             info!("avoid shard {}:{} compaction", shard.id, shard.ver);
             return None;
         }
@@ -999,13 +999,19 @@ fn local_compact(dfs: Arc<dyn dfs::DFS>, req: CompactionRequest) -> Result<pb::C
 }
 
 pub(crate) enum CompactMsg {
+    /// The shard is ready to be compacted.
     Compact(IDVer),
 
+    /// Compaction finished.
     Finish {
         task_id: u64,
         id_ver: IDVer,
         result: Option<Result<pb::Compaction>>,
     },
+
+    /// The compaction change set is applied to the engine, so the shard is ready
+    /// for next compaction.
+    Applied(IDVer),
 
     /// Clear message is sent when a shard changed its version or set to inactive.
     /// Then all the previous tasks will be discarded.
@@ -1018,12 +1024,14 @@ pub(crate) struct CompactRunner {
     rx: mpsc::Receiver<CompactMsg>,
     /// task_id is the identity of each compaction job.
     task_id: u64,
-    /// When a Shard is set to inactive, all the compaction jobs of this shard should be discarded, then when
+    /// When a shard is set to inactive, all the compaction jobs of this shard should be discarded, then when
     /// it is set to active again, old result may arrive and conflict with the new tasks.
     /// So we use task_id to detect and discard obsolete tasks.
-    shard_runnings: HashMap<IDVer, u64 /* task_id */>,
-    /// pending_shards contains shards that want to do compaction but the job queue is full now.
-    pending_shards: HashSet<IDVer>,
+    running: HashMap<IDVer, u64 /* task_id */>,
+    /// Compaction of the shard is complete, but is not yet applied.
+    pending_applied: HashSet<IDVer>,
+    /// `pending` contains shards that want to do compaction but the job queue is full now.
+    pending: HashSet<IDVer>,
 }
 
 impl CompactRunner {
@@ -1032,8 +1040,9 @@ impl CompactRunner {
             engine,
             rx,
             task_id: 0,
-            shard_runnings: Default::default(),
-            pending_shards: Default::default(),
+            running: Default::default(),
+            pending_applied: Default::default(),
+            pending: Default::default(),
         }
     }
 
@@ -1048,20 +1057,25 @@ impl CompactRunner {
                     result,
                 } => self.compaction_finished(id_ver, task_id, result),
 
+                CompactMsg::Applied(id_ver) => self.compaction_applied(id_ver),
+
                 CompactMsg::Clear(id_ver) => self.clear(id_ver),
             }
         }
     }
 
     fn compact(&mut self, id_ver: IDVer) {
-        if self.is_full() || self.shard_runnings.contains_key(&id_ver) {
-            self.pending_shards.insert(id_ver);
+        // The shard is compacting, and following compaction will be trigger after apply.
+        if self.is_compacting(id_ver) {
             return;
         }
-        self.pending_shards.remove(&id_ver);
+        if self.is_full() {
+            self.pending.insert(id_ver);
+            return;
+        }
         self.task_id += 1;
         let task_id = self.task_id;
-        self.shard_runnings.insert(id_ver, task_id);
+        self.running.insert(id_ver, task_id);
         let engine = self.engine.clone();
         std::thread::spawn(move || {
             let result = engine.compact(id_ver);
@@ -1083,7 +1097,7 @@ impl CompactRunner {
         result: Option<Result<pb::Compaction>>,
     ) {
         if self
-            .shard_runnings
+            .running
             .get(&id_ver)
             .map(|id| *id != task_id)
             .unwrap_or(true)
@@ -1094,38 +1108,53 @@ impl CompactRunner {
             );
             return;
         }
-        self.shard_runnings.remove(&id_ver);
+        self.running.remove(&id_ver);
         match result {
             Some(Ok(resp)) => {
                 self.engine.handle_compact_response(resp, id_ver);
+                self.pending_applied.insert(id_ver);
                 self.schedule_pending_compaction();
             }
             Some(Err(e)) => {
                 error!("shard {} compaction failed {}, retrying", id_ver, e);
                 self.compact(id_ver);
             }
-            None => self.schedule_pending_compaction(),
-        }
-    }
-
-    fn clear(&mut self, id_ver: IDVer) {
-        self.pending_shards.remove(&id_ver);
-        if let Some(_) = self.shard_runnings.remove(&id_ver) {
-            self.schedule_pending_compaction();
-        }
-    }
-
-    fn schedule_pending_compaction(&mut self) {
-        while let Some(id_ver) = self.pick_highest_pri_pending_shard() {
-            self.compact(id_ver);
-            if self.is_full() {
-                break;
+            None => {
+                self.schedule_pending_compaction();
             }
         }
     }
 
+    fn compaction_applied(&mut self, id_ver: IDVer) {
+        // It's possible the shard is not being pending applied, because it may apply a compaction
+        // from the former leader, so we use both `running` and `pending_applied` to detect whether
+        // it's compacting. It can avoid spawning more compaction jobs, e.g., a new leader spawns
+        // one but not yet finished, and it applies the compaction from the former leader, then the
+        // new leader spawns another one. However, it's possible the new compaction is finished and
+        // not yet applied, it can result in duplicated compaction but no exceeding compaction
+        // jobs.
+        self.pending_applied.remove(&id_ver);
+        self.schedule_pending_compaction();
+    }
+
+    fn clear(&mut self, id_ver: IDVer) {
+        self.running.remove(&id_ver);
+        self.pending_applied.remove(&id_ver);
+        self.pending.remove(&id_ver);
+        self.schedule_pending_compaction()
+    }
+
+    fn schedule_pending_compaction(&mut self) {
+        while let Some(id_ver) = self.pick_highest_pri_pending_shard() {
+            if self.is_full() {
+                break;
+            }
+            self.compact(id_ver);
+        }
+    }
+
     fn pick_highest_pri_pending_shard(&self) -> Option<IDVer> {
-        self.pending_shards
+        self.pending
             .iter()
             .max_by_key(|&&id_ver| {
                 self.engine
@@ -1137,6 +1166,10 @@ impl CompactRunner {
     }
 
     fn is_full(&self) -> bool {
-        self.shard_runnings.len() >= self.engine.opts.num_compactors
+        self.running.len() >= self.engine.opts.num_compactors
+    }
+
+    fn is_compacting(&self, id_ver: IDVer) -> bool {
+        self.running.contains_key(&id_ver) || self.pending_applied.contains(&id_ver)
     }
 }
