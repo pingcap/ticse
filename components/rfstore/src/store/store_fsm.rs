@@ -260,7 +260,9 @@ impl RaftBatchSystem {
                 last_region_id = region_id;
                 let mut local_state = RegionLocalState::default();
                 local_state.merge_from_bytes(val).unwrap();
-                regions.push(local_state.get_region().clone());
+                if local_state.state != PeerState::Tombstone {
+                    regions.push(local_state.get_region().clone());
+                }
                 true
             });
         let mut peers = vec![];
