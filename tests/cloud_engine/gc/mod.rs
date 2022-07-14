@@ -7,10 +7,7 @@ use kvengine::{new_tmp_filename, table::sstable::new_filename, ShardStats};
 use kvproto::raft_cmdpb::{RaftCmdRequest, RaftRequestHeader};
 use rfstore::store::rlog::*;
 use test_cloud_server::ServerCluster;
-use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
-    info,
-};
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use crate::alloc_node_id;
 
