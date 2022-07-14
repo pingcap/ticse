@@ -1023,13 +1023,15 @@ pub(crate) struct CompactRunner {
     engine: Engine,
     rx: mpsc::Receiver<CompactMsg>,
     /// task_id is the identity of each compaction job.
-    task_id: u64,
+    ///
     /// When a shard is set to inactive, all the compaction jobs of this shard should be discarded, then when
     /// it is set to active again, old result may arrive and conflict with the new tasks.
     /// So we use task_id to detect and discard obsolete tasks.
+    task_id: u64,
+    /// `running` contains shards' running compaction `task_id`s.
     running: HashMap<IDVer, u64 /* task_id */>,
-    /// Compaction of the shard is complete, but is not yet applied.
-    pending_applied: HashSet<IDVer>,
+    /// `notified` contains shards that have finished a compaction job and been notified to apply it.
+    notified: HashSet<IDVer>,
     /// `pending` contains shards that want to do compaction but the job queue is full now.
     pending: HashSet<IDVer>,
 }
@@ -1041,7 +1043,7 @@ impl CompactRunner {
             rx,
             task_id: 0,
             running: Default::default(),
-            pending_applied: Default::default(),
+            notified: Default::default(),
             pending: Default::default(),
         }
     }
@@ -1112,7 +1114,7 @@ impl CompactRunner {
         match result {
             Some(Ok(resp)) => {
                 self.engine.handle_compact_response(resp, id_ver);
-                self.pending_applied.insert(id_ver);
+                self.notified.insert(id_ver);
                 self.schedule_pending_compaction();
             }
             Some(Err(e)) => {
@@ -1127,19 +1129,19 @@ impl CompactRunner {
 
     fn compaction_applied(&mut self, id_ver: IDVer) {
         // It's possible the shard is not being pending applied, because it may apply a compaction
-        // from the former leader, so we use both `running` and `pending_applied` to detect whether
+        // from the former leader, so we use both `running` and `notified` to detect whether
         // it's compacting. It can avoid spawning more compaction jobs, e.g., a new leader spawns
         // one but not yet finished, and it applies the compaction from the former leader, then the
         // new leader spawns another one. However, it's possible the new compaction is finished and
         // not yet applied, it can result in duplicated compaction but no exceeding compaction
         // jobs.
-        self.pending_applied.remove(&id_ver);
+        self.notified.remove(&id_ver);
         self.schedule_pending_compaction();
     }
 
     fn clear(&mut self, id_ver: IDVer) {
         self.running.remove(&id_ver);
-        self.pending_applied.remove(&id_ver);
+        self.notified.remove(&id_ver);
         self.pending.remove(&id_ver);
         self.schedule_pending_compaction()
     }
@@ -1170,6 +1172,6 @@ impl CompactRunner {
     }
 
     fn is_compacting(&self, id_ver: IDVer) -> bool {
-        self.running.contains_key(&id_ver) || self.pending_applied.contains(&id_ver)
+        self.running.contains_key(&id_ver) || self.notified.contains(&id_ver)
     }
 }
