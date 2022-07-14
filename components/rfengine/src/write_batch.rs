@@ -6,7 +6,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes};
 use raft_proto::eraftpb;
 
-use crate::log_batch::RaftLogOp;
+use crate::{log_batch::RaftLogOp, TRUNCATE_ALL_INDEX};
 
 /// `WriteBatch` contains multiple regions' `RegionBatch`.
 #[derive(Default)]

@@ -1149,6 +1149,9 @@ impl Peer {
         ctx: &mut RaftContext,
         mut store_meta: Option<&mut StoreMeta>,
     ) {
+        if self.pending_remove {
+            return;
+        }
         if self.get_store().is_applying_snapshot() {
             // If we continue to handle all the messages, it may cause too many messages because
             // leader will send all the remaining messages to this follower, which can lead
