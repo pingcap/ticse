@@ -416,8 +416,10 @@ impl RegionData {
         debug_assert_eq!(self.region_id, batch.region_id);
         let mut truncated_blocks = vec![];
         if batch.truncated_idx == TRUNCATE_ALL_INDEX {
-            // Don't update the truncated_idx, only execute the truncate.
+            // Reset truncated_idx when apply truncate all command.
             truncated_blocks = self.raft_logs.truncate(TRUNCATE_ALL_INDEX);
+            self.truncated_idx = 0;
+            self.truncated_term = 0;
         } else {
             if self.truncated_idx < batch.truncated_idx {
                 self.truncated_idx = batch.truncated_idx;
