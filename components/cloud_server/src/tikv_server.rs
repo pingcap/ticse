@@ -23,7 +23,7 @@ use api_version::{ApiV1, KvFormat};
 use concurrency_manager::ConcurrencyManager;
 use encryption_export::{data_key_manager_from_config, DataKeyManager};
 use engine_rocks::{from_rocks_compression_type, raw::DBCompressionType};
-use engine_traits::{CF_DEFAULT, CF_WRITE};
+use engine_traits::{KvEngine, RaftEngine, CF_DEFAULT, CF_WRITE};
 use error_code::ErrorCodeExt;
 use file_system::{
     BytesFetcher, IORateLimitMode, IORateLimiter, MetricsManager as IOMetricsManager,
@@ -110,6 +110,7 @@ pub struct TiKVServer {
     env: Arc<Environment>,
     background_worker: Worker,
     quota_limiter: Arc<QuotaLimiter>,
+    io_rate_limiter: Arc<IORateLimiter>,
 }
 
 struct TiKVEngines {
@@ -204,8 +205,11 @@ impl TiKVServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let config = cfg_controller.get_current();
-
-        let raw_engines = Self::init_raw_engines(pd_client.clone(), &config, dfs);
+        let io_rate_limiter = Arc::new(IORateLimiter::new(IORateLimitMode::WriteOnly, true, true));
+        io_rate_limiter
+            .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+        let raw_engines =
+            Self::init_raw_engines(pd_client.clone(), &config, dfs, io_rate_limiter.clone());
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
@@ -257,6 +261,7 @@ impl TiKVServer {
             env,
             background_worker,
             quota_limiter,
+            io_rate_limiter,
         }
     }
 
@@ -269,10 +274,11 @@ impl TiKVServer {
         self.init_fs();
         self.init_yatp();
         self.init_encryption();
-        // TODO(x) io limiter and metrics flusher
         self.init_engines();
         let server_config = self.init_servers::<ApiV1>();
         self.register_services();
+        let fetcher = self.init_io_utility();
+        self.init_metrics_flusher(fetcher);
         self.run_server(server_config);
         self.run_status_server();
     }
@@ -662,7 +668,7 @@ impl TiKVServer {
             importer.clone(),
             self.concurrency_manager.clone(),
         )
-        .unwrap_or_else(|e| fatal!("failed to start node: {}", e));
+        .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
         initial_metric(&self.config.metric);
 
@@ -744,12 +750,27 @@ impl TiKVServer {
         backup_worker.start(backup_endpoint);
     }
 
-    #[allow(unused)]
+    fn init_io_utility(&mut self) -> BytesFetcher {
+        let stats_collector_enabled = file_system::init_io_stats_collector()
+            .map_err(|e| warn!("failed to init I/O stats collector: {}", e))
+            .is_ok();
+        let fetcher = if stats_collector_enabled {
+            BytesFetcher::FromIOStatsCollector()
+        } else {
+            BytesFetcher::FromRateLimiter(self.io_rate_limiter.statistics().unwrap())
+        };
+        fetcher
+    }
+
     fn init_metrics_flusher(&mut self, fetcher: BytesFetcher) {
         let mut io_metrics = IOMetricsManager::new(fetcher);
+        let kv = self.raw_engines.kv.clone();
+        let raft = self.raw_engines.raft.clone();
         self.background_worker
             .spawn_interval_task(DEFAULT_METRICS_FLUSH_INTERVAL, move || {
                 let now = Instant::now();
+                KvEngine::flush_metrics(&kv, "kv");
+                RaftEngine::flush_metrics(&raft, "raft");
                 io_metrics.flush(now);
             });
     }
@@ -836,6 +857,7 @@ impl TiKVServer {
         pd: Arc<dyn pd_client::PdClient>,
         conf: &TiKvConfig,
         dfs: Arc<dyn DFS>,
+        rate_limiter: Arc<IORateLimiter>,
     ) -> Engines {
         // Create raft engine.
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
@@ -889,8 +911,6 @@ impl TiKVServer {
         let meta_change_listener = Box::new(MetaChangeListener {
             sender: sender.clone(),
         });
-        let rate_limiter = Arc::new(IORateLimiter::new(IORateLimitMode::WriteOnly, true, false));
-        rate_limiter.set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
         let kv_engine = kvengine::Engine::open(
             dfs,
             opts,
