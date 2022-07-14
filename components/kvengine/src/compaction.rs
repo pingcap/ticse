@@ -1136,7 +1136,6 @@ impl CompactRunner {
         // not yet applied, it can result in duplicated compaction but no exceeding compaction
         // jobs.
         self.notified.remove(&id_ver);
-        self.schedule_pending_compaction();
     }
 
     fn clear(&mut self, id_ver: IDVer) {
