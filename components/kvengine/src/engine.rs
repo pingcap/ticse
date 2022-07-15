@@ -488,6 +488,15 @@ impl EngineCore {
                 .unwrap();
         }
     }
+
+    pub fn force_compact_shard(&self, shard_id: u64) {
+        if let Some(shard) = self.get_shard(shard_id) {
+            shard.refresh_compaction_priority(true);
+            self.compact_tx
+                .send(CompactMsg::Compact(IDVer::new(shard.id, shard.ver)))
+                .unwrap();
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]

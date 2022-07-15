@@ -130,7 +130,7 @@ impl Shard {
 
     pub(crate) fn refresh_states(&self) {
         self.refresh_estimated_size_and_entries();
-        self.refresh_compaction_priority();
+        self.refresh_compaction_priority(false);
     }
 
     fn refresh_estimated_size_and_entries(&self) {
@@ -253,7 +253,7 @@ impl Shard {
         self.initial_flushed.load(Acquire)
     }
 
-    fn refresh_compaction_priority(&self) {
+    pub(crate) fn refresh_compaction_priority(&self, force: bool) {
         let mut max_pri = CompactionPriority::default();
         max_pri.shard_id = self.id;
         max_pri.shard_ver = self.ver;
@@ -287,8 +287,10 @@ impl Shard {
             }
         }
         let mut lock = self.compaction_priority.write().unwrap();
-        if max_pri.score <= 1.0 {
+        if !force && max_pri.score <= 1.0 {
             *lock = None
+        // TODO: why it cause test failure?
+        // } else if max_pri.score > 0.0 {
         } else {
             *lock = Some(max_pri);
         }
@@ -772,7 +774,7 @@ pub fn get_splitting_start_end<'a: 'b, 'b>(
 
 #[derive(Clone, Default, Debug)]
 pub struct DeletePrefixes {
-    prefixes: Vec<Vec<u8>>,
+    pub(crate) prefixes: Vec<Vec<u8>>,
 }
 
 impl DeletePrefixes {
@@ -830,6 +832,12 @@ impl DeletePrefixes {
     pub fn cover_prefix(&self, prefix: &[u8]) -> bool {
         self.prefixes.iter().any(|old| prefix.starts_with(old))
     }
+
+    pub fn cover_range(&self, start: &[u8], end: &[u8]) -> bool {
+        self.prefixes
+            .iter()
+            .any(|p| start.starts_with(&p) && end.starts_with(&p))
+    }
 }
 
 #[test]
@@ -862,6 +870,16 @@ fn test_delete_prefix() {
     }
     for prefix in ["1", "11"] {
         assert!(!del_prefix.cover_prefix(prefix.as_bytes()));
+    }
+
+    del_prefix = DeletePrefixes::default();
+    del_prefix = del_prefix.merge("101".as_bytes());
+    del_prefix = del_prefix.merge("102".as_bytes());
+    for (start, end) in [("101", "1011"), ("102", "1022")] {
+        assert!(del_prefix.cover_range(start.as_bytes(), end.as_bytes()));
+    }
+    for (start, end) in [("99", "100"), ("101", "102"), ("102", "103")] {
+        assert!(!del_prefix.cover_range(start.as_bytes(), end.as_bytes()));
     }
 
     del_prefix = DeletePrefixes::default();

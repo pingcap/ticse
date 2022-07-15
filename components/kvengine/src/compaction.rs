@@ -11,7 +11,7 @@ use std::{
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use kvenginepb as pb;
-use protobuf::{Message, RepeatedField};
+use protobuf::Message;
 use slog_global::error;
 use tikv_util::mpsc;
 
@@ -346,7 +346,7 @@ impl Engine {
                 req.file_ids.len(),
                 cd.top_size + cd.bot_size,
             );
-            if req.bottoms.is_empty() && req.cf as usize == WRITE_CF {
+            if req.bottoms.is_empty() && req.cf as usize == WRITE_CF && false {
                 info!(
                     "move down L{} CF{} for {}:{}",
                     req.level, req.cf, id_ver.id, id_ver.ver,
@@ -356,16 +356,26 @@ impl Engine {
                 comp.set_cf(req.cf as i32);
                 comp.set_level(req.level as u32);
                 comp.set_top_deletes(req.tops.clone());
-                let mut tbl_creates = vec![];
-                for top_tbl in &cd.top {
-                    let mut tbl_create = pb::TableCreate::new();
-                    tbl_create.set_id(top_tbl.id());
-                    tbl_create.set_cf(req.cf as i32);
-                    tbl_create.set_level(req.level as u32 + 1);
-                    tbl_create.set_smallest(top_tbl.smallest().to_vec());
-                    tbl_create.set_biggest(top_tbl.biggest().to_vec());
-                    tbl_creates.push(tbl_create);
-                }
+                let shard_data = shard.get_data();
+                let tbl_creates = cd
+                    .top
+                    .into_iter()
+                    .filter_map(|top_tbl| {
+                        (!shard_data
+                            .del_prefixes
+                            .cover_range(top_tbl.smallest(), top_tbl.biggest()))
+                        .then(|| {
+                            let mut tbl_create = pb::TableCreate::new();
+                            tbl_create.set_id(top_tbl.id());
+                            tbl_create.set_cf(req.cf as i32);
+                            tbl_create.set_level(req.level as u32 + 1);
+                            tbl_create.set_smallest(top_tbl.smallest().to_vec());
+                            tbl_create.set_biggest(top_tbl.biggest().to_vec());
+                            tbl_create
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                info!("creates {:?}", tbl_creates);
                 comp.set_table_creates(tbl_creates.into());
                 return Some(Ok(comp));
             }
@@ -475,7 +485,7 @@ impl Engine {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub(crate) struct CompactionPriority {
     pub cf: isize,
     pub level: usize,
@@ -540,15 +550,18 @@ pub(crate) fn compact_l0(
     req: &CompactionRequest,
     fs: Arc<dyn dfs::DFS>,
 ) -> Result<Vec<pb::TableCreate>> {
+    let del_prefixes = DeletePrefixes::unmarshal(&req.del_prefixes);
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
     let l0_files = load_table_files(&req.tops, fs.clone(), opts)?;
-    let mut l0_tbls = in_mem_files_to_l0_tables(&l0_files);
+    let mut l0_tbls = in_mem_files_to_l0_tables(l0_files);
+    l0_tbls.retain(|tbl| !del_prefixes.cover_range(tbl.smallest(), tbl.biggest()));
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     let mut mult_cf_bot_tbls = vec![];
     for cf in 0..NUM_CFS {
         let bot_ids = &req.multi_cf_bottoms[cf];
         let bot_files = load_table_files(bot_ids, fs.clone(), opts)?;
-        let mut bot_tbls = in_mem_files_to_tables(&bot_files);
+        let mut bot_tbls = in_mem_files_to_tables(bot_files);
+        bot_tbls.retain(|tbl| !del_prefixes.cover_range(tbl.smallest(), tbl.biggest()));
         bot_tbls.sort_by(|a, b| a.smallest().cmp(b.smallest()));
         mult_cf_bot_tbls.push(bot_tbls);
     }
@@ -563,7 +576,7 @@ pub(crate) fn compact_l0(
             std::mem::take(&mut mult_cf_bot_tbls[cf]),
             &req.start,
         );
-        let mut helper = CompactL0Helper::new(cf, req);
+        let mut helper = CompactL0Helper::new(cf, req, del_prefixes.clone());
         loop {
             let id = req.file_ids[id_idx];
             let (tbl_create, data) = helper.build_one(&mut iter, id)?;
@@ -574,11 +587,12 @@ pub(crate) fn compact_l0(
             let atx = tx.clone();
 
             fs.get_runtime().spawn(async move {
-                if let Err(err) = afs.create(tbl_create.id, data, opts).await {
-                    atx.send(Err(err)).unwrap();
-                } else {
-                    atx.send(Ok(tbl_create)).unwrap();
-                }
+                atx.send(
+                    afs.create(tbl_create.id, data, opts)
+                        .await
+                        .map(|_| tbl_create),
+                )
+                .unwrap();
             });
             id_idx += 1;
         }
@@ -599,12 +613,12 @@ pub(crate) fn compact_l0(
 }
 
 pub(crate) fn load_table_files(
-    tbl_ids: &Vec<u64>,
+    tbl_ids: &[u64],
     fs: Arc<dyn dfs::DFS>,
     opts: dfs::Options,
 ) -> Result<Vec<InMemFile>> {
     let mut files = vec![];
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(tbl_ids.len());
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u64, Bytes)>>(tbl_ids.len());
     for id in tbl_ids {
         let aid = *id;
         let atx = tx.clone();
@@ -613,16 +627,17 @@ pub(crate) fn load_table_files(
             let res = afs
                 .read_file(aid, opts)
                 .await
+                .map(|data| (aid, data))
                 .map_err(|e| Error::DFSError(e));
             atx.send(res).unwrap();
         });
     }
     let mut errors = vec![];
-    for id in tbl_ids {
+    for _ in tbl_ids {
         match rx.recv().unwrap() {
             Err(err) => errors.push(err),
-            Ok(data) => {
-                let file = InMemFile::new(*id, data);
+            Ok((id, data)) => {
+                let file = InMemFile::new(id, data);
                 files.push(file);
             }
         }
@@ -633,22 +648,18 @@ pub(crate) fn load_table_files(
     Ok(files)
 }
 
-fn in_mem_files_to_l0_tables(files: &Vec<InMemFile>) -> Vec<sstable::L0Table> {
-    let mut tables = vec![];
-    for file in files {
-        let table = sstable::L0Table::new(Arc::new(file.clone()), None).unwrap();
-        tables.push(table);
-    }
-    tables
+fn in_mem_files_to_l0_tables(files: Vec<InMemFile>) -> Vec<sstable::L0Table> {
+    files
+        .into_iter()
+        .map(|f| sstable::L0Table::new(Arc::new(f), None).unwrap())
+        .collect()
 }
 
-fn in_mem_files_to_tables(files: &Vec<InMemFile>) -> Vec<sstable::SSTable> {
-    let mut tables = vec![];
-    for file in files {
-        let table = sstable::SSTable::new(Arc::new(file.clone()), None).unwrap();
-        tables.push(table);
-    }
-    tables
+fn in_mem_files_to_tables(files: Vec<InMemFile>) -> Vec<sstable::SSTable> {
+    files
+        .into_iter()
+        .map(|f| sstable::SSTable::new(Arc::new(f), None).unwrap())
+        .collect()
 }
 
 fn build_compact_l0_iterator(
@@ -681,10 +692,11 @@ struct CompactL0Helper {
     safe_ts: u64,
     max_table_size: usize,
     end: Vec<u8>,
+    del_prefixes: DeletePrefixes,
 }
 
 impl CompactL0Helper {
-    fn new(cf: usize, req: &CompactionRequest) -> Self {
+    fn new(cf: usize, req: &CompactionRequest, del_prefixes: DeletePrefixes) -> Self {
         Self {
             cf,
             builder: sstable::Builder::new(0, req.block_size, req.compression_tp),
@@ -693,6 +705,7 @@ impl CompactL0Helper {
             safe_ts: req.safe_ts,
             max_table_size: req.max_table_size,
             end: req.end.clone(),
+            del_prefixes,
         }
     }
 
@@ -702,18 +715,23 @@ impl CompactL0Helper {
         id: u64,
     ) -> Result<(pb::TableCreate, Bytes)> {
         self.builder.reset(id);
-        self.last_key.truncate(0);
-        self.skip_key.truncate(0);
+        self.last_key.clear();
+        self.skip_key.clear();
 
         while iter.valid() {
-            // See if we need to skip this key.
             let key = iter.key();
+            // Skip keys that unsafe destroyed.
+            if self.del_prefixes.cover_prefix(key) {
+                iter.next_all_version();
+                continue;
+            }
+            // See if we need to skip this key.
             if !self.skip_key.is_empty() {
                 if key == self.skip_key {
                     iter.next_all_version();
                     continue;
                 } else {
-                    self.skip_key.truncate(0);
+                    self.skip_key.clear();
                 }
             }
             if key != self.last_key {
@@ -724,7 +742,7 @@ impl CompactL0Helper {
                 if key >= self.end.as_slice() {
                     break;
                 }
-                self.last_key.truncate(0);
+                self.last_key.clear();
                 self.last_key.extend_from_slice(key);
             }
 
@@ -733,7 +751,7 @@ impl CompactL0Helper {
             let val = iter.value();
             if val.version <= self.safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the rest of the versions.
-                self.skip_key.truncate(0);
+                self.skip_key.clear();
                 self.skip_key.extend_from_slice(key);
                 if !val.is_deleted() {
                     match filter(self.safe_ts, self.cf, val) {
@@ -775,12 +793,15 @@ pub(crate) fn compact_tables(
     fs: Arc<dyn dfs::DFS>,
 ) -> Result<Vec<pb::TableCreate>> {
     info!("compact req tops {:?}, bots {:?}", &req.tops, &req.bottoms);
+    let del_prefixes = DeletePrefixes::unmarshal(&req.del_prefixes);
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
     let top_files = load_table_files(&req.tops, fs.clone(), opts)?;
-    let mut top_tables = in_mem_files_to_tables(&top_files);
+    let mut top_tables = in_mem_files_to_tables(top_files);
+    top_tables.retain(|tbl| !del_prefixes.cover_range(tbl.smallest(), tbl.biggest()));
     top_tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
     let bot_files = load_table_files(&req.bottoms, fs.clone(), opts)?;
-    let mut bot_tables = in_mem_files_to_tables(&bot_files);
+    let mut bot_tables = in_mem_files_to_tables(bot_files);
+    bot_tables.retain(|tbl| !del_prefixes.cover_range(tbl.smallest(), tbl.biggest()));
     bot_tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
     let top_iter = Box::new(ConcatIterator::new_with_tables(top_tables, false, false));
     let bot_iter = Box::new(ConcatIterator::new_with_tables(bot_tables, false, false));
@@ -796,18 +817,23 @@ pub(crate) fn compact_tables(
     while iter.valid() && !reach_end {
         let id = req.file_ids[id_idx];
         builder.reset(id);
-        last_key.truncate(0);
+        last_key.clear();
         while iter.valid() {
             let val = iter.value();
             let key = iter.key();
             let kv_size = val.encoded_size() + key.len();
+            // Skip keys that unsafe destroyed.
+            if del_prefixes.cover_prefix(key) {
+                iter.next_all_version();
+                continue;
+            }
             // See if we need to skip this key.
             if !skip_key.is_empty() {
                 if key == skip_key {
                     iter.next_all_version();
                     continue;
                 } else {
-                    skip_key.truncate(0);
+                    skip_key.clear();
                 }
             }
             if key != last_key {
@@ -818,7 +844,7 @@ pub(crate) fn compact_tables(
                     reach_end = true;
                     break;
                 }
-                last_key.truncate(0);
+                last_key.clear();
                 last_key.extend_from_slice(key);
             }
 
@@ -826,7 +852,7 @@ pub(crate) fn compact_tables(
             // only valid version for a running transaction.
             if req.cf as usize == LOCK_CF || val.version <= req.safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the rest of the versions.
-                skip_key.truncate(0);
+                skip_key.clear();
                 skip_key.extend_from_slice(key);
 
                 if val.is_deleted() {
@@ -872,11 +898,12 @@ pub(crate) fn compact_tables(
         let afs = fs.clone();
         let atx = tx.clone();
         fs.get_runtime().spawn(async move {
-            if let Err(err) = afs.create(tbl_create.id, buf.freeze(), opts).await {
-                atx.send(Err(err)).unwrap();
-            } else {
-                atx.send(Ok(tbl_create)).unwrap();
-            }
+            atx.send(
+                afs.create(tbl_create.id, buf.freeze(), opts)
+                    .await
+                    .map(|_| tbl_create),
+            )
+            .unwrap();
         });
         id_idx += 1;
     }
@@ -975,11 +1002,8 @@ fn local_compact(dfs: Arc<dyn dfs::DFS>, req: CompactionRequest) -> Result<pb::C
     if req.level == 0 {
         info!("start compact L0 for {}:{}", req.shard_id, req.shard_ver);
         let tbls = compact_l0(&req, dfs.clone())?;
-        comp.set_table_creates(RepeatedField::from_vec(tbls));
-        let mut bot_dels = vec![];
-        for cf_bot_dels in &req.multi_cf_bottoms {
-            bot_dels.extend_from_slice(cf_bot_dels.as_slice());
-        }
+        comp.set_table_creates(tbls.into());
+        let bot_dels = req.multi_cf_bottoms.into_iter().flatten().collect();
         comp.set_bottom_deletes(bot_dels);
         info!("finish compact L0 for {}:{}", req.shard_id, req.shard_ver);
         return Ok(comp);
@@ -989,8 +1013,8 @@ fn local_compact(dfs: Arc<dyn dfs::DFS>, req: CompactionRequest) -> Result<pb::C
         req.level, req.cf, req.shard_id, req.shard_ver
     );
     let tbls = compact_tables(&req, dfs.clone())?;
-    comp.set_table_creates(RepeatedField::from_vec(tbls));
-    comp.set_bottom_deletes(req.bottoms.clone());
+    comp.set_table_creates(tbls.into());
+    comp.set_bottom_deletes(req.bottoms);
     info!(
         "finish compact L{} CF{} for {}:{}",
         req.level, req.cf, req.shard_id, req.shard_ver
