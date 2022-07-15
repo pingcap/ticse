@@ -132,6 +132,12 @@ impl ShardMeta {
             self.apply_compaction(cs.get_compaction());
             return;
         }
+        if !cs.get_compactions().is_empty() {
+            for compaction in cs.get_compactions() {
+                self.apply_compaction(compaction);
+            }
+            return;
+        }
         if cs.has_ingest_files() {
             self.apply_ingest_files(cs.get_ingest_files());
             return;
@@ -142,6 +148,34 @@ impl ShardMeta {
             return;
         }
         panic!("unexpected change set {:?}", cs)
+    }
+
+    fn is_duplicated_compaction(&self, comp: &mut pb::Compaction) -> bool {
+        if is_move_down(comp) {
+            if let Some(level) = self.file_level(comp.get_top_deletes()[0]) {
+                if level == comp.level {
+                    return false;
+                }
+            }
+            info!(
+                "{}:{} skip duplicated move_down compaction level:{}",
+                self.id, self.ver, comp.level
+            );
+            return true;
+        }
+        for i in 0..comp.get_top_deletes().len() {
+            let id = comp.get_top_deletes()[i];
+            if self.is_compaction_file_deleted(id, comp) {
+                return true;
+            }
+        }
+        for i in 0..comp.get_bottom_deletes().len() {
+            let id = comp.get_bottom_deletes()[i];
+            if self.is_compaction_file_deleted(id, comp) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn is_duplicated_change_set(&self, cs: &mut pb::ChangeSet) -> bool {
@@ -161,37 +195,17 @@ impl ShardMeta {
         }
         if cs.has_compaction() {
             let comp = cs.mut_compaction();
-            if is_move_down(comp) {
-                if let Some(level) = self.file_level(comp.get_top_deletes()[0]) {
-                    if level == comp.level {
-                        return false;
-                    }
-                }
-                info!(
-                    "{}:{} skip duplicated move_down compaction level:{}",
-                    self.id, self.ver, comp.level
-                );
+            if self.is_duplicated_compaction(comp) {
                 return true;
             }
-            for i in 0..comp.get_top_deletes().len() {
-                let id = comp.get_top_deletes()[i];
-                if self.is_compaction_file_deleted(id, comp) {
-                    info!(
-                        "{}:{} skip duplicated compaction file {} is deleted",
-                        self.id, self.ver, id
-                    );
-                    return true;
-                }
-            }
-            for i in 0..comp.get_bottom_deletes().len() {
-                let id = comp.get_bottom_deletes()[i];
-                if self.is_compaction_file_deleted(id, comp) {
-                    info!(
-                        "{}:{} skip duplicated compaction file {} is deleted",
-                        self.id, self.ver, id
-                    );
-                    return true;
-                }
+        }
+        for comp in cs.mut_compactions().iter_mut() {
+            if self.is_duplicated_compaction(comp) {
+                info!(
+                    "{}:{} skip duplicated compactions {:?}",
+                    self.id, self.ver, cs
+                );
+                return true;
             }
         }
         if cs.has_ingest_files() {

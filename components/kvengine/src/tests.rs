@@ -84,7 +84,7 @@ fn test_engine() {
     let (begin, end) = (0, 10000);
     load_data(begin, end, applier_tx);
     // handle.join().unwrap();
-    check_get(begin, end, &engine, true);
+    check_get(begin, end, &[0, 1, 2], &engine, true);
     check_iterater(begin, end, &engine);
 }
 
@@ -92,7 +92,7 @@ fn test_engine() {
 fn test_compaction_delete_prefix() {
     init_logger();
     let (engine, applier_tx) = new_test_engine();
-    load_data(10, 40, applier_tx.clone());
+    load_data(10, 50, applier_tx.clone());
     let mut wb = WriteBatch::new(1);
     let mut delete_prefixes = DeletePrefixes::default();
     // unsafe destroy key [10, 30).
@@ -103,14 +103,6 @@ fn test_compaction_delete_prefix() {
     wb.set_property(DEL_PREFIXES_KEY, &delete_prefixes.marshal());
     wb.set_switch_mem_table();
     write_data(wb, &applier_tx);
-    for prefix in &delete_prefixes.prefixes {
-        assert!(
-            !engine
-                .get_snap_access(1)
-                .unwrap()
-                .has_data_in_prefix(prefix)
-        );
-    }
     // Waiting for flush all memtables.
     for _ in 0..10 {
         if engine.get_shard(1).unwrap().data_all_persisted() {
@@ -130,11 +122,37 @@ fn test_compaction_delete_prefix() {
         thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(engine.get_shard_stat(1).l0_table_count, 0);
-
     // After compaction, key [10, 30) should be removed.
-    check_get(10, 30, &engine, false);
-    check_get(30, 40, &engine, true);
-    check_iterater(30, 40, &engine);
+    check_get(10, 30, &[0, 1, 2], &engine, false);
+    check_get(30, 50, &[0, 1, 2], &engine, true);
+    check_iterater(30, 50, &engine);
+
+    // unsafe destroy key [30, 40).
+    let mut wb = WriteBatch::new(1);
+    let key = i_to_key(30);
+    wb.set_property(
+        DEL_PREFIXES_KEY,
+        &DeletePrefixes::default()
+            .merge(&key[..key.len() - 1])
+            .marshal(),
+    );
+    write_data(wb, &applier_tx);
+    assert!(!engine.get_snap_access(1).unwrap().has_data_in_prefix(&key));
+    // Waiting for L1 compaction of CF0 and CF1.
+    for _ in 0..10 {
+        engine.force_compact_shard(1);
+        if engine.get_shard_stat(1).cfs[1].levels[1].num_tables != 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(engine.get_shard_stat(1).cfs[1].levels[1].num_tables != 0);
+    // After compaction, key [30, 40) should be removed.
+    //
+    // CF0 has move down optimization, and CF2 doesn't tigger L1 compaction, so only data of CF1 is
+    // removed.
+    check_get(30, 40, &[1], &engine, false);
+    check_get(40, 50, &[0, 1, 2], &engine, true);
 
     // Destroy all keys.
     let mut wb = WriteBatch::new(1);
@@ -149,7 +167,7 @@ fn test_compaction_delete_prefix() {
             .unwrap()
             .has_data_in_prefix(b"key")
     );
-    // Waiting for L1 compaction.
+    // Waiting for destroying range.
     for _ in 0..10 {
         engine.force_compact_shard(1);
         if engine.get_shard_stat(1).entries == 0 {
@@ -157,9 +175,8 @@ fn test_compaction_delete_prefix() {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    info!("{:?}", engine.get_shard_stat(1));
-    // assert_eq!(engine.get_shard_stat(1).entries, 0);
-    check_get(30, 40, &engine, false);
+    assert_eq!(engine.get_shard_stat(1).entries, 0);
+    check_get(10, 50, &[0, 1, 2], &engine, false);
 }
 
 #[derive(Clone)]
@@ -169,7 +186,6 @@ struct TestMetaChangeListener {
 
 impl MetaChangeListener for TestMetaChangeListener {
     fn on_change_set(&self, cs: pb::ChangeSet) {
-        // println!("on meta change listener");
         info!("on meta change listener");
         self.sender.send(cs).unwrap();
     }
@@ -492,16 +508,22 @@ fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) {
     result_rx.recv().unwrap().unwrap();
 }
 
-fn check_get(begin: usize, end: usize, en: &Engine, exsit: bool) {
+fn check_get(begin: usize, end: usize, cfs: &[usize], en: &Engine, exsit: bool) {
     for i in begin..end {
         let key = format!("key{:06}", i);
         let shard = get_shard_for_key(key.as_bytes(), en);
         let snap = SnapAccess::new(&shard);
-        for cf in 0..3 {
+        for &cf in cfs {
             let version = if cf == 1 { 0 } else { 2 };
             let item = snap.get(cf, key.as_bytes(), version);
             if item.is_valid() {
-                assert!(exsit);
+                if !exsit {
+                    let shard_stats = shard.get_stats();
+                    panic!(
+                        "got key {}, shard {}:{}, cf {}, stats {:?}",
+                        key, shard.id, shard.ver, cf, shard_stats,
+                    );
+                }
                 assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
             } else if exsit {
                 let shard_stats = shard.get_stats();

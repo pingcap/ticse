@@ -306,16 +306,11 @@ impl Engine {
     fn build_compact_request(
         &self,
         shard: &Shard,
+        pri: CompactionPriority,
     ) -> Option<(CompactionRequest, Option<CompactDef>)> {
-        if !shard.ready_to_compact() {
-            info!("avoid shard {}:{} compaction", shard.id, shard.ver);
-            return None;
-        }
-        let pri = shard.get_compaction_priority()?;
         if pri.cf == -1 {
             return self.build_compact_l0_request(&shard).map(|req| (req, None));
         }
-
         let data = shard.get_data();
         let scf = data.get_cf(pri.cf as usize);
         let this_level = &scf.levels[pri.level - 1];
@@ -329,9 +324,59 @@ impl Engine {
         Some((self.build_compact_ln_request(&shard, &cd), Some(cd)))
     }
 
-    pub(crate) fn compact(&self, id_ver: IDVer) -> Option<Result<pb::Compaction>> {
+    pub(crate) fn compact(&self, id_ver: IDVer) -> Option<Result<Vec<pb::Compaction>>> {
         let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
-        let (req, cd) = self.build_compact_request(&shard)?;
+        if !shard.ready_to_compact() {
+            info!("avoid shard {}:{} compaction", shard.id, shard.ver);
+            return None;
+        }
+        let pri = shard.get_compaction_priority()?;
+        if pri.destroy_range {
+            store_bool(&shard.compacting, true);
+            info!("start destroy range for {}:{}", shard.id, shard.ver);
+            let mut compactions = vec![];
+            let data = shard.get_data();
+            let tables = data.get_tables_should_be_destroyed(0, 0);
+            if !tables.is_empty() {
+                info!(
+                    "destroy {} L0 tables for {}:{}",
+                    tables.len(),
+                    shard.id,
+                    shard.ver
+                );
+                let mut compaction = pb::Compaction::new();
+                compaction.set_cf(-1);
+                compaction.set_level(0);
+                compaction.set_top_deletes(tables);
+                compactions.push(compaction);
+            }
+            for cf in 0..NUM_CFS {
+                for l in 1..=CF_LEVELS[cf] {
+                    let tables = data.get_tables_should_be_destroyed(cf, l);
+                    if !tables.is_empty() {
+                        info!(
+                            "destroy {} L{} CF{} tables for {}:{}",
+                            tables.len(),
+                            l,
+                            cf,
+                            shard.id,
+                            shard.ver
+                        );
+                        let mut compaction = pb::Compaction::new();
+                        compaction.set_cf(cf as i32);
+                        compaction.set_level(l as u32);
+                        compaction.set_top_deletes(tables);
+                        compactions.push(compaction);
+                    }
+                }
+            }
+            if compactions.is_empty() {
+                return None;
+            }
+            return Some(Ok(compactions));
+        }
+
+        let (req, cd) = self.build_compact_request(&shard, pri)?;
         store_bool(&shard.compacting, true);
         if req.level == 0 {
             info!("start compact L0 for {}:{}", req.shard_id, req.shard_ver);
@@ -346,7 +391,7 @@ impl Engine {
                 req.file_ids.len(),
                 cd.top_size + cd.bot_size,
             );
-            if req.bottoms.is_empty() && req.cf as usize == WRITE_CF && false {
+            if req.bottoms.is_empty() && req.cf as usize == WRITE_CF {
                 info!(
                     "move down L{} CF{} for {}:{}",
                     req.level, req.cf, id_ver.id, id_ver.ver,
@@ -356,31 +401,24 @@ impl Engine {
                 comp.set_cf(req.cf as i32);
                 comp.set_level(req.level as u32);
                 comp.set_top_deletes(req.tops.clone());
-                let shard_data = shard.get_data();
                 let tbl_creates = cd
                     .top
                     .into_iter()
-                    .filter_map(|top_tbl| {
-                        (!shard_data
-                            .del_prefixes
-                            .cover_range(top_tbl.smallest(), top_tbl.biggest()))
-                        .then(|| {
-                            let mut tbl_create = pb::TableCreate::new();
-                            tbl_create.set_id(top_tbl.id());
-                            tbl_create.set_cf(req.cf as i32);
-                            tbl_create.set_level(req.level as u32 + 1);
-                            tbl_create.set_smallest(top_tbl.smallest().to_vec());
-                            tbl_create.set_biggest(top_tbl.biggest().to_vec());
-                            tbl_create
-                        })
+                    .map(|top_tbl| {
+                        let mut tbl_create = pb::TableCreate::new();
+                        tbl_create.set_id(top_tbl.id());
+                        tbl_create.set_cf(req.cf as i32);
+                        tbl_create.set_level(req.level as u32 + 1);
+                        tbl_create.set_smallest(top_tbl.smallest().to_vec());
+                        tbl_create.set_biggest(top_tbl.biggest().to_vec());
+                        tbl_create
                     })
                     .collect::<Vec<_>>();
-                info!("creates {:?}", tbl_creates);
                 comp.set_table_creates(tbl_creates.into());
-                return Some(Ok(comp));
+                return Some(Ok(vec![comp]));
             }
         }
-        Some(self.comp_client.compact(req))
+        Some(self.comp_client.compact(req).map(|res| vec![res]))
     }
 
     pub(crate) fn build_compact_l0_request(&self, shard: &Shard) -> Option<CompactionRequest> {
@@ -478,9 +516,13 @@ impl Engine {
         req
     }
 
-    pub(crate) fn handle_compact_response(&self, comp: pb::Compaction, id_ver: IDVer) {
+    pub(crate) fn handle_compact_response(&self, mut comps: Vec<pb::Compaction>, id_ver: IDVer) {
         let mut cs = new_change_set(id_ver.id, id_ver.ver);
-        cs.set_compaction(comp);
+        if comps.len() == 1 {
+            cs.set_compaction(comps.pop().unwrap());
+        } else {
+            cs.set_compactions(comps.into());
+        }
         self.meta_change_listener.on_change_set(cs);
     }
 }
@@ -492,6 +534,8 @@ pub(crate) struct CompactionPriority {
     pub score: f64,
     pub shard_id: u64,
     pub shard_ver: u64,
+    /// There are SSTs full covered by `DeletePrefixes`, compaction jobs should remove all them.
+    pub destroy_range: bool,
 }
 
 impl Ord for CompactionPriority {
@@ -1030,7 +1074,7 @@ pub(crate) enum CompactMsg {
     Finish {
         task_id: u64,
         id_ver: IDVer,
-        result: Option<Result<pb::Compaction>>,
+        result: Option<Result<Vec<pb::Compaction>>>,
     },
 
     /// The compaction change set is applied to the engine, so the shard is ready
@@ -1120,7 +1164,7 @@ impl CompactRunner {
         &mut self,
         id_ver: IDVer,
         task_id: u64,
-        result: Option<Result<pb::Compaction>>,
+        result: Option<Result<Vec<pb::Compaction>>>,
     ) {
         if self
             .running

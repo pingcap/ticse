@@ -42,6 +42,7 @@ pub struct ChangeSet {
     pub ingest_files: ::protobuf::SingularPtrField<IngestFiles>,
     pub property_key: ::std::string::String,
     pub property_value: ::std::vec::Vec<u8>,
+    pub compactions: ::protobuf::RepeatedField<Compaction>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -400,6 +401,31 @@ impl ChangeSet {
     pub fn take_property_value(&mut self) -> ::std::vec::Vec<u8> {
         ::std::mem::replace(&mut self.property_value, ::std::vec::Vec::new())
     }
+
+    // repeated .enginepb.Compaction compactions = 17;
+
+
+    pub fn get_compactions(&self) -> &[Compaction] {
+        &self.compactions
+    }
+    pub fn clear_compactions(&mut self) {
+        self.compactions.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_compactions(&mut self, v: ::protobuf::RepeatedField<Compaction>) {
+        self.compactions = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_compactions(&mut self) -> &mut ::protobuf::RepeatedField<Compaction> {
+        &mut self.compactions
+    }
+
+    // Take field
+    pub fn take_compactions(&mut self) -> ::protobuf::RepeatedField<Compaction> {
+        ::std::mem::replace(&mut self.compactions, ::protobuf::RepeatedField::new())
+    }
 }
 
 impl ::protobuf::Message for ChangeSet {
@@ -435,6 +461,11 @@ impl ::protobuf::Message for ChangeSet {
             }
         };
         for v in &self.ingest_files {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        for v in &self.compactions {
             if !v.is_initialized() {
                 return false;
             }
@@ -501,6 +532,9 @@ impl ::protobuf::Message for ChangeSet {
                 16 => {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.property_value)?;
                 },
+                17 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.compactions)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -559,6 +593,10 @@ impl ::protobuf::Message for ChangeSet {
         if !self.property_value.is_empty() {
             my_size += ::protobuf::rt::bytes_size(16, &self.property_value);
         }
+        for value in &self.compactions {
+            let len = value.compute_size();
+            my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -618,6 +656,11 @@ impl ::protobuf::Message for ChangeSet {
         if !self.property_value.is_empty() {
             os.write_bytes(16, &self.property_value)?;
         }
+        for v in &self.compactions {
+            os.write_tag(17, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -725,6 +768,11 @@ impl ::protobuf::Message for ChangeSet {
                     |m: &ChangeSet| { &m.property_value },
                     |m: &mut ChangeSet| { &mut m.property_value },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<Compaction>>(
+                    "compactions",
+                    |m: &ChangeSet| { &m.compactions },
+                    |m: &mut ChangeSet| { &mut m.compactions },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<ChangeSet>(
                     "ChangeSet",
                     fields,
@@ -760,6 +808,7 @@ impl ::protobuf::Clear for ChangeSet {
         self.ingest_files.clear();
         self.property_key.clear();
         self.property_value.clear();
+        self.compactions.clear();
         self.unknown_fields.clear();
     }
 }
@@ -782,6 +831,7 @@ impl ::protobuf::PbPrint for ChangeSet {
         ::protobuf::PbPrint::fmt(&self.ingest_files, "ingest_files", buf);
         ::protobuf::PbPrint::fmt(&self.property_key, "property_key", buf);
         ::protobuf::PbPrint::fmt(&self.property_value, "property_value", buf);
+        ::protobuf::PbPrint::fmt(&self.compactions, "compactions", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -805,6 +855,7 @@ impl ::std::fmt::Debug for ChangeSet {
         ::protobuf::PbPrint::fmt(&self.ingest_files, "ingest_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.property_key, "property_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.property_value, "property_value", &mut s);
+        ::protobuf::PbPrint::fmt(&self.compactions, "compactions", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3364,7 +3415,7 @@ impl ::protobuf::reflect::ProtobufValue for Properties {
 }
 
 static file_descriptor_proto_data: &'static [u8] = b"\
-    \n\x0fchangeset.proto\x12\x08enginepb\"\xac\x03\n\tChangeSet\x12\x11\n\
+    \n\x0fchangeset.proto\x12\x08enginepb\"\xd9\x03\n\tChangeSet\x12\x11\n\
     \x07shardID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08shardVer\x18\x02\x20\
     \x01(\x04B\0\x12*\n\ncompaction\x18\x04\x20\x01(\x0b2\x14.enginepb.Compa\
     ctionB\0\x12\x20\n\x05flush\x18\x05\x20\x01(\x0b2\x0f.enginepb.FlushB\0\
@@ -3375,20 +3426,21 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x04B\0\x12%\n\x06parent\x18\r\x20\x01(\x0b2\x13.enginepb.ChangeSetB\0\
     \x12-\n\x0cingest_files\x18\x0e\x20\x01(\x0b2\x15.enginepb.IngestFilesB\
     \0\x12\x16\n\x0cproperty_key\x18\x0f\x20\x01(\tB\0\x12\x18\n\x0eproperty\
-    _value\x18\x10\x20\x01(\x0cB\0:\0\"\xa1\x01\n\nCompaction\x12\x0c\n\x02c\
-    f\x18\x01\x20\x01(\x05B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12-\
-    \n\x0ctableCreates\x18\x03\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\
-    \x14\n\ntopDeletes\x18\x04\x20\x03(\x04B\0\x12\x17\n\rbottomDeletes\x18\
-    \x05\x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x06\x20\x01(\x08B\0:\0\"p\
-    \n\x05Flush\x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.enginepb.L0Crea\
-    teB\0\x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.PropertiesB\
-    \0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0:\0\"\xe0\x01\n\x08Snapsh\
-    ot\x12\x0f\n\x05start\x18\x01\x20\x01(\x0cB\0\x12\r\n\x03end\x18\x02\x20\
-    \x01(\x0cB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.Prope\
-    rtiesB\0\x12'\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\
-    \0\x12-\n\x0ctableCreates\x18\x06\x20\x03(\x0b2\x15.enginepb.TableCreate\
-    B\0\x12\x15\n\x0bbaseVersion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_seq\
-    uence\x18\x08\x20\x01(\x04B\0:\0\"A\n\x08L0Create\x12\x0c\n\x02ID\x18\
+    _value\x18\x10\x20\x01(\x0cB\0\x12+\n\x0bcompactions\x18\x11\x20\x03(\
+    \x0b2\x14.enginepb.CompactionB\0:\0\"\xa1\x01\n\nCompaction\x12\x0c\n\
+    \x02cf\x18\x01\x20\x01(\x05B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\
+    \x12-\n\x0ctableCreates\x18\x03\x20\x03(\x0b2\x15.enginepb.TableCreateB\
+    \0\x12\x14\n\ntopDeletes\x18\x04\x20\x03(\x04B\0\x12\x17\n\rbottomDelete\
+    s\x18\x05\x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x06\x20\x01(\x08B\0:\
+    \0\"p\n\x05Flush\x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.enginepb.L\
+    0CreateB\0\x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.Propert\
+    iesB\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0:\0\"\xe0\x01\n\x08Sn\
+    apshot\x12\x0f\n\x05start\x18\x01\x20\x01(\x0cB\0\x12\r\n\x03end\x18\x02\
+    \x20\x01(\x0cB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.P\
+    ropertiesB\0\x12'\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0Crea\
+    teB\0\x12-\n\x0ctableCreates\x18\x06\x20\x03(\x0b2\x15.enginepb.TableCre\
+    ateB\0\x12\x15\n\x0bbaseVersion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_\
+    sequence\x18\x08\x20\x01(\x04B\0:\0\"A\n\x08L0Create\x12\x0c\n\x02ID\x18\
     \x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\
     \x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"c\n\x0bTableCreate\x12\x0c\
     \n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\

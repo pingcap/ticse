@@ -32,6 +32,7 @@ message ChangeSet {
   IngestFiles ingest_files = 14;
   string property_key = 15;
   bytes property_value = 16;
+  repeated Compaction compactions = 17;
 }
 
 message Compaction {

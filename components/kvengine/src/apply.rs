@@ -89,8 +89,12 @@ impl EngineCore {
         }
         if cs.has_flush() {
             self.apply_flush(&shard, &cs);
-        } else if cs.has_compaction() {
-            self.apply_compaction(&shard, &cs);
+        } else if cs.has_compaction() || !cs.get_compactions().is_empty() {
+            if cs.has_compaction() {
+                self.apply_compaction(&shard, &cs);
+            } else {
+                self.apply_compactions(&shard, &cs);
+            }
             store_bool(&shard.compacting, false);
             self.compact_tx
                 .send(CompactMsg::Applied(IDVer::new(shard.id, shard.ver)))
@@ -195,6 +199,41 @@ impl EngineCore {
                 del_files.remove(&create.id);
             }
         }
+        let new_data = ShardData::new(
+            shard.start.clone(),
+            shard.end.clone(),
+            data.del_prefixes.clone(),
+            data.mem_tbls.clone(),
+            new_l0s,
+            new_cfs,
+        );
+        shard.set_data(new_data);
+        self.remove_dfs_files(shard, del_files);
+    }
+
+    fn apply_compactions(&self, shard: &Shard, cs: &ChangeSet) {
+        let data = shard.get_data();
+        let mut new_l0s = data.l0_tbls.clone();
+        let mut new_cfs = data.cfs.clone();
+        for comp in cs.get_compactions() {
+            if comp.level == 0 {
+                new_l0s.retain(|l0| !comp.get_top_deletes().contains(&l0.id()));
+            } else {
+                let cf = comp.cf as usize;
+                let level = comp.level as usize;
+                let old_level = new_cfs[cf].get_level(level);
+                let mut new_level_tables = old_level.tables.as_ref().clone();
+                new_level_tables.retain(|t| !comp.get_top_deletes().contains(&t.id()));
+                let new_level = LevelHandler::new(level, new_level_tables);
+                new_cfs[cf].set_level(new_level);
+            }
+        }
+        let del_files = cs
+            .get_compactions()
+            .iter()
+            .flat_map(|comp| comp.get_top_deletes())
+            .map(|id| (*id, true))
+            .collect();
         let new_data = ShardData::new(
             shard.start.clone(),
             shard.end.clone(),

@@ -259,6 +259,13 @@ impl Shard {
         max_pri.shard_ver = self.ver;
         max_pri.cf = -1;
         let data = self.get_data();
+        if data.destroyed_data_exists() {
+            // Destroy-range has the highest priority.
+            max_pri.destroy_range = true;
+            let mut lock = self.compaction_priority.write().unwrap();
+            *lock = Some(max_pri);
+            return;
+        }
         if data.l0_tbls.len() > 2 {
             let size_score = data.get_l0_total_size() as f64 / self.opt.base_size as f64;
             let num_tbl_score = data.l0_tbls.len() as f64 / 4.0;
@@ -289,8 +296,6 @@ impl Shard {
         let mut lock = self.compaction_priority.write().unwrap();
         if !force && max_pri.score <= 1.0 {
             *lock = None
-        // TODO: why it cause test failure?
-        // } else if max_pri.score > 0.0 {
         } else {
             *lock = Some(max_pri);
         }
@@ -488,6 +493,52 @@ impl ShardDataCore {
 
     pub fn all_presisted(&self) -> bool {
         self.mem_tbls.len() == 1 && self.mem_tbls[0].size() == 0
+    }
+
+    pub fn destroyed_data_exists(&self) -> bool {
+        if self.del_prefixes.is_empty() {
+            return false;
+        }
+        let mut exists = self
+            .l0_tbls
+            .iter()
+            .any(|l0| self.del_prefixes.cover_range(l0.smallest(), l0.biggest()));
+        if exists {
+            return true;
+        }
+        self.for_each_level(|_, lh| {
+            exists = lh
+                .tables
+                .iter()
+                .any(|tbl| self.del_prefixes.cover_range(tbl.smallest(), tbl.biggest()));
+            exists
+        });
+        exists
+    }
+
+    pub fn get_tables_should_be_destroyed(&self, cf: usize, level: usize) -> Vec<u64> {
+        if level == 0 {
+            return self
+                .l0_tbls
+                .iter()
+                .filter_map(|l0| {
+                    self.del_prefixes
+                        .cover_range(l0.smallest(), l0.biggest())
+                        .then(|| l0.id())
+                })
+                .collect();
+        }
+        assert!(cf < NUM_CFS && level <= CF_LEVELS[cf]);
+        let lh = self.get_cf(cf).get_level(level);
+        return lh
+            .tables
+            .iter()
+            .filter_map(|l0| {
+                self.del_prefixes
+                    .cover_range(l0.smallest(), l0.biggest())
+                    .then(|| l0.id())
+            })
+            .collect();
     }
 }
 
@@ -774,10 +825,14 @@ pub fn get_splitting_start_end<'a: 'b, 'b>(
 
 #[derive(Clone, Default, Debug)]
 pub struct DeletePrefixes {
-    pub(crate) prefixes: Vec<Vec<u8>>,
+    prefixes: Vec<Vec<u8>>,
 }
 
 impl DeletePrefixes {
+    pub fn is_empty(&self) -> bool {
+        self.prefixes.is_empty()
+    }
+
     pub fn merge(&self, prefix: &[u8]) -> Self {
         let mut new_prefixes = vec![];
         for old_prefix in &self.prefixes {
