@@ -2836,6 +2836,7 @@ dependencies = [
  "slog-term",
  "tempfile",
  "thiserror",
+ "tidb_query_common",
  "tikv_alloc",
  "tikv_util",
  "tokio",

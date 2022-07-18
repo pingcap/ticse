@@ -177,6 +177,16 @@ fn test_compaction_delete_prefix() {
     }
     assert_eq!(engine.get_shard_stat(1).entries, 0);
     check_get(10, 50, &[0, 1, 2], &engine, false);
+
+    // All delete_prefixes should be removed.
+    assert!(
+        engine
+            .get_shard(1)
+            .unwrap()
+            .get_data()
+            .del_prefixes
+            .is_empty()
+    );
 }
 
 #[derive(Clone)]

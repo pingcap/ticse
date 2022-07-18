@@ -159,6 +159,66 @@ impl Shard {
         self.set_data(new_data);
     }
 
+    /// Cleans all delete prefixes if there is no data overlapped with them.
+    fn clean_del_prefix(&self) {
+        let data = self.get_data();
+        if data.del_prefixes.is_empty() {
+            return;
+        }
+        // To avoid unnecessary memory copy, we collect indexes of prefixes that
+        // need to be cleaned first, and then creates a new DeletePrefixes.
+        let need_cleans: Vec<usize> = data
+            .del_prefixes
+            .prefixes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let mut p_n = p.to_vec();
+                tidb_query_common::util::convert_to_prefix_next(&mut p_n);
+                if data.mem_tbls.iter().any(|t| t.has_data_in_range(&p, &p_n)) {
+                    return None;
+                }
+                if data
+                    .l0_tbls
+                    .iter()
+                    .any(|t| t.smallest() <= p_n.as_slice() && p.as_slice() <= t.biggest())
+                {
+                    return None;
+                }
+                let mut retain = false;
+                data.for_each_level(|_, lh| {
+                    retain = lh
+                        .tables
+                        .iter()
+                        .any(|t| t.smallest() <= p_n.as_slice() && p.as_slice() <= t.biggest());
+                    retain
+                });
+                (!retain).then(|| i)
+            })
+            .collect();
+        if need_cleans.is_empty() {
+            return;
+        }
+        let new_del_prefixes = data
+            .del_prefixes
+            .prefixes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (!need_cleans.contains(&i)).then(|| p.clone()))
+            .collect();
+        let new_data = ShardData::new(
+            data.start.clone(),
+            data.end.clone(),
+            DeletePrefixes {
+                prefixes: new_del_prefixes,
+            },
+            data.mem_tbls.clone(),
+            data.l0_tbls.clone(),
+            data.cfs.clone(),
+        );
+        self.set_data(new_data);
+    }
+
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
         let data = self.get_data();
         let max_level = data
@@ -258,8 +318,9 @@ impl Shard {
         max_pri.shard_id = self.id;
         max_pri.shard_ver = self.ver;
         max_pri.cf = -1;
+        self.clean_del_prefix();
         let data = self.get_data();
-        if data.destroyed_data_exists() {
+        if data.full_destroyed_table_exists() {
             // Destroy-range has the highest priority.
             max_pri.destroy_range = true;
             max_pri.score = 10.0;
@@ -496,7 +557,7 @@ impl ShardDataCore {
         self.mem_tbls.len() == 1 && self.mem_tbls[0].size() == 0
     }
 
-    pub fn destroyed_data_exists(&self) -> bool {
+    pub fn full_destroyed_table_exists(&self) -> bool {
         if self.del_prefixes.is_empty() {
             return false;
         }
@@ -826,7 +887,7 @@ pub fn get_splitting_start_end<'a: 'b, 'b>(
 
 #[derive(Clone, Default, Debug)]
 pub struct DeletePrefixes {
-    prefixes: Vec<Vec<u8>>,
+    pub(crate) prefixes: Vec<Vec<u8>>,
 }
 
 impl DeletePrefixes {
