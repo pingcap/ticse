@@ -89,11 +89,11 @@ impl EngineCore {
         }
         if cs.has_flush() {
             self.apply_flush(&shard, &cs);
-        } else if cs.has_compaction() || !cs.get_compactions().is_empty() {
+        } else if cs.has_compaction() || cs.has_destroy_range() {
             if cs.has_compaction() {
                 self.apply_compaction(&shard, &cs);
             } else {
-                self.apply_compactions(&shard, &cs);
+                self.apply_destroy_range(&shard, &cs);
             }
             store_bool(&shard.compacting, false);
             self.compact_tx
@@ -211,28 +211,34 @@ impl EngineCore {
         self.remove_dfs_files(shard, del_files);
     }
 
-    fn apply_compactions(&self, shard: &Shard, cs: &ChangeSet) {
+    fn apply_destroy_range(&self, shard: &Shard, cs: &ChangeSet) {
+        let destroy_range = cs.get_destroy_range();
         let data = shard.get_data();
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();
-        for comp in cs.get_compactions() {
-            if comp.level == 0 {
-                new_l0s.retain(|l0| !comp.get_top_deletes().contains(&l0.id()));
+        // Group deleted files by cf and level.
+        let mut grouped = HashMap::new();
+        for deleted in destroy_range.get_table_deletes() {
+            grouped
+                .entry((deleted.get_cf() as usize, deleted.get_level() as usize))
+                .or_insert_with(Vec::new)
+                .push(deleted.get_id());
+        }
+        for ((cf, level), deletes) in grouped {
+            if level == 0 {
+                new_l0s.retain(|l0| !deletes.contains(&l0.id()));
             } else {
-                let cf = comp.cf as usize;
-                let level = comp.level as usize;
                 let old_level = new_cfs[cf].get_level(level);
                 let mut new_level_tables = old_level.tables.as_ref().clone();
-                new_level_tables.retain(|t| !comp.get_top_deletes().contains(&t.id()));
+                new_level_tables.retain(|t| !deletes.contains(&t.id()));
                 let new_level = LevelHandler::new(level, new_level_tables);
                 new_cfs[cf].set_level(new_level);
             }
         }
-        let del_files = cs
-            .get_compactions()
+        let del_files = destroy_range
+            .get_table_deletes()
             .iter()
-            .flat_map(|comp| comp.get_top_deletes())
-            .map(|id| (*id, true))
+            .map(|deleted| (deleted.get_id(), true))
             .collect();
         let new_data = ShardData::new(
             shard.start.clone(),

@@ -29,8 +29,8 @@ impl EngineCore {
                 }
             }
         }
-        for comp in cs.get_compactions() {
-            assert!(comp.table_creates.is_empty());
+        if cs.has_destroy_range() {
+            return Ok(cs);
         }
         if cs.has_snapshot() {
             self.collect_snap_ids(cs.get_snapshot(), &mut ids);

@@ -324,56 +324,18 @@ impl Engine {
         Some((self.build_compact_ln_request(&shard, &cd), Some(cd)))
     }
 
-    pub(crate) fn compact(&self, id_ver: IDVer) -> Option<Result<Vec<pb::Compaction>>> {
+    pub(crate) fn compact(&self, id_ver: IDVer) -> Option<Result<pb::ChangeSet>> {
         let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
         if !shard.ready_to_compact() {
             info!("avoid shard {}:{} compaction", shard.id, shard.ver);
             return None;
         }
+        let mut cs = new_change_set(id_ver.id, id_ver.ver);
         let pri = shard.get_compaction_priority()?;
         if pri.destroy_range {
             store_bool(&shard.compacting, true);
-            info!("start destroy range for {}:{}", shard.id, shard.ver);
-            let mut compactions = vec![];
-            let data = shard.get_data();
-            let tables = data.get_tables_should_be_destroyed(0, 0);
-            if !tables.is_empty() {
-                info!(
-                    "destroy {} L0 tables for {}:{}",
-                    tables.len(),
-                    shard.id,
-                    shard.ver
-                );
-                let mut compaction = pb::Compaction::new();
-                compaction.set_cf(-1);
-                compaction.set_level(0);
-                compaction.set_top_deletes(tables);
-                compactions.push(compaction);
-            }
-            for cf in 0..NUM_CFS {
-                for l in 1..=CF_LEVELS[cf] {
-                    let tables = data.get_tables_should_be_destroyed(cf, l);
-                    if !tables.is_empty() {
-                        info!(
-                            "destroy {} L{} CF{} tables for {}:{}",
-                            tables.len(),
-                            l,
-                            cf,
-                            shard.id,
-                            shard.ver
-                        );
-                        let mut compaction = pb::Compaction::new();
-                        compaction.set_cf(cf as i32);
-                        compaction.set_level(l as u32);
-                        compaction.set_top_deletes(tables);
-                        compactions.push(compaction);
-                    }
-                }
-            }
-            if compactions.is_empty() {
-                return None;
-            }
-            return Some(Ok(compactions));
+            cs.set_destroy_range(self.destroy_range(&shard)?);
+            return Some(Ok(cs));
         }
 
         let (req, cd) = self.build_compact_request(&shard, pri)?;
@@ -415,10 +377,14 @@ impl Engine {
                     })
                     .collect::<Vec<_>>();
                 comp.set_table_creates(tbl_creates.into());
-                return Some(Ok(vec![comp]));
+                cs.set_compaction(comp);
+                return Some(Ok(cs));
             }
         }
-        Some(self.comp_client.compact(req).map(|res| vec![res]))
+        Some(self.comp_client.compact(req).map(|res| {
+            cs.set_compaction(res);
+            cs
+        }))
     }
 
     pub(crate) fn build_compact_l0_request(&self, shard: &Shard) -> Option<CompactionRequest> {
@@ -516,13 +482,56 @@ impl Engine {
         req
     }
 
-    pub(crate) fn handle_compact_response(&self, mut comps: Vec<pb::Compaction>, id_ver: IDVer) {
-        let mut cs = new_change_set(id_ver.id, id_ver.ver);
-        if comps.len() == 1 {
-            cs.set_compaction(comps.pop().unwrap());
-        } else {
-            cs.set_compactions(comps.into());
+    fn destroy_range(&self, shard: &Shard) -> Option<pb::DestroyRange> {
+        info!("start destroying range for {}:{}", shard.id, shard.ver);
+        let mut deletes = vec![];
+        let data = shard.get_data();
+        let tables = data.get_tables_should_be_destroyed(0, 0);
+        if !tables.is_empty() {
+            info!(
+                "destroyed {} L0 tables for {}:{}",
+                tables.len(),
+                shard.id,
+                shard.ver
+            );
+            deletes.extend(tables.into_iter().map(|id| {
+                let mut table_delete = pb::TableDelete::new();
+                table_delete.set_id(id);
+                table_delete.set_cf(-1);
+                table_delete.set_level(0);
+                table_delete
+            }));
         }
+        for cf in 0..NUM_CFS {
+            for l in 1..=CF_LEVELS[cf] {
+                let tables = data.get_tables_should_be_destroyed(cf, l);
+                if !tables.is_empty() {
+                    info!(
+                        "destroyed {} L{} CF{} tables for {}:{}",
+                        tables.len(),
+                        l,
+                        cf,
+                        shard.id,
+                        shard.ver
+                    );
+                    deletes.extend(tables.into_iter().map(|id| {
+                        let mut table_delete = pb::TableDelete::new();
+                        table_delete.set_id(id);
+                        table_delete.set_cf(cf as i32);
+                        table_delete.set_level(l as u32);
+                        table_delete
+                    }));
+                }
+            }
+        }
+        (!deletes.is_empty()).then(|| {
+            let mut dr = pb::DestroyRange::new();
+            dr.set_table_deletes(deletes.into());
+            dr
+        })
+    }
+
+    pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
         self.meta_change_listener.on_change_set(cs);
     }
 }
@@ -1074,7 +1083,7 @@ pub(crate) enum CompactMsg {
     Finish {
         task_id: u64,
         id_ver: IDVer,
-        result: Option<Result<Vec<pb::Compaction>>>,
+        result: Option<Result<pb::ChangeSet>>,
     },
 
     /// The compaction change set is applied to the engine, so the shard is ready
@@ -1164,7 +1173,7 @@ impl CompactRunner {
         &mut self,
         id_ver: IDVer,
         task_id: u64,
-        result: Option<Result<Vec<pb::Compaction>>>,
+        result: Option<Result<pb::ChangeSet>>,
     ) {
         if self
             .running
@@ -1181,7 +1190,7 @@ impl CompactRunner {
         self.running.remove(&id_ver);
         match result {
             Some(Ok(resp)) => {
-                self.engine.handle_compact_response(resp, id_ver);
+                self.engine.handle_compact_response(resp);
                 self.notified.insert(id_ver);
                 self.schedule_pending_compaction();
             }

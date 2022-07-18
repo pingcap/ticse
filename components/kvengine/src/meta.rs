@@ -132,10 +132,8 @@ impl ShardMeta {
             self.apply_compaction(cs.get_compaction());
             return;
         }
-        if !cs.get_compactions().is_empty() {
-            for compaction in cs.get_compactions() {
-                self.apply_compaction(compaction);
-            }
+        if !cs.has_destroy_range() {
+            self.apply_destroy_range(cs.get_destroy_range());
             return;
         }
         if cs.has_ingest_files() {
@@ -199,10 +197,15 @@ impl ShardMeta {
                 return true;
             }
         }
-        for comp in cs.mut_compactions().iter_mut() {
-            if self.is_duplicated_compaction(comp) {
+        if cs.has_destroy_range() {
+            if cs
+                .get_destroy_range()
+                .get_table_deletes()
+                .iter()
+                .any(|deleted| !self.files.contains_key(&deleted.get_id()))
+            {
                 info!(
-                    "{}:{} skip duplicated compactions {:?}",
+                    "{}:{} skip duplicated destroy range {:?}",
                     self.id, self.ver, cs
                 );
                 return true;
@@ -287,6 +290,12 @@ impl ShardMeta {
                 tbl.get_smallest(),
                 tbl.get_biggest(),
             )
+        }
+    }
+
+    fn apply_destroy_range(&mut self, comp: &pb::DestroyRange) {
+        for deleted in comp.get_table_deletes() {
+            self.delete_file(deleted.get_id());
         }
     }
 

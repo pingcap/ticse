@@ -32,7 +32,7 @@ message ChangeSet {
   IngestFiles ingest_files = 14;
   string property_key = 15;
   bytes property_value = 16;
-  repeated Compaction compactions = 17;
+  DestroyRange destroy_range = 17;
 }
 
 message Compaction {
@@ -74,6 +74,12 @@ message TableCreate {
   bytes biggest = 5;
 }
 
+message TableDelete {
+  uint64 ID = 1;
+  uint32 level = 2;
+  int32 CF = 3;
+}
+
 message Split {
   repeated Properties newShards = 1;
   repeated bytes Keys = 3;
@@ -89,4 +95,8 @@ message Properties {
   uint64 shardID = 1;
   repeated string keys = 2;
   repeated bytes values = 3;
+}
+
+message DestroyRange {
+  repeated TableDelete tableDeletes = 1;
 }

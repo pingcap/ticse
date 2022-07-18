@@ -262,6 +262,7 @@ impl Shard {
         if data.destroyed_data_exists() {
             // Destroy-range has the highest priority.
             max_pri.destroy_range = true;
+            max_pri.score = 10.0;
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(max_pri);
             return;
@@ -273,7 +274,7 @@ impl Shard {
         }
         for l0 in &data.l0_tbls {
             if !data.cover_full_table(l0.smallest(), l0.biggest()) {
-                // set highest priority for newly split L0.
+                // set high priority for newly split L0.
                 max_pri.score += 2.0;
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(max_pri);
