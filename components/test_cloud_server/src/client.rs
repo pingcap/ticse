@@ -1,9 +1,15 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::{BTreeMap, HashMap}, ops::{
-    Bound::{Excluded, Unbounded},
-    Range,
-}, sync::Arc, thread::sleep, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::{
+        Bound::{Excluded, Unbounded},
+        Range,
+    },
+    sync::Arc,
+    thread::sleep,
+    time::Duration,
+};
 
 use futures::executor::block_on;
 use grpcio::Channel;

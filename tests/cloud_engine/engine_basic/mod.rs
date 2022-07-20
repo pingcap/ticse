@@ -105,7 +105,7 @@ fn test_increasing_put_and_split() {
         let split_key = i_to_key(split_idx);
         cluster.split(&split_key);
         for _ in 0..10 {
-            cluster.put_kv(split_idx..split_idx+5, i_to_key, i_to_val);
+            cluster.put_kv(split_idx..split_idx + 5, i_to_key, i_to_val);
         }
     }
     cluster.stop()
