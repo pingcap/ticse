@@ -1,15 +1,9 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{hash_map::Entry, BTreeMap, HashMap},
-    ops::{
-        Bound::{Excluded, Unbounded},
-        Range,
-    },
-    sync::Arc,
-    thread::sleep,
-    time::Duration,
-};
+use std::{collections::{BTreeMap, HashMap}, ops::{
+    Bound::{Excluded, Unbounded},
+    Range,
+}, sync::Arc, thread::sleep, time::Duration};
 
 use futures::executor::block_on;
 use grpcio::Channel;
@@ -259,6 +253,10 @@ impl ClusterClient {
         }
         if region_err.has_stale_command() {
             self.update_cache_by_id(region_id, None);
+            return true;
+        }
+        if region_err.has_server_is_busy() {
+            sleep(Duration::from_millis(100));
             return true;
         }
         false

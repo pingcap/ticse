@@ -25,7 +25,7 @@ mod tests {
         client.put_kv(200..300, gen_key, gen_val);
         let split_keys = vec![gen_key(50), gen_key(150), gen_key(200)];
         for split_key in &split_keys {
-            cluster.split(split_key);
+            client.split(split_key);
         }
         cluster.wait_pd_region_count(4);
         cluster.get_pd_client().disable_default_operator();
