@@ -903,14 +903,6 @@ impl TiKVServer {
     }
 }
 
-fn convert_compression_type(tp: DBCompressionType) -> u8 {
-    match tp {
-        DBCompressionType::Lz4 => kvengine::table::sstable::LZ4_COMPRESSION,
-        DBCompressionType::Zstd => kvengine::table::sstable::ZSTD_COMPRESSION,
-        _ => kvengine::table::sstable::NO_COMPRESSION,
-    }
-}
-
 struct PdIDAllocator {
     pd: Arc<dyn pd_client::PdClient>,
 }
