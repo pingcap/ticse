@@ -265,6 +265,10 @@ impl ClusterClient {
             sleep(Duration::from_millis(100));
             return true;
         }
+        if region_err.has_read_index_not_ready() {
+            sleep(Duration::from_millis(100));
+            return true;
+        }
         false
     }
 
