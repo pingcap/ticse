@@ -418,7 +418,9 @@ impl Engine {
     }
 
     pub(crate) fn set_alloc_ids_for_request(&self, req: &mut CompactionRequest, total_size: u64) {
-        let id_cnt = total_size as usize / req.max_table_size + 8; // Add 8 here just in case we run out of ID.
+        // We must ensure there are enough ids for remote compactor to use, so we need to allocate
+        // more ids than needed.
+        let id_cnt = (total_size as usize / req.max_table_size) * 2 + 16;
         info!("alloc id count {} for total size {}", id_cnt, total_size);
         let ids = self.id_allocator.alloc_id(id_cnt);
         req.file_ids = ids;
@@ -566,7 +568,8 @@ pub(crate) fn compact_l0(
         let mut helper = CompactL0Helper::new(cf, req);
         loop {
             let id = req.file_ids[id_idx];
-            let (tbl_create, data) = helper.build_one(&mut iter, id)?;
+            let is_last_id = id_idx + 1 == req.file_ids.len();
+            let (tbl_create, data) = helper.build_one(&mut iter, id, is_last_id)?;
             if data.is_empty() {
                 break;
             }
@@ -700,6 +703,7 @@ impl CompactL0Helper {
         &mut self,
         iter: &mut Box<dyn table::Iterator + 'a>,
         id: u64,
+        is_last_id: bool,
     ) -> Result<(pb::TableCreate, Bytes)> {
         self.builder.reset(id);
         self.last_key.truncate(0);
@@ -718,7 +722,7 @@ impl CompactL0Helper {
             }
             if key != self.last_key {
                 // We only break on table size.
-                if self.builder.estimated_size() > self.max_table_size {
+                if self.builder.estimated_size() > self.max_table_size && !is_last_id {
                     break;
                 }
                 if key >= self.end.as_slice() {
@@ -795,6 +799,7 @@ pub(crate) fn compact_tables(
     let mut reach_end = false;
     while iter.valid() && !reach_end {
         let id = req.file_ids[id_idx];
+        let is_last_id = id_idx + 1 == req.file_ids.len();
         builder.reset(id);
         last_key.truncate(0);
         while iter.valid() {
@@ -811,7 +816,10 @@ pub(crate) fn compact_tables(
                 }
             }
             if key != last_key {
-                if !last_key.is_empty() && builder.estimated_size() + kv_size > req.max_table_size {
+                if !last_key.is_empty()
+                    && builder.estimated_size() + kv_size > req.max_table_size
+                    && !is_last_id
+                {
                     break;
                 }
                 if key >= req.end.as_slice() {
