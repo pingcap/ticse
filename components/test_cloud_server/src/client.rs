@@ -52,7 +52,7 @@ impl From<Region> for RawRegion {
             decode_bytes(&mut slice, false).unwrap()
         };
         let raw_end = if region.end_key.is_empty() {
-            vec![255, 255, 255, 255, 255, 255, 255, 255]
+            vec![255; 8]
         } else {
             let mut slice = region.end_key.as_slice();
             decode_bytes(&mut slice, false).unwrap()
@@ -186,14 +186,7 @@ impl ClusterClient {
         let mut groups: HashMap<u64, Vec<Mutation>> = HashMap::new();
         for m in mutations.drain(..) {
             let region = self.get_region_by_key(m.get_key());
-            match groups.entry(region.id) {
-                Entry::Occupied(mut entry) => {
-                    entry.get_mut().push(m);
-                }
-                Entry::Vacant(entry) => {
-                    entry.insert(vec![m]);
-                }
-            }
+            groups.entry(region.id).or_insert(vec![]).push(m);
         }
         groups
     }
@@ -202,14 +195,7 @@ impl ClusterClient {
         let mut groups: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
         for key in keys.drain(..) {
             let region = self.get_region_by_key(&key);
-            match groups.entry(region.id) {
-                Entry::Occupied(mut entry) => {
-                    entry.get_mut().push(key);
-                }
-                Entry::Vacant(entry) => {
-                    entry.insert(vec![key]);
-                }
-            }
+            groups.entry(region.id).or_insert(vec![]).push(key);
         }
         groups
     }
