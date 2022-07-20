@@ -568,8 +568,7 @@ pub(crate) fn compact_l0(
         let mut helper = CompactL0Helper::new(cf, req);
         loop {
             let id = req.file_ids[id_idx];
-            let is_last_id = id_idx + 1 == req.file_ids.len();
-            let (tbl_create, data) = helper.build_one(&mut iter, id, is_last_id)?;
+            let (tbl_create, data) = helper.build_one(&mut iter, id)?;
             if data.is_empty() {
                 break;
             }
@@ -703,7 +702,6 @@ impl CompactL0Helper {
         &mut self,
         iter: &mut Box<dyn table::Iterator + 'a>,
         id: u64,
-        is_last_id: bool,
     ) -> Result<(pb::TableCreate, Bytes)> {
         self.builder.reset(id);
         self.last_key.truncate(0);
@@ -722,7 +720,7 @@ impl CompactL0Helper {
             }
             if key != self.last_key {
                 // We only break on table size.
-                if self.builder.estimated_size() > self.max_table_size && !is_last_id {
+                if self.builder.estimated_size() > self.max_table_size {
                     break;
                 }
                 if key >= self.end.as_slice() {
@@ -799,7 +797,6 @@ pub(crate) fn compact_tables(
     let mut reach_end = false;
     while iter.valid() && !reach_end {
         let id = req.file_ids[id_idx];
-        let is_last_id = id_idx + 1 == req.file_ids.len();
         builder.reset(id);
         last_key.truncate(0);
         while iter.valid() {
@@ -816,10 +813,7 @@ pub(crate) fn compact_tables(
                 }
             }
             if key != last_key {
-                if !last_key.is_empty()
-                    && builder.estimated_size() + kv_size > req.max_table_size
-                    && !is_last_id
-                {
+                if !last_key.is_empty() && builder.estimated_size() + kv_size > req.max_table_size {
                     break;
                 }
                 if key >= req.end.as_slice() {
