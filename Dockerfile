@@ -76,7 +76,7 @@ COPY components/ ./components/
 COPY src/ ./src/
 
 # Build binaries now
-RUN source /opt/rh/devtoolset-8/enable && make build_dist_release
+RUN source /opt/rh/devtoolset-8/enable && CARGO_ARGS=-j4 make build_dist_release
 
 # Export to a clean image
 FROM amazonlinux:2022.0.20220504.1
