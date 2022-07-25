@@ -182,8 +182,10 @@ impl Config {
             // It is a test config, adjust the fields not included in the old.
             cfg.update_safe_ts_interval.0 = cfg.raft_base_tick_interval.0 * 60;
             cfg.switch_mem_table_check_tick_interval.0 = cfg.raft_base_tick_interval.0 * 60;
-            cfg.local_file_gc_timeout.0 = cfg.raft_base_tick_interval.0 * 60 * 30;
-            cfg.local_file_gc_tick_interval.0 = cfg.raft_base_tick_interval.0 * 60 * 10;
+            if cfg.local_file_gc_timeout.0 > cfg.raft_base_tick_interval.0 * 60 * 30 {
+                cfg.local_file_gc_timeout.0 = cfg.raft_base_tick_interval.0 * 60 * 30;
+                cfg.local_file_gc_tick_interval.0 = cfg.raft_base_tick_interval.0 * 60 * 10;
+            }
         }
         cfg
     }
