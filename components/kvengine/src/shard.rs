@@ -266,7 +266,7 @@ impl Shard {
         self.initial_flushed.load(Acquire)
     }
 
-    pub(crate) fn refresh_compaction_priority(&self) {
+    fn refresh_compaction_priority(&self) {
         let mut max_pri = CompactionPriority::default();
         max_pri.shard_id = self.id;
         max_pri.shard_ver = self.ver;
@@ -279,7 +279,7 @@ impl Shard {
         }
         for l0 in &data.l0_tbls {
             if !data.cover_full_table(l0.smallest(), l0.biggest()) {
-                // set high priority for newly split L0.
+                // set highest priority for newly split L0.
                 max_pri.score += 2.0;
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(max_pri);
@@ -327,10 +327,6 @@ impl Shard {
 
     pub fn data_all_persisted(&self) -> bool {
         self.data.read().unwrap().all_presisted()
-    }
-
-    pub(crate) fn del_prefixes_is_empty(&self) -> bool {
-        self.data.read().unwrap().del_prefixes.is_empty()
     }
 
     pub(crate) fn ready_to_compact(&self) -> bool {

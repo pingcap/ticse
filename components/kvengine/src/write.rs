@@ -148,7 +148,6 @@ impl Engine {
                 shard.merge_del_prefix(v.chunk());
                 let data = shard.get_data();
                 if data.writable_mem_table_has_data_in_deleted_prefix() {
-                    info!("switch memtable due to delete prefix");
                     wb.set_switch_mem_table();
                 }
                 self.refresh_shard_states(&shard);

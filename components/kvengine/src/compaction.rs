@@ -345,11 +345,6 @@ impl Engine {
         store_bool(&shard.compacting, true);
         if req.level == 0 {
             info!("start compact L0 for {}:{}", req.shard_id, req.shard_ver);
-        } else if is_max_level(req.cf as usize, req.level) {
-            info!(
-                "start compact highest level for CF{} for {}:{}",
-                req.cf, req.shard_id, req.shard_ver
-            );
         } else {
             let cd = cd.unwrap();
             info!(
@@ -1389,11 +1384,11 @@ impl CompactRunner {
     }
 
     fn pick_highest_pri_pending_shard(&self) -> Option<IDVer> {
-        // Pick the shard that has non-empty delete-prefixes.
+        // Pick the shard that ready to destroy range.
         if let Some(id_ver) = self.pending.iter().find(|id_ver| {
             self.engine
                 .get_shard_with_ver(id_ver.id, id_ver.ver)
-                .map(|shard| !shard.del_prefixes_is_empty())
+                .map(|shard| shard.get_data().ready_to_destroy_range())
                 .unwrap_or(false)
         }) {
             return Some(*id_ver);
