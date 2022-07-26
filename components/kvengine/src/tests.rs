@@ -115,7 +115,7 @@ fn test_destroy_range() {
         mem_table_count + 1
     );
     let wait_for_destroying_range = || {
-        for _ in 0..10 {
+        for _ in 0..30 {
             if engine
                 .get_shard(1)
                 .unwrap()
@@ -151,7 +151,7 @@ fn test_destroy_range() {
         write_data(wb, &applier_tx);
     }
     // Waiting for L0 compaction.
-    for _ in 0..10 {
+    for _ in 0..30 {
         if engine.get_shard_stat(1).l0_table_count == 0 {
             break;
         }
