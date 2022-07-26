@@ -1247,6 +1247,7 @@ impl Applier {
         }
         self.term = apply.term;
         self.append_proposal(apply.cbs.drain(..));
+        self.metrics = ApplyMetrics::default();
         self.handle_raft_committed_entries(ctx, apply.entries.drain(..));
         self.snap.take();
         if let Some(state) = apply.new_role {
@@ -1275,6 +1276,11 @@ impl Applier {
             let cs_pb = cs.change_set.clone();
             let is_ingest_files = cs.has_ingest_files();
             let result = if cs.has_snapshot() {
+                let snap = cs.get_snapshot();
+                self.apply_state.applied_index = snap.get_data_sequence();
+                let term_val =
+                    kvengine::get_shard_property(TERM_KEY, snap.get_properties()).unwrap();
+                self.apply_state.applied_index_term = term_val.as_slice().get_u64_le();
                 ctx.engine.ingest(cs, false).map(|()| cs_pb)
             } else {
                 ctx.engine.apply_change_set(cs).map(|()| cs_pb)
@@ -1379,9 +1385,11 @@ impl Applier {
     }
 
     fn maybe_propose_switch_mem_table(&mut self, ctx: &mut ApplyContext, now: Instant) {
-        let is_leader = self.is_leader();
+        if !self.is_leader() {
+            return;
+        }
         let mem_state = self.mut_mem_table_state(&ctx.engine);
-        if is_leader && mem_state.need_switch(now) {
+        if mem_state.need_switch(now) {
             let mut custom_builder = CustomBuilder::new();
             custom_builder.set_switch_mem_table(mem_state.mem_table_size);
             let mut req = self.new_raft_cmd_request();
@@ -1678,7 +1686,9 @@ impl ApplyContext {
             };
             let region_id = applier.region.get_id();
             let msg = PeerMsg::ApplyResult(apply_res);
-            router.peer_sender.send((region_id, msg)).unwrap();
+            if let Err(err) = router.peer_sender.send((region_id, msg)) {
+                warn!("send apply result error {:?}", err);
+            }
         }
     }
 }
