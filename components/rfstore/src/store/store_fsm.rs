@@ -891,12 +891,13 @@ impl<'a> StoreMsgHandler<'a> {
         msg: &RaftMessage,
         is_local_first: bool,
     ) -> bool {
+        let tag = PeerTag::new(self.store.id, RegionIDVer::new(region_id, region_ver));
         if !is_initial_msg(msg.get_message()) {
             let msg_type = msg.get_message().get_msg_type();
             debug!(
                 "target peer doesn't exist, stale message";
                 "target_peer" => ?msg.get_to_peer(),
-                "region_id" => region_id,
+                "region" => tag,
                 "msg_type" => ?msg_type,
             );
             self.ctx.raft_metrics.message_dropped.stale_msg += 1;
@@ -905,10 +906,7 @@ impl<'a> StoreMsgHandler<'a> {
         match self.maybe_create_peer_internal(region_id, region_ver, msg, is_local_first) {
             Ok(created) => created,
             Err(err) => {
-                error!(
-                    "{}:{} failed to create peer {:?}",
-                    region_id, region_ver, err
-                );
+                error!("{} failed to create peer {:?}", tag, err);
                 false
             }
         }
@@ -961,13 +959,8 @@ impl<'a> StoreMsgHandler<'a> {
 
     pub(crate) fn register(&mut self, peer: PeerFsm) {
         let id = peer.peer.region().id;
-        let ver = peer.peer.region().get_region_epoch().get_version();
-        info!(
-            "register region {}:{}, peer {}",
-            id,
-            ver,
-            peer.peer.peer_id()
-        );
+        let tag = peer.peer.tag();
+        info!("register region {}, peer {}", tag, peer.peer.peer_id());
         let applier = Applier::new_from_peer(&peer);
         let new_peer = PeerStates::new(applier, peer);
         self.ctx.peers.insert(id, new_peer);

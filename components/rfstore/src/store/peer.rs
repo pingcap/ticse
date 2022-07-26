@@ -118,7 +118,7 @@ impl ProposalQueue {
     /// in front that term and index
     fn find_proposal(
         &mut self,
-        tag: RegionIDVer,
+        tag: PeerTag,
         term: u64,
         index: u64,
         current_term: u64,
@@ -467,7 +467,7 @@ impl Peer {
             return Err(box_err!("invalid peer id"));
         }
 
-        let ps = PeerStorage::new(engines, region.clone(), peer.get_id())?;
+        let ps = PeerStorage::new(engines, region.clone(), peer.get_id(), store_id)?;
         let first = ps.first_index();
         let truncated = ps.truncated_index();
         let truncated_term = ps.truncated_term();
@@ -535,7 +535,7 @@ impl Peer {
         Ok(peer)
     }
 
-    pub(crate) fn tag(&self) -> RegionIDVer {
+    pub(crate) fn tag(&self) -> PeerTag {
         self.get_store().tag()
     }
 
@@ -1394,7 +1394,7 @@ impl Peer {
             warn!("{} there is pending conf change skip split", self.tag());
             return;
         }
-        let result = split_gen_new_region_metas(self.region(), splits);
+        let result = split_gen_new_region_metas(self.get_store().store_id, self.region(), splits);
         if result.is_err() {
             warn!("preprocess pending split failed {:?}", result.unwrap_err());
             return;

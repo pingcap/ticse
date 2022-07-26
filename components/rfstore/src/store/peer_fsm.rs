@@ -901,9 +901,10 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
         }
-        let id_ver = self.peer.tag();
+        let tag = self.peer.tag();
+        let id_ver = tag.id_ver;
         if region_version != id_ver.ver() {
-            warn!("{} delete prefix version not match", id_ver);
+            warn!("{} delete prefix version not match", tag);
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
         }

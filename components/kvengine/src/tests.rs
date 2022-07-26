@@ -243,6 +243,10 @@ impl MetaIterator for EngineTester {
         }
         Ok(())
     }
+
+    fn engine_id(&self) -> u64 {
+        1
+    }
 }
 
 impl RecoverHandler for EngineTester {
@@ -531,8 +535,10 @@ fn check_get(begin: usize, end: usize, cfs: &[usize], en: &Engine, exsit: bool) 
             } else if exsit {
                 let shard_stats = shard.get_stats();
                 panic!(
-                    "failed to get key {}, shard {}:{}, stats {:?}",
-                    key, shard.id, shard.ver, shard_stats,
+                    "failed to get key {}, shard {}, stats {:?}",
+                    key,
+                    shard.tag(),
+                    shard_stats,
                 );
             }
         }
