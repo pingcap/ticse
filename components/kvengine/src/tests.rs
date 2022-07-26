@@ -89,104 +89,96 @@ fn test_engine() {
 }
 
 #[test]
-fn test_compaction_delete_prefix() {
+fn test_destroy_range() {
     init_logger();
     let (engine, applier_tx) = new_test_engine();
     load_data(10, 50, applier_tx.clone());
-    let mut wb = WriteBatch::new(1);
-    let mut delete_prefixes = DeletePrefixes::default();
-    // unsafe destroy key [10, 30).
+    let mem_table_count = engine.get_shard_stat(1).mem_table_count;
+    // Unsafe destroy keys [10, 30).
     for prefix in [10, 20] {
+        let mut wb = WriteBatch::new(1);
         let key = i_to_key(prefix);
-        delete_prefixes = delete_prefixes.merge(&key[..key.len() - 1]);
+        wb.set_property(DEL_PREFIXES_KEY, &key[..key.len() - 1]);
+        write_data(wb, &applier_tx);
     }
-    wb.set_property(DEL_PREFIXES_KEY, &delete_prefixes.marshal());
-    wb.set_switch_mem_table();
-    write_data(wb, &applier_tx);
-    // Waiting for flush all memtables.
-    for _ in 0..10 {
-        if engine.get_shard(1).unwrap().data_all_persisted() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert!(engine.get_shard(1).unwrap().data_all_persisted());
-
-    engine.update_managed_safe_ts(100);
-    // Waiting for L0 compaction.
-    engine.force_compact_shard(1);
-    for _ in 0..10 {
-        if engine.get_shard_stat(1).l0_table_count == 0 {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(engine.get_shard_stat(1).l0_table_count, 0);
-    // After compaction, key [10, 30) should be removed.
-    check_get(10, 30, &[0, 1, 2], &engine, false);
-    check_get(30, 50, &[0, 1, 2], &engine, true);
-    check_iterater(30, 50, &engine);
-
-    // unsafe destroy key [30, 40).
-    let mut wb = WriteBatch::new(1);
-    let key = i_to_key(30);
-    wb.set_property(
-        DEL_PREFIXES_KEY,
-        &DeletePrefixes::default()
-            .merge(&key[..key.len() - 1])
-            .marshal(),
-    );
-    write_data(wb, &applier_tx);
-    assert!(!engine.get_snap_access(1).unwrap().has_data_in_prefix(&key));
-    // Waiting for L1 compaction of CF0 and CF1.
-    for _ in 0..10 {
-        engine.force_compact_shard(1);
-        if engine.get_shard_stat(1).cfs[1].levels[1].num_tables != 0 {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert!(engine.get_shard_stat(1).cfs[1].levels[1].num_tables != 0);
-    // After compaction, key [30, 40) should be removed.
-    //
-    // CF0 has move down optimization, and CF2 doesn't tigger L1 compaction, so only data of CF1 is
-    // removed.
-    check_get(30, 40, &[1], &engine, false);
-    check_get(40, 50, &[0, 1, 2], &engine, true);
-
-    // Destroy all keys.
-    let mut wb = WriteBatch::new(1);
-    wb.set_property(
-        DEL_PREFIXES_KEY,
-        &DeletePrefixes::default().merge(b"key").marshal(),
-    );
-    write_data(wb, &applier_tx);
     assert!(
         !engine
-            .get_snap_access(1)
-            .unwrap()
-            .has_data_in_prefix(b"key")
-    );
-    // Waiting for destroying range.
-    for _ in 0..10 {
-        engine.force_compact_shard(1);
-        if engine.get_shard_stat(1).entries == 0 {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(engine.get_shard_stat(1).entries, 0);
-    check_get(10, 50, &[0, 1, 2], &engine, false);
-
-    // All delete_prefixes should be removed.
-    assert!(
-        engine
             .get_shard(1)
             .unwrap()
             .get_data()
             .del_prefixes
             .is_empty()
     );
+    // Memtable is switched because it contains data covered by the delete-prefixes.
+    assert_eq!(
+        engine.get_shard_stat(1).mem_table_count,
+        mem_table_count + 1
+    );
+    let wait_for_destroying_range = || {
+        for _ in 0..10 {
+            if engine
+                .get_shard(1)
+                .unwrap()
+                .get_data()
+                .del_prefixes
+                .is_empty()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        // Delete-prefixes is cleaned up.
+        assert!(
+            engine
+                .get_shard(1)
+                .unwrap()
+                .get_data()
+                .del_prefixes
+                .is_empty()
+        );
+    };
+    wait_for_destroying_range();
+    // After destroying range, key [10, 30) should be removed.
+    check_get(10, 30, &[0, 1, 2], &engine, false);
+    check_get(30, 50, &[0, 1, 2], &engine, true);
+    check_iterater(30, 50, &engine);
+
+    // Trigger L0 compaction.
+    for i in 1..=10 {
+        load_data(50 + (i - 1) * 10, 50 + i * 10, applier_tx.clone());
+        let mut wb = WriteBatch::new(1);
+        wb.set_switch_mem_table();
+        write_data(wb, &applier_tx);
+    }
+    // Waiting for L0 compaction.
+    for _ in 0..10 {
+        if engine.get_shard_stat(1).l0_table_count == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(engine.get_shard_stat(1).l0_table_count < 10);
+    // Unsafe destroy keys [100, 150).
+    let mut wb = WriteBatch::new(1);
+    let key = i_to_key(100);
+    wb.set_property(DEL_PREFIXES_KEY, &key[..key.len() - 2]);
+    write_data(wb, &applier_tx);
+    wait_for_destroying_range();
+    check_get(100, 150, &[0, 1, 2], &engine, false);
+    check_get(50, 100, &[0, 1, 2], &engine, true);
+
+    // Clean all data.
+    let mut wb = WriteBatch::new(1);
+    wb.set_property(DEL_PREFIXES_KEY, b"key");
+    write_data(wb, &applier_tx);
+    wait_for_destroying_range();
+    check_get(10, 150, &[0, 1, 2], &engine, false);
+
+    // No data exists and delete-prefixes can be cleaned too.
+    let mut wb = WriteBatch::new(1);
+    wb.set_property(DEL_PREFIXES_KEY, b"key");
+    write_data(wb, &applier_tx);
+    wait_for_destroying_range();
 }
 
 #[derive(Clone)]
@@ -387,6 +379,7 @@ impl MetaApplier {
     fn run(&self) {
         loop {
             let cs = unwrap_or_return!(self.meta_rx.recv(), "meta_applier recv");
+            self.engine.meta_committed(&cs);
             unwrap_or_return!(
                 self.engine
                     .apply_change_set(self.engine.prepare_change_set(cs, false).unwrap()),
@@ -480,7 +473,7 @@ fn new_test_options(path: impl AsRef<Path>) -> Options {
     opts.table_builder_options.block_size = 4 << 10;
     opts.table_builder_options.max_table_size = 16 << 10;
     opts.max_mem_table_size = 16 << 10;
-    opts.num_compactors = 1;
+    opts.num_compactors = 2;
     opts
 }
 

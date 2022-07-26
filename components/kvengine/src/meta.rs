@@ -132,8 +132,8 @@ impl ShardMeta {
             self.apply_compaction(cs.get_compaction());
             return;
         }
-        if !cs.has_destroy_range() {
-            self.apply_destroy_range(cs.get_destroy_range());
+        if cs.has_destroy_range() {
+            self.apply_destroy_range(cs);
             return;
         }
         if cs.has_ingest_files() {
@@ -141,8 +141,24 @@ impl ShardMeta {
             return;
         }
         if !cs.get_property_key().is_empty() {
-            self.properties
-                .set(cs.get_property_key(), cs.get_property_value());
+            if cs.get_property_merge() {
+                // Now only DEL_PREFIXES_KEY is mergeable.
+                assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
+                let prefix = cs.get_property_value();
+                self.properties.set(
+                    DEL_PREFIXES_KEY,
+                    &self
+                        .properties
+                        .get(DEL_PREFIXES_KEY)
+                        .map(|b| DeletePrefixes::unmarshal(b.chunk()))
+                        .unwrap_or_default()
+                        .merge(prefix)
+                        .marshal(),
+                );
+            } else {
+                self.properties
+                    .set(cs.get_property_key(), cs.get_property_value());
+            }
             return;
         }
         panic!("unexpected change set {:?}", cs)
@@ -293,9 +309,29 @@ impl ShardMeta {
         }
     }
 
-    fn apply_destroy_range(&mut self, comp: &pb::DestroyRange) {
-        for deleted in comp.get_table_deletes() {
+    fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
+        assert!(cs.has_destroy_range());
+        let dr = cs.get_destroy_range();
+        for deleted in dr.get_table_deletes() {
             self.delete_file(deleted.get_id());
+        }
+        for created in dr.get_table_creates() {
+            self.add_file(
+                created.id,
+                created.cf,
+                created.level,
+                created.get_smallest(),
+                created.get_biggest(),
+            );
+        }
+        // ChangeSet of DestroyRange contains the corresponding delete-prefixes which should be
+        // cleaned up.
+        assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
+        if let Some(data) = self.properties.get(DEL_PREFIXES_KEY) {
+            let old = DeletePrefixes::unmarshal(data.chunk());
+            let done = DeletePrefixes::unmarshal(cs.get_property_value());
+            self.properties
+                .set(DEL_PREFIXES_KEY, &old.split(&done).marshal());
         }
     }
 

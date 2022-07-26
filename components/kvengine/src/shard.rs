@@ -130,7 +130,7 @@ impl Shard {
 
     pub(crate) fn refresh_states(&self) {
         self.refresh_estimated_size_and_entries();
-        self.refresh_compaction_priority(false);
+        self.refresh_compaction_priority();
     }
 
     fn refresh_estimated_size_and_entries(&self) {
@@ -159,59 +159,12 @@ impl Shard {
         self.set_data(new_data);
     }
 
-    /// Cleans all delete prefixes if there is no data overlapped with them.
-    fn clean_del_prefix(&self) {
+    pub(crate) fn merge_del_prefix(&self, prefix: &[u8]) {
         let data = self.get_data();
-        if data.del_prefixes.is_empty() {
-            return;
-        }
-        // To avoid unnecessary memory copy, we collect indexes of prefixes that
-        // need to be cleaned first, and then creates a new DeletePrefixes.
-        let need_cleans: Vec<usize> = data
-            .del_prefixes
-            .prefixes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                let mut p_n = p.to_vec();
-                tidb_query_common::util::convert_to_prefix_next(&mut p_n);
-                if data.mem_tbls.iter().any(|t| t.has_data_in_range(&p, &p_n)) {
-                    return None;
-                }
-                if data
-                    .l0_tbls
-                    .iter()
-                    .any(|t| t.smallest() <= p_n.as_slice() && p.as_slice() <= t.biggest())
-                {
-                    return None;
-                }
-                let mut retain = false;
-                data.for_each_level(|_, lh| {
-                    retain = lh
-                        .tables
-                        .iter()
-                        .any(|t| t.smallest() <= p_n.as_slice() && p.as_slice() <= t.biggest());
-                    retain
-                });
-                (!retain).then(|| i)
-            })
-            .collect();
-        if need_cleans.is_empty() {
-            return;
-        }
-        let new_del_prefixes = data
-            .del_prefixes
-            .prefixes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| (!need_cleans.contains(&i)).then(|| p.clone()))
-            .collect();
         let new_data = ShardData::new(
             data.start.clone(),
             data.end.clone(),
-            DeletePrefixes {
-                prefixes: new_del_prefixes,
-            },
+            data.del_prefixes.merge(prefix),
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
             data.cfs.clone(),
@@ -313,21 +266,12 @@ impl Shard {
         self.initial_flushed.load(Acquire)
     }
 
-    pub(crate) fn refresh_compaction_priority(&self, force: bool) {
+    pub(crate) fn refresh_compaction_priority(&self) {
         let mut max_pri = CompactionPriority::default();
         max_pri.shard_id = self.id;
         max_pri.shard_ver = self.ver;
         max_pri.cf = -1;
-        self.clean_del_prefix();
         let data = self.get_data();
-        if data.full_destroyed_table_exists() {
-            // Destroy-range has the highest priority.
-            max_pri.destroy_range = true;
-            max_pri.score = 10.0;
-            let mut lock = self.compaction_priority.write().unwrap();
-            *lock = Some(max_pri);
-            return;
-        }
         if data.l0_tbls.len() > 2 {
             let size_score = data.get_l0_total_size() as f64 / self.opt.base_size as f64;
             let num_tbl_score = data.l0_tbls.len() as f64 / 4.0;
@@ -356,11 +300,7 @@ impl Shard {
             }
         }
         let mut lock = self.compaction_priority.write().unwrap();
-        if !force && max_pri.score <= 1.0 {
-            *lock = None
-        } else {
-            *lock = Some(max_pri);
-        }
+        *lock = (max_pri.score > 1.0).then(|| max_pri);
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {
@@ -389,8 +329,15 @@ impl Shard {
         self.data.read().unwrap().all_presisted()
     }
 
+    pub(crate) fn del_prefixes_is_empty(&self) -> bool {
+        self.data.read().unwrap().del_prefixes.is_empty()
+    }
+
     pub(crate) fn ready_to_compact(&self) -> bool {
-        self.is_active() && self.get_initial_flushed() && self.get_compaction_priority().is_some()
+        self.is_active()
+            && self.get_initial_flushed()
+            && (self.get_compaction_priority().is_some()
+                || self.get_data().ready_to_destroy_range())
     }
 }
 
@@ -557,50 +504,21 @@ impl ShardDataCore {
         self.mem_tbls.len() == 1 && self.mem_tbls[0].size() == 0
     }
 
-    pub fn full_destroyed_table_exists(&self) -> bool {
-        if self.del_prefixes.is_empty() {
-            return false;
-        }
-        let mut exists = self
-            .l0_tbls
-            .iter()
-            .any(|l0| self.del_prefixes.cover_range(l0.smallest(), l0.biggest()));
-        if exists {
-            return true;
-        }
-        self.for_each_level(|_, lh| {
-            exists = lh
-                .tables
-                .iter()
-                .any(|tbl| self.del_prefixes.cover_range(tbl.smallest(), tbl.biggest()));
-            exists
-        });
-        exists
+    pub fn writable_mem_table_has_data_in_deleted_prefix(&self) -> bool {
+        let mem_tbl = self.get_writable_mem_table();
+        self.del_prefixes
+            .delete_ranges()
+            .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
     }
 
-    pub fn get_tables_should_be_destroyed(&self, cf: usize, level: usize) -> Vec<u64> {
-        if level == 0 {
-            return self
-                .l0_tbls
-                .iter()
-                .filter_map(|l0| {
-                    self.del_prefixes
-                        .cover_range(l0.smallest(), l0.biggest())
-                        .then(|| l0.id())
-                })
-                .collect();
-        }
-        assert!(cf < NUM_CFS && level <= CF_LEVELS[cf]);
-        let lh = self.get_cf(cf).get_level(level);
-        return lh
-            .tables
-            .iter()
-            .filter_map(|l0| {
+    pub fn ready_to_destroy_range(&self) -> bool {
+        !self.del_prefixes.is_empty()
+            // No memtable contains data covered by deleted prefixes.
+            && !self.mem_tbls.iter().any(|mem_tbl| {
                 self.del_prefixes
-                    .cover_range(l0.smallest(), l0.biggest())
-                    .then(|| l0.id())
+                    .delete_ranges()
+                    .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
             })
-            .collect();
     }
 }
 
@@ -885,12 +803,41 @@ pub fn get_splitting_start_end<'a: 'b, 'b>(
     (start_key, end_key)
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default)]
 pub struct DeletePrefixes {
     pub(crate) prefixes: Vec<Vec<u8>>,
+    // prefixes_nexts are prefix-next keys of prefixes, i.e., [prefixes[i], prefixes_nexts[i]) is
+    // the range that should be destroyed.
+    prefixes_nexts: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for DeletePrefixes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeletePrefixes")
+            .field(
+                "prefixes",
+                &self
+                    .prefixes
+                    .iter()
+                    .map(|p| log_wrappers::Value::key(&p))
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl DeletePrefixes {
+    fn gen_prefixes_nexts(prefixes: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        prefixes
+            .iter()
+            .map(|p| {
+                let mut p_n = p.to_vec();
+                tidb_query_common::util::convert_to_prefix_next(&mut p_n);
+                p_n
+            })
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.prefixes.is_empty()
     }
@@ -910,9 +857,19 @@ impl DeletePrefixes {
         }
         new_prefixes.push(prefix.to_vec());
         new_prefixes.sort_unstable();
+        let new_prefixes_nexts = DeletePrefixes::gen_prefixes_nexts(&new_prefixes);
         Self {
             prefixes: new_prefixes,
+            prefixes_nexts: new_prefixes_nexts,
         }
+    }
+
+    /// Removes all prefixes in the `other` one.
+    pub fn split(&self, other: &DeletePrefixes) -> Self {
+        let mut new = self.clone();
+        new.prefixes.retain(|p| !other.prefixes.contains(p));
+        new.prefixes_nexts = DeletePrefixes::gen_prefixes_nexts(&new.prefixes);
+        new
     }
 
     pub fn marshal(&self) -> Vec<u8> {
@@ -931,11 +888,15 @@ impl DeletePrefixes {
             prefixes.push(data[..len].to_vec());
             data.advance(len);
         }
-        Self { prefixes }
+        let prefixes_nexts = DeletePrefixes::gen_prefixes_nexts(&prefixes);
+        Self {
+            prefixes,
+            prefixes_nexts,
+        }
     }
 
     pub fn build_split(&self, start: &[u8], end: &[u8]) -> Self {
-        let prefixes = self
+        let prefixes: Vec<_> = self
             .prefixes
             .iter()
             .filter(|prefix| {
@@ -943,7 +904,11 @@ impl DeletePrefixes {
             })
             .cloned()
             .collect();
-        Self { prefixes }
+        let prefixes_nexts = DeletePrefixes::gen_prefixes_nexts(&prefixes);
+        Self {
+            prefixes,
+            prefixes_nexts,
+        }
     }
 
     pub fn cover_prefix(&self, prefix: &[u8]) -> bool {
@@ -955,13 +920,37 @@ impl DeletePrefixes {
             .iter()
             .any(|p| start.starts_with(&p) && end.starts_with(&p))
     }
+
+    pub fn delete_ranges(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.prefixes
+            .iter()
+            .map(|p| p.as_slice())
+            .zip(self.prefixes_nexts.iter().map(|p| p.as_slice()))
+    }
 }
 
 #[test]
 fn test_delete_prefix() {
+    let assert_prefix_invariant = |del_prefix: &DeletePrefixes| {
+        assert_eq!(del_prefix.prefixes.len(), del_prefix.prefixes_nexts.len());
+        assert_eq!(
+            del_prefix.prefixes.len(),
+            del_prefix.delete_ranges().count()
+        );
+        assert!(del_prefix.delete_ranges().all(|(p, p_n)| {
+            let mut p_c = p.to_vec();
+            tidb_query_common::util::convert_to_prefix_next(&mut p_c);
+            p_c == p_n
+        }));
+    };
+
     let mut del_prefix = DeletePrefixes::default();
+    assert_prefix_invariant(&del_prefix);
+    assert!(del_prefix.is_empty());
     del_prefix = del_prefix.merge("101".as_bytes());
+    assert!(!del_prefix.is_empty());
     assert_eq!(del_prefix.prefixes.len(), 1);
+    assert_prefix_invariant(&del_prefix);
     for prefix in ["1010", "101"] {
         assert!(del_prefix.cover_prefix(prefix.as_bytes()));
     }
@@ -970,8 +959,10 @@ fn test_delete_prefix() {
     }
 
     del_prefix = del_prefix.merge("105".as_bytes());
+    assert_prefix_invariant(&del_prefix);
     let bin = del_prefix.marshal();
     del_prefix = DeletePrefixes::unmarshal(&bin);
+    assert_prefix_invariant(&del_prefix);
     assert_eq!(del_prefix.prefixes.len(), 2);
     for prefix in ["1010", "101", "1050", "105"] {
         assert!(del_prefix.cover_prefix(prefix.as_bytes()));
@@ -981,6 +972,7 @@ fn test_delete_prefix() {
     }
 
     del_prefix = del_prefix.merge("10".as_bytes());
+    assert_prefix_invariant(&del_prefix);
     assert_eq!(del_prefix.prefixes.len(), 1);
     for prefix in ["10", "101", "103", "104"] {
         assert!(del_prefix.cover_prefix(prefix.as_bytes()));
@@ -992,6 +984,7 @@ fn test_delete_prefix() {
     del_prefix = DeletePrefixes::default();
     del_prefix = del_prefix.merge("101".as_bytes());
     del_prefix = del_prefix.merge("102".as_bytes());
+    assert_prefix_invariant(&del_prefix);
     for (start, end) in [("101", "1011"), ("102", "1022")] {
         assert!(del_prefix.cover_range(start.as_bytes(), end.as_bytes()));
     }
@@ -1004,16 +997,42 @@ fn test_delete_prefix() {
     del_prefix = del_prefix.merge("1033".as_bytes());
     del_prefix = del_prefix.merge("1055".as_bytes());
     del_prefix = del_prefix.merge("107".as_bytes());
+    assert_prefix_invariant(&del_prefix);
 
     let split_del_range = del_prefix.build_split("1033".as_bytes(), "1055".as_bytes());
+    assert_prefix_invariant(&split_del_range);
     assert_eq!(split_del_range.prefixes.len(), 1);
     assert_eq!(&split_del_range.prefixes[0], "1033".as_bytes());
 
     let split_del_range = del_prefix.build_split("1034".as_bytes(), "1055".as_bytes());
+    assert_prefix_invariant(&split_del_range);
     assert_eq!(split_del_range.prefixes.len(), 0);
 
     let split_del_range = del_prefix.build_split("10334".as_bytes(), "10555".as_bytes());
+    assert_prefix_invariant(&split_del_range);
     assert_eq!(split_del_range.prefixes.len(), 2);
     assert_eq!(&split_del_range.prefixes[0], "1033".as_bytes());
     assert_eq!(&split_del_range.prefixes[1], "1055".as_bytes());
+
+    del_prefix = DeletePrefixes::default()
+        .merge("100".as_bytes())
+        .merge("200".as_bytes())
+        .merge("300".as_bytes());
+    assert_prefix_invariant(&del_prefix);
+    del_prefix = del_prefix.split(&DeletePrefixes::default().merge("100".as_bytes()));
+    assert_prefix_invariant(&del_prefix);
+    assert_eq!(del_prefix.prefixes.len(), 2);
+    assert!(!del_prefix.cover_prefix("100".as_bytes()));
+    assert!(del_prefix.cover_prefix("200".as_bytes()));
+    assert!(del_prefix.cover_prefix("300".as_bytes()));
+    del_prefix = del_prefix.split(
+        &DeletePrefixes::default()
+            .merge("200".as_bytes())
+            .merge("300".as_bytes()),
+    );
+    assert_prefix_invariant(&del_prefix);
+    assert_eq!(del_prefix.prefixes.len(), 0);
+    assert!(!del_prefix.cover_prefix("100".as_bytes()));
+    assert!(!del_prefix.cover_prefix("200".as_bytes()));
+    assert!(!del_prefix.cover_prefix("300".as_bytes()));
 }

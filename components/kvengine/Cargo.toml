@@ -57,6 +57,7 @@ txn_types = { path = "../txn_types", default-features = false }
 xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-serde", features = ["serde"] }
 zstd-sys = "1.6.3+zstd.1.5.2"
 tidb_query_common = { path = "../tidb_query_common", default-features = false }
+log_wrappers = { path = "../log_wrappers" }
 
 [dependencies.rocksdb]
 git = "https://github.com/tikv/rust-rocksdb.git"

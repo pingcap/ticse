@@ -19,10 +19,10 @@ use crate::{
     dfs,
     table::{
         search,
-        sstable::{self, InMemFile, SSTable},
+        sstable::{self, InMemFile, L0Builder, SSTable},
     },
     Error::RemoteCompaction,
-    *,
+    Iterator, *,
 };
 
 #[derive(Clone)]
@@ -46,7 +46,7 @@ impl CompactionClient {
         }
     }
 
-    pub(crate) fn compact(&self, req: CompactionRequest) -> Result<pb::Compaction> {
+    pub(crate) fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
         if self.client.is_none() {
             local_compact(self.dfs.clone(), req)
         } else {
@@ -74,7 +74,7 @@ impl CompactionClient {
         }
     }
 
-    async fn remote_compact(&self, comp_req: &CompactionRequest) -> Result<pb::Compaction> {
+    async fn remote_compact(&self, comp_req: &CompactionRequest) -> Result<pb::ChangeSet> {
         let body_str = serde_json::to_string(&comp_req).unwrap();
         let req = hyper::Request::builder()
             .method(hyper::Method::POST)
@@ -97,11 +97,11 @@ impl CompactionClient {
                 String::from_utf8_lossy(body.chunk()).to_string(),
             ));
         }
-        let mut compaction = pb::Compaction::new();
-        if let Err(err) = compaction.merge_from_bytes(&body) {
+        let mut cs = pb::ChangeSet::new();
+        if let Err(err) = cs.merge_from_bytes(&body) {
             return Err(RemoteCompaction(err.to_string()));
         }
-        Ok(compaction)
+        Ok(cs)
     }
 }
 
@@ -117,7 +117,13 @@ pub struct CompactionRequest {
     pub shard_ver: u64,
     pub start: Vec<u8>,
     pub end: Vec<u8>,
+
+    /// If `destroy_range` is true, `in_place_compact_files` will be compacted in place
+    /// to filter out data that covered by `del_prefixes`.
+    pub destroy_range: bool,
     pub del_prefixes: Vec<u8>,
+    // Vec<(id, level, cf)>
+    pub in_place_compact_files: Vec<(u64, u32, i32)>,
 
     // Used for L1+ compaction.
     pub bottoms: Vec<u64>,
@@ -330,18 +336,20 @@ impl Engine {
             info!("avoid shard {}:{} compaction", shard.id, shard.ver);
             return None;
         }
-        let mut cs = new_change_set(id_ver.id, id_ver.ver);
-        let pri = shard.get_compaction_priority()?;
-        if pri.destroy_range {
-            store_bool(&shard.compacting, true);
-            cs.set_destroy_range(self.destroy_range(&shard)?);
-            return Some(Ok(cs));
+        // Destroy range has higher priority than compaction.
+        if shard.get_data().ready_to_destroy_range() {
+            return Some(self.destroy_range(&shard));
         }
-
+        let pri = shard.get_compaction_priority()?;
         let (req, cd) = self.build_compact_request(&shard, pri)?;
         store_bool(&shard.compacting, true);
         if req.level == 0 {
             info!("start compact L0 for {}:{}", req.shard_id, req.shard_ver);
+        } else if is_max_level(req.cf as usize, req.level) {
+            info!(
+                "start compact highest level for CF{} for {}:{}",
+                req.cf, req.shard_id, req.shard_ver
+            );
         } else {
             let cd = cd.unwrap();
             info!(
@@ -377,14 +385,12 @@ impl Engine {
                     })
                     .collect::<Vec<_>>();
                 comp.set_table_creates(tbl_creates.into());
+                let mut cs = new_change_set(id_ver.id, id_ver.ver);
                 cs.set_compaction(comp);
                 return Some(Ok(cs));
             }
         }
-        Some(self.comp_client.compact(req).map(|res| {
-            cs.set_compaction(res);
-            cs
-        }))
+        Some(self.comp_client.compact(req))
     }
 
     pub(crate) fn build_compact_l0_request(&self, shard: &Shard) -> Option<CompactionRequest> {
@@ -451,6 +457,8 @@ impl Engine {
             start: shard.start.to_vec(),
             end: shard.end.to_vec(),
             del_prefixes: shard_data.del_prefixes.marshal(),
+            destroy_range: false,
+            in_place_compact_files: vec![],
             cf,
             level,
             safe_ts: load_u64(&self.managed_safe_ts),
@@ -482,53 +490,76 @@ impl Engine {
         req
     }
 
-    fn destroy_range(&self, shard: &Shard) -> Option<pb::DestroyRange> {
-        info!("start destroying range for {}:{}", shard.id, shard.ver);
-        let mut deletes = vec![];
+    fn destroy_range(&self, shard: &Shard) -> Result<pb::ChangeSet> {
         let data = shard.get_data();
-        let tables = data.get_tables_should_be_destroyed(0, 0);
-        if !tables.is_empty() {
-            info!(
-                "destroyed {} L0 tables for {}:{}",
-                tables.len(),
-                shard.id,
-                shard.ver
-            );
-            deletes.extend(tables.into_iter().map(|id| {
-                let mut table_delete = pb::TableDelete::new();
-                table_delete.set_id(id);
-                table_delete.set_cf(-1);
-                table_delete.set_level(0);
-                table_delete
-            }));
-        }
-        for cf in 0..NUM_CFS {
-            for l in 1..=CF_LEVELS[cf] {
-                let tables = data.get_tables_should_be_destroyed(cf, l);
-                if !tables.is_empty() {
-                    info!(
-                        "destroyed {} L{} CF{} tables for {}:{}",
-                        tables.len(),
-                        l,
-                        cf,
-                        shard.id,
-                        shard.ver
-                    );
-                    deletes.extend(tables.into_iter().map(|id| {
-                        let mut table_delete = pb::TableDelete::new();
-                        table_delete.set_id(id);
-                        table_delete.set_cf(cf as i32);
-                        table_delete.set_level(l as u32);
-                        table_delete
-                    }));
-                }
+        assert!(!data.del_prefixes.is_empty());
+        // Tables that full covered by delete-prefixes.
+        let mut deletes = vec![];
+        // Tables that partially covered by delete-prefixes.
+        let mut overlaps = vec![];
+        for t in &data.l0_tbls {
+            if data.del_prefixes.cover_range(t.smallest(), t.biggest()) {
+                let mut delete = pb::TableDelete::default();
+                delete.set_id(t.id());
+                delete.set_level(0);
+                delete.set_cf(-1);
+                deletes.push(delete);
+            } else if data
+                .del_prefixes
+                .delete_ranges()
+                .any(|(start, end)| t.has_data_in_range(start, end))
+            {
+                overlaps.push((t.id(), 0, -1));
             }
         }
-        (!deletes.is_empty()).then(|| {
-            let mut dr = pb::DestroyRange::new();
+        data.for_each_level(|cf, lh| {
+            for t in lh.tables.iter() {
+                if data.del_prefixes.cover_range(t.smallest(), t.biggest()) {
+                    let mut delete = pb::TableDelete::default();
+                    delete.set_id(t.id());
+                    delete.set_level(lh.level as u32);
+                    delete.set_cf(cf as i32);
+                    deletes.push(delete);
+                } else if data
+                    .del_prefixes
+                    .delete_ranges()
+                    .any(|(start, end)| t.has_overlap(start, end, false))
+                {
+                    overlaps.push((t.id(), lh.level as u32, cf as i32));
+                }
+            }
+            false
+        });
+
+        info!(
+            "start destroying range for {}:{}, {:?}, destroyed: {}, overlapping: {}",
+            shard.id,
+            shard.ver,
+            data.del_prefixes,
+            deletes.len(),
+            overlaps.len()
+        );
+
+        let mut cs = if overlaps.is_empty() {
+            let mut cs = pb::ChangeSet::default();
+            cs.mut_destroy_range().set_table_deletes(deletes.into());
+            cs
+        } else {
+            let mut req = self.new_compact_request(&shard, 0, 0);
+            req.destroy_range = true;
+            req.in_place_compact_files = overlaps;
+            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            let mut cs = self.comp_client.compact(req)?;
+            let dr = cs.mut_destroy_range();
+            deletes.extend(dr.take_table_deletes().into_iter());
             dr.set_table_deletes(deletes.into());
-            dr
-        })
+            cs
+        };
+        cs.set_shard_id(shard.id);
+        cs.set_shard_ver(shard.ver);
+        cs.set_property_key(DEL_PREFIXES_KEY.to_string());
+        cs.set_property_value(data.del_prefixes.marshal());
+        Ok(cs)
     }
 
     pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
@@ -543,8 +574,6 @@ pub(crate) struct CompactionPriority {
     pub score: f64,
     pub shard_id: u64,
     pub shard_ver: u64,
-    /// There are SSTs full covered by `DeletePrefixes`, compaction jobs should remove all them.
-    pub destroy_range: bool,
 }
 
 impl Ord for CompactionPriority {
@@ -1031,52 +1060,178 @@ pub async fn handle_remote_compaction(
         let result = local_compact(dfs, comp_req);
         tx.send(result).unwrap();
     });
-    let result = rx.await.unwrap();
-    if result.is_err() {
-        let err_str = format!("{:?}", result.unwrap_err());
-        error!("compaction failed {}", err_str);
-        let body = hyper::Body::from(err_str);
-        Ok(hyper::Response::builder().status(500).body(body).unwrap())
-    } else {
-        let compaction = result.unwrap();
-        let data = compaction.write_to_bytes().unwrap();
-        Ok(hyper::Response::builder()
-            .status(200)
-            .body(data.into())
-            .unwrap())
+    match rx.await.unwrap() {
+        Ok(cs) => {
+            let data = cs.write_to_bytes().unwrap();
+            Ok(hyper::Response::builder()
+                .status(200)
+                .body(data.into())
+                .unwrap())
+        }
+        Err(err) => {
+            let err_str = format!("{:?}", err);
+            error!("compaction failed {}", err_str);
+            let body = hyper::Body::from(err_str);
+            Ok(hyper::Response::builder().status(500).body(body).unwrap())
+        }
     }
 }
 
-fn local_compact(dfs: Arc<dyn dfs::DFS>, req: CompactionRequest) -> Result<pb::Compaction> {
+fn local_compact(dfs: Arc<dyn dfs::DFS>, req: CompactionRequest) -> Result<pb::ChangeSet> {
+    let mut cs = pb::ChangeSet::new();
+    cs.set_shard_id(req.shard_id);
+    cs.set_shard_ver(req.shard_ver);
+    if req.destroy_range {
+        info!(
+            "start destroying range for {}:{}",
+            req.shard_id, req.shard_ver
+        );
+        let dr = compact_destroy_range(&req, dfs)?;
+        cs.set_destroy_range(dr);
+        info!(
+            "finish destroying range for {}:{}",
+            req.shard_id, req.shard_ver
+        );
+        return Ok(cs);
+    }
+
     let mut comp = pb::Compaction::new();
     comp.set_top_deletes(req.tops.clone());
     comp.set_cf(req.cf as i32);
     comp.set_level(req.level as u32);
     if req.level == 0 {
-        info!("start compact L0 for {}:{}", req.shard_id, req.shard_ver);
+        info!("start compacting L0 for {}:{}", req.shard_id, req.shard_ver);
         let tbls = compact_l0(&req, dfs.clone())?;
         comp.set_table_creates(tbls.into());
         let bot_dels = req.multi_cf_bottoms.into_iter().flatten().collect();
         comp.set_bottom_deletes(bot_dels);
-        info!("finish compact L0 for {}:{}", req.shard_id, req.shard_ver);
-        return Ok(comp);
+        info!(
+            "finish compacting L0 for {}:{}",
+            req.shard_id, req.shard_ver
+        );
+    } else {
+        info!(
+            "start compacting L{} CF{} for {}:{}",
+            req.level, req.cf, req.shard_id, req.shard_ver
+        );
+        let tbls = compact_tables(&req, dfs.clone())?;
+        comp.set_table_creates(tbls.into());
+        comp.set_bottom_deletes(req.bottoms);
+        info!(
+            "finish compacting L{} CF{} for {}:{}",
+            req.level, req.cf, req.shard_id, req.shard_ver
+        );
     }
-    info!(
-        "start compact L{} CF{} for {}:{}",
-        req.level, req.cf, req.shard_id, req.shard_ver
+    cs.set_compaction(comp);
+    Ok(cs)
+}
+
+/// Commpact files in place to remove data covered by delete prefixes.
+fn compact_destroy_range(
+    req: &CompactionRequest,
+    dfs: Arc<dyn dfs::DFS>,
+) -> Result<pb::DestroyRange> {
+    assert!(
+        req.destroy_range && !req.del_prefixes.is_empty() && !req.in_place_compact_files.is_empty()
     );
-    let tbls = compact_tables(&req, dfs.clone())?;
-    comp.set_table_creates(tbls.into());
-    comp.set_bottom_deletes(req.bottoms);
-    info!(
-        "finish compact L{} CF{} for {}:{}",
-        req.level, req.cf, req.shard_id, req.shard_ver
-    );
-    Ok(comp)
+    assert_eq!(req.in_place_compact_files.len(), req.file_ids.len());
+
+    let opts = dfs::Options::new(req.shard_id, req.shard_ver);
+    let mut files: HashMap<u64, InMemFile> = load_table_files(
+        &req.in_place_compact_files
+            .iter()
+            .map(|(id, ..)| *id)
+            .collect::<Vec<_>>(),
+        dfs.clone(),
+        opts,
+    )?
+    .into_iter()
+    .map(|file| (file.id, file))
+    .collect();
+
+    let mut deletes = vec![];
+    let mut creates = vec![];
+    let del_prefixes = DeletePrefixes::unmarshal(&req.del_prefixes);
+    let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
+    for (&(id, level, cf), &new_id) in req.in_place_compact_files.iter().zip(req.file_ids.iter()) {
+        let file = files.remove(&id).unwrap();
+        let (data, smallest, biggest) = if level == 0 {
+            let t = sstable::L0Table::new(Arc::new(file), None).unwrap();
+            let mut builder = L0Builder::new(new_id, req.block_size, t.version());
+            for cf in 0..NUM_CFS {
+                if let Some(cf_t) = t.get_cf(cf) {
+                    let mut iter = cf_t.new_iterator(false, false);
+                    iter.rewind();
+                    while iter.valid() {
+                        let key = iter.key();
+                        if !del_prefixes.cover_prefix(key) {
+                            builder.add(cf, key, iter.value());
+                        }
+                        iter.next_all_version();
+                    }
+                }
+            }
+            if builder.is_empty() {
+                continue;
+            }
+            let data = builder.finish();
+            let (smallest, biggest) = builder.smallest_biggest();
+            (data, smallest.to_vec(), biggest.to_vec())
+        } else {
+            let t = sstable::SSTable::new(Arc::new(file), None).unwrap();
+            let mut builder = sstable::Builder::new(new_id, req.block_size, t.compression_type());
+            let mut iter = t.new_iterator(false, false);
+            iter.rewind();
+            while iter.valid() {
+                let key = iter.key();
+                if !del_prefixes.cover_prefix(key) {
+                    builder.add(key, iter.value());
+                }
+                iter.next_all_version();
+            }
+            if builder.is_empty() {
+                continue;
+            }
+            let mut buf = BytesMut::with_capacity(builder.estimated_size());
+            let res = builder.finish(0, &mut buf);
+            (buf.freeze(), res.smallest, res.biggest)
+        };
+        let tx = tx.clone();
+        let dfs_clone = dfs.clone();
+        dfs.get_runtime().spawn(async move {
+            tx.send(dfs_clone.create(new_id, data, opts).await).unwrap();
+        });
+        let mut delete = pb::TableDelete::new();
+        delete.set_id(id);
+        delete.set_level(level);
+        delete.set_cf(cf);
+        deletes.push(delete);
+        let mut create = pb::TableCreate::new();
+        create.set_id(new_id);
+        create.set_level(level);
+        create.set_cf(cf);
+        create.set_smallest(smallest);
+        create.set_biggest(biggest);
+        creates.push(create);
+    }
+    let mut errors = creates
+        .iter()
+        .filter_map(|_| match rx.recv().unwrap() {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        })
+        .collect::<Vec<_>>();
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap().into());
+    }
+    let mut destroy = pb::DestroyRange::new();
+    destroy.set_table_deletes(deletes.into());
+    destroy.set_table_creates(creates.into());
+    Ok(destroy)
 }
 
 pub(crate) enum CompactMsg {
-    /// The shard is ready to be compacted.
+    /// The shard is ready to be compacted or destroyed range.
     Compact(IDVer),
 
     /// Compaction finished.
@@ -1232,6 +1387,17 @@ impl CompactRunner {
     }
 
     fn pick_highest_pri_pending_shard(&self) -> Option<IDVer> {
+        // Pick the shard that has non-empty delete-prefixes.
+        if let Some(id_ver) = self.pending.iter().find(|id_ver| {
+            self.engine
+                .get_shard_with_ver(id_ver.id, id_ver.ver)
+                .map(|shard| !shard.del_prefixes_is_empty())
+                .unwrap_or(false)
+        }) {
+            return Some(*id_ver);
+        }
+
+        // Find the shard with highest compaction priority.
         self.pending
             .iter()
             .max_by_key(|&&id_ver| {

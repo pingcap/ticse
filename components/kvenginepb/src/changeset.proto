@@ -32,7 +32,8 @@ message ChangeSet {
   IngestFiles ingest_files = 14;
   string property_key = 15;
   bytes property_value = 16;
-  DestroyRange destroy_range = 17;
+  bool property_merge = 17;
+  DestroyRange destroy_range = 18;
 }
 
 message Compaction {
@@ -98,5 +99,8 @@ message Properties {
 }
 
 message DestroyRange {
+  // Tables that full destroyed by destroy range.
   repeated TableDelete tableDeletes = 1;
+  // Tables that only partially destroyed by destroy range.
+  repeated TableCreate tableCreates = 2;
 }
