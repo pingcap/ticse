@@ -76,7 +76,7 @@ COPY components/ ./components/
 COPY src/ ./src/
 
 # Build binaries now
-RUN source /opt/rh/devtoolset-8/enable && CARGO_ARGS=-j1 make build_dist_release
+RUN source /opt/rh/devtoolset-8/enable && CARGO_ARGS=-j1 CMAKE_BUILD_PARALLEL_LEVEL=1 make build_dist_release -j1
 
 # Export to a clean image
 FROM amazonlinux:2022.0.20220504.1
