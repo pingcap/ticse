@@ -550,7 +550,7 @@ fn test_ingest_level() {
     tbl4.biggest = "4000".as_bytes().to_vec();
     snap.mut_l0_creates().push(tbl4);
 
-    let meta = ShardMeta::new(&cs);
+    let meta = ShardMeta::new(1, &cs);
     let assert_get_ingest_level = |smallest: &str, biggest: &str, level| {
         assert_eq!(
             meta.get_ingest_level(smallest.as_bytes(), biggest.as_bytes()),

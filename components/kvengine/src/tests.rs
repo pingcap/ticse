@@ -208,7 +208,7 @@ impl Deref for EngineTester {
 impl EngineTester {
     fn new() -> Self {
         let initial_cs = new_initial_cs();
-        let initial_meta = ShardMeta::new(&initial_cs);
+        let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
         let tmp_dir = TempDir::new().unwrap();
