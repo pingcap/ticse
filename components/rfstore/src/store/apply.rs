@@ -403,7 +403,7 @@ impl Applier {
         if cmd_type != AdminCmdType::CompactLog && cmd_type != AdminCmdType::CommitMerge {
             info!(
                 "execute admin command";
-                "region_id" => self.region_id(),
+                "tag" => self.tag(),
                 "peer_id" => self.id(),
                 "term" => ctx.exec_log_term,
                 "index" => ctx.exec_log_index,
@@ -685,7 +685,7 @@ impl Applier {
         );
         info!(
             "exec ConfChange";
-            "region_id" => self.region_id(),
+            "tag" => self.tag(),
             "peer_id" => self.id(),
             "type" => util::conf_change_type_str(change_type),
             "epoch" => ?region.get_region_epoch(),
@@ -716,7 +716,7 @@ impl Applier {
                     if !util::is_learner(p) || p.get_id() != peer.get_id() {
                         error!(
                             "can't add duplicated peer";
-                            "region_id" => self.region_id(),
+                            "tag" => self.tag(),
                             "peer_id" => self.id(),
                             "peer" => ?peer,
                             "region" => ?&self.region
@@ -740,7 +740,7 @@ impl Applier {
                     .inc();
                 info!(
                     "add peer successfully";
-                    "region_id" => self.region_id(),
+                    "tag" => self.tag(),
                     "peer_id" => self.id(),
                     "peer" => ?peer,
                     "region" => ?&self.region
@@ -756,7 +756,7 @@ impl Applier {
                     if &p != peer {
                         error!(
                             "ignore remove unmatched peer";
-                            "region_id" => self.region_id(),
+                            "tag" => self.tag(),
                             "peer_id" => self.id(),
                             "expect_peer" => ?peer,
                             "get_peeer" => ?p
@@ -776,7 +776,7 @@ impl Applier {
                 } else {
                     error!(
                         "remove missing peer";
-                        "region_id" => self.region_id(),
+                        "tag" => self.tag(),
                         "peer_id" => self.id(),
                         "peer" => ?peer,
                         "region" => ?&self.region
@@ -793,7 +793,7 @@ impl Applier {
                     .inc();
                 info!(
                     "remove peer successfully";
-                    "region_id" => self.region_id(),
+                    "tag" => self.tag(),
                     "peer_id" => self.id(),
                     "peer" => ?peer,
                     "region" => ?&self.region
@@ -807,7 +807,7 @@ impl Applier {
                 if util::find_peer(&region, store_id).is_some() {
                     error!(
                         "can't add duplicated learner";
-                        "region_id" => self.region_id(),
+                        "tag" => self.tag(),
                         "peer_id" => self.id(),
                         "peer" => ?peer,
                         "region" => ?&self.region
@@ -825,7 +825,7 @@ impl Applier {
                     .inc();
                 info!(
                     "add learner successfully";
-                    "region_id" => self.region_id(),
+                    "tag" => self.tag(),
                     "peer_id" => self.id(),
                     "peer" => ?peer,
                     "region" => ?&self.region
@@ -857,7 +857,7 @@ impl Applier {
 
         info!(
             "exec ConfChangeV2";
-            "region_id" => self.region_id(),
+            "tag" => self.tag(),
             "peer_id" => self.id(),
             "kind" => ?ConfChangeKind::confchange_kind(changes.len()),
             "epoch" => ?self.region.get_region_epoch(),
@@ -922,7 +922,7 @@ impl Applier {
                 (None, ConfChangeType::RemoveNode) => {
                     error!(
                         "remove missing peer";
-                        "region_id" => self.region_id(),
+                        "tag" => self.region_id(),
                         "peer_id" => self.id(),
                         "peer" => ?peer,
                         "region" => ?&self.region,
@@ -946,7 +946,7 @@ impl Applier {
                     {
                         error!(
                             "can't add duplicated peer";
-                            "region_id" => self.region_id(),
+                            "tag" => self.tag(),
                             "peer_id" => self.id(),
                             "peer" => ?peer,
                             "exist peer" => ?exist_peer,
@@ -985,7 +985,7 @@ impl Applier {
                     {
                         error!(
                             "can't remove voter directly";
-                            "region_id" => self.region_id(),
+                            "tag" => self.tag(),
                             "peer_id" => self.id(),
                             "peer" => ?peer,
                             "region" => ?&self.region
@@ -1001,7 +1001,7 @@ impl Applier {
                             if &p != peer {
                                 error!(
                                     "ignore remove unmatched peer";
-                                    "region_id" => self.region_id(),
+                                    "tag" => self.tag(),
                                     "peer_id" => self.id(),
                                     "expect_peer" => ?peer,
                                     "get_peeer" => ?p
@@ -1029,7 +1029,7 @@ impl Applier {
         region.mut_region_epoch().set_conf_ver(conf_ver);
         info!(
             "conf change successfully";
-            "region_id" => self.region_id(),
+            "tag" => self.tag(),
             "peer_id" => self.id(),
             "changes" => ?changes,
             "original region" => ?&self.region,
@@ -1105,7 +1105,7 @@ impl Applier {
         region.mut_region_epoch().set_conf_ver(conf_ver);
         info!(
             "leave joint state successfully";
-            "region_id" => self.region_id(),
+            "tag" => self.tag(),
             "peer_id" => self.id(),
             "region" => ?&region,
         );
@@ -1319,7 +1319,7 @@ impl Applier {
     fn handle_registration(&mut self, reg: MsgRegistration) {
         info!(
             "re-register to applier";
-            "region_id" => self.region.get_id(),
+            "tag" => self.tag(),
             "peer_id" => self.get_peer().get_id(),
             "term" => reg.term,
             "reg_region_id" => reg.region.get_id(),
@@ -1331,12 +1331,11 @@ impl Applier {
     }
 
     fn destroy(&mut self, _: &mut ApplyContext) {
-        let region_id = self.region.get_id();
         let peer_id = self.get_peer().get_id();
         fail_point!("before_peer_destroy_1003", peer_id == 1003, |_| {});
         info!(
             "remove applier";
-            "region_id" => region_id,
+            "tag" => self.tag(),
             "peer_id" => peer_id,
         );
         self.stopped = true;

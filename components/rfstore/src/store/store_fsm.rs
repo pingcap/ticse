@@ -991,7 +991,7 @@ impl<'a> StoreMsgHandler<'a> {
             // Notify pd immediately to let it update the region meta.
             info!(
                 "notify pd with split";
-                "region_id" => peer_fsm.region_id(),
+                "tag" => peer_fsm.peer.tag(),
                 "peer_id" => peer_fsm.peer_id(),
                 "split_count" => regions.len(),
             );
@@ -1003,7 +1003,7 @@ impl<'a> StoreMsgHandler<'a> {
             if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
                 error!(
                     "failed to notify pd";
-                    "region_id" => peer_fsm.region_id(),
+                    "tag" => peer_fsm.peer.tag(),
                     "peer_id" => peer_fsm.peer_id(),
                     "err" => %e,
                 );
@@ -1045,6 +1045,7 @@ impl<'a> StoreMsgHandler<'a> {
             // Insert new regions and validation
             info!(
                 "insert new region";
+                "tag" => peer_fsm.peer.tag(),
                 "region_id" => new_region_id,
                 "region" => ?new_region,
             );
@@ -1197,7 +1198,7 @@ impl<'a> StoreMsgHandler<'a> {
             // Notify pd immediately.
             info!(
                 "notify pd with change peer region";
-                "region_id" => peer_fsm.region_id(),
+                "tag" => peer_fsm.peer.tag(),
                 "peer_id" => peer_fsm.peer_id(),
                 "region" => ?peer_fsm.peer.region(),
             );
@@ -1211,7 +1212,7 @@ impl<'a> StoreMsgHandler<'a> {
             if remove_self || demote_self {
                 warn!(
                     "Removing or demoting leader";
-                    "region_id" => peer_fsm.region_id(),
+                    "tag" => peer_fsm.peer.tag(),
                     "peer_id" => peer_fsm.peer_id(),
                     "remove" => remove_self,
                     "demote" => demote_self,
@@ -1273,7 +1274,7 @@ impl<'a> StoreMsgHandler<'a> {
         fail_point!("destroy_peer");
         info!(
             "starts destroy";
-            "region_id" => peer_fsm.region_id(),
+            "tag" => peer_fsm.peer.tag(),
             "peer_id" => peer_fsm.peer_id(),
         );
         let region_id = peer_fsm.region_id();
@@ -1302,7 +1303,7 @@ impl<'a> StoreMsgHandler<'a> {
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
                 "failed to notify pd";
-                "region_id" => peer_fsm.region_id(),
+                "tag" => peer_fsm.peer.tag(),
                 "peer_id" => peer_fsm.peer_id(),
                 "err" => %e,
             );
