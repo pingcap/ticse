@@ -75,7 +75,7 @@ pub(crate) enum StaleState {
 }
 
 pub(crate) fn notify_stale_req(term: u64, cb: Callback, reason: &str) {
-    info!("notify stale req backtrace reason: {}", reason);
+    info!("notify stale req reason: {}", reason);
     let resp = cmd_resp::err_resp(Error::StaleCommand, term);
     cb.invoke_with_response(resp);
 }
