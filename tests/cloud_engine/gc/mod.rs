@@ -220,6 +220,49 @@ fn test_raft_log_gc() {
     cluster.stop();
 }
 
+#[test]
+fn test_raft_log_gc_size_limit() {
+    test_util::init_log_for_test();
+    let node_ids = (0..3).map(|_| alloc_node_id()).collect::<Vec<_>>();
+    let mut cluster = ServerCluster::new(node_ids.clone(), |_, cfg| {
+        cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(100);
+        cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(50);
+        cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
+        cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
+        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
+        cfg.raft_store.raft_log_gc_size_limit = Some(ReadableSize::kb(1));
+    });
+    cluster.wait_region_replicated(&[], 3);
+    cluster.stop_node(node_ids[2]);
+
+    let mut client = cluster.new_client();
+    let region_id = client.get_region_id(&[]);
+    let prev_state = cluster
+        .get_rfengine(node_ids[0])
+        .get_truncated_state(region_id)
+        .unwrap();
+    for i in 0..50 {
+        client.put_kv(i * 20..(i + 1) * 20, gen_key, gen_val);
+    }
+    for i in 0..10 {
+        let curr_state = cluster
+            .get_rfengine(node_ids[0])
+            .get_truncated_state(region_id)
+            .unwrap();
+        if curr_state.0 > prev_state.0 {
+            break;
+        }
+        if i == 9 {
+            panic!(
+                "raft log gc size limit doesn't take effect, {:?}",
+                curr_state
+            );
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    cluster.stop();
+}
+
 fn get_shard_stats(cluster: &ServerCluster, region_id: u64) -> Vec<ShardStats> {
     let nodes = cluster.get_nodes();
     nodes

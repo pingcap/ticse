@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{mpsc::Receiver, Arc},
@@ -14,11 +14,22 @@ use tikv_util::time::Instant;
 
 use crate::{log_batch::RaftLogBlock, write_batch::RegionBatch, *};
 
+#[derive(Default, Clone, Debug)]
+struct TruncatedState {
+    index: u64,
+    term: u64,
+    /// `pending_epoch` records the corresponding epoch when truncating all logs.
+    pending_epoch: Option<u32>,
+}
+
 pub(crate) struct Worker {
     dir: PathBuf,
     epoches: Vec<Epoch>,
-    // region_id -> (truncated_idx, truncated_term)
-    truncated: HashMap<u64, (u64, u64)>,
+    /// When truncates all logs of a region, which means the region is removed from the store,
+    /// it's possible that there are some raft logs of the region left in uncomapcted WALs, and the
+    /// region can be moved back and truncated again, so that we track truncated state in a FIFO
+    /// queue, only when the corresponding WAL is compacted, the truncated state is poped.
+    truncated: HashMap<u64, VecDeque<TruncatedState>>,
     writer: DirectWriter,
     task_rx: Receiver<Task>,
     all_states: HashMap<u64, BTreeMap<Bytes, Bytes>>,
@@ -142,10 +153,13 @@ impl Worker {
         let mut batch = WriteBatch::default();
         let mut it = WALIterator::new(self.dir.clone(), epoch_id);
         it.iterate(|mut region_batch| {
-            if let Some((truncated_idx, truncated_term)) =
-                self.truncated.get(&region_batch.region_id)
-            {
-                region_batch.truncate(*truncated_idx, *truncated_term);
+            if let Some(truncated_state) = self.get_truncated_state(region_batch.region_id) {
+                if region_batch.truncated_idx == TRUNCATE_ALL_INDEX
+                    && truncated_state.pending_epoch == Some(epoch_id)
+                {
+                    self.pop_truncated_state(region_batch.region_id);
+                }
+                region_batch.truncate(truncated_state.index, truncated_state.term);
             }
             batch.merge_region(region_batch);
         })?;
@@ -231,6 +245,39 @@ impl Worker {
         Ok(())
     }
 
+    fn insert_truncated_state(
+        &mut self,
+        region_id: u64,
+        truncated_index: u64,
+        truncated_term: u64,
+    ) {
+        let q = self.truncated.entry(region_id).or_insert_with(|| {
+            let mut q = VecDeque::new();
+            q.push_back(Default::default());
+            q
+        });
+        let state = q.back_mut().unwrap();
+        state.index = truncated_index;
+        state.term = truncated_term;
+        if truncated_index == TRUNCATE_ALL_INDEX {
+            state.pending_epoch = Some(self.epoches.last().map(|e| e.id + 1).unwrap_or(1));
+            q.push_back(Default::default());
+        }
+    }
+
+    fn get_truncated_state(&self, region_id: u64) -> Option<TruncatedState> {
+        self.truncated
+            .get(&region_id)
+            .and_then(|q| q.front().cloned())
+    }
+
+    fn pop_truncated_state(&mut self, region_id: u64) {
+        let _ = self
+            .truncated
+            .get_mut(&region_id)
+            .and_then(|q| q.pop_front());
+    }
+
     fn handle_truncate_task(
         &mut self,
         region_id: u64,
@@ -241,8 +288,7 @@ impl Worker {
         let timer = Instant::now_coarse();
         drop(truncated);
         ENGINE_TRUNCATE_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
-        self.truncated
-            .insert(region_id, (truncated_index, truncated_term));
+        self.insert_truncated_state(region_id, truncated_index, truncated_term);
         let mut removed_epoch_ids = HashSet::new();
         let mut remove_cnt = 0;
         let mut retain_cnt = 0;
