@@ -1117,10 +1117,7 @@ impl<'a> PeerMsgHandler<'a> {
             let applied_term = self.peer.get_store().applied_index_term();
             // Try to advance applied_idx.
             if persisted_log_idx < applied_idx {
-                let shard_data_all_persisted = self
-                    .ctx
-                    .global
-                    .engines
+                let shard_data_all_persisted = engines
                     .kv
                     .get_shard(region_id)
                     .unwrap()
