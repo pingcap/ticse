@@ -385,14 +385,15 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_raft_message(&mut self, mut msg: RaftMessage) -> Result<()> {
-        debug!(
-            "handle raft message";
-            "tag" => self.peer.tag(),
-            "peer_id" => self.fsm.peer_id(),
-            "message_type" => %util::MsgType(&msg),
-            "from_peer_id" => msg.get_from_peer().get_id(),
-            "to_peer_id" => msg.get_to_peer().get_id(),
-        );
+        let msg_debug = MsgDebug(&msg);
+        if msg_debug.need_log() {
+            debug!(
+                "handle raft message";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+                "message" => %msg_debug,
+            );
+        }
 
         if !self.validate_raft_msg(&msg) {
             return Ok(());
@@ -948,16 +949,13 @@ impl<'a> PeerMsgHandler<'a> {
         let cb = Callback::write(Box::new(move |resp| {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
-                warn!(
-                    "failed to propose engine change set {:?} for {:?}",
-                    err_msg, tag
-                );
+                warn!("{} failed to propose engine change set {:?}", tag, err_msg);
                 // TODO(x): handle the error.
                 // We need to detect if this error can be retried and retry it.
                 // Or we may lose data if it is a flush.
                 // And we need to stop propose change set if previous change set propose failed.
             } else {
-                info!("proposed meta change event for {:?}", tag);
+                info!("{} proposed meta change event", tag);
             }
         }));
         self.propose_raft_command(req, cb);
@@ -1008,6 +1006,13 @@ impl<'a> PeerMsgHandler<'a> {
                     self.fsm.peer.post_apply(self.ctx, &apply_result);
                 } else {
                     self.peer.mut_store().on_persist_apply_result = Some(apply_result);
+                }
+                let on_apply_snapshot_msgs =
+                    std::mem::take(&mut self.peer.mut_store().on_apply_snapshot_msgs);
+                for msg in on_apply_snapshot_msgs {
+                    if let Err(err) = self.ctx.global.trans.send(msg) {
+                        error!("failed to send on apply snapshot msg {:?}", err);
+                    }
                 }
             }
         }
@@ -1132,7 +1137,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let meta_data = shard_meta.marshal();
                     info!(
                         "advance data sequence from {} to {}", persisted_log_idx, applied_idx;
-                        "region" => region_id
+                        "region" => self.peer.tag(),
                     );
                     self.ctx
                         .raft_wb
@@ -1222,5 +1227,35 @@ impl PeerMsgHandler<'_> {
         }
 
         Ok(resp)
+    }
+}
+
+pub struct MsgDebug<'a>(pub &'a RaftMessage);
+
+impl MsgDebug<'_> {
+    fn need_log(&self) -> bool {
+        match self.0.get_message().msg_type {
+            MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse => false,
+            _ => true,
+        }
+    }
+}
+
+impl std::fmt::Display for MsgDebug<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = self.0.get_message();
+        write!(
+            f,
+            "{:?}, to: {}, from: {}, term: {}, log_term: {}, index: {}, commit: {}, reject: {}, num_entries: {}",
+            msg.msg_type,
+            msg.to,
+            msg.from,
+            msg.term,
+            msg.log_term,
+            msg.index,
+            msg.commit,
+            msg.reject,
+            msg.get_entries().len(),
+        )
     }
 }
