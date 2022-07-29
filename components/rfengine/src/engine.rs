@@ -1011,15 +1011,9 @@ mod tests {
             wb.append_raft_log(1, &make_log_data(i, 128));
             engine.write(wb).unwrap();
         }
-        // Truncate all logs in the same epoch multiple times.
-        for i in 51..=100 {
-            let mut wb = WriteBatch::new();
-            wb.append_raft_log(1, &make_log_data(i, 128));
-            engine.write(wb).unwrap();
-            let mut wb = WriteBatch::new();
-            wb.truncate_raft_log(1, TRUNCATE_ALL_INDEX, 1);
-            engine.write(wb).unwrap();
-        }
+        let mut wb = WriteBatch::new();
+        wb.truncate_raft_log(1, TRUNCATE_ALL_INDEX, 1);
+        engine.write(wb).unwrap();
         // Trigger WAL rotation twice to compact older WALs.
         let mut wb = WriteBatch::new();
         wb.append_raft_log(2, &make_log_data(1, wal_size));
