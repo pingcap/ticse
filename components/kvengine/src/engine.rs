@@ -274,8 +274,9 @@ impl EngineCore {
         let shard = self.get_shard(shard_id).ok_or(Error::ShardNotFound)?;
         if shard.ver != shard_ver {
             warn!(
-                "shard {} version not match, current {}, request {}",
-                shard_id, shard.ver, shard_ver
+                "shard {} version not match, request {}",
+                shard.tag(),
+                shard_ver,
             );
             return Err(Error::ShardNotMatch);
         }
@@ -469,6 +470,7 @@ impl EngineCore {
                 .unwrap();
         }
         if rejected && (cs.has_compaction() || cs.has_destroy_range()) {
+            // Notify the compaction runner otherwise the shard can't be compacted any more.
             self.compact_tx
                 .send(CompactMsg::Applied(IDVer::new(cs.shard_id, cs.shard_ver)))
                 .unwrap();
