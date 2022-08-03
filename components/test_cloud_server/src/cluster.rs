@@ -310,8 +310,8 @@ pub struct ClusterDataStats {
 }
 
 impl ClusterDataStats {
-    fn add(&mut self, store_id: u64, mut shard_stats: Vec<ShardStats>) {
-        for shard_stat in shard_stats.drain(..) {
+    fn add(&mut self, store_id: u64, shard_stats: Vec<ShardStats>) {
+        for shard_stat in shard_stats {
             let region_shard_stats = self
                 .regions
                 .entry(shard_stat.id)
