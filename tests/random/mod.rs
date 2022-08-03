@@ -33,7 +33,7 @@ fn test_random_workload() {
     });
     cluster.wait_region_replicated(&[], 3);
     let concurrency = 4usize;
-    let timeout = Duration::from_secs(20);
+    let timeout = Duration::from_secs(60);
     let write_counter = Arc::new(AtomicUsize::new(0));
     let mut handles = vec![];
     for _ in 0..concurrency {
