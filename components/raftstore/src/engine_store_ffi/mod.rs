@@ -510,6 +510,9 @@ pub extern "C" fn ffi_handle_link_file(
 }
 
 impl SSTReaderPtr {
+    unsafe fn as_mut_lock(&mut self) -> &mut CloudLockSstReader {
+        &mut *(self.inner as *mut CloudLockSstReader)
+    }
     unsafe fn as_mut(&mut self) -> &mut CloudSstReader {
         &mut *(self.inner as *mut CloudSstReader)
     }
@@ -543,32 +546,47 @@ unsafe extern "C" fn ffi_sst_reader_remained(
     mut reader: SSTReaderPtr,
     type_: ColumnFamilyType,
 ) -> u8 {
-    reader.as_mut().ffi_remained()
+    match type_ {
+        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_remained(),
+        _ => reader.as_mut().ffi_remained(),
+    }
 }
 
 unsafe extern "C" fn ffi_sst_reader_key(
     mut reader: SSTReaderPtr,
     type_: ColumnFamilyType,
 ) -> BaseBuffView {
-    reader.as_mut().ffi_key()
+    match type_ {
+        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_key(),
+        _ => reader.as_mut().ffi_key(),
+    }
 }
 
 unsafe extern "C" fn ffi_sst_reader_val(
     mut reader: SSTReaderPtr,
     type_: ColumnFamilyType,
 ) -> BaseBuffView {
-    reader.as_mut().ffi_val()
+    match type_ {
+        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_val(),
+        _ => reader.as_mut().ffi_val(),
+    }
 }
 
 unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, type_: ColumnFamilyType) {
-    reader.as_mut().ffi_next();
+    match type_ {
+        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_next(),
+        _ => reader.as_mut().ffi_next(),
+    }
 }
 
 unsafe extern "C" fn ffi_gc_sst_reader(reader: SSTReaderPtr, type_: ColumnFamilyType) {
-    if type_ == ColumnFamilyType::Lock {
-        Box::from_raw(reader.inner as *mut CloudLockSstReader);
-    } else {
-        Box::from_raw(reader.inner as *mut CloudSstReader);
+    match type_ {
+        ColumnFamilyType::Lock => {
+            Box::from_raw(reader.inner as *mut CloudLockSstReader);
+        }
+        _ => {
+            Box::from_raw(reader.inner as *mut CloudSstReader);
+        }
     }
 }
 
