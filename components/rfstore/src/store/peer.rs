@@ -1430,6 +1430,8 @@ impl Peer {
                     ctx.raft_wb
                         .set_state(new_meta.id, KV_ENGINE_META_KEY, &new_meta.marshal());
                 }
+                let region_version = new_region.get_region_epoch().get_version();
+                write_initial_raft_state(&mut ctx.raft_wb, new_region.get_id(), region_version);
             }
         }
     }

@@ -583,15 +583,22 @@ fn init_last_term(
 }
 
 // When we bootstrap the region we must call this to initialize region local state first.
-pub fn write_initial_raft_state(raft_wb: &mut rfengine::WriteBatch, region_id: u64) -> Result<()> {
+pub fn write_initial_raft_state(
+    raft_wb: &mut rfengine::WriteBatch,
+    region_id: u64,
+    region_version: u64,
+) {
     let raft_state = RaftState {
         last_index: RAFT_INIT_LOG_INDEX,
         vote: 0,
         term: RAFT_INIT_LOG_TERM,
         commit: RAFT_INIT_LOG_INDEX,
     };
-    raft_wb.set_state(region_id, &raft_state_key(1), &raft_state.marshal());
-    Ok(())
+    raft_wb.set_state(
+        region_id,
+        &raft_state_key(region_version),
+        &raft_state.marshal(),
+    );
 }
 
 pub fn write_peer_state(raft_wb: &mut rfengine::WriteBatch, region: &metapb::Region) {
