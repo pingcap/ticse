@@ -2,10 +2,15 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fmt::{Display, Formatter},
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{mpsc::SyncSender, Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::SyncSender,
+        Arc, Mutex, RwLock,
+    },
     thread::{self, JoinHandle},
 };
 
@@ -79,6 +84,8 @@ pub struct RfEngine {
     pub(crate) task_sender: SyncSender<Task>,
 
     pub(crate) worker_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+
+    pub(crate) engine_id: Arc<AtomicU64>,
 }
 
 impl RfEngine {
@@ -95,6 +102,7 @@ impl RfEngine {
             writer: Arc::new(Mutex::new(writer)),
             task_sender: tx,
             worker_handle: Arc::default(),
+            engine_id: Arc::new(AtomicU64::new(0)),
         };
         let mut offset = 0;
         let mut worker_states = HashMap::new();
@@ -115,7 +123,13 @@ impl RfEngine {
         }
 
         {
-            let mut worker = Worker::new(dir.to_owned(), epoches, rx, worker_states);
+            let mut worker = Worker::new(
+                dir.to_owned(),
+                epoches,
+                rx,
+                worker_states,
+                en.engine_id.clone(),
+            );
             let join_handle = thread::spawn(move || worker.run());
             en.worker_handle.lock().unwrap().replace(join_handle);
         }
@@ -307,9 +321,10 @@ impl RfEngine {
             data.dependents.insert(dependent_id);
             data.dependents.len()
         }) {
+            let tag = RegionTag::new(self.get_engine_id(), region_id);
             info!(
-                "region {} add dependent {}, dependents_len {}",
-                region_id, dependent_id, len
+                "{} add dependent {}, dependents_len {}",
+                tag, dependent_id, len
             );
         }
     }
@@ -320,11 +335,18 @@ impl RfEngine {
             data.dependents.remove(&dependent_id);
             data.dependents.len()
         }) {
+            let tag = RegionTag::new(self.get_engine_id(), region_id);
             info!(
-                "region {} remove dependent {}, dependents_len {}",
-                region_id, dependent_id, len
+                "{} remove dependent {}, dependents_len {}",
+                tag, dependent_id, len
             );
         }
+    }
+
+    pub fn can_truncate(&self, region_id: u64) -> bool {
+        self.regions
+            .get(&region_id)
+            .map_or(false, |data| data.read().unwrap().can_truncate())
     }
 
     /// Dumps the state of the engine.
@@ -383,6 +405,14 @@ impl RfEngine {
             })
             .unwrap_or_default()
     }
+
+    pub fn set_engine_id(&self, engine_id: u64) {
+        self.engine_id.store(engine_id, Ordering::Release)
+    }
+
+    pub fn get_engine_id(&self) -> u64 {
+        self.engine_id.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) fn maybe_create_recycle_dir(dir: &Path) -> Result<()> {
@@ -437,7 +467,7 @@ impl RegionData {
             truncated_blocks = self.raft_logs.truncate(TRUNCATE_ALL_INDEX);
             self.truncated_idx = 0;
             self.truncated_term = 0;
-        } else if self.can_truncate() && self.truncated_idx < batch.truncated_idx {
+        } else if self.truncated_idx < batch.truncated_idx {
             self.truncated_idx = batch.truncated_idx;
             self.truncated_term = batch.truncated_term;
             truncated_blocks = self.raft_logs.truncate(self.truncated_idx);
@@ -507,6 +537,26 @@ pub struct RegionStats {
     pub last_idx: u64,
     pub truncated_idx: u64,
     pub dep_count: usize,
+}
+
+pub struct RegionTag {
+    pub engine_id: u64,
+    pub region_id: u64,
+}
+
+impl RegionTag {
+    pub fn new(engine_id: u64, region_id: u64) -> Self {
+        Self {
+            engine_id,
+            region_id,
+        }
+    }
+}
+
+impl Display for RegionTag {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.engine_id, self.region_id)
+    }
 }
 
 #[cfg(test)]
