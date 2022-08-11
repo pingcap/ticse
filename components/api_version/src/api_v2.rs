@@ -215,11 +215,11 @@ impl KvFormat for ApiV2 {
     }
 
     fn strip_keyspace(key: &[u8]) -> Result<(Option<KeyspaceId>, &[u8])> {
-        if key.len() < KEYSPACE_ID_LEN {
+        if key.len() < KEYSPACE_PREFIX_LEN {
             return Err(Error::KeyLength.into());
         }
         let id = Self::get_keyspace_id(key);
-        Ok((Some(id), &key[KEYSPACE_ID_LEN..]))
+        Ok((Some(id), &key[KEYSPACE_PREFIX_LEN..]))
     }
 }
 

@@ -6364,6 +6364,7 @@ dependencies = [
 name = "tidb_query_datatype"
 version = "0.0.1"
 dependencies = [
+ "api_version",
  "bitfield",
  "bitflags",
  "boolinator",
