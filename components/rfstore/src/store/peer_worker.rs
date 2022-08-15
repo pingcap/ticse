@@ -8,6 +8,7 @@ use std::{
 };
 
 use crossbeam::channel::RecvTimeoutError;
+use fail::fail_point;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use raftstore::store::{
     metrics::{
@@ -109,6 +110,7 @@ impl RaftWorker {
     pub(crate) fn run(&mut self) {
         let mut inboxes = Inboxes::new();
         loop {
+            fail_point!("raft_worker_run");
             self.handle_store_msg();
             if self.store_fsm.stopped {
                 self.stop();

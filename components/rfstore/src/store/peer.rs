@@ -1457,6 +1457,18 @@ impl Peer {
                 .to_vec(),
             _ => unreachable!(),
         };
+        if changes
+            .iter()
+            .any(|c| c.change_type == ConfChangeType::RemoveNode)
+            && self.get_store().engines.raft.has_dependents(self.region_id)
+        {
+            // The RemoveNode conf change is proposed before split is committed, so we have to
+            // ignore this command during apply otherwise a peer with dependents can be destroyed.
+            ctx.apply_msgs
+                .msgs
+                .push(ApplyMsg::IgnoreChangePeer(entry.index));
+            return;
+        }
         if let Ok(region) = region_apply_conf_change(
             self.get_preprocessed_region(),
             &changes,
@@ -1972,6 +1984,14 @@ impl Peer {
                         "{} invalid conf change request: {:?}, can not remove voter directly",
                         self.tag(),
                         cp
+                    ));
+                }
+                (ConfChangeType::RemoveNode, _)
+                    if self.get_store().engines.raft.has_dependents(self.region_id) =>
+                {
+                    return Err(box_err!(
+                        "{} can not remove peer when region has dependents",
+                        self.tag()
                     ));
                 }
                 (ConfChangeType::RemoveNode, _)

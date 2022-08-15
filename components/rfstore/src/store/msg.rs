@@ -62,6 +62,7 @@ pub(crate) enum ApplyMsg {
     PendingSplit(kvenginepb::ChangeSet),
     ApplyChangeSet(kvengine::ChangeSet),
     PrepareChangeSet(kvenginepb::ChangeSet),
+    IgnoreChangePeer(u64 /* raft log index */),
     UnsafeDestroy { region_id: u64 },
     CheckSwitchMemTable { region_id: u64 },
 }

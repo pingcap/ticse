@@ -343,10 +343,10 @@ impl RfEngine {
         }
     }
 
-    pub fn can_truncate(&self, region_id: u64) -> bool {
+    pub fn has_dependents(&self, region_id: u64) -> bool {
         self.regions
             .get(&region_id)
-            .map_or(false, |data| data.read().unwrap().can_truncate())
+            .map_or(false, |data| data.read().unwrap().has_dependents())
     }
 
     /// Dumps the state of the engine.
@@ -488,8 +488,8 @@ impl RegionData {
         truncated_blocks
     }
 
-    pub(crate) fn can_truncate(&self) -> bool {
-        self.dependents.is_empty()
+    pub(crate) fn has_dependents(&self) -> bool {
+        !self.dependents.is_empty()
     }
 
     pub(crate) fn get_stats(&self) -> RegionStats {

@@ -232,6 +232,8 @@ pub(crate) struct Applier {
     mem_table_state: Option<MemTableState>,
 
     last_property_term: u64,
+
+    ignored_change_peer_index: Option<u64>,
 }
 
 impl Applier {
@@ -695,6 +697,20 @@ impl Applier {
             "epoch" => ?self.region.get_region_epoch(),
         );
 
+        if self
+            .ignored_change_peer_index
+            .map_or(false, |i| i == ctx.exec_log_index)
+        {
+            self.ignored_change_peer_index.take();
+            info!(
+                "ignore ConfChange";
+                "tag" => self.tag(),
+                "peer_id" => self.id(),
+                "type" => util::conf_change_type_str(change_type),
+                "epoch" => ?self.region.get_region_epoch(),
+            );
+        }
+
         let changes = vec![request.clone()];
         let region = region_apply_conf_change(&self.region, &changes, self.id(), self.tag())?;
 
@@ -727,6 +743,20 @@ impl Applier {
             "kind" => ?ConfChangeKind::confchange_kind(changes.len()),
             "epoch" => ?self.region.get_region_epoch(),
         );
+
+        if self
+            .ignored_change_peer_index
+            .map_or(false, |i| i == ctx.exec_log_index)
+        {
+            self.ignored_change_peer_index.take();
+            info!(
+                "ignore ConfChangeV2";
+                "tag" => self.tag(),
+                "peer_id" => self.id(),
+                "kind" => ?ConfChangeKind::confchange_kind(changes.len()),
+                "epoch" => ?self.region.get_region_epoch(),
+            );
+        }
 
         let region =
             region_apply_conf_change(&self.region, changes.as_slice(), self.id(), self.tag())?;
@@ -1107,6 +1137,9 @@ impl Applier {
             }
             ApplyMsg::CheckSwitchMemTable { region_id } => {
                 self.handle_check_switch_mem_table(ctx, region_id);
+            }
+            ApplyMsg::IgnoreChangePeer(index) => {
+                assert_eq!(self.ignored_change_peer_index.replace(index), None);
             }
         }
     }
