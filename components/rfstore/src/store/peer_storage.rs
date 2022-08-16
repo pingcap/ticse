@@ -416,7 +416,7 @@ impl PeerStorage {
             }
         }
         if prev_raft_state != self.raft_state || !ready.snapshot().is_empty() {
-            self.write_raft_state(ctx, self.region().get_region_epoch().get_version());
+            self.write_raft_state(ctx);
         }
         res
     }
@@ -449,8 +449,8 @@ impl PeerStorage {
         }
     }
 
-    pub fn write_raft_state(&mut self, ctx: &mut RaftContext, region_version: u64) {
-        let key = raft_state_key(region_version);
+    pub fn write_raft_state(&mut self, ctx: &mut RaftContext) {
+        let key = raft_state_key(self.region().get_region_epoch().get_version());
         ctx.raft_wb
             .set_state(self.get_region_id(), &key, &self.raft_state.marshal());
     }
