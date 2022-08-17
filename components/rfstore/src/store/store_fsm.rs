@@ -1316,7 +1316,6 @@ impl<'a> StoreMsgHandler<'a> {
                 "tag" => peer_fsm.peer.tag(),
                 "peer_id" => peer_fsm.peer_id(),
             );
-            peer_fsm.peer.delayed_destroy = true;
             return;
         }
 
@@ -1478,7 +1477,7 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let peer_fsm = peer.peer_fsm.lock().unwrap();
-        if !peer_fsm.peer.delayed_destroy {
+        if !peer_fsm.peer.pending_remove {
             return;
         }
         info!(

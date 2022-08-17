@@ -454,8 +454,6 @@ pub(crate) struct Peer {
 
     /// lead_transferee if the peer is in a leadership transferring.
     pub lead_transferee: u64,
-
-    pub(crate) delayed_destroy: bool,
 }
 
 impl Peer {
@@ -529,7 +527,6 @@ impl Peer {
             cmd_epoch_checker: Default::default(),
             need_campaign: false,
             lead_transferee: raft::INVALID_ID,
-            delayed_destroy: false,
         };
         // If this region has only one peer and I am the one, campaign directly.
         if region.get_peers().len() == 1 && region.get_peers()[0].get_store_id() == store_id {
