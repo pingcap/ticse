@@ -454,6 +454,8 @@ pub(crate) struct Peer {
 
     /// lead_transferee if the peer is in a leadership transferring.
     pub lead_transferee: u64,
+
+    pub(crate) delayed_destroy: bool,
 }
 
 impl Peer {
@@ -527,6 +529,7 @@ impl Peer {
             cmd_epoch_checker: Default::default(),
             need_campaign: false,
             lead_transferee: raft::INVALID_ID,
+            delayed_destroy: false,
         };
         // If this region has only one peer and I am the one, campaign directly.
         if region.get_peers().len() == 1 && region.get_peers()[0].get_store_id() == store_id {
@@ -1379,10 +1382,18 @@ impl Peer {
             .set_state(region_id, KV_ENGINE_META_KEY, &shard_meta.marshal());
         if cs.has_initial_flush() || cs.has_snapshot() {
             if let Some(parent_id) = opt_parent_id {
-                ctx.global
+                if ctx
+                    .global
                     .engines
                     .raft
-                    .remove_dependent(parent_id, self.region_id);
+                    .remove_dependent(parent_id, self.region_id)
+                    == 0
+                    && parent_id != self.region_id
+                {
+                    ctx.global
+                        .router
+                        .send_store(StoreMsg::DependentsEmpty(parent_id));
+                }
             }
         }
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet(cs))
