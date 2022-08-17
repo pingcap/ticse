@@ -1349,7 +1349,6 @@ impl<'a> StoreMsgHandler<'a> {
                 .is_none()
         {
             panic!("{} meta corruption detected", peer_fsm.peer.tag());
-        } else {
         }
         if self.ctx.store_meta.regions.remove(&region_id).is_none() && !keep_data {
             panic!("{} meta corruption detected", peer_fsm.peer.tag())
