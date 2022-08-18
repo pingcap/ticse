@@ -76,6 +76,7 @@ fn test_random_workload() {
             info!("start node {}", node2_id);
             cluster.start_node(node2_id, update_conf_fn);
         }
+        sleep(Duration::from_secs(5));
     }
     info!("stop node thread exit");
     for handle in handles {

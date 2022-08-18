@@ -107,6 +107,8 @@ impl ClusterClient {
         self.kv_prewrite(mutations.clone(), start_key, start_ts);
         let commit_ts = self.get_ts();
         self.kv_commit(keys, start_ts, commit_ts);
+        let first = mutations.first().unwrap();
+        self.verify_key_value(first.get_key(), first.get_value());
         self.put_kv_in_ref_store(mutations);
     }
 
@@ -388,18 +390,24 @@ impl ClusterClient {
         panic!("failed to split key {:?}", key);
     }
 
-    pub fn get_key(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+    pub fn must_get_key(&mut self, key: &[u8]) -> Vec<u8> {
         let start_time = Instant::now();
         let timeout = Duration::from_secs(10);
+        let mut region_id = 0;
         while start_time.saturating_elapsed() < timeout {
-            let region_id = self.get_region_id(key);
+            region_id = self.get_region_id(key);
             let ctx = self.new_rpc_ctx(region_id);
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
             let mut get_req = GetRequest::default();
             get_req.set_context(ctx);
             get_req.set_key(key.to_vec());
             get_req.set_version(u64::MAX);
-            let mut resp = client.kv_get(&get_req).unwrap();
+            let result = client.kv_get(&get_req);
+            if result.is_err() {
+                sleep(Duration::from_millis(100));
+                continue;
+            }
+            let mut resp = result.unwrap();
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
                 if self.handle_retryable_error(region_id, region_err) {
@@ -411,30 +419,31 @@ impl ClusterClient {
                 panic!("unexpected error {:?}", region_err);
             }
             if resp.get_not_found() {
-                return None;
+                panic!("key {:?} not found on region {}", key, region_id);
             }
-            return Some(resp.take_value());
+            return resp.take_value();
         }
-        panic!("failed to get key {:?}", key);
+        panic!("failed to get key {:?} on region {}", key, region_id);
     }
 
     pub fn verify_data_with_ref_store(&mut self) {
         let ref_store = self.ref_store.lock().unwrap().clone();
         for (k, v) in ref_store {
-            let val = self.get_key(&k).unwrap_or_else(|| {
-                let region_id = self.get_region_id(&k);
-                panic!("failed to get key {:?} on region {}", &k, region_id);
-            });
-            if val != v {
-                let region_id = self.get_region_id(&k);
-                panic!(
-                    "val not equal for key {:?} on region {}, db_len:{}, ref_store_len:{}",
-                    &k,
-                    region_id,
-                    val.len(),
-                    v.len()
-                );
-            }
+            self.verify_key_value(&k, &v);
+        }
+    }
+
+    pub fn verify_key_value(&mut self, key: &[u8], expect_val: &[u8]) {
+        let val = self.must_get_key(key);
+        if val.as_slice() != expect_val {
+            let region_id = self.get_region_id(key);
+            panic!(
+                "val not equal for key {:?} on region {}, db_len:{}, ref_store_len:{}",
+                key,
+                region_id,
+                val.len(),
+                expect_val.len()
+            );
         }
     }
 }
