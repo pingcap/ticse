@@ -77,6 +77,7 @@ fn test_random_workload() {
             cluster.start_node(node2_id, update_conf_fn);
         }
     }
+    info!("stop node thread exit");
     for handle in handles {
         handle.join().unwrap();
     }
@@ -114,6 +115,7 @@ fn spawn_write(idx: usize, mut client: ClusterClient) -> JoinHandle<()> {
             client.put_kv(i..(i + 10), i_to_key, i_to_val);
             WRITE_COUNTER.fetch_add(10, Ordering::SeqCst);
         }
+        info!("write thread {} exit", idx);
     })
 }
 
@@ -127,6 +129,7 @@ fn spawn_move(pd_client: Arc<TestPdClient>, scheduler: RegionScheduler) -> JoinH
             scheduler.move_random_region();
             MOVE_COUNTER.fetch_add(1, Ordering::SeqCst);
         }
+        info!("move thread exit");
     })
 }
 
