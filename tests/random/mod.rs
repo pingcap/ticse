@@ -50,12 +50,11 @@ fn test_random_workload() {
     for i in 0..CONCURRENCY {
         handles.push(spawn_write(i, cluster.new_client()));
     }
-    handles.push(spawn_move(
-        cluster.get_pd_client(),
-        cluster.new_region_scheduler(),
-    ));
+    handles.push(spawn_move(cluster.new_region_scheduler()));
     let start_time = Instant::now();
+    let pd_client = cluster.get_pd_client();
     while start_time.saturating_elapsed() < TIMEOUT {
+        let ts = block_on(pd_client.get_tso()).unwrap();
         let mut rng = rand::thread_rng();
         let node_idx = rng.gen_range(0..nodes.len());
         let node_id = nodes[node_idx];
@@ -77,6 +76,7 @@ fn test_random_workload() {
             cluster.start_node(node2_id, update_conf_fn);
         }
         sleep(Duration::from_secs(5));
+        pd_client.set_gc_safe_point(ts.into_inner());
     }
     info!("stop node thread exit");
     for handle in handles {
@@ -91,7 +91,6 @@ fn test_random_workload() {
     ) {
         cluster.get_data_stats().check_data().unwrap();
     }
-    let pd_client = cluster.get_pd_client();
     let mut client = cluster.new_client();
     client.verify_data_with_ref_store();
     cluster.stop();
@@ -120,13 +119,11 @@ fn spawn_write(idx: usize, mut client: ClusterClient) -> JoinHandle<()> {
     })
 }
 
-fn spawn_move(pd_client: Arc<TestPdClient>, scheduler: RegionScheduler) -> JoinHandle<()> {
+fn spawn_move(scheduler: RegionScheduler) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < TIMEOUT {
-            let ts = block_on(pd_client.get_tso()).unwrap();
             sleep(Duration::from_millis(1000));
-            pd_client.set_gc_safe_point(ts.into_inner());
             scheduler.move_random_region();
             MOVE_COUNTER.fetch_add(1, Ordering::SeqCst);
         }
