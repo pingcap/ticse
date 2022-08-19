@@ -394,6 +394,7 @@ impl ClusterClient {
         let start_time = Instant::now();
         let timeout = Duration::from_secs(10);
         let mut region_id = 0;
+        let mut last_err = "".to_string();
         while start_time.saturating_elapsed() < timeout {
             region_id = self.get_region_id(key);
             let ctx = self.new_rpc_ctx(region_id);
@@ -404,12 +405,14 @@ impl ClusterClient {
             get_req.set_version(u64::MAX);
             let result = client.kv_get(&get_req);
             if result.is_err() {
+                last_err = format!("{:?}", result.unwrap_err());
                 sleep(Duration::from_millis(100));
                 continue;
             }
             let mut resp = result.unwrap();
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
+                last_err = format!("{:?}", region_err);
                 if self.handle_retryable_error(region_id, region_err) {
                     continue;
                 }
@@ -423,7 +426,10 @@ impl ClusterClient {
             }
             return resp.take_value();
         }
-        panic!("failed to get key {:?} on region {}", key, region_id);
+        panic!(
+            "failed to get key {:?} on region {}, last error {}",
+            key, region_id, last_err
+        );
     }
 
     pub fn verify_data_with_ref_store(&mut self) {
