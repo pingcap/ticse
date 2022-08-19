@@ -1218,7 +1218,7 @@ impl<'a> PeerMsgHandler<'a> {
             StaleState::LeaderMissing => {
                 warn!(
                     "leader missing longer than abnormal_leader_missing_duration";
-                    "region_id" => self.fsm.region_id(),
+                    "tag" => self.peer.tag(),
                     "peer_id" => self.fsm.peer_id(),
                     "expect" => %self.ctx.cfg.abnormal_leader_missing_duration,
                 );
@@ -1234,7 +1234,7 @@ impl<'a> PeerMsgHandler<'a> {
                 warn!(
                     "leader missing longer than max_leader_missing_duration. \
                      To check with pd and other peers whether it's still valid";
-                    "region_id" => self.fsm.region_id(),
+                    "tag" => self.peer.tag(),
                     "peer_id" => self.fsm.peer_id(),
                     "expect" => %self.ctx.cfg.max_leader_missing_duration,
                 );
