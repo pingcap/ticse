@@ -104,11 +104,12 @@ impl ClusterClient {
             mutations.push(m)
         }
         let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
+        let put_time = Instant::now();
         self.kv_prewrite(mutations.clone(), start_key, start_ts);
         let commit_ts = self.get_ts();
         self.kv_commit(keys, start_ts, commit_ts);
         let first = mutations.first().unwrap();
-        self.verify_key_value(first.get_key(), first.get_value());
+        self.verify_key_value(first.get_key(), first.get_value(), put_time);
         self.put_kv_in_ref_store(mutations);
     }
 
@@ -390,7 +391,7 @@ impl ClusterClient {
         panic!("failed to split key {:?}", key);
     }
 
-    pub fn must_get_key(&mut self, key: &[u8]) -> Vec<u8> {
+    pub fn must_get_key(&mut self, key: &[u8], put_time: Instant) -> Vec<u8> {
         let start_time = Instant::now();
         let timeout = Duration::from_secs(10);
         let mut region_id = 0;
@@ -422,25 +423,34 @@ impl ClusterClient {
                 panic!("unexpected error {:?}", region_err);
             }
             if resp.get_not_found() {
-                panic!("key {:?} not found on region {}", key, region_id);
+                panic!(
+                    "key {:?} not found on region {}, put elapsed {:?}",
+                    key,
+                    region_id,
+                    put_time.saturating_elapsed()
+                );
             }
             return resp.take_value();
         }
         panic!(
-            "failed to get key {:?} on region {}, last error {}",
-            key, region_id, last_err
+            "failed to get key {:?} on region {}, last error {}, put elapsed {:?}",
+            key,
+            region_id,
+            last_err,
+            put_time.saturating_elapsed(),
         );
     }
 
     pub fn verify_data_with_ref_store(&mut self) {
+        let put_time = Instant::now();
         let ref_store = self.ref_store.lock().unwrap().clone();
         for (k, v) in ref_store {
-            self.verify_key_value(&k, &v);
+            self.verify_key_value(&k, &v, put_time);
         }
     }
 
-    pub fn verify_key_value(&mut self, key: &[u8], expect_val: &[u8]) {
-        let val = self.must_get_key(key);
+    pub fn verify_key_value(&mut self, key: &[u8], expect_val: &[u8], put_time: Instant) {
+        let val = self.must_get_key(key, put_time);
         if val.as_slice() != expect_val {
             let region_id = self.get_region_id(key);
             panic!(
