@@ -83,6 +83,11 @@ pub(crate) struct PeerStorage {
     last_term: u64,
 
     pub(crate) snap_state: SnapState,
+    /// `parent_id` records the parent_id if exists when applying snapshot. It's used to remove
+    /// dependent after applying snapshot successfully. We can't remove dependent in
+    /// `apply_snapshot()` because it's possible the process is crashed between parent regions
+    /// truncating logs and persisting the write batch.
+    pub(crate) parent_id: Option<u64>,
 
     pub(crate) initial_flushed: bool,
     pub(crate) shard_meta: Option<kvengine::ShardMeta>,
@@ -233,6 +238,7 @@ impl PeerStorage {
             apply_state,
             last_term,
             snap_state: SnapState::Relax,
+            parent_id: None,
             initial_flushed,
             shard_meta,
             on_persist_apply_result: None,
@@ -477,6 +483,10 @@ impl PeerStorage {
             ));
         }
         if self.is_initialized() {
+            // If it's not initialized, i.e., the peer is created by raft message, parent_id will be None,
+            // so we avoid adding dependent when splitting regions by checking peer existence to
+            // handle such a case.
+            self.parent_id = self.parent_id();
             // we can only delete the old data when the peer is initialized.
             self.clear_meta(&mut ctx.raft_wb, false);
         }

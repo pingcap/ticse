@@ -1385,6 +1385,9 @@ impl Peer {
         ctx.raft_wb
             .set_state(region_id, KV_ENGINE_META_KEY, &shard_meta.marshal());
         if cs.has_initial_flush() || cs.has_snapshot() {
+            // TODO(youjiali1995): Looks like it's not safe. What if dependent is removed here, and
+            // raft log is truncated by parent region, but the write batch isn't persisted due to
+            // crash?
             if let Some(parent_id) = opt_parent_id {
                 if ctx
                     .global
