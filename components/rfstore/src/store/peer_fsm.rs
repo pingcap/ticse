@@ -35,10 +35,10 @@ use crate::{
         notify_req_region_removed,
         peer::{Peer, StaleState},
         util as _util, write_engine_meta, ApplyMetrics, ApplyMsg, CasualMessage, Config,
-        CustomBuilder, Engines, MsgApplyResult, PdTask, PeerMsg, PeerTag, PersistReady,
-        RaftApplyState, RaftContext, SignificantMsg, SnapState, StoreMsg, Ticker,
-        PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
-        PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
+        CustomBuilder, Engines, MsgApplyResult, PdTask, PeerMsg, PersistReady, RaftApplyState,
+        RaftContext, SignificantMsg, SnapState, StoreMsg, Ticker, PEER_TICK_CHECK_STALE_STATE,
+        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
+        PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
     DiscardReason, Error, RaftStoreRouter, Result,
 };
@@ -83,7 +83,7 @@ impl PeerFsm {
         info!(
             "create peer";
             "region" => peer.tag(),
-            "peer_id" => meta_peer.get_id(),
+            "peer_id" => peer.peer_id(),
         );
         Ok(PeerFsm {
             peer,
@@ -112,7 +112,7 @@ impl PeerFsm {
         info!(
             "replicate peer";
             "region" => peer.tag(),
-            "peer_id" => peer.get_id(),
+            "peer_id" => peer.peer_id(),
         );
         Ok(PeerFsm {
             peer,
