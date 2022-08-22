@@ -1053,9 +1053,9 @@ impl<'a> StoreMsgHandler<'a> {
                 load_last_peer_state(&self.ctx.global.engines.raft, new_region_id)
             {
                 if state.get_state() == PeerState::Tombstone {
-                    // The peer has been created or destroyed.
+                    // The peer has been destroyed.
                     info!(
-                        "{} peer avoid created by split, peer_state: {:?}",
+                        "{} peer avoid created by split, peer state: {:?}",
                         tag, state
                     );
                     continue;

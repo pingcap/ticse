@@ -43,8 +43,8 @@ use raftstore::{
         local_metrics::*,
         metrics::*,
         util::{
-            admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg, is_region_initialized,
-            AdminCmdEpochState, ChangePeerI, ConfChangeKind, Lease, LeaseState,
+            admin_cmd_epoch_lookup, is_initial_msg, is_region_initialized, AdminCmdEpochState,
+            ChangePeerI, ConfChangeKind, Lease, LeaseState,
         },
         QueryStats, TxnExt,
     },
@@ -1449,20 +1449,14 @@ impl Peer {
             } else {
                 let raft = &ctx.global.engines.raft;
                 if let Some(state) = load_last_peer_state(raft, new_region.get_id()) {
-                    if state.get_state() != PeerState::Tombstone
-                        || !is_epoch_stale(
-                            state.get_region().get_region_epoch(),
-                            new_region.get_region_epoch(),
-                        )
-                    {
-                        // The peer has been created or destroyed.
-                        info!(
-                            "{} avoid write region meta for region {:?}",
-                            self.tag(),
-                            new_region
-                        );
-                        continue;
-                    }
+                    // The peer has been created or destroyed.
+                    info!(
+                        "{} avoid write region meta for region {:?}, peer state {:?}",
+                        self.tag(),
+                        new_region,
+                        state,
+                    );
+                    continue;
                 }
                 // The new region may apply snapshot in the same batch, so we should check
                 // raft_wb too.
