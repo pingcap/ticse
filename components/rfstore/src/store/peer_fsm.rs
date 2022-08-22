@@ -402,14 +402,12 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_raft_message(&mut self, mut msg: RaftMessage) -> Result<()> {
         let msg_debug = MsgDebug(&msg);
-        if msg_debug.need_log() {
-            debug!(
-                "handle raft message";
-                "tag" => self.peer.tag(),
-                "peer_id" => self.fsm.peer_id(),
-                "message" => %msg_debug,
-            );
-        }
+        debug!(
+            "handle raft message";
+            "tag" => self.peer.tag(),
+            "peer_id" => self.fsm.peer_id(),
+            "message" => %msg_debug,
+        );
 
         if !self.validate_raft_msg(&msg) {
             return Ok(());
@@ -1327,15 +1325,6 @@ impl PeerMsgHandler<'_> {
 }
 
 pub struct MsgDebug<'a>(pub &'a RaftMessage);
-
-impl MsgDebug<'_> {
-    fn need_log(&self) -> bool {
-        match self.0.get_message().msg_type {
-            MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse => false,
-            _ => true,
-        }
-    }
-}
 
 impl std::fmt::Display for MsgDebug<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
