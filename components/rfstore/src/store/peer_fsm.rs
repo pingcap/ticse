@@ -1029,22 +1029,6 @@ impl<'a> PeerMsgHandler<'a> {
                         error!("failed to send on apply snapshot msg {:?}", err);
                     }
                 }
-                if let Some(parent_id) = self.peer.mut_store().parent_id.take() {
-                    if self
-                        .ctx
-                        .global
-                        .engines
-                        .raft
-                        .remove_dependent(parent_id, self.region_id())
-                        == 0
-                        && parent_id != self.region_id()
-                    {
-                        self.ctx
-                            .global
-                            .router
-                            .send_store(StoreMsg::DependentsEmpty(parent_id));
-                    }
-                }
             }
         }
         if change.has_snapshot() || change.has_initial_flush() {
