@@ -733,7 +733,10 @@ impl Peer {
                 // to suspect.
                 self.leader_lease.suspect(monotonic_raw_now());
             }
-
+            if msg_type == MessageType::MsgSnapshot {
+                let to_peer_id = msg.get_to_peer().get_id();
+                self.raft_group.report_snapshot(to_peer_id, SnapshotStatus::Finish);
+            }
             let to_peer_id = msg.get_to_peer().get_id();
             let to_store_id = msg.get_to_peer().get_store_id();
 
