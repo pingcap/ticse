@@ -349,11 +349,9 @@ impl RfEngine {
             .unwrap_or_default()
     }
 
-    pub fn get_dependents(&self, region_id: u64) -> HashSet<u64> {
-        self.regions
-            .get(&region_id)
-            .map(|data| data.read().unwrap().dependents.clone())
-            .unwrap_or_default()
+    pub fn with_dependents(&self, region_id: u64, f: impl FnOnce(&HashSet<u64>)) {
+        let data = self.get_or_init_region_data(region_id);
+        f(&data.read().unwrap().dependents);
     }
 
     pub fn has_dependents(&self, region_id: u64) -> bool {

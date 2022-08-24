@@ -694,9 +694,15 @@ impl Peer {
         // We can't apply snapshot until dependents are empty, because applying snapshot will clear
         // meta and truncate raft logs which makes other peers fail to recover.
         // If ourself is the last dependent, we can apply snapshot.
-        let mut dependents = ctx.global.engines.raft.get_dependents(self.region_id);
-        dependents.remove(&self.region_id);
-        dependents.is_empty()
+        let mut ready = true;
+        ctx.global
+            .engines
+            .raft
+            .with_dependents(self.region_id, |dependents| {
+                ready = dependents.is_empty()
+                    || (dependents.len() == 1 && dependents.contains(&self.region_id))
+            });
+        ready
     }
 
     #[inline]
@@ -1186,7 +1192,7 @@ impl Peer {
         }
         if self.has_pending_snapshot() {
             if !self.ready_to_handle_pending_snapshot(ctx) {
-                info!(
+                debug!(
                     "not ready to handle pending snapshot, skip";
                     "tag" => self.tag(),
                     "peer_id" => self.peer.get_id(),
