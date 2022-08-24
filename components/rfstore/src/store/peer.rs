@@ -766,7 +766,6 @@ impl Peer {
                 ctx.raft_metrics.send_message.add(msg_type, false);
             } else {
                 if msg_type == MessageType::MsgSnapshot {
-                    let to_peer_id = msg.get_to_peer().get_id();
                     self.raft_group
                         .report_snapshot(to_peer_id, SnapshotStatus::Finish);
                 }
