@@ -139,11 +139,25 @@ impl<E: Engine> Endpoint<E> {
         Ok(())
     }
 
-    /// Parse the raw `Request` to create `RequestHandlerBuilder` and `ReqContext`.
-    /// Returns `Err` if fails.
+    fn dispatch_api_version(
+        &self,
+        req: coppb::Request,
+        peer: Option<String>,
+        is_streaming: bool,
+    ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext)> {
+        let api_version = req.get_context().get_api_version();
+        dispatch_api_version!(api_version, {
+            self.parse_request_and_check_memory_locks::<API>(
+                req,peer,is_streaming
+            )
+        })
+    }
+
+    /// Parse the raw `Request` to create `RequestHandlerBuilder` and
+    /// `ReqContext`. Returns `Err` if fails.
     ///
     /// It also checks if there are locks in memory blocking this read request.
-    fn parse_request_and_check_memory_locks(
+    fn parse_request_and_check_memory_locks<F: KvFormat>(
         &self,
         mut req: coppb::Request,
         peer: Option<String>,
@@ -167,32 +181,32 @@ impl<E: Engine> Endpoint<E> {
 
         let mut input = CodedInputStream::from_bytes(&data);
         input.set_recursion_limit(self.recursion_limit);
+
         let req_ctx: ReqContext;
         let builder: RequestHandlerBuilder<E::Snap>;
 
-        dispatch_api_version!(context.get_api_version(), {
-            match req.get_tp() {
-                REQ_TYPE_DAG => {
-                    let mut dag = DagRequest::default();
-                    box_try!(dag.merge_from(&mut input));
-                    let mut table_scan = false;
-                    let mut is_desc_scan = false;
-                    if let Some(scan) = dag.get_executors().iter().next() {
-                        table_scan = scan.get_tp() == ExecType::TypeTableScan;
-                        if table_scan {
-                            is_desc_scan = scan.get_tbl_scan().get_desc();
-                        } else {
-                            is_desc_scan = scan.get_idx_scan().get_desc();
-                        }
-                    }
-                    if start_ts == 0 {
-                        start_ts = dag.get_start_ts_fallback();
-                    }
-                    let tag = if table_scan {
-                        ReqTag::select
+        match req.get_tp() {
+            REQ_TYPE_DAG => {
+                let mut dag = DagRequest::default();
+                box_try!(dag.merge_from(&mut input));
+                let mut table_scan = false;
+                let mut is_desc_scan = false;
+                if let Some(scan) = dag.get_executors().iter().next() {
+                    table_scan = scan.get_tp() == ExecType::TypeTableScan;
+                    if table_scan {
+                        is_desc_scan = scan.get_tbl_scan().get_desc();
                     } else {
-                        ReqTag::index
-                    };
+                        is_desc_scan = scan.get_idx_scan().get_desc();
+                    }
+                }
+                if start_ts == 0 {
+                    start_ts = dag.get_start_ts_fallback();
+                }
+                let tag = if table_scan {
+                    ReqTag::select
+                } else {
+                    ReqTag::index
+                };
 
                     req_ctx = ReqContext::new(
                         tag,
@@ -234,7 +248,7 @@ impl<E: Engine> Endpoint<E> {
                             quota_limiter,
                         )
                         .data_version(data_version)
-                        .build::<API>()
+                        .build::<F>()
                     });
                 }
                 REQ_TYPE_ANALYZE => {
@@ -268,7 +282,7 @@ impl<E: Engine> Endpoint<E> {
                     let quota_limiter = self.quota_limiter.clone();
 
                     builder = Box::new(move |snap, req_ctx| {
-                        statistics::analyze::AnalyzeContext::<_, API>::new(
+                        statistics::analyze::AnalyzeContext::<_, F>::new(
                             analyze,
                             req_ctx.ranges.clone(),
                             start_ts,
@@ -307,7 +321,7 @@ impl<E: Engine> Endpoint<E> {
                     self.check_memory_locks(&req_ctx)?;
 
                     builder = Box::new(move |snap, req_ctx| {
-                        checksum::ChecksumContext::<_, API>::new(
+                        checksum::ChecksumContext::new(
                             checksum,
                             req_ctx.ranges.clone(),
                             start_ts,
@@ -318,8 +332,7 @@ impl<E: Engine> Endpoint<E> {
                     });
                 }
                 tp => return Err(box_err!("unsupported tp {}", tp)),
-            };
-        });
+        }
         Ok((builder, req_ctx))
     }
 
@@ -473,7 +486,7 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
     ) -> impl Future<Output = MemoryTraceGuard<coppb::Response>> {
         let result_of_future = self
-            .parse_request_and_check_memory_locks(req, peer, false)
+            .dispatch_api_version(req, peer, false)
             .map(|(handler_builder, req_ctx)| self.handle_unary_request(req_ctx, handler_builder));
 
         async move {
@@ -609,7 +622,7 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
         let result_of_stream = self
-            .parse_request_and_check_memory_locks(req, peer, true)
+            .dispatch_api_version(req, peer, true)
             .and_then(|(handler_builder, req_ctx)| {
                 self.handle_stream_request(req_ctx, handler_builder)
             }); // Result<Stream<Resp, Error>, Error>

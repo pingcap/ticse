@@ -188,7 +188,7 @@ impl SstImporter {
         speed_limiter: Limiter,
         engine: E,
     ) -> Result<Option<Range>> {
-        debug!("download start";
+        info!("download start";
             "meta" => ?meta,
             "url" => ?backend,
             "name" => name,
@@ -489,7 +489,7 @@ impl SstImporter {
         let sst_reader = RocksSstReader::open_with_env(dst_file_name, Some(env))?;
         sst_reader.verify_checksum()?;
 
-        debug!("downloaded file and verified";
+        info!("downloaded file and verified";
             "meta" => ?meta,
             "name" => name,
             "path" => dst_file_name,
@@ -498,6 +498,12 @@ impl SstImporter {
         // undo key rewrite so we could compare with the keys inside SST
         let old_prefix = rewrite_rule.get_old_key_prefix();
         let new_prefix = rewrite_rule.get_new_key_prefix();
+
+        info!(
+            "rewrite key";
+            "old prefix" => log_wrappers::Value::key(old_prefix),
+            "new prefix" => log_wrappers::Value::key(new_prefix)
+        );
 
         let range_start = meta.get_range().get_start();
         let range_end = meta.get_range().get_end();
@@ -581,8 +587,10 @@ impl SstImporter {
         }
 
         // perform iteration and key rewrite.
-        let mut key = keys::data_key(new_prefix);
-        let new_prefix_data_key_len = key.len();
+        let mut data_key = keys::DATA_PREFIX_KEY.to_vec();
+        let data_key_prefix_len = data_key.len();
+        let mut user_key = new_prefix.to_vec();
+        let user_key_prefix_len = user_key.len();
         let mut first_key = None;
 
         match range_start {
@@ -606,6 +614,9 @@ impl SstImporter {
             if is_after_end_bound(old_key, &range_end) {
                 break;
             }
+
+            let mut old_key = old_key.to_vec();
+            decode_bytes_in_place(&mut old_key, false)?;
             if !old_key.starts_with(old_prefix) {
                 return Err(Error::WrongKeyPrefix {
                     what: "Key in SST",
@@ -613,12 +624,15 @@ impl SstImporter {
                     prefix: old_prefix.to_vec(),
                 });
             }
-            key.truncate(new_prefix_data_key_len);
-            key.extend_from_slice(&old_key[old_prefix.len()..]);
+            data_key.truncate(data_key_prefix_len);
+            user_key.truncate(user_key_prefix_len);
+            user_key.extend_from_slice(&old_key[old_prefix.len()..]);
+            data_key.extend(encode_bytes(&user_key));
+
             let mut value = Cow::Borrowed(iter.value());
 
             if rewrite_rule.new_timestamp != 0 {
-                key = Key::from_encoded(key)
+                data_key = Key::from_encoded(data_key)
                     .truncate_ts()
                     .map_err(|e| {
                         Error::BadFormat(format!(
@@ -645,7 +659,7 @@ impl SstImporter {
             sst_writer.put(&key, &value)?;
             iter.next()?;
             if first_key.is_none() {
-                first_key = Some(keys::origin_key(&key).to_vec());
+                first_key = Some(keys::origin_key(&data_key).to_vec());
             }
         }
 
@@ -664,7 +678,7 @@ impl SstImporter {
 
             let mut final_range = Range::default();
             final_range.set_start(start_key);
-            final_range.set_end(keys::origin_key(&key).to_vec());
+            final_range.set_end(keys::origin_key(&data_key).to_vec());
             Ok(Some(final_range))
         } else {
             // nothing is written: prevents finishing the SST at all.
