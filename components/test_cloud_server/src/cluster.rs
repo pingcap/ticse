@@ -21,6 +21,7 @@ use pd_client::PdClient;
 use rfstore::{store::Callback, RaftStoreRouter};
 use security::SecurityManager;
 use tempfile::TempDir;
+use rfengine::RegionStats;
 use test_raftstore::{find_peer, TestPdClient};
 use tikv::{config::TiKvConfig, import::SstImporter};
 use tikv_util::{
@@ -248,7 +249,9 @@ impl ServerCluster {
         for server in self.servers.values() {
             let store_id = server.get_store_id();
             let kv_engine = server.get_kv_engine();
-            stats.add(store_id, kv_engine.get_all_shard_stats());
+            stats.add_shard_stats(store_id, kv_engine.get_all_shard_stats());
+            let rf_engine = server.get_raft_engine();
+            stats.add_rf_stats(store_id, rf_engine.get_all_region_stats());
         }
         stats
     }
@@ -325,17 +328,30 @@ where
 
 #[derive(Default)]
 pub struct ClusterDataStats {
-    regions: HashMap<u64, RegionShardStats>,
+    regions: HashMap<u64, RegionDataStats>,
 }
 
 impl ClusterDataStats {
-    fn add(&mut self, store_id: u64, shard_stats: Vec<ShardStats>) {
+    fn add_shard_stats(&mut self, store_id: u64, shard_stats: Vec<ShardStats>) {
         for shard_stat in shard_stats {
             let region_shard_stats = self
                 .regions
                 .entry(shard_stat.id)
-                .or_insert(RegionShardStats::new(shard_stat.id));
-            region_shard_stats.shard_stats.insert(store_id, shard_stat);
+                .or_insert(RegionDataStats::new(shard_stat.id));
+            region_shard_stats.kv_stats.insert(store_id, shard_stat);
+        }
+    }
+
+    fn add_rf_stats(&mut self, store_id: u64, rf_stats: Vec<RegionStats>) {
+        for rf_stat in rf_stats {
+            if rf_stat.truncated_idx == 0 && rf_stat.num_logs == 0 {
+                continue;
+            }
+            let region_data_stats = self
+                .regions
+                .entry(rf_stat.id)
+                .or_insert(RegionDataStats::new(rf_stat.id));
+            region_data_stats.raft_stats.insert(store_id, rf_stat);
         }
     }
 
@@ -351,61 +367,88 @@ impl ClusterDataStats {
 
 #[derive(Default, Debug)]
 #[allow(dead_code)]
-pub struct RegionShardStats {
+pub struct RegionDataStats {
     region_id: u64,
-    // store_id -> ShardStats
-    shard_stats: HashMap<u64, ShardStats>,
+    // store_id -> kvengine::ShardStats
+    kv_stats: HashMap<u64, ShardStats>,
+    // store_id -> rfengine::RegionStats
+    raft_stats: HashMap<u64, RegionStats>,
 }
 
-impl RegionShardStats {
+impl RegionDataStats {
     fn new(region_id: u64) -> Self {
         Self {
             region_id,
-            shard_stats: Default::default(),
+            kv_stats: Default::default(),
+            raft_stats: Default::default(),
         }
     }
 
     fn check_consistency(&self) -> Result<(), String> {
-        if self.shard_stats.len() <= 1 {
+        if self.kv_stats.len() <= 1 {
             return Ok(());
         }
-        let store_ids: Vec<u64> = self.shard_stats.keys().map(|id| *id).collect();
+        let store_ids: Vec<u64> = self.kv_stats.keys().map(|id| *id).collect();
         let first_id = &store_ids[0];
-        let first_stats = self.shard_stats.get(&first_id).unwrap();
+        let first_kv_stats = self.kv_stats.get(first_id).unwrap();
+        let first_raft_stats = self.raft_stats.get(first_id).unwrap();
         for store_id in &store_ids[1..] {
-            let stats = self.shard_stats.get(store_id).unwrap();
-            if stats.total_size != first_stats.total_size
-                || stats.mem_table_count != first_stats.mem_table_count
-                || stats.mem_table_size != first_stats.mem_table_size
-                || stats.entries != first_stats.entries
-                || stats.l0_table_count != first_stats.l0_table_count
-                || stats.ver != first_stats.ver
+            let stats = self.kv_stats.get(store_id).unwrap();
+            if stats.total_size != first_kv_stats.total_size
+                || stats.mem_table_count != first_kv_stats.mem_table_count
+                || stats.mem_table_size != first_kv_stats.mem_table_size
+                || stats.entries != first_kv_stats.entries
+                || stats.l0_table_count != first_kv_stats.l0_table_count
+                || stats.ver != first_kv_stats.ver
             {
-                return Err("inconsistent stats".into());
+                return Err("inconsistent kv stats".into());
+            }
+            let stats = self.raft_stats.get(store_id).unwrap();
+            if stats.num_logs != first_raft_stats.num_logs
+                || stats.truncated_idx != first_raft_stats.truncated_idx
+                || stats.dep_count != first_raft_stats.dep_count
+                || stats.first_idx != first_raft_stats.first_idx
+                || stats.last_idx != first_raft_stats.last_idx
+            {
+                return Err("inconsistent raft stats".into());
             }
         }
         Ok(())
     }
 
     fn check_healthy(&self) -> Result<(), String> {
-        let item = self.shard_stats.values().find(|stats| stats.active);
+        let item = self.kv_stats.values().find(|stats| stats.active);
         if item.is_none() {
             return Err("no leader".into());
         }
-        let stats = item.unwrap();
-        if stats.mem_table_count > 1 {
+        let kv_stats = item.unwrap();
+        if kv_stats.mem_table_count > 1 {
             return Err(format!(
                 "mem table count {} too large",
-                stats.mem_table_count
+                kv_stats.mem_table_count
             ));
         }
-        if !stats.flushed {
+        if !kv_stats.flushed {
             return Err("not initial flushed".into());
         }
-        if stats.compaction_score > 2.0 {
+        if kv_stats.compaction_score > 2.0 {
             return Err(format!(
                 "compaction score {} too large",
-                stats.compaction_score
+                kv_stats.compaction_score
+            ));
+        }
+        let raft_stats = self.raft_stats.values().last().unwrap();
+        if raft_stats.size as u64 > kv_stats.mem_table_size * 2 {
+            return Err(format!(
+                "raft size {} much larger than kv mem-table size {}",
+                raft_stats.size,
+                kv_stats.mem_table_size,
+            ));
+        }
+        if raft_stats.dep_count != 0 {
+            return Err(format!(
+                "raft stats dep count {} is not zero",
+                raft_stats.dep_count,
             ));
         }
         Ok(())

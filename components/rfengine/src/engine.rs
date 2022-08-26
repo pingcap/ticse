@@ -400,6 +400,13 @@ impl RfEngine {
             .unwrap_or_default()
     }
 
+    pub fn get_all_region_stats(&self) -> Vec<RegionStats> {
+        self.regions
+            .iter()
+            .map(|data| data.read().unwrap().get_stats())
+            .collect()
+    }
+
     /// Returns the index that truncating to the given index can limit the memory usage to size.
     pub fn index_to_truncate_to_size(&self, region_id: u64, size: usize) -> u64 {
         self.regions
