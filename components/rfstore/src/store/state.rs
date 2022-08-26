@@ -87,7 +87,7 @@ impl Default for RaftTruncatedState {
 
 impl RaftTruncatedState {
     pub(crate) fn marshal(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(32);
+        let mut buf = BytesMut::with_capacity(16);
         buf.put_u64_le(self.truncated_index_term);
         buf.put_u64_le(self.truncated_index);
         buf.freeze()

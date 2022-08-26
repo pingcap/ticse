@@ -260,7 +260,7 @@ impl PeerStorage {
     ) {
         self.truncated_state.truncated_index = index;
         self.truncated_state.truncated_index_term = term;
-        wb.truncate_raft_log(self.get_region_id(), index, term);
+        wb.truncate_raft_log(self.get_region_id(), index);
         wb.set_state(
             self.get_region_id(),
             RAFT_TRUNCATED_STATE_KEY,
@@ -268,7 +268,7 @@ impl PeerStorage {
         );
     }
 
-    pub(crate) fn clear_meta(&self, rwb: &mut rfengine::WriteBatch, truncate_logs: bool) {
+    pub(crate) fn clear_meta(&mut self, rwb: &mut rfengine::WriteBatch, truncate_logs: bool) {
         let region_id = self.region.get_id();
         self.engines
             .raft
@@ -278,12 +278,7 @@ impl PeerStorage {
             })
             .unwrap();
         if truncate_logs {
-            // Don't write truncated state because the peer may be destroyed.
-            rwb.truncate_raft_log(
-                region_id,
-                rfengine::TRUNCATE_ALL_INDEX,
-                self.raft_state.term,
-            );
+            self.truncate_raft_log(rwb, rfengine::TRUNCATE_ALL_INDEX, self.raft_state.term);
         }
     }
 
@@ -595,14 +590,10 @@ fn init_truncated_state(
     raft_engine: &rfengine::RfEngine,
     region: &metapb::Region,
 ) -> RaftTruncatedState {
-    let mut ts = RaftTruncatedState::default();
-    if let Some(val) = raft_engine.get_state(region.get_id(), RAFT_TRUNCATED_STATE_KEY) {
-        ts.unmarshal(&val);
-    } else {
-        ts.truncated_index_term = RAFT_INIT_LOG_INDEX;
-        ts.truncated_index = RAFT_INIT_LOG_TERM;
+    match load_raft_truncated_state(raft_engine, region.get_id()) {
+        Some(ts) if ts.truncated_index != rfengine::TRUNCATE_ALL_INDEX => ts,
+        _ => RaftTruncatedState::default(),
     }
-    ts
 }
 
 fn init_last_term(
@@ -703,6 +694,18 @@ pub fn load_last_peer_state(raft: &rfengine::RfEngine, region_id: u64) -> Option
         .map(|v| {
             let mut state = RegionLocalState::default();
             state.merge_from_bytes(&v).unwrap();
+            state
+        })
+}
+
+pub(crate) fn load_raft_truncated_state(
+    raft: &rfengine::RfEngine,
+    region_id: u64,
+) -> Option<RaftTruncatedState> {
+    raft.get_state(region_id, RAFT_TRUNCATED_STATE_KEY)
+        .map(|v| {
+            let mut state = RaftTruncatedState::default();
+            state.unmarshal(&v);
             state
         })
 }
