@@ -102,7 +102,12 @@ impl RegionBatch {
     }
 
     pub fn append_raft_log(&mut self, op: RaftLogOp) {
-        debug_assert!(self.truncated_idx < op.index);
+        debug_assert!(
+            self.truncated_idx < op.index,
+            "{} {}",
+            self.truncated_idx,
+            op.index
+        );
         while let Some(true) = self.raft_logs.back().map(|l| l.index + 1 != op.index) {
             self.raft_logs.pop_back();
         }
@@ -119,13 +124,11 @@ impl RegionBatch {
 
     pub fn merge(&mut self, other: RegionBatch) {
         debug_assert_eq!(self.region_id, other.region_id);
+        self.truncated_idx = other.truncated_idx;
+        self.truncated_term = other.truncated_term;
         self.states.extend(other.states);
         for op in other.raft_logs {
             self.append_raft_log(op);
-        }
-        if self.truncated_idx < other.truncated_idx {
-            self.truncated_idx = other.truncated_idx;
-            self.truncated_term = other.truncated_term;
         }
     }
 

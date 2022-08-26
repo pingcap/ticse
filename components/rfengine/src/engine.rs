@@ -159,6 +159,7 @@ impl RfEngine {
         for (&region_id, batch_data) in &wb.regions {
             let region_data = self.get_or_init_region_data(region_id);
             let mut region_data = region_data.write().unwrap();
+            let prev_truncated_idx = region_data.truncated_idx;
             let truncated = region_data.apply(batch_data);
             let truncated_index = if batch_data.truncated_idx == TRUNCATE_ALL_INDEX {
                 TRUNCATE_ALL_INDEX
@@ -167,7 +168,12 @@ impl RfEngine {
             };
             let truncated_term = region_data.truncated_term;
             drop(region_data);
-            if !truncated.is_empty() {
+            // It's possible a region truncated all logs before, and then appends logs, these logs
+            // may be removed by worker during compacting because the region doesn't truncate logs
+            // again to update its truncated_index.
+            // In rfstore, we always truncate logs before appending logs in such a case, so we
+            // don't handle it here.
+            if !truncated.is_empty() || prev_truncated_idx != truncated_index {
                 self.task_sender
                     .send(Task::Truncate {
                         region_id,
@@ -214,14 +220,6 @@ impl RfEngine {
             .get(&region_id)
             .map(|data| data.read().unwrap().raft_logs.last_index())
             .and_then(|index| if index != 0 { Some(index) } else { None })
-    }
-
-    /// Returns (truncated_index, truncated_term).
-    pub fn get_truncated_state(&self, region_id: u64) -> Option<(u64, u64)> {
-        self.regions.get(&region_id).map(|data| {
-            let data = data.read().unwrap();
-            (data.truncated_idx, data.truncated_term)
-        })
     }
 
     pub fn get_state(&self, region_id: u64, key: &[u8]) -> Option<Bytes> {
@@ -443,6 +441,8 @@ pub(crate) struct RegionData {
     pub(crate) region_id: u64,
     /// `truncated_idx` is the max index that doesn't exists.
     /// After truncating, the first index would be truncated_idx + 1.
+    ///
+    /// `truncated_idx` and `truncated_term` may not be recovered after restart.
     pub(crate) truncated_idx: u64,
     pub(crate) truncated_term: u64,
     pub(crate) raft_logs: RaftLogs,
