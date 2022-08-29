@@ -656,7 +656,7 @@ pub(crate) fn compact_l0(
         let mut helper = CompactL0Helper::new(cf, req);
         loop {
             if id_idx >= req.file_ids.len() {
-                error!(
+                panic!(
                     "index out of bounds: the len is {} but the index is {}, req {:?}",
                     req.file_ids.len(),
                     id_idx,
@@ -891,7 +891,7 @@ pub(crate) fn compact_tables(
     let mut reach_end = false;
     while iter.valid() && !reach_end {
         if id_idx >= req.file_ids.len() {
-            error!(
+            panic!(
                 "index out of bounds: the len is {} but the index is {}, req {:?}",
                 req.file_ids.len(),
                 id_idx,
