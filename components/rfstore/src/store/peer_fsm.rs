@@ -965,9 +965,10 @@ impl<'a> PeerMsgHandler<'a> {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
                 warn!("{} failed to propose engine change set {:?}", tag, err_msg);
-                // Flush and Compaction will not generate next change_set until committed, it's
-                // safe to retry propose.
-                router.send_store(StoreMsg::GenerateEngineChangeSet(cs));
+                if err_msg.contains("raft: proposal dropped") {
+                    // Proposal may dropped due to leader transfer in progress.
+                    router.send_store(StoreMsg::GenerateEngineChangeSet(cs));
+                }
             } else {
                 info!("{} proposed meta change event", tag);
             }
