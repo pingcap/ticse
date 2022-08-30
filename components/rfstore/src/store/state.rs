@@ -1,10 +1,11 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use raft_proto::eraftpb;
 
 use super::peer_storage::{RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM};
+use crate::store::TERM_KEY;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RaftApplyState {
@@ -27,6 +28,13 @@ impl RaftApplyState {
             applied_index,
             applied_index_term,
         }
+    }
+
+    pub(crate) fn from_snapshot(snap: &kvenginepb::Snapshot) -> Self {
+        let index = snap.get_data_sequence();
+        let term_val = kvengine::get_shard_property(TERM_KEY, snap.get_properties()).unwrap();
+        let term = term_val.as_slice().get_u64_le();
+        Self::new(index, term)
     }
 }
 

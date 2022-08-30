@@ -1014,10 +1014,7 @@ impl<'a> PeerMsgHandler<'a> {
         if change.has_snapshot() {
             if self.peer.mut_store().is_applying_snapshot() {
                 self.peer.mut_store().snap_state = SnapState::Relax;
-                let apply_state = RaftApplyState::new(
-                    self.peer.mut_store().snapshot_index(),
-                    self.peer.mut_store().snapshot_term(),
-                );
+                let apply_state = RaftApplyState::from_snapshot(change.get_snapshot());
                 let apply_result = MsgApplyResult {
                     peer_id: self.peer.peer_id(),
                     results: VecDeque::new(),
