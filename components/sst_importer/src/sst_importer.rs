@@ -26,7 +26,10 @@ use kvproto::{
     kvrpcpb::ApiVersion,
 };
 use tikv_util::{
-    codec::stream_event::{EventIterator, Iterator as EIterator},
+    codec::{
+        bytes::{decode_bytes_in_place, encode_bytes},
+        stream_event::{EventIterator, Iterator as EIterator},
+    },
     time::{Instant, Limiter},
 };
 use txn_types::{Key, TimeStamp, WriteRef};
@@ -616,7 +619,7 @@ impl SstImporter {
             }
 
             let mut old_key = old_key.to_vec();
-            let ts = old_key[old_key.len()-8..].to_vec();
+            let ts = old_key[old_key.len() - 8..].to_vec();
             decode_bytes_in_place(&mut old_key, false)?;
             if !old_key.starts_with(old_prefix) {
                 return Err(Error::WrongKeyPrefix {
@@ -658,7 +661,7 @@ impl SstImporter {
                 }
             }
 
-            sst_writer.put(&key, &value)?;
+            sst_writer.put(&data_key, &value)?;
             iter.next()?;
             if first_key.is_none() {
                 first_key = Some(keys::origin_key(&data_key).to_vec());

@@ -147,9 +147,7 @@ impl<E: Engine> Endpoint<E> {
     ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext)> {
         let api_version = req.get_context().get_api_version();
         dispatch_api_version!(api_version, {
-            self.parse_request_and_check_memory_locks::<API>(
-                req,peer,is_streaming
-            )
+            self.parse_request_and_check_memory_locks::<API>(req, peer, is_streaming)
         })
     }
 
@@ -621,11 +619,11 @@ impl<E: Engine> Endpoint<E> {
         req: coppb::Request,
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
-        let result_of_stream = self
-            .dispatch_api_version(req, peer, true)
-            .and_then(|(handler_builder, req_ctx)| {
-                self.handle_stream_request(req_ctx, handler_builder)
-            }); // Result<Stream<Resp, Error>, Error>
+        let result_of_stream =
+            self.dispatch_api_version(req, peer, true)
+                .and_then(|(handler_builder, req_ctx)| {
+                    self.handle_stream_request(req_ctx, handler_builder)
+                }); // Result<Stream<Resp, Error>, Error>
 
         futures::stream::once(futures::future::ready(result_of_stream)) // Stream<Stream<Resp, Error>, Error>
             .try_flatten() // Stream<Resp, Error>
