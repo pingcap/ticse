@@ -1374,7 +1374,7 @@ impl Peer {
     }
 
     pub(crate) fn preprocess_committed_entry(&mut self, ctx: &mut RaftContext, entry: &Entry) {
-        if entry.index <= self.preprocessed_index {
+        if self.preprocessed_index > 0 && entry.index <= self.preprocessed_index {
             return;
         }
         if let Some(cmd) = get_preprocess_cmd(entry) {
