@@ -419,8 +419,6 @@ pub(crate) struct Peer {
     // the current region to do preprocessed_split and preprocessed_conf_change because the current
     // region may be outdated due to slow apply.
     pub(crate) preprocessed_region: Option<Region>,
-    // preprocessed_index is used to avoid duplicated preprocess execution.
-    pub(crate) preprocessed_index: u64,
 
     pub(crate) pending_remove: bool,
 
@@ -527,7 +525,6 @@ impl Peer {
             last_urgent_proposal_idx: u64::MAX,
             last_committed_split_idx: 0,
             preprocessed_region: None,
-            preprocessed_index: 0,
             leader_lease: Lease::new(
                 cfg.raft_store_max_leader_lease(),
                 cfg.renew_leader_lease_advance_duration(),
@@ -1230,8 +1227,21 @@ impl Peer {
 
         self.apply_reads(ctx, &ready);
 
+        // Some entries in ready.entries may already committed, to make ShardMeta consistent with
+        // commit index, we also need to preprocess the entries in the ready.
+        let old_commit_index = self.get_store().commit_index();
+        let new_commit_index = ready.hs().map(|hs| hs.commit).unwrap_or(old_commit_index);
+        let mut committed_entries = ready.take_committed_entries();
+        committed_entries.retain(|entry| entry.index > old_commit_index);
+        committed_entries.extend(
+            ready
+                .entries()
+                .iter()
+                .filter(|entry| entry.index <= new_commit_index)
+                .map(|entry| entry.clone()),
+        );
         let new_role = ready.ss().map(|ss| ss.raft_state);
-        self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+        self.handle_raft_committed_entries(ctx, committed_entries, new_role);
         if let Some(snap_res) = self
             .mut_store()
             .handle_raft_ready(ctx, &mut ready, &mut store_meta)
@@ -1258,15 +1268,6 @@ impl Peer {
             if !self.update_store_meta_for_snap(ctx, snap_res, store_meta.unwrap()) {
                 return;
             }
-        }
-        // Some entries in ready.entries may already committed, to make ShardMeta consistent with
-        // commit index, we also need to preprocess the entries in the ready.
-        let committed_index = self.get_store().commit_index();
-        for entry in ready.entries() {
-            if entry.index > committed_index {
-                break;
-            }
-            self.preprocess_committed_entry(ctx, entry);
         }
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
@@ -1375,9 +1376,6 @@ impl Peer {
     }
 
     pub(crate) fn preprocess_committed_entry(&mut self, ctx: &mut RaftContext, entry: &Entry) {
-        if self.preprocessed_index > 0 && entry.index <= self.preprocessed_index {
-            return;
-        }
         if let Some(cmd) = get_preprocess_cmd(entry) {
             if cmd.has_custom_request() {
                 self.preprocess_change_set(ctx, entry, cmd.get_custom_request());
@@ -1387,7 +1385,6 @@ impl Peer {
         } else if entry.entry_type != eraftpb::EntryType::EntryNormal {
             self.preprocess_conf_change(ctx, entry);
         }
-        self.preprocessed_index = entry.index;
     }
 
     pub(crate) fn preprocess_change_set(
