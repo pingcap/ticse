@@ -517,20 +517,28 @@ impl SstImporter {
             key_to_bound(range_end)
         };
 
-        let range_start =
-            keys::rewrite::rewrite_prefix_of_start_bound(new_prefix, old_prefix, range_start_bound)
-                .map_err(|_| Error::WrongKeyPrefix {
-                    what: "SST start range",
-                    key: range_start.to_vec(),
-                    prefix: new_prefix.to_vec(),
-                })?;
-        let range_end =
-            keys::rewrite::rewrite_prefix_of_end_bound(new_prefix, old_prefix, range_end_bound)
-                .map_err(|_| Error::WrongKeyPrefix {
-                    what: "SST end range",
-                    key: range_end.to_vec(),
-                    prefix: new_prefix.to_vec(),
-                })?;
+        let range_start = keys::rewrite::rewrite_prefix_of_start_bound(
+            &new_prefix,
+            &old_prefix,
+            range_start_bound,
+        )
+        .map(keys::rewrite::encode_bound)
+        .map_err(|_| Error::WrongKeyPrefix {
+            what: "SST start range",
+            key: range_start.to_vec(),
+            prefix: new_prefix.to_vec(),
+        })?;
+        let range_end = keys::rewrite::rewrite_prefix_of_end_bound(
+            &new_prefix,
+            &old_prefix,
+            range_end_bound,
+        )
+        .map(keys::rewrite::encode_bound)
+        .map_err(|_| Error::WrongKeyPrefix {
+            what: "SST end range",
+            key: range_end.to_vec(),
+            prefix: new_prefix.to_vec(),
+        })?;
 
         let start_rename_rewrite = Instant::now();
         // read the first and last keys from the SST, determine if we could
