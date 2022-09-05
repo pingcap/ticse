@@ -976,7 +976,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn try_get_peer(&mut self, region_id: u64) -> Option<PeerStates> {
-        self.ctx.peers.get(&region_id).map(|peer| peer.clone())
+        self.ctx.peers.get(&region_id).cloned()
     }
 
     fn on_split_region(&mut self, regions: Vec<metapb::Region>) {
