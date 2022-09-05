@@ -429,6 +429,12 @@ impl RfEngine {
     }
 }
 
+impl Drop for RfEngine {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
+}
+
 pub(crate) fn maybe_create_recycle_dir(dir: &Path) -> Result<()> {
     let recycle_path = dir.join(RECYCLE_DIR);
     if !recycle_path.exists() {
