@@ -992,12 +992,13 @@ impl<'a> StoreMsgHandler<'a> {
                 let pending_snap = peer_fsm.peer.has_pending_snapshot();
                 let initialized = peer_fsm.peer.is_initialized();
                 let pending_remove = peer_fsm.peer.pending_remove;
-                if pending_snap || initialized || pending_remove {
+                let peer_id_changed = !region_has_peer(&new_region, peer_fsm.peer_id());
+                if pending_snap || initialized || pending_remove || peer_id_changed {
                     // We already received the snapshot, the snapshot must be newer than the newly
                     // split one, we should keep the newer peer.
                     info!(
-                        "{} peer avoid replace by split, has pending snap {}, initialized {}, pending remove {}",
-                        tag, pending_snap, initialized, pending_remove,
+                        "{} peer avoid replace by split, has pending snap {}, initialized {}, pending remove {}, peer_id changed {}",
+                        tag, pending_snap, initialized, pending_remove, peer_id_changed,
                     );
                     self.ctx
                         .global
