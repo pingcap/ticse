@@ -549,7 +549,7 @@ fn init_apply_state(kv_engine: &kvengine::Engine, region: &metapb::Region) -> Ra
         let applied_index = shard.get_write_sequence();
         return RaftApplyState::new(applied_index, term_bin.get_u64_le());
     }
-    return RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM);
+    RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM)
 }
 
 fn init_truncated_state(
