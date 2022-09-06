@@ -1020,6 +1020,7 @@ impl<'a> StoreMsgHandler<'a> {
                         .engines
                         .raft
                         .remove_dependent(region_id, new_region_id);
+                    self.ctx.global.engines.kv.remove_shard(new_region_id);
                     continue;
                 }
             }
