@@ -528,17 +528,14 @@ impl SstImporter {
             key: range_start.to_vec(),
             prefix: new_prefix.to_vec(),
         })?;
-        let range_end = keys::rewrite::rewrite_prefix_of_end_bound(
-            &new_prefix,
-            &old_prefix,
-            range_end_bound,
-        )
-        .map(keys::rewrite::encode_bound)
-        .map_err(|_| Error::WrongKeyPrefix {
-            what: "SST end range",
-            key: range_end.to_vec(),
-            prefix: new_prefix.to_vec(),
-        })?;
+        let range_end =
+            keys::rewrite::rewrite_prefix_of_end_bound(&new_prefix, &old_prefix, range_end_bound)
+                .map(keys::rewrite::encode_bound)
+                .map_err(|_| Error::WrongKeyPrefix {
+                    what: "SST end range",
+                    key: range_end.to_vec(),
+                    prefix: new_prefix.to_vec(),
+                })?;
 
         let start_rename_rewrite = Instant::now();
         // read the first and last keys from the SST, determine if we could
@@ -553,8 +550,12 @@ impl SstImporter {
             }
             if !iter.seek(SeekKey::Start)? {
                 // the SST is empty, so no need to iterate at all (should be impossible?)
-                return Ok(Some(meta.get_range().clone()));
+                let mut range = meta.get_range().clone();
+                *range.mut_start() = encode_bytes(&range.take_start());
+                *range.mut_end() = encode_bytes(&range.take_end());
+                return Ok(Some(range));
             }
+
             let start_key = keys::origin_key(iter.key());
             if is_before_start_bound(start_key, &range_start) {
                 // SST's start is before the range to consume, so needs to iterate to skip over
