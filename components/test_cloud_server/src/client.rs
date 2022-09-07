@@ -325,11 +325,9 @@ impl ClusterClient {
                         return true;
                     }
                 }
-                sleep(Duration::from_millis(100));
-                self.update_cache_by_id(region_id, None);
-            } else {
-                sleep(Duration::from_millis(100));
             }
+            sleep(Duration::from_millis(100));
+            self.update_cache_by_id(region_id, None);
             return true;
         }
         if region_err.has_region_not_found() {
