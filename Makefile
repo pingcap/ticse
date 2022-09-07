@@ -51,7 +51,6 @@ ifeq ($(TIKV_FRAME_POINTER),1)
 export RUSTFLAGS := $(RUSTFLAGS) -Cforce-frame-pointers=yes
 export CFLAGS := $(CFLAGS) -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
 export CXXFLAGS := $(CXXFLAGS) -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
-ENABLE_FEATURES += pprof-fp
 endif
 
 # Pick an allocator
@@ -182,6 +181,7 @@ dev: format clippy
 
 build: export TIKV_PROFILE=debug
 ifeq ($(TIKV_FRAME_POINTER),1)
+build: ENABLE_FEATURES += pprof-fp
 build:
 	rustup component add rust-src
 	cargo build --no-default-features --features "${ENABLE_FEATURES}" \
@@ -190,6 +190,7 @@ build:
 		--target "${TIKV_BUILD_RUSTC_TARGET}" \
 		--out-dir "${CARGO_TARGET_DIR}/debug"
 else
+build: ENABLE_FEATURES += pprof-dwarf
 build:
 	cargo build --no-default-features --features "${ENABLE_FEATURES}"
 endif
@@ -206,6 +207,7 @@ endif
 # enabled (the "sse" option)
 release: export TIKV_PROFILE=release
 ifeq ($(TIKV_FRAME_POINTER),1)
+release: ENABLE_FEATURES += pprof-fp
 release:
 	rustup component add rust-src
 	cargo build --release --no-default-features --features "${ENABLE_FEATURES}" \
@@ -214,6 +216,7 @@ release:
 		--target "${TIKV_BUILD_RUSTC_TARGET}" \
 		--out-dir "${CARGO_TARGET_DIR}/release"
 else
+release: ENABLE_FEATURES += pprof-dwarf
 release:
 	cargo build --release --no-default-features --features "${ENABLE_FEATURES}"
 endif
@@ -311,14 +314,6 @@ run:
 # Run tests under a variety of conditions. This should pass before
 # submitting pull requests.
 test:
-	./scripts/test-all -- --nocapture
-
-# Run tests with nextest.
-ifndef CUSTOM_TEST_COMMAND
-test_with_nextest: export CUSTOM_TEST_COMMAND=nextest run
-endif
-test_with_nextest: export RUSTDOCFLAGS="-Z unstable-options --persist-doctests"
-test_with_nextest:
 	./scripts/test-all
 
 ## Static analysis
@@ -330,7 +325,7 @@ unset-override:
 
 pre-format: unset-override
 	@rustup component add rustfmt
-	@which cargo-sort &> /dev/null || cargo install -q cargo-sort 
+	@cargo install -q cargo-sort 
 
 format: pre-format
 	@cargo fmt
@@ -347,7 +342,6 @@ pre-clippy: unset-override
 clippy: pre-clippy
 	@./scripts/check-redact-log
 	@./scripts/check-docker-build
-	@./scripts/check-license
 	@./scripts/clippy-all
 
 pre-audit:
@@ -416,6 +410,11 @@ endif
 
 export X_CARGO_ARGS:=${CARGO_ARGS}
 
+ifeq ($(TIKV_FRAME_POINTER),1)
+x-build-dist: ENABLE_FEATURES += pprof-fp
+else
+x-build-dist: ENABLE_FEATURES += pprof-dwarf
+endif
 x-build-dist: export X_CARGO_CMD=build
 x-build-dist: export X_CARGO_FEATURES=${ENABLE_FEATURES}
 x-build-dist: export X_CARGO_RELEASE=1
@@ -424,3 +423,36 @@ x-build-dist: export X_CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
 x-build-dist: export X_PACKAGE=tikv-server tikv-ctl
 x-build-dist:
 	bash scripts/run-cargo.sh
+
+# Build with debug flag as if it were for distribution, but without
+# additional sanity checks and file movement.
+build_dist_debug: export TIKV_PROFILE=dist_debug
+build_dist_debug:
+	make x-build-dist-debug
+ifeq ($(shell uname),Linux) # Macs don't have objcopy
+	# Reduce binary size by compressing binaries.
+	# FIXME: Currently errors with `Couldn't find DIE referenced by DW_AT_abstract_origin`
+	# dwz ${CARGO_TARGET_DIR}/debug/tikv-server
+	# FIXME: https://sourceware.org/bugzilla/show_bug.cgi?id=24764
+	# dwz ${CARGO_TARGET_DIR}/debug/tikv-ctl
+	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/tikv-server
+	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/debug/tikv-ctl
+endif
+
+ifeq ($(TIKV_FRAME_POINTER),1)
+x-build-dist-debug: ENABLE_FEATURES += pprof-fp
+else
+x-build-dist-debug: ENABLE_FEATURES += pprof-dwarf
+endif
+x-build-dist-debug: export X_CARGO_CMD=build
+x-build-dist-debug: export X_CARGO_FEATURES=${ENABLE_FEATURES}
+x-build-dist-debug: export X_CARGO_RELEASE=0
+x-build-dist-debug: export X_CARGO_CONFIG_FILE=${DIST_CONFIG}
+x-build-dist-debug: export X_CARGO_TARGET_DIR=${CARGO_TARGET_DIR}
+x-build-dist-debug: export X_PACKAGE=tikv-server tikv-ctl
+x-build-dist-debug:
+	bash scripts/run-cargo.sh
+
+test-cloud-engine:
+	cargo test -p kvengine -p rfstore -p rfengine --tests
+	cargo test -p tests --test cloud_engine --test cloud_engine_failpoints
