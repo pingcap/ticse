@@ -5,7 +5,8 @@ on:
     branches:
       - keyspace-on-tikv-master
     #test
-    pull_request:
+  pull_request:
+    branches:
       - keyspace-on-tikv-master
   workflow_dispatch:
 
