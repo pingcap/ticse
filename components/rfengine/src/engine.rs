@@ -218,10 +218,10 @@ impl RfEngine {
         }
         let (size, rotated) = writer.flush()?;
         drop(writer);
+        self.schedule_truncate_tasks(wb);
         if rotated {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
         }
-        self.schedule_truncate_tasks(wb);
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(size)
     }
