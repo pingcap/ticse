@@ -671,6 +671,7 @@ mod tests {
                 wb.truncate_raft_log(region_id, truncated_idx);
             }
             engine.apply(&mut wb);
+            engine.schedule_truncate_tasks(wb);
             engine.iterate_all_states(false, |region_id, key, _| {
                 let old_region_data = old_entries_map.get(&region_id).unwrap();
                 assert!(old_region_data.get_state(key).is_some());
