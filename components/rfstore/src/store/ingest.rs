@@ -26,11 +26,8 @@ pub(crate) fn convert_sst(
     let ingest_id = concat_iter
         .iterators
         .first()
-        .as_ref()
-        .unwrap()
-        .meta
-        .get_uuid()
-        .to_vec();
+        .map(|iter| iter.meta.get_uuid().to_vec())
+        .unwrap();
     let cs = kv.build_ingest_files(
         region_id,
         region_ver,
