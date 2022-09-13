@@ -213,6 +213,7 @@ impl raft::Storage for PeerStorage {
             snap_index,
             snap_term
         );
+        self.snapshot_not_ready_peers.borrow_mut().remove(&to);
         Ok(snap)
     }
 }
