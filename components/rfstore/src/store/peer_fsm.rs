@@ -320,10 +320,13 @@ impl<'a> PeerMsgHandler<'a> {
             // need to check if snapshot is applied.
             return;
         }
-        for peer_id in peer.get_store().snapshot_not_ready_peers.take() {
-            // Set these peers' progress to probe.
-            peer.raft_group
-                .report_snapshot(peer_id, raft::SnapshotStatus::Failure);
+        let snapshot_not_ready_peers = &peer.get_store().snapshot_not_ready_peers;
+        if !snapshot_not_ready_peers.borrow().is_empty() {
+            for peer_id in snapshot_not_ready_peers.take() {
+                // Set these peers' progress to probe.
+                peer.raft_group
+                    .report_snapshot(peer_id, raft::SnapshotStatus::Failure);
+            }
         }
         let raft_election_timeout_ticks = self.ctx.cfg.raft_election_timeout_ticks;
         peer.retry_pending_reads(raft_election_timeout_ticks);
