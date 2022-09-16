@@ -221,8 +221,6 @@ pub(crate) struct Applier {
 
     pub(crate) paused_apply_queue: Vec<MsgApply>,
 
-    pub(crate) ingest_callback: Option<Callback>,
-
     pub(crate) scheduled_change_sets: VecDeque<u64>,
 
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
@@ -951,11 +949,6 @@ impl Applier {
             let router = ctx.router.as_ref().unwrap();
             router.send(self.region_id(), PeerMsg::ApplyChangeSetResult(result));
             if is_ingest_files {
-                if let Some(callback) = self.ingest_callback.take() {
-                    let mut resp = RaftCmdResponse::default();
-                    resp.mut_header().set_current_term(ctx.exec_log_term);
-                    callback.invoke_with_response(resp);
-                }
                 if self.last_ingest_seq == seq {
                     self.paused = false;
                     for apply in std::mem::take(&mut self.paused_apply_queue) {
@@ -1033,7 +1026,6 @@ impl Applier {
             if cs.sequence > self.last_ingest_seq {
                 self.last_ingest_seq = cs.sequence;
             }
-            self.ingest_callback = self.find_callback(cs.sequence, ctx.exec_log_term, false);
             self.paused = true;
         }
         self.scheduled_change_sets.push_back(cs.sequence);
