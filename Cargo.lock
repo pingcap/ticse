@@ -6669,6 +6669,7 @@ dependencies = [
 name = "tikv-dfsgc"
 version = "0.1.0"
 dependencies = [
+ "byteorder",
  "clap 2.33.0",
  "grpcio",
  "http",

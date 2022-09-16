@@ -5,12 +5,14 @@ extern crate serde_derive;
 
 use std::{
     collections::HashSet,
+    fs,
     path::PathBuf,
     str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use byteorder::{ByteOrder, LittleEndian};
 use clap::{App, Arg};
 use grpcio::EnvBuilder;
 use http::Uri;
@@ -55,7 +57,10 @@ fn main() {
         return;
     }
     let data = result.unwrap();
-    let config: Config = toml::from_slice(&data).unwrap();
+    let mut config: Config = toml::from_slice(&data).unwrap();
+    if config.data_dir.is_empty() {
+        config.data_dir = ".".to_string();
+    }
     let security_mgr = Arc::new(
         SecurityManager::new(&config.security)
             .unwrap_or_else(|e| panic!("failed to create security manager: {:?}", e)),
@@ -71,7 +76,8 @@ fn main() {
         config.dfs.s3_region,
         config.dfs.s3_bucket,
     );
-    let mut gc_worker = GcWorker::new(pd_client, s3fs);
+    let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
+    let mut gc_worker = GcWorker::new(pd_client, s3fs, progress_file_path);
     gc_worker.collect_valid_files();
     gc_worker.remove_garbage_files(start_after);
 }
@@ -79,14 +85,16 @@ fn main() {
 struct GcWorker {
     pd: RpcClient,
     s3fs: S3FS,
+    progress_file_path: PathBuf,
     valid_files: HashSet<u64>,
 }
 
 impl GcWorker {
-    fn new(pd: RpcClient, s3fs: S3FS) -> Self {
+    fn new(pd: RpcClient, s3fs: S3FS, progress_file_path: PathBuf) -> Self {
         Self {
             pd,
             s3fs,
+            progress_file_path,
             valid_files: HashSet::default(),
         }
     }
@@ -135,6 +143,16 @@ impl GcWorker {
     }
 
     fn remove_garbage_files(&self, mut start_after: u64) {
+        if let Ok(data) = fs::read(self.progress_file_path.as_path()) {
+            let state_start_after = LittleEndian::read_u64(&data);
+            if start_after < state_start_after {
+                info!(
+                    "update start_after {} to {} from state file",
+                    start_after, state_start_after
+                );
+                start_after = state_start_after;
+            }
+        }
         info!("start remove garbage files after {}", start_after);
         loop {
             let s3fs = self.s3fs.clone();
@@ -150,10 +168,16 @@ impl GcWorker {
                     self.remove_garbage_file(file_id);
                 }
             }
+            if !files.is_empty() {
+                start_after = *files.last().unwrap();
+                fs::write(self.progress_file_path.as_path(), start_after.to_le_bytes()).unwrap();
+            }
             if !has_more || files.is_empty() {
                 break;
             }
-            start_after = *files.last().unwrap();
+        }
+        if self.progress_file_path.exists() {
+            fs::remove_file(self.progress_file_path.as_path()).unwrap();
         }
         info!("finished");
     }
@@ -186,4 +210,8 @@ pub struct Config {
     pub pd: pd_client::Config,
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
+
+    // If the task is not finished, a progress file is stored in the data dir, the next run
+    // will load the progress and continue the task.
+    pub data_dir: String,
 }
