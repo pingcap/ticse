@@ -232,6 +232,8 @@ pub(crate) struct Applier {
     mem_table_state: Option<MemTableState>,
 
     last_property_term: u64,
+
+    last_ingest_seq: u64,
 }
 
 impl Applier {
@@ -937,6 +939,7 @@ impl Applier {
         }
         self.prepared_change_sets.insert(cs.sequence, cs);
         while let Some(cs) = self.take_prepared_change_set() {
+            let seq = cs.sequence;
             let cs_pb = cs.change_set.clone();
             let is_ingest_files = cs.has_ingest_files();
             let result = if cs.has_snapshot() {
@@ -953,9 +956,11 @@ impl Applier {
                     resp.mut_header().set_current_term(ctx.exec_log_term);
                     callback.invoke_with_response(resp);
                 }
-                self.paused = false;
-                for apply in std::mem::take(&mut self.paused_apply_queue) {
-                    self.handle_apply(ctx, apply);
+                if self.last_ingest_seq == seq {
+                    self.paused = false;
+                    for apply in std::mem::take(&mut self.paused_apply_queue) {
+                        self.handle_apply(ctx, apply);
+                    }
                 }
             }
         }
@@ -1025,6 +1030,9 @@ impl Applier {
 
     fn handle_prepare_change_set(&mut self, ctx: &mut ApplyContext, cs: kvenginepb::ChangeSet) {
         if cs.has_ingest_files() {
+            if cs.sequence > self.last_ingest_seq {
+                self.last_ingest_seq = cs.sequence;
+            }
             self.ingest_callback = self.find_callback(cs.sequence, ctx.exec_log_term, false);
             self.paused = true;
         }
