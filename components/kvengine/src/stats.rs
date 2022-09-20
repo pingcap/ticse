@@ -98,13 +98,6 @@ impl super::Engine {
         engine_stats.top_10_write = shard_stats;
         engine_stats
     }
-
-    pub fn get_all_shard_files(&self) -> Vec<Vec<u64>> {
-        self.get_all_shard_id_vers()
-            .into_iter()
-            .filter_map(|id_ver| self.get_shard(id_ver.id).map(|shard| shard.get_all_files()))
-            .collect()
-    }
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
