@@ -754,11 +754,7 @@ fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
             _ => unreachable!("unexpected modify: {:?}", m),
         }
     }
-    // Delete locks and don't write rollback.
-    for key in deleted_locks {
-        let raw_key = key.into_raw().unwrap();
-        builder.append_rollback(&raw_key, 0, true);
-    }
+    assert!(deleted_locks.is_empty());
 }
 
 fn build_check_txn_status(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
