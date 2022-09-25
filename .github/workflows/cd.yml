@@ -24,7 +24,7 @@ jobs:
           tags: |
             tikv-cse:${{ github.sha }}-arm64
   build-amd64:
-    name: Build ARM64 Image
+    name: Build AMD64 Image
     runs-on: amd64
     timeout-minutes: 120
     outputs:
