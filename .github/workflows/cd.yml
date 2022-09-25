@@ -41,7 +41,5 @@ jobs:
         with:
           context: .
           platforms: "linux/amd64,linux/arm64"
-          build-args: |
-            GITHUB_TOKEN=${{ secrets.GIT_ACTION_BOT }}
           tags: |
-            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO }}:${{ github.sha }}
+            tikv-cse:${{ github.sha }}
