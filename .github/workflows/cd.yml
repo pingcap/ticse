@@ -7,39 +7,19 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
-    name: Build Image & Push To ECR
+  build-arm64:
+    name: Build ARM64 Image
     runs-on: arm64
     timeout-minutes: 120
     outputs:
-      image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO }}:${{ github.sha }}
-    env:
-      ECR_REPO: dbaas/dev/cloud-storage-engine
-      IMAGE_NAME: cloud-storage-engine
-      AWS_ROLE_ARN: ${{ secrets.DBAAS_DEV_AWS_ROLE }}
-      AWS_REGION: us-west-2
+      image: tikv-cse:${{ github.sha }}-arm64
     steps:
       - name: Check out Code
         uses: actions/checkout@v2
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v1
-        with:
-          platforms: "linux/amd64"
-
-      - name: Setup Docker Context
-        run: |
-          docker --context tls-env info || docker context create tls-env
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v1
-        with:
-          endpoint: tls-env
-
-      - name: Build and Push Latest Images
+      - name: Build Image
         uses: docker/build-push-action@v2
         with:
-          context: .
-          platforms: "linux/amd64,linux/arm64"
+          platforms: "linux/arm64"
           tags: |
-            tikv-cse:${{ github.sha }}
+            tikv-cse:${{ github.sha }}-arm64
