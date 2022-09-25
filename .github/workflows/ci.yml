@@ -12,9 +12,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  dev:
-    name: Run clippy and rustfmt then build and test
-    runs-on: large-quota
+  dev-arm64:
+    name: Run clippy and rustfmt then build and test on ARM64
+    runs-on: arm64
+    env:
+      RUSTFLAGS: -Dwarnings
+      FAIL_POINT: "1"
+      ROCKSDB_SYS_SSE: "1"
+      RUST_BACKTRACE: "1"
+      LOG_LEVEL: INFO
+      EXTRA_CARGO_ARGS: --no-run
+    steps:
+      - uses: actions/checkout@v3
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: lukka/get-cmake@latest
+      - name: Configure git for private modules
+        env:
+          TOKEN: ${{ secrets.GIT_ACTION_BOT }}
+        run: git config --global url."https://${TOKEN}@github.com/".insteadOf "https://github.com/"
+      - name: Install `rust` toolchain
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: nightly-2022-02-14
+          default: true
+          profile: minimal
+          components: clippy
+      - uses: Swatinem/rust-cache@v1
+      - name: Run tests
+        env:
+          CARGO_INCREMENTAL: "0"
+        working-directory: ./
+        run: |
+          make test-cloud-engine
+  dev-amd64:
+    name: Run clippy and rustfmt then build and test on AMD64
+    runs-on: amd64
     env:
       RUSTFLAGS: -Dwarnings
       FAIL_POINT: "1"

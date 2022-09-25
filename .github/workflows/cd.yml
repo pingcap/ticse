@@ -1,7 +1,7 @@
 name: CD
 
 on:
-  pull_request:
+  push:
     branches:
       - cloud-engine
   workflow_dispatch:
@@ -22,10 +22,10 @@ jobs:
         with:
           platforms: "linux/arm64"
           tags: |
-            tikv-cse:${{ github.sha }}-arm64
+            hub.pingcap.net/sunxiaoguang/tikv:cse-${{ github.sha }}-arm64
   build-amd64:
     name: Build AMD64 Image
-    runs-on: amd64
+    runs-on: [self-hosted, linux, amd64]
     timeout-minutes: 120
     outputs:
       image: tikv-cse:${{ github.sha }}-amd64
@@ -38,4 +38,4 @@ jobs:
         with:
           platforms: "linux/amd64"
           tags: |
-            tikv-cse:${{ github.sha }}-amd64
+            hub.pingcap.net/sunxiaoguang/tikv:cse-${{ github.sha }}-amd64
