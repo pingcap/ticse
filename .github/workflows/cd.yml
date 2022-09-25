@@ -23,3 +23,19 @@ jobs:
           platforms: "linux/arm64"
           tags: |
             tikv-cse:${{ github.sha }}-arm64
+  build-amd64:
+    name: Build ARM64 Image
+    runs-on: amd64
+    timeout-minutes: 120
+    outputs:
+      image: tikv-cse:${{ github.sha }}-amd64
+    steps:
+      - name: Check out Code
+        uses: actions/checkout@v2
+
+      - name: Build Image
+        uses: docker/build-push-action@v2
+        with:
+          platforms: "linux/amd64"
+          tags: |
+            tikv-cse:${{ github.sha }}-amd64
