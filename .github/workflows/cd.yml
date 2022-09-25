@@ -1,7 +1,7 @@
 name: CD
 
 on:
-  push:
+  pull_request:
     branches:
       - cloud-engine
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
 jobs:
   build:
     name: Build Image & Push To ECR
-    runs-on: large-quota
+    runs-on: arm64
     timeout-minutes: 120
     outputs:
       image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO }}:${{ github.sha }}
