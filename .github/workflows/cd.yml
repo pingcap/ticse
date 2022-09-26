@@ -23,7 +23,7 @@ jobs:
           platforms: "linux/arm64"
           push: true
           tags: |
-            hub-new.pingcap.net/yaojingyi/tikv:cse-${{ github.sha }}-arm64
+            hub.pingcap.net/yaojingyi/tikv:cse-${{ github.sha }}-arm64
   build-amd64:
     name: Build AMD64 Image
     runs-on: [self-hosted, linux, amd64]
@@ -40,4 +40,4 @@ jobs:
           platforms: "linux/amd64"
           push: true
           tags: |
-            hub-new.pingcap.net/yaojingyi/tikv:cse-${{ github.sha }}-amd64
+            hub.pingcap.net/yaojingyi/tikv:cse-${{ github.sha }}-amd64
