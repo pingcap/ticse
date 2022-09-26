@@ -11,8 +11,6 @@ jobs:
     name: Build ARM64 Image
     runs-on: arm64
     timeout-minutes: 120
-    outputs:
-      image: tikv-cse:${{ github.sha }}-arm64
     steps:
       - name: Check out Code
         uses: actions/checkout@v2
@@ -41,3 +39,16 @@ jobs:
           push: true
           tags: |
             hub.pingcap.net/sunxiaoguang/tikv:cse-${{ github.sha }}-amd64
+  multi-arch:
+    name: Create MultiArch Image
+    runs-on: [self-hosted, linux, arm64]
+    needs: ["build-arm64", "build-amd64"]
+    steps:
+      - create-manifest:
+        run: |
+          docker manifest create hub.pingcap.net/sunxiaoguang/tikv:cse-${{ github.sha }} \
+          --amend hub.pingcap.net/sunxiaoguang/tikv:cse-${{ github.sha }}-amd64
+          --amend hub.pingcap.net/sunxiaoguang/tikv:cse-${{ github.sha }}-arm64
+      - push-manifest:
+        run: |
+          docker manifest push hub.pingcap.net/sunxiaoguang/tikv:cse-${{ github.sha }}
