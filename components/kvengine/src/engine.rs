@@ -582,9 +582,8 @@ pub fn new_tmp_filename(file_id: u64, tmp_id: u64) -> PathBuf {
 }
 
 fn free_mem(free_rx: mpsc::Receiver<CFTable>) {
-    loop {
+    while let Ok(tbl) = free_rx.recv() {
         let mut tables = vec![];
-        let tbl = free_rx.recv().unwrap();
         tables.push(tbl);
         let cnt = free_rx.len();
         for _ in 0..cnt {
