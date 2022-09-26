@@ -40,7 +40,7 @@ jobs:
           tags: |
             xexplorersun/tikv:cse-${{ github.sha }}-amd64
   multi-arch:
-    name: Create MultiArch Image
+    name: Create Multi-Architecture Image
     runs-on: arm64
     needs: ["build-arm64", "build-amd64"]
     steps:
