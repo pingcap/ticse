@@ -44,11 +44,11 @@ jobs:
     runs-on: [self-hosted, linux, arm64]
     needs: ["build-arm64", "build-amd64"]
     steps:
-      - create-manifest:
+      - name: create-manifest
         run: |
           docker manifest create hub.pingcap.net/sunxiaoguang/tikv:cse-${{ github.sha }} \
           --amend hub.pingcap.net/sunxiaoguang/tikv:cse-${{ github.sha }}-amd64
           --amend hub.pingcap.net/sunxiaoguang/tikv:cse-${{ github.sha }}-arm64
-      - push-manifest:
+      - name: push-manifest
         run: |
           docker manifest push hub.pingcap.net/sunxiaoguang/tikv:cse-${{ github.sha }}
