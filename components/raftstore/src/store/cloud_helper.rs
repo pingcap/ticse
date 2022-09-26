@@ -216,12 +216,7 @@ impl CloudLockSstReader {
     }
 
     pub fn ffi_remained(&self) -> u8 {
-        let remained = if self.iter.valid() {
-            self.end.is_empty() || self.iter.key() < self.start.as_slice()
-        } else {
-            false
-        };
-        remained as u8
+        (!self.key_buf.is_empty()) as u8
     }
 
     pub fn ffi_key(&self) -> engine_store_ffi::BaseBuffView {
@@ -238,13 +233,16 @@ impl CloudLockSstReader {
     }
 
     fn sync_iter(&mut self) {
+        self.key_buf.truncate(0);
         while self.iter.valid() && kvengine::table::is_deleted(self.iter.value().meta) {
             self.iter.next();
         }
         if !self.iter.valid() {
             return;
         }
-        self.key_buf.truncate(0);
+        if !self.end.is_empty() && self.iter.key() >= self.end.as_slice() {
+            return;
+        }
         self.key_buf.encode_bytes(self.iter.key(), false).unwrap();
         self.val_buf.truncate(0);
         self.val_buf
