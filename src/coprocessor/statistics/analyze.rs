@@ -1,8 +1,7 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Reverse, collections::BinaryHeap, marker::PhantomData, mem, sync::Arc};
+use std::{cmp::Reverse, collections::BinaryHeap, mem, sync::Arc};
 
-use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::coprocessor::{KeyRange, Response};
 use protobuf::Message;
@@ -39,23 +38,23 @@ use yatp::task::future::reschedule;
 use super::{cmsketch::CmSketch, fmsketch::FmSketch, histogram::Histogram};
 use crate::{
     coprocessor::{dag::TiKvStorage, MEMTRACE_ANALYZE, *},
-    storage::{txn::CloudStore, Snapshot, Statistics},
+    storage::{Snapshot, SnapshotStore, Statistics},
 };
 
 const ANALYZE_VERSION_V1: i32 = 1;
 const ANALYZE_VERSION_V2: i32 = 2;
 
 // `AnalyzeContext` is used to handle `AnalyzeReq`
-pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
+pub struct AnalyzeContext<S: Snapshot> {
     req: AnalyzeReq,
-    storage: Option<TiKvStorage<CloudStore<S>>>,
+    storage: Option<TiKvStorage<SnapshotStore<S>>>,
     ranges: Vec<KeyRange>,
     storage_stats: Statistics,
     quota_limiter: Arc<QuotaLimiter>,
-    _phantom: PhantomData<F>,
+    is_auto_analyze: bool,
 }
 
-impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
+impl<S: Snapshot> AnalyzeContext<S> {
     pub fn new(
         req: AnalyzeReq,
         ranges: Vec<KeyRange>,
@@ -64,26 +63,31 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         req_ctx: &ReqContext,
         quota_limiter: Arc<QuotaLimiter>,
     ) -> Result<Self> {
-        let store = CloudStore::new(
+        let store = SnapshotStore::new(
             snap,
-            start_ts,
-            req_ctx.bypass_locks.clone(),
+            start_ts.into(),
+            req_ctx.context.get_isolation_level(),
             !req_ctx.context.get_not_fill_cache(),
+            req_ctx.bypass_locks.clone(),
+            req_ctx.access_locks.clone(),
+            false,
         );
+        let is_auto_analyze = req.get_flags() & REQ_FLAG_TIDB_SYSSESSION > 0;
+
         Ok(Self {
             req,
             storage: Some(TiKvStorage::new(store, false)),
             ranges,
             storage_stats: Statistics::default(),
             quota_limiter,
-            _phantom: PhantomData,
+            is_auto_analyze,
         })
     }
 
     // handle_column is used to process `AnalyzeColumnsReq`
     // it would build a histogram for the primary key(if needed) and
     // collectors for each column value.
-    async fn handle_column(builder: &mut SampleBuilder<S, F>) -> Result<Vec<u8>> {
+    async fn handle_column(builder: &mut SampleBuilder<S>) -> Result<Vec<u8>> {
         let (col_res, _) = builder.collect_columns_stats().await?;
 
         let res_data = {
@@ -93,7 +97,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         Ok(res_data)
     }
 
-    async fn handle_mixed(builder: &mut SampleBuilder<S, F>) -> Result<Vec<u8>> {
+    async fn handle_mixed(builder: &mut SampleBuilder<S>) -> Result<Vec<u8>> {
         let (col_res, idx_res) = builder.collect_columns_stats().await?;
 
         let res_data = {
@@ -109,7 +113,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         Ok(res_data)
     }
 
-    async fn handle_full_sampling(builder: &mut RowSampleBuilder<S, F>) -> Result<Vec<u8>> {
+    async fn handle_full_sampling(builder: &mut RowSampleBuilder<S>) -> Result<Vec<u8>> {
         let sample_res = builder.collect_column_stats().await?;
         let res_data = {
             let res = sample_res.into_proto();
@@ -122,7 +126,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
     // it would build a histogram and count-min sketch of index values.
     async fn handle_index(
         req: AnalyzeIndexReq,
-        scanner: &mut RangesScanner<TiKvStorage<CloudStore<S>>, F>,
+        scanner: &mut RangesScanner<TiKvStorage<SnapshotStore<S>>>,
         is_common_handle: bool,
     ) -> Result<Vec<u8>> {
         let mut hist = Histogram::new(req.get_bucket_size() as usize);
@@ -144,8 +148,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         } else {
             ANALYZE_VERSION_V1
         };
-        while let Some(row) = scanner.next()? {
-            let key = row.key();
+        while let Some((key, _)) = scanner.next()? {
             row_count += 1;
             if row_count >= BATCH_MAX_SIZE {
                 if time_slice_start.saturating_elapsed() > MAX_TIME_SLICE {
@@ -220,13 +223,13 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
 }
 
 #[async_trait]
-impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
+impl<S: Snapshot> RequestHandler for AnalyzeContext<S> {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
         let ret = match self.req.get_tp() {
             AnalyzeType::TypeIndex | AnalyzeType::TypeCommonHandle => {
                 let req = self.req.take_idx_req();
                 let ranges = std::mem::take(&mut self.ranges);
-                table::check_table_ranges::<F>(&ranges)?;
+                table::check_table_ranges(&ranges)?;
                 let mut scanner = RangesScanner::new(RangesScannerOptions {
                     storage: self.storage.take().unwrap(),
                     ranges: ranges
@@ -237,7 +240,7 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                     is_key_only: true,
                     is_scanned_range_aware: false,
                 });
-                let res = AnalyzeContext::<_, F>::handle_index(
+                let res = AnalyzeContext::handle_index(
                     req,
                     &mut scanner,
                     self.req.get_tp() == AnalyzeType::TypeCommonHandle,
@@ -252,7 +255,7 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
                 let mut builder = SampleBuilder::new(col_req, None, storage, ranges)?;
-                let res = AnalyzeContext::<_, F>::handle_column(&mut builder).await;
+                let res = AnalyzeContext::handle_column(&mut builder).await;
                 builder.data.collect_storage_stats(&mut self.storage_stats);
                 res
             }
@@ -263,8 +266,7 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                 let idx_req = self.req.take_idx_req();
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
-                let mut builder =
-                    SampleBuilder::<_, F>::new(col_req, Some(idx_req), storage, ranges)?;
+                let mut builder = SampleBuilder::new(col_req, Some(idx_req), storage, ranges)?;
                 let res = AnalyzeContext::handle_mixed(&mut builder).await;
                 builder.data.collect_storage_stats(&mut self.storage_stats);
                 res
@@ -274,12 +276,15 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                 let col_req = self.req.take_col_req();
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
-                let mut builder = RowSampleBuilder::<_, F>::new(
+
+                let mut builder = RowSampleBuilder::new(
                     col_req,
                     storage,
                     ranges,
                     self.quota_limiter.clone(),
+                    self.is_auto_analyze,
                 )?;
+
                 let res = AnalyzeContext::handle_full_sampling(&mut builder).await;
                 builder.data.collect_storage_stats(&mut self.storage_stats);
                 res
@@ -311,8 +316,8 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
     }
 }
 
-struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
-    data: BatchTableScanExecutor<TiKvStorage<CloudStore<S>>, F>,
+struct RowSampleBuilder<S: Snapshot> {
+    data: BatchTableScanExecutor<TiKvStorage<SnapshotStore<S>>>,
 
     max_sample_size: usize,
     max_fm_sketch_size: usize,
@@ -320,14 +325,16 @@ struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
     columns_info: Vec<tipb::ColumnInfo>,
     column_groups: Vec<tipb::AnalyzeColumnGroup>,
     quota_limiter: Arc<QuotaLimiter>,
+    is_auto_analyze: bool,
 }
 
-impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
+impl<S: Snapshot> RowSampleBuilder<S> {
     fn new(
         mut req: AnalyzeColumnsReq,
-        storage: TiKvStorage<CloudStore<S>>,
+        storage: TiKvStorage<SnapshotStore<S>>,
         ranges: Vec<KeyRange>,
         quota_limiter: Arc<QuotaLimiter>,
+        is_auto_analyze: bool,
     ) -> Result<Self> {
         let columns_info: Vec<_> = req.take_columns_info().into();
         if columns_info.is_empty() {
@@ -352,6 +359,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             columns_info,
             column_groups: req.take_column_groups().into(),
             quota_limiter,
+            is_auto_analyze,
         })
     }
 
@@ -383,7 +391,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 time_slice_start = Instant::now();
             }
 
-            let mut sample = self.quota_limiter.new_sample();
+            let mut sample = self.quota_limiter.new_sample(!self.is_auto_analyze);
             {
                 let _guard = sample.observe_cpu();
                 let result = self.data.next_batch(BATCH_MAX_SIZE);
@@ -437,7 +445,14 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             }
 
             // Don't let analyze bandwidth limit the quota limiter, this is already limited in rate limiter.
-            let quota_delay = self.quota_limiter.async_consume(sample).await;
+            let quota_delay = {
+                if !self.is_auto_analyze {
+                    self.quota_limiter.consume_sample(sample, true).await
+                } else {
+                    self.quota_limiter.consume_sample(sample, false).await
+                }
+            };
+
             if !quota_delay.is_zero() {
                 NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
                     .get(ThrottleType::analyze_full_sampling)
@@ -733,6 +748,10 @@ impl RowSampleCollector for ReservoirRowSampleCollector {
     }
 
     fn sampling(&mut self, data: Vec<Vec<u8>>) {
+        // We should tolerate the abnormal case => `self.max_sample_size == 0`.
+        if self.max_sample_size == 0 {
+            return;
+        }
         let mut need_push = false;
         let cur_rng = self.base.rng.gen_range(0, i64::MAX);
         if self.samples.len() < self.max_sample_size {
@@ -776,8 +795,8 @@ impl Drop for BaseRowSampleCollector {
     }
 }
 
-struct SampleBuilder<S: Snapshot, F: KvFormat> {
-    data: BatchTableScanExecutor<TiKvStorage<CloudStore<S>>, F>,
+struct SampleBuilder<S: Snapshot> {
+    data: BatchTableScanExecutor<TiKvStorage<SnapshotStore<S>>>,
 
     max_bucket_size: usize,
     max_sample_size: usize,
@@ -794,11 +813,11 @@ struct SampleBuilder<S: Snapshot, F: KvFormat> {
 /// `SampleBuilder` is used to analyze columns. It collects sample from
 /// the result set using Reservoir Sampling algorithm, estimates NDVs
 /// using FM Sketch during the collecting process, and builds count-min sketch.
-impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
+impl<S: Snapshot> SampleBuilder<S> {
     fn new(
         mut req: AnalyzeColumnsReq,
         common_handle_req: Option<tipb::AnalyzeIndexReq>,
-        storage: TiKvStorage<CloudStore<S>>,
+        storage: TiKvStorage<SnapshotStore<S>>,
         ranges: Vec<KeyRange>,
     ) -> Result<Self> {
         let columns_info: Vec<_> = req.take_columns_info().into();
@@ -1313,6 +1332,35 @@ mod tests {
                 "v: {}",
                 v
             );
+        }
+    }
+
+    #[test]
+    fn test_abnormal_sampling() {
+        let sample_num = 0; // abnormal.
+        let row_num = 100;
+        let mut nums: Vec<Vec<u8>> = Vec::with_capacity(row_num);
+        for i in 0..row_num {
+            nums.push(
+                datum::encode_value(&mut EvalContext::default(), &[Datum::I64(i as i64)]).unwrap(),
+            );
+        }
+        {
+            // Test for ReservoirRowSampleCollector
+            let mut collector = ReservoirRowSampleCollector::new(sample_num, 1000, 1);
+            for row in &nums {
+                collector.sampling([row.clone()].to_vec());
+            }
+            assert_eq!(collector.samples.len(), 0);
+        }
+        {
+            // Test for BernoulliRowSampleCollector
+            let mut collector =
+                BernoulliRowSampleCollector::new(sample_num as f64 / row_num as f64, 1000, 1);
+            for row in &nums {
+                collector.sampling([row.clone()].to_vec());
+            }
+            assert_eq!(collector.samples.len(), 0);
         }
     }
 }

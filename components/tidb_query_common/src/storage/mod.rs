@@ -4,10 +4,8 @@ mod range;
 pub mod ranges_iter;
 pub mod scanner;
 pub mod test_fixture;
-pub mod ref_kv_pair;
 
 pub use self::range::*;
-pub use self::ref_kv_pair::RefKvPair;
 
 pub type Result<T> = std::result::Result<T, crate::error::StorageError>;
 

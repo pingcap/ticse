@@ -2,7 +2,6 @@
 
 use std::{borrow::Cow, future::Future, marker::PhantomData, sync::Arc, time::Duration};
 
-use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
@@ -26,9 +25,7 @@ use crate::{
         self,
         kv::{self, with_tls_engine, SnapContext},
         mvcc::Error as MvccError,
-        need_check_locks, need_check_locks_in_replica_read,
-        txn::CloudStore,
-        Engine, Snapshot,
+        need_check_locks, need_check_locks_in_replica_read, Engine, Snapshot, SnapshotStore,
     },
 };
 
@@ -139,23 +136,11 @@ impl<E: Engine> Endpoint<E> {
         Ok(())
     }
 
-    fn dispatch_api_version(
-        &self,
-        req: coppb::Request,
-        peer: Option<String>,
-        is_streaming: bool,
-    ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext)> {
-        let api_version = req.get_context().get_api_version();
-        dispatch_api_version!(api_version, {
-            self.parse_request_and_check_memory_locks::<API>(req, peer, is_streaming)
-        })
-    }
-
-    /// Parse the raw `Request` to create `RequestHandlerBuilder` and
-    /// `ReqContext`. Returns `Err` if fails.
+    /// Parse the raw `Request` to create `RequestHandlerBuilder` and `ReqContext`.
+    /// Returns `Err` if fails.
     ///
     /// It also checks if there are locks in memory blocking this read request.
-    fn parse_request_and_check_memory_locks<F: KvFormat>(
+    fn parse_request_and_check_memory_locks(
         &self,
         mut req: coppb::Request,
         peer: Option<String>,
@@ -179,7 +164,6 @@ impl<E: Engine> Endpoint<E> {
 
         let mut input = CodedInputStream::from_bytes(&data);
         input.set_recursion_limit(self.recursion_limit);
-
         let req_ctx: ReqContext;
         let builder: RequestHandlerBuilder<E::Snap>;
 
@@ -224,11 +208,14 @@ impl<E: Engine> Endpoint<E> {
                 let quota_limiter = self.quota_limiter.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     let data_version = snap.ext().get_data_version();
-                    let store = CloudStore::new(
+                    let store = SnapshotStore::new(
                         snap,
-                        start_ts,
-                        req_ctx.bypass_locks.clone(),
+                        start_ts.into(),
+                        req_ctx.context.get_isolation_level(),
                         !req_ctx.context.get_not_fill_cache(),
+                        req_ctx.bypass_locks.clone(),
+                        req_ctx.access_locks.clone(),
+                        req.get_is_cache_enabled(),
                     );
                     let paging_size = match req.get_paging_size() {
                         0 => None,
@@ -246,7 +233,7 @@ impl<E: Engine> Endpoint<E> {
                         quota_limiter,
                     )
                     .data_version(data_version)
-                    .build::<F>()
+                    .build()
                 });
             }
             REQ_TYPE_ANALYZE => {
@@ -275,10 +262,11 @@ impl<E: Engine> Endpoint<E> {
                 );
 
                 self.check_memory_locks(&req_ctx)?;
+
                 let quota_limiter = self.quota_limiter.clone();
 
                 builder = Box::new(move |snap, req_ctx| {
-                    statistics::analyze::AnalyzeContext::<_, F>::new(
+                    statistics::analyze::AnalyzeContext::new(
                         analyze,
                         req_ctx.ranges.clone(),
                         start_ts,
@@ -328,7 +316,7 @@ impl<E: Engine> Endpoint<E> {
                 });
             }
             tp => return Err(box_err!("unsupported tp {}", tp)),
-        }
+        };
         Ok((builder, req_ctx))
     }
 
@@ -482,7 +470,7 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
     ) -> impl Future<Output = MemoryTraceGuard<coppb::Response>> {
         let result_of_future = self
-            .dispatch_api_version(req, peer, false)
+            .parse_request_and_check_memory_locks(req, peer, false)
             .map(|(handler_builder, req_ctx)| self.handle_unary_request(req_ctx, handler_builder));
 
         async move {
@@ -617,11 +605,11 @@ impl<E: Engine> Endpoint<E> {
         req: coppb::Request,
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
-        let result_of_stream =
-            self.dispatch_api_version(req, peer, true)
-                .and_then(|(handler_builder, req_ctx)| {
-                    self.handle_stream_request(req_ctx, handler_builder)
-                }); // Result<Stream<Resp, Error>, Error>
+        let result_of_stream = self
+            .parse_request_and_check_memory_locks(req, peer, true)
+            .and_then(|(handler_builder, req_ctx)| {
+                self.handle_stream_request(req_ctx, handler_builder)
+            }); // Result<Stream<Resp, Error>, Error>
 
         futures::stream::once(futures::future::ready(result_of_stream)) // Stream<Stream<Resp, Error>, Error>
             .try_flatten() // Stream<Resp, Error>
@@ -1277,19 +1265,19 @@ mod tests {
         use tikv_util::config::ReadableDuration;
 
         /// Asserted that the snapshot can be retrieved in 500ms.
-        const SNAPSHOT_DURATION_MS: i64 = 500;
+        const SNAPSHOT_DURATION_MS: u64 = 500;
 
         /// Asserted that the delay caused by OS scheduling other tasks is smaller than 200ms.
         /// This is mostly for CI.
-        const HANDLE_ERROR_MS: i64 = 200;
+        const HANDLE_ERROR_MS: u64 = 200;
 
         /// The acceptable error range for a coarse timer. Note that we use CLOCK_MONOTONIC_COARSE
         /// which can be slewed by time adjustment code (e.g., NTP, PTP).
-        const COARSE_ERROR_MS: i64 = 50;
+        const COARSE_ERROR_MS: u64 = 50;
 
         /// The duration that payload executes.
-        const PAYLOAD_SMALL: i64 = 3000;
-        const PAYLOAD_LARGE: i64 = 6000;
+        const PAYLOAD_SMALL: u64 = 3000;
+        const PAYLOAD_LARGE: u64 = 6000;
 
         let engine = TestEngineBuilder::new().build().unwrap();
 
@@ -1326,7 +1314,7 @@ mod tests {
         req_with_exec_detail.context.set_record_time_stat(true);
 
         {
-            let mut wait_time: i64 = 0;
+            let mut wait_time: u64 = 0;
 
             // Request 1: Unary, success response.
             let handler_builder = Box::new(|_, _: &_| {
@@ -1375,7 +1363,7 @@ mod tests {
                 resp.get_exec_details()
                     .get_time_detail()
                     .get_wait_wall_time_ms(),
-                wait_time - HANDLE_ERROR_MS - COARSE_ERROR_MS
+                wait_time.saturating_sub(HANDLE_ERROR_MS + COARSE_ERROR_MS)
             );
             assert_lt!(
                 resp.get_exec_details()
@@ -1404,7 +1392,7 @@ mod tests {
                 resp.get_exec_details()
                     .get_time_detail()
                     .get_wait_wall_time_ms(),
-                wait_time - HANDLE_ERROR_MS - COARSE_ERROR_MS
+                wait_time.saturating_sub(HANDLE_ERROR_MS + COARSE_ERROR_MS)
             );
             assert_lt!(
                 resp.get_exec_details()
@@ -1491,7 +1479,7 @@ mod tests {
         }
 
         {
-            let mut wait_time: i64 = 0;
+            let mut wait_time: u64 = 0;
 
             // Request 1: Unary, success response.
             let handler_builder = Box::new(|_, _: &_| {
@@ -1556,7 +1544,7 @@ mod tests {
                 resp.get_exec_details()
                     .get_time_detail()
                     .get_wait_wall_time_ms(),
-                wait_time - HANDLE_ERROR_MS - COARSE_ERROR_MS
+                wait_time.saturating_sub(HANDLE_ERROR_MS + COARSE_ERROR_MS)
             );
             assert_lt!(
                 resp.get_exec_details()
@@ -1589,7 +1577,7 @@ mod tests {
                     .get_exec_details()
                     .get_time_detail()
                     .get_wait_wall_time_ms(),
-                wait_time - HANDLE_ERROR_MS - COARSE_ERROR_MS
+                wait_time.saturating_sub(HANDLE_ERROR_MS + COARSE_ERROR_MS)
             );
             assert_lt!(
                 resp[0]
@@ -1619,7 +1607,7 @@ mod tests {
                     .get_exec_details()
                     .get_time_detail()
                     .get_wait_wall_time_ms(),
-                wait_time - HANDLE_ERROR_MS - COARSE_ERROR_MS
+                wait_time.saturating_sub(HANDLE_ERROR_MS + COARSE_ERROR_MS)
             );
             assert_lt!(
                 resp[1]

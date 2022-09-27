@@ -1,6 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
-use api_version::ApiV1;
 use async_trait::async_trait;
 use kvproto::coprocessor::{KeyRange, Response};
 use protobuf::Message;
@@ -17,13 +16,13 @@ use yatp::task::future::reschedule;
 
 use crate::{
     coprocessor::{dag::TiKvStorage, *},
-    storage::{txn::CloudStore, Snapshot, Statistics},
+    storage::{Snapshot, SnapshotStore, Statistics},
 };
 
 // `ChecksumContext` is used to handle `ChecksumRequest`
 pub struct ChecksumContext<S: Snapshot> {
     req: ChecksumRequest,
-    scanner: RangesScanner<TiKvStorage<CloudStore<S>>, ApiV1>,
+    scanner: RangesScanner<TiKvStorage<SnapshotStore<S>>>,
 }
 
 impl<S: Snapshot> ChecksumContext<S> {
@@ -34,13 +33,15 @@ impl<S: Snapshot> ChecksumContext<S> {
         snap: S,
         req_ctx: &ReqContext,
     ) -> Result<Self> {
-        let store = CloudStore::new(
+        let store = SnapshotStore::new(
             snap,
-            start_ts,
-            req_ctx.bypass_locks.clone(),
+            start_ts.into(),
+            req_ctx.context.get_isolation_level(),
             !req_ctx.context.get_not_fill_cache(),
+            req_ctx.bypass_locks.clone(),
+            req_ctx.access_locks.clone(),
+            false,
         );
-        info!("checksum ranges"; "ranges" => ?ranges);
         let scanner = RangesScanner::new(RangesScannerOptions {
             storage: TiKvStorage::new(store, false),
             ranges: ranges
@@ -78,8 +79,7 @@ impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
 
         let mut row_count = 0;
         let mut time_slice_start = Instant::now();
-        while let Some(row) = self.scanner.next()? {
-            let (k, v) = (row.key(), row.value());
+        while let Some((k, v)) = self.scanner.next()? {
             row_count += 1;
             if row_count >= BATCH_MAX_SIZE {
                 if time_slice_start.saturating_elapsed() > MAX_TIME_SLICE {
@@ -93,7 +93,7 @@ impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
                 return Err(box_err!("Wrong prefix expect: {:?}", new_prefix));
             }
             checksum =
-                checksum_crc64_xor(checksum, prefix_digest.clone(), &k[new_prefix.len()..], v);
+                checksum_crc64_xor(checksum, prefix_digest.clone(), &k[new_prefix.len()..], &v);
             total_kvs += 1;
             total_bytes += k.len() + v.len() + old_prefix.len() - new_prefix.len();
         }

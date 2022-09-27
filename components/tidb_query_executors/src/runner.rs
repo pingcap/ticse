@@ -2,7 +2,6 @@
 
 use std::{convert::TryFrom, sync::Arc, time::Duration};
 
-use api_version::KvFormat;
 use fail::fail_point;
 use kvproto::coprocessor::KeyRange;
 use protobuf::Message;
@@ -167,7 +166,7 @@ fn is_arrow_encodable(schema: &[FieldType]) -> bool {
 }
 
 #[allow(clippy::explicit_counter_loop)]
-pub fn build_executors<S: Storage + 'static, F: KvFormat>(
+pub fn build_executors<S: Storage + 'static>(
     executor_descriptors: Vec<tipb::Executor>,
     storage: S,
     ranges: Vec<KeyRange>,
@@ -195,7 +194,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             let primary_prefix_column_ids = descriptor.take_primary_prefix_column_ids();
 
             Box::new(
-                BatchTableScanExecutor::<_, F>::new(
+                BatchTableScanExecutor::new(
                     storage,
                     config.clone(),
                     columns_info,
@@ -215,7 +214,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             let columns_info = descriptor.take_columns().into();
             let primary_column_ids_len = descriptor.take_primary_column_ids().len();
             Box::new(
-                BatchIndexScanExecutor::<_, F>::new(
+                BatchIndexScanExecutor::new(
                     storage,
                     config.clone(),
                     columns_info,
@@ -367,7 +366,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
 }
 
 impl<SS: 'static> BatchExecutorsRunner<SS> {
-    pub fn from_request<S: Storage<Statistics = SS> + 'static, F: KvFormat>(
+    pub fn from_request<S: Storage<Statistics = SS> + 'static>(
         mut req: DagRequest,
         ranges: Vec<KeyRange>,
         storage: S,
@@ -379,9 +378,11 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     ) -> Result<Self> {
         let executors_len = req.get_executors().len();
         let collect_exec_summary = req.get_collect_execution_summaries();
-        let config = Arc::new(EvalConfig::from_request(&req)?);
+        let mut config = EvalConfig::from_request(&req)?;
+        config.paging_size = paging_size;
+        let config = Arc::new(config);
 
-        let out_most_executor = build_executors::<_, F>(
+        let out_most_executor = build_executors(
             req.take_executors().into(),
             storage,
             ranges,
@@ -452,7 +453,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
             let mut chunk = Chunk::default();
 
-            let mut sample = self.quota_limiter.new_sample();
+            let mut sample = self.quota_limiter.new_sample(true);
             let (drained, record_len) = {
                 let _guard = sample.observe_cpu();
                 self.internal_handle_request(
@@ -464,7 +465,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 )?
             };
 
-            let quota_delay = self.quota_limiter.async_consume(sample).await;
+            let quota_delay = self.quota_limiter.consume_sample(sample, true).await;
             if !quota_delay.is_zero() {
                 NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
                     .get(ThrottleType::dag)
