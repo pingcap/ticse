@@ -1,12 +1,13 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt::Debug, marker::PhantomData};
+use std::marker::PhantomData;
 
-use api_version::{api_v2::KeyspaceId, KvFormat};
-use log_wrappers::hex;
+use api_version::KvFormat;
 
-use super::{range::*, ranges_iter::*, OwnedKvPair, Storage};
 use crate::error::StorageError;
+use crate::storage::RefKvPair;
+
+use super::{OwnedKvPair, range::*, ranges_iter::*, Storage};
 
 const KEY_BUFFER_CAPACITY: usize = 64;
 
@@ -41,66 +42,6 @@ pub struct RangesScannerOptions<T> {
     pub is_scanned_range_aware: bool, // TODO: This can be const generics
 }
 
-pub struct IndexedKvPair {
-    key: Vec<u8>,
-    value: Vec<u8>,
-    keyspace: Option<KeyspaceId>,
-    offset: usize,
-}
-
-impl IndexedKvPair {
-    pub fn from_kv_pair<F: KvFormat>((k, v): OwnedKvPair) -> Result<Self, StorageError> {
-        let (keyspace, user_key) =
-            F::strip_keyspace(&k).map_err(|e| StorageError(anyhow::Error::new(e)))?;
-        let offset = k.len() - user_key.len();
-
-        Ok(IndexedKvPair {
-            key: k,
-            value: v,
-            keyspace,
-            offset,
-        })
-    }
-
-    pub fn key(&self) -> &[u8] {
-        &self.key[self.offset..]
-    }
-
-    pub fn value(&self) -> &[u8] {
-        &self.value
-    }
-
-    pub fn kv(&self) -> (&[u8], &[u8]) {
-        (self.key(), self.value())
-    }
-
-    pub fn keyspace(&self) -> Option<KeyspaceId> {
-        self.keyspace
-    }
-}
-
-impl PartialEq for IndexedKvPair {
-    fn eq(&self, other: &IndexedKvPair) -> bool {
-        self.kv() == other.kv()
-    }
-}
-
-impl PartialEq<OwnedKvPair> for IndexedKvPair {
-    fn eq(&self, other: &OwnedKvPair) -> bool {
-        self.kv() == (&other.0, &other.1)
-    }
-}
-
-impl Debug for IndexedKvPair {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IndexedKvPair")
-            .field("key", &hex::hex_encode_upper(self.key()))
-            .field("value", &hex::hex_encode_upper(self.value()))
-            .field("keyspace", &self.keyspace)
-            .finish()
-    }
-}
-
 impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
     pub fn new(
         RangesScannerOptions {
@@ -133,7 +74,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
     /// Fetches next row.
     // Note: This is not implemented over `Iterator` since it can fail.
     // TODO: Change to use reference to avoid allocation and copy.
-    pub fn next(&mut self) -> Result<Option<IndexedKvPair>, StorageError> {
+    pub fn next(&mut self) -> Result<Option<RefKvPair>, StorageError> {
         loop {
             let range = self.ranges_iter.next();
             let some_row = match range {
@@ -171,7 +112,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                     *r += 1;
                 }
 
-                let row = IndexedKvPair::from_kv_pair::<F>(row)?;
+                let row = RefKvPair::from_kv_pair::<F>(row)?;
                 return Ok(Some(row));
             } else {
                 // No more row in the range.
@@ -301,8 +242,9 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
 mod tests {
     use api_version::ApiV1;
 
+    use crate::storage::{IntervalRange, PointRange, Range, test_fixture::FixtureStorage};
+
     use super::*;
-    use crate::storage::{test_fixture::FixtureStorage, IntervalRange, PointRange, Range};
 
     fn create_storage() -> FixtureStorage {
         let data: &[(&'static [u8], &'static [u8])] = &[
