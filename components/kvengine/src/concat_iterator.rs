@@ -51,7 +51,7 @@ impl ConcatIterator {
     }
 
     fn set_idx(&mut self, idx: i32) {
-        if self.idx == idx {
+        if self.idx == idx && self.iter.is_some(){
             return;
         }
         self.idx = idx;

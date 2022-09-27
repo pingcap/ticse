@@ -6,7 +6,7 @@ use std::cmp::{Ord, Ordering as CmpOrdering};
 use std::collections::VecDeque;
 use std::fmt::{self, Debug, Formatter};
 use std::mem;
-use std::ops::{Deref, DerefMut, Range as StdRange};
+use std::ops::{Deref, DerefMut, Range as StdRange, Sub};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::Sender;
@@ -871,6 +871,10 @@ where
     /// The latest flushed applied index.
     last_flush_applied_index: u64,
 
+    commited_locks: HashMap<(Vec<u8>, u64), Vec<u8>>,
+    last_commited_locks: HashMap<(Vec<u8>, u64), Vec<u8>>,
+    last_switch_time: Instant,
+
     /// Info about cmd observer.
     observe_info: CmdObserveInfo,
 
@@ -913,6 +917,9 @@ where
             wait_merge_state: None,
             is_merging: reg.is_merging,
             pending_cmds: PendingCmdQueue::new(),
+            commited_locks: Default::default(),
+            last_commited_locks: Default::default(),
+            last_switch_time: Instant::now(),
             metrics: Default::default(),
             last_merge_version: 0,
             pending_request_snapshot_count: reg.pending_request_snapshot_count,
@@ -1532,7 +1539,7 @@ where
                 Self::put_lock(&mut write_cmds, k, v);
             }),
             rlog::TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
-                Self::commit_lock(region_id, &mut write_cmds, ctx, k, commit_ts);
+                Self::commit_lock(self, region_id, &mut write_cmds, ctx, k, commit_ts);
             }),
             rlog::TYPE_ONE_PC => {
                 cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
@@ -1585,7 +1592,9 @@ where
                 }
             }
             rlog::TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                rlog::TYPE_COMMIT => Self::commit_lock(region_id, &mut write_cmds, ctx, k, ts),
+                rlog::TYPE_COMMIT => {
+                    Self::commit_lock(self, region_id, &mut write_cmds, ctx, k, ts)
+                }
                 rlog::TYPE_ROLLBACK => {
                     if del_lock {
                         Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
@@ -1645,6 +1654,7 @@ where
     }
 
     fn commit_lock(
+        &mut self,
         region_id: u64,
         write_cmds: &mut Vec<WriteCmd>,
         ctx: &mut ApplyContext<EK>,
@@ -1655,6 +1665,30 @@ where
         let lock_bin = ctx
             .engine_store_server_helper
             .get_lock_by_key(region_id, &lock_key);
+        let log_index = ctx.exec_log_index;
+        let commit_key = (lock_key.clone(), commit_ts.into());
+        if self.commited_locks.contains_key(&commit_key)
+            || self.last_commited_locks.contains_key(&commit_key) {
+            warn!(
+                "duplicated commit for key {:?}, region id {}, commit ts {}, log index {}",
+                k, region_id, commit_ts, log_index,
+            );
+        } else {
+            self.commited_locks.insert(commit_key, lock_bin.to_vec());
+        }
+        let now = Instant::now();
+        if now.sub(self.last_switch_time) > Duration::from_secs(60) {
+            self.last_switch_time = now;
+            self.last_commited_locks = self.commited_locks.clone();
+            self.commited_locks.clear();
+        }
+        if lock_bin.is_empty() {
+            warn!(
+                "get empty lock, region id {} key {:?}, commit ts {}, log index {}",
+                region_id, k, commit_ts, log_index,
+            );
+            return;
+        }
         let mut lock = txn_types::Lock::parse(&lock_bin).unwrap();
         let short_value = lock.short_value.take().unwrap_or(vec![]);
         let write_type = if short_value.is_empty() {
