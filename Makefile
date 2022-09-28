@@ -455,4 +455,4 @@ x-build-dist-debug:
 
 test-cloud-engine:
 	cargo test -p kvengine -p rfstore -p rfengine --tests
-	cargo test -p tests --test cloud_engine --test cloud_engine_failpoints
+	cargo test -p tests --test cloud_engine engine_basic --test cloud_engine_failpoints
