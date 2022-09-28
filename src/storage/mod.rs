@@ -42,11 +42,15 @@ use std::{
     iter,
     marker::PhantomData,
     sync::{
-        Arc,
         atomic::{self, AtomicBool},
+        Arc,
     },
 };
 
+use api_version::{ApiV1, ApiV2, KeyMode, KvFormat, RawValue};
+use concurrency_manager::ConcurrencyManager;
+use engine_rocks::{ReadPerfContext, ReadPerfInstant};
+use engine_traits::{raw_ttl::ttl_to_expire_ts, CfName, CF_DEFAULT, CF_LOCK, CF_WRITE, DATA_CFS};
 use futures::prelude::*;
 use kvproto::{
     kvrpcpb::{
@@ -55,14 +59,9 @@ use kvproto::{
     },
     pdpb::QueryKind,
 };
-use rand::prelude::*;
-
-use api_version::{ApiV1, ApiV2, KeyMode, KvFormat, RawValue};
-use concurrency_manager::ConcurrencyManager;
-use engine_rocks::{ReadPerfContext, ReadPerfInstant};
-use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, DATA_CFS, raw_ttl::ttl_to_expire_ts};
 use pd_client::FeatureGate;
-use raftstore::store::{ReadStats, TxnExt, util::build_key_range, WriteStats};
+use raftstore::store::{util::build_key_range, ReadStats, TxnExt, WriteStats};
+use rand::prelude::*;
 use resource_metering::{FutureExt, ResourceTagFactory};
 use tikv_kv::SnapshotExt;
 use tikv_util::{
@@ -71,27 +70,8 @@ use tikv_util::{
 };
 use txn_types::{Key, KvPair, Lock, OldValues, TimeStamp, TsSet, Value};
 
-use crate::{
-    read_pool::{ReadPool, ReadPoolHandle},
-    server::lock_manager::waiter_manager,
-    storage::{
-        config::Config,
-        kv::{Modify, with_tls_engine, WriteData},
-        lock_manager::{DummyLockManager, LockManager},
-        metrics::{*, CommandKind},
-        mvcc::PointGetterBuilder,
-        txn::{
-            Command,
-            commands::{RawAtomicStore, RawCompareAndSwap, TypedCommand},
-            flow_controller::FlowController,
-            scheduler::Scheduler as TxnScheduler,
-        },
-        types::StorageCallbackType,
-    },
-};
-
 pub use self::{
-    errors::{Error, ErrorHeaderKind, ErrorInner, get_error_kind_from_header, get_tag_from_header},
+    errors::{get_error_kind_from_header, get_tag_from_header, Error, ErrorHeaderKind, ErrorInner},
     kv::{
         CfStatistics, Cursor, CursorBuilder, Engine, FlowStatistics, FlowStatsReporter, Iterator,
         RocksEngine, ScanMode, Snapshot, StageLatencyStats, Statistics, TestEngineBuilder,
@@ -102,6 +82,24 @@ pub use self::{
     types::{PessimisticLockRes, PrewriteResult, SecondaryLocksStatus, StorageCallback, TxnStatus},
 };
 use self::{kv::SnapContext, test_util::latest_feature_gate};
+use crate::{
+    read_pool::{ReadPool, ReadPoolHandle},
+    server::lock_manager::waiter_manager,
+    storage::{
+        config::Config,
+        kv::{with_tls_engine, Modify, WriteData},
+        lock_manager::{DummyLockManager, LockManager},
+        metrics::{CommandKind, *},
+        mvcc::PointGetterBuilder,
+        txn::{
+            commands::{RawAtomicStore, RawCompareAndSwap, TypedCommand},
+            flow_controller::FlowController,
+            scheduler::Scheduler as TxnScheduler,
+            Command,
+        },
+        types::StorageCallbackType,
+    },
+};
 
 pub mod config;
 pub mod config_manager;
@@ -295,7 +293,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     fn snapshot(
         engine: &E,
         ctx: SnapContext<'_>,
-    ) -> impl std::future::Future<Output=Result<E::Snap>> {
+    ) -> impl std::future::Future<Output = Result<E::Snap>> {
         kv::snapshot(engine, ctx)
             .map_err(txn::Error::from)
             .map_err(Error::from)
@@ -413,7 +411,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         storage_api_version: ApiVersion,
         req_api_version: ApiVersion,
         cmd: CommandKind,
-        keys: impl IntoIterator<Item=impl AsRef<[u8]>>,
+        keys: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> Result<()> {
         match (storage_api_version, req_api_version) {
             (ApiVersion::V1, ApiVersion::V1) => {}
@@ -429,7 +427,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             storage_api_version,
                             key.as_ref(),
                         )
-                            .into());
+                        .into());
                     }
                 }
             }
@@ -441,7 +439,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             storage_api_version,
                             key.as_ref(),
                         )
-                            .into());
+                        .into());
                     }
                 }
             }
@@ -453,7 +451,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             storage_api_version,
                             key.as_ref(),
                         )
-                            .into());
+                        .into());
                     }
                 }
             }
@@ -473,7 +471,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         storage_api_version: ApiVersion,
         req_api_version: ApiVersion,
         cmd: CommandKind,
-        ranges: impl IntoIterator<Item=(Option<impl AsRef<[u8]>>, Option<impl AsRef<[u8]>>)>,
+        ranges: impl IntoIterator<Item = (Option<impl AsRef<[u8]>>, Option<impl AsRef<[u8]>>)>,
     ) -> Result<()> {
         match (storage_api_version, req_api_version) {
             (ApiVersion::V1, ApiVersion::V1) => {}
@@ -493,7 +491,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             storage_api_version,
                             range,
                         )
-                            .into());
+                        .into());
                     }
                 }
             }
@@ -509,7 +507,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             storage_api_version,
                             range,
                         )
-                            .into());
+                        .into());
                     }
                 }
             }
@@ -525,7 +523,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             storage_api_version,
                             range,
                         )
-                            .into());
+                        .into());
                     }
                 }
             }
@@ -548,7 +546,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         mut ctx: Context,
         key: Key,
         start_ts: TimeStamp,
-    ) -> impl Future<Output=Result<(Option<Value>, KvGetStatistics)>> {
+    ) -> impl Future<Output = Result<(Option<Value>, KvGetStatistics)>> {
         let stage_begin_ts = Instant::now_coarse();
         const CMD: CommandKind = CommandKind::get;
         let priority = ctx.get_priority();
@@ -642,10 +640,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                     let read_bytes = key.len()
                         + result
-                        .as_ref()
-                        .unwrap_or(&None)
-                        .as_ref()
-                        .map_or(0, |v| v.len());
+                            .as_ref()
+                            .unwrap_or(&None)
+                            .as_ref()
+                            .map_or(0, |v| v.len());
                     sample.add_read_bytes(read_bytes);
                     let quota_delay = quota_limiter.consume_sample(sample, true).await;
                     if !quota_delay.is_zero() {
@@ -679,7 +677,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     ))
                 }
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -700,7 +698,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         ids: Vec<u64>,
         consumer: P,
         begin_instant: tikv_util::time::Instant,
-    ) -> impl Future<Output=Result<()>> {
+    ) -> impl Future<Output = Result<()>> {
         const CMD: CommandKind = CommandKind::batch_get_command;
         // all requests in a batch have the same region, epoch, term, replica_read
         let priority = requests[0].get_context().get_priority();
@@ -870,7 +868,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                 Ok(())
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -888,7 +886,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         mut ctx: Context,
         keys: Vec<Key>,
         start_ts: TimeStamp,
-    ) -> impl Future<Output=Result<(Vec<Result<KvPair>>, KvGetStatistics)>> {
+    ) -> impl Future<Output = Result<(Vec<Result<KvPair>>, KvGetStatistics)>> {
         let stage_begin_ts = Instant::now_coarse();
         const CMD: CommandKind = CommandKind::batch_get;
         let priority = ctx.get_priority();
@@ -1038,7 +1036,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     ))
                 }
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -1064,7 +1062,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         start_ts: TimeStamp,
         key_only: bool,
         reverse_scan: bool,
-    ) -> impl Future<Output=Result<Vec<Result<KvPair>>>> {
+    ) -> impl Future<Output = Result<Vec<Result<KvPair>>>> {
         const CMD: CommandKind = CommandKind::scan;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
@@ -1211,7 +1209,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     })
                 }
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -1229,7 +1227,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         start_key: Option<Key>,
         end_key: Option<Key>,
         limit: usize,
-    ) -> impl Future<Output=Result<Vec<LockInfo>>> {
+    ) -> impl Future<Output = Result<Vec<LockInfo>>> {
         const CMD: CommandKind = CommandKind::scan_lock;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
@@ -1359,7 +1357,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     Ok(locks)
                 }
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -1471,7 +1469,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         ctx: Context,
         cf: String,
         key: Vec<u8>,
-    ) -> impl Future<Output=Result<Option<Vec<u8>>>> {
+    ) -> impl Future<Output = Result<Option<Vec<u8>>>> {
         const CMD: CommandKind = CommandKind::raw_get;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
@@ -1532,7 +1530,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     r
                 }
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -1549,7 +1547,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         gets: Vec<RawGetRequest>,
         ids: Vec<u64>,
         consumer: P,
-    ) -> impl Future<Output=Result<()>> {
+    ) -> impl Future<Output = Result<()>> {
         const CMD: CommandKind = CommandKind::raw_batch_get_command;
         // all requests in a batch have the same region, epoch, term, replica_read
         let priority = gets[0].get_context().get_priority();
@@ -1582,7 +1580,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         CMD,
                         [get.get_key()],
                     )
-                        .map_err(Error::from)?;
+                    .map_err(Error::from)?;
                 }
 
                 let command_duration = tikv_util::time::Instant::now_coarse();
@@ -1656,7 +1654,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .observe(command_duration.saturating_elapsed_secs());
                 Ok(())
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -1672,7 +1670,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         ctx: Context,
         cf: String,
         keys: Vec<Vec<u8>>,
-    ) -> impl Future<Output=Result<Vec<Result<KvPair>>>> {
+    ) -> impl Future<Output = Result<Vec<Result<KvPair>>>> {
         const CMD: CommandKind = CommandKind::raw_batch_get;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
@@ -1752,7 +1750,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     Ok(result)
                 }
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -2007,7 +2005,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         limit: usize,
         key_only: bool,
         reverse_scan: bool,
-    ) -> impl Future<Output=Result<Vec<Result<KvPair>>>> {
+    ) -> impl Future<Output = Result<Vec<Result<KvPair>>>> {
         const CMD: CommandKind = CommandKind::raw_scan;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
@@ -2077,21 +2075,21 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             )
                             .await
                     }
-                        .map(|pairs| {
-                            pairs
-                                .into_iter()
-                                .map(|pair| {
-                                    pair.map(|(k, v)| {
-                                        let (user_key, _) =
-                                            F::decode_raw_key_owned(Key::from_encoded(k), true)
-                                                .unwrap();
-                                        (user_key, v)
-                                    })
-                                        .map_err(Error::from)
+                    .map(|pairs| {
+                        pairs
+                            .into_iter()
+                            .map(|pair| {
+                                pair.map(|(k, v)| {
+                                    let (user_key, _) =
+                                        F::decode_raw_key_owned(Key::from_encoded(k), true)
+                                            .unwrap();
+                                    (user_key, v)
                                 })
-                                .collect()
-                        })
-                        .map_err(Error::from);
+                                .map_err(Error::from)
+                            })
+                            .collect()
+                    })
+                    .map_err(Error::from);
 
                     metrics::tls_collect_read_flow(
                         ctx.get_region_id(),
@@ -2114,7 +2112,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     result
                 }
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -2134,7 +2132,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         each_limit: usize,
         key_only: bool,
         reverse_scan: bool,
-    ) -> impl Future<Output=Result<Vec<Result<KvPair>>>> {
+    ) -> impl Future<Output = Result<Vec<Result<KvPair>>>> {
         const CMD: CommandKind = CommandKind::raw_batch_scan;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
@@ -2219,21 +2217,21 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                 )
                                 .await
                         }
-                            .map(|pairs| {
-                                pairs
-                                    .into_iter()
-                                    .map(|pair| {
-                                        pair.map(|(k, v)| {
-                                            let (user_key, _) =
-                                                F::decode_raw_key_owned(Key::from_encoded(k), true)
-                                                    .unwrap();
-                                            (user_key, v)
-                                        })
-                                            .map_err(Error::from)
+                        .map(|pairs| {
+                            pairs
+                                .into_iter()
+                                .map(|pair| {
+                                    pair.map(|(k, v)| {
+                                        let (user_key, _) =
+                                            F::decode_raw_key_owned(Key::from_encoded(k), true)
+                                                .unwrap();
+                                        (user_key, v)
                                     })
-                                    .collect()
-                            })
-                            .map_err(Error::from)?;
+                                    .map_err(Error::from)
+                                })
+                                .collect()
+                        })
+                        .map_err(Error::from)?;
 
                         key_ranges.push(build_key_range(
                             start_key.as_encoded(),
@@ -2270,7 +2268,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     Ok(result)
                 }
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -2287,7 +2285,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         ctx: Context,
         cf: String,
         key: Vec<u8>,
-    ) -> impl Future<Output=Result<Option<u64>>> {
+    ) -> impl Future<Output = Result<Option<u64>>> {
         const CMD: CommandKind = CommandKind::raw_get_key_ttl;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
@@ -2348,7 +2346,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     r
                 }
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -2436,7 +2434,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         ctx: Context,
         algorithm: ChecksumAlgorithm,
         ranges: Vec<KeyRange>,
-    ) -> impl Future<Output=Result<(u64, u64, u64)>> {
+    ) -> impl Future<Output = Result<(u64, u64, u64)>> {
         // TODO: Modify this method in another PR for backup & restore feature of Api V2.
         const CMD: CommandKind = CommandKind::raw_checksum;
         let priority = ctx.get_priority();
@@ -2505,7 +2503,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                 ret
             }
-                .in_resource_metering_tag(resource_tag),
+            .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
         );
@@ -2532,7 +2530,7 @@ fn get_priority_tag(priority: CommandPri) -> CommandPriority {
 
 fn prepare_snap_ctx<'a>(
     pb_ctx: &'a Context,
-    keys: impl IntoIterator<Item=&'a Key> + Clone,
+    keys: impl IntoIterator<Item = &'a Key> + Clone,
     start_ts: TimeStamp,
     bypass_locks: &'a TsSet,
     concurrency_manager: &ConcurrencyManager,
@@ -2868,9 +2866,8 @@ pub mod test_util {
         },
     };
 
-    use crate::storage::txn::commands;
-
     use super::*;
+    use crate::storage::txn::commands;
 
     pub fn expect_none(x: Option<Value>) {
         assert_eq!(x, None);
@@ -2886,8 +2883,8 @@ pub mod test_util {
     }
 
     pub fn expect_error<T, F>(err_matcher: F, x: Result<T>)
-        where
-            F: FnOnce(Error) + Send + 'static,
+    where
+        F: FnOnce(Error) + Send + 'static,
     {
         match x {
             Err(e) => err_matcher(e),
@@ -2903,8 +2900,8 @@ pub mod test_util {
     }
 
     pub fn expect_fail_callback<T, F>(done: Sender<i32>, id: i32, err_matcher: F) -> Callback<T>
-        where
-            F: FnOnce(Error) + Send + 'static,
+    where
+        F: FnOnce(Error) + Send + 'static,
     {
         Box::new(move |x: Result<T>| {
             expect_error(err_matcher, x);
@@ -3075,25 +3072,29 @@ mod tests {
     use std::{
         iter::Iterator,
         sync::{
-            Arc,
             atomic::{AtomicBool, Ordering},
             mpsc::{channel, Sender},
+            Arc,
         },
         time::Duration,
     };
 
-    use futures::executor::block_on;
-    use kvproto::kvrpcpb::{AssertionLevel, CommandPri, Op};
-
-    use api_version::{ApiV2, test_kv_format_impl};
+    use api_version::{test_kv_format_impl, ApiV2};
     use collections::HashMap;
     use engine_rocks::raw_util::CFOptions;
-    use engine_traits::{ALL_CFS, CF_LOCK, CF_RAFT, CF_WRITE, raw_ttl::ttl_current_ts};
+    use engine_traits::{raw_ttl::ttl_current_ts, ALL_CFS, CF_LOCK, CF_RAFT, CF_WRITE};
     use error_code::ErrorCodeExt;
     use errors::extract_key_error;
+    use futures::executor::block_on;
+    use kvproto::kvrpcpb::{AssertionLevel, CommandPri, Op};
     use tikv_util::config::ReadableSize;
     use txn_types::{Mutation, PessimisticLock, WriteType};
 
+    use super::{
+        mvcc::tests::{must_unlocked, must_written},
+        test_util::*,
+        *,
+    };
     use crate::{
         config::TitanDBConfig,
         coprocessor::checksum_crc64_xor,
@@ -3107,16 +3108,10 @@ mod tests {
             txn::{
                 commands,
                 commands::{AcquirePessimisticLock, Prewrite},
-                Error as TxnError,
-                ErrorInner as TxnErrorInner, tests::must_rollback,
+                tests::must_rollback,
+                Error as TxnError, ErrorInner as TxnErrorInner,
             },
         },
-    };
-
-    use super::{
-        *,
-        mvcc::tests::{must_unlocked, must_written},
-        test_util::*,
     };
 
     #[test]
@@ -3182,8 +3177,8 @@ mod tests {
         expect_error(
             |e| match e {
                 Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                               box mvcc::ErrorInner::KeyIsLocked { .. },
-                                                                           ))))) => (),
+                    box mvcc::ErrorInner::KeyIsLocked { .. },
+                ))))) => (),
                 e => panic!("unexpected error chain: {:?}", e),
             },
             block_on(storage.get(Context::default(), Key::from_raw(b"x"), 101.into())),
@@ -3234,8 +3229,8 @@ mod tests {
                 ),
                 expect_fail_callback(tx, 0, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                                   box mvcc::ErrorInner::Kv(KvError(box EngineErrorInner::Request(..))),
-                                                                               ))))) => {}
+                        box mvcc::ErrorInner::Kv(KvError(box EngineErrorInner::Request(..))),
+                    ))))) => {}
                     e => panic!("unexpected error chain: {:?}", e),
                 }),
             )
@@ -3244,8 +3239,8 @@ mod tests {
         expect_error(
             |e| match e {
                 Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                               box mvcc::ErrorInner::Kv(KvError(box EngineErrorInner::Request(..))),
-                                                                           ))))) => (),
+                    box mvcc::ErrorInner::Kv(KvError(box EngineErrorInner::Request(..))),
+                ))))) => (),
                 e => panic!("unexpected error chain: {:?}", e),
             },
             block_on(storage.get(Context::default(), Key::from_raw(b"x"), 1.into())),
@@ -3253,8 +3248,8 @@ mod tests {
         expect_error(
             |e| match e {
                 Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                               box mvcc::ErrorInner::Kv(KvError(box EngineErrorInner::Request(..))),
-                                                                           ))))) => (),
+                    box mvcc::ErrorInner::Kv(KvError(box EngineErrorInner::Request(..))),
+                ))))) => (),
                 e => panic!("unexpected error chain: {:?}", e),
             },
             block_on(storage.scan(
@@ -3271,8 +3266,8 @@ mod tests {
         expect_error(
             |e| match e {
                 Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                               box mvcc::ErrorInner::Kv(KvError(box EngineErrorInner::Request(..))),
-                                                                           ))))) => (),
+                    box mvcc::ErrorInner::Kv(KvError(box EngineErrorInner::Request(..))),
+                ))))) => (),
                 e => panic!("unexpected error chain: {:?}", e),
             },
             block_on(storage.batch_get(
@@ -3288,14 +3283,14 @@ mod tests {
             consumer.clone(),
             Instant::now(),
         ))
-            .unwrap();
+        .unwrap();
         let data = consumer.take_data();
         for v in data {
             expect_error(
                 |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                                   box mvcc::ErrorInner::Kv(KvError(box EngineErrorInner::Request(..))),
-                                                                               ))))) => {}
+                        box mvcc::ErrorInner::Kv(KvError(box EngineErrorInner::Request(..))),
+                    ))))) => {}
                     e => panic!("unexpected error chain: {:?}", e),
                 },
                 v,
@@ -3337,7 +3332,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward
         expect_multi_values(
@@ -3352,7 +3347,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Forward with bound
         expect_multi_values(
@@ -3367,7 +3362,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward with bound
         expect_multi_values(
@@ -3382,7 +3377,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Forward with limit
         expect_multi_values(
@@ -3397,7 +3392,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward with limit
         expect_multi_values(
@@ -3412,7 +3407,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
 
         storage
@@ -3448,7 +3443,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward
         expect_multi_values(
@@ -3467,7 +3462,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Forward with sample step
         expect_multi_values(
@@ -3485,7 +3480,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward with sample step
         expect_multi_values(
@@ -3503,7 +3498,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Forward with sample step and limit
         expect_multi_values(
@@ -3518,7 +3513,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward with sample step and limit
         expect_multi_values(
@@ -3533,7 +3528,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Forward with bound
         expect_multi_values(
@@ -3551,7 +3546,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward with bound
         expect_multi_values(
@@ -3569,7 +3564,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
 
         // Forward with limit
@@ -3588,7 +3583,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward with limit
         expect_multi_values(
@@ -3606,7 +3601,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
     }
 
@@ -3644,7 +3639,7 @@ mod tests {
                 None, /* CFOptions */
             )
         }
-            .unwrap();
+        .unwrap();
         let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine, DummyLockManager)
             .build()
             .unwrap();
@@ -3677,7 +3672,7 @@ mod tests {
                 true,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward
         expect_multi_values(
@@ -3692,7 +3687,7 @@ mod tests {
                 true,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Forward with bound
         expect_multi_values(
@@ -3707,7 +3702,7 @@ mod tests {
                 true,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward with bound
         expect_multi_values(
@@ -3722,7 +3717,7 @@ mod tests {
                 true,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Forward with limit
         expect_multi_values(
@@ -3737,7 +3732,7 @@ mod tests {
                 true,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward with limit
         expect_multi_values(
@@ -3752,7 +3747,7 @@ mod tests {
                 true,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
 
         storage
@@ -3788,7 +3783,7 @@ mod tests {
                 true,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward
         expect_multi_values(
@@ -3807,7 +3802,7 @@ mod tests {
                 true,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Forward with bound
         expect_multi_values(
@@ -3822,7 +3817,7 @@ mod tests {
                 true,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward with bound
         expect_multi_values(
@@ -3837,7 +3832,7 @@ mod tests {
                 true,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
 
         // Forward with limit
@@ -3853,7 +3848,7 @@ mod tests {
                 true,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         // Backward with limit
         expect_multi_values(
@@ -3868,7 +3863,7 @@ mod tests {
                 true,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
     }
 
@@ -3900,8 +3895,8 @@ mod tests {
                 vec![Key::from_raw(b"c"), Key::from_raw(b"d")],
                 2.into(),
             ))
-                .unwrap()
-                .0,
+            .unwrap()
+            .0,
         );
         storage
             .sched_txn_command(
@@ -3935,8 +3930,8 @@ mod tests {
                 ],
                 5.into(),
             ))
-                .unwrap()
-                .0,
+            .unwrap()
+            .0,
         );
     }
 
@@ -3975,13 +3970,13 @@ mod tests {
             consumer.clone(),
             Instant::now(),
         ))
-            .unwrap();
+        .unwrap();
         let mut x = consumer.take_data();
         expect_error(
             |e| match e {
                 Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                               box mvcc::ErrorInner::KeyIsLocked(..),
-                                                                           ))))) => {}
+                    box mvcc::ErrorInner::KeyIsLocked(..),
+                ))))) => {}
                 e => panic!("unexpected error chain: {:?}", e),
             },
             x.remove(0),
@@ -4015,7 +4010,7 @@ mod tests {
             consumer.clone(),
             Instant::now(),
         ))
-            .unwrap();
+        .unwrap();
 
         let x: Vec<Option<Vec<u8>>> = consumer
             .take_data()
@@ -4106,8 +4101,8 @@ mod tests {
                 ),
                 expect_fail_callback(tx, 6, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                                   box mvcc::ErrorInner::WriteConflict { .. },
-                                                                               ))))) => (),
+                        box mvcc::ErrorInner::WriteConflict { .. },
+                    ))))) => (),
                     e => panic!("unexpected error chain: {:?}", e),
                 }),
             )
@@ -4231,8 +4226,8 @@ mod tests {
                 ),
                 expect_fail_callback(tx.clone(), 0, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                                   box mvcc::ErrorInner::KeyIsLocked(info),
-                                                                               ))))) => assert_eq!(info.get_lock_ttl(), 100),
+                        box mvcc::ErrorInner::KeyIsLocked(info),
+                    ))))) => assert_eq!(info.get_lock_ttl(), 100),
                     e => panic!("unexpected error chain: {:?}", e),
                 }),
             )
@@ -4634,7 +4629,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
     }
 
@@ -4891,7 +4886,7 @@ mod tests {
             ttls,
             expect_ok_callback(tx, 0),
         )
-            .unwrap();
+        .unwrap();
         rx.recv().unwrap();
 
         // Verify pairs one by one
@@ -4917,7 +4912,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
     }
 
@@ -5077,7 +5072,7 @@ mod tests {
             vec![0; test_data.len()],
             expect_ok_callback(tx.clone(), 0),
         )
-            .unwrap();
+        .unwrap();
         rx.recv().unwrap();
 
         // Verify pairs exist
@@ -5099,7 +5094,7 @@ mod tests {
             vec![b"r\0b".to_vec(), b"r\0d".to_vec()],
             expect_ok_callback(tx.clone(), 1),
         )
-            .unwrap();
+        .unwrap();
         rx.recv().unwrap();
 
         // Assert "b" and "d" are gone
@@ -5130,7 +5125,7 @@ mod tests {
             vec![b"r\0a".to_vec(), b"r\0c".to_vec(), b"r\0e".to_vec()],
             expect_ok_callback(tx, 2),
         )
-            .unwrap();
+        .unwrap();
         rx.recv().unwrap();
 
         // Assert no key remains
@@ -5211,7 +5206,7 @@ mod tests {
                 true,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         results = results.split_off(10);
         expect_multi_values(
@@ -5225,7 +5220,7 @@ mod tests {
                 true,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         let mut results: Vec<Option<KvPair>> = test_data
             .clone()
@@ -5243,7 +5238,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         results = results.split_off(10);
         expect_multi_values(
@@ -5257,7 +5252,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         let results: Vec<Option<KvPair>> = test_data
             .clone()
@@ -5276,7 +5271,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         let results: Vec<Option<KvPair>> = test_data
             .clone()
@@ -5296,7 +5291,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
 
         // Scan with end_key
@@ -5318,7 +5313,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         let results: Vec<Option<KvPair>> = test_data
             .clone()
@@ -5338,7 +5333,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
 
         // Reverse scan with end_key
@@ -5361,7 +5356,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
         let results: Vec<Option<KvPair>> = test_data
             .into_iter()
@@ -5380,7 +5375,7 @@ mod tests {
                 false,
                 true,
             ))
-                .unwrap(),
+            .unwrap(),
         );
 
         // End key tests. Confirm that lower/upper bound works correctly.
@@ -5392,8 +5387,8 @@ mod tests {
             (b"r\0d1".to_vec(), b"dd11".to_vec()),
             (b"r\0d2".to_vec(), b"dd22".to_vec()),
         ]
-            .into_iter()
-            .map(|(k, v)| Some((k, v)));
+        .into_iter()
+        .map(|(k, v)| Some((k, v)));
         expect_multi_values(
             results.clone().collect(),
             block_on(async {
@@ -5409,7 +5404,7 @@ mod tests {
                     )
                     .await
             })
-                .unwrap(),
+            .unwrap(),
         );
         expect_multi_values(
             results.rev().collect(),
@@ -5426,7 +5421,7 @@ mod tests {
                     )
                     .await
             })
-                .unwrap(),
+            .unwrap(),
         );
     }
 
@@ -5632,7 +5627,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
 
         let results = vec![
@@ -5660,7 +5655,7 @@ mod tests {
                 true,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
 
         let results = vec![
@@ -5684,7 +5679,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
 
         let results = vec![
@@ -5720,14 +5715,14 @@ mod tests {
             (b"r\0b3".to_vec(), b"r\0b".to_vec()),
             (b"r\0c3".to_vec(), b"r\0c".to_vec()),
         ]
-            .into_iter()
-            .map(|(s, e)| {
-                let mut range = KeyRange::default();
-                range.set_start_key(s);
-                range.set_end_key(e);
-                range
-            })
-            .collect();
+        .into_iter()
+        .map(|(s, e)| {
+            let mut range = KeyRange::default();
+            range.set_start_key(s);
+            range.set_end_key(e);
+            range
+        })
+        .collect();
         expect_multi_values(
             results,
             block_on(storage.raw_batch_scan(ctx.clone(), "".to_string(), ranges, 5, false, true))
@@ -5770,14 +5765,14 @@ mod tests {
             (b"r\0b3".to_vec(), b"r\0b".to_vec()),
             (b"r\0c3".to_vec(), b"r\0c".to_vec()),
         ]
-            .into_iter()
-            .map(|(s, e)| {
-                let mut range = KeyRange::default();
-                range.set_start_key(s);
-                range.set_end_key(e);
-                range
-            })
-            .collect();
+        .into_iter()
+        .map(|(s, e)| {
+            let mut range = KeyRange::default();
+            range.set_start_key(s);
+            range.set_end_key(e);
+            range
+        })
+        .collect();
         expect_multi_values(
             results,
             block_on(storage.raw_batch_scan(ctx, "".to_string(), ranges, 5, true, true)).unwrap(),
@@ -5936,7 +5931,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
 
         // put "v3"
@@ -6008,7 +6003,7 @@ mod tests {
                 false,
                 false,
             ))
-                .unwrap(),
+            .unwrap(),
         );
     }
 
@@ -6129,7 +6124,7 @@ mod tests {
             None,
             10,
         ))
-            .unwrap();
+        .unwrap();
         assert_eq!(res, vec![lock_x.clone(), lock_y.clone(), lock_z.clone()]);
 
         let res = block_on(storage.scan_lock(
@@ -6139,7 +6134,7 @@ mod tests {
             None,
             10,
         ))
-            .unwrap();
+        .unwrap();
         assert_eq!(res, vec![lock_y.clone(), lock_z.clone()]);
 
         let res =
@@ -6171,7 +6166,7 @@ mod tests {
             None,
             4,
         ))
-            .unwrap();
+        .unwrap();
         assert_eq!(
             res,
             vec![
@@ -6189,7 +6184,7 @@ mod tests {
             None,
             0,
         ))
-            .unwrap();
+        .unwrap();
         assert_eq!(
             res,
             vec![
@@ -6208,7 +6203,7 @@ mod tests {
             Some(Key::from_raw(b"c")),
             0,
         ))
-            .unwrap();
+        .unwrap();
         assert_eq!(res, vec![lock_b.clone()]);
 
         let res = block_on(storage.scan_lock(
@@ -6218,7 +6213,7 @@ mod tests {
             Some(Key::from_raw(b"z")),
             4,
         ))
-            .unwrap();
+        .unwrap();
         assert_eq!(
             res,
             vec![
@@ -6236,7 +6231,7 @@ mod tests {
             Some(Key::from_raw(b"z")),
             3,
         ))
-            .unwrap();
+        .unwrap();
         assert_eq!(res, vec![lock_b.clone(), lock_c.clone(), lock_x.clone()]);
 
         let mem_lock = |k: &[u8], ts: u64, lock_type| {
@@ -6268,7 +6263,7 @@ mod tests {
             Some(Key::from_raw(b"z")),
             0,
         ))
-            .unwrap();
+        .unwrap();
         assert_eq!(
             res,
             vec![
@@ -6290,7 +6285,7 @@ mod tests {
             Some(Key::from_raw(b"z")),
             1,
         ))
-            .unwrap_err();
+        .unwrap_err();
         drop(guard);
 
         let guard = mem_lock(b"c", 102, LockType::Put);
@@ -6301,7 +6296,7 @@ mod tests {
             Some(Key::from_raw(b"z")),
             0,
         ))
-            .unwrap();
+        .unwrap();
         assert_eq!(res, vec![lock_b, lock_c, lock_x, lock_y]);
         drop(guard);
     }
@@ -6550,8 +6545,8 @@ mod tests {
                 commands::TxnHeartBeat::new(k.clone(), 10.into(), 100, Context::default()),
                 expect_fail_callback(tx.clone(), 0, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                                   box mvcc::ErrorInner::TxnNotFound { .. },
-                                                                               ))))) => (),
+                        box mvcc::ErrorInner::TxnNotFound { .. },
+                    ))))) => (),
                     e => panic!("unexpected error chain: {:?}", e),
                 }),
             )
@@ -6609,8 +6604,8 @@ mod tests {
                 commands::TxnHeartBeat::new(k, 11.into(), 150, Context::default()),
                 expect_fail_callback(tx, 0, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                                   box mvcc::ErrorInner::TxnNotFound { .. },
-                                                                               ))))) => (),
+                        box mvcc::ErrorInner::TxnNotFound { .. },
+                    ))))) => (),
                     e => panic!("unexpected error chain: {:?}", e),
                 }),
             )
@@ -6649,8 +6644,8 @@ mod tests {
                 ),
                 expect_fail_callback(tx.clone(), 0, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                                   box mvcc::ErrorInner::TxnNotFound { .. },
-                                                                               ))))) => (),
+                        box mvcc::ErrorInner::TxnNotFound { .. },
+                    ))))) => (),
                     e => panic!("unexpected error chain: {:?}", e),
                 }),
             )
@@ -6688,8 +6683,8 @@ mod tests {
                 ),
                 expect_fail_callback(tx.clone(), 0, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                                   box mvcc::ErrorInner::WriteConflict { .. },
-                                                                               ))))) => (),
+                        box mvcc::ErrorInner::WriteConflict { .. },
+                    ))))) => (),
                     e => panic!("unexpected error chain: {:?}", e),
                 }),
             )
@@ -6744,7 +6739,7 @@ mod tests {
                             3,
                             ts(10, 1),
                         )
-                            .use_async_commit(vec![b"k1".to_vec(), b"k2".to_vec()]),
+                        .use_async_commit(vec![b"k1".to_vec(), b"k2".to_vec()]),
                         false,
                     ),
                 ),
@@ -6816,8 +6811,8 @@ mod tests {
                 commands::Commit::new(vec![k], ts(25, 0), ts(28, 0), Context::default()),
                 expect_fail_callback(tx, 0, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                                   box mvcc::ErrorInner::TxnLockNotFound { .. },
-                                                                               ))))) => (),
+                        box mvcc::ErrorInner::TxnLockNotFound { .. },
+                    ))))) => (),
                     e => panic!("unexpected error chain: {:?}", e),
                 }),
             )
@@ -6956,7 +6951,7 @@ mod tests {
 
         // Key not exist
         for &(return_values, check_existence) in
-        &[(false, false), (false, true), (true, false), (true, true)]
+            &[(false, false), (false, true), (true, false), (true, true)]
         {
             let pessimistic_lock_res = if return_values {
                 PessimisticLockRes::Values(vec![None])
@@ -7018,7 +7013,7 @@ mod tests {
 
         // KeyIsLocked
         for &(return_values, check_existence) in
-        &[(false, false), (false, true), (true, false), (true, true)]
+            &[(false, false), (false, true), (true, false), (true, true)]
         {
             storage
                 .sched_txn_command(
@@ -7083,7 +7078,7 @@ mod tests {
 
         // WriteConflict
         for &(return_values, check_existence) in
-        &[(false, false), (false, true), (true, false), (true, true)]
+            &[(false, false), (false, true), (true, false), (true, true)]
         {
             storage
                 .sched_txn_command(
@@ -7110,7 +7105,7 @@ mod tests {
 
         // Return multiple values
         for &(return_values, check_existence) in
-        &[(false, false), (false, true), (true, false), (true, true)]
+            &[(false, false), (false, true), (true, false), (true, true)]
         {
             let pessimistic_lock_res = if return_values {
                 PessimisticLockRes::Values(vec![Some(val.clone()), Some(val2.clone()), None])
@@ -7250,8 +7245,8 @@ mod tests {
             TestEngineBuilder::new().build().unwrap(),
             ProxyLockMgr::new(msg_tx),
         )
-            .build()
-            .unwrap();
+        .build()
+        .unwrap();
 
         let (k, v) = (b"k".to_vec(), b"v".to_vec());
         let (tx, rx) = channel();
@@ -7366,8 +7361,8 @@ mod tests {
             TestEngineBuilder::new().build().unwrap(),
             lock_mgr,
         )
-            .build()
-            .unwrap();
+        .build()
+        .unwrap();
 
         let (tx, rx) = channel();
         let prewrite_locks = |keys: &[Key], ts: TimeStamp| {
@@ -7747,7 +7742,7 @@ mod tests {
                 consumer.clone(),
                 Instant::now(),
             ))
-                .unwrap();
+            .unwrap();
             consumer.take_data()
         };
         let res = batch_get_command(req2.clone());
@@ -7802,8 +7797,8 @@ mod tests {
             vec![Key::from_raw(&k1), Key::from_raw(&k2)],
             110.into(),
         ))
-            .unwrap()
-            .0;
+        .unwrap()
+        .0;
         if res[0].as_ref().unwrap().0 == k1 {
             assert_eq!(&res[0].as_ref().unwrap().1, &v1);
             assert_eq!(&res[1].as_ref().unwrap().1, &v2);
@@ -8446,8 +8441,8 @@ mod tests {
                 ),
                 expect_fail_callback(tx, 6, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
-                                                                                   box mvcc::ErrorInner::TxnLockNotFound { .. },
-                                                                               ))))) => (),
+                        box mvcc::ErrorInner::TxnLockNotFound { .. },
+                    ))))) => (),
                     e => panic!("unexpected error chain: {:?}", e),
                 }),
             )
@@ -8575,7 +8570,7 @@ mod tests {
         ];
 
         for (i, (storage_api_version, req_api_version, cmd, keys, err)) in
-        test_data.into_iter().enumerate()
+            test_data.into_iter().enumerate()
         {
             // TODO: refactor to use `Api` parameter.
             let res = StorageApiV1::<RocksEngine, DummyLockManager>::check_api_version(
