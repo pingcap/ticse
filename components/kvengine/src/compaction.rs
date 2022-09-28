@@ -583,7 +583,7 @@ pub(crate) fn compact_l0(
             let atx = tx.clone();
 
             fs.get_runtime().spawn(async move {
-                if let Err(err) = afs.create(tbl_create.id, data, opts).await {
+                if let Err(err) = afs.create("0", tbl_create.id, data, opts).await {
                     atx.send(Err(err)).unwrap();
                 } else {
                     atx.send(Ok(tbl_create)).unwrap();
@@ -620,7 +620,7 @@ pub(crate) fn load_table_files(
         let afs = fs.clone();
         fs.get_runtime().spawn(async move {
             let res = afs
-                .read_file(aid, opts)
+                .read_file("0", aid, opts)
                 .await
                 .map_err(|e| Error::DFSError(e));
             atx.send(res).unwrap();
@@ -881,7 +881,7 @@ pub(crate) fn compact_tables(
         let afs = fs.clone();
         let atx = tx.clone();
         fs.get_runtime().spawn(async move {
-            if let Err(err) = afs.create(tbl_create.id, buf.freeze(), opts).await {
+            if let Err(err) = afs.create("0", tbl_create.id, buf.freeze(), opts).await {
                 atx.send(Err(err)).unwrap();
             } else {
                 atx.send(Ok(tbl_create)).unwrap();

@@ -4,17 +4,19 @@ use std::{ops::Deref, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use farmhash::fingerprint64;
 use rusoto_core::{Region, RusotoError};
 use rusoto_s3::{
     util::{AddressingStyle, S3Config},
-    S3,
+    GetObjectError, ListObjectsV2Request, S3,
 };
 use tikv_util::time::Instant;
 use tokio::{io::AsyncReadExt, runtime::Runtime};
 
 use crate::dfs::{Options, DFS};
 
-const MAX_RETRY_COUNT: u32 = 5;
+const MAX_RETRY_COUNT: u32 = 7;
+const RETRY_SLEEP_MS: u64 = 500;
 
 #[derive(Clone)]
 pub struct S3FS {
@@ -123,8 +125,23 @@ impl S3FSCore {
         }
     }
 
-    fn file_key(&self, file_id: u64) -> String {
-        format!("{}/{:08x}/{:016x}.sst", self.prefix, 0, file_id)
+    fn file_key(&self, tenant: &str, file_id: u64) -> String {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        format!("{}/{}/{:02x}/{:016x}.sst", self.prefix, tenant, idx, file_id)
+    }
+
+    fn parse_suffix(&self, key: &str) -> String {
+        let end_idx = key.len();
+        let start_idx = end_idx - 4 - 16 - 1 - 2;
+        let suffix = &key[start_idx..end_idx];
+        suffix.to_string()
+    }
+
+    pub fn parse_file_id(&self, key: &str) -> u64 {
+        let end_idx = key.len() - 4;
+        let start_idx = end_idx - 16;
+        let file_part = &key[start_idx..end_idx];
+        u64::from_str_radix(file_part, 16).unwrap()
     }
 
     fn is_err_retryable<T>(&self, rustoto_err: &RusotoError<T>) -> bool {
@@ -143,7 +160,7 @@ impl S3FSCore {
     async fn sleep_for_retry(&self, retry_cnt: &mut u32, file_id: u64) -> bool {
         if *retry_cnt < MAX_RETRY_COUNT {
             *retry_cnt += 1;
-            let retry_sleep = 2u64.pow(*retry_cnt) * 100;
+            let retry_sleep = 2u64.pow(*retry_cnt) * RETRY_SLEEP_MS;
             tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
             true
         } else {
@@ -154,17 +171,91 @@ impl S3FSCore {
             false
         }
     }
+
+    // list gets a list of file ids greater than start_after.
+    // The result contains a vector of file ids and a boolean indicate if there is more.
+    pub async fn list(&self, tenant: &str, start_after: &str) -> crate::dfs::Result<(Vec<String>, bool)> {
+        let mut retry_cnt = 0;
+        loop {
+            let mut req = ListObjectsV2Request::default();
+            req.prefix = Some(format!("{}/{}", self.prefix.clone(), tenant));
+            req.bucket = self.bucket.clone();
+            req.start_after = Some(format!("{}/{}/{}", self.prefix.clone(), tenant, start_after));
+            let result = self.s3c.list_objects_v2(req).await;
+            if result.is_ok() {
+                let output = result.unwrap();
+                let mut files = vec![];
+                output.contents.map(|objects| {
+                    for obj in objects {
+                        let key = obj.key.unwrap();
+                        files.push(self.parse_suffix(&key))
+                    }
+                });
+                return Ok((files, output.is_truncated.unwrap_or(false)));
+            }
+            let err = result.unwrap_err();
+            if self.is_err_retryable(&err) {
+                if retry_cnt < MAX_RETRY_COUNT {
+                    retry_cnt += 1;
+                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                    continue;
+                }
+            }
+            error!(
+                "failed to list files start after {}, reach max retry count {}, err {:?}",
+                start_after, MAX_RETRY_COUNT, err,
+            );
+            return Err(err.into());
+        }
+    }
+
+    pub async fn is_removed(&self, tenant: &str, file_id: u64) -> bool {
+        let mut retry_cnt = 0;
+        loop {
+            let bucket = self.bucket.clone();
+            let key = self.file_key(tenant, file_id);
+            let mut req = rusoto_s3::GetObjectTaggingRequest::default();
+            req.key = key;
+            req.bucket = bucket;
+            let result = self.s3c.get_object_tagging(req).await;
+            if result.is_ok() {
+                let output = result.unwrap();
+                return output
+                    .tag_set
+                    .iter()
+                    .any(|tag| tag.key == "deleted" && tag.value == "true");
+            }
+            let err = result.unwrap_err();
+            if let RusotoError::Service(_) = err {
+                return true;
+            }
+            if self.is_err_retryable(&err) {
+                if retry_cnt < MAX_RETRY_COUNT {
+                    retry_cnt += 1;
+                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                    continue;
+                }
+            }
+            error!(
+                "failed to get tagging for file {}, reach max retry count {}, err {:?}",
+                file_id, MAX_RETRY_COUNT, err,
+            );
+            return true;
+        }
+    }
 }
 
 #[async_trait]
 impl DFS for S3FS {
-    async fn read_file(&self, file_id: u64, _opts: Options) -> crate::dfs::Result<Bytes> {
+    async fn read_file(&self, tenant: &str, file_id: u64, _opts: Options) -> crate::dfs::Result<Bytes> {
         let mut retry_cnt = 0;
         let start_time = Instant::now_coarse();
         loop {
             let mut req = rusoto_s3::GetObjectRequest::default();
             req.bucket = self.bucket.clone();
-            req.key = self.file_key(file_id);
+            req.key = self.file_key(tenant, file_id);
             let result = self.s3c.get_object(req).await;
             if result.is_ok() {
                 let output = result.unwrap();
@@ -191,6 +282,9 @@ impl DFS for S3FS {
                 };
             }
             let err = result.unwrap_err();
+            if let RusotoError::Service(GetObjectError::NoSuchKey(key)) = err {
+                panic!("file {} not exist, S3 key {}", file_id, key);
+            }
             if self.is_err_retryable(&err) {
                 if self.sleep_for_retry(&mut retry_cnt, file_id).await {
                     continue;
@@ -200,13 +294,13 @@ impl DFS for S3FS {
         }
     }
 
-    async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> crate::dfs::Result<()> {
+    async fn create(&self, tenant: &str, file_id: u64, data: Bytes, _opts: Options) -> crate::dfs::Result<()> {
         let mut retry_cnt = 0;
         let start_time = Instant::now();
         let data_len = data.len();
         loop {
             let mut req = rusoto_s3::PutObjectRequest::default();
-            req.key = self.file_key(file_id);
+            req.key = self.file_key(tenant, file_id);
             req.bucket = self.bucket.clone();
             req.content_length = Some(data_len as i64);
             let data = data.clone();
@@ -227,7 +321,7 @@ impl DFS for S3FS {
             if self.is_err_retryable(&err) {
                 if retry_cnt < MAX_RETRY_COUNT {
                     retry_cnt += 1;
-                    let retry_sleep = 2u64.pow(retry_cnt) * 100;
+                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
                     tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
                     continue;
                 } else {
@@ -243,11 +337,11 @@ impl DFS for S3FS {
         }
     }
 
-    async fn remove(&self, file_id: u64, _opts: Options) {
+    async fn remove(&self, tenant: &str, file_id: u64, _opts: Options) {
         let mut retry_cnt = 0;
         loop {
             let bucket = self.bucket.clone();
-            let key = self.file_key(file_id);
+            let key = self.file_key(tenant, file_id);
             let mut req = rusoto_s3::CopyObjectRequest::default();
             req.copy_source = format!("{}/{}", &bucket, &key);
             req.key = key;
@@ -258,7 +352,7 @@ impl DFS for S3FS {
             if let Err(err) = self.s3c.copy_object(req).await {
                 if retry_cnt < MAX_RETRY_COUNT {
                     retry_cnt += 1;
-                    let retry_sleep = 2u64.pow(retry_cnt as u32) * 100;
+                    let retry_sleep = 2u64.pow(retry_cnt as u32) * RETRY_SLEEP_MS;
                     tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
                     continue;
                 } else {
@@ -316,7 +410,7 @@ mod tests {
         let file_data2 = file_data.clone();
         let f = async move {
             match fs
-                .create(321, bytes::Bytes::from(file_data2), Options::new(1, 1))
+                .create("0", 321, bytes::Bytes::from(file_data2), Options::new(1, 1))
                 .await
             {
                 Ok(_) => {
@@ -337,7 +431,7 @@ mod tests {
         let move_local_file = local_file.clone();
         let f = async move {
             let opts = Options::new(1, 1);
-            match fs.read_file(321, opts).await {
+            match fs.read_file("0", 321, opts).await {
                 Ok(data) => {
                     let mut file = std::fs::File::create(&move_local_file).unwrap();
                     file.write_all(data.chunk()).unwrap();
@@ -362,7 +456,7 @@ mod tests {
         let fs = s3fs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let f = async move {
-            fs.remove(321, Options::new(1, 1)).await;
+            fs.remove("0", 321, Options::new(1, 1)).await;
             tx.send(true).unwrap();
         };
         s3fs.runtime.spawn(f);

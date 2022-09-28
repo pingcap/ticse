@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod config;
 mod s3;
 
 use std::{
@@ -10,13 +11,16 @@ use std::{
     path::{Path, PathBuf},
     result,
     sync::{atomic::AtomicU64, Arc},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use bytes::Bytes;
+pub use config::Config as DFSConfig;
 use file_system;
 pub use s3::S3FS;
 use thiserror::Error;
+use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
 // DFS represents a distributed file system.
@@ -24,21 +28,22 @@ use tokio::runtime::Runtime;
 pub trait DFS: Sync + Send {
     /// read_file reads the whole file to memory.
     /// It can be used by remote compaction server that doesn't have local disk.
-    async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes>;
+    async fn read_file(&self, tenant: &str, file_id: u64, opts: Options) -> Result<Bytes>;
 
     /// Create creates a new File.
     /// The shard_id and shard_ver can be used determine where to write the file.
-    async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> Result<()>;
+    async fn create(&self, tenant: &str, file_id: u64, data: Bytes, opts: Options) -> Result<()>;
 
     /// remove removes the file from the DFS.
-    async fn remove(&self, file_id: u64, opts: Options);
+    async fn remove(&self, tenant: &str, file_id: u64, opts: Options);
 
     /// get_runtime gets the tokio runtime for the DFS.
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
 }
 
 pub struct InMemFS {
-    files: dashmap::DashMap<u64, Bytes>,
+    files: dashmap::DashMap<(String, u64), Bytes>,
+    pending_remove: dashmap::DashMap<u64, Instant>,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -51,7 +56,8 @@ impl Default for InMemFS {
 impl InMemFS {
     pub fn new() -> Self {
         Self {
-            files: dashmap::DashMap::new(),
+            files: Default::default(),
+            pending_remove: Default::default(),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_all()
@@ -63,20 +69,32 @@ impl InMemFS {
 
 #[async_trait]
 impl DFS for InMemFS {
-    async fn read_file(&self, file_id: u64, _opts: Options) -> Result<Bytes> {
-        if let Some(file) = self.files.get(&file_id).as_deref() {
+    async fn read_file(&self, tenant: &str, file_id: u64, _opts: Options) -> Result<Bytes> {
+        if let Some(file) = self.files.get(&(tenant.to_string() ,file_id.into())).as_deref() {
             return Ok(file.clone());
         }
         Err(Error::NotExists(file_id))
     }
 
-    async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
-        self.files.insert(file_id, data);
+    async fn create(&self, tenant: &str, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
+        self.files.insert((tenant.to_string() ,file_id.into()), data);
         Ok(())
     }
 
-    async fn remove(&self, file_id: u64, _opts: Options) {
-        self.files.remove(&file_id);
+    async fn remove(&self, tenant: &str, file_id: u64, _opts: Options) {
+        if self.pending_remove.contains_key(&file_id) {
+            return;
+        }
+        let now = Instant::now_coarse();
+        self.pending_remove.insert(file_id, now);
+        self.pending_remove.retain(|_id, &mut remove_time| {
+            if now.saturating_duration_since(remove_time) > Duration::from_secs(60) {
+                self.files.remove(&(tenant.to_string() ,file_id.into()));
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn get_runtime(&self) -> &Runtime {
@@ -94,11 +112,11 @@ impl LocalFS {
         let core = Arc::new(LocalFSCore::new(dir));
         Self { core }
     }
-    pub fn local_file_path(&self, file_id: u64) -> PathBuf {
-        self.dir.join(self.filename(file_id))
+    pub fn local_file_path(&self, tenant: &str, file_id: u64) -> PathBuf {
+        self.dir.join(self.filename(tenant, file_id))
     }
-    pub fn filename(&self, file_id: u64) -> PathBuf {
-        PathBuf::from(format!("{:016x}.sst", file_id))
+    pub fn filename(&self, tenant: &str, file_id: u64) -> PathBuf {
+        PathBuf::from(tenant).join(PathBuf::from(format!("{:016x}.sst", file_id)))
     }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self
@@ -147,8 +165,8 @@ impl LocalFSCore {
 
 #[async_trait]
 impl DFS for LocalFS {
-    async fn read_file(&self, file_id: u64, _opts: Options) -> Result<Bytes> {
-        let local_file_name = self.local_file_path(file_id);
+    async fn read_file(&self, tenant: &str, file_id: u64, _opts: Options) -> Result<Bytes> {
+        let local_file_name = self.local_file_path(tenant, file_id);
         let fd = std::fs::File::open(local_file_name)?;
         let mut reader = BufReader::new(fd);
         let mut buf = Vec::new();
@@ -156,8 +174,12 @@ impl DFS for LocalFS {
         Ok(Bytes::from(buf))
     }
 
-    async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
-        let local_file_name = self.local_file_path(file_id);
+    async fn create(&self, tenant: &str, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
+        let local_file_name = self.local_file_path(tenant, file_id);
+        let dir = local_file_name.parent().unwrap();
+        if !dir.exists() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
         let tmp_file_name = self.tmp_file_path(file_id);
         let mut file = std::fs::File::create(&tmp_file_name)?;
         let mut start_off = 0;
@@ -173,8 +195,8 @@ impl DFS for LocalFS {
         Ok(())
     }
 
-    async fn remove(&self, file_id: u64, _opts: Options) {
-        let local_file_path = self.local_file_path(file_id);
+    async fn remove(&self, tenant: &str, file_id: u64, _opts: Options) {
+        let local_file_path = self.local_file_path(tenant, file_id);
         if let Err(err) = std::fs::remove_file(&local_file_path) {
             error!("failed to remove local file {:?}", err);
         }
@@ -246,6 +268,7 @@ mod tests {
         let f = async move {
             match fs
                 .create(
+                    "0",
                     file_id,
                     bytes::Bytes::from(file_data_clone),
                     Options::new(1, 1),
@@ -268,7 +291,7 @@ mod tests {
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let f = async move {
             let opts = Options::new(1, 1);
-            match fs.read_file(file_id, opts).await {
+            match fs.read_file("0", file_id, opts).await {
                 Ok(data) => {
                     assert_eq!(&data, &file_data);
                     tx.send(true).unwrap();
@@ -282,14 +305,14 @@ mod tests {
         };
         localfs.runtime.spawn(f);
         assert!(rx.recv().unwrap());
-        let local_file = localfs.local_file_path(file_id);
+        let local_file = localfs.local_file_path("0", file_id);
         let fd = std::fs::File::open(&local_file).unwrap();
         let meta = fd.metadata().unwrap();
         assert_eq!(meta.size(), 8u64);
         let fs = localfs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let f = async move {
-            fs.remove(file_id, Options::new(1, 1)).await;
+            fs.remove("0", file_id, Options::new(1, 1)).await;
             tx.send(true).unwrap();
         };
         localfs.runtime.spawn(f);

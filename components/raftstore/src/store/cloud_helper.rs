@@ -79,7 +79,7 @@ impl CloudHelper {
             let fs = self.dfs.clone();
             let tx = result_tx.clone();
             runtime.spawn(async move {
-                let res = fs.read_file(id, opts).await;
+                let res = fs.read_file("0", id, opts).await;
                 tx.send(res.map(|data| (id, is_l0, data))).unwrap();
             });
             msg_count += 1;
