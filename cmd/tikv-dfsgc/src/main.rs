@@ -165,7 +165,7 @@ impl GcWorker {
                 .unwrap();
             info!("listed {} files", files.len());
             for file_suffix in &files {
-                let file_id= self.s3fs.parse_file_id(file_suffix.as_str());
+                let file_id = self.s3fs.parse_file_id(file_suffix.as_str());
                 if !self.valid_files.contains(&file_id) {
                     // Remove the files one by one to prevent reach API rate limit.
                     self.remove_garbage_file(tenant, file_id);

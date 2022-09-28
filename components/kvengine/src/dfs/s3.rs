@@ -178,7 +178,7 @@ impl S3FSCore {
         let mut retry_cnt = 0;
         loop {
             let mut req = ListObjectsV2Request::default();
-            req.prefix = Some(format!("{}/{}", self.prefix.clone(), tenant));
+            req.prefix = Some(format!("{}/{}/", self.prefix.clone(), tenant));
             req.bucket = self.bucket.clone();
             req.start_after = Some(format!("{}/{}/{}", self.prefix.clone(), tenant, start_after));
             let result = self.s3c.list_objects_v2(req).await;
@@ -379,6 +379,7 @@ mod tests {
     use rusoto_mock::{
         MockCredentialsProvider, MockRequestDispatcher, MultipleMockRequestDispatcher,
     };
+    use crate::dfs::TENANT;
 
     use super::*;
     use crate::table::sstable::{new_filename, File, LocalFile};
@@ -410,7 +411,7 @@ mod tests {
         let file_data2 = file_data.clone();
         let f = async move {
             match fs
-                .create("0", 321, bytes::Bytes::from(file_data2), Options::new(1, 1))
+                .create(TENANT, 321, bytes::Bytes::from(file_data2), Options::new(1, 1))
                 .await
             {
                 Ok(_) => {
@@ -431,7 +432,7 @@ mod tests {
         let move_local_file = local_file.clone();
         let f = async move {
             let opts = Options::new(1, 1);
-            match fs.read_file("0", 321, opts).await {
+            match fs.read_file(TENANT, 321, opts).await {
                 Ok(data) => {
                     let mut file = std::fs::File::create(&move_local_file).unwrap();
                     file.write_all(data.chunk()).unwrap();
