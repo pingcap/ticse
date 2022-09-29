@@ -1,10 +1,11 @@
+// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+
 use std::fmt::Debug;
 
 use api_version::{api_v2::KeyspaceId, KvFormat};
 use log_wrappers::hex;
 
-use crate::error::StorageError;
-use crate::storage::OwnedKvPair;
+use crate::{error::StorageError, storage::OwnedKvPair};
 
 pub struct RefKvPair {
     key: Vec<u8>,
@@ -65,4 +66,3 @@ impl Debug for RefKvPair {
             .finish()
     }
 }
-

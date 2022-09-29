@@ -2,6 +2,7 @@
 
 use std::{borrow::Cow, future::Future, marker::PhantomData, sync::Arc, time::Duration};
 
+use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
@@ -25,7 +26,7 @@ use crate::{
         self,
         kv::{self, with_tls_engine, SnapContext},
         mvcc::Error as MvccError,
-        need_check_locks, need_check_locks_in_replica_read, Engine, Snapshot, SnapshotStore,
+        need_check_locks, need_check_locks_in_replica_read, CloudStore, Engine, Snapshot,
     },
 };
 
@@ -136,11 +137,22 @@ impl<E: Engine> Endpoint<E> {
         Ok(())
     }
 
+    fn dispatch_api_version(
+        &self,
+        req: coppb::Request,
+        peer: Option<String>,
+        is_streaming: bool,
+    ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext)> {
+        dispatch_api_version!(req.get_context().get_api_version(), {
+            self.parse_request_and_check_memory_locks::<API>(req, peer, is_streaming)
+        })
+    }
+
     /// Parse the raw `Request` to create `RequestHandlerBuilder` and `ReqContext`.
     /// Returns `Err` if fails.
     ///
     /// It also checks if there are locks in memory blocking this read request.
-    fn parse_request_and_check_memory_locks(
+    fn parse_request_and_check_memory_locks<F: KvFormat>(
         &self,
         mut req: coppb::Request,
         peer: Option<String>,
@@ -208,14 +220,11 @@ impl<E: Engine> Endpoint<E> {
                 let quota_limiter = self.quota_limiter.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     let data_version = snap.ext().get_data_version();
-                    let store = SnapshotStore::new(
+                    let store = CloudStore::new(
                         snap,
-                        start_ts.into(),
-                        req_ctx.context.get_isolation_level(),
-                        !req_ctx.context.get_not_fill_cache(),
+                        start_ts,
                         req_ctx.bypass_locks.clone(),
-                        req_ctx.access_locks.clone(),
-                        req.get_is_cache_enabled(),
+                        !req_ctx.context.get_not_fill_cache(),
                     );
                     let paging_size = match req.get_paging_size() {
                         0 => None,
@@ -233,7 +242,7 @@ impl<E: Engine> Endpoint<E> {
                         quota_limiter,
                     )
                     .data_version(data_version)
-                    .build()
+                    .build::<F>()
                 });
             }
             REQ_TYPE_ANALYZE => {
@@ -266,7 +275,7 @@ impl<E: Engine> Endpoint<E> {
                 let quota_limiter = self.quota_limiter.clone();
 
                 builder = Box::new(move |snap, req_ctx| {
-                    statistics::analyze::AnalyzeContext::new(
+                    statistics::analyze::AnalyzeContext::<_, F>::new(
                         analyze,
                         req_ctx.ranges.clone(),
                         start_ts,
@@ -470,7 +479,7 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
     ) -> impl Future<Output = MemoryTraceGuard<coppb::Response>> {
         let result_of_future = self
-            .parse_request_and_check_memory_locks(req, peer, false)
+            .dispatch_api_version(req, peer, false)
             .map(|(handler_builder, req_ctx)| self.handle_unary_request(req_ctx, handler_builder));
 
         async move {
@@ -605,11 +614,11 @@ impl<E: Engine> Endpoint<E> {
         req: coppb::Request,
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
-        let result_of_stream = self
-            .parse_request_and_check_memory_locks(req, peer, true)
-            .and_then(|(handler_builder, req_ctx)| {
-                self.handle_stream_request(req_ctx, handler_builder)
-            }); // Result<Stream<Resp, Error>, Error>
+        let result_of_stream =
+            self.dispatch_api_version(req, peer, true)
+                .and_then(|(handler_builder, req_ctx)| {
+                    self.handle_stream_request(req_ctx, handler_builder)
+                }); // Result<Stream<Resp, Error>, Error>
 
         futures::stream::once(futures::future::ready(result_of_stream)) // Stream<Stream<Resp, Error>, Error>
             .try_flatten() // Stream<Resp, Error>
