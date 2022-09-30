@@ -221,8 +221,6 @@ pub(crate) struct Applier {
 
     pub(crate) paused_apply_queue: Vec<MsgApply>,
 
-    pub(crate) ingest_callback: Option<Callback>,
-
     pub(crate) scheduled_change_sets: VecDeque<u64>,
 
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
@@ -232,6 +230,8 @@ pub(crate) struct Applier {
     mem_table_state: Option<MemTableState>,
 
     last_property_term: u64,
+
+    last_ingest_seq: u64,
 }
 
 impl Applier {
@@ -382,16 +382,21 @@ impl Applier {
         start_ts: u64,
         delete_lock: bool,
     ) {
-        let rollback_key = mvcc::encode_extra_txn_status_key(key, start_ts);
-        let user_meta = &mvcc::UserMeta::new(start_ts, 0).to_array()[..];
-        wb.put(
-            mvcc::EXTRA_CF,
-            rollback_key.chunk(),
-            &[0],
-            0,
-            user_meta,
-            start_ts,
-        );
+        if start_ts == 0 {
+            // start_ts == 0 means delete_lock only.
+            assert!(delete_lock);
+        } else {
+            let rollback_key = mvcc::encode_extra_txn_status_key(key, start_ts);
+            let user_meta = &mvcc::UserMeta::new(start_ts, 0).to_array()[..];
+            wb.put(
+                mvcc::EXTRA_CF,
+                rollback_key.chunk(),
+                &[0],
+                0,
+                user_meta,
+                start_ts,
+            );
+        }
         if delete_lock {
             wb.delete(mvcc::LOCK_CF, key, 0);
             self.lock_cache.remove(key);
@@ -486,7 +491,7 @@ impl Applier {
             }
             TYPE_ENGINE_META => {
                 let cs = cl.get_change_set().unwrap();
-                if !cs.get_property_key().is_empty() {
+                if !cs.get_property_key().is_empty() && !cs.has_destroy_range() {
                     wb.set_property(cs.get_property_key(), cs.get_property_value());
                 }
             }
@@ -937,6 +942,7 @@ impl Applier {
         }
         self.prepared_change_sets.insert(cs.sequence, cs);
         while let Some(cs) = self.take_prepared_change_set() {
+            let seq = cs.sequence;
             let cs_pb = cs.change_set.clone();
             let is_ingest_files = cs.has_ingest_files();
             let result = if cs.has_snapshot() {
@@ -948,14 +954,11 @@ impl Applier {
             let router = ctx.router.as_ref().unwrap();
             router.send(self.region_id(), PeerMsg::ApplyChangeSetResult(result));
             if is_ingest_files {
-                if let Some(callback) = self.ingest_callback.take() {
-                    let mut resp = RaftCmdResponse::default();
-                    resp.mut_header().set_current_term(ctx.exec_log_term);
-                    callback.invoke_with_response(resp);
-                }
-                self.paused = false;
-                for apply in std::mem::take(&mut self.paused_apply_queue) {
-                    self.handle_apply(ctx, apply);
+                if self.last_ingest_seq == seq {
+                    self.paused = false;
+                    for apply in std::mem::take(&mut self.paused_apply_queue) {
+                        self.handle_apply(ctx, apply);
+                    }
                 }
             }
         }
@@ -1025,7 +1028,9 @@ impl Applier {
 
     fn handle_prepare_change_set(&mut self, ctx: &mut ApplyContext, cs: kvenginepb::ChangeSet) {
         if cs.has_ingest_files() {
-            self.ingest_callback = self.find_callback(cs.sequence, ctx.exec_log_term, false);
+            if cs.sequence > self.last_ingest_seq {
+                self.last_ingest_seq = cs.sequence;
+            }
             self.paused = true;
         }
         self.scheduled_change_sets.push_back(cs.sequence);

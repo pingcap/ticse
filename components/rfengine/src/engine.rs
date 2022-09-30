@@ -93,22 +93,13 @@ pub(crate) struct WorkerHandle {
     handle: Option<JoinHandle<()>>,
 }
 
-impl Drop for WorkerHandle {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            self.task_sender.send(Task::Close).unwrap();
-            handle.join().unwrap();
-        }
-    }
-}
-
 impl RfEngine {
     pub fn open(dir: &Path, wal_size: usize) -> Result<Self> {
         maybe_create_recycle_dir(dir)?;
         let mut epoches = read_epoches(dir)?;
         let epoch_id = epoches.last().map(|e| e.id).unwrap_or(1);
 
-        let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+        let (tx, rx) = std::sync::mpsc::sync_channel(4096);
         let writer = WalWriter::new(dir, epoch_id, wal_size);
         let mut en = Self {
             dir: dir.to_owned(),
@@ -172,13 +163,13 @@ impl RfEngine {
     }
 
     /// Applies and persists the write batch.
-    pub fn write(&self, wb: WriteBatch) -> Result<usize> {
-        self.apply(&wb);
+    pub fn write(&self, mut wb: WriteBatch) -> Result<usize> {
+        self.apply(&mut wb);
         self.persist(wb)
     }
 
     /// Applies the write batch to memory without persisting it to WAL.
-    pub fn apply(&self, wb: &WriteBatch) {
+    pub fn apply(&self, wb: &mut WriteBatch) {
         let timer = Instant::now_coarse();
         for (&region_id, batch_data) in &wb.regions {
             let region_data = self.get_or_init_region_data(region_id);
@@ -197,13 +188,11 @@ impl RfEngine {
             // In rfstore, we always truncate logs before appending logs in such a case, so we
             // don't handle it here.
             if !truncated.is_empty() || prev_truncated_idx != truncated_index {
-                self.task_sender
-                    .send(Task::Truncate {
-                        region_id,
-                        truncated_index,
-                        truncated,
-                    })
-                    .unwrap();
+                wb.truncates.push(Truncate {
+                    region_id,
+                    truncated_index,
+                    truncated,
+                });
             }
         }
         ENGINE_APPLY_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
@@ -220,11 +209,20 @@ impl RfEngine {
         }
         let (size, rotated) = writer.flush()?;
         drop(writer);
+        self.schedule_truncate_tasks(wb);
         if rotated {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(size)
+    }
+
+    pub fn schedule_truncate_tasks(&self, wb: WriteBatch) {
+        if !wb.truncates.is_empty() {
+            self.task_sender
+                .send(Task::Truncates(wb.truncates))
+                .unwrap();
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -322,7 +320,7 @@ impl RfEngine {
         });
     }
 
-    pub fn stop_worker(&mut self) {
+    pub fn stop_worker(&self) {
         let mut handle_ref = self.worker_handle.lock().unwrap();
         if let Some(h) = handle_ref.handle.take() {
             handle_ref.task_sender.send(Task::Close).unwrap();
@@ -603,7 +601,7 @@ mod tests {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let wal_size = 128 * 1024_usize;
-        let mut engine = RfEngine::open(tmp_dir.path(), wal_size).unwrap();
+        let engine = RfEngine::open(tmp_dir.path(), wal_size).unwrap();
         let mut wb = WriteBatch::new();
         for region_id in 1..=10_u64 {
             let (key, val) = make_state_kv(2, 1);
@@ -665,7 +663,8 @@ mod tests {
             for &(region_id, truncated_idx) in truncated_regions.iter() {
                 wb.truncate_raft_log(region_id, truncated_idx);
             }
-            engine.apply(&wb);
+            engine.apply(&mut wb);
+            engine.schedule_truncate_tasks(wb);
             engine.iterate_all_states(false, |region_id, key, _| {
                 let old_region_data = old_entries_map.get(&region_id).unwrap();
                 assert!(old_region_data.get_state(key).is_some());
@@ -1007,7 +1006,7 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let wal_size = 128 * 1024_usize;
         let dir_path = tmp_dir.path();
-        let mut engine = RfEngine::open(dir_path, wal_size).unwrap();
+        let engine = RfEngine::open(dir_path, wal_size).unwrap();
         let mut wb = WriteBatch::new();
         for region_id in 1..=10_u64 {
             let (key, val) = make_state_kv(2, 1);
@@ -1026,7 +1025,7 @@ mod tests {
         assert_eq!(engine.regions.len(), 10);
         engine.stop_worker();
         for _ in 0..2 {
-            let mut engine = RfEngine::open(dir_path, wal_size).unwrap();
+            let engine = RfEngine::open(dir_path, wal_size).unwrap();
             assert_eq!(engine.regions.len(), 10);
             engine.stop_worker();
         }

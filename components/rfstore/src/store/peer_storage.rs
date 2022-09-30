@@ -1,7 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::cell::RefCell;
+
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use collections::HashSet;
 use engine_traits::RaftEngineReadOnly;
 use kvengine::ShardMeta;
 use kvproto::{
@@ -9,7 +12,7 @@ use kvproto::{
     *,
 };
 use protobuf::Message;
-use raft::{GetEntriesContext, StorageError};
+use raft::{GetEntriesContext, Ready, StorageError};
 use raft_proto::{
     eraftpb,
     eraftpb::{ConfState, HardState},
@@ -23,7 +26,7 @@ use super::{util::raft_state_key, RAFT_TRUNCATED_STATE_KEY};
 use crate::{
     errors::*,
     store::{
-        region_state_key, Engines, MsgApplyResult, PeerTag, RaftApplyState, RaftContext, RaftState,
+        region_state_key, Engines, PeerTag, RaftApplyState, RaftContext, RaftState,
         RaftTruncatedState, RegionIDVer, StoreMeta, StoreMsg, KV_ENGINE_META_KEY,
         REGION_META_KEY_PREFIX, TERM_KEY,
     },
@@ -69,7 +72,6 @@ pub struct RestoreSnapResult {
     pub prev_region: metapb::Region,
     pub region: metapb::Region,
     pub destroyed_regions: Vec<metapb::Region>,
-    pub change_set: kvenginepb::ChangeSet,
 }
 
 pub(crate) struct PeerStorage {
@@ -87,8 +89,17 @@ pub(crate) struct PeerStorage {
 
     pub(crate) initial_flushed: bool,
     pub(crate) shard_meta: Option<kvengine::ShardMeta>,
-    pub(crate) on_persist_snapshot_apply_result: Option<MsgApplyResult>,
+    pub(crate) restored_snapshot: Option<(kvenginepb::ChangeSet, u64)>,
     pub(crate) on_apply_snapshot_msgs: Vec<RaftMessage>,
+    /// !initial_flushed peer can't generate snapshot until initial_flush change set
+    /// is committed. If majority followers are created by raft msg which always request
+    /// snapshot from leader, the initial_flush change set can't be committed due to snapshot
+    /// not ready. It's a deadlock!
+    ///
+    /// Peer created by split doesn't request snapshot, so we can wait for those peer replacing
+    /// peer created by raft message. We record these requesting snapshot peers to set their
+    /// progress to probe manually due to raft-rs's implementation.
+    pub(crate) snapshot_not_ready_peers: RefCell<HashSet<u64>>,
 }
 
 impl raft::Storage for PeerStorage {
@@ -169,9 +180,10 @@ impl raft::Storage for PeerStorage {
         Ok(self.last_index())
     }
 
-    fn snapshot(&self, request_index: u64, _to: u64) -> raft::Result<eraftpb::Snapshot> {
+    fn snapshot(&self, request_index: u64, to: u64) -> raft::Result<eraftpb::Snapshot> {
         if !self.initial_flushed || self.shard_meta.is_none() {
-            info!("shard has not flushed for generating snapshot"; "region" => self.tag());
+            info!("shard has not flushed for generating snapshot"; "region" => self.tag(), "to" => to);
+            self.snapshot_not_ready_peers.borrow_mut().insert(to);
             return Err(raft::Error::Store(
                 StorageError::SnapshotTemporarilyUnavailable,
             ));
@@ -200,6 +212,7 @@ impl raft::Storage for PeerStorage {
             snap_index,
             snap_term
         );
+        self.snapshot_not_ready_peers.borrow_mut().remove(&to);
         Ok(snap)
     }
 }
@@ -243,8 +256,9 @@ impl PeerStorage {
             snap_state: SnapState::Relax,
             initial_flushed,
             shard_meta,
-            on_persist_snapshot_apply_result: None,
+            restored_snapshot: None,
             on_apply_snapshot_msgs: vec![],
+            snapshot_not_ready_peers: RefCell::default(),
         })
     }
 
@@ -361,7 +375,7 @@ impl PeerStorage {
 
     #[inline]
     pub fn is_applying_snapshot(&self) -> bool {
-        self.snap_state == SnapState::Applying || self.on_persist_snapshot_apply_result.is_some()
+        self.snap_state == SnapState::Applying
     }
 
     pub fn check_range(&self, low: u64, high: u64) -> raft::Result<()> {
@@ -400,13 +414,12 @@ impl PeerStorage {
             let meta = store_meta.take().unwrap();
             *store_meta = Some(meta);
             let prev_region = self.region().clone();
-            let change_set = self.restore_snapshot(ready.snapshot(), ctx).unwrap();
+            self.restore_snapshot(ready, ctx).unwrap();
             let region = self.region.clone();
             res = Some(RestoreSnapResult {
                 prev_region,
                 region,
                 destroyed_regions: vec![],
-                change_set,
             })
         }
         if !ready.entries().is_empty() {
@@ -438,12 +451,13 @@ impl PeerStorage {
             .set_state(meta.id, &key, &self.raft_state.marshal());
     }
 
-    fn restore_snapshot(
-        &mut self,
-        snap: &eraftpb::Snapshot,
-        ctx: &mut RaftContext,
-    ) -> Result<kvenginepb::ChangeSet> {
-        info!("peer storage restore snapshot"; "region" => self.tag());
+    fn restore_snapshot(&mut self, ready: &Ready, ctx: &mut RaftContext) -> Result<()> {
+        info!(
+            "{} peer storage restore snapshot, ready_number {}",
+            self.tag(),
+            ready.number()
+        );
+        let snap = ready.snapshot();
         let (region, change_set) = decode_snap_data(snap.get_data())?;
         if region.get_id() != self.get_region_id() {
             return Err(box_err!(
@@ -489,7 +503,8 @@ impl PeerStorage {
         self.shard_meta = Some(shard_meta);
         self.region = region;
         self.snap_state = SnapState::Applying;
-        Ok(change_set)
+        self.restored_snapshot = Some((change_set, ready.number()));
+        Ok(())
     }
 
     fn append(&mut self, entries: Vec<eraftpb::Entry>, raft_wb: &mut rfengine::WriteBatch) {
@@ -527,7 +542,7 @@ fn init_raft_state(raft_engine: &rfengine::RfEngine, region: &metapb::Region) ->
     let rs_val = raft_engine.get_state(region.id, rs_key.chunk());
     if let Some(val) = rs_val {
         rs.unmarshal(&val);
-    } else if region.peers.len() > 0 {
+    } else if !region.peers.is_empty() {
         // new split region.
         rs.last_index = RAFT_INIT_LOG_INDEX;
         rs.term = RAFT_INIT_LOG_TERM;
@@ -558,7 +573,14 @@ fn init_truncated_state(
 ) -> RaftTruncatedState {
     match load_raft_truncated_state(raft_engine, region.get_id()) {
         Some(ts) if ts.truncated_index != rfengine::TRUNCATE_ALL_INDEX => ts,
-        _ => RaftTruncatedState::default(),
+        _ => {
+            let mut ts = RaftTruncatedState::default();
+            if !region.get_peers().is_empty() {
+                ts.truncated_index = RAFT_INIT_LOG_INDEX;
+                ts.truncated_index_term = RAFT_INIT_LOG_TERM;
+            }
+            ts
+        }
     }
 }
 

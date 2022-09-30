@@ -151,10 +151,13 @@ impl MvccTxn {
     /// by checking the information in the lock.
     pub(crate) fn mark_rollback_on_mismatching_lock(
         &mut self,
-        key: &Key,
-        mut lock: Lock,
-        is_protected: bool,
+        _key: &Key,
+        mut _lock: Lock,
+        _is_protected: bool,
     ) {
+        // No need to do it because of the extra-cf.
+        return;
+        /*
         assert_ne!(lock.ts, self.start_ts);
 
         if !is_protected {
@@ -175,6 +178,7 @@ impl MvccTxn {
 
         lock.rollback_ts.push(self.start_ts);
         self.put_lock(key.clone(), &lock);
+        */
     }
 
     pub(crate) fn clear(&mut self) {

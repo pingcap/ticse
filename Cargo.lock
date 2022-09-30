@@ -395,6 +395,8 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "async-channel",
+ "aws",
+ "causal_ts",
  "collections",
  "concurrency_manager",
  "crc64fast",
@@ -990,6 +992,7 @@ dependencies = [
  "error_code",
  "fail 0.4.0",
  "file_system",
+ "flate2",
  "fs2",
  "futures 0.3.15",
  "futures-timer",
@@ -1151,6 +1154,15 @@ name = "cpuid-bool"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8aebca1129a03dc6dc2b127edd729435bbc4a37e1d5f4d7513165089ceb02634"
+
+[[package]]
+name = "crc32c"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3dfea2db42e9927a3845fb268a10a72faed6d416065f77873f05e411457c363e"
+dependencies = [
+ "rustc_version 0.4.0",
+]
 
 [[package]]
 name = "crc32fast"
@@ -2802,7 +2814,7 @@ dependencies = [
  "bincode",
  "byteorder",
  "bytes",
- "crc32fast",
+ "crc32c",
  "dashmap 4.0.2",
  "dyn-clone",
  "engine_rocks",
@@ -2994,7 +3006,7 @@ dependencies = [
 [[package]]
 name = "librocksdb_sys"
 version = "0.1.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git?rev=e97c9b50d388ac00aae538afcdbb6224a2b12fda#e97c9b50d388ac00aae538afcdbb6224a2b12fda"
+source = "git+https://github.com/tikv/rust-rocksdb.git?branch=tikv-6.1#da5a68f76930f1f2f7ec5598f6996541fc64e53b"
 dependencies = [
  "bindgen 0.57.0",
  "bzip2-sys",
@@ -3013,7 +3025,7 @@ dependencies = [
 [[package]]
 name = "libtitan_sys"
 version = "0.0.1"
-source = "git+https://github.com/tikv/rust-rocksdb.git?rev=e97c9b50d388ac00aae538afcdbb6224a2b12fda#e97c9b50d388ac00aae538afcdbb6224a2b12fda"
+source = "git+https://github.com/tikv/rust-rocksdb.git?branch=tikv-6.1#da5a68f76930f1f2f7ec5598f6996541fc64e53b"
 dependencies = [
  "bzip2-sys",
  "cc",
@@ -4404,8 +4416,9 @@ dependencies = [
 
 [[package]]
 name = "raft-engine"
-version = "0.1.0"
-source = "git+https://github.com/tikv/raft-engine.git#0e066f8626b43b2a8a0a6bc9c7f0502b6fdc3d05"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f0c797114b1503093f19fb2cb81eaf399b2e9a8c5ac04670910ed53cca3fb2b"
 dependencies = [
  "byteorder",
  "crc32fast",
@@ -4435,8 +4448,9 @@ dependencies = [
 
 [[package]]
 name = "raft-engine-ctl"
-version = "0.1.0"
-source = "git+https://github.com/tikv/raft-engine.git#0e066f8626b43b2a8a0a6bc9c7f0502b6fdc3d05"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ad2f818a3c64f3228efd18c44bffbc27c5c6987d01919dbcd35eeb13b278550"
 dependencies = [
  "clap 3.1.6",
  "env_logger",
@@ -5014,7 +5028,7 @@ dependencies = [
 [[package]]
 name = "rocksdb"
 version = "0.3.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git?rev=e97c9b50d388ac00aae538afcdbb6224a2b12fda#e97c9b50d388ac00aae538afcdbb6224a2b12fda"
+source = "git+https://github.com/tikv/rust-rocksdb.git?branch=tikv-6.1#da5a68f76930f1f2f7ec5598f6996541fc64e53b"
 dependencies = [
  "libc 0.2.125",
  "librocksdb_sys",
@@ -6468,7 +6482,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "6.1.0"
+version = "6.1.1"
 dependencies = [
  "anyhow",
  "api_version",
@@ -6498,6 +6512,7 @@ dependencies = [
  "example_plugin",
  "fail 0.5.0",
  "file_system",
+ "flate2",
  "futures 0.3.15",
  "futures-executor",
  "futures-timer",
@@ -6660,10 +6675,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "tikv-dfsgc"
+version = "0.1.0"
+dependencies = [
+ "byteorder",
+ "clap 2.33.0",
+ "grpcio",
+ "http",
+ "hyper",
+ "kvengine",
+ "kvproto",
+ "pd_client",
+ "security",
+ "serde",
+ "serde_derive",
+ "serde_ignored",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "slog-term",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "tikv-jemalloc-ctl"
-version = "0.4.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb833c46ecbf8b6daeccb347cefcabf9c1beb5c9b0f853e1cec45632d9963e69"
+checksum = "e37706572f4b151dff7a0146e040804e9c26fe3a3118591112f05cf12a4216c1"
 dependencies = [
  "libc 0.2.125",
  "paste",
@@ -6672,9 +6711,9 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemalloc-sys"
-version = "0.4.3+5.2.1-patched.2"
+version = "0.5.0+5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1792ccb507d955b46af42c123ea8863668fae24d03721e40cad6a41773dbb49"
+checksum = "aeab4310214fe0226df8bfeb893a291a58b19682e8a07e1e1d4483ad4200d315"
 dependencies = [
  "cc",
  "fs_extra",
@@ -6683,9 +6722,9 @@ dependencies = [
 
 [[package]]
 name = "tikv-jemallocator"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5b7bcecfafe4998587d636f9ae9d55eb9d0499877b88757767c346875067098"
+checksum = "20612db8a13a6c06d57ec83953694185a367e16945f66565e8028d2c0bd76979"
 dependencies = [
  "libc 0.2.125",
  "tikv-jemalloc-sys",
@@ -7615,9 +7654,9 @@ dependencies = [
 
 [[package]]
 name = "zstd-sys"
-version = "1.6.3+zstd.1.5.2"
+version = "2.0.1+zstd.1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc49afa5c8d634e75761feda8c592051e7eeb4683ba827211eb0d731d3402ea8"
+checksum = "9fd07cbbc53846d9145dbffdf6dd09a7a0aa52be46741825f5c97bdd4f73f12b"
 dependencies = [
  "cc",
  "libc 0.2.125",

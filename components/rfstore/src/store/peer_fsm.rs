@@ -8,8 +8,9 @@ use std::{
     u64,
 };
 
+use bytes::Buf;
 use fail::fail_point;
-use kvengine::DEL_PREFIXES_KEY;
+use kvengine::{Shard, DEL_PREFIXES_KEY};
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
@@ -35,10 +36,10 @@ use crate::{
         notify_req_region_removed,
         peer::{Peer, StaleState},
         util as _util, write_engine_meta, ApplyMetrics, ApplyMsg, CasualMessage, Config,
-        CustomBuilder, Engines, MsgApplyResult, PdTask, PeerMsg, PersistReady, RaftApplyState,
-        RaftContext, SignificantMsg, SnapState, StoreMsg, Ticker, PEER_TICK_CHECK_STALE_STATE,
-        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
-        PEER_TICK_SWITCH_MEM_TABLE_CHECK,
+        CustomBuilder, Engines, MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady,
+        RaftApplyState, RaftContext, SignificantMsg, SnapState, StoreMsg, Ticker,
+        PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
+        PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
     DiscardReason, Error, RaftStoreRouter, Result,
 };
@@ -102,12 +103,16 @@ impl PeerFsm {
         cfg: &Config,
         engines: Engines,
         region_id: u64,
+        region_epoch: metapb::RegionEpoch,
         peer: metapb::Peer,
     ) -> Result<PeerFsm> {
         // We will remove tombstone key when apply snapshot
 
         let mut region = metapb::Region::default();
         region.set_id(region_id);
+        // Peer state key contains version, so that we have to set it to prevent destroyed
+        // uninitialized peer from being created by raft msg again.
+        region.set_region_epoch(region_epoch);
         let peer = Peer::new(store_id, cfg, engines, &region, peer)?;
         info!(
             "replicate peer";
@@ -308,20 +313,34 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         self.ticker.schedule(PEER_TICK_RAFT);
+        let peer = &mut self.fsm.peer;
         // When having pending snapshot, if election timeout is met, it can't pass
         // the pending conf change check because first index has been updated to
         // a value that is larger than last index.
-        if self.fsm.peer.is_applying_snapshot() || self.fsm.peer.has_pending_snapshot() {
+        if peer.is_applying_snapshot() || peer.has_pending_snapshot() {
             // need to check if snapshot is applied.
             return;
         }
+        let snapshot_not_ready_peers = &peer.get_store().snapshot_not_ready_peers;
+        if !snapshot_not_ready_peers.borrow().is_empty() {
+            let peers = snapshot_not_ready_peers.take();
+            if peer.is_leader() {
+                let last_index = peer.get_store().last_index();
+                for peer_id in peers {
+                    if let Some(pr) = peer.raft_group.raft.mut_prs().get_mut(peer_id) {
+                        // Increase these peers' next_idx manually to append entries.
+                        pr.next_idx = last_index;
+                    }
+                }
+            }
+        }
         let raft_election_timeout_ticks = self.ctx.cfg.raft_election_timeout_ticks;
-        self.peer.retry_pending_reads(raft_election_timeout_ticks);
-        self.fsm.peer.raft_group.tick();
-        self.fsm.peer.mut_store().flush_cache_metrics();
-        if self.peer.need_campaign {
-            let _ = self.peer.raft_group.campaign();
-            self.peer.need_campaign = false;
+        peer.retry_pending_reads(raft_election_timeout_ticks);
+        peer.raft_group.tick();
+        peer.mut_store().flush_cache_metrics();
+        if peer.need_campaign {
+            let _ = peer.raft_group.campaign();
+            peer.need_campaign = false;
         }
     }
 
@@ -517,6 +536,17 @@ impl<'a> PeerMsgHandler<'a> {
             self.ctx
                 .handle_stale_msg(msg, self.fsm.peer.region().get_region_epoch().clone(), None);
             return true;
+        }
+        if !self.peer.is_initialized() {
+            match msg.get_message().get_msg_type() {
+                MessageType::MsgRequestVote | MessageType::MsgRequestPreVote => {
+                    // An uninitialized peer may be replaced by split later, if we vote for one peer
+                    // and later replaced by split, we may vote for another peer on the same term,
+                    // break the raft protocol.
+                    return true;
+                }
+                _ => {}
+            }
         }
 
         let target = msg.get_to_peer();
@@ -763,6 +793,12 @@ impl<'a> PeerMsgHandler<'a> {
             if self.ctx.global.importer.get_mode() == SwitchMode::Import {
                 return;
             }
+            if self.ctx.cfg.region_split_keys < 10 {
+                // For some tests to be effective, we need to split tiny regions.
+                // But tiny region only has mem-table, get_suggest_split_key will return None.
+                // So we handle it specially.
+                return self.split_by_iterate(shard);
+            }
             let region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
             let region_max_entries = region_max_size / 100;
             let estimated_size = shard.get_estimated_size();
@@ -781,16 +817,42 @@ impl<'a> PeerMsgHandler<'a> {
                     estimated_entries,
                     region_max_size,
                 );
-                let task = PdTask::AskBatchSplit {
-                    region: self.region().clone(),
-                    split_keys: vec![Key::from_raw(&k).as_encoded().to_vec()],
-                    peer: self.peer.peer.clone(),
-                    right_derive: true,
-                    callback: Callback::None,
-                };
-                self.ctx.global.pd_scheduler.schedule(task).unwrap();
+                self.schedule_ask_split(vec![Key::from_raw(k.chunk()).as_encoded().to_vec()]);
             }
         }
+    }
+
+    fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>) {
+        let task = PdTask::AskBatchSplit {
+            region: self.region().clone(),
+            split_keys,
+            peer: self.peer.peer.clone(),
+            right_derive: true,
+            callback: Callback::None,
+        };
+        self.ctx.global.pd_scheduler.schedule(task).unwrap();
+    }
+
+    fn split_by_iterate(&mut self, shard: Arc<Shard>) {
+        let split_keys = self.ctx.cfg.region_split_keys;
+        let split_max_keys = split_keys * 3 / 2;
+        let snap = shard.new_snap_access();
+        let mut iter = snap.new_iterator(0, false, false, None, true);
+        iter.rewind();
+        let mut i = 0;
+        let mut keys = vec![];
+        while iter.valid() {
+            if i > 0 && i % split_keys == 0 {
+                keys.push(Key::from_raw(iter.key()).as_encoded().to_vec());
+            }
+            i += 1;
+            iter.next();
+        }
+        if i <= split_max_keys {
+            return;
+        }
+        info!("region {} split by iterate", self.peer.tag());
+        self.schedule_ask_split(keys);
     }
 
     // For idle regions, we need tick to trigger switch mem-table to reduce memory consumption.
@@ -1024,16 +1086,11 @@ impl<'a> PeerMsgHandler<'a> {
                     apply_state,
                     metrics: ApplyMetrics::default(),
                 };
-                let persisted = self.peer.raft_group.raft.raft_log.persisted;
                 info!(
-                    "{} apply snapshot finished, persisted index {}, snapshot index {}",
-                    tag, persisted, apply_state.applied_index
+                    "{} apply snapshot finished, snapshot index {}",
+                    tag, apply_state.applied_index
                 );
-                if persisted >= apply_state.applied_index {
-                    self.fsm.peer.post_apply(self.ctx, &apply_result);
-                } else {
-                    self.peer.mut_store().on_persist_snapshot_apply_result = Some(apply_result);
-                }
+                self.fsm.peer.post_apply(self.ctx, &apply_result);
                 let on_apply_snapshot_msgs =
                     std::mem::take(&mut self.peer.mut_store().on_apply_snapshot_msgs);
                 for msg in on_apply_snapshot_msgs {
@@ -1060,17 +1117,20 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         self.peer.raft_group.on_persist_ready(ready.ready_number);
-        if let Some(apply_result) = self
-            .peer
-            .mut_store()
-            .on_persist_snapshot_apply_result
-            .take()
-        {
-            info!(
-                "{} handle on persist snapshot apply result",
-                self.peer.tag()
-            );
-            self.fsm.peer.post_apply(self.ctx, &apply_result);
+        let store = self.peer.mut_store();
+        let is_snapshot_ready = store
+            .restored_snapshot
+            .as_ref()
+            .map(|(_, number)| *number == ready.ready_number)
+            .unwrap_or_default();
+        if is_snapshot_ready {
+            let change_set = store.restored_snapshot.take().unwrap().0;
+            let reg = MsgRegistration::new(&self.peer);
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
+            self.ctx
+                .apply_msgs
+                .msgs
+                .push(ApplyMsg::PrepareChangeSet(change_set));
         }
     }
 

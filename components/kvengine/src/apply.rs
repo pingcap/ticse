@@ -70,7 +70,11 @@ impl EngineCore {
             return Err(Error::ShardNotFound);
         }
         let shard = shard.unwrap();
-        info!("{} apply change set {:?}", shard.tag(), &cs);
+        info!(
+            "{} kvengine apply change set sequence: {}",
+            shard.tag(),
+            cs.sequence
+        );
         if shard.ver != cs.shard_ver {
             return Err(Error::ShardNotMatch);
         }
@@ -279,7 +283,9 @@ impl EngineCore {
             new_l0s,
             new_cfs,
         );
+        let new_del_prefixes = new_data.del_prefixes.marshal();
         shard.set_data(new_data);
+        shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
         let del_files = dr
             .get_table_deletes()
             .iter()
@@ -337,6 +343,9 @@ impl EngineCore {
     }
 
     fn remove_dfs_files(&self, shard: &Shard, del_files: HashMap<u64, bool>) {
+        if !shard.is_active() {
+            return;
+        }
         let fs = self.fs.clone();
         let opts = dfs::Options::new(shard.id, shard.ver);
         let runtime = fs.get_runtime();
@@ -344,7 +353,7 @@ impl EngineCore {
             if cover {
                 self.remove_local_file(id);
                 let fs_n = fs.clone();
-                runtime.spawn(async move { fs_n.remove(id, opts).await });
+                runtime.spawn(async move { fs_n.remove(dfs::TENANT, id, opts).await });
             }
         }
     }

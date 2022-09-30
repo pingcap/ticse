@@ -424,6 +424,9 @@ pub(crate) struct Peer {
 
     pub(crate) pending_remove: bool,
 
+    /// True if the peer is being destroyed, but waiting for dependents empty.
+    pub(crate) delay_destroy: bool,
+
     /// Record the instants of peers being added into the configuration.
     /// Remove them after they are not pending any more.
     pub peers_start_pending_time: Vec<(u64, Instant)>,
@@ -507,7 +510,8 @@ impl Peer {
             ..Default::default()
         };
 
-        let logger = slog_global::get_global().new(slog::o!("region_id" => region.get_id()));
+        let region_tag = format!("[{}:{}:]", store_id, region.clone().get_id());
+        let logger = slog_global::get_global().new(slog::o!("region" => region_tag));
         let raft_group = RawNode::new(&raft_cfg, ps, &logger)?;
 
         let mut peer = Peer {
@@ -522,6 +526,7 @@ impl Peer {
             peers_start_pending_time: vec![],
             down_peer_ids: vec![],
             pending_remove: false,
+            delay_destroy: false,
             leader_missing_time: Some(Instant::now()),
             last_applying_idx: applied_index,
             last_urgent_proposal_idx: u64::MAX,
@@ -583,7 +588,7 @@ impl Peer {
     pub(crate) fn destroy(&mut self, raft_wb: &mut rfengine::WriteBatch) -> Result<()> {
         let t = Instant::now();
 
-        let region = self.region().clone();
+        let mut region = self.region().clone();
         info!(
             "begin to destroy";
             "tag" => self.tag(),
@@ -591,20 +596,28 @@ impl Peer {
         );
         raft_wb.clear_region(self.region_id);
         self.mut_store().clear_meta(raft_wb, true);
+
+        // StoreMsgHandler::check_msg use both epoch and region peer list to check whether
+        // a message is targing a staled peer. But for an uninitialized peer, peer list is empty,
+        // so a removed peer will be created again. Saving current peer into the peer list of
+        // region will fix this problem.
+        if !self.get_store().is_initialized() {
+            region.mut_peers().push(self.peer.clone());
+        }
+        let epoch = region.get_region_epoch().clone();
         let mut tomb_stone = RegionLocalState::new();
         tomb_stone.set_state(PeerState::Tombstone);
-        tomb_stone.set_region(region.clone());
-        let epoch = region.get_region_epoch();
+        tomb_stone.set_region(region);
         raft_wb.set_state(
             self.region_id,
             &region_state_key(epoch.version, epoch.conf_ver),
             &tomb_stone.write_to_bytes().unwrap(),
         );
 
-        self.pending_reads.clear_all(Some(region.get_id()));
+        self.pending_reads.clear_all(Some(self.region_id));
 
         for Proposal { cb, .. } in self.proposals.queue.drain(..) {
-            notify_req_region_removed(region.get_id(), cb);
+            notify_req_region_removed(self.region_id, cb);
         }
         info!(
             "peer destroy itself";
@@ -1109,6 +1122,10 @@ impl Peer {
                 },
             );
             self.cmd_epoch_checker.maybe_update_term(self.term());
+            self.get_store()
+                .snapshot_not_ready_peers
+                .borrow_mut()
+                .clear();
         }
         self.lead_transferee = self.raft_group.raft.lead_transferee.unwrap_or_default();
     }
@@ -1258,7 +1275,7 @@ impl Peer {
                 );
                 self.peer = peer;
             };
-            if !self.update_store_meta_for_snap(ctx, snap_res, store_meta.unwrap()) {
+            if !self.update_store_meta_for_snap(snap_res, store_meta.unwrap()) {
                 return;
             }
         }
@@ -1489,29 +1506,20 @@ impl Peer {
                 self.preprocessed_region = Some(new_region.clone());
             } else {
                 let raft = &ctx.global.engines.raft;
-                if let Some(state) = load_last_peer_state(raft, new_region.get_id()) {
-                    // The peer has been created or destroyed.
-                    info!(
-                        "{} avoid write region meta for region {:?}, peer state {:?}",
-                        self.tag(),
-                        new_region,
-                        state,
-                    );
-                    continue;
-                }
-                // The new region may restore snapshot in the same batch, so we should check
-                // raft_wb too.
-                if ctx
-                    .raft_wb
-                    .get_state(new_meta.id, KV_ENGINE_META_KEY)
-                    .is_some()
+                // The peer has been created or destroyed.
+                if load_last_peer_state(raft, new_region.id).is_some()
+                    || ctx.global.destroying.contains(&new_region.id)
+                    // The new region may restore snapshot in the same batch, so we should check
+                    // raft_wb too.
+                    || ctx
+                        .raft_wb
+                        .get_state(new_region.id, KV_ENGINE_META_KEY)
+                        .is_some()
                 {
-                    // The region has already been created and initialized, so skip to write
-                    // initial state and add dependent.
                     info!(
                         "{} avoid write region meta for region {:?}",
                         self.tag(),
-                        new_region
+                        new_region,
                     );
                     continue;
                 }
@@ -1843,7 +1851,6 @@ impl Peer {
 
     pub(crate) fn update_store_meta_for_snap(
         &mut self,
-        ctx: &mut RaftContext,
         restore_snap_result: RestoreSnapResult,
         meta: &mut StoreMeta,
     ) -> bool {
@@ -1894,12 +1901,6 @@ impl Peer {
         }
         let prev = meta.regions.insert(region.get_id(), region);
         assert_eq!(prev, Some(prev_region));
-        ctx.apply_msgs
-            .msgs
-            .push(ApplyMsg::Registration(MsgRegistration::new(self)));
-        ctx.apply_msgs
-            .msgs
-            .push(ApplyMsg::PrepareChangeSet(restore_snap_result.change_set));
         true
     }
 

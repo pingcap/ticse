@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::{
         Bound::{Excluded, Unbounded},
         Deref, DerefMut,
@@ -132,6 +132,7 @@ impl RaftBatchSystem {
             gc_scheduler,
             coprocessor_host,
             importer,
+            destroying: HashSet::default(),
         };
         let mut region_peers = self.load_peers(&ctx, &mut store_meta)?;
         for peer_fsm in &region_peers {
@@ -167,27 +168,21 @@ impl RaftBatchSystem {
             self.router.clone(),
             ctx.trans.clone(),
         );
-        let mut sync_io_worker = None;
-        if ctx.cfg.value().async_io {
-            let props = tikv_util::thread_group::current_properties();
-            let handle = std::thread::Builder::new()
-                .name("raft_io".to_string())
-                .spawn(move || {
-                    tikv_util::thread_group::set_properties(props);
-                    io_worker.run();
-                })
-                .unwrap();
-            self.join_handles.push(handle);
-        } else {
-            sync_io_worker = Some(io_worker);
-        }
+        let props = tikv_util::thread_group::current_properties();
+        let handle = std::thread::Builder::new()
+            .name("raft_io".to_string())
+            .spawn(move || {
+                tikv_util::thread_group::set_properties(props);
+                io_worker.run();
+            })
+            .unwrap();
+        self.join_handles.push(handle);
         let peer_receiver = self.peer_receiver.take().unwrap();
         let (mut rw, mut apply_receivers) = RaftWorker::new(
             store_ctx,
             peer_receiver,
             ctx.router.clone(),
             io_sender,
-            sync_io_worker,
             store_fsm,
         );
         let props = tikv_util::thread_group::current_properties();
@@ -269,7 +264,8 @@ impl RaftBatchSystem {
             }
             true
         });
-        rfengine.apply(&wb);
+        rfengine.apply(&mut wb);
+        rfengine.schedule_truncate_tasks(wb);
         let mut peers = vec![];
         let store_id = ctx.store.id;
         for region in &regions {
@@ -359,6 +355,10 @@ pub(crate) struct GlobalContext {
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) coprocessor_host: CoprocessorHost<kvengine::Engine>,
     pub(crate) importer: Arc<SstImporter>,
+    /// Saves destroying regions in one loop. It's used to solve the race between peer gc and split,
+    /// i.e., split won't create a destroying region if they are in the same loop with checking
+    /// it.
+    pub(crate) destroying: HashSet<u64>,
 }
 
 pub(crate) struct RaftContext {
@@ -757,8 +757,11 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_raft_message(&mut self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
-        let region_ver = msg.get_region_epoch().version;
-        let tag = PeerTag::new(self.store.id, RegionIDVer::new(region_id, region_ver));
+        let region_epoch = msg.get_region_epoch();
+        let tag = PeerTag::new(
+            self.store.id,
+            RegionIDVer::new(region_id, region_epoch.version),
+        );
         info!("{} store handle raft message {}", tag, MsgDebug(&msg));
 
         if msg.get_to_peer().get_store_id() != self.ctx.store_id() {
@@ -793,7 +796,7 @@ impl<'a> StoreMsgHandler<'a> {
             CheckMsgStatus::NewPeer | CheckMsgStatus::NewPeerFirst => {
                 if self.maybe_create_peer(
                     region_id,
-                    region_ver,
+                    region_epoch.clone(),
                     &msg,
                     check_msg_status == CheckMsgStatus::NewPeerFirst,
                 ) {
@@ -843,11 +846,14 @@ impl<'a> StoreMsgHandler<'a> {
     fn maybe_create_peer(
         &mut self,
         region_id: u64,
-        region_ver: u64,
+        region_epoch: metapb::RegionEpoch,
         msg: &RaftMessage,
         is_local_first: bool,
     ) -> bool {
-        let tag = PeerTag::new(self.store.id, RegionIDVer::new(region_id, region_ver));
+        let tag = PeerTag::new(
+            self.store.id,
+            RegionIDVer::new(region_id, region_epoch.version),
+        );
         if !is_initial_msg(msg.get_message()) {
             info!(
                 "target peer doesn't exist, stale message";
@@ -858,7 +864,7 @@ impl<'a> StoreMsgHandler<'a> {
             self.ctx.raft_metrics.message_dropped.stale_msg += 1;
             return false;
         }
-        match self.maybe_create_peer_internal(region_id, region_ver, msg, is_local_first) {
+        match self.maybe_create_peer_internal(region_id, region_epoch, msg, is_local_first) {
             Ok(created) => created,
             Err(err) => {
                 error!("{} failed to create peer {:?}", tag, err);
@@ -870,7 +876,7 @@ impl<'a> StoreMsgHandler<'a> {
     fn maybe_create_peer_internal(
         &mut self,
         region_id: u64,
-        _region_ver: u64,
+        region_epoch: metapb::RegionEpoch,
         msg: &RaftMessage,
         _is_local_first: bool,
     ) -> Result<bool> {
@@ -884,6 +890,7 @@ impl<'a> StoreMsgHandler<'a> {
             &self.ctx.cfg,
             self.ctx.global.engines.clone(),
             region_id,
+            region_epoch,
             target.clone(),
         )?;
         fail_point!("after_acquire_store_meta_on_maybe_create_peer_internal");
@@ -1007,23 +1014,20 @@ impl<'a> StoreMsgHandler<'a> {
                         .remove_dependent(region_id, new_region_id);
                     continue;
                 }
-            } else if let Some(state) =
-                load_last_peer_state(&self.ctx.global.engines.raft, new_region_id)
+            } else if load_last_peer_state(&self.ctx.global.engines.raft, new_region_id)
+                .map(|state| state.get_state() == PeerState::Tombstone)
+                .unwrap_or(false)
+                || self.ctx.global.destroying.contains(&new_region_id)
             {
-                if state.get_state() == PeerState::Tombstone {
-                    // The peer has been destroyed.
-                    info!(
-                        "{} peer avoid created by split, peer state: {:?}",
-                        tag, state
-                    );
-                    self.ctx
-                        .global
-                        .engines
-                        .raft
-                        .remove_dependent(region_id, new_region_id);
-                    self.ctx.global.engines.kv.remove_shard(new_region_id);
-                    continue;
-                }
+                // The peer has been destroyed.
+                info!("{} region {} avoid created by split", tag, new_region_id);
+                self.ctx
+                    .global
+                    .engines
+                    .raft
+                    .remove_dependent(region_id, new_region_id);
+                self.ctx.global.engines.kv.remove_shard(new_region_id);
+                continue;
             }
             // Now all checking passed.
             // Insert new regions and validation
@@ -1290,6 +1294,7 @@ impl<'a> StoreMsgHandler<'a> {
                 "tag" => peer_fsm.peer.tag(),
                 "peer_id" => peer_fsm.peer_id(),
             );
+            peer_fsm.peer.delay_destroy = true;
             return;
         }
 
@@ -1339,6 +1344,7 @@ impl<'a> StoreMsgHandler<'a> {
         peer_fsm.stop();
         self.ctx.peers.remove(&region_id);
         self.ctx.global.engines.kv.remove_shard(region_id);
+        self.ctx.global.destroying.insert(region_id);
     }
 
     fn on_snapshot_ready(&mut self, region_id: u64) -> Option<u64> {
@@ -1447,9 +1453,10 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let peer_fsm = peer.peer_fsm.lock().unwrap();
-        if !peer_fsm.peer.pending_remove {
+        if !peer_fsm.peer.delay_destroy {
             return;
         }
+        assert!(peer_fsm.peer.pending_remove);
         info!(
             "Dependents become empty, continue to destroy peer";
             "tag" => peer_fsm.peer.tag(),
