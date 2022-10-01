@@ -261,6 +261,26 @@ impl ApiV2 {
         [key[1], key[2], key[3]]
     }
 
+    pub fn get_uint32_keyspace_id(keyspace_id: [u8; KEYSPACE_ID_LEN]) -> u32 {
+        let ksid = [0, keyspace_id[0], keyspace_id[1], keyspace_id[2]];
+        let num = unsafe { std::mem::transmute::<[u8; 4], u32>(ksid) }.to_be();
+        return num;
+    }
+
+    pub fn get_keyspace_id_str(key: &[u8]) -> String {
+        let key_mode = ApiV2::parse_key_mode(key);
+
+        // let mut keyspace_id_string = String::new();
+        if key_mode == KeyMode::Raw || key_mode == KeyMode::Txn {
+            let keyspace_id = ApiV2::get_keyspace_id(key);
+            let keyspace_id_u32 = ApiV2::get_uint32_keyspace_id(keyspace_id);
+            let keyspace_id_string = keyspace_id_u32.to_string();
+            return keyspace_id_string;
+        }
+        return String::new();
+    }
+
+
     pub const ENCODED_LOGICAL_DELETE: [u8; 1] = [ValueMeta::DELETE_FLAG.bits];
 }
 

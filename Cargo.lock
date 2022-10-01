@@ -4904,6 +4904,7 @@ dependencies = [
 name = "rfstore"
 version = "0.0.1"
 dependencies = [
+ "api_version",
  "bitflags",
  "byteorder",
  "bytes",

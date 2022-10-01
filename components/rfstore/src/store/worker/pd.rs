@@ -8,7 +8,7 @@ use std::{
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
-
+use api_version::{ApiV2, KeyMode, KvFormat};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CFNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
@@ -419,6 +419,22 @@ impl PdRunner {
         self.store_stat
             .region_keys_read
             .observe(region_stat.read_keys as f64);
+
+        let startkey = region.clone().start_key;
+        let endkey = region.clone().end_key;
+
+        let start_key_mode = ApiV2::parse_key_mode(startkey.as_slice());
+        let end_key_mode = ApiV2::parse_key_mode(endkey.as_slice());
+
+        let keyspace_id_string: String;
+        let mut keyspace_id_str = "";
+        if (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
+            && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
+        {
+            keyspace_id_string = ApiV2::get_keyspace_id_str(startkey.as_slice());
+            keyspace_id_str = keyspace_id_string.as_str();
+        }
+
         STORE_ENGINE_FLOW_VEC
             .with_label_values(&["kv", "bytes_read"])
             .inc_by(region_stat.read_bytes as u64);
@@ -434,6 +450,9 @@ impl PdRunner {
         STORE_ENGINE_FLOW_VEC
             .with_label_values(&["kv", "wal_file_bytes"])
             .inc_by(region_stat.written_bytes as u64);
+        REGION_STORE_ENGINE_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", keyspace_id_str])
+            .inc_by(region_stat.approximate_size as u64);
 
         let resp = self.pd_client.region_heartbeat(
             term,
