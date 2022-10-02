@@ -1072,31 +1072,6 @@ mod tests {
         Ok((dir, backend, meta))
     }
 
-    // fn create_tidb_v2_sample_external_sst_file(
-    //     data: &[(&[u8], &[u8])],
-    //     keyspace_id: &[u8],
-    //     ts: u64,
-    // ) -> Result<(tempfile::TempDir, StorageBackend, SstMeta)> {
-    //     let data = data
-    //         .into_iter()
-    //         .map(|(k, v)| {
-    //             let mut key = vec![b'x'];
-    //             key.extend_from_slice(keyspace_id);
-    //             key.extend_from_slice(k);
-    //             (get_encoded_key(&key, ts), v.to_vec())
-    //         })
-    //         .collect::<Vec<_>>();
-    //
-    //     let (dir, backend, meta) = create_external_sst_file_with_write_fn(|writer| {
-    //         for (k, v) in data {
-    //             writer.put(&k, &v)?;
-    //         }
-    //         Ok(())
-    //     })?;
-    //
-    //     Ok((dir, backend, meta))
-    // }
-
     fn get_encoded_user_key(key: &[u8], ts: u64) -> Vec<u8> {
         txn_types::Key::from_raw(key)
             .append_ts(TimeStamp::new(ts))
