@@ -127,7 +127,10 @@ impl S3FSCore {
 
     fn file_key(&self, tenant: &str, file_id: u64) -> String {
         let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        format!("{}/{}/{:02x}/{:016x}.sst", self.prefix, tenant, idx, file_id)
+        format!(
+            "{}/{}/{:02x}/{:016x}.sst",
+            self.prefix, tenant, idx, file_id
+        )
     }
 
     fn parse_suffix(&self, key: &str) -> String {
@@ -174,13 +177,22 @@ impl S3FSCore {
 
     // list gets a list of file ids greater than start_after.
     // The result contains a vector of file ids and a boolean indicate if there is more.
-    pub async fn list(&self, tenant: &str, start_after: &str) -> crate::dfs::Result<(Vec<String>, bool)> {
+    pub async fn list(
+        &self,
+        tenant: &str,
+        start_after: &str,
+    ) -> crate::dfs::Result<(Vec<String>, bool)> {
         let mut retry_cnt = 0;
         loop {
             let mut req = ListObjectsV2Request::default();
             req.prefix = Some(format!("{}/{}/", self.prefix.clone(), tenant));
             req.bucket = self.bucket.clone();
-            req.start_after = Some(format!("{}/{}/{}", self.prefix.clone(), tenant, start_after));
+            req.start_after = Some(format!(
+                "{}/{}/{}",
+                self.prefix.clone(),
+                tenant,
+                start_after
+            ));
             let result = self.s3c.list_objects_v2(req).await;
             if result.is_ok() {
                 let output = result.unwrap();
@@ -249,7 +261,12 @@ impl S3FSCore {
 
 #[async_trait]
 impl DFS for S3FS {
-    async fn read_file(&self, tenant: &str, file_id: u64, _opts: Options) -> crate::dfs::Result<Bytes> {
+    async fn read_file(
+        &self,
+        tenant: &str,
+        file_id: u64,
+        _opts: Options,
+    ) -> crate::dfs::Result<Bytes> {
         let mut retry_cnt = 0;
         let start_time = Instant::now_coarse();
         loop {
@@ -294,7 +311,13 @@ impl DFS for S3FS {
         }
     }
 
-    async fn create(&self, tenant: &str, file_id: u64, data: Bytes, _opts: Options) -> crate::dfs::Result<()> {
+    async fn create(
+        &self,
+        tenant: &str,
+        file_id: u64,
+        data: Bytes,
+        _opts: Options,
+    ) -> crate::dfs::Result<()> {
         let mut retry_cnt = 0;
         let start_time = Instant::now();
         let data_len = data.len();
@@ -379,10 +402,12 @@ mod tests {
     use rusoto_mock::{
         MockCredentialsProvider, MockRequestDispatcher, MultipleMockRequestDispatcher,
     };
-    use crate::dfs::TENANT;
 
     use super::*;
-    use crate::table::sstable::{new_filename, File, LocalFile};
+    use crate::{
+        dfs::TENANT,
+        table::sstable::{new_filename, File, LocalFile},
+    };
 
     #[test]
     fn test_s3() {
@@ -411,7 +436,12 @@ mod tests {
         let file_data2 = file_data.clone();
         let f = async move {
             match fs
-                .create(TENANT, 321, bytes::Bytes::from(file_data2), Options::new(1, 1))
+                .create(
+                    TENANT,
+                    321,
+                    bytes::Bytes::from(file_data2),
+                    Options::new(1, 1),
+                )
                 .await
             {
                 Ok(_) => {

@@ -183,6 +183,7 @@ impl SstImporter {
     // file created, or returns None if the SST is empty.
     pub fn download<E: KvEngine>(
         &self,
+        request_type: DownloadRequestType,
         meta: &SstMeta,
         backend: &StorageBackend,
         name: &str,
@@ -199,6 +200,7 @@ impl SstImporter {
             "speed_limit" => speed_limiter.speed_limit(),
         );
         match self.do_download::<E>(
+            request_type,
             meta,
             backend,
             name,
@@ -459,6 +461,7 @@ impl SstImporter {
 
     fn do_download<E: KvEngine>(
         &self,
+        request_type: DownloadRequestType,
         meta: &SstMeta,
         backend: &StorageBackend,
         name: &str,
@@ -517,25 +520,25 @@ impl SstImporter {
             key_to_bound(range_end)
         };
 
-        let range_start = keys::rewrite::rewrite_prefix_of_start_bound(
-            &new_prefix,
-            &old_prefix,
-            range_start_bound,
-        )
-        .map(keys::rewrite::encode_bound)
-        .map_err(|_| Error::WrongKeyPrefix {
-            what: "SST start range",
-            key: range_start.to_vec(),
-            prefix: new_prefix.to_vec(),
-        })?;
-        let range_end =
-            keys::rewrite::rewrite_prefix_of_end_bound(&new_prefix, &old_prefix, range_end_bound)
-                .map(keys::rewrite::encode_bound)
+        let mut range_start =
+            keys::rewrite::rewrite_prefix_of_start_bound(new_prefix, old_prefix, range_start_bound)
+                .map_err(|_| Error::WrongKeyPrefix {
+                    what: "SST start range",
+                    key: range_start.to_vec(),
+                    prefix: new_prefix.to_vec(),
+                })?;
+        let mut range_end =
+            keys::rewrite::rewrite_prefix_of_end_bound(new_prefix, old_prefix, range_end_bound)
                 .map_err(|_| Error::WrongKeyPrefix {
                     what: "SST end range",
                     key: range_end.to_vec(),
                     prefix: new_prefix.to_vec(),
                 })?;
+
+        if request_type == DownloadRequestType::Keyspace {
+            range_start = keys::rewrite::encode_bound(range_start);
+            range_end = keys::rewrite::encode_bound(range_end);
+        }
 
         let start_rename_rewrite = Instant::now();
         // read the first and last keys from the SST, determine if we could
@@ -551,8 +554,10 @@ impl SstImporter {
             if !iter.seek(SeekKey::Start)? {
                 // the SST is empty, so no need to iterate at all (should be impossible?)
                 let mut range = meta.get_range().clone();
-                *range.mut_start() = encode_bytes(&range.take_start());
-                *range.mut_end() = encode_bytes(&range.take_end());
+                if request_type == DownloadRequestType::Keyspace {
+                    *range.mut_start() = encode_bytes(&range.take_start());
+                    *range.mut_end() = encode_bytes(&range.take_end());
+                }
                 return Ok(Some(range));
             }
 
@@ -622,14 +627,22 @@ impl SstImporter {
             .unwrap();
 
         while iter.valid()? {
-            let old_key = keys::origin_key(iter.key());
-            if is_after_end_bound(old_key, &range_end) {
+            let mut old_key = Cow::Borrowed(keys::origin_key(iter.key()));
+            let mut ts = None;
+
+            if is_after_end_bound(old_key.as_ref(), &range_end) {
                 break;
             }
 
-            let mut old_key = old_key.to_vec();
-            let ts = old_key[old_key.len() - 8..].to_vec();
-            decode_bytes_in_place(&mut old_key, false)?;
+            if request_type == DownloadRequestType::Keyspace {
+                ts = Some(Key::decode_raw_ts_from(old_key.as_ref())?.to_owned());
+                old_key = {
+                    let mut key = old_key.to_vec();
+                    decode_bytes_in_place(&mut key, false)?;
+                    Cow::Owned(key)
+                };
+            }
+
             if !old_key.starts_with(old_prefix) {
                 return Err(Error::WrongKeyPrefix {
                     what: "Key in SST",
@@ -637,11 +650,16 @@ impl SstImporter {
                     prefix: old_prefix.to_vec(),
                 });
             }
+
             data_key.truncate(data_key_prefix_len);
             user_key.truncate(user_key_prefix_len);
             user_key.extend_from_slice(&old_key[old_prefix.len()..]);
-            data_key.extend(encode_bytes(&user_key));
-            data_key.extend(ts);
+            if request_type == DownloadRequestType::Keyspace {
+                data_key.extend(encode_bytes(&user_key));
+                data_key.extend(ts.unwrap());
+            } else {
+                data_key.extend_from_slice(&user_key);
+            }
 
             let mut value = Cow::Borrowed(iter.value());
 
@@ -800,6 +818,7 @@ mod tests {
         SeekKey, SstReader, SstWriter, CF_DEFAULT, DATA_CFS,
     };
     use file_system::File;
+    use keys::rewrite::rewrite_prefix;
     use openssl::hash::{Hasher, MessageDigest};
     use tempfile::Builder;
     use test_sst_importer::*;
@@ -1034,6 +1053,56 @@ mod tests {
         Ok((dir, backend, meta))
     }
 
+    fn create_tidb_sample_external_sst_file(
+        data: &[(&[u8], &[u8])],
+        ts: u64,
+    ) -> Result<(tempfile::TempDir, StorageBackend, SstMeta)> {
+        let data = data
+            .iter()
+            .map(|(k, v)| (get_encoded_key(k, ts), v.to_vec()))
+            .collect::<Vec<_>>();
+
+        let (dir, backend, meta) = create_external_sst_file_with_write_fn(|writer| {
+            for (k, v) in data {
+                writer.put(&k, &v)?;
+            }
+            Ok(())
+        })?;
+
+        Ok((dir, backend, meta))
+    }
+
+    // fn create_tidb_v2_sample_external_sst_file(
+    //     data: &[(&[u8], &[u8])],
+    //     keyspace_id: &[u8],
+    //     ts: u64,
+    // ) -> Result<(tempfile::TempDir, StorageBackend, SstMeta)> {
+    //     let data = data
+    //         .into_iter()
+    //         .map(|(k, v)| {
+    //             let mut key = vec![b'x'];
+    //             key.extend_from_slice(keyspace_id);
+    //             key.extend_from_slice(k);
+    //             (get_encoded_key(&key, ts), v.to_vec())
+    //         })
+    //         .collect::<Vec<_>>();
+    //
+    //     let (dir, backend, meta) = create_external_sst_file_with_write_fn(|writer| {
+    //         for (k, v) in data {
+    //             writer.put(&k, &v)?;
+    //         }
+    //         Ok(())
+    //     })?;
+    //
+    //     Ok((dir, backend, meta))
+    // }
+
+    fn get_encoded_user_key(key: &[u8], ts: u64) -> Vec<u8> {
+        txn_types::Key::from_raw(key)
+            .append_ts(TimeStamp::new(ts))
+            .into_encoded()
+    }
+
     fn get_encoded_key(key: &[u8], ts: u64) -> Vec<u8> {
         keys::data_key(
             txn_types::Key::from_raw(key)
@@ -1201,6 +1270,7 @@ mod tests {
 
         let range = importer
             .download::<TestEngine>(
+                DownloadRequestType::Legacy,
                 &meta,
                 &backend,
                 "sample.sst",
@@ -1260,6 +1330,7 @@ mod tests {
 
         let range = importer
             .download::<TestEngine>(
+                DownloadRequestType::Legacy,
                 &meta,
                 &backend,
                 "sample.sst",
@@ -1309,6 +1380,7 @@ mod tests {
 
         let range = importer
             .download::<TestEngine>(
+                DownloadRequestType::Legacy,
                 &meta,
                 &backend,
                 "sample.sst",
@@ -1357,6 +1429,7 @@ mod tests {
 
         let _ = importer
             .download::<TestEngine>(
+                DownloadRequestType::Legacy,
                 &meta,
                 &backend,
                 "sample_default.sst",
@@ -1401,6 +1474,7 @@ mod tests {
 
         let _ = importer
             .download::<TestEngine>(
+                DownloadRequestType::Legacy,
                 &meta,
                 &backend,
                 "sample_write.sst",
@@ -1464,6 +1538,7 @@ mod tests {
 
             let range = importer
                 .download::<TestEngine>(
+                    DownloadRequestType::Legacy,
                     &meta,
                     &backend,
                     "sample.sst",
@@ -1539,6 +1614,7 @@ mod tests {
 
         let range = importer
             .download::<TestEngine>(
+                DownloadRequestType::Legacy,
                 &meta,
                 &backend,
                 "sample.sst",
@@ -1584,6 +1660,7 @@ mod tests {
 
         let range = importer
             .download::<TestEngine>(
+                DownloadRequestType::Legacy,
                 &meta,
                 &backend,
                 "sample.sst",
@@ -1629,6 +1706,7 @@ mod tests {
         let backend = external_storage_export::make_local_backend(ext_sst_dir.path());
 
         let result = importer.download::<TestEngine>(
+            DownloadRequestType::Legacy,
             &meta,
             &backend,
             "sample.sst",
@@ -1655,6 +1733,7 @@ mod tests {
         meta.mut_range().set_end(vec![b'y']);
 
         let result = importer.download::<TestEngine>(
+            DownloadRequestType::Legacy,
             &meta,
             &backend,
             "sample.sst",
@@ -1679,6 +1758,7 @@ mod tests {
         let db = create_sst_test_engine().unwrap();
 
         let result = importer.download::<TestEngine>(
+            DownloadRequestType::Legacy,
             &meta,
             &backend,
             "sample.sst",
@@ -1717,6 +1797,7 @@ mod tests {
 
         let range = importer
             .download::<TestEngine>(
+                DownloadRequestType::Legacy,
                 &meta,
                 &backend,
                 "sample.sst",
@@ -1776,6 +1857,7 @@ mod tests {
 
         let range = importer
             .download::<TestEngine>(
+                DownloadRequestType::Legacy,
                 &meta,
                 &backend,
                 "sample.sst",
@@ -1831,6 +1913,7 @@ mod tests {
 
         let range = importer
             .download::<TestEngine>(
+                DownloadRequestType::Legacy,
                 &meta,
                 &backend,
                 "sample.sst",
@@ -1879,6 +1962,7 @@ mod tests {
 
         importer
             .download::<TestEngine>(
+                DownloadRequestType::Legacy,
                 &meta,
                 &backend,
                 "sample.sst",
@@ -1948,5 +2032,139 @@ mod tests {
             };
             assert_eq!(sst_reader.compression_name(), expected_compression_name);
         }
+    }
+
+    fn test_download_sst_in_keyspace_mode_impl(
+        data: &[(&[u8], &[u8])],
+        old_prefix: &[u8],
+        new_prefix: &[u8],
+        old_ts: u64,
+        new_ts: u64,
+    ) {
+        let (_ext_sst_dir, backend, meta) =
+            create_tidb_sample_external_sst_file(data, old_ts).unwrap();
+
+        // Create an importer in keyspace mode
+        let importer_dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let importer = SstImporter::new(&cfg, &importer_dir, None, ApiVersion::V2).unwrap();
+
+        let db = create_sst_test_engine().unwrap();
+
+        // Download and rewrite the SST file with a new keyspace id and a new table/index id.
+        let range = importer
+            .download::<TestEngine>(
+                DownloadRequestType::Keyspace,
+                &meta,
+                &backend,
+                "sample.sst",
+                &new_rewrite_rule(old_prefix, new_prefix, new_ts),
+                None,
+                Limiter::new(f64::INFINITY),
+                db,
+            )
+            .unwrap()
+            .unwrap();
+
+        let expected_start = get_encoded_user_key(
+            &rewrite_prefix(old_prefix, new_prefix, data[0].0).unwrap(),
+            new_ts,
+        );
+
+        assert_eq!(expected_start, range.get_start());
+
+        let expected_end = get_encoded_user_key(
+            &rewrite_prefix(old_prefix, new_prefix, data[data.len() - 1].0).unwrap(),
+            new_ts,
+        );
+
+        assert_eq!(expected_end, range.get_end());
+
+        // verifies that the file is saved to the correct place.
+        let sst_file_path = importer.dir.join(&meta).unwrap().save;
+        let sst_file_metadata = sst_file_path.metadata().unwrap();
+        assert!(sst_file_metadata.is_file());
+
+        // verifies the SST content is correct.
+        let sst_reader = new_sst_reader(sst_file_path.to_str().unwrap(), None);
+        sst_reader.verify_checksum().unwrap();
+        let mut iter = sst_reader.iter();
+        iter.seek(SeekKey::Start).unwrap();
+        assert_eq!(
+            collect(iter),
+            data.iter()
+                .map(|(k, v)| {
+                    let k = rewrite_prefix(old_prefix, new_prefix, k).unwrap();
+                    (get_encoded_key(&k, new_ts), v.to_vec())
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_download_sst_in_keyspace_mode() {
+        // Download v1 data and rewrite them to v2
+        test_download_sst_in_keyspace_mode_impl(
+            &[
+                (b"t123_r01".as_slice(), b"abc".as_slice()),
+                (b"t123_r04".as_slice(), b"xyz".as_slice()),
+                (b"t123_r07".as_slice(), b"pqrst".as_slice()),
+                (b"t123_r10".as_slice(), b"12345".as_slice()),
+                (b"t123_r13".as_slice(), b"www".as_slice()),
+                (b"t123_r16".as_slice(), b"xyz".as_slice()),
+            ],
+            b"t123_r",
+            b"x123t321_r",
+            37,
+            61,
+        );
+
+        // Download v2 data and rewrite them to v2
+        test_download_sst_in_keyspace_mode_impl(
+            &[
+                (b"x123t123_r01".as_slice(), b"abc".as_slice()),
+                (b"x123t123_r04".as_slice(), b"xyz".as_slice()),
+                (b"x123t123_r07".as_slice(), b"pqrst".as_slice()),
+                (b"x123t123_r10".as_slice(), b"12345".as_slice()),
+                (b"x123t123_r13".as_slice(), b"www".as_slice()),
+                (b"x123t123_r16".as_slice(), b"xyz".as_slice()),
+            ],
+            b"x123t123_r",
+            b"x321t321_r",
+            23333,
+            66666,
+        );
+
+        // Download v2 data and rewrite them to v1
+        test_download_sst_in_keyspace_mode_impl(
+            &[
+                (b"x123t123_r01".as_slice(), b"abc".as_slice()),
+                (b"x123t123_r04".as_slice(), b"xyz".as_slice()),
+                (b"x123t123_r07".as_slice(), b"pqrst".as_slice()),
+                (b"x123t123_r10".as_slice(), b"12345".as_slice()),
+                (b"x123t123_r13".as_slice(), b"www".as_slice()),
+                (b"x123t123_r16".as_slice(), b"xyz".as_slice()),
+            ],
+            b"x123t123_r",
+            b"t321_r",
+            12306,
+            12345,
+        );
+
+        // Download v1 data and rewrite them to v1
+        test_download_sst_in_keyspace_mode_impl(
+            &[
+                (b"t123_r01".as_slice(), b"abc".as_slice()),
+                (b"t123_r04".as_slice(), b"xyz".as_slice()),
+                (b"t123_r07".as_slice(), b"pqrst".as_slice()),
+                (b"t123_r10".as_slice(), b"12345".as_slice()),
+                (b"t123_r13".as_slice(), b"www".as_slice()),
+                (b"t123_r16".as_slice(), b"xyz".as_slice()),
+            ],
+            b"t123_r",
+            b"t321_r",
+            110,
+            911,
+        );
     }
 }
