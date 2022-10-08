@@ -2,17 +2,12 @@
 
 use crate::engine_store_ffi;
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{Buf, Bytes};
 use collections::HashMap;
 use kvengine::dfs::{DFS, TENANT};
-use kvengine::table::sstable::{InMemFile, LocalFile};
-use kvengine::{is_move_down, new_filename, new_tmp_filename, table, ChangeSet};
+use kvengine::table::sstable::InMemFile;
+use kvengine::{table, ChangeSet};
 use kvproto::metapb;
-use parking_lot::Mutex;
 use protobuf::Message;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use tikv_util::codec::bytes::BytesEncoder;
 use tikv_util::codec::number::NumberEncoder;
@@ -165,8 +160,13 @@ impl CloudSstReader {
             let short_value = self.iter.value().get_value().to_vec();
             let mut user_meta = UserMeta::from_slice(self.iter.value().user_meta());
             self.key_buf.encode_u64_desc(user_meta.commit_ts);
+            let write_type = if short_value.len() > 0 {
+                WriteType::Put
+            } else {
+                WriteType::Delete
+            };
             let write = txn_types::Write::new(
-                txn_types::WriteType::Put,
+                write_type,
                 user_meta.start_ts.into(),
                 Some(short_value),
             );
