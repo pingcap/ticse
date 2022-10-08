@@ -343,6 +343,9 @@ impl EngineCore {
     }
 
     fn remove_dfs_files(&self, shard: &Shard, del_files: HashMap<u64, bool>) {
+        if !shard.is_active() {
+            return;
+        }
         let fs = self.fs.clone();
         let opts = dfs::Options::new(shard.id, shard.ver);
         let runtime = fs.get_runtime();
@@ -350,7 +353,7 @@ impl EngineCore {
             if cover {
                 self.remove_local_file(id);
                 let fs_n = fs.clone();
-                runtime.spawn(async move { fs_n.remove(id, opts).await });
+                runtime.spawn(async move { fs_n.remove(dfs::TENANT, id, opts).await });
             }
         }
     }
