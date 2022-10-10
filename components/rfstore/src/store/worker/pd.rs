@@ -423,8 +423,8 @@ impl PdRunner {
 
         // If the api-version of region range is api v2,
         // it will collect region store size by keyspace id label.
-        let startkey = region.clone().start_key;
-        let endkey = region.clone().end_key;
+        let startkey = region.start_key.clone();
+        let endkey = region.end_key.clone();
 
         let start_key_mode = ApiV2::parse_key_mode(startkey.as_slice());
         let end_key_mode = ApiV2::parse_key_mode(endkey.as_slice());
@@ -436,7 +436,7 @@ impl PdRunner {
             let keyspace_id_str = keyspace_id_string.as_str();
 
             REGION_STORE_ENGINE_SIZE_GAUGE_VEC
-                .with_label_values(&["kv", keyspace_id_str])
+                .with_label_values(&[keyspace_id_str])
                 .inc_by(region_stat.approximate_size as u64);
         }
 
