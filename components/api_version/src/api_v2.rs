@@ -319,6 +319,7 @@ mod tests {
     use txn_types::{Key, TimeStamp};
 
     use crate::{ApiV2, KvFormat, RawValue};
+    use crate::api_v2::TXN_KEY_PREFIX;
 
     #[test]
     fn test_key_decode_err() {
