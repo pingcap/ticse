@@ -459,9 +459,7 @@ pub(crate) fn find_mvcc_infos_by_key<S: Snapshot>(
         };
     }
     if let Some(reader) = reader.cloud_reader.as_mut() {
-        if reader.get_rollback(key, ts) {
-            writes.push((ts, Write::new_rollback(ts, true)));
-        }
+        writes.extend(reader.get_extras(key));
     }
     for (ts, v) in reader.scan_values_in_default(key)? {
         values.push((ts, v));
