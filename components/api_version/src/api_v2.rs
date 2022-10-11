@@ -1,9 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use bytes::Buf;
 use codec::byte::MemComparableByteCodec;
 use engine_traits::Result;
 use tikv_util::codec::{
-    bytes,
+    bytes as codecBytes,
     number::{self, NumberEncoder},
     Error,
 };
@@ -262,9 +263,7 @@ impl ApiV2 {
     }
 
     pub fn get_uint32_keyspace_id(keyspace_id: [u8; KEYSPACE_ID_LEN]) -> u32 {
-        let ksid = [0, keyspace_id[0], keyspace_id[1], keyspace_id[2]];
-        let num = unsafe { std::mem::transmute::<[u8; 4], u32>(ksid) }.to_be();
-        return num;
+        [0, keyspace_id[0], keyspace_id[1], keyspace_id[2]].as_slice().get_u32()
     }
 
     pub fn get_keyspace_id_str(key: &[u8]) -> String {
@@ -288,7 +287,7 @@ impl ApiV2 {
 // The validity is ensured by client & Storage interfaces.
 #[inline]
 fn is_valid_encoded_bytes(mut encoded_bytes: &[u8], with_ts: bool) -> bool {
-    bytes::decode_bytes(&mut encoded_bytes, false).is_ok()
+    codecBytes::decode_bytes(&mut encoded_bytes, false).is_ok()
         && encoded_bytes.len() == number::U64_SIZE * (with_ts as usize)
 }
 

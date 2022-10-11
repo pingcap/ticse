@@ -81,6 +81,7 @@ name = "api_version"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "bytes",
  "codec",
  "engine_traits",
  "kvproto",
