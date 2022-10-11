@@ -262,7 +262,7 @@ impl ApiV2 {
         [key[1], key[2], key[3]]
     }
 
-    pub fn get_uint32_keyspace_id(keyspace_id: [u8; KEYSPACE_ID_LEN]) -> u32 {
+    pub fn get_u32_keyspace_id(keyspace_id: [u8; KEYSPACE_ID_LEN]) -> u32 {
         [0, keyspace_id[0], keyspace_id[1], keyspace_id[2]].as_slice().get_u32()
     }
 
@@ -272,7 +272,7 @@ impl ApiV2 {
         // let mut keyspace_id_string = String::new();
         if key_mode == KeyMode::Raw || key_mode == KeyMode::Txn {
             let keyspace_id = ApiV2::get_keyspace_id(key);
-            let keyspace_id_u32 = ApiV2::get_uint32_keyspace_id(keyspace_id);
+            let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
             let keyspace_id_string = keyspace_id_u32.to_string();
             return keyspace_id_string;
         }
