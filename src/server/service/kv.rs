@@ -1169,6 +1169,19 @@ impl<T: RaftStoreRouter<E::Local> + 'static, E: Engine, L: LockManager, F: KvFor
         .map(|_| ());
         ctx.spawn(task);
     }
+
+    fn is_alive(&mut self, _: RpcContext<'_>, _: IsAliveRequest, _: UnarySink<IsAliveResponse>) {
+        unimplemented!()
+    }
+
+    fn compact(
+        &mut self,
+        _: RpcContext<'_>,
+        _: kvproto::kvrpcpb::CompactRequest,
+        _: UnarySink<kvproto::kvrpcpb::CompactResponse>,
+    ) {
+        unimplemented!()
+    }
 }
 
 fn response_batch_commands_request<F, T>(

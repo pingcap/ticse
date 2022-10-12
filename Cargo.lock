@@ -81,6 +81,7 @@ name = "api_version"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "bytes",
  "codec",
  "engine_traits",
  "kvproto",
@@ -627,9 +628,9 @@ checksum = "cfa8873f51c92e232f9bac4065cddef41b714152812bfc5f7672ba16d6ef8cd9"
 
 [[package]]
 name = "bstr"
-version = "0.2.8"
+version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d6c2c5b58ab920a4f5aeaaca34b4488074e8cc7596af94e6f8c6ff247c60245"
+checksum = "ba3569f383e8f1598449f1a423e72e99569137b47740b1da11ef19af3d5c3223"
 dependencies = [
  "lazy_static",
  "memchr",
@@ -2674,7 +2675,7 @@ dependencies = [
  "lazy_static",
  "log",
  "num-format",
- "quick-xml",
+ "quick-xml 0.22.0",
  "rgb",
  "str_stack",
 ]
@@ -2812,6 +2813,7 @@ dependencies = [
  "async-trait",
  "aws",
  "bincode",
+ "bstr",
  "byteorder",
  "bytes",
  "crc32c",
@@ -2837,6 +2839,7 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "protobuf",
+ "quick-xml 0.23.1",
  "rand 0.8.3",
  "rocksdb",
  "rusoto_core",
@@ -2871,7 +2874,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/iosmanthus/kvproto.git?branch=tidb-br-for-api-v2#404dcc99af278bda442d4d2ddeacf1e003b8b3a3"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-6.2-dev-tier#7a91ab2a4c7ebe060d529eb8a996d6f171c545fd"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
@@ -3168,9 +3171,9 @@ checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
 
 [[package]]
 name = "memchr"
-version = "2.4.1"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "308cc39be01b73d0d18f82a0e7b2a3df85245f84af96fdddc5d202d27e47b86a"
+checksum = "2dffe52ecf27772e601905b7522cb4ef790d2cc203488bbd0e2fe85fcb74566d"
 dependencies = [
  "libc 0.2.125",
 ]
@@ -4391,6 +4394,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11bafc859c6815fbaffbbbf4229ecb767ac913fecb27f9ad4343662e9ef099ea"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4927,6 +4940,7 @@ dependencies = [
 name = "rfstore"
 version = "0.0.1"
 dependencies = [
+ "api_version",
  "bitflags",
  "byteorder",
  "bytes",
@@ -6607,6 +6621,7 @@ dependencies = [
 name = "tikv-compactor"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "clap 2.33.0",
  "file_system",
  "hyper",
@@ -6617,6 +6632,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "tikv_util",
  "tokio",
  "toml",
 ]
