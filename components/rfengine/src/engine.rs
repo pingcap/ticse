@@ -993,32 +993,17 @@ mod tests {
         // Test `iterate_region_states`
         for desc in [false, true] {
             let mut expect_index = if desc { 10 } else { 1 };
-            assert!(
-                engine
-                    .iterate_peer_states(1, desc, |k, v| {
-                        assert_eq!(k, &[STATE_PREFIX, expect_index]);
-                        assert_eq!(v, &[expect_index]);
-                        if desc {
-                            expect_index -= 1;
-                        } else {
-                            expect_index += 1;
-                        }
-                        Ok(())
-                    })
-                    .is_ok()
-            );
+            engine.iterate_peer_states(1, desc, |k, v| {
+                assert_eq!(k, &[STATE_PREFIX, expect_index]);
+                assert_eq!(v, &[expect_index]);
+                if desc {
+                    expect_index -= 1;
+                } else {
+                    expect_index += 1;
+                }
+            });
             assert_eq!(expect_index, if desc { 0 } else { 11 });
         }
-        // Test `iterate_region_states` breaks.
-        let mut count = 0;
-        assert!(matches!(
-            engine.iterate_peer_states(1, false, |_, _| {
-                count += 1;
-                Err(Error::EOF)
-            }),
-            Err(Error::EOF)
-        ));
-        assert_eq!(count, 1);
 
         // Test `iterate_all_states`
         for desc in [false, true] {
