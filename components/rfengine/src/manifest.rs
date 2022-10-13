@@ -137,6 +137,7 @@ impl Manifest {
         if self.epoch_id - self.first_epoch > REWRITE_DIFF {
             info!("{}: rewrite manifest epoch: {}", engine_id, self.epoch_id);
             self.rewrite()?;
+            self.first_epoch = self.epoch_id;
         } else {
             info!("{}: append manifest epoch: {}", engine_id, self.epoch_id);
             self.persist_change_set(cs)?;

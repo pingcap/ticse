@@ -278,7 +278,6 @@ impl WalWriter {
         batch_header.put_u32_le(batch_payload.len() as u32);
         self.buf.pad_to_align();
         let aligned_len = self.buf.len();
-        // if aligned_len + self.file_off as usize != self.wal_size {
         // An empty batch header is added after each new batch to differentiate the old record.
         write_eof(&mut self.buf);
 
