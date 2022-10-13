@@ -190,21 +190,15 @@ impl kvengine::MetaIterator for RecoverHandler {
     where
         F: FnMut(ChangeSet),
     {
-        let mut err_msg = None;
-        self.rf_engine
-            .iterate_all_states(false, |_peer_id, _region_id, key, val| {
-                if key[0] == KV_ENGINE_META_KEY[0] {
-                    let mut cs = kvenginepb::ChangeSet::new();
-                    if let Err(e) = cs.merge_from_bytes(val) {
-                        err_msg = Some(e.to_string());
-                        return false;
-                    }
-                    f(cs);
+        let region_to_peers = self.rf_engine.get_region_peer_map();
+        for (_, peer_id) in region_to_peers {
+            if let Some(val) = self.rf_engine.get_state(peer_id, KV_ENGINE_META_KEY) {
+                let mut cs = kvenginepb::ChangeSet::new();
+                if let Err(e) = cs.merge_from_bytes(&val) {
+                    return Err(kvengine::Error::ErrOpen(e.to_string()));
                 }
-                true
-            });
-        if let Some(err) = err_msg {
-            return Err(kvengine::Error::ErrOpen(err));
+                f(cs);
+            }
         }
         Ok(())
     }
