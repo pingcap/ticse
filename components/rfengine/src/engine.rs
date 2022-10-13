@@ -235,27 +235,26 @@ impl RfEngine {
 
     /// Iterates states of the region in order or in desc order if `desc` is true until `f` returns
     /// error.
-    pub fn iterate_peer_states<F>(&self, peer_id: u64, desc: bool, mut f: F) -> Result<()>
+    pub fn iterate_peer_states<F>(&self, peer_id: u64, desc: bool, mut f: F)
     where
-        F: FnMut(&[u8], &[u8]) -> Result<()>,
+        F: FnMut(&[u8], &[u8]),
     {
         let peer_data = self.peers.get(&peer_id);
         let peer_data = match &peer_data {
             Some(data) => data.read().unwrap(),
-            None => return Ok(()),
+            None => return,
         };
 
         let states = &peer_data.meta.states;
         if desc {
             for (k, v) in states.iter().rev() {
-                f(k.chunk(), v.chunk())?;
+                f(k.chunk(), v.chunk());
             }
         } else {
             for (k, v) in states.iter() {
-                f(k.chunk(), v.chunk())?;
+                f(k.chunk(), v.chunk());
             }
         }
-        Ok(())
     }
 
     /// Iterates stats of all regions in order or in desc order if `desc` is true and breaks one
@@ -414,6 +413,11 @@ impl RfEngine {
         for peer_ref in self.peers.iter() {
             let peer_id = *peer_ref.key();
             let peer_data = peer_ref.read().unwrap();
+            if let Some(&existing_peer_id) = region_to_peer.get(&peer_data.region_id) {
+                if existing_peer_id > peer_id {
+                    continue;
+                }
+            }
             if peer_data.truncated_idx != TRUNCATE_ALL_INDEX {
                 region_to_peer.insert(peer_data.region_id, peer_id);
             }

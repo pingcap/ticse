@@ -72,12 +72,9 @@ impl RecoverHandler {
 
     fn get_state_keys(&self, peer_id: u64) -> Vec<Vec<u8>> {
         let mut state_keys = vec![];
-        let _ =
-            self.rf_engine
-                .iterate_peer_states(peer_id, false, |k, _| -> rfengine::Result<()> {
-                    state_keys.push(k.to_vec());
-                    Ok(())
-                });
+        self.rf_engine.iterate_peer_states(peer_id, false, |k, _| {
+            state_keys.push(k.to_vec());
+        });
         state_keys
     }
 
