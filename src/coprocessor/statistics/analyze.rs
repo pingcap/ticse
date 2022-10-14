@@ -145,7 +145,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             ANALYZE_VERSION_V1
         };
         while let Some(row) = scanner.next()? {
-            let mut key = row.key();
+            let key = row.key();
             row_count += 1;
             if row_count >= BATCH_MAX_SIZE {
                 if time_slice_start.saturating_elapsed() > MAX_TIME_SLICE {
@@ -154,7 +154,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 }
                 row_count = 0;
             }
-
+            let mut key = &key[..];
             if is_common_handle {
                 table::check_record_key(key)?;
                 key = &key[table::PREFIX_LEN..];

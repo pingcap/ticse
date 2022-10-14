@@ -139,7 +139,7 @@ impl<E: Engine> Endpoint<E> {
         Ok(())
     }
 
-    fn dispatch_api_version(
+    fn parse_request_and_check_memory_locks(
         &self,
         req: coppb::Request,
         peer: Option<String>,
@@ -147,7 +147,7 @@ impl<E: Engine> Endpoint<E> {
     ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext)> {
         let api_version = req.get_context().get_api_version();
         dispatch_api_version!(api_version, {
-            self.parse_request_and_check_memory_locks::<API>(req, peer, is_streaming)
+            self.parse_request_and_check_memory_locks_impl::<API>(req, peer, is_streaming)
         })
     }
 
@@ -155,7 +155,7 @@ impl<E: Engine> Endpoint<E> {
     /// `ReqContext`. Returns `Err` if fails.
     ///
     /// It also checks if there are locks in memory blocking this read request.
-    fn parse_request_and_check_memory_locks<F: KvFormat>(
+    fn parse_request_and_check_memory_locks_impl<F: KvFormat>(
         &self,
         mut req: coppb::Request,
         peer: Option<String>,
@@ -482,7 +482,7 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
     ) -> impl Future<Output = MemoryTraceGuard<coppb::Response>> {
         let result_of_future = self
-            .dispatch_api_version(req, peer, false)
+            .parse_request_and_check_memory_locks(req, peer, false)
             .map(|(handler_builder, req_ctx)| self.handle_unary_request(req_ctx, handler_builder));
 
         async move {
@@ -618,7 +618,7 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
         let result_of_stream =
-            self.dispatch_api_version(req, peer, true)
+            self.parse_request_and_check_memory_locks(req, peer, true)
                 .and_then(|(handler_builder, req_ctx)| {
                     self.handle_stream_request(req_ctx, handler_builder)
                 }); // Result<Stream<Resp, Error>, Error>

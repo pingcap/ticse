@@ -34,10 +34,8 @@ pub struct RangesScanner<T, F> {
 pub struct RangesScannerOptions<T> {
     pub storage: T,
     pub ranges: Vec<Range>,
-    pub scan_backward_in_range: bool,
-    // TODO: This can be const generics
-    pub is_key_only: bool,
-    // TODO: This can be const generics
+    pub scan_backward_in_range: bool, // TODO: This can be const generics
+    pub is_key_only: bool,            // TODO: This can be const generics
     pub is_scanned_range_aware: bool, // TODO: This can be const generics
 }
 
