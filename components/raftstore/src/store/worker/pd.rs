@@ -1286,7 +1286,7 @@ where
             .with_label_values(&["capacity","",""])
             .set(capacity as i64);
         STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["capacity","",""])
+            .with_label_values(&["available","",""])
             .set(available as i64);
 
         let slow_score = self.slow_score.get();
