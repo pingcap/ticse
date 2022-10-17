@@ -3,7 +3,7 @@
 use crate::engine_store_ffi;
 use byteorder::{ByteOrder, LittleEndian};
 use collections::HashMap;
-use kvengine::dfs::{DFS, TENANT};
+use kvengine::dfs::DFS;
 use kvengine::table::sstable::InMemFile;
 use kvengine::{table, ChangeSet};
 use kvproto::metapb;
@@ -74,7 +74,7 @@ impl CloudHelper {
             let fs = self.dfs.clone();
             let tx = result_tx.clone();
             runtime.spawn(async move {
-                let res = fs.read_file(TENANT, id, opts).await;
+                let res = fs.read_file(id, opts).await;
                 tx.send(res.map(|data| (id, is_l0, data))).unwrap();
             });
             msg_count += 1;
