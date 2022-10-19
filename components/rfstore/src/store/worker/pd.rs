@@ -585,6 +585,9 @@ impl PdRunner {
         STORE_SIZE_GAUGE_VEC
             .with_label_values(&["available","",""])
             .set(available as i64);
+        STORE_SIZE_GAUGE_VEC
+            .with_label_values(&["all_used","",""])
+            .set(used_size as i64);
 
         let kv_all_shard_stats = store_info.kv_engine.get_all_shard_stats();
         let kv_engine_stats = kvengine::Engine::get_engine_stats(kv_all_shard_stats);
