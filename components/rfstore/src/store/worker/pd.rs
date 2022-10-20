@@ -26,7 +26,7 @@ use kvproto::{
     raft_serverpb::RaftMessage,
     replication_modepb::RegionReplicationStatus,
 };
-use pd_client::{metrics::*, PdClient, RegionStat};
+use pd_client::{metrics::*, BucketStat, PdClient, RegionStat};
 use prometheus::local::LocalHistogram;
 use raft::eraftpb::ConfChangeType;
 use raftstore::store::{util, util::ConfChangeKind, QueryStats, ReadStats, TxnExt, WriteStats};
@@ -124,6 +124,7 @@ pub enum PdTask {
         txn_ext: Arc<TxnExt>,
     },
     UpdateSafeTS,
+    ReportBuckets(BucketStat),
 }
 
 #[derive(Default, Clone)]
@@ -257,6 +258,9 @@ impl Display for PdTask {
                 region_id
             ),
             PdTask::UpdateSafeTS => write!(f, "update safe ts"),
+            PdTask::ReportBuckets(ref buckets) => {
+                write!(f, "report buckets: {:?}", buckets)
+            }
         }
     }
 }
@@ -945,6 +949,26 @@ impl PdRunner {
         };
         self.remote.spawn(f);
     }
+
+    fn handle_report_region_buckets(&mut self, region_buckets: BucketStat) {
+        let region_id = region_buckets.meta.region_id;
+        // TODO(youjiali1995): collect bucket statistics and report.
+        let resp = self
+            .pd_client
+            .report_region_buckets(&region_buckets, Duration::from_secs(10));
+        let f = async move {
+            if let Err(e) = resp.await {
+                debug!(
+                    "failed to send buckets";
+                    "region_id" => region_id,
+                    "version" => region_buckets.meta.version,
+                    "region_epoch" => ?region_buckets.meta.region_epoch,
+                    "err" => ?e
+                );
+            }
+        };
+        self.remote.spawn(f);
+    }
 }
 
 impl Runnable for PdRunner {
@@ -1083,6 +1107,9 @@ impl Runnable for PdRunner {
                 txn_ext,
             } => self.handle_update_max_timestamp(region_id, initial_status, txn_ext),
             PdTask::UpdateSafeTS => self.handle_update_safe_ts(),
+            PdTask::ReportBuckets(buckets) => {
+                self.handle_report_region_buckets(buckets);
+            }
         };
     }
 

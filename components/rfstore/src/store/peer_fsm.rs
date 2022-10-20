@@ -40,7 +40,7 @@ use crate::{
         CustomBuilder, Engines, MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady,
         RaftApplyState, RaftContext, SignificantMsg, SnapState, StoreMsg, Ticker,
         PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
-        PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
+        PEER_TICK_REPORT_REGION_BUCKETS, PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
     DiscardReason, Error, RaftStoreRouter, Result,
 };
@@ -269,6 +269,9 @@ impl<'a> PeerMsgHandler<'a> {
         if self.ticker.is_on_tick(PEER_TICK_CHECK_STALE_STATE) {
             self.on_check_peer_stale_state_tick();
         }
+        if self.ticker.is_on_tick(PEER_TICK_REPORT_REGION_BUCKETS) {
+            self.on_report_region_buckets_tick();
+        }
     }
 
     fn start(&mut self) {
@@ -278,6 +281,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_STALE_STATE);
+        self.ticker.schedule(PEER_TICK_REPORT_REGION_BUCKETS);
     }
 
     fn on_significant_msg(&mut self, msg: SignificantMsg) {
@@ -1357,6 +1361,26 @@ impl<'a> PeerMsgHandler<'a> {
                     )
                 }
             }
+        }
+    }
+
+    fn on_report_region_buckets_tick(&mut self) {
+        self.ticker.schedule(PEER_TICK_REPORT_REGION_BUCKETS);
+        if !self.fsm.peer.is_leader() || self.fsm.peer.buckets.is_none() {
+            return;
+        }
+
+        let region_id = self.region_id();
+        let peer_id = self.fsm.peer_id();
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule(PdTask::ReportBuckets(
+            self.fsm.peer.buckets.clone().unwrap(),
+        )) {
+            error!(
+                "failed to report region buckets";
+                "region_id" => region_id,
+                "peer_id" => peer_id,
+                "err" => ?e,
+            );
         }
     }
 }
