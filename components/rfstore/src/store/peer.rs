@@ -24,6 +24,7 @@ use kvproto::{
     raft_serverpb::{PeerState, RaftMessage, RegionLocalState},
     *,
 };
+use pd_client::BucketStat;
 use protobuf::Message;
 use raft::{
     self, Changer, LightReady, ProgressState, ProgressTracker, RawNode, Ready, SnapshotStatus,
@@ -446,6 +447,8 @@ pub(crate) struct Peer {
 
     /// lead_transferee if the peer is in a leadership transferring.
     pub lead_transferee: u64,
+
+    pub buckets: Option<BucketStat>,
 }
 
 impl Peer {
@@ -529,6 +532,7 @@ impl Peer {
             cmd_epoch_checker: Default::default(),
             need_campaign: false,
             lead_transferee: raft::INVALID_ID,
+            buckets: None,
         };
         // If this region has only one peer and I am the one, campaign directly.
         if region.get_peers().len() == 1 && region.get_peers()[0].get_store_id() == store_id {

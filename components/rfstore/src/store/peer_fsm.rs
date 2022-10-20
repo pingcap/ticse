@@ -20,6 +20,7 @@ use kvproto::{
     },
     raft_serverpb::RaftMessage,
 };
+use pd_client::{new_bucket_stats, BucketMeta, BucketStat};
 use raft::{self, eraftpb::MessageType, Storage};
 use raft_proto::eraftpb;
 use raftstore::store::util;
@@ -806,18 +807,39 @@ impl<'a> PeerMsgHandler<'a> {
             raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM.observe(estimated_size as f64);
             raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
                 .observe(estimated_entries as f64);
-            if estimated_size < region_max_size && estimated_entries < region_max_entries {
-                return;
+            if estimated_size >= region_max_size || estimated_entries >= region_max_entries {
+                if let Some(k) = shard.get_suggest_split_key() {
+                    info!(
+                        "region {} split, estimated size {}, estimated entries {}, max_size {}",
+                        self.peer.tag(),
+                        estimated_size,
+                        estimated_entries,
+                        region_max_size,
+                    );
+                    self.schedule_ask_split(vec![Key::from_raw(k.chunk()).into_encoded()]);
+                }
             }
-            if let Some(k) = shard.get_suggest_split_key() {
-                info!(
-                    "region {} split, estimated size {}, estimated entries {}, max_size {}",
-                    self.peer.tag(),
-                    estimated_size,
-                    estimated_entries,
-                    region_max_size,
+            if self.ctx.cfg.enable_region_bucket && self.peer.buckets.is_none() {
+                // TODO(youjiali1995): refresh buckets according to statistics.
+                let expected_bucket_count =
+                    (estimated_size / self.ctx.cfg.region_bucket_size.0).max(1) as usize;
+                let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
+                if let Some(keys) = shard.get_evenly_split_keys(expected_bucket_count) {
+                    bucket_keys.extend(
+                        keys.into_iter()
+                            .map(|k| Key::from_raw(k.chunk()).into_encoded()),
+                    );
+                }
+                bucket_keys.push(self.region().get_end_key().to_vec());
+                let mut bucket_meta = BucketMeta::new(
+                    self.region(),
+                    bucket_keys,
+                    self.ctx.cfg.region_bucket_size.0,
                 );
-                self.schedule_ask_split(vec![Key::from_raw(k.chunk()).as_encoded().to_vec()]);
+                bucket_meta.incr_version(self.peer.term());
+                let stats = new_bucket_stats(&bucket_meta);
+                let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
+                self.peer.buckets = Some(bucket_stat);
             }
         }
     }
@@ -843,7 +865,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut keys = vec![];
         while iter.valid() {
             if i > 0 && i % split_keys == 0 {
-                keys.push(Key::from_raw(iter.key()).as_encoded().to_vec());
+                keys.push(Key::from_raw(iter.key()).into_encoded());
             }
             i += 1;
             iter.next();
