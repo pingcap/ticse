@@ -784,8 +784,10 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_split_region_check_tick(&mut self) {
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
-            self.peer.peer_stat.approximate_size = shard.get_estimated_size();
-            self.peer.peer_stat.approximate_keys = shard.get_estimated_entries();
+            let estimated_size = shard.get_estimated_size();
+            let estimated_entries = shard.get_estimated_entries();
+            self.peer.peer_stat.approximate_size = estimated_size;
+            self.peer.peer_stat.approximate_keys = estimated_entries;
             if !self.fsm.peer.is_leader() {
                 return;
             }
@@ -806,8 +808,6 @@ impl<'a> PeerMsgHandler<'a> {
             }
             let region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
             let region_max_entries = region_max_size / 100;
-            let estimated_size = shard.get_estimated_size();
-            let estimated_entries = shard.get_estimated_entries();
             raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM.observe(estimated_size as f64);
             raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
                 .observe(estimated_entries as f64);
@@ -822,28 +822,36 @@ impl<'a> PeerMsgHandler<'a> {
                     );
                     self.schedule_ask_split(vec![Key::from_raw(k.chunk()).into_encoded()]);
                 }
+                return;
             }
-            if self.ctx.cfg.enable_region_bucket && self.peer.buckets.is_none() {
-                // TODO(youjiali1995): refresh buckets according to statistics.
-                let expected_bucket_count =
-                    (estimated_size / self.ctx.cfg.region_bucket_size.0).max(1) as usize;
+            if self.ctx.cfg.enable_region_bucket {
+                let bucket_size = self.ctx.cfg.region_bucket_size.0;
+                let size_diff = estimated_size.abs_diff(self.peer.last_bucket_split_region_size);
+                if size_diff < bucket_size {
+                    return;
+                }
+                let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
                 let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
-                if let Some(keys) = shard.get_evenly_split_keys(expected_bucket_count) {
+                if let Some(keys) = shard.get_evenly_split_keys(expected_bucket_count as usize) {
                     bucket_keys.extend(
                         keys.into_iter()
                             .map(|k| Key::from_raw(k.chunk()).into_encoded()),
                     );
                 }
                 bucket_keys.push(self.region().get_end_key().to_vec());
-                let mut bucket_meta = BucketMeta::new(
-                    self.region(),
-                    bucket_keys,
-                    self.ctx.cfg.region_bucket_size.0,
-                );
+                let prev_version = self
+                    .peer
+                    .buckets
+                    .as_ref()
+                    .map(|b| b.meta.version)
+                    .unwrap_or_default();
+                let mut bucket_meta = BucketMeta::new(self.region(), bucket_keys, bucket_size);
+                bucket_meta.version = prev_version;
                 bucket_meta.incr_version(self.peer.term());
                 let stats = new_bucket_stats(&bucket_meta);
                 let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
                 self.peer.buckets = Some(bucket_stat);
+                self.peer.last_bucket_split_region_size = estimated_size;
             }
         }
     }

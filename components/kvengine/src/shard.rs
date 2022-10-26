@@ -199,7 +199,7 @@ impl Shard {
     }
 
     pub fn get_evenly_split_keys(&self, count: usize) -> Option<Vec<Bytes>> {
-        if count == 1 {
+        if count <= 1 {
             return None;
         }
         let data = self.get_data();
@@ -218,7 +218,10 @@ impl Shard {
                 .iter()
                 .step_by(step)
                 .skip(1)
-                .map(|tbl| Bytes::copy_from_slice(tbl.smallest()))
+                .filter_map(|tbl| {
+                    (self.overlap_key(tbl.smallest()))
+                        .then(|| Bytes::copy_from_slice(tbl.smallest()))
+                })
                 .collect(),
         )
     }

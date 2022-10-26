@@ -448,6 +448,10 @@ pub(crate) struct Peer {
     /// lead_transferee if the peer is in a leadership transferring.
     pub lead_transferee: u64,
 
+    /// Record the region size at the time of last buckets splitting. If the diff between current
+    /// region size and this exceeds a threshold, buckets will be refreshed.
+    pub(crate) last_bucket_split_region_size: u64,
+
     pub buckets: Option<BucketStat>,
 }
 
@@ -532,6 +536,7 @@ impl Peer {
             cmd_epoch_checker: Default::default(),
             need_campaign: false,
             lead_transferee: raft::INVALID_ID,
+            last_bucket_split_region_size: 0,
             buckets: None,
         };
         // If this region has only one peer and I am the one, campaign directly.
@@ -1059,6 +1064,11 @@ impl Peer {
         }
     }
 
+    pub(crate) fn reset_buckets(&mut self) {
+        self.buckets = None;
+        self.last_bucket_split_region_size = 0;
+    }
+
     fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
         // Update leader lease when the Raft state changes.
         if let Some(ss) = ready.ss() {
@@ -1117,6 +1127,7 @@ impl Peer {
                 .snapshot_not_ready_peers
                 .borrow_mut()
                 .clear();
+            self.reset_buckets();
         }
         self.lead_transferee = self.raft_group.raft.lead_transferee.unwrap_or_default();
     }
