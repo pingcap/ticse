@@ -41,6 +41,7 @@ pub enum ReadProgress {
     Term(u64),
     AppliedIndexTerm(u64),
     LeaderLease(RemoteLease),
+    RegionBuckets(Arc<BucketMeta>),
 }
 
 impl ReadProgress {
@@ -58,6 +59,10 @@ impl ReadProgress {
 
     pub fn leader_lease(lease: RemoteLease) -> ReadProgress {
         ReadProgress::LeaderLease(lease)
+    }
+
+    pub fn region_buckets(bucket_meta: Arc<BucketMeta>) -> ReadProgress {
+        ReadProgress::RegionBuckets(bucket_meta)
     }
 }
 
@@ -207,6 +212,9 @@ impl ReadDelegate {
             }
             ReadProgress::LeaderLease(leader_lease) => {
                 self.leader_lease = Some(leader_lease);
+            }
+            ReadProgress::RegionBuckets(bucket_meta) => {
+                self.bucket_meta = Some(bucket_meta);
             }
         }
     }

@@ -38,7 +38,7 @@ use crate::{
         peer::{Peer, StaleState},
         util as _util, write_engine_meta, ApplyMetrics, ApplyMsg, CasualMessage, Config,
         CustomBuilder, Engines, MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady,
-        RaftApplyState, RaftContext, SignificantMsg, SnapState, StoreMsg, Ticker,
+        RaftApplyState, RaftContext, ReadProgress, SignificantMsg, SnapState, StoreMsg, Ticker,
         PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
         PEER_TICK_REPORT_REGION_BUCKETS, PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
@@ -852,6 +852,11 @@ impl<'a> PeerMsgHandler<'a> {
                 let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
                 self.peer.buckets = Some(bucket_stat);
                 self.peer.last_bucket_split_region_size = estimated_size;
+                if let Some(mut reader) = self.ctx.global.readers.get_mut(&self.region_id()) {
+                    reader.update(ReadProgress::RegionBuckets(
+                        self.peer.buckets.as_ref().unwrap().meta.clone(),
+                    ));
+                }
             }
         }
     }
