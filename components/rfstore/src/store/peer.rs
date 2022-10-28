@@ -24,7 +24,7 @@ use kvproto::{
     raft_serverpb::{PeerState, RaftMessage, RegionLocalState},
     *,
 };
-use pd_client::{merge_bucket_stats, BucketStat};
+use pd_client::{simple_merge_bucket_write_stats, BucketStat};
 use protobuf::Message;
 use raft::{
     self, Changer, LightReady, ProgressState, ProgressTracker, RawNode, Ready, SnapshotStatus,
@@ -1627,12 +1627,7 @@ impl Peer {
         if let (Some(delta), Some(buckets)) =
             (apply_result.bucket_stat.as_ref(), self.buckets.as_mut())
         {
-            merge_bucket_stats(
-                &buckets.meta.keys,
-                &mut buckets.stats,
-                &delta.meta.keys,
-                &delta.stats,
-            );
+            simple_merge_bucket_write_stats(buckets, delta);
         }
         if !self.is_leader() {
             // TODO(x) post_pending_read_index_on_replica

@@ -19,7 +19,7 @@ use kvproto::{
         ChangePeerRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, RaftResponseHeader,
     },
 };
-use pd_client::{new_bucket_stats, BucketStat};
+use pd_client::{new_bucket_write_stats, BucketStat};
 use prometheus::local::LocalHistogram;
 use protobuf::RepeatedField;
 use raft::{
@@ -928,7 +928,7 @@ impl Applier {
         }
         self.metrics = ApplyMetrics::default();
         if let Some(meta) = apply.bucket_meta.clone() {
-            let bucket_stats = new_bucket_stats(&meta);
+            let bucket_stats = new_bucket_write_stats(&meta);
             self.buckets = Some(BucketStat::new(meta, bucket_stats));
         }
         self.term = apply.term;

@@ -27,7 +27,10 @@ pub use self::{
     config::Config,
     errors::{Error, Result},
     feature_gate::{Feature, FeatureGate},
-    util::{merge_bucket_stats, new_bucket_stats, PdConnector, REQUEST_RECONNECT_INTERVAL},
+    util::{
+        merge_bucket_stats, new_bucket_stats, new_bucket_write_stats,
+        simple_merge_bucket_write_stats, PdConnector, REQUEST_RECONNECT_INTERVAL,
+    },
 };
 
 pub type Key = Vec<u8>;

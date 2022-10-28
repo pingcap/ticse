@@ -20,7 +20,7 @@ use kvproto::{
     },
     raft_serverpb::RaftMessage,
 };
-use pd_client::{new_bucket_stats, BucketMeta, BucketStat};
+use pd_client::{new_bucket_write_stats, BucketMeta, BucketStat};
 use raft::{self, eraftpb::MessageType, Storage};
 use raft_proto::eraftpb;
 use raftstore::store::util;
@@ -848,7 +848,7 @@ impl<'a> PeerMsgHandler<'a> {
                 let mut bucket_meta = BucketMeta::new(self.region(), bucket_keys, bucket_size);
                 bucket_meta.version = prev_version;
                 bucket_meta.incr_version(self.peer.term());
-                let stats = new_bucket_stats(&bucket_meta);
+                let stats = new_bucket_write_stats(&bucket_meta);
                 let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
                 self.peer.buckets = Some(bucket_stat);
                 self.peer.last_bucket_split_region_size = estimated_size;
@@ -1387,11 +1387,17 @@ impl<'a> PeerMsgHandler<'a> {
         let region_id = self.region_id();
         let peer_id = self.fsm.peer_id();
         let buckets = self.fsm.peer.buckets.as_mut().unwrap();
+        let stats = std::mem::replace(&mut buckets.stats, new_bucket_write_stats(&buckets.meta));
+        let for_report = BucketStat {
+            meta: buckets.meta.clone(),
+            stats,
+            create_time: buckets.create_time,
+        };
         if let Err(e) = self
             .ctx
             .global
             .pd_scheduler
-            .schedule(PdTask::ReportBuckets(buckets.clone()))
+            .schedule(PdTask::ReportBuckets(for_report))
         {
             error!(
                 "failed to report region buckets";
@@ -1400,7 +1406,6 @@ impl<'a> PeerMsgHandler<'a> {
                 "err" => ?e,
             );
         }
-        buckets.stats = new_bucket_stats(&buckets.meta);
     }
 }
 
