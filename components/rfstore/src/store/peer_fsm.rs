@@ -1124,6 +1124,7 @@ impl<'a> PeerMsgHandler<'a> {
                     results: VecDeque::new(),
                     apply_state,
                     metrics: ApplyMetrics::default(),
+                    bucket_stat: None,
                 };
                 info!(
                     "{} apply snapshot finished, snapshot index {}",
@@ -1385,9 +1386,13 @@ impl<'a> PeerMsgHandler<'a> {
 
         let region_id = self.region_id();
         let peer_id = self.fsm.peer_id();
-        if let Err(e) = self.ctx.global.pd_scheduler.schedule(PdTask::ReportBuckets(
-            self.fsm.peer.buckets.clone().unwrap(),
-        )) {
+        let buckets = self.fsm.peer.buckets.as_mut().unwrap();
+        if let Err(e) = self
+            .ctx
+            .global
+            .pd_scheduler
+            .schedule(PdTask::ReportBuckets(buckets.clone()))
+        {
             error!(
                 "failed to report region buckets";
                 "region_id" => region_id,
@@ -1395,6 +1400,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "err" => ?e,
             );
         }
+        buckets.stats = new_bucket_stats(&buckets.meta);
     }
 }
 
