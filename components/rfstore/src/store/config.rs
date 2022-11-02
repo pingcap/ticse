@@ -98,6 +98,10 @@ pub struct Config {
     pub report_region_buckets_tick_interval: ReadableDuration,
 
     pub apply_pool_size: usize,
+
+    /// Max log gap allowed to propose merge.
+    #[online_config(hidden)]
+    pub merge_max_log_gap: u64,
 }
 
 impl Default for Config {
@@ -140,6 +144,7 @@ impl Default for Config {
             consistency_check_interval: ReadableDuration::secs(0),
             channel_capacity: 40960,
             apply_pool_size: 3,
+            merge_max_log_gap: 10,
         }
     }
 }
@@ -201,6 +206,8 @@ impl Config {
         cfg.apply_pool_size = old.apply_batch_system.pool_size;
         cfg.local_file_gc_tick_interval = old.local_file_gc_tick_interval;
         cfg.local_file_gc_timeout = old.local_file_gc_timeout;
+
+        cfg.merge_max_log_gap = old.merge_max_log_gap;
 
         if cfg.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.

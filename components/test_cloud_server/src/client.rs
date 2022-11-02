@@ -437,6 +437,14 @@ impl ClusterClient {
         panic!("failed to split key {:?}", key);
     }
 
+    pub fn merge(&mut self, source_key: &[u8], target_key: &[u8]) {
+        let source_region = self.pd_client.get_region(source_key).unwrap();
+        let target_region = self.pd_client.get_region(target_key).unwrap();
+        assert_ne!(source_region.id, target_region.id);
+        self.pd_client
+            .merge_region(source_region.id, target_region.id);
+    }
+
     pub fn must_get_key(&mut self, key: &[u8], put_time: Instant) -> Vec<u8> {
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
