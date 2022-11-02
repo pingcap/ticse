@@ -447,10 +447,14 @@ impl ObjectStorage for S3FS {
                 tx.send(result).unwrap();
             });
         }
+        let mut errs = vec![];
         for _ in 0..len {
             if let Err(err) = rx.recv().unwrap() {
-                return Err(err);
+                errs.push(err)
             }
+        }
+        if errs.len() > 0 {
+            return Err(format!("{:?}", errs))
         }
         Ok(())
     }
@@ -473,15 +477,19 @@ impl ObjectStorage for S3FS {
                 tx.send(result).unwrap();
             });
         }
+        let mut errs = vec![];
         for _ in 0..len {
             match rx.recv().unwrap() {
                 Ok((key, data)) => {
                     objects.push((key, data));
                 }
                 Err(err) => {
-                    return Err(err);
+                    errs.push(err);
                 }
             }
+        }
+        if errs.len() > 0 {
+            return Err(format!("{:?}", errs))
         }
         Ok(objects)
     }

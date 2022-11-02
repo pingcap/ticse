@@ -51,7 +51,7 @@ pub(crate) fn execute_restore(args: RestoreArgs) {
     cluster_backup.merge_from_bytes(&data).unwrap();
     println!(
         "cluster_id {}, alloc_id {}, use pd recover",
-        cluster_backup.cluster_id, cluster_backup.max_id
+        cluster_backup.cluster_id, cluster_backup.alloc_id
     );
     if args.store_id > 0 {
         rfengine::restore(

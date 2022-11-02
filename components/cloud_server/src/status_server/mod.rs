@@ -481,8 +481,8 @@ impl StatusServer {
         store_ident.merge_from_bytes(data.chunk()).unwrap();
         if store_ident.cluster_id != cluster_id {
             warn!(
-                "backup id mismatch expect {:?}, got {}",
-                store_ident, cluster_id
+                "{}: backup id mismatch expect {:?}, got {}",
+                store_ident.store_id, store_ident.cluster_id, cluster_id
             );
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
@@ -501,13 +501,19 @@ impl StatusServer {
         let task = rfengine::BackupTask::new(Box::new(s3fs), callback);
         engine.backup(task);
         Ok(match future.await.unwrap() {
-            Ok(meta) => Response::builder()
-                .body(Body::from(meta.write_to_bytes().unwrap()))
-                .unwrap(),
-            Err(err) => make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", err),
-            ),
+            Ok(meta) => {
+                info!("{}: backup finished", meta.store_id);
+                Response::builder()
+                    .body(Body::from(meta.write_to_bytes().unwrap()))
+                    .unwrap()
+            }
+            Err(err) => {
+                error!("{}: backup failed {:?}", store_ident.store_id, &err);
+                make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Internal Server Error {}", err),
+                )
+            }
         })
     }
 

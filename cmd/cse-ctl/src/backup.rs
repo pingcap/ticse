@@ -37,10 +37,10 @@ pub(crate) fn execute_backup(args: BackupArgs) {
     let config: BackupConfig = toml::from_slice(&data).unwrap();
     let pd_client = create_pd_client(&config.security, &config.pd);
     let stores = pd_client.get_all_stores(true).unwrap();
-    let backup_ts = block_on(pd_client.get_tso()).unwrap();
+    let backup_ts = block_on(pd_client.get_tso()).unwrap().into_inner();
     let cluster_id = pd_client.get_cluster_id().unwrap();
     let mut cluster_backup_meta = ClusterBackupMeta::new();
-    cluster_backup_meta.set_backup_ts(backup_ts.into_inner());
+    cluster_backup_meta.set_backup_ts(backup_ts);
     cluster_backup_meta.set_cluster_id(cluster_id);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
@@ -76,9 +76,25 @@ pub(crate) fn execute_backup(args: BackupArgs) {
             return;
         }
     }
-    let max_id = pd_client.alloc_id().unwrap();
-    cluster_backup_meta.set_max_id(max_id);
-    info!("cluster backup meta {:?}", &cluster_backup_meta);
+    let alloc_id = pd_client.alloc_id().unwrap();
+    let safe_ts = runtime.block_on(pd_client.get_gc_safe_point()).unwrap();
+    if safe_ts > backup_ts {
+        error!(
+            "safe ts {} is greater than backup ts {}",
+            safe_ts, backup_ts
+        );
+        return;
+    }
+    cluster_backup_meta.set_alloc_id(alloc_id);
+    cluster_backup_meta.set_safe_ts(safe_ts);
+    info!(
+        "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}",
+        cluster_backup_meta.cluster_id,
+        cluster_backup_meta.backup_ts,
+        cluster_backup_meta.alloc_id,
+        cluster_backup_meta.safe_ts,
+        cluster_backup_meta.get_stores().len(),
+    );
     let dfs_conf = config.dfs.clone();
     let s3fs = S3FS::new(
         dfs_conf.prefix,
@@ -125,7 +141,7 @@ pub(crate) async fn send_request_to_store(
         return;
     }
     let body = body.unwrap();
-    info!("got body size {}", body.len());
+    info!("store {} got body size {}", store.id, body.len());
     let mut store_backup_meta = StoreBackupMeta::default();
     store_backup_meta.merge_from_bytes(&body).unwrap();
     tx.send(Ok(store_backup_meta)).unwrap()

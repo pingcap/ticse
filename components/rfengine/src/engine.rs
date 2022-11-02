@@ -519,7 +519,7 @@ pub fn restore(
             .iter()
             .map(|chunk| wal_file_key(store_id, chunk.epoch, chunk.start_off, chunk.end_off))
             .collect();
-        let mut objects = object_storage.get_objects(keys.clone()).unwrap();
+        let mut objects = object_storage.get_objects(keys).unwrap();
         objects.sort_by(|(a, _), (b, _)| a.cmp(b));
         let wal_path = wal_file_name(dir, store_meta.get_manifest().epoch_id + 1);
         let file = OpenOptions::new().write(true).open(&wal_path).unwrap();

@@ -55,5 +55,6 @@ message ClusterBackupMeta {
     repeated StoreBackupMeta stores = 1;
     uint64 cluster_id = 2;
     uint64 backup_ts = 3;
-    uint64 max_id = 4;
+    uint64 alloc_id = 4;
+    uint64 safe_ts = 5;
 }

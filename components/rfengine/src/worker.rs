@@ -146,6 +146,8 @@ impl Worker {
     }
 
     fn backup(&mut self, task: BackupTask) {
+        let engine_id = self.manifest.get_engine_id();
+        info!("{}: start backup task", engine_id);
         let wal_epoch = self.manifest.epoch_id + 1;
         let wal_file_name = wal_file_name(&self.dir, wal_epoch);
         let mut wal_file = File::open(&wal_file_name).unwrap();
@@ -203,9 +205,15 @@ impl Worker {
             }
         }
         backup_meta.set_manifest(manifest);
+        let total_size: usize = objects.iter().map(|(_, data)| data.len()).sum();
+        info!(
+            "backup read file count: {}, size: {}",
+            objects.len(),
+            total_size
+        );
         // Starts a background task in case the object storage is slow and blocking WAL compaction.
         thread::spawn(move || {
-            if let Err(err) = task.object_storage.put_objects(objects.clone()) {
+            if let Err(err) = task.object_storage.put_objects(objects) {
                 (task.callback)(Err(err));
                 return;
             }

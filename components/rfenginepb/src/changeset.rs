@@ -1593,7 +1593,8 @@ pub struct ClusterBackupMeta {
     pub stores: ::protobuf::RepeatedField<StoreBackupMeta>,
     pub cluster_id: u64,
     pub backup_ts: u64,
-    pub max_id: u64,
+    pub alloc_id: u64,
+    pub safe_ts: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1665,19 +1666,34 @@ impl ClusterBackupMeta {
         self.backup_ts = v;
     }
 
-    // uint64 max_id = 4;
+    // uint64 alloc_id = 4;
 
 
-    pub fn get_max_id(&self) -> u64 {
-        self.max_id
+    pub fn get_alloc_id(&self) -> u64 {
+        self.alloc_id
     }
-    pub fn clear_max_id(&mut self) {
-        self.max_id = 0;
+    pub fn clear_alloc_id(&mut self) {
+        self.alloc_id = 0;
     }
 
     // Param is passed by value, moved
-    pub fn set_max_id(&mut self, v: u64) {
-        self.max_id = v;
+    pub fn set_alloc_id(&mut self, v: u64) {
+        self.alloc_id = v;
+    }
+
+    // uint64 safe_ts = 5;
+
+
+    pub fn get_safe_ts(&self) -> u64 {
+        self.safe_ts
+    }
+    pub fn clear_safe_ts(&mut self) {
+        self.safe_ts = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_safe_ts(&mut self, v: u64) {
+        self.safe_ts = v;
     }
 }
 
@@ -1717,7 +1733,14 @@ impl ::protobuf::Message for ClusterBackupMeta {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
-                    self.max_id = tmp;
+                    self.alloc_id = tmp;
+                },
+                5 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.safe_ts = tmp;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -1741,8 +1764,11 @@ impl ::protobuf::Message for ClusterBackupMeta {
         if self.backup_ts != 0 {
             my_size += ::protobuf::rt::value_size(3, self.backup_ts, ::protobuf::wire_format::WireTypeVarint);
         }
-        if self.max_id != 0 {
-            my_size += ::protobuf::rt::value_size(4, self.max_id, ::protobuf::wire_format::WireTypeVarint);
+        if self.alloc_id != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.alloc_id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.safe_ts != 0 {
+            my_size += ::protobuf::rt::value_size(5, self.safe_ts, ::protobuf::wire_format::WireTypeVarint);
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -1761,8 +1787,11 @@ impl ::protobuf::Message for ClusterBackupMeta {
         if self.backup_ts != 0 {
             os.write_uint64(3, self.backup_ts)?;
         }
-        if self.max_id != 0 {
-            os.write_uint64(4, self.max_id)?;
+        if self.alloc_id != 0 {
+            os.write_uint64(4, self.alloc_id)?;
+        }
+        if self.safe_ts != 0 {
+            os.write_uint64(5, self.safe_ts)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -1822,9 +1851,14 @@ impl ::protobuf::Message for ClusterBackupMeta {
                     |m: &mut ClusterBackupMeta| { &mut m.backup_ts },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "max_id",
-                    |m: &ClusterBackupMeta| { &m.max_id },
-                    |m: &mut ClusterBackupMeta| { &mut m.max_id },
+                    "alloc_id",
+                    |m: &ClusterBackupMeta| { &m.alloc_id },
+                    |m: &mut ClusterBackupMeta| { &mut m.alloc_id },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "safe_ts",
+                    |m: &ClusterBackupMeta| { &m.safe_ts },
+                    |m: &mut ClusterBackupMeta| { &mut m.safe_ts },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<ClusterBackupMeta>(
                     "ClusterBackupMeta",
@@ -1851,7 +1885,8 @@ impl ::protobuf::Clear for ClusterBackupMeta {
         self.stores.clear();
         self.cluster_id = 0;
         self.backup_ts = 0;
-        self.max_id = 0;
+        self.alloc_id = 0;
+        self.safe_ts = 0;
         self.unknown_fields.clear();
     }
 }
@@ -1864,7 +1899,8 @@ impl ::protobuf::PbPrint for ClusterBackupMeta {
         ::protobuf::PbPrint::fmt(&self.stores, "stores", buf);
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", buf);
         ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", buf);
-        ::protobuf::PbPrint::fmt(&self.max_id, "max_id", buf);
+        ::protobuf::PbPrint::fmt(&self.alloc_id, "alloc_id", buf);
+        ::protobuf::PbPrint::fmt(&self.safe_ts, "safe_ts", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1878,7 +1914,8 @@ impl ::std::fmt::Debug for ClusterBackupMeta {
         ::protobuf::PbPrint::fmt(&self.stores, "stores", &mut s);
         ::protobuf::PbPrint::fmt(&self.cluster_id, "cluster_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.backup_ts, "backup_ts", &mut s);
-        ::protobuf::PbPrint::fmt(&self.max_id, "max_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.alloc_id, "alloc_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.safe_ts, "safe_ts", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -1904,10 +1941,11 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     fpb.ChangeSetB\0\x12$\n\nwal_chunks\x18\x03\x20\x03(\x0b2\x0e.rfpb.WalCh\
     unkB\0:\0\"E\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\x20\x01(\rB\0\x12\
     \x13\n\tstart_off\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x03\
-    \x20\x01(\x04B\0:\0\"{\n\x11ClusterBackupMeta\x12'\n\x06stores\x18\x01\
-    \x20\x03(\x0b2\x15.rfpb.StoreBackupMetaB\0\x12\x14\n\ncluster_id\x18\x02\
-    \x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x10\n\
-    \x06max_id\x18\x04\x20\x01(\x04B\0:\0B\0b\x06proto3\
+    \x20\x01(\x04B\0:\0\"\x90\x01\n\x11ClusterBackupMeta\x12'\n\x06stores\
+    \x18\x01\x20\x03(\x0b2\x15.rfpb.StoreBackupMetaB\0\x12\x14\n\ncluster_id\
+    \x18\x02\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\
+    \x12\x12\n\x08alloc_id\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07safe_ts\x18\
+    \x05\x20\x01(\x04B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
