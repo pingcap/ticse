@@ -142,7 +142,15 @@ fn main() {
             // Create a status service.
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
                 let dfs = dfs.clone();
-                async move { kvengine::handle_remote_compaction(dfs, req).await }
+                async move {
+                    match req.uri().path() {
+                        "/healthz" => Ok(hyper::Response::builder()
+                            .status(200)
+                            .body(hyper::Body::from("ok"))
+                            .unwrap()),
+                        _ => kvengine::handle_remote_compaction(dfs, req).await,
+                    }
+                }
             }))
         }
     }));
