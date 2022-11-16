@@ -1358,6 +1358,7 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.peer.is_initialized()
             || self.peer.is_applying_snapshot()
             || engines.raft.has_dependents(region_id)
+            || self.peer.pending_merge_state.is_some()
         {
             return;
         }
@@ -1705,7 +1706,7 @@ impl<'a> PeerMsgHandler<'a> {
                     Ok(ents) => ents,
                     Err(e) => panic!(
                         "[region {}] {} failed to get merge entires: {:?}, low:{}, commit: {}",
-                        self.fsm.region_id(),
+                        self.fsm.peer.tag(),
                         self.fsm.peer_id(),
                         e,
                         low,
