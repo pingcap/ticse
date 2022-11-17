@@ -1201,20 +1201,21 @@ impl Applier {
         parent_snap: kvenginepb::Snapshot,
         source: kvenginepb::ChangeSet,
     ) {
-        let source_shard = ctx
-            .engine
-            .get_shard_with_ver(source.shard_id, source.shard_ver)
-            .unwrap();
         self.commit_merge_parent_snap = Some(parent_snap);
         let is_leader = self.is_leader();
-        if source_shard.get_meta_sequence() == source.sequence {
-            // TODO(optimize):
-            // All the files already in the local disk, prepare_change_set is non-blocking.
-            // But we still need to load block index for each file, later we can optimize to copy
-            // the opened tables from source shard.
-            let source_tables = ctx.engine.prepare_change_set(source, !is_leader).unwrap();
-            self.commit_merge_source_tables = Some(source_tables);
-            return;
+        if let Ok(source_shard) = ctx
+            .engine
+            .get_shard_with_ver(source.shard_id, source.shard_ver)
+        {
+            if source_shard.get_meta_sequence() == source.sequence {
+                // TODO(optimize):
+                // All the files already in the local disk, prepare_change_set is non-blocking.
+                // But we still need to load block index for each file, later we can optimize to copy
+                // the opened tables from source shard.
+                let source_tables = ctx.engine.prepare_change_set(source, !is_leader).unwrap();
+                self.commit_merge_source_tables = Some(source_tables);
+                return;
+            }
         }
         let engine = ctx.engine.clone();
         self.paused_for_commit_merge = true;

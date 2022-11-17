@@ -198,16 +198,11 @@ impl Engine {
     ) -> Result<()> {
         let old_shard = self.get_shard_with_ver(shard_id, shard_ver)?;
         self.prepare_update_shard_version(&old_shard, sequence);
+        let mut new_shard = self.new_shard_version(&old_shard, sequence);
         let source_snap = source.get_snapshot();
-        let new_ver = max(shard_ver, source.shard_ver) + 1;
-        let mut new_shard = Shard::new(
-            self.get_engine_id(),
-            &old_shard.properties.to_pb(shard_id),
-            new_ver,
-            min(source_snap.get_start(), &old_shard.start),
-            max(source_snap.get_end(), &old_shard.end),
-            old_shard.opt.clone(),
-        );
+        new_shard.start = min(old_shard.start.clone(), source_snap.start.clone().into());
+        new_shard.end = max(old_shard.end.clone(), source_snap.end.clone().into());
+        new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         let old_data = old_shard.get_data();
         let mem_tbls = old_data.mem_tbls.clone();
         let mut l0_tbls = old_data.l0_tbls.clone();

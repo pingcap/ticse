@@ -22,9 +22,7 @@ use kvproto::{
         AdminCmdType, AdminResponse, ChangePeerRequest, CmdType, CustomRequest, RaftCmdRequest,
         RaftCmdResponse, TransferLeaderRequest, TransferLeaderResponse,
     },
-    raft_serverpb::{
-        ExtraMessage, ExtraMessageType, MergeState, PeerState, RaftMessage, RegionLocalState,
-    },
+    raft_serverpb::{ExtraMessage, ExtraMessageType, MergeState, PeerState, RaftMessage},
     *,
 };
 use pd_client::{simple_merge_bucket_write_stats, BucketStat};
@@ -44,8 +42,8 @@ use raftstore::{
         local_metrics::*,
         metrics::*,
         util::{
-            admin_cmd_epoch_lookup, is_initial_msg, is_region_initialized, AdminCmdEpochState,
-            ChangePeerI, ConfChangeKind, Lease, LeaseState,
+            admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg, is_region_initialized,
+            AdminCmdEpochState, ChangePeerI, ConfChangeKind, Lease, LeaseState,
         },
         QueryStats, TxnExt,
     },
@@ -678,6 +676,12 @@ impl Peer {
         {
             // Epoch version changed, disable read on the localreader for this region.
             self.leader_lease.expire_remote_lease();
+        }
+        if is_epoch_stale(
+            self.get_preprocessed_region().get_region_epoch(),
+            region.get_region_epoch(),
+        ) {
+            self.preprocessed_region = None;
         }
         self.mut_store().set_region(region);
 
@@ -1739,31 +1743,6 @@ impl Peer {
         let commit_merge = req.get_admin_request().get_commit_merge();
         let source_region = commit_merge.get_source();
         let source_peer_id = get_peer_id_by_store_id(source_region, self.peer.store_id).unwrap();
-        let state: RegionLocalState =
-            match load_last_peer_state(&ctx.global.engines.raft, source_peer_id) {
-                Some(state) => state,
-                None => panic!(
-                    "{} failed to get regions state of {:?}",
-                    self.tag(),
-                    source_region
-                ),
-            };
-        if state.state != PeerState::Merging {
-            panic!(
-                "{} unexpected state of merging region {:?}",
-                self.tag(),
-                state
-            );
-        }
-        let exist_region = state.get_region().to_owned();
-        if *source_region != exist_region {
-            panic!(
-                "{} source_region {:?} not match exist region {:?}",
-                self.tag(),
-                source_region,
-                exist_region
-            );
-        }
         let mut new_meta = self.get_store().shard_meta.as_ref().unwrap().clone();
         let mut source = kvenginepb::ChangeSet::new();
         source

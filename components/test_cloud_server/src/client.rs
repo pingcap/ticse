@@ -30,7 +30,7 @@ use tikv_util::{
     time::Instant,
 };
 
-use crate::must_wait;
+use crate::try_wait;
 
 pub struct ClusterClient {
     pub pd_client: Arc<TestPdClient>,
@@ -153,11 +153,14 @@ impl ClusterClient {
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
         while start_time.saturating_elapsed() < timeout {
-            let ctx = self.new_rpc_ctx(region_id);
-            if ctx.get_region_epoch().get_version() != id_ver.ver() {
+            let ctx = self
+                .new_rpc_ctx(region_id)
+                .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
+            if ctx.is_none() {
                 self.kv_prewrite(muts, pk, ts);
                 return;
             }
+            let ctx = ctx.unwrap();
             let store_id = ctx.get_peer().get_store_id();
             let kv_client = self.get_kv_client(store_id);
             let mut prewrite_req = PrewriteRequest::default();
@@ -211,11 +214,14 @@ impl ClusterClient {
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
         while start_time.saturating_elapsed() < timeout {
-            let ctx = self.new_rpc_ctx(region_id);
-            if ctx.get_region_epoch().get_version() != id_ver.ver() {
+            let ctx = self
+                .new_rpc_ctx(region_id)
+                .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
+            if ctx.is_none() {
                 self.kv_commit(keys, start_ts, commit_ts);
                 return;
             }
+            let ctx = ctx.unwrap();
             let store_id = ctx.get_peer().get_store_id();
             let kv_client = self.get_kv_client(store_id);
             let mut commit_req = CommitRequest::default();
@@ -286,9 +292,11 @@ impl ClusterClient {
             .get_region(&encode_bytes(key))
             .unwrap()
             .into();
+        if let Some(old) = self.regions.insert(region.id, region.clone()) {
+            self.region_ranges.remove(&old.raw_end);
+        }
         self.region_ranges
             .insert(region.raw_end.clone(), region.id_ver());
-        self.regions.insert(region.id, region);
         self.get_region_from_cache(key).unwrap()
     }
 
@@ -344,6 +352,10 @@ impl ClusterClient {
             self.update_cache_by_id(region_id, None);
             return true;
         }
+        if region_err.has_proposal_in_merging_mode() {
+            sleep(Duration::from_millis(100));
+            return true;
+        }
         if region_err.has_stale_command() {
             sleep(Duration::from_millis(100));
             self.update_cache_by_id(region_id, None);
@@ -392,29 +404,30 @@ impl ClusterClient {
         self.channels.keys().copied().collect()
     }
 
-    pub fn new_rpc_ctx(&mut self, region_id: u64) -> Context {
+    pub fn new_rpc_ctx(&mut self, region_id: u64) -> Option<Context> {
         if !self.regions.contains_key(&region_id) {
-            must_wait(
+            if !try_wait(
                 || {
                     self.update_cache_by_id(region_id, None);
                     self.regions.contains_key(&region_id)
                 },
                 3,
-                "region not found",
-            );
+            ) {
+                return None;
+            }
         }
         let region = self.regions.get(&region_id).unwrap();
         let mut ctx = Context::new();
         ctx.set_region_id(region_id);
         ctx.set_region_epoch(region.epoch.clone());
         ctx.set_peer(region.get_leader());
-        ctx
+        Some(ctx)
     }
 
     pub fn split(&mut self, key: &[u8]) {
         for _ in 0..10 {
             let region_id = self.get_region_id(key);
-            let ctx = self.new_rpc_ctx(region_id);
+            let ctx = self.new_rpc_ctx(region_id).unwrap();
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
             let mut split_req = SplitRegionRequest::default();
             split_req.set_context(ctx);
@@ -453,6 +466,10 @@ impl ClusterClient {
         while start_time.saturating_elapsed() < timeout {
             region_id = self.get_region_id(key);
             let ctx = self.new_rpc_ctx(region_id);
+            if ctx.is_none() {
+                continue;
+            }
+            let ctx = ctx.unwrap();
             let store_id = ctx.get_peer().get_store_id();
             let client = self.get_kv_client(store_id);
             let mut get_req = GetRequest::default();
