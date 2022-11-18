@@ -618,7 +618,7 @@ mod tests {
     fn test_table_iterator() {
         for n in 99..=101 {
             let file = build_test_table_with_prefix("key", n);
-            let t = SSTable::new(file, new_test_cache()).unwrap();
+            let t = SSTable::new(file, new_test_cache(), true).unwrap();
             let mut it = t.new_iterator(false, true);
             let mut count = 0;
             it.rewind();
@@ -637,7 +637,7 @@ mod tests {
     fn test_point_get() {
         let kvs = generate_key_values("key", 8000);
         let tf = build_test_table_with_kvs(kvs);
-        let t = SSTable::new(tf, new_test_cache()).unwrap();
+        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
         for i in 0..8000 {
             let k = test_key("key", i);
             let k_h = farmhash::fingerprint64(k.as_bytes());
@@ -657,7 +657,7 @@ mod tests {
         let nums = &[99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
             let tf = build_test_table_with_prefix("key", *n);
-            let t = SSTable::new(tf, new_test_cache()).unwrap();
+            let t = SSTable::new(tf, new_test_cache(), true).unwrap();
             let mut it = t.new_iterator(false, true);
             it.rewind();
             assert!(it.valid());
@@ -688,7 +688,7 @@ mod tests {
         let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
             let tf = build_test_table_with_prefix("key", n);
-            let t = SSTable::new(tf, new_test_cache()).unwrap();
+            let t = SSTable::new(tf, new_test_cache(), true).unwrap();
             let mut it = t.new_iterator(true, true);
             it.rewind();
             assert!(it.valid());
@@ -717,7 +717,7 @@ mod tests {
             TestData::new("z", false, ""),
         ];
         let tf = build_test_table_with_prefix("k", 10000);
-        let t = SSTable::new(tf, new_test_cache()).unwrap();
+        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
         let mut it = t.new_iterator(false, true);
         for td in test_datas {
             it.seek(td.input.as_bytes());
@@ -742,7 +742,7 @@ mod tests {
             TestData::new("z", true, "k9999"),
         ];
         let tf = build_test_table_with_prefix("k", 10000);
-        let t = SSTable::new(tf, new_test_cache()).unwrap();
+        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
         let mut it = t.new_iterator(true, true);
         for td in test_datas {
             it.seek(td.input.as_bytes());
@@ -760,7 +760,7 @@ mod tests {
         let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
             let file = build_test_table_with_prefix("key", n);
-            let t = SSTable::new(file, new_test_cache()).unwrap();
+            let t = SSTable::new(file, new_test_cache(), true).unwrap();
             let mut it = t.new_iterator(false, true);
             let mut count = 0;
             it.rewind();
@@ -782,7 +782,7 @@ mod tests {
         let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
             let file = build_test_table_with_prefix("key", n);
-            let t = SSTable::new(file, new_test_cache()).unwrap();
+            let t = SSTable::new(file, new_test_cache(), true).unwrap();
             let mut it = t.new_iterator(true, true);
             it.seek("zzzzzz".as_bytes()); // Seek to end, an invalid element.
             assert!(it.valid());
@@ -802,7 +802,7 @@ mod tests {
     #[test]
     fn test_table() {
         let tf = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(tf, new_test_cache()).unwrap();
+        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
         let mut it = t.new_iterator(false, true);
         let mut kid = 1010_usize;
         let seek = test_key("key", kid);
@@ -825,7 +825,7 @@ mod tests {
     #[test]
     fn test_iterate_back_and_forth() {
         let tf = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(tf, new_test_cache()).unwrap();
+        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
 
         let seek = test_key("key", 1010);
         let mut it = t.new_iterator(false, true);
@@ -863,7 +863,7 @@ mod tests {
     fn test_iterate_multi_version() {
         let num = 4000;
         let (tf, all_cnt) = build_multi_vesion_table(generate_key_values("key", num));
-        let t = SSTable::new(tf, new_test_cache()).unwrap();
+        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
         let mut it = t.new_iterator(false, true);
         let mut it_cnt = 0;
         let mut last_key = BytesMut::new();
@@ -917,7 +917,7 @@ mod tests {
     #[test]
     fn test_uni_iterator() {
         let tf = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(tf, new_test_cache()).unwrap();
+        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
         {
             let mut it = t.new_iterator(false, true);
             let mut cnt = 0;
@@ -949,7 +949,7 @@ mod tests {
     fn test_build_and_load_filter() {
         let kvs = generate_key_values("key", 10000);
         let tf = build_test_table_with_kvs(kvs.clone());
-        let t = SSTable::new(tf, new_test_cache()).unwrap();
+        let t = SSTable::new(tf, new_test_cache(), false).unwrap();
         let cache_key = BlockCacheKey::new(t.id(), t.filter_offset());
         assert!(t.cache.as_ref().unwrap().get(&cache_key).is_none());
         let filter = t.load_filter().unwrap();
@@ -963,7 +963,7 @@ mod tests {
     #[bench]
     fn bench_load_filter(b: &mut test::Bencher) {
         let file = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(file, new_test_cache()).unwrap();
+        let t = SSTable::new(file, new_test_cache(), true).unwrap();
         b.iter(|| {
             test::black_box(t.load_filter().unwrap());
         });
@@ -972,7 +972,7 @@ mod tests {
     #[bench]
     fn bench_cache_filter(b: &mut test::Bencher) {
         let file = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(file, new_test_cache()).unwrap();
+        let t = SSTable::new(file, new_test_cache(), true).unwrap();
         t.load_filter().unwrap();
         let cache_key = BlockCacheKey::new(t.id(), t.filter_offset());
         b.iter(|| {
@@ -983,7 +983,7 @@ mod tests {
     #[bench]
     fn bench_decode_filter(b: &mut test::Bencher) {
         let file = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(file, new_test_cache()).unwrap();
+        let t = SSTable::new(file, new_test_cache(), true).unwrap();
         let data = t.read_filter_data_from_file().unwrap();
         b.iter(|| {
             test::black_box(t.decode_filter(&data).unwrap());
