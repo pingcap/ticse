@@ -33,6 +33,7 @@ const MAX_RETRY_COUNT: u32 = 7;
 const RETRY_SLEEP_MS: u64 = 500;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct S3FS {
@@ -342,7 +343,10 @@ impl S3FSCore {
             .map(|value| value.parse::<usize>().unwrap())
             .unwrap_or_default();
         let mut buf = Vec::with_capacity(cap);
-        while let Some(res) = resp.body.next().await {
+        while let Some(res) = tokio::time::timeout(READ_BODY_TIMEOUT, resp.body.next())
+            .await
+            .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
+        {
             let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
             buf.extend_from_slice(chunk.chunk());
         }
