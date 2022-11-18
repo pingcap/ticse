@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     ops::{
-        Bound::{Excluded, Unbounded},
+        Bound::{Excluded, Included, Unbounded},
         Range,
     },
     sync::{Arc, Mutex},
@@ -184,7 +184,7 @@ impl ClusterClient {
                     store_id_errors.push((store_id, format!("{:?}", region_err)));
                     continue;
                 }
-                if self.handle_region_epoch_not_match(region_err) {
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     self.kv_prewrite(muts, pk, ts);
                     return;
                 }
@@ -243,7 +243,7 @@ impl ClusterClient {
                     store_id_errors.push((store_id, format!("{:?}", region_err)));
                     continue;
                 }
-                if self.handle_region_epoch_not_match(region_err) {
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     self.kv_commit(keys, start_ts, commit_ts);
                     return;
                 }
@@ -301,9 +301,6 @@ impl ClusterClient {
     }
 
     fn update_cache_by_id(&mut self, region_id: u64, opt_region: Option<RawRegion>) {
-        if let Some(x) = self.regions.remove(&region_id) {
-            self.region_ranges.remove(&x.raw_end);
-        }
         let region: RawRegion = if let Some(region) = opt_region {
             region
         } else if let Some((region, leader)) =
@@ -315,6 +312,10 @@ impl ClusterClient {
         } else {
             return;
         };
+        for (raw_end, id) in self.get_regions_in_range(&region.raw_start, &region.raw_end) {
+            self.region_ranges.remove(&raw_end);
+            self.regions.remove(&id);
+        }
         self.region_ranges
             .insert(region.raw_end.clone(), region.id_ver());
         self.regions.insert(region.id, region);
@@ -334,6 +335,13 @@ impl ClusterClient {
         None
     }
 
+    fn get_regions_in_range(&self, start: &[u8], end: &[u8]) -> Vec<(Vec<u8>, u64)> {
+        self.region_ranges
+            .range((Excluded(start.to_vec()), Included(end.to_vec())))
+            .map(|(raw_end, &id_ver)| (raw_end.clone(), id_ver.id()))
+            .collect()
+    }
+
     fn handle_retryable_error(&mut self, region_id: u64, region_err: &Error) -> bool {
         if region_err.has_not_leader() {
             let region = self.regions.get_mut(&region_id).unwrap();
@@ -345,10 +353,6 @@ impl ClusterClient {
                 }
             }
             sleep(Duration::from_millis(100));
-            self.update_cache_by_id(region_id, None);
-            return true;
-        }
-        if region_err.has_region_not_found() {
             self.update_cache_by_id(region_id, None);
             return true;
         }
@@ -381,11 +385,18 @@ impl ClusterClient {
         false
     }
 
-    fn handle_region_epoch_not_match(&mut self, region_err: &Error) -> bool {
+    fn handle_region_epoch_not_match_or_not_found(&mut self, region_err: &Error) -> bool {
         if region_err.has_epoch_not_match() {
             let not_match = region_err.get_epoch_not_match();
             for region in not_match.get_current_regions() {
                 self.update_cache_by_id(region.id, Some(region.clone().into()));
+            }
+            return true;
+        }
+        if region_err.has_region_not_found() {
+            let region_id = region_err.get_region_not_found().get_region_id();
+            if let Some(region) = self.regions.remove(&region_id) {
+                self.region_ranges.remove(&region.raw_end);
             }
             return true;
         }
@@ -439,7 +450,7 @@ impl ClusterClient {
                     sleep(Duration::from_millis(100));
                     continue;
                 }
-                if self.handle_region_epoch_not_match(region_err) {
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     sleep(Duration::from_millis(100));
                     continue;
                 }
@@ -489,7 +500,7 @@ impl ClusterClient {
                 if self.handle_retryable_error(region_id, region_err) {
                     continue;
                 }
-                if self.handle_region_epoch_not_match(region_err) {
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     continue;
                 }
                 panic!("unexpected error {:?}", region_err);
