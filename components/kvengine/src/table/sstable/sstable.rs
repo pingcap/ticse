@@ -31,9 +31,10 @@ impl SSTable {
     pub fn new(
         file: Arc<dyn File>,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        load_filter: bool,
     ) -> Result<Self> {
         let size = file.size();
-        let core = SSTableCore::new(file, 0, size, cache)?;
+        let core = SSTableCore::new(file, 0, size, cache, load_filter)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -45,7 +46,7 @@ impl SSTable {
         end: u64,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     ) -> Result<Self> {
-        let core = SSTableCore::new(file, start, end, cache)?;
+        let core = SSTableCore::new(file, start, end, cache, true)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -58,8 +59,13 @@ impl SSTable {
 
     pub fn get(&self, key: &[u8], version: u64, key_hash: u64) -> table::Value {
         if self.filter_size() != 0 {
-            let filter = self.load_filter().expect("load filter successfully");
-            if !filter.contains(&key_hash) {
+            let contains = if let Some(filter) = &self.filter {
+                filter.contains(&key_hash)
+            } else {
+                let filter = self.load_filter().expect("load filter successfully");
+                filter.contains(&key_hash)
+            };
+            if !contains {
                 return table::Value::new();
             }
         }
@@ -116,6 +122,7 @@ impl SSTable {
 pub struct SSTableCore {
     file: Arc<dyn File>,
     cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+    filter: Option<BinaryFuse8>,
     start_off: u64,
     footer: Footer,
     smallest_buf: Bytes,
@@ -134,6 +141,7 @@ impl SSTableCore {
         start_off: u64,
         end_off: u64,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        load_filter: bool,
     ) -> Result<Self> {
         let size = end_off - start_off;
         let mut footer = Footer::default();
@@ -182,9 +190,10 @@ impl SSTableCore {
                 tombs = LittleEndian::read_u32(val);
             }
         }
-        Ok(Self {
+        let mut core = Self {
             file,
             cache,
+            filter: None,
             start_off,
             footer,
             smallest_buf,
@@ -195,7 +204,12 @@ impl SSTableCore {
             tombs,
             idx,
             old_idx,
-        })
+        };
+        if core.filter_size() > 0 && load_filter {
+            let filter = core.load_filter().unwrap();
+            core.filter = Some(filter);
+        }
+        Ok(core)
     }
 
     pub fn load_block(&self, pos: usize, buf: &mut Vec<u8>, fill_cache: bool) -> Result<Bytes> {
