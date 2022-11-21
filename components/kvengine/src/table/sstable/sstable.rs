@@ -131,7 +131,7 @@ pub struct SSTableCore {
     pub entries: u32,
     pub old_entries: u32,
     pub tombs: u32,
-    pub kv_size: u32,
+    pub kv_size: u64,
     pub idx: Index,
     pub old_idx: Index,
 }
@@ -191,7 +191,7 @@ impl SSTableCore {
             } else if key == PROP_KEY_TOMBS.as_bytes() {
                 tombs = LittleEndian::read_u32(val);
             } else if key == PROP_KEY_KV_SIZE.as_bytes() {
-                kv_size = LittleEndian::read_u32(val);
+                kv_size = LittleEndian::read_u64(val);
             }
         }
         let mut core = Self {

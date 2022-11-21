@@ -117,7 +117,7 @@ pub struct Builder {
     old_entries: u32,
     tombs: u32,
     // Total size of key-value before compression of latest entries, excluding meta and version field.
-    kv_size: usize,
+    kv_size: u64,
 }
 
 impl Builder {
