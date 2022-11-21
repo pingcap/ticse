@@ -1429,9 +1429,24 @@ impl Peer {
                 }
             }
         }
-        for entry in committed_entries.iter() {
-            self.preprocess_committed_entry(ctx, entry);
+        for (pos, entry) in committed_entries.iter().enumerate() {
+            let split_entries = self.preprocess_committed_entry(ctx, pos, entry);
+            if split_entries {
+                let (first, second) = committed_entries.split_at(pos);
+                self.build_apply_msg(ctx, first.to_vec(), None);
+                self.handle_raft_committed_entries(ctx, second.to_vec(), new_role);
+                return;
+            }
         }
+        self.build_apply_msg(ctx, committed_entries, new_role);
+    }
+
+    fn build_apply_msg(
+        &mut self,
+        ctx: &mut RaftContext,
+        committed_entries: Vec<Entry>,
+        new_role: Option<raft::StateRole>,
+    ) {
         if let Some(last_entry) = committed_entries.last() {
             self.last_applying_idx = last_entry.get_index();
             if self.last_applying_idx >= self.last_urgent_proposal_idx {
@@ -1440,6 +1455,7 @@ impl Peer {
                 self.last_urgent_proposal_idx = u64::MAX;
             }
         }
+        let tag = self.tag();
         let cbs = if !self.proposals.is_empty() {
             let current_term = self.term();
             let cbs = committed_entries
@@ -1474,9 +1490,14 @@ impl Peer {
         fail_point!("after_send_to_apply_1003", self.peer_id() == 1003, |_| {});
     }
 
-    pub(crate) fn preprocess_committed_entry(&mut self, ctx: &mut RaftContext, entry: &Entry) {
+    pub(crate) fn preprocess_committed_entry(
+        &mut self,
+        ctx: &mut RaftContext,
+        pos: usize,
+        entry: &Entry,
+    ) -> bool {
         if self.preprocessed_index > 0 && entry.index <= self.preprocessed_index {
-            return;
+            return false;
         }
         if let Some(cmd) = get_preprocess_cmd(entry) {
             if cmd.has_custom_request() {
@@ -1484,7 +1505,7 @@ impl Peer {
             } else {
                 if let Err(err) = check_region_epoch(&cmd, self.get_preprocessed_region(), false) {
                     warn!("preprocess pending admin failed {:?}", err);
-                    return;
+                    return false;
                 }
                 let admin = cmd.get_admin_request();
                 if admin.has_splits() {
@@ -1494,6 +1515,14 @@ impl Peer {
                 } else if admin.has_rollback_merge() {
                     self.preprocess_rollback_merge(ctx, entry, &cmd);
                 } else if admin.has_commit_merge() {
+                    if pos != 0 {
+                        // commit merge need to insert an ApplyMsg::PrepareCommitMerge which pause
+                        // the applier, if it's not the first entry it will also pause the
+                        // previously applied entries.
+                        // So split the committed entries to ensure all the previous entries are
+                        // applied before the pause.
+                        return true;
+                    }
                     self.preprocess_commit_merge(ctx, entry, &cmd);
                 }
             }
@@ -1501,6 +1530,7 @@ impl Peer {
             self.preprocess_conf_change(ctx, entry);
         }
         self.preprocessed_index = entry.index;
+        false
     }
 
     pub(crate) fn preprocess_change_set(
