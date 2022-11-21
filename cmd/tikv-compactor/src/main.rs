@@ -119,6 +119,7 @@ fn main() {
         config.dfs.s3_secret_key,
         config.dfs.s3_region,
         config.dfs.s3_bucket,
+        config.dfs.concurrency,
     ));
     let dfsclone = dfs.clone();
 

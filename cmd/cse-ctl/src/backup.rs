@@ -103,6 +103,7 @@ pub(crate) fn execute_backup(args: BackupArgs) {
         dfs_conf.s3_secret_key,
         dfs_conf.s3_region,
         dfs_conf.s3_bucket,
+        dfs_conf.concurrency,
     );
     let backup_key = if args.name.is_empty() {
         format!("{}/backup/{}.meta", config.dfs.prefix, backup_ts)

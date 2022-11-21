@@ -194,6 +194,7 @@ impl TiKVServer {
                 dfs_conf.s3_secret_key.clone(),
                 dfs_conf.s3_region.clone(),
                 dfs_conf.s3_bucket.clone(),
+                dfs_conf.concurrency.clone(),
             ))
         };
 

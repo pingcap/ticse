@@ -48,15 +48,27 @@ impl S3FS {
         secret_key: String,
         region: String,
         bucket: String,
+        concurrency: usize,
     ) -> Self {
         let core = Arc::new(S3FSCore::new(
-            endpoint, key_id, secret_key, region, bucket, prefix,
+            endpoint,
+            key_id,
+            secret_key,
+            region,
+            bucket,
+            prefix,
+            concurrency,
         ));
         Self { core }
     }
 
     #[cfg(test)]
-    pub fn new_for_test(s3c: rusoto_core::Client, bucket: String, prefix: String) -> Self {
+    pub fn new_for_test(
+        s3c: rusoto_core::Client,
+        bucket: String,
+        prefix: String,
+        concurrency: usize,
+    ) -> Self {
         Self {
             core: Arc::new(S3FSCore::new_with_s3_client(
                 s3c,
@@ -64,6 +76,7 @@ impl S3FS {
                 "local".to_string(),
                 bucket,
                 prefix,
+                concurrency,
             )),
         }
     }
@@ -95,6 +108,7 @@ impl S3FSCore {
         region: String,
         bucket: String,
         prefix: String,
+        concurrency: usize,
     ) -> Self {
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
@@ -125,7 +139,7 @@ impl S3FSCore {
         } else {
             endpoint
         };
-        Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix)
+        Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, concurrency)
     }
 
     pub fn new_with_s3_client(
@@ -134,9 +148,13 @@ impl S3FSCore {
         region: String,
         bucket: String,
         mut prefix: String,
+        mut concurrency: usize,
     ) -> Self {
+        if concurrency == 0 {
+            concurrency = 2;
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(concurrency)
             .enable_all()
             .thread_name("s3")
             .build()
@@ -681,7 +699,7 @@ mod tests {
                 MockRequestDispatcher::with_status(200),
             ]),
         );
-        let s3fs = S3FS::new_for_test(s3c, "shard-db".into(), "prefix".into());
+        let s3fs = S3FS::new_for_test(s3c, "shard-db".into(), "prefix".into(), 2);
         let (tx, rx) = tikv_util::mpsc::bounded(1);
 
         let fs = s3fs.clone();

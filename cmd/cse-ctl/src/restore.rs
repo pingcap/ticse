@@ -42,6 +42,7 @@ pub(crate) fn execute_restore(args: RestoreArgs) {
         dfs_conf.s3_secret_key,
         dfs_conf.s3_region,
         dfs_conf.s3_bucket,
+        dfs_conf.concurrency,
     );
     let runtime = s3fs.get_runtime();
     let data = runtime

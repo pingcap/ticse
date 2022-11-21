@@ -70,6 +70,13 @@ impl EngineCore {
         cs: &mut ChangeSet,
         use_direct_io: bool,
     ) -> Result<()> {
+        info!(
+            "[:{}:{}] load tables by ids {}, cs {:?}",
+            shard_id,
+            shard_ver,
+            ids.len(),
+            cs
+        );
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
         let runtime = self.fs.get_runtime();
         let opts = dfs::Options::new(shard_id, shard_ver);
@@ -108,6 +115,10 @@ impl EngineCore {
         if !errors.is_empty() {
             return Err(errors.pop().unwrap().into());
         }
+        info!(
+            "[:{}:{}] finish loading tables, cs {:?}",
+            shard_id, shard_ver, cs
+        );
         Ok(())
     }
 

@@ -19,6 +19,8 @@ pub struct Config {
     pub s3_region: String,
 
     pub remote_compactor_addr: String,
+
+    pub concurrency: usize,
 }
 
 impl Config {
@@ -42,5 +44,10 @@ impl Config {
         Self::env_or_default("DFS_S3_SECRET_KEY", &mut self.s3_secret_key);
         Self::env_or_default("DFS_S3_REGION", &mut self.s3_region);
         Self::env_or_default("DFS_REMOTE_COMPACTOR_ADDR", &mut self.remote_compactor_addr);
+        let mut dfs_concurrency = String::default();
+        Self::env_or_default("DFS_CONCURRENCY", &mut dfs_concurrency);
+        if !dfs_concurrency.is_empty() {
+            self.concurrency = dfs_concurrency.parse::<usize>().unwrap();
+        }
     }
 }

@@ -496,6 +496,7 @@ impl StatusServer {
             dfs_conf.s3_secret_key,
             dfs_conf.s3_region,
             dfs_conf.s3_bucket,
+            dfs_conf.concurrency,
         );
         let (callback, future) = paired_future_callback();
         let task = rfengine::BackupTask::new(Box::new(s3fs), callback);

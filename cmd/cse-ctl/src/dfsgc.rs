@@ -58,6 +58,7 @@ pub(crate) fn execute_dfsgc(arg: DFSGCArgs) {
         config.dfs.s3_secret_key,
         config.dfs.s3_region,
         config.dfs.s3_bucket,
+        config.dfs.concurrency,
     );
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
     let mut gc_worker = GcWorker::new(pd_client, s3fs, progress_file_path);
