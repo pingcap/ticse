@@ -265,7 +265,11 @@ impl Builder {
             &self.old_entries.to_le_bytes(),
         );
         Builder::add_property(buf, PROP_KEY_TOMBS.as_bytes(), &self.tombs.to_le_bytes());
-        Builder::add_property(buf, PROP_KEY_KV_SIZE.as_bytes(), &self.kv_size.to_le_bytes());
+        Builder::add_property(
+            buf,
+            PROP_KEY_KV_SIZE.as_bytes(),
+            &self.kv_size.to_le_bytes(),
+        );
         if self.checksum_tp == CRC32C {
             let checksum = crc32c::crc32c(&buf[(origin_len + 4)..]);
             LittleEndian::write_u32(&mut buf[origin_len..], checksum);
