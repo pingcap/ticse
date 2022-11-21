@@ -1697,22 +1697,15 @@ impl<'a> PeerMsgHandler<'a> {
                 vec![]
             } else {
                 // TODO: fetch entries in async way
-                match self.fsm.peer.get_store().entries(
+                // It is possible that the raft log is truncated after PrepareMerge proposal and
+                // before PrepareMerge commit, then we can not get enough entries for CommitMerge,
+                // return the error and the merge will be rollback.
+                self.fsm.peer.get_store().entries(
                     low,
                     state.get_commit() + 1,
                     NO_LIMIT,
                     GetEntriesContext::empty(false),
-                ) {
-                    Ok(ents) => ents,
-                    Err(e) => panic!(
-                        "[region {}] {} failed to get merge entires: {:?}, low:{}, commit: {}",
-                        self.fsm.peer.tag(),
-                        self.fsm.peer_id(),
-                        e,
-                        low,
-                        state.get_commit()
-                    ),
-                }
+                )?
             };
 
             let sibling_peer = util::find_peer(sibling_region, self.store_id()).unwrap();
