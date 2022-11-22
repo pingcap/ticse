@@ -1,5 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod test_stats;
+
 use std::{thread, time::Duration};
 
 use test_cloud_server::{try_wait, ServerCluster};
@@ -25,9 +27,13 @@ fn test_engine_auto_switch() {
     cluster.stop();
 }
 
+const KEY_SIZE: usize = 7;
+
 fn i_to_key(i: usize) -> Vec<u8> {
     format!("key_{:03}", i).into_bytes()
 }
+
+const VAL_SIZE: usize = 700;
 
 fn i_to_val(i: usize) -> Vec<u8> {
     format!("val_{:03}", i).into_bytes().repeat(100)

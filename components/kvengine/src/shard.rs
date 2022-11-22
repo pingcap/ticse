@@ -90,6 +90,7 @@ impl Shard {
             base_version: Default::default(),
             estimated_size: Default::default(),
             estimated_entries: Default::default(),
+            estimated_kv_size: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
@@ -138,7 +139,7 @@ impl Shard {
         self.active.load(Acquire)
     }
 
-    pub(crate) fn refresh_states(&self) {
+    pub fn refresh_states(&self) {
         self.refresh_estimated_size_and_entries();
         self.refresh_compaction_priority();
     }
@@ -146,11 +147,13 @@ impl Shard {
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
         let (mut size, mut entries, mut kv_size) = data.get_l0_stats();
-        data.for_each_level(|_, l| {
+        data.for_each_level(|cf, l| {
             let (lv_size, lv_entries, lv_kv_size) = data.get_level_stats(l);
             size += lv_size;
             entries += lv_entries;
-            kv_size += lv_kv_size;
+            if cf == WRITE_CF {
+                kv_size += lv_kv_size;
+            }
             false
         });
         store_u64(&self.estimated_size, size);
@@ -495,52 +498,46 @@ impl ShardDataCore {
     }
 
     pub(crate) fn get_l0_total_size(&self) -> u64 {
-        let (total_size, _, _) = self.get_l0_stats();
+        let (total_size, ..) = self.get_l0_stats();
         total_size
     }
 
     // Return (total_size, total_entries, total_kv_size).
     pub(crate) fn get_l0_stats(&self) -> (u64, u64, u64) {
         let (mut total_size, mut total_entries, mut total_kv_size) = (0, 0, 0);
-        self.l0_tbls
-            .iter()
-            .for_each(|l0| {
-                if self.cover_full_table(l0.smallest(), l0.biggest()) {
-                    total_size += l0.size();
-                    total_entries += l0.entries();
-                    total_kv_size += l0.kv_size();
-                } else {
-                    total_size += l0.size() / 2;
-                    total_entries += l0.entries() / 2;
-                    total_kv_size += l0.kv_size() / 2;
-                }
-            });
+        self.l0_tbls.iter().for_each(|l0| {
+            if self.cover_full_table(l0.smallest(), l0.biggest()) {
+                total_size += l0.size();
+                total_entries += l0.entries();
+                total_kv_size += l0.kv_size();
+            } else {
+                total_size += l0.size() / 2;
+                total_entries += l0.entries() / 2;
+                total_kv_size += l0.kv_size() / 2;
+            }
+        });
         (total_size, total_entries, total_kv_size)
     }
 
     pub(crate) fn get_level_total_size(&self, level: &LevelHandler) -> u64 {
-        let (total_size, _, _) = self.get_level_stats(level);
+        let (total_size, ..) = self.get_level_stats(level);
         total_size
     }
 
     // Return (total_size, total_entries, total_kv_size).
     pub(crate) fn get_level_stats(&self, level: &LevelHandler) -> (u64, u64, u64) {
         let (mut total_size, mut total_entries, mut total_kv_size) = (0, 0, 0);
-        level
-            .tables
-            .iter()
-            .enumerate()
-            .for_each(|(i, tbl)| {
-                if self.is_over_bound_table(level, i, tbl) {
-                    total_size += tbl.size() / 2;
-                    total_entries += tbl.entries as u64 / 2;
-                    total_kv_size += tbl.kv_size / 2;
-                } else {
-                    total_size += tbl.size();
-                    total_entries += tbl.entries as u64;
-                    total_kv_size += tbl.kv_size;
-                }
-            });
+        level.tables.iter().enumerate().for_each(|(i, tbl)| {
+            if self.is_over_bound_table(level, i, tbl) {
+                total_size += tbl.size() / 2;
+                total_entries += tbl.entries as u64 / 2;
+                total_kv_size += tbl.kv_size / 2;
+            } else {
+                total_size += tbl.size();
+                total_entries += tbl.entries as u64;
+                total_kv_size += tbl.kv_size;
+            }
+        });
         (total_size, total_entries, total_kv_size)
     }
 

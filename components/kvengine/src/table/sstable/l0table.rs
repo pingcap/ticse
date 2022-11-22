@@ -9,7 +9,7 @@ use moka::sync::SegmentedCache;
 use super::*;
 use crate::{
     table::{table::Result, Value},
-    NUM_CFS,
+    NUM_CFS, WRITE_CF,
 };
 
 const L0_FOOTER_SIZE: usize = std::mem::size_of::<L0Footer>();
@@ -93,7 +93,10 @@ impl L0TableCore {
             }
             let tbl = sstable::SSTable::new_l0_cf(file.clone(), start_off, end_off, cache.clone())?;
             entries += tbl.entries as u64;
-            kv_size += tbl.kv_size;
+            if i == WRITE_CF {
+                kv_size += tbl.kv_size;
+            }
+
             cfs[i] = Some(tbl)
         }
         let (smallest, biggest) = Self::compute_smallest_biggest(&cfs);

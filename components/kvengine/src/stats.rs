@@ -2,7 +2,7 @@
 
 use bytes::Buf;
 
-use crate::{load_bool, NUM_CFS};
+use crate::{load_bool, NUM_CFS, WRITE_CF};
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -191,7 +191,9 @@ impl super::Shard {
                     entries += cf_tbl.entries as usize;
                     old_entries += cf_tbl.old_entries as usize;
                     tombs += cf_tbl.tombs as usize;
-                    kv_size += cf_tbl.kv_size;
+                    if cf == WRITE_CF {
+                        kv_size += cf_tbl.kv_size;
+                    }
                 }
             }
         }
@@ -213,7 +215,9 @@ impl super::Shard {
                         level_stats.entries += t.entries as usize;
                         level_stats.old_entries += t.old_entries as usize;
                         level_stats.tombs += t.tombs as usize;
-                        level_stats.kv_size += t.kv_size;
+                        if cf == WRITE_CF {
+                            level_stats.kv_size += t.kv_size;
+                        }
                     } else {
                         level_stats.data_size += t.size() / 2;
                         level_stats.index_size += t.index_size() / 2;
@@ -221,7 +225,9 @@ impl super::Shard {
                         level_stats.entries += t.entries as usize / 2;
                         level_stats.old_entries += t.old_entries as usize / 2;
                         level_stats.tombs += t.tombs as usize / 2;
-                        level_stats.kv_size += t.kv_size / 2;
+                        if cf == WRITE_CF {
+                            level_stats.kv_size += t.kv_size / 2;
+                        }
                         partial_tbls += 1;
                     }
                 }

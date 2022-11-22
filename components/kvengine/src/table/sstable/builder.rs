@@ -172,7 +172,7 @@ impl Builder {
             if self.max_ts < val.version {
                 self.max_ts = val.version;
             }
-            self.kv_size += key.len() + val.value_len();
+            self.kv_size += (key.len() + val.value_len()) as u64;
         }
         if val.value_len() == 0 {
             self.tombs += 1;
