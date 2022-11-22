@@ -802,7 +802,7 @@ impl<'a> PeerMsgHandler<'a> {
             if self.ctx.global.importer.get_mode() == SwitchMode::Import {
                 return;
             }
-            if self.ctx.cfg.region_split_keys < 10 {
+            if self.ctx.cfg.region_split_keys < 500 {
                 // For some tests to be effective, we need to split tiny regions.
                 // But tiny region only has mem-table, get_suggest_split_key will return None.
                 // So we handle it specially.
