@@ -206,7 +206,7 @@ impl SSTableCore {
             entries,
             old_entries,
             tombs,
-            kv_size: kv_size.unwrap_or(footer.data_len() as u64),
+            kv_size: kv_size.unwrap_or(size),
             idx,
             old_idx,
         };
