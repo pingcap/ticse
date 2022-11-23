@@ -503,7 +503,7 @@ impl PdRunner {
 
             STORE_SIZE_GAUGE_VEC
                 .with_label_values(&["used", region_id_str, keyspace_id_str])
-                .set(region_stat.approximate_size as i64);
+                .set(region_stat.approximate_kv_size as i64);
         }
 
         STORE_ENGINE_FLOW_VEC
