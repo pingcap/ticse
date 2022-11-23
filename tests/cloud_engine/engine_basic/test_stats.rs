@@ -117,11 +117,7 @@ fn test_shard_stats() {
                 .get_all_shard_id_vers()
                 .into_iter()
                 .map(|id_ver| engine.get_shard(id_ver.id))
-                .map(|shard| {
-                    let shard = shard.unwrap();
-                    shard.refresh_states();
-                    shard.get_estimated_kv_size()
-                })
+                .map(|shard| shard.unwrap().get_estimated_kv_size())
                 .sum()
         };
         let ok = try_wait(
