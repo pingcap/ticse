@@ -469,7 +469,7 @@ impl ClusterClient {
             .merge_region(source_region.id, target_region.id);
     }
 
-    pub fn must_get_key(&mut self, key: &[u8], put_time: Instant) -> Vec<u8> {
+    pub fn must_get_key(&mut self, key: &[u8], put_time: Instant) -> (Vec<u8>, Context) {
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
         let mut region_id = 0;
@@ -484,7 +484,7 @@ impl ClusterClient {
             let store_id = ctx.get_peer().get_store_id();
             let client = self.get_kv_client(store_id);
             let mut get_req = GetRequest::default();
-            get_req.set_context(ctx);
+            get_req.set_context(ctx.clone());
             get_req.set_key(key.to_vec());
             get_req.set_version(u64::MAX);
             let result = client.kv_get(&get_req);
@@ -513,7 +513,7 @@ impl ClusterClient {
                     put_time.saturating_elapsed()
                 );
             }
-            return resp.take_value();
+            return (resp.take_value(), ctx);
         }
         panic!(
             "region {} failed to get key {:?}, errors {:?}, put elapsed {:?}",
@@ -533,13 +533,15 @@ impl ClusterClient {
     }
 
     pub fn verify_key_value(&mut self, key: &[u8], expect_val: &[u8], put_time: Instant) {
-        let val = self.must_get_key(key, put_time);
+        let (val, ctx) = self.must_get_key(key, put_time);
         if val.as_slice() != expect_val {
-            let region_id = self.get_region_id(key);
+            let region_id = ctx.region_id;
+            let region_ver = ctx.get_region_epoch().get_version();
             panic!(
-                "val not equal for key {:?} on region {}, db_len:{}, ref_store_len:{}",
+                "val not equal for key {:?} on region {}:{}, db_len:{}, ref_store_len:{}",
                 key,
                 region_id,
+                region_ver,
                 val.len(),
                 expect_val.len()
             );
