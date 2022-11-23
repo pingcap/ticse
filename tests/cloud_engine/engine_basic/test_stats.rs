@@ -1,5 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use rand::Rng;
 use rfstore::WRITE_CF;
 use test_cloud_server::ServerCluster;
 use tikv_util::config::ReadableSize;
@@ -9,94 +10,137 @@ use crate::alloc_node_id;
 
 #[test]
 fn test_shard_stats() {
+    const TEST_COUNT: i32 = 100;
+    const RANDOM_VALUE_SIZE: usize = 1024;
+    let key_size: usize = i_to_key(0).len();
+
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        // Set small memtable size to make data reach SSTables.
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
-        // Split region to test multiple shards. `split_max_keys` will be 600 (400x3/2).
-        conf.coprocessor.region_split_keys = Some(400);
     });
     let mut client = cluster.new_client();
     let engine = cluster.get_kvengine(node_id);
+    let mut rng = rand::thread_rng();
 
-    for i in 0..=10 {
+    // Reduce compression rate to make `kv_size` & `total_size` comparable.
+    let random_val = |_: usize| -> Vec<u8> {
+        let mut bytes = [0u8; RANDOM_VALUE_SIZE];
+        rand::thread_rng().fill(&mut bytes);
+        bytes.to_vec()
+    };
+
+    let mut expect_kv_size = 0u64;
+    for i in 0..=TEST_COUNT {
+        // Do NOT put kv on i==0 to test for empty engine.
         if i > 0 {
-            client.put_kv((i - 1) * 100..i * 100, i_to_key, i_to_val);
+            let idx = rng.gen_range(0..10);
+            let range = idx * 100..(idx + 1) * 100;
+            if !client.ref_store_contains_key(&i_to_key(range.start)) {
+                expect_kv_size += 100 * (key_size + RANDOM_VALUE_SIZE) as u64;
+            }
+            client.put_kv(range, i_to_key, random_val);
         }
 
-        if i > 6 {
-            // Wait for split
+        // Split region to test for multiple shards.
+        if i == 50 {
+            client.split(&i_to_key(700));
+            client.split(&i_to_key(900));
+            // Wait for split to complete.
             assert!(
-                try_wait(|| engine.get_all_shard_id_vers().len() >= 2, 10),
+                try_wait(|| engine.get_all_shard_id_vers().len() == 3, 10),
                 "not split as expected"
             );
         }
 
-        // Wait for memtable flushing. As we do NOT calculate kv size in memtable.
-        let empty_mem_table = try_wait(
-            || {
-                let mem_table_size: u64 = engine
-                    .get_all_shard_stats()
-                    .iter()
-                    .map(|stats| stats.mem_table_size)
-                    .sum();
-                mem_table_size == 0
-            },
-            10,
-        );
         let all_shard_stats = engine.get_all_shard_stats();
-        assert!(
-            empty_mem_table,
-            "memtable is not empty. Shards: {:?}",
+        let (kv_size, mem_table_size, total_size, kv_size_lower_l0) =
             all_shard_stats
-        );
-        if i == 10 {
-            // Verify we cover levels lower than l0.
-            // The logics for l0 are different with other levels.
-            let kv_size_lower_l0: u64 = all_shard_stats
                 .iter()
-                .map(|stats| -> u64 {
-                    stats.cfs[WRITE_CF]
+                .fold((0u64, 0u64, 0u64, 0u64), |acc, x| {
+                    let kv_size_lower_l0: u64 = x.cfs[WRITE_CF]
                         .levels
                         .iter()
                         .map(|lv_stats| lv_stats.kv_size)
-                        .sum()
-                })
-                .sum();
+                        .sum();
+                    (
+                        acc.0 + x.kv_size,
+                        acc.1 + x.mem_table_size,
+                        acc.2 + x.total_size,
+                        acc.3 + kv_size_lower_l0,
+                    )
+                });
+
+        // Multiple latest versions of a key in different SSTs are not deduplicated.
+        // `mem_table_size` dose NOT calculate into `kv_size`.
+        assert!(
+            kv_size + mem_table_size >= expect_kv_size,
+            "kv_size wrong, kv_size:{}, expect_kv_size:{}, mem_table_size:{}, shards:{:?}",
+            kv_size,
+            expect_kv_size,
+            mem_table_size,
+            all_shard_stats,
+        );
+
+        // `total_size` contains size of WRITE_CF & LOCK_CF.
+        assert!(
+            kv_size <= total_size / 2,
+            "kv_size wrong, kv_size:{}, total_size:{}, shards:{:?}",
+            kv_size,
+            total_size,
+            all_shard_stats
+        );
+
+        if i == TEST_COUNT {
+            // Verify we cover levels lower than l0.
+            // The logics for l0 are different with other levels.
             assert!(
                 kv_size_lower_l0 > 0,
-                ">=l1 not covered. Shards: {:?}",
+                ">=l1 not covered, shards:{:?}",
                 all_shard_stats
             );
         }
 
-        let expect_kv_size = (i * 100 * (KEY_SIZE + VAL_SIZE)) as u64;
-
-        let total_kv_size: u64 = all_shard_stats.iter().map(|stats| stats.kv_size).sum();
-        assert_eq!(
-            total_kv_size, expect_kv_size,
-            "kv_size wrong. Shards: {:?}",
-            all_shard_stats
-        );
-
+        // Verify `Engine::get_engine_stats` interface.
         let engine_stats = kvengine::Engine::get_engine_stats(all_shard_stats);
         assert_eq!(
-            engine_stats.kv_size, expect_kv_size,
-            "engine.kv_size wrong. Engine: {:?}",
+            engine_stats.kv_size, kv_size,
+            "engine.kv_size wrong, engine:{:?}",
             engine_stats
         );
 
-        let estimated_kv_size: u64 = engine
-            .get_all_shard_id_vers()
-            .into_iter()
-            .map(|id_ver| engine.get_shard(id_ver.id))
-            .map(|shard| {
-                let shard = shard.unwrap();
-                shard.refresh_states();
-                shard.get_estimated_kv_size()
-            })
-            .sum();
-        assert_eq!(estimated_kv_size, total_kv_size, "estimated_kv_size wrong");
+        // Verify `Shard.get_estimated_kv_size()` interface.
+        // Retry as the `kv_size` would change over time due to compaction.
+        let get_estimated_kv_size = || -> u64 {
+            engine
+                .get_all_shard_id_vers()
+                .into_iter()
+                .map(|id_ver| engine.get_shard(id_ver.id))
+                .map(|shard| {
+                    let shard = shard.unwrap();
+                    shard.refresh_states();
+                    shard.get_estimated_kv_size()
+                })
+                .sum()
+        };
+        let ok = try_wait(
+            || {
+                let kv_size: u64 = engine
+                    .get_all_shard_stats()
+                    .into_iter()
+                    .map(|x| x.kv_size)
+                    .sum();
+                get_estimated_kv_size() == kv_size
+            },
+            10,
+        );
+        assert!(
+            ok,
+            "estimated_kv_size wrong, estimated_kv_size:{}, shards:{:?}",
+            get_estimated_kv_size(),
+            engine.get_all_shard_stats()
+        );
     }
 
     cluster.stop();
