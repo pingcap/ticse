@@ -2916,7 +2916,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingyu/tidbcloud-kvproto.git?branch=add-region-kv-size#fc08c59af2320490ce2e77e500936602f344ad78"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-6.2-dev-tier#abafd67fdf9bce498f44f9bbf4ec9b7c5bf6eb51"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
