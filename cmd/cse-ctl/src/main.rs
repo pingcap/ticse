@@ -4,7 +4,9 @@
 extern crate serde_derive;
 
 mod backup;
+mod common;
 mod dfsgc;
+mod recover_point;
 mod restore;
 mod unsafe_recover;
 
@@ -15,9 +17,10 @@ use clap::{Parser, Subcommand};
 use crate::{
     backup::{execute_backup, BackupArgs},
     dfsgc::{execute_dfsgc, DFSGCArgs},
+    recover_point::{execute_recover_point, RecoverPointArgs},
     restore::{execute_restore, RestoreArgs},
     unsafe_recover::{execute_unsafe_recover, UnsafeRecoverArgs},
-    Commands::{Backup, Restore, UnsafeRecover, DFSGC},
+    Commands::{Backup, RecoverPoint, Restore, UnsafeRecover, DFSGC},
 };
 
 fn main() {
@@ -35,6 +38,9 @@ fn main() {
         }
         Restore(restore_args) => {
             execute_restore(restore_args);
+        }
+        RecoverPoint(recover_point) => {
+            execute_recover_point(recover_point);
         }
     }
 }
@@ -65,4 +71,6 @@ pub enum Commands {
     Backup(BackupArgs),
     /// Restore a backup.
     Restore(RestoreArgs),
+    /// Restore to a point
+    RecoverPoint(RecoverPointArgs),
 }
