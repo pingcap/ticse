@@ -77,7 +77,7 @@ pub(crate) async fn request_recover_point_store(
     tx: SyncSender<Result<u64, String>>,
 ) {
     let uri = Uri::from_str(&format!(
-        "http://{}/kvengine/recover-point",
+        "http://{}/recover-point",
         &store.status_address
     ))
     .unwrap();

@@ -727,7 +727,7 @@ impl StatusServer {
                                 )
                                 .await
                             }
-                            (Method::POST, path) if path.starts_with("/kvengine/recover-point") => {
+                            (Method::POST, path) if path.starts_with("/recover-point") => {
                                 Self::recover_point(req, router).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
