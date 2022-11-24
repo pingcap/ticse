@@ -213,6 +213,7 @@ impl Engine {
         for (_, l0) in &source.l0_tables {
             l0_tbls.push(l0.clone())
         }
+        l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
         let mut new_cf_builders = [
             ShardCFBuilder::new(0),
             ShardCFBuilder::new(1),
