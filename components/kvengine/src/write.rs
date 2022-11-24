@@ -117,7 +117,7 @@ impl Engine {
             shard.start.clone(),
             shard.end.clone(),
             data.del_prefixes.clone(),
-            data.truncate_ts.clone(),
+            data.truncate_ts,
             new_mem_tbls,
             data.l0_tbls.clone(),
             data.cfs.clone(),

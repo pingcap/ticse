@@ -13,6 +13,7 @@ use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
 use kvenginepb as pb;
 use slog_global::*;
+use tikv_util::codec::number::U64_SIZE;
 
 use crate::{
     table::{
@@ -45,6 +46,7 @@ pub struct Shard {
 
     pub(crate) estimated_size: AtomicU64,
     pub(crate) estimated_entries: AtomicU64,
+    pub(crate) estimated_kv_size: AtomicU64,
 
     // meta_seq is the raft log index of the applied change set.
     // Because change set are applied in the worker thread, the value is usually smaller
@@ -90,6 +92,7 @@ impl Shard {
             base_version: Default::default(),
             estimated_size: Default::default(),
             estimated_entries: Default::default(),
+            estimated_kv_size: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
@@ -99,8 +102,7 @@ impl Shard {
             shard.set_del_prefix(&val);
         }
         if let Some(val) = get_shard_property(TRUNCATE_TS_KEY, props) {
-            let ts = val.as_slice().get_u64_le();
-            shard.set_truncate_ts(ts);
+            shard.set_truncate_ts(&val);
         }
         shard
     }
@@ -149,15 +151,19 @@ impl Shard {
 
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
-        let mut size = data.get_l0_total_size();
-        let mut entries = data.get_l0_total_entries();
-        data.for_each_level(|_, l| {
-            size += data.get_level_total_size(l);
-            entries += data.get_level_total_entries(l);
+        let (mut size, mut entries, mut kv_size) = data.get_l0_stats();
+        data.for_each_level(|cf, l| {
+            let (lv_size, lv_entries, lv_kv_size) = data.get_level_stats(l);
+            size += lv_size;
+            entries += lv_entries;
+            if cf == WRITE_CF {
+                kv_size += lv_kv_size;
+            }
             false
         });
         store_u64(&self.estimated_size, size);
         store_u64(&self.estimated_entries, entries);
+        store_u64(&self.estimated_kv_size, kv_size);
     }
 
     pub(crate) fn set_del_prefix(&self, val: &[u8]) {
@@ -166,21 +172,7 @@ impl Shard {
             data.start.clone(),
             data.end.clone(),
             DeletePrefixes::unmarshal(val),
-            data.truncate_ts.clone(),
-            data.mem_tbls.clone(),
-            data.l0_tbls.clone(),
-            data.cfs.clone(),
-        );
-        self.set_data(new_data);
-    }
-
-    pub(crate) fn set_truncate_ts(&self, ts: u64) {
-        let data = self.get_data();
-        let new_data = ShardData::new(
-            data.start.clone(),
-            data.end.clone(),
-            data.del_prefixes.clone(),
-            Some(ts),
+            data.truncate_ts,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
             data.cfs.clone(),
@@ -194,12 +186,35 @@ impl Shard {
             data.start.clone(),
             data.end.clone(),
             data.del_prefixes.merge(prefix),
-            data.truncate_ts.clone(),
+            data.truncate_ts,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
+    }
+
+    pub(crate) fn set_truncate_ts(&self, val: &[u8]) {
+        let truncate_ts = TruncateTs::unmarshal(val);
+        let data = self.get_data();
+        if let Some(curr_truncate_ts) = data.truncate_ts {
+            // Accept same value in case of retry.
+            if curr_truncate_ts != truncate_ts {
+                warn!("Ignore another PiTR before the current one has completed";
+                    "current_truncated_ts" => ?curr_truncate_ts, "new_truncated_ts" => ?truncate_ts);
+            }
+        } else {
+            let new_data = ShardData::new(
+                data.start.clone(),
+                data.end.clone(),
+                data.del_prefixes.clone(),
+                Some(truncate_ts),
+                data.mem_tbls.clone(),
+                data.l0_tbls.clone(),
+                data.cfs.clone(),
+            );
+            self.set_data(new_data);
+        }
     }
 
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
@@ -295,7 +310,7 @@ impl Shard {
             self.start.clone(),
             self.end.clone(),
             old_data.del_prefixes.clone(),
-            old_data.truncate_ts.clone(),
+            old_data.truncate_ts,
             new_mem_tbls,
             old_data.l0_tbls.clone(),
             old_data.cfs.clone(),
@@ -317,6 +332,10 @@ impl Shard {
 
     pub fn get_estimated_entries(&self) -> u64 {
         self.estimated_entries.load(Ordering::Relaxed)
+    }
+
+    pub fn get_estimated_kv_size(&self) -> u64 {
+        self.estimated_kv_size.load(Ordering::Relaxed)
     }
 
     pub fn get_initial_flushed(&self) -> bool {
@@ -407,7 +426,7 @@ impl Shard {
             shard_data.start.clone(),
             shard_data.end.clone(),
             shard_data.del_prefixes.clone(),
-            shard_data.truncate_ts.clone(),
+            shard_data.truncate_ts,
             mem_tbls,
             shard_data.l0_tbls.clone(),
             shard_data.cfs.clone(),
@@ -468,7 +487,7 @@ impl ShardData {
         start: Bytes,
         end: Bytes,
         del_prefixes: DeletePrefixes,
-        truncate_ts: Option<u64>,
+        truncate_ts: Option<TruncateTs>,
         mem_tbls: Vec<memtable::CFTable>,
         l0_tbls: Vec<L0Table>,
         cfs: [ShardCF; 3],
@@ -492,7 +511,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) start: Bytes,
     pub(crate) end: Bytes,
     pub(crate) del_prefixes: DeletePrefixes,
-    pub(crate) truncate_ts: Option<u64>,
+    pub(crate) truncate_ts: Option<TruncateTs>,
     pub(crate) mem_tbls: Vec<memtable::CFTable>,
     pub(crate) l0_tbls: Vec<L0Table>,
     pub(crate) cfs: [ShardCF; 3],
@@ -537,59 +556,47 @@ impl ShardDataCore {
     }
 
     pub(crate) fn get_l0_total_size(&self) -> u64 {
-        self.l0_tbls
-            .iter()
-            .map(|l0| {
-                if self.cover_full_table(l0.smallest(), l0.biggest()) {
-                    l0.size()
-                } else {
-                    l0.size() / 2
-                }
-            })
-            .sum()
+        let (total_size, ..) = self.get_l0_stats();
+        total_size
     }
 
-    pub(crate) fn get_l0_total_entries(&self) -> u64 {
-        self.l0_tbls
-            .iter()
-            .map(|l0| {
-                if self.cover_full_table(l0.smallest(), l0.biggest()) {
-                    l0.entries()
-                } else {
-                    l0.entries() / 2
-                }
-            })
-            .sum()
+    // Return (total_size, total_entries, total_kv_size).
+    pub(crate) fn get_l0_stats(&self) -> (u64, u64, u64) {
+        let (mut total_size, mut total_entries, mut total_kv_size) = (0, 0, 0);
+        self.l0_tbls.iter().for_each(|l0| {
+            if self.cover_full_table(l0.smallest(), l0.biggest()) {
+                total_size += l0.size();
+                total_entries += l0.entries();
+                total_kv_size += l0.kv_size();
+            } else {
+                total_size += l0.size() / 2;
+                total_entries += l0.entries() / 2;
+                total_kv_size += l0.kv_size() / 2;
+            }
+        });
+        (total_size, total_entries, total_kv_size)
     }
 
     pub(crate) fn get_level_total_size(&self, level: &LevelHandler) -> u64 {
-        level
-            .tables
-            .iter()
-            .enumerate()
-            .map(|(i, tbl)| {
-                if self.is_over_bound_table(level, i, tbl) {
-                    tbl.size() / 2
-                } else {
-                    tbl.size()
-                }
-            })
-            .sum()
+        let (total_size, ..) = self.get_level_stats(level);
+        total_size
     }
 
-    pub(crate) fn get_level_total_entries(&self, level: &LevelHandler) -> u64 {
-        level
-            .tables
-            .iter()
-            .enumerate()
-            .map(|(i, tbl)| {
-                if self.is_over_bound_table(level, i, tbl) {
-                    tbl.entries as u64 / 2
-                } else {
-                    tbl.entries as u64
-                }
-            })
-            .sum()
+    // Return (total_size, total_entries, total_kv_size).
+    pub(crate) fn get_level_stats(&self, level: &LevelHandler) -> (u64, u64, u64) {
+        let (mut total_size, mut total_entries, mut total_kv_size) = (0, 0, 0);
+        level.tables.iter().enumerate().for_each(|(i, tbl)| {
+            if self.is_over_bound_table(level, i, tbl) {
+                total_size += tbl.size() / 2;
+                total_entries += tbl.entries as u64 / 2;
+                total_kv_size += tbl.kv_size / 2;
+            } else {
+                total_size += tbl.size();
+                total_entries += tbl.entries as u64;
+                total_kv_size += tbl.kv_size;
+            }
+        });
+        (total_size, total_entries, total_kv_size)
     }
 
     fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SSTable) -> bool {
@@ -1030,6 +1037,21 @@ impl DeletePrefixes {
             .iter()
             .map(|p| p.as_slice())
             .zip(self.prefixes_nexts.iter().map(|p| p.as_slice()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(transparent)]
+pub struct TruncateTs(u64);
+
+impl TruncateTs {
+    pub fn marshal(&self) -> [u8; 8] {
+        self.0.to_le_bytes()
+    }
+
+    pub fn unmarshal(mut data: &[u8]) -> Self {
+        assert_eq!(data.len(), U64_SIZE);
+        Self(data.get_u64_le())
     }
 }
 
