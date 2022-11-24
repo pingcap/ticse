@@ -204,7 +204,7 @@ impl Engine {
         new_shard.end = max(old_shard.end.clone(), source_snap.end.clone().into());
         new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         // make sure the new mem-table version is greater than source.
-        let source_mem_tbl_version = source_snap.base_version + source_snap.data_sequence;
+        let source_mem_tbl_version = source_snap.base_version + source.sequence;
         let target_mem_tbl_version = old_shard.base_version + sequence;
         new_shard.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         let old_data = old_shard.get_data();
