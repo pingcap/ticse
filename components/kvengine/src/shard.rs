@@ -13,6 +13,7 @@ use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
 use kvenginepb as pb;
 use slog_global::*;
+use tikv_util::codec::number::U64_SIZE;
 
 use crate::{
     table::{
@@ -62,6 +63,7 @@ pub struct Shard {
 
 pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
+pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
 
 impl Shard {
     pub fn new(
@@ -98,6 +100,9 @@ impl Shard {
         };
         if let Some(val) = get_shard_property(DEL_PREFIXES_KEY, props) {
             shard.set_del_prefix(&val);
+        }
+        if let Some(val) = get_shard_property(TRUNCATE_TS_KEY, props) {
+            shard.set_truncate_ts(&val);
         }
         shard
     }
@@ -167,6 +172,7 @@ impl Shard {
             data.start.clone(),
             data.end.clone(),
             DeletePrefixes::unmarshal(val),
+            data.truncate_ts,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
             data.cfs.clone(),
@@ -180,11 +186,35 @@ impl Shard {
             data.start.clone(),
             data.end.clone(),
             data.del_prefixes.merge(prefix),
+            data.truncate_ts,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
+    }
+
+    pub(crate) fn set_truncate_ts(&self, val: &[u8]) {
+        let truncate_ts = TruncateTs::unmarshal(val);
+        let data = self.get_data();
+        if let Some(curr_truncate_ts) = data.truncate_ts {
+            // Accept same value in case of retry.
+            if curr_truncate_ts != truncate_ts {
+                warn!("Ignore another PiTR before the current one has completed";
+                    "current_truncated_ts" => ?curr_truncate_ts, "new_truncated_ts" => ?truncate_ts);
+            }
+        } else {
+            let new_data = ShardData::new(
+                data.start.clone(),
+                data.end.clone(),
+                data.del_prefixes.clone(),
+                Some(truncate_ts),
+                data.mem_tbls.clone(),
+                data.l0_tbls.clone(),
+                data.cfs.clone(),
+            );
+            self.set_data(new_data);
+        }
     }
 
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
@@ -280,6 +310,7 @@ impl Shard {
             self.start.clone(),
             self.end.clone(),
             old_data.del_prefixes.clone(),
+            old_data.truncate_ts,
             new_mem_tbls,
             old_data.l0_tbls.clone(),
             old_data.cfs.clone(),
@@ -395,6 +426,7 @@ impl Shard {
             shard_data.start.clone(),
             shard_data.end.clone(),
             shard_data.del_prefixes.clone(),
+            shard_data.truncate_ts,
             mem_tbls,
             shard_data.l0_tbls.clone(),
             shard_data.cfs.clone(),
@@ -422,6 +454,7 @@ impl ShardData {
             start,
             end,
             DeletePrefixes::default(),
+            None,
             vec![CFTable::new()],
             vec![],
             [ShardCF::new(0), ShardCF::new(1), ShardCF::new(2)],
@@ -432,6 +465,7 @@ impl ShardData {
         start: Bytes,
         end: Bytes,
         del_prefixes: DeletePrefixes,
+        truncate_ts: Option<TruncateTs>,
         mem_tbls: Vec<memtable::CFTable>,
         l0_tbls: Vec<L0Table>,
         cfs: [ShardCF; 3],
@@ -442,6 +476,7 @@ impl ShardData {
                 start,
                 end,
                 del_prefixes,
+                truncate_ts,
                 mem_tbls,
                 l0_tbls,
                 cfs,
@@ -454,6 +489,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) start: Bytes,
     pub(crate) end: Bytes,
     pub(crate) del_prefixes: DeletePrefixes,
+    pub(crate) truncate_ts: Option<TruncateTs>,
     pub(crate) mem_tbls: Vec<memtable::CFTable>,
     pub(crate) l0_tbls: Vec<L0Table>,
     pub(crate) cfs: [ShardCF; 3],
@@ -975,6 +1011,21 @@ impl DeletePrefixes {
             .iter()
             .map(|p| p.as_slice())
             .zip(self.prefixes_nexts.iter().map(|p| p.as_slice()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(transparent)]
+pub struct TruncateTs(u64);
+
+impl TruncateTs {
+    pub fn marshal(&self) -> [u8; 8] {
+        self.0.to_le_bytes()
+    }
+
+    pub fn unmarshal(mut data: &[u8]) -> Self {
+        assert_eq!(data.len(), U64_SIZE);
+        Self(data.get_u64_le())
     }
 }
 

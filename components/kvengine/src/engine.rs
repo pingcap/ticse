@@ -240,6 +240,7 @@ impl EngineCore {
             shard.start.clone(),
             shard.end.clone(),
             shard.get_data().del_prefixes.clone(),
+            shard.get_data().truncate_ts,
             vec![CFTable::new()],
             l0s,
             scfs,
