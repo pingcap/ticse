@@ -258,6 +258,9 @@ impl RaftBatchSystem {
                 if local_state.state != PeerState::Tombstone {
                     local_states.push(local_state);
                 } else {
+                    ctx.engines
+                        .kv
+                        .remove_shard(local_state.get_region().get_id());
                     tomb_stone_peers.push((peer_id, local_state.get_region().get_id()));
                 }
             });
