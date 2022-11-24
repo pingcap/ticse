@@ -228,7 +228,7 @@ pub(crate) struct Applier {
 
     pub(crate) paused_for_commit_merge: bool,
 
-    pub(crate) commit_merge_parent_snap: Option<kvenginepb::Snapshot>,
+    pub(crate) commit_merge_parent_snaps: VecDeque<kvenginepb::Snapshot>,
 
     pub(crate) commit_merge_source_tables: Option<ChangeSet>,
 
@@ -901,7 +901,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         request: &AdminRequest,
     ) -> Result<(AdminResponse, ApplyResult)> {
-        let parent_snap = self.commit_merge_parent_snap.take().unwrap();
+        let parent_snap = self.commit_merge_parent_snaps.pop_front().unwrap();
         let source_tables = self.commit_merge_source_tables.take().unwrap();
         let region_ver = self.region.get_region_epoch().get_version();
         ctx.engine.commit_merge(
@@ -1201,7 +1201,7 @@ impl Applier {
         parent_snap: kvenginepb::Snapshot,
         source: kvenginepb::ChangeSet,
     ) {
-        self.commit_merge_parent_snap = Some(parent_snap);
+        self.commit_merge_parent_snaps.push_back(parent_snap);
         let is_leader = self.is_leader();
         if let Ok(source_shard) = ctx
             .engine
