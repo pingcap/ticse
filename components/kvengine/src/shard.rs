@@ -433,7 +433,8 @@ impl Shard {
         self.is_active()
             && self.get_initial_flushed()
             && (self.get_compaction_priority().is_some()
-                || self.get_data().ready_to_destroy_range())
+                || self.get_data().ready_to_destroy_range()
+                || self.get_data().ready_to_truncate_ts())
     }
 
     pub(crate) fn add_parent_mem_tbls(&self, parent: Arc<Shard>) {
@@ -627,6 +628,10 @@ impl ShardDataCore {
                     .delete_ranges()
                     .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
             })
+    }
+
+    pub fn ready_to_truncate_ts(&self) -> bool {
+        self.truncate_ts.is_some()
     }
 }
 
