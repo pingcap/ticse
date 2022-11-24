@@ -292,11 +292,13 @@ impl ClusterClient {
             .get_region(&encode_bytes(key))
             .unwrap()
             .into();
-        if let Some(old) = self.regions.insert(region.id, region.clone()) {
-            self.region_ranges.remove(&old.raw_end);
+        for (raw_end, id) in self.get_regions_in_range(&region.raw_start, &region.raw_end) {
+            self.region_ranges.remove(&raw_end);
+            self.regions.remove(&id);
         }
         self.region_ranges
             .insert(region.raw_end.clone(), region.id_ver());
+        self.regions.insert(region.id, region.clone());
         self.get_region_from_cache(key).unwrap()
     }
 
