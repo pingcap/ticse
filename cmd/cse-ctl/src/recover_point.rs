@@ -76,11 +76,7 @@ pub(crate) async fn request_recover_point_store(
     recover_ts: u64,
     tx: SyncSender<Result<u64, String>>,
 ) {
-    let uri = Uri::from_str(&format!(
-        "http://{}/recover-point",
-        &store.status_address
-    ))
-    .unwrap();
+    let uri = Uri::from_str(&format!("http://{}/recover-point", &store.status_address)).unwrap();
     let store_id = store.get_id();
     let mut body_map = HashMap::new();
     body_map.insert("cluster_id".to_string(), cluster_id.to_string());
@@ -89,7 +85,9 @@ pub(crate) async fn request_recover_point_store(
     let req = Request::post(uri).body(Body::from(json_string)).unwrap();
     match send_request_to_store(req, store).await {
         Ok(_) => tx.send(Ok(store_id)).unwrap(),
-        Err(e) => tx.send(Err(format!("Store {:?} failed, {:?}", store_id, e))).unwrap(),
+        Err(e) => tx
+            .send(Err(format!("Store {:?} failed, {:?}", store_id, e)))
+            .unwrap(),
     }
 }
 

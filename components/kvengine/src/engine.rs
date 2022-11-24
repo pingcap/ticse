@@ -486,11 +486,11 @@ impl EngineCore {
     pub fn get_max_ts(&self) -> u64 {
         let mut max_ts = 0;
         self.shards.iter().for_each(|x| {
-                let shard_max_ts = x.get_max_ts();
-                if max_ts < shard_max_ts {
-                    max_ts = shard_max_ts;
-                }
-            });
+            let shard_max_ts = x.get_max_ts();
+            if max_ts < shard_max_ts {
+                max_ts = shard_max_ts;
+            }
+        });
         return max_ts;
     }
 

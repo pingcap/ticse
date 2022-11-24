@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Buf;
 use fail::fail_point;
-use kvengine::{Shard, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY, TruncateTs};
+use kvengine::{Shard, TruncateTs, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY};
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
@@ -1060,7 +1060,11 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
         }
-        info!("on truncate ts {:?} of region {:?}", truncate_ts, id_ver.id());
+        info!(
+            "on truncate ts {:?} of region {:?}",
+            truncate_ts,
+            id_ver.id()
+        );
         let mut cmd = self.new_raft_cmd_request();
         let mut cs = kvengine::new_change_set(id_ver.id(), id_ver.ver());
         cs.set_property_key(TRUNCATE_TS_KEY.to_string());

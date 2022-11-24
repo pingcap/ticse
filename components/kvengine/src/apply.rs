@@ -109,6 +109,9 @@ impl EngineCore {
         } else if cs.has_ingest_files() {
             self.apply_ingest_files(&shard, &cs)?;
         }
+        if cs.get_property_key() == TRUNCATE_TS_KEY {
+            shard.set_truncate_ts(cs.get_property_value())
+        }
         self.refresh_shard_states(&shard);
         Ok(())
     }
@@ -301,6 +304,7 @@ impl EngineCore {
     }
 
     fn apply_truncate_ts(&self, shard: &Shard, cs: &ChangeSet) {
+        info!("apply truncate ts in engine, shard {:?}", shard.id);
         assert!(cs.has_truncate_ts());
         let truncate_ts = cs.get_truncate_ts();
         let data = shard.get_data();

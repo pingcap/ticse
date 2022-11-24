@@ -318,7 +318,7 @@ pub enum CasualMessage {
         ts: u64,
         shard_ver: u64,
         callback: Callback,
-    }
+    },
 }
 
 impl fmt::Debug for CasualMessage {

@@ -16,7 +16,7 @@ use bytes::Buf;
 use collections::HashMap;
 use flate2::{write::GzEncoder, Compression};
 use futures::{
-    compat::{Compat01As03, Stream01CompatExt, Future01CompatExt},
+    compat::{Compat01As03, Future01CompatExt, Stream01CompatExt},
     future::{ok, poll_fn},
     prelude::*,
 };
@@ -41,7 +41,10 @@ use openssl::{
 use pin_project::pin_project;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
-use rfstore::{RaftRouter, RaftStoreRouter, store::{CasualMessage, Callback}};
+use rfstore::{
+    store::{Callback, CasualMessage},
+    RaftRouter, RaftStoreRouter,
+};
 use security::{self, SecurityConfig};
 use serde_json::Value;
 use tikv::{
@@ -545,10 +548,13 @@ impl StatusServer {
     ) -> hyper::Result<Response<Body>> {
         let (cluster_id, recover_ts) = Self::get_cluster_and_recover_ts(req).await?;
         if recover_ts == 0 {
-            warn!( "Invalid recover ts for cluster {:?}", cluster_id);
+            warn!("Invalid recover ts for cluster {:?}", cluster_id);
             return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid recover ts"));
         }
-        info!("Begin recover ts {:?} for cluster {:?}", recover_ts, cluster_id );
+        info!(
+            "Begin recover ts {:?} for cluster {:?}",
+            recover_ts, cluster_id
+        );
         let all_shards = engine.get_all_shard_id_vers();
         let mut region_futures = vec![];
         for id_ver in &all_shards {
@@ -557,21 +563,26 @@ impl StatusServer {
                 cb(());
             }));
             region_futures.push(fu);
-            router.send_casual_msg(id_ver.id, 
+            router.send_casual_msg(
+                id_ver.id,
                 CasualMessage::TruncateTs {
                     ts: recover_ts,
                     shard_ver: id_ver.ver,
                     callback,
-                });
+                },
+            );
         }
         let _ = futures::future::join_all(region_futures).await;
         // Wait and check if all regions have deleted the data larger than truncate ts.
         let mut regions_applied = false;
         for i in 1..=5 {
             let engine_ts = engine.get_max_ts();
-            regions_applied = engine_ts < recover_ts;
+            regions_applied = engine_ts <= recover_ts;
             if !regions_applied {
-                info!("engine ts {:?} is still larger than recover ts {:?}", engine_ts, recover_ts);
+                info!(
+                    "engine ts {:?} is still larger than recover ts {:?}",
+                    engine_ts, recover_ts
+                );
                 let deadline = std::time::Instant::now() + Duration::from_secs(i);
                 let _ = GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.is_ok();
                 continue;
@@ -584,8 +595,10 @@ impl StatusServer {
             for id_ver in all_shards {
                 let res = engine.get_shard_with_ver(id_ver.id, id_ver.ver);
                 if res.is_err() {
-                    return Ok(make_response(StatusCode::BAD_REQUEST,
-                        "Range version changed during truncate ts."));
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        "Range version changed during truncate ts.",
+                    ));
                 }
             }
         } else {

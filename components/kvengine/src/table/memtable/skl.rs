@@ -16,7 +16,8 @@ use super::arena::*;
 use crate::{
     table::{
         is_deleted,
-        table::{Iterator, Value}, BIT_DELETE,
+        table::{Iterator, Value},
+        BIT_DELETE,
     },
     SnapAccess,
 };
@@ -689,6 +690,10 @@ impl SkipListCore {
         self.data_max_ts.load(Ordering::Acquire)
     }
 
+    pub(crate) fn update_data_max_ts(&self, ts: u64) {
+        self.data_max_ts.store(ts, Ordering::Release);
+    }
+
     fn delete_with_hint(&self, key: &[u8], h: &mut Hint) -> bool {
         let list_height = self.get_height();
         let recompute_height = self.calculate_recompute_height(key, h, list_height);
@@ -968,7 +973,13 @@ mod tests {
         let key_cnt = 10;
         let mut wb = WriteBatch::new();
         for i in 0..key_cnt {
-            wb.put(new_key(i).as_bytes(), 56, &[0], i as u64, new_value(i).as_bytes());
+            wb.put(
+                new_key(i).as_bytes(),
+                56,
+                &[0],
+                i as u64,
+                new_value(i).as_bytes(),
+            );
         }
         l.put_batch_impl(&mut wb, None, 0);
         for i in 0..key_cnt {
