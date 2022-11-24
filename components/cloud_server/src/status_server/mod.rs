@@ -517,6 +517,46 @@ impl StatusServer {
         })
     }
 
+    async fn recover_point(
+        req: Request<Body>,
+        _router: RaftRouter,
+    ) -> hyper::Result<Response<Body>> {
+        let mut body = Vec::new();
+        req.into_body()
+            .try_for_each(|bytes| {
+                body.extend(bytes);
+                ok(())
+            })
+            .await?;
+        let args = decode_json(&body).unwrap_or_default();
+        let cluster_id = args
+            .get("cluster_id")
+            .map(|v| u64::from_str(v).unwrap_or_default())
+            .unwrap_or_default();
+        let recover_ts = args
+            .get("recover_ts")
+            .map(|v| u64::from_str(v).unwrap_or_default())
+            .unwrap_or_default();
+        if recover_ts == 0 {
+            warn!(
+                "Invalid recover ts {:?} for cluster {:?}",
+                args.get("recover_ts"),
+                cluster_id
+            );
+            return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid recover ts"));
+        }
+        info!(
+            "Begin recover ts {:?} for cluster {:?}",
+            recover_ts,
+            cluster_id
+        );
+        // TODO: implement recover point.
+        return Ok(make_response(
+            StatusCode::NOT_IMPLEMENTED,
+            format!("recover in point {:?} unimplemented", recover_ts),
+        ));
+    }
+
     pub fn stop(self) {
         let _ = self.tx.send(());
         self.thread_pool.shutdown_timeout(Duration::from_secs(3));
@@ -686,6 +726,9 @@ impl StatusServer {
                                     cfg_controller.get_current().dfs.clone(),
                                 )
                                 .await
+                            }
+                            (Method::POST, path) if path.starts_with("/recover-point") => {
+                                Self::recover_point(req, router).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, engine.comp_client.clone()).await
