@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use super::{Arena, SkipList};
+use super::{Arena, SkipList, WriteBatch};
 use crate::{Iterator, NUM_CFS};
 
 #[derive(Clone)]
@@ -142,5 +142,25 @@ impl CFTableCore {
             }
         }
         return max_ts;
+    }
+
+    pub(crate) fn truncate_ts(&self, ts: u64) {
+        for cf in 0..NUM_CFS {
+            let skl = &self.tbls[cf];
+            if skl.data_max_ts() < ts {
+                continue;
+            }
+            let mut write_batch = WriteBatch::new();
+            let mut iter = skl.new_iterator(false);
+            iter.seek_to_first();
+            while iter.valid() {
+                let value = iter.value();
+                if value.version > ts {
+                    write_batch.delete(iter.key(), value.version);
+                } 
+                iter.next();
+            }
+            skl.delete_batch(&mut write_batch, cf)
+        }
     }
 }

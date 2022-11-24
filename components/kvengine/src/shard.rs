@@ -196,6 +196,10 @@ impl Shard {
 
     pub(crate) fn set_truncate_ts(&self, val: &[u8]) {
         let truncate_ts = TruncateTs::unmarshal(val);
+        warn!("set truncate ts {:?} for shard {:?}-{:?}", truncate_ts, self.engine_id, self.id);
+        if self.get_max_ts() < truncate_ts.into_inner() {
+            return;
+        }
         let data = self.get_data();
         if let Some(curr_truncate_ts) = data.truncate_ts {
             // Accept same value in case of retry.
@@ -204,12 +208,16 @@ impl Shard {
                     "current_truncated_ts" => ?curr_truncate_ts, "new_truncated_ts" => ?truncate_ts);
             }
         } else {
+            let new_mem_tbls = data.mem_tbls.clone();
+            for mem_tbl in &new_mem_tbls {
+                mem_tbl.truncate_ts(truncate_ts.into_inner());
+            }
             let new_data = ShardData::new(
                 data.start.clone(),
                 data.end.clone(),
                 data.del_prefixes.clone(),
                 Some(truncate_ts),
-                data.mem_tbls.clone(),
+                new_mem_tbls,
                 data.l0_tbls.clone(),
                 data.cfs.clone(),
             );
@@ -280,6 +288,10 @@ impl Shard {
 
     pub fn set_property(&self, key: &str, val: &[u8]) {
         self.properties.set(key, val);
+    }
+
+    pub fn remove_property(&self, key: &str) -> Option<(String, Bytes)> {
+        self.properties.remove(key)
     }
 
     pub(crate) fn load_mem_table_version(&self) -> u64 {
@@ -1052,6 +1064,22 @@ impl TruncateTs {
     pub fn unmarshal(mut data: &[u8]) -> Self {
         assert_eq!(data.len(), U64_SIZE);
         Self(data.get_u64_le())
+    }
+
+    pub fn into_inner(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for TruncateTs {
+    fn from(ts: u64) -> TruncateTs {
+        TruncateTs(ts)
+    }
+}
+
+impl From<&u64> for TruncateTs {
+    fn from(ts: &u64) -> TruncateTs {
+        TruncateTs(*ts)
     }
 }
 

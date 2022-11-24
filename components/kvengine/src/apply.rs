@@ -351,13 +351,13 @@ impl EngineCore {
             shard.start.clone(),
             shard.end.clone(),
             data.del_prefixes.clone(),
-            None,
+            None, // clean the truncate_ts.
             data.mem_tbls.clone(),
             new_l0s,
             new_cfs,
         );
         shard.set_data(new_data);
-        shard.set_property(TRUNCATE_TS_KEY, b"");
+        shard.remove_property(TRUNCATE_TS_KEY);
         let del_files = truncate_ts
             .get_table_deletes()
             .iter()

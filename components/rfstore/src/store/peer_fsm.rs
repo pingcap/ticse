@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Buf;
 use fail::fail_point;
-use kvengine::{Shard, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY};
+use kvengine::{Shard, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY, TruncateTs};
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
@@ -1064,7 +1064,8 @@ impl<'a> PeerMsgHandler<'a> {
         let mut cmd = self.new_raft_cmd_request();
         let mut cs = kvengine::new_change_set(id_ver.id(), id_ver.ver());
         cs.set_property_key(TRUNCATE_TS_KEY.to_string());
-        cs.set_property_value(truncate_ts.to_string().as_bytes().to_vec());
+        let property_value = TruncateTs::from(truncate_ts).marshal().to_vec();
+        cs.set_property_value(property_value);
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
