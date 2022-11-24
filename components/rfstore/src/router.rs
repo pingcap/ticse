@@ -166,7 +166,7 @@ impl RaftRouter {
         }
     }
 
-    pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
+    pub fn send(&self, id: u64, msg: PeerMsg) {
         if let Err(err) = self.peer_sender.send((id, msg)) {
             warn!("send failed {:?}", err)
         }

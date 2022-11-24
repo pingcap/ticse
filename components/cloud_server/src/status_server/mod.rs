@@ -16,7 +16,7 @@ use bytes::Buf;
 use collections::HashMap;
 use flate2::{write::GzEncoder, Compression};
 use futures::{
-    compat::{Compat01As03, Stream01CompatExt},
+    compat::{Compat01As03, Stream01CompatExt, Future01CompatExt},
     future::{ok, poll_fn},
     prelude::*,
 };
@@ -41,7 +41,7 @@ use openssl::{
 use pin_project::pin_project;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
-use rfstore::RaftRouter;
+use rfstore::{RaftRouter, RaftStoreRouter, store::{CasualMessage, Callback}};
 use security::{self, SecurityConfig};
 use serde_json::Value;
 use tikv::{
@@ -517,10 +517,7 @@ impl StatusServer {
         })
     }
 
-    async fn recover_point(
-        req: Request<Body>,
-        _router: RaftRouter,
-    ) -> hyper::Result<Response<Body>> {
+    async fn get_cluster_and_recover_ts(req: Request<Body>) -> hyper::Result<(u64, u64)> {
         let mut body = Vec::new();
         req.into_body()
             .try_for_each(|bytes| {
@@ -537,23 +534,67 @@ impl StatusServer {
             .get("recover_ts")
             .map(|v| u64::from_str(v).unwrap_or_default())
             .unwrap_or_default();
+
+        return Ok((cluster_id, recover_ts));
+    }
+
+    async fn recover_point(
+        req: Request<Body>,
+        engine: kvengine::Engine,
+        router: RaftRouter,
+    ) -> hyper::Result<Response<Body>> {
+        let (cluster_id, recover_ts) = Self::get_cluster_and_recover_ts(req).await?;
         if recover_ts == 0 {
-            warn!(
-                "Invalid recover ts {:?} for cluster {:?}",
-                args.get("recover_ts"),
-                cluster_id
-            );
+            warn!( "Invalid recover ts for cluster {:?}", cluster_id);
             return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid recover ts"));
         }
-        info!(
-            "Begin recover ts {:?} for cluster {:?}",
-            recover_ts,
-            cluster_id
-        );
-        // TODO: implement recover point.
+        info!("Begin recover ts {:?} for cluster {:?}", recover_ts, cluster_id );
+        let all_shards = engine.get_all_shard_id_vers();
+        let mut region_futures = vec![];
+        for id_ver in &all_shards {
+            let (cb, fu) = paired_future_callback();
+            let callback = Callback::write(Box::new(move |_| {
+                cb(());
+            }));
+            region_futures.push(fu);
+            router.send_casual_msg(id_ver.id, 
+                CasualMessage::TruncateTs {
+                    ts: recover_ts,
+                    shard_ver: id_ver.ver,
+                    callback,
+                });
+        }
+        let _ = futures::future::join_all(region_futures).await;
+        // Wait and check if all regions have deleted the data larger than truncate ts.
+        let mut regions_applied = false;
+        for i in 1..=5 {
+            let engine_ts = engine.get_max_ts();
+            regions_applied = engine_ts < recover_ts;
+            if !regions_applied {
+                info!("engine ts {:?} is still larger than recover ts {:?}", engine_ts, recover_ts);
+                let deadline = std::time::Instant::now() + Duration::from_secs(i);
+                let _ = GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.is_ok();
+                continue;
+            } else {
+                break;
+            }
+        }
+        if regions_applied {
+            // At last, make sure all shards exists and not split.
+            for id_ver in all_shards {
+                let res = engine.get_shard_with_ver(id_ver.id, id_ver.ver);
+                if res.is_err() {
+                    return Ok(make_response(StatusCode::BAD_REQUEST,
+                        "Range version changed during truncate ts."));
+                }
+            }
+        } else {
+            return Ok(make_response(StatusCode::REQUEST_TIMEOUT, "Timeout"));
+        }
+
         return Ok(make_response(
-            StatusCode::NOT_IMPLEMENTED,
-            format!("recover in point {:?} unimplemented", recover_ts),
+            StatusCode::OK,
+            format!("recover in point {:?} succeed", recover_ts),
         ));
     }
 
@@ -728,7 +769,7 @@ impl StatusServer {
                                 .await
                             }
                             (Method::POST, path) if path.starts_with("/recover-point") => {
-                                Self::recover_point(req, router).await
+                                Self::recover_point(req, engine, router).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, engine.comp_client.clone()).await

@@ -61,6 +61,7 @@ pub struct Shard {
 
 pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
+pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
 
 impl Shard {
     pub fn new(
@@ -96,6 +97,10 @@ impl Shard {
         };
         if let Some(val) = get_shard_property(DEL_PREFIXES_KEY, props) {
             shard.set_del_prefix(&val);
+        }
+        if let Some(val) = get_shard_property(TRUNCATE_TS_KEY, props) {
+            let ts = val.as_slice().get_u64_le();
+            shard.set_truncate_ts(ts);
         }
         shard
     }
@@ -161,6 +166,21 @@ impl Shard {
             data.start.clone(),
             data.end.clone(),
             DeletePrefixes::unmarshal(val),
+            data.truncate_ts.clone(),
+            data.mem_tbls.clone(),
+            data.l0_tbls.clone(),
+            data.cfs.clone(),
+        );
+        self.set_data(new_data);
+    }
+
+    pub(crate) fn set_truncate_ts(&self, ts: u64) {
+        let data = self.get_data();
+        let new_data = ShardData::new(
+            data.start.clone(),
+            data.end.clone(),
+            data.del_prefixes.clone(),
+            Some(ts),
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
             data.cfs.clone(),
@@ -174,6 +194,7 @@ impl Shard {
             data.start.clone(),
             data.end.clone(),
             data.del_prefixes.merge(prefix),
+            data.truncate_ts.clone(),
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
             data.cfs.clone(),
@@ -274,6 +295,7 @@ impl Shard {
             self.start.clone(),
             self.end.clone(),
             old_data.del_prefixes.clone(),
+            old_data.truncate_ts.clone(),
             new_mem_tbls,
             old_data.l0_tbls.clone(),
             old_data.cfs.clone(),
@@ -385,11 +407,34 @@ impl Shard {
             shard_data.start.clone(),
             shard_data.end.clone(),
             shard_data.del_prefixes.clone(),
+            shard_data.truncate_ts.clone(),
             mem_tbls,
             shard_data.l0_tbls.clone(),
             shard_data.cfs.clone(),
         );
         self.set_data(new_data);
+    }
+
+    // in normal cases, the writable mem-table's max_ts should be the max_ts.
+    // However, in truncate ts scenario, the tables' ts is not ordered. Just iter all tables.
+    pub(crate) fn get_max_ts(&self) -> u64 {
+        let mut max_ts = 0;
+        let guard = self.data.read().unwrap();
+        for mem_table in &guard.mem_tbls {
+            let table_ts = mem_table.data_max_ts();
+            if max_ts < table_ts {
+                max_ts = table_ts;
+            }
+        }
+        guard.for_each_level(|_cf, lh| {
+            for tbl in lh.tables.iter() {
+                if max_ts < tbl.max_ts {
+                    max_ts = tbl.max_ts;
+                }
+            }
+            false
+        });
+        max_ts
     }
 }
 
@@ -412,6 +457,7 @@ impl ShardData {
             start,
             end,
             DeletePrefixes::default(),
+            None,
             vec![CFTable::new()],
             vec![],
             [ShardCF::new(0), ShardCF::new(1), ShardCF::new(2)],
@@ -422,6 +468,7 @@ impl ShardData {
         start: Bytes,
         end: Bytes,
         del_prefixes: DeletePrefixes,
+        truncate_ts: Option<u64>,
         mem_tbls: Vec<memtable::CFTable>,
         l0_tbls: Vec<L0Table>,
         cfs: [ShardCF; 3],
@@ -432,6 +479,7 @@ impl ShardData {
                 start,
                 end,
                 del_prefixes,
+                truncate_ts,
                 mem_tbls,
                 l0_tbls,
                 cfs,
@@ -444,6 +492,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) start: Bytes,
     pub(crate) end: Bytes,
     pub(crate) del_prefixes: DeletePrefixes,
+    pub(crate) truncate_ts: Option<u64>,
     pub(crate) mem_tbls: Vec<memtable::CFTable>,
     pub(crate) l0_tbls: Vec<L0Table>,
     pub(crate) cfs: [ShardCF; 3],
@@ -801,6 +850,10 @@ impl Properties {
     pub fn get(&self, key: &str) -> Option<Bytes> {
         let bin = self.m.get(key)?;
         Some(bin.value().clone())
+    }
+
+    pub fn remove(&self, key: &str) -> Option<(String, Bytes)>{
+        self.m.remove(key)
     }
 
     pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {

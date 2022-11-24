@@ -132,4 +132,15 @@ impl CFTableCore {
         }
         false
     }
+
+    pub(crate) fn data_max_ts(&self) -> u64 {
+        let mut max_ts = 0;
+        for cf in 0..NUM_CFS {
+            let tbl = &self.tbls[cf];
+            if tbl.data_max_ts() > max_ts {
+                max_ts = tbl.data_max_ts();
+            }
+        }
+        return max_ts;
+    }
 }
