@@ -168,8 +168,6 @@ impl ShardMeta {
             } else {
                 self.properties
                     .set(cs.get_property_key(), cs.get_property_value());
-                info!("set property key {:?} and value {:?} in shard meta {:?}",
-                    cs.get_property_key(), cs.get_property_value(), self.id);
             }
             return;
         }
@@ -356,7 +354,7 @@ impl ShardMeta {
     }
 
     fn apply_truncate_ts(&mut self, cs: &pb::ChangeSet) {
-        info!("apply truncate ts in meta {:?}", self.id);
+        debug!("apply truncate ts in meta {:?}", self.id);
         assert!(cs.has_truncate_ts());
         let truncate_ts = cs.get_truncate_ts();
         for deleted in truncate_ts.get_table_deletes() {

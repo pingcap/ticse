@@ -460,7 +460,6 @@ impl Shard {
                 max_ts = table_ts;
             }
         }
-        info!("max in shard {:?} mem table is {:?}", self.id, max_ts);
         guard.for_each_level(|_cf, lh| {
             for tbl in lh.tables.iter() {
                 if max_ts < tbl.max_ts {
@@ -469,7 +468,6 @@ impl Shard {
             }
             false
         });
-        info!("max in shard {:?} is {:?}", self.id, max_ts);
         max_ts
     }
 }

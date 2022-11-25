@@ -304,7 +304,7 @@ impl EngineCore {
     }
 
     fn apply_truncate_ts(&self, shard: &Shard, cs: &ChangeSet) {
-        info!("apply truncate ts in engine, shard {:?}", shard.id);
+        debug!("apply truncate ts in engine, shard {:?}", shard.id);
         assert!(cs.has_truncate_ts());
         let truncate_ts = cs.get_truncate_ts();
         let data = shard.get_data();

@@ -1048,7 +1048,6 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_truncate_ts(&mut self, truncate_ts: u64, shard_ver: u64, callback: Callback) {
-        info!("on truncate ts {:?}", truncate_ts);
         if !self.peer.is_leader() {
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
@@ -1060,11 +1059,6 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
         }
-        info!(
-            "on truncate ts {:?} of region {:?}",
-            truncate_ts,
-            id_ver.id()
-        );
         let mut cmd = self.new_raft_cmd_request();
         let mut cs = kvengine::new_change_set(id_ver.id(), id_ver.ver());
         cs.set_property_key(TRUNCATE_TS_KEY.to_string());

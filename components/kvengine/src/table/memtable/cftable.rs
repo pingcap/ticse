@@ -162,7 +162,6 @@ impl CFTableCore {
             }
             skl.delete_batch(&mut write_batch, cf);
             skl.update_data_max_ts(ts);
-            info!("cf has truncated ts {:?} in cf {:?}", ts, cf);
         }
     }
 }
