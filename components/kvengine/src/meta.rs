@@ -369,6 +369,7 @@ impl ShardMeta {
     fn apply_truncate_ts(&mut self, cs: &pb::ChangeSet) {
         assert!(cs.has_truncate_ts());
         self.apply_table_change(cs.get_truncate_ts());
+        self.properties.remove(TRUNCATE_TS_KEY);
     }
 
     fn apply_ingest_files(&mut self, ingest_files: &pb::IngestFiles) {

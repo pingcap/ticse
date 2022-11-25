@@ -718,8 +718,6 @@ impl Engine {
         let mut cs = self.comp_client.compact(req)?;
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
-        cs.set_property_key(TRUNCATE_TS_KEY.to_string());
-        cs.set_property_value(truncate_ts.marshal().to_vec());
         Ok(Some(cs))
     }
 
