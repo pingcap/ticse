@@ -85,6 +85,16 @@ struct LogLevelRequest {
     pub log_level: slog::Level,
 }
 
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct ShardRecoverPoint {
+    id: u64,
+    ver: u64,
+    cur_max_ts: u64,
+    recover_ts: u64,
+}
+
 pub struct StatusServer {
     thread_pool: Runtime,
     tx: Sender<()>,
@@ -552,12 +562,24 @@ impl StatusServer {
             return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid recover ts"));
         }
         info!(
-            "Begin recover ts {:?} for cluster {:?}",
+            "Begin recover to ts {:?} for cluster {:?}",
             recover_ts, cluster_id
         );
         let all_shards = engine.get_all_shard_id_vers();
         let mut region_futures = vec![];
+        let mut shards_recovered = vec![];
         for id_ver in &all_shards {
+            let shard = engine.get_shard(id_ver.id);
+            // Skip invalid shard id here. Outside should be retry if engine's max_ts is still
+            // larger than recover_ts after a certain duration.
+            if shard.is_none() {
+                continue;
+            }
+            let max_ts = shard.unwrap().get_max_ts();
+            // if shard max_ts is smaller than recover_ts, no need to send message.
+            if max_ts <= recover_ts {
+                continue;
+            }
             let (cb, fu) = paired_future_callback();
             let callback = Callback::write(Box::new(move |_| {
                 cb(());
@@ -571,44 +593,23 @@ impl StatusServer {
                     callback,
                 },
             );
+            let recover_shard = ShardRecoverPoint {
+                id: id_ver.id,
+                ver: id_ver.ver,
+                cur_max_ts: max_ts,
+                recover_ts,
+            };
+            shards_recovered.push(recover_shard);
         }
         let _ = futures::future::join_all(region_futures).await;
-        // Wait and check if all regions have deleted the data larger than truncate ts.
-        let mut regions_applied = false;
-        for i in 1..=5 {
-            let engine_ts = engine.get_max_ts();
-            regions_applied = engine_ts <= recover_ts;
-            if !regions_applied {
-                info!(
-                    "engine ts {:?} is still larger than recover ts {:?}",
-                    engine_ts, recover_ts
-                );
-                let deadline = std::time::Instant::now() + Duration::from_secs(i);
-                let _ = GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.is_ok();
-                continue;
-            } else {
-                break;
-            }
-        }
-        if regions_applied {
-            // At last, make sure all shards exists and not split.
-            for id_ver in all_shards {
-                let res = engine.get_shard_with_ver(id_ver.id, id_ver.ver);
-                if res.is_err() {
-                    return Ok(make_response(
-                        StatusCode::BAD_REQUEST,
-                        "Range version changed during truncate ts.",
-                    ));
-                }
-            }
-        } else {
-            return Ok(make_response(StatusCode::REQUEST_TIMEOUT, "Timeout"));
-        }
-
-        return Ok(make_response(
-            StatusCode::OK,
-            format!("recover in point {:?} succeed", recover_ts),
-        ));
+        let encode_res = serde_json::to_string_pretty(&shards_recovered);
+        Ok(match encode_res {
+            Ok(json) => Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json))
+                .unwrap(),
+            Err(_) => make_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
+        })
     }
 
     pub fn stop(self) {

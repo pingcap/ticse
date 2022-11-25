@@ -451,7 +451,7 @@ impl Shard {
 
     // in normal cases, the writable mem-table's max_ts should be the max_ts.
     // However, in truncate ts scenario, the tables' ts is not ordered. Just iter all tables.
-    pub(crate) fn get_max_ts(&self) -> u64 {
+    pub fn get_max_ts(&self) -> u64 {
         let mut max_ts = 0;
         let guard = self.data.read().unwrap();
         for mem_table in &guard.mem_tbls {
