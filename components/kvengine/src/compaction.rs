@@ -1282,7 +1282,7 @@ fn local_compact(dfs: Arc<dyn dfs::DFS>, req: &CompactionRequest) -> Result<pb::
 fn compact_destroy_range(
     req: &CompactionRequest,
     dfs: Arc<dyn dfs::DFS>,
-) -> Result<pb::DestroyRange> {
+) -> Result<pb::TableChange> {
     assert!(
         req.destroy_range && !req.del_prefixes.is_empty() && !req.in_place_compact_files.is_empty()
     );
@@ -1376,16 +1376,13 @@ fn compact_destroy_range(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
-    let mut destroy = pb::DestroyRange::new();
+    let mut destroy = pb::TableChange::new();
     destroy.set_table_deletes(deletes.into());
     destroy.set_table_creates(creates.into());
     Ok(destroy)
 }
 
-fn compact_truncate_ts(
-    req: &CompactionRequest,
-    dfs: Arc<dyn dfs::DFS>,
-) -> Result<pb::TruncateRange> {
+fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>) -> Result<pb::TableChange> {
     let truncate_ts = req.truncate_ts.unwrap();
     assert!(!req.in_place_compact_files.is_empty());
 
@@ -1440,7 +1437,8 @@ fn compact_truncate_ts(
                 let key = iter.key();
                 let value = iter.value();
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
-                if cf == LOCK_CF || value.version <= truncate_ts {
+                // TODO: handle async commit
+                if cf as usize == LOCK_CF || value.version <= truncate_ts {
                     builder.add(key, value);
                 }
             }
@@ -1479,10 +1477,10 @@ fn compact_truncate_ts(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
-    let mut truncate = pb::TruncateTs::new();
-    truncate.set_table_deletes(deletes.into());
-    truncate.set_table_creates(creates.into());
-    Ok(truncate)
+    let mut table_change = pb::TableChange::new();
+    table_change.set_table_deletes(deletes.into());
+    table_change.set_table_creates(creates.into());
+    Ok(table_change)
 }
 
 pub(crate) enum CompactMsg {

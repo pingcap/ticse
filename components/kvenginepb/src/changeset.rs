@@ -43,8 +43,8 @@ pub struct ChangeSet {
     pub property_key: ::std::string::String,
     pub property_value: ::std::vec::Vec<u8>,
     pub property_merge: bool,
-    pub destroy_range: ::protobuf::SingularPtrField<DestroyRange>,
-    pub truncate_ts: ::protobuf::SingularPtrField<TruncateTs>,
+    pub destroy_range: ::protobuf::SingularPtrField<TableChange>,
+    pub truncate_ts: ::protobuf::SingularPtrField<TableChange>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -419,11 +419,11 @@ impl ChangeSet {
         self.property_merge = v;
     }
 
-    // .enginepb.DestroyRange destroy_range = 18;
+    // .enginepb.TableChange destroy_range = 18;
 
 
-    pub fn get_destroy_range(&self) -> &DestroyRange {
-        self.destroy_range.as_ref().unwrap_or_else(|| DestroyRange::default_instance())
+    pub fn get_destroy_range(&self) -> &TableChange {
+        self.destroy_range.as_ref().unwrap_or_else(|| TableChange::default_instance())
     }
     pub fn clear_destroy_range(&mut self) {
         self.destroy_range.clear();
@@ -434,13 +434,13 @@ impl ChangeSet {
     }
 
     // Param is passed by value, moved
-    pub fn set_destroy_range(&mut self, v: DestroyRange) {
+    pub fn set_destroy_range(&mut self, v: TableChange) {
         self.destroy_range = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_destroy_range(&mut self) -> &mut DestroyRange {
+    pub fn mut_destroy_range(&mut self) -> &mut TableChange {
         if self.destroy_range.is_none() {
             self.destroy_range.set_default();
         }
@@ -448,15 +448,15 @@ impl ChangeSet {
     }
 
     // Take field
-    pub fn take_destroy_range(&mut self) -> DestroyRange {
-        self.destroy_range.take().unwrap_or_else(|| DestroyRange::new())
+    pub fn take_destroy_range(&mut self) -> TableChange {
+        self.destroy_range.take().unwrap_or_else(|| TableChange::new())
     }
 
-    // .enginepb.TruncateTs truncate_ts = 19;
+    // .enginepb.TableChange truncate_ts = 19;
 
 
-    pub fn get_truncate_ts(&self) -> &TruncateTs {
-        self.truncate_ts.as_ref().unwrap_or_else(|| TruncateTs::default_instance())
+    pub fn get_truncate_ts(&self) -> &TableChange {
+        self.truncate_ts.as_ref().unwrap_or_else(|| TableChange::default_instance())
     }
     pub fn clear_truncate_ts(&mut self) {
         self.truncate_ts.clear();
@@ -467,13 +467,13 @@ impl ChangeSet {
     }
 
     // Param is passed by value, moved
-    pub fn set_truncate_ts(&mut self, v: TruncateTs) {
+    pub fn set_truncate_ts(&mut self, v: TableChange) {
         self.truncate_ts = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_truncate_ts(&mut self) -> &mut TruncateTs {
+    pub fn mut_truncate_ts(&mut self) -> &mut TableChange {
         if self.truncate_ts.is_none() {
             self.truncate_ts.set_default();
         }
@@ -481,8 +481,8 @@ impl ChangeSet {
     }
 
     // Take field
-    pub fn take_truncate_ts(&mut self) -> TruncateTs {
-        self.truncate_ts.take().unwrap_or_else(|| TruncateTs::new())
+    pub fn take_truncate_ts(&mut self) -> TableChange {
+        self.truncate_ts.take().unwrap_or_else(|| TableChange::new())
     }
 }
 
@@ -861,12 +861,12 @@ impl ::protobuf::Message for ChangeSet {
                     |m: &ChangeSet| { &m.property_merge },
                     |m: &mut ChangeSet| { &mut m.property_merge },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<DestroyRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TableChange>>(
                     "destroy_range",
                     |m: &ChangeSet| { &m.destroy_range },
                     |m: &mut ChangeSet| { &mut m.destroy_range },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TruncateTs>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TableChange>>(
                     "truncate_ts",
                     |m: &ChangeSet| { &m.truncate_ts },
                     |m: &mut ChangeSet| { &mut m.truncate_ts },
@@ -3770,7 +3770,7 @@ impl ::protobuf::reflect::ProtobufValue for Properties {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct DestroyRange {
+pub struct TableChange {
     // message fields
     pub table_deletes: ::protobuf::RepeatedField<TableDelete>,
     pub table_creates: ::protobuf::RepeatedField<TableCreate>,
@@ -3779,14 +3779,14 @@ pub struct DestroyRange {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a DestroyRange {
-    fn default() -> &'a DestroyRange {
-        <DestroyRange as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a TableChange {
+    fn default() -> &'a TableChange {
+        <TableChange as ::protobuf::Message>::default_instance()
     }
 }
 
-impl DestroyRange {
-    pub fn new() -> DestroyRange {
+impl TableChange {
+    pub fn new() -> TableChange {
         ::std::default::Default::default()
     }
 
@@ -3841,7 +3841,7 @@ impl DestroyRange {
     }
 }
 
-impl ::protobuf::Message for DestroyRange {
+impl ::protobuf::Message for TableChange {
     fn is_initialized(&self) -> bool {
         for v in &self.table_deletes {
             if !v.is_initialized() {
@@ -3932,8 +3932,8 @@ impl ::protobuf::Message for DestroyRange {
         Self::descriptor_static()
     }
 
-    fn new() -> DestroyRange {
-        DestroyRange::new()
+    fn new() -> TableChange {
+        TableChange::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -3946,16 +3946,16 @@ impl ::protobuf::Message for DestroyRange {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TableDelete>>(
                     "tableDeletes",
-                    |m: &DestroyRange| { &m.table_deletes },
-                    |m: &mut DestroyRange| { &mut m.table_deletes },
+                    |m: &TableChange| { &m.table_deletes },
+                    |m: &mut TableChange| { &mut m.table_deletes },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TableCreate>>(
                     "tableCreates",
-                    |m: &DestroyRange| { &m.table_creates },
-                    |m: &mut DestroyRange| { &mut m.table_creates },
+                    |m: &TableChange| { &m.table_creates },
+                    |m: &mut TableChange| { &mut m.table_creates },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<DestroyRange>(
-                    "DestroyRange",
+                ::protobuf::reflect::MessageDescriptor::new::<TableChange>(
+                    "TableChange",
                     fields,
                     file_descriptor_proto()
                 )
@@ -3963,18 +3963,18 @@ impl ::protobuf::Message for DestroyRange {
         }
     }
 
-    fn default_instance() -> &'static DestroyRange {
-        static mut instance: ::protobuf::lazy::Lazy<DestroyRange> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static TableChange {
+        static mut instance: ::protobuf::lazy::Lazy<TableChange> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const DestroyRange,
+            ptr: 0 as *const TableChange,
         };
         unsafe {
-            instance.get(DestroyRange::new)
+            instance.get(TableChange::new)
         }
     }
 }
 
-impl ::protobuf::Clear for DestroyRange {
+impl ::protobuf::Clear for TableChange {
     fn clear(&mut self) {
         self.table_deletes.clear();
         self.table_creates.clear();
@@ -3982,7 +3982,7 @@ impl ::protobuf::Clear for DestroyRange {
     }
 }
 
-impl ::protobuf::PbPrint for DestroyRange {
+impl ::protobuf::PbPrint for TableChange {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut String) {
         ::protobuf::push_message_start(name, buf);
@@ -3995,7 +3995,7 @@ impl ::protobuf::PbPrint for DestroyRange {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for DestroyRange {
+impl ::std::fmt::Debug for TableChange {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
@@ -4005,249 +4005,7 @@ impl ::std::fmt::Debug for DestroyRange {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for DestroyRange {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
-        ::protobuf::reflect::ProtobufValueRef::Message(self)
-    }
-}
-
-#[derive(PartialEq,Clone,Default)]
-pub struct TruncateTs {
-    // message fields
-    pub table_deletes: ::protobuf::RepeatedField<TableDelete>,
-    pub table_creates: ::protobuf::RepeatedField<TableCreate>,
-    // special fields
-    pub unknown_fields: ::protobuf::UnknownFields,
-    pub cached_size: ::protobuf::CachedSize,
-}
-
-impl<'a> ::std::default::Default for &'a TruncateTs {
-    fn default() -> &'a TruncateTs {
-        <TruncateTs as ::protobuf::Message>::default_instance()
-    }
-}
-
-impl TruncateTs {
-    pub fn new() -> TruncateTs {
-        ::std::default::Default::default()
-    }
-
-    // repeated .enginepb.TableDelete tableDeletes = 1;
-
-
-    pub fn get_table_deletes(&self) -> &[TableDelete] {
-        &self.table_deletes
-    }
-    pub fn clear_table_deletes(&mut self) {
-        self.table_deletes.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_table_deletes(&mut self, v: ::protobuf::RepeatedField<TableDelete>) {
-        self.table_deletes = v;
-    }
-
-    // Mutable pointer to the field.
-    pub fn mut_table_deletes(&mut self) -> &mut ::protobuf::RepeatedField<TableDelete> {
-        &mut self.table_deletes
-    }
-
-    // Take field
-    pub fn take_table_deletes(&mut self) -> ::protobuf::RepeatedField<TableDelete> {
-        ::std::mem::replace(&mut self.table_deletes, ::protobuf::RepeatedField::new())
-    }
-
-    // repeated .enginepb.TableCreate tableCreates = 2;
-
-
-    pub fn get_table_creates(&self) -> &[TableCreate] {
-        &self.table_creates
-    }
-    pub fn clear_table_creates(&mut self) {
-        self.table_creates.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_table_creates(&mut self, v: ::protobuf::RepeatedField<TableCreate>) {
-        self.table_creates = v;
-    }
-
-    // Mutable pointer to the field.
-    pub fn mut_table_creates(&mut self) -> &mut ::protobuf::RepeatedField<TableCreate> {
-        &mut self.table_creates
-    }
-
-    // Take field
-    pub fn take_table_creates(&mut self) -> ::protobuf::RepeatedField<TableCreate> {
-        ::std::mem::replace(&mut self.table_creates, ::protobuf::RepeatedField::new())
-    }
-}
-
-impl ::protobuf::Message for TruncateTs {
-    fn is_initialized(&self) -> bool {
-        for v in &self.table_deletes {
-            if !v.is_initialized() {
-                return false;
-            }
-        };
-        for v in &self.table_creates {
-            if !v.is_initialized() {
-                return false;
-            }
-        };
-        true
-    }
-
-    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
-        while !is.eof()? {
-            let (field_number, wire_type) = is.read_tag_unpack()?;
-            match field_number {
-                1 => {
-                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.table_deletes)?;
-                },
-                2 => {
-                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.table_creates)?;
-                },
-                _ => {
-                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
-                },
-            };
-        }
-        ::std::result::Result::Ok(())
-    }
-
-    // Compute sizes of nested messages
-    #[allow(unused_variables)]
-    fn compute_size(&self) -> u32 {
-        let mut my_size = 0;
-        for value in &self.table_deletes {
-            let len = value.compute_size();
-            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
-        };
-        for value in &self.table_creates {
-            let len = value.compute_size();
-            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
-        };
-        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
-        self.cached_size.set(my_size);
-        my_size
-    }
-
-    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
-        for v in &self.table_deletes {
-            os.write_tag(1, ::protobuf::wire_format::WireTypeLengthDelimited)?;
-            os.write_raw_varint32(v.get_cached_size())?;
-            v.write_to_with_cached_sizes(os)?;
-        };
-        for v in &self.table_creates {
-            os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
-            os.write_raw_varint32(v.get_cached_size())?;
-            v.write_to_with_cached_sizes(os)?;
-        };
-        os.write_unknown_fields(self.get_unknown_fields())?;
-        ::std::result::Result::Ok(())
-    }
-
-    fn get_cached_size(&self) -> u32 {
-        self.cached_size.get()
-    }
-
-    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
-        &self.unknown_fields
-    }
-
-    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
-        &mut self.unknown_fields
-    }
-
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
-    }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
-    }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
-        self
-    }
-
-    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
-        Self::descriptor_static()
-    }
-
-    fn new() -> TruncateTs {
-        TruncateTs::new()
-    }
-
-    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
-        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
-            lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
-        };
-        unsafe {
-            descriptor.get(|| {
-                let mut fields = ::std::vec::Vec::new();
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TableDelete>>(
-                    "tableDeletes",
-                    |m: &TruncateTs| { &m.table_deletes },
-                    |m: &mut TruncateTs| { &mut m.table_deletes },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TableCreate>>(
-                    "tableCreates",
-                    |m: &TruncateTs| { &m.table_creates },
-                    |m: &mut TruncateTs| { &mut m.table_creates },
-                ));
-                ::protobuf::reflect::MessageDescriptor::new::<TruncateTs>(
-                    "TruncateTs",
-                    fields,
-                    file_descriptor_proto()
-                )
-            })
-        }
-    }
-
-    fn default_instance() -> &'static TruncateTs {
-        static mut instance: ::protobuf::lazy::Lazy<TruncateTs> = ::protobuf::lazy::Lazy {
-            lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const TruncateTs,
-        };
-        unsafe {
-            instance.get(TruncateTs::new)
-        }
-    }
-}
-
-impl ::protobuf::Clear for TruncateTs {
-    fn clear(&mut self) {
-        self.table_deletes.clear();
-        self.table_creates.clear();
-        self.unknown_fields.clear();
-    }
-}
-
-impl ::protobuf::PbPrint for TruncateTs {
-    #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
-        ::protobuf::push_message_start(name, buf);
-        let old_len = buf.len();
-        ::protobuf::PbPrint::fmt(&self.table_deletes, "table_deletes", buf);
-        ::protobuf::PbPrint::fmt(&self.table_creates, "table_creates", buf);
-        if old_len < buf.len() {
-          buf.push(' ');
-        }
-        buf.push('}');
-    }
-}
-impl ::std::fmt::Debug for TruncateTs {
-    #[allow(unused_variables)]
-    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
-        ::protobuf::PbPrint::fmt(&self.table_deletes, "table_deletes", &mut s);
-        ::protobuf::PbPrint::fmt(&self.table_creates, "table_creates", &mut s);
-        write!(f, "{}", s)
-    }
-}
-
-impl ::protobuf::reflect::ProtobufValue for TruncateTs {
+impl ::protobuf::reflect::ProtobufValue for TableChange {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -4266,9 +4024,9 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x12-\n\x0cingest_files\x18\x0e\x20\x01(\x0b2\x15.enginepb.IngestFilesB\
     \0\x12\x16\n\x0cproperty_key\x18\x0f\x20\x01(\tB\0\x12\x18\n\x0eproperty\
     _value\x18\x10\x20\x01(\x0cB\0\x12\x18\n\x0eproperty_merge\x18\x11\x20\
-    \x01(\x08B\0\x12/\n\rdestroy_range\x18\x12\x20\x01(\x0b2\x16.enginepb.De\
-    stroyRangeB\0\x12+\n\x0btruncate_ts\x18\x13\x20\x01(\x0b2\x14.enginepb.T\
-    runcateTsB\0:\0\"\xa1\x01\n\nCompaction\x12\x0c\n\x02cf\x18\x01\x20\x01(\
+    \x01(\x08B\0\x12.\n\rdestroy_range\x18\x12\x20\x01(\x0b2\x15.enginepb.Ta\
+    bleChangeB\0\x12,\n\x0btruncate_ts\x18\x13\x20\x01(\x0b2\x15.enginepb.Ta\
+    bleChangeB\0:\0\"\xa1\x01\n\nCompaction\x12\x0c\n\x02cf\x18\x01\x20\x01(\
     \x05B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12-\n\x0ctableCreates\
     \x18\x03\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x14\n\ntopDeletes\
     \x18\x04\x20\x03(\x04B\0\x12\x17\n\rbottomDeletes\x18\x05\x20\x03(\x04B\
@@ -4295,12 +4053,10 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     s\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12*\n\nproperties\
     \x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0:\0\"C\n\nProperties\
     \x12\x11\n\x07shardID\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04keys\x18\x02\
-    \x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"n\n\x0cDe\
-    stroyRange\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\x15.enginepb.Tab\
-    leDeleteB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.Ta\
-    bleCreateB\0:\0\"l\n\nTruncateTs\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\
-    \x0b2\x15.enginepb.TableDeleteB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03\
-    (\x0b2\x15.enginepb.TableCreateB\0:\0B\0b\x06proto3\
+    \x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"m\n\x0bTa\
+    bleChange\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\x15.enginepb.Tabl\
+    eDeleteB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.Tab\
+    leCreateB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

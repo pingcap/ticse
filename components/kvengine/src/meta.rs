@@ -142,6 +142,10 @@ impl ShardMeta {
             self.apply_destroy_range(cs);
             return;
         }
+        if cs.has_truncate_ts() {
+            self.apply_truncate_ts(cs);
+            return;
+        }
         if cs.has_ingest_files() {
             self.apply_ingest_files(cs.get_ingest_files());
             return;
@@ -238,6 +242,16 @@ impl ShardMeta {
             info!("{} skip duplicated destroy range {:?}", self.tag(), cs);
             return true;
         }
+        if cs.has_truncate_ts()
+            && cs
+                .get_truncate_ts()
+                .get_table_deletes()
+                .iter()
+                .any(|deleted| !self.files.contains_key(&deleted.get_id()))
+        {
+            info!("{} skip duplicated destroy range {:?}", self.tag(), cs);
+            return true;
+        }
         if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
             let ingest_id =
@@ -323,13 +337,11 @@ impl ShardMeta {
         }
     }
 
-    fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
-        assert!(cs.has_destroy_range());
-        let dr = cs.get_destroy_range();
-        for deleted in dr.get_table_deletes() {
+    fn apply_table_change(&mut self, tc: &pb::TableChange) {
+        for deleted in tc.get_table_deletes() {
             self.delete_file(deleted.get_id());
         }
-        for created in dr.get_table_creates() {
+        for created in tc.get_table_creates() {
             self.add_file(
                 created.id,
                 created.cf,
@@ -338,6 +350,11 @@ impl ShardMeta {
                 created.get_biggest(),
             );
         }
+    }
+
+    fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
+        assert!(cs.has_destroy_range());
+        self.apply_table_change(cs.get_destroy_range());
         // ChangeSet of DestroyRange contains the corresponding delete-prefixes which should be
         // cleaned up.
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
@@ -347,6 +364,11 @@ impl ShardMeta {
             self.properties
                 .set(DEL_PREFIXES_KEY, &old.split(&done).marshal());
         }
+    }
+
+    fn apply_truncate_ts(&mut self, cs: &pb::ChangeSet) {
+        assert!(cs.has_truncate_ts());
+        self.apply_table_change(cs.get_truncate_ts());
     }
 
     fn apply_ingest_files(&mut self, ingest_files: &pb::IngestFiles) {
