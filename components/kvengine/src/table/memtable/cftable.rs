@@ -10,7 +10,9 @@ use std::{
 };
 
 use super::{Arena, SkipList, WriteBatch};
-use crate::{Iterator, NUM_CFS};
+use crate::{Iterator, EXTRA_CF, NUM_CFS, WRITE_CF};
+
+const TRUNCATE_TS_CFS: [usize; 2] = [WRITE_CF, EXTRA_CF];
 
 #[derive(Clone)]
 pub struct CFTable {
@@ -135,7 +137,9 @@ impl CFTableCore {
 
     pub(crate) fn data_max_ts(&self) -> u64 {
         let mut max_ts = 0;
-        for cf in 0..NUM_CFS {
+        // LOCK_CF data's ts is generated inner, donn't need truncate.
+        // TODO: in async_commit, LOCK_CF may contains data, need handle it later.
+        for cf in TRUNCATE_TS_CFS {
             let tbl = &self.tbls[cf];
             if tbl.data_max_ts() > max_ts {
                 max_ts = tbl.data_max_ts();
@@ -145,7 +149,7 @@ impl CFTableCore {
     }
 
     pub(crate) fn truncate_ts(&self, ts: u64) {
-        for cf in 0..NUM_CFS {
+        for cf in TRUNCATE_TS_CFS {
             let skl = &self.tbls[cf];
             if skl.data_max_ts() < ts {
                 continue;
