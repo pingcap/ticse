@@ -1,9 +1,11 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Reverse, collections::BinaryHeap, marker::PhantomData, mem, sync::Arc};
+use std::{cmp::Reverse, collections::BinaryHeap, env, marker::PhantomData, mem, sync::Arc};
 
 use api_version::KvFormat;
 use async_trait::async_trait;
+use bytes::Buf;
+use engine_traits::{perf_level_serde, PerfLevel};
 use kvproto::coprocessor::{KeyRange, Response};
 use protobuf::Message;
 use rand::{rngs::StdRng, Rng};
@@ -53,6 +55,7 @@ pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
     storage_stats: Statistics,
     quota_limiter: Arc<QuotaLimiter>,
     _phantom: PhantomData<F>,
+    remote_req: RemoteAnalysisRequest,
 }
 
 impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
@@ -63,7 +66,9 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         snap: S,
         req_ctx: &ReqContext,
         quota_limiter: Arc<QuotaLimiter>,
+        mut remote_req: RemoteAnalysisRequest,
     ) -> Result<Self> {
+        remote_req.snap_bytes = snap.get_kvengine_snap().unwrap().marshal();
         let store = CloudStore::new(
             snap,
             start_ts,
@@ -77,6 +82,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             storage_stats: Statistics::default(),
             quota_limiter,
             _phantom: PhantomData,
+            remote_req,
         })
     }
 
@@ -217,12 +223,9 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         let dt = box_try!(res.write_to_bytes());
         Ok(dt)
     }
-}
 
-#[async_trait]
-impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
-        let ret = match self.req.get_tp() {
+    pub async fn local_handle_request(&mut self) -> Result<Vec<u8>> {
+        match self.req.get_tp() {
             AnalyzeType::TypeIndex | AnalyzeType::TypeCommonHandle => {
                 let req = self.req.take_idx_req();
                 let ranges = std::mem::take(&mut self.ranges);
@@ -288,6 +291,79 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
             AnalyzeType::TypeSampleIndex => Err(Error::Other(
                 "Analyze of this kind not implemented".to_string(),
             )),
+        }
+    }
+
+    async fn remote_analyze(&mut self, remote_url: String) -> Result<Vec<u8>> {
+        let body_str = serde_json::to_string(&self.remote_req).unwrap();
+        let req = match hyper::Request::builder()
+            .method(hyper::Method::POST)
+            .uri(remote_url)
+            .header("content-type", "application/json")
+            .body(hyper::Body::from(body_str))
+        {
+            Ok(r) => r,
+            Err(e) => return Err(Error::Other(e.to_string())),
+        };
+        let client = hyper::Client::new();
+        let response = match client.request(req).await {
+            Ok(b) => b,
+            Err(e) => return Err(Error::Other(e.to_string())),
+        };
+        let success = response.status().is_success();
+        let body = match hyper::body::to_bytes(response.into_body()).await {
+            Ok(b) => b,
+            Err(e) => return Err(Error::Other(e.to_string())),
+        };
+        if !success {
+            return Err(Error::Other(
+                String::from_utf8_lossy(body.chunk()).to_string(),
+            ));
+        }
+        Ok(body.to_vec())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct RemoteAnalysisRequest {
+    pub req_bytes: Vec<u8>,
+    pub snap_bytes: Vec<u8>,
+    pub recursion_limit: u32,
+    pub max_handle_duration: Duration,
+    #[serde(with = "perf_level_serde")]
+    pub perf_level: PerfLevel,
+    pub peer: String,
+}
+
+impl Default for RemoteAnalysisRequest {
+    fn default() -> Self {
+        Self {
+            req_bytes: Vec::default(),
+            snap_bytes: Vec::default(),
+            recursion_limit: 0,
+            max_handle_duration: Duration::default(),
+            perf_level: PerfLevel::Uninitialized,
+            peer: String::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
+    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        let mut remote_url = String::new();
+        if let Ok(addr) = env::var("REMOTE_ANALYZER_ADDR") {
+            remote_url = addr.clone();
+        }
+        let ret = if !self.remote_req.req_bytes.is_empty() && !remote_url.is_empty() {
+            match self.remote_analyze(remote_url.clone()).await {
+                result @ Ok(_) => result,
+                Err(_) => self.local_handle_request().await,
+            }
+        } else {
+            self.local_handle_request().await
         };
         match ret {
             Ok(data) => {

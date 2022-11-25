@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     fmt::{Debug, Formatter},
     marker::PhantomData,
     ops::Deref,
@@ -8,9 +9,15 @@ use std::{
 };
 
 use bytes::{Buf, Bytes, BytesMut};
+use kvenginepb as pb;
+use protobuf::Message;
 
 use crate::{
-    table::{memtable::Hint, table},
+    table::{
+        memtable::Hint,
+        sstable::{InMemFile, L0Table, SSTable},
+        table,
+    },
     *,
 };
 
@@ -55,6 +62,13 @@ impl SnapAccess {
         let core = Arc::new(SnapAccessCore::new(shard));
         Self { core }
     }
+
+    pub fn from_bytes(dfs: Arc<dyn dfs::DFS>, bytes: &[u8]) -> Self {
+        let mut change_set = pb::ChangeSet::default();
+        change_set.merge_from_bytes(&bytes).unwrap();
+        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set));
+        Self { core }
+    }
 }
 
 impl Deref for SnapAccess {
@@ -90,6 +104,57 @@ impl SnapAccessCore {
             data,
             get_hint: Mutex::new(Hint::new()),
         }
+    }
+
+    pub fn from_change_set(dfs: Arc<dyn dfs::DFS>, change_set: pb::ChangeSet) -> Self {
+        let mut cs = ChangeSet::new(change_set);
+        let mut ids = HashMap::new();
+        if cs.has_snapshot() {
+            let snap = cs.get_snapshot();
+            for l0 in snap.get_l0_creates() {
+                ids.insert(l0.id, 0);
+            }
+            for ln in snap.get_table_creates() {
+                ids.insert(ln.id, ln.level);
+            }
+        }
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
+        let runtime = dfs.get_runtime();
+        let opts = dfs::Options::new(cs.shard_id, cs.shard_ver);
+        let mut msg_count = 0;
+        for (&id, &level) in &ids {
+            let fs = dfs.clone();
+            let tx = result_tx.clone();
+            runtime.spawn(async move {
+                let res = fs.read_file(id, opts).await;
+                tx.send(res.map(|data| (id, level, data))).unwrap();
+            });
+            msg_count += 1;
+        }
+        let mut errors = vec![];
+        for _ in 0..msg_count {
+            match result_rx.recv().unwrap() {
+                Ok((id, level, data)) => {
+                    let file = InMemFile::new(id, data);
+                    if level == 0 {
+                        let l0_table = L0Table::new(Arc::new(file), None).unwrap();
+                        cs.l0_tables.insert(id, l0_table);
+                    } else {
+                        let ln_table = SSTable::new(Arc::new(file), None, level == 1).unwrap();
+                        cs.ln_tables.insert(id, ln_table);
+                    }
+                }
+                Err(err) => {
+                    error!("prefetch failed {:?}", &err);
+                    errors.push(err);
+                }
+            }
+        }
+        if !errors.is_empty() {
+            panic!("errors is not empty");
+        }
+        let shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()));
+        Self::new(&shard)
     }
 
     pub fn new_iterator(
@@ -281,6 +346,40 @@ impl SnapAccessCore {
             }
         }
         false
+    }
+
+    fn to_change_set(&self) -> pb::ChangeSet {
+        let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
+        cs.set_sequence(self.write_sequence);
+        let mut snap = pb::Snapshot::new();
+        snap.set_start(self.get_start_key().to_vec());
+        snap.set_end(self.get_end_key().to_vec());
+        for v in &self.data.l0_tbls {
+            let mut l0 = pb::L0Create::new();
+            l0.set_id(v.id());
+            l0.set_smallest(v.smallest().to_vec());
+            l0.set_biggest(v.biggest().to_vec());
+            snap.mut_l0_creates().push(l0);
+        }
+        self.data.for_each_level(|cf, lh| {
+            for v in lh.tables.iter() {
+                let mut tbl = pb::TableCreate::new();
+                tbl.set_id(v.id());
+                tbl.set_cf(cf as i32);
+                tbl.set_level(lh.level as u32);
+                tbl.set_smallest(v.smallest().to_vec());
+                tbl.set_biggest(v.biggest().to_vec());
+                snap.mut_table_creates().push(tbl);
+            }
+            false
+        });
+        cs.set_snapshot(snap);
+        cs
+    }
+
+    pub fn marshal(&self) -> Vec<u8> {
+        let cs = self.to_change_set();
+        cs.write_to_bytes().unwrap()
     }
 
     pub fn get_all_files(&self) -> Vec<u64> {

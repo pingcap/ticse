@@ -218,6 +218,7 @@ kvproto = { git = "https://github.com/tidbcloud/kvproto.git", branch = "release-
 resolver = "2"
 members = [
   "cmd/cse-ctl",
+  "cmd/tikv-analyzer",
   "cmd/tikv-compactor",
   "cmd/tikv-ctl",
   "cmd/tikv-server",
@@ -288,7 +289,7 @@ members = [
   "fuzz/fuzzer-libfuzzer",
   "tests",
 ]
-default-members = ["cmd/tikv-server", "cmd/tikv-compactor", "cmd/cse-ctl"]
+default-members = ["cmd/tikv-server", "cmd/tikv-compactor", "cmd/cse-ctl", "cmd/tikv-analyzer"]
 
 [profile.dev.package.grpcio-sys]
 debug = false

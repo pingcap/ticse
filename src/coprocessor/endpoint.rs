@@ -164,7 +164,7 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
-
+        let req_bytes = req.write_to_bytes().unwrap();
         let (context, data, ranges, mut start_ts) = (
             req.take_context(),
             req.take_data(),
@@ -276,7 +276,14 @@ impl<E: Engine> Endpoint<E> {
 
                 self.check_memory_locks(&req_ctx)?;
                 let quota_limiter = self.quota_limiter.clone();
-
+                let remote_req = RemoteAnalysisRequest {
+                    req_bytes,
+                    peer: req_ctx.peer.clone().unwrap_or_default(),
+                    recursion_limit: self.recursion_limit,
+                    max_handle_duration: self.max_handle_duration,
+                    perf_level: self.perf_level,
+                    snap_bytes: Vec::new(),
+                };
                 builder = Box::new(move |snap, req_ctx| {
                     statistics::analyze::AnalyzeContext::<_, F>::new(
                         analyze,
@@ -285,6 +292,7 @@ impl<E: Engine> Endpoint<E> {
                         snap,
                         req_ctx,
                         quota_limiter,
+                        remote_req,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -627,6 +635,91 @@ impl<E: Engine> Endpoint<E> {
             .try_flatten() // Stream<Resp, Error>
             .or_else(|e| futures::future::ok(make_error_response(e))) // Stream<Resp, ()>
             .map(|item: std::result::Result<_, ()>| item.unwrap())
+    }
+}
+
+pub async fn parse_request_and_remote_analyze<S: Snapshot>(
+    remote_req: RemoteAnalysisRequest,
+    snap: S,
+) -> Result<Vec<u8>> {
+    let mut req = coppb::Request::default();
+    req.merge_from_bytes(&remote_req.req_bytes).unwrap();
+    let api_version = req.get_context().get_api_version();
+    dispatch_api_version!(api_version, {
+        parse_request_and_remote_analyze_impl::<S, API>(req, remote_req, snap).await
+    })
+}
+
+async fn parse_request_and_remote_analyze_impl<S: Snapshot, F: KvFormat>(
+    mut req: coppb::Request,
+    remote_req: RemoteAnalysisRequest,
+    snap: S,
+) -> Result<Vec<u8>> {
+    let peer: Option<String> = if !remote_req.peer.is_empty() {
+        Some(remote_req.peer)
+    } else {
+        None
+    };
+    let (context, data, ranges, mut start_ts) = (
+        req.take_context(),
+        req.take_data(),
+        req.take_ranges().to_vec(),
+        req.get_start_ts(),
+    );
+    let cache_match_version = if req.get_is_cache_enabled() {
+        Some(req.get_cache_if_match_version())
+    } else {
+        None
+    };
+
+    let mut input = CodedInputStream::from_bytes(&data);
+    input.set_recursion_limit(remote_req.recursion_limit);
+
+    let req_ctx: ReqContext;
+    match req.get_tp() {
+        REQ_TYPE_ANALYZE => {
+            let mut analyze = AnalyzeReq::default();
+            match analyze.merge_from(&mut input) {
+                Ok(_) => (),
+                Err(e) => return Err(Error::Other(e.to_string())),
+            };
+            if start_ts == 0 {
+                start_ts = analyze.get_start_ts_fallback();
+            }
+
+            let tag = match analyze.get_tp() {
+                AnalyzeType::TypeIndex | AnalyzeType::TypeCommonHandle => ReqTag::analyze_index,
+                AnalyzeType::TypeColumn | AnalyzeType::TypeMixed => ReqTag::analyze_table,
+                AnalyzeType::TypeFullSampling => ReqTag::analyze_full_sampling,
+                AnalyzeType::TypeSampleIndex => unimplemented!(),
+            };
+            req_ctx = ReqContext::new(
+                tag,
+                context,
+                ranges,
+                remote_req.max_handle_duration,
+                peer,
+                None,
+                start_ts.into(),
+                cache_match_version,
+                remote_req.perf_level,
+            );
+
+            let quota_limiter = Arc::new(QuotaLimiter::default());
+
+            let mut handler = statistics::analyze::AnalyzeContext::<_, F>::new(
+                analyze,
+                req_ctx.ranges.clone(),
+                start_ts,
+                snap,
+                &req_ctx,
+                quota_limiter,
+                RemoteAnalysisRequest::default(),
+            )
+            .unwrap();
+            return handler.local_handle_request().await;
+        }
+        tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     }
 }
 
