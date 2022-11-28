@@ -6,7 +6,10 @@ use std::{
         Bound::{Excluded, Unbounded},
         Range,
     },
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     thread::sleep,
     time::Duration,
 };
@@ -40,6 +43,7 @@ pub struct ClusterClient {
     /// region_id -> region
     pub(crate) regions: HashMap<u64, RawRegion>,
     pub(crate) ref_store: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>,
+    pub(crate) max_ts: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -125,6 +129,7 @@ impl ClusterClient {
         let first = mutations.first().unwrap();
         self.verify_key_value(first.get_key(), first.get_value(), put_time);
         self.put_kv_in_ref_store(mutations);
+        self.set_max_ts(commit_ts.into_inner());
     }
 
     fn put_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
@@ -132,6 +137,14 @@ impl ClusterClient {
         for mut m in mutations {
             ref_store.insert(m.take_key(), m.take_value());
         }
+    }
+
+    fn set_max_ts(&mut self, max_ts: u64) {
+        self.max_ts.fetch_max(max_ts, Ordering::Relaxed);
+    }
+
+    pub fn max_ts(&mut self) -> u64 {
+        self.max_ts.load(Ordering::Relaxed)
     }
 
     pub fn kv_prewrite(&mut self, muts: Vec<Mutation>, pk: Vec<u8>, ts: TimeStamp) {

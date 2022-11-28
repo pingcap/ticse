@@ -154,11 +154,15 @@ impl Shard {
 
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
-        let (mut size, mut entries, mut kv_size, mut max_ts) = data.get_l0_stats();
+        let mut max_ts = data.get_mem_table_stats();
+
+        let (mut size, mut entries, mut kv_size, l0_max_ts) = data.get_l0_stats();
+        max_ts = cmp::max(max_ts, l0_max_ts);
+
         data.for_each_level(|cf, l| {
             let (lv_size, lv_entries, lv_kv_size, lv_max_ts) = data.get_level_stats(l);
             size += lv_size;
-            max_ts = cmp::max(max_ts, lv_max_ts);
+            max_ts = max_ts_by_cf(max_ts, cf, lv_max_ts);
             entries += lv_entries;
             if cf == WRITE_CF {
                 kv_size += lv_kv_size;
@@ -203,11 +207,13 @@ impl Shard {
         let truncate_ts = TruncateTs::unmarshal(val);
         let data = self.get_data();
         if let Some(curr_truncate_ts) = data.truncate_ts {
-            // Accept same value in case of retry.
             if curr_truncate_ts != truncate_ts {
                 warn!("Ignore another PiTR before the current one has completed";
-                    "current_truncated_ts" => ?curr_truncate_ts, "new_truncated_ts" => ?truncate_ts,
+                    "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts,
                     "shard.id" => self.id);
+            } else {
+                // May be caused by retry.
+                info!("Receive and ignore a duplicated PiTR request"; "truncate_ts" => ?truncate_ts);
             }
             return;
         }
@@ -350,6 +356,8 @@ impl Shard {
         self.estimated_entries.load(Ordering::Relaxed)
     }
 
+    // Note: `get_max_ts` would be not up-to-date.
+    // Invoke `Shard::refresh_states` to refresh it.
     pub fn get_max_ts(&self) -> u64 {
         self.max_ts.load(Ordering::Relaxed)
     }
@@ -551,6 +559,15 @@ impl ShardDataCore {
                 }
             }
         }
+    }
+
+    // Return (max_ts).
+    pub(crate) fn get_mem_table_stats(&self) -> u64 {
+        let mut max_ts = 0;
+        self.mem_tbls.iter().for_each(|t| {
+            max_ts = cmp::max(max_ts, t.data_max_ts());
+        });
+        max_ts
     }
 
     pub(crate) fn get_l0_total_size(&self) -> u64 {
@@ -1055,110 +1072,126 @@ impl TruncateTs {
     }
 }
 
-#[test]
-fn test_delete_prefix() {
-    let assert_prefix_invariant = |del_prefix: &DeletePrefixes| {
-        assert_eq!(del_prefix.prefixes.len(), del_prefix.prefixes_nexts.len());
-        assert_eq!(
-            del_prefix.prefixes.len(),
-            del_prefix.delete_ranges().count()
-        );
-        assert!(del_prefix.delete_ranges().all(|(p, p_n)| {
-            let mut p_c = p.to_vec();
-            tidb_query_common::util::convert_to_prefix_next(&mut p_c);
-            p_c == p_n
-        }));
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let mut del_prefix = DeletePrefixes::default();
-    assert_prefix_invariant(&del_prefix);
-    assert!(del_prefix.is_empty());
-    del_prefix = del_prefix.merge("101".as_bytes());
-    assert!(!del_prefix.is_empty());
-    assert_eq!(del_prefix.prefixes.len(), 1);
-    assert_prefix_invariant(&del_prefix);
-    for prefix in ["1010", "101"] {
-        assert!(del_prefix.cover_prefix(prefix.as_bytes()));
-    }
-    for prefix in ["10", "103"] {
-        assert!(!del_prefix.cover_prefix(prefix.as_bytes()));
-    }
+    #[test]
+    fn test_delete_prefix() {
+        let assert_prefix_invariant = |del_prefix: &DeletePrefixes| {
+            assert_eq!(del_prefix.prefixes.len(), del_prefix.prefixes_nexts.len());
+            assert_eq!(
+                del_prefix.prefixes.len(),
+                del_prefix.delete_ranges().count()
+            );
+            assert!(del_prefix.delete_ranges().all(|(p, p_n)| {
+                let mut p_c = p.to_vec();
+                tidb_query_common::util::convert_to_prefix_next(&mut p_c);
+                p_c == p_n
+            }));
+        };
 
-    del_prefix = del_prefix.merge("105".as_bytes());
-    assert_prefix_invariant(&del_prefix);
-    let bin = del_prefix.marshal();
-    del_prefix = DeletePrefixes::unmarshal(&bin);
-    assert_prefix_invariant(&del_prefix);
-    assert_eq!(del_prefix.prefixes.len(), 2);
-    for prefix in ["1010", "101", "1050", "105"] {
-        assert!(del_prefix.cover_prefix(prefix.as_bytes()));
-    }
-    for prefix in ["10", "103"] {
-        assert!(!del_prefix.cover_prefix(prefix.as_bytes()));
-    }
+        let mut del_prefix = DeletePrefixes::default();
+        assert_prefix_invariant(&del_prefix);
+        assert!(del_prefix.is_empty());
+        del_prefix = del_prefix.merge("101".as_bytes());
+        assert!(!del_prefix.is_empty());
+        assert_eq!(del_prefix.prefixes.len(), 1);
+        assert_prefix_invariant(&del_prefix);
+        for prefix in ["1010", "101"] {
+            assert!(del_prefix.cover_prefix(prefix.as_bytes()));
+        }
+        for prefix in ["10", "103"] {
+            assert!(!del_prefix.cover_prefix(prefix.as_bytes()));
+        }
 
-    del_prefix = del_prefix.merge("10".as_bytes());
-    assert_prefix_invariant(&del_prefix);
-    assert_eq!(del_prefix.prefixes.len(), 1);
-    for prefix in ["10", "101", "103", "104"] {
-        assert!(del_prefix.cover_prefix(prefix.as_bytes()));
-    }
-    for prefix in ["1", "11"] {
-        assert!(!del_prefix.cover_prefix(prefix.as_bytes()));
-    }
+        del_prefix = del_prefix.merge("105".as_bytes());
+        assert_prefix_invariant(&del_prefix);
+        let bin = del_prefix.marshal();
+        del_prefix = DeletePrefixes::unmarshal(&bin);
+        assert_prefix_invariant(&del_prefix);
+        assert_eq!(del_prefix.prefixes.len(), 2);
+        for prefix in ["1010", "101", "1050", "105"] {
+            assert!(del_prefix.cover_prefix(prefix.as_bytes()));
+        }
+        for prefix in ["10", "103"] {
+            assert!(!del_prefix.cover_prefix(prefix.as_bytes()));
+        }
 
-    del_prefix = DeletePrefixes::default();
-    del_prefix = del_prefix.merge("101".as_bytes());
-    del_prefix = del_prefix.merge("102".as_bytes());
-    assert_prefix_invariant(&del_prefix);
-    for (start, end) in [("101", "1011"), ("102", "1022")] {
-        assert!(del_prefix.cover_range(start.as_bytes(), end.as_bytes()));
-    }
-    for (start, end) in [("99", "100"), ("101", "102"), ("102", "103")] {
-        assert!(!del_prefix.cover_range(start.as_bytes(), end.as_bytes()));
-    }
+        del_prefix = del_prefix.merge("10".as_bytes());
+        assert_prefix_invariant(&del_prefix);
+        assert_eq!(del_prefix.prefixes.len(), 1);
+        for prefix in ["10", "101", "103", "104"] {
+            assert!(del_prefix.cover_prefix(prefix.as_bytes()));
+        }
+        for prefix in ["1", "11"] {
+            assert!(!del_prefix.cover_prefix(prefix.as_bytes()));
+        }
 
-    del_prefix = DeletePrefixes::default();
-    del_prefix = del_prefix.merge("101".as_bytes());
-    del_prefix = del_prefix.merge("1033".as_bytes());
-    del_prefix = del_prefix.merge("1055".as_bytes());
-    del_prefix = del_prefix.merge("107".as_bytes());
-    assert_prefix_invariant(&del_prefix);
+        del_prefix = DeletePrefixes::default();
+        del_prefix = del_prefix.merge("101".as_bytes());
+        del_prefix = del_prefix.merge("102".as_bytes());
+        assert_prefix_invariant(&del_prefix);
+        for (start, end) in [("101", "1011"), ("102", "1022")] {
+            assert!(del_prefix.cover_range(start.as_bytes(), end.as_bytes()));
+        }
+        for (start, end) in [("99", "100"), ("101", "102"), ("102", "103")] {
+            assert!(!del_prefix.cover_range(start.as_bytes(), end.as_bytes()));
+        }
 
-    let split_del_range = del_prefix.build_split("1033".as_bytes(), "1055".as_bytes());
-    assert_prefix_invariant(&split_del_range);
-    assert_eq!(split_del_range.prefixes.len(), 1);
-    assert_eq!(&split_del_range.prefixes[0], "1033".as_bytes());
+        del_prefix = DeletePrefixes::default();
+        del_prefix = del_prefix.merge("101".as_bytes());
+        del_prefix = del_prefix.merge("1033".as_bytes());
+        del_prefix = del_prefix.merge("1055".as_bytes());
+        del_prefix = del_prefix.merge("107".as_bytes());
+        assert_prefix_invariant(&del_prefix);
 
-    let split_del_range = del_prefix.build_split("1034".as_bytes(), "1055".as_bytes());
-    assert_prefix_invariant(&split_del_range);
-    assert_eq!(split_del_range.prefixes.len(), 0);
+        let split_del_range = del_prefix.build_split("1033".as_bytes(), "1055".as_bytes());
+        assert_prefix_invariant(&split_del_range);
+        assert_eq!(split_del_range.prefixes.len(), 1);
+        assert_eq!(&split_del_range.prefixes[0], "1033".as_bytes());
 
-    let split_del_range = del_prefix.build_split("10334".as_bytes(), "10555".as_bytes());
-    assert_prefix_invariant(&split_del_range);
-    assert_eq!(split_del_range.prefixes.len(), 2);
-    assert_eq!(&split_del_range.prefixes[0], "1033".as_bytes());
-    assert_eq!(&split_del_range.prefixes[1], "1055".as_bytes());
+        let split_del_range = del_prefix.build_split("1034".as_bytes(), "1055".as_bytes());
+        assert_prefix_invariant(&split_del_range);
+        assert_eq!(split_del_range.prefixes.len(), 0);
 
-    del_prefix = DeletePrefixes::default()
-        .merge("100".as_bytes())
-        .merge("200".as_bytes())
-        .merge("300".as_bytes());
-    assert_prefix_invariant(&del_prefix);
-    del_prefix = del_prefix.split(&DeletePrefixes::default().merge("100".as_bytes()));
-    assert_prefix_invariant(&del_prefix);
-    assert_eq!(del_prefix.prefixes.len(), 2);
-    assert!(!del_prefix.cover_prefix("100".as_bytes()));
-    assert!(del_prefix.cover_prefix("200".as_bytes()));
-    assert!(del_prefix.cover_prefix("300".as_bytes()));
-    del_prefix = del_prefix.split(
-        &DeletePrefixes::default()
+        let split_del_range = del_prefix.build_split("10334".as_bytes(), "10555".as_bytes());
+        assert_prefix_invariant(&split_del_range);
+        assert_eq!(split_del_range.prefixes.len(), 2);
+        assert_eq!(&split_del_range.prefixes[0], "1033".as_bytes());
+        assert_eq!(&split_del_range.prefixes[1], "1055".as_bytes());
+
+        del_prefix = DeletePrefixes::default()
+            .merge("100".as_bytes())
             .merge("200".as_bytes())
-            .merge("300".as_bytes()),
-    );
-    assert_prefix_invariant(&del_prefix);
-    assert_eq!(del_prefix.prefixes.len(), 0);
-    assert!(!del_prefix.cover_prefix("100".as_bytes()));
-    assert!(!del_prefix.cover_prefix("200".as_bytes()));
-    assert!(!del_prefix.cover_prefix("300".as_bytes()));
+            .merge("300".as_bytes());
+        assert_prefix_invariant(&del_prefix);
+        del_prefix = del_prefix.split(&DeletePrefixes::default().merge("100".as_bytes()));
+        assert_prefix_invariant(&del_prefix);
+        assert_eq!(del_prefix.prefixes.len(), 2);
+        assert!(!del_prefix.cover_prefix("100".as_bytes()));
+        assert!(del_prefix.cover_prefix("200".as_bytes()));
+        assert!(del_prefix.cover_prefix("300".as_bytes()));
+        del_prefix = del_prefix.split(
+            &DeletePrefixes::default()
+                .merge("200".as_bytes())
+                .merge("300".as_bytes()),
+        );
+        assert_prefix_invariant(&del_prefix);
+        assert_eq!(del_prefix.prefixes.len(), 0);
+        assert!(!del_prefix.cover_prefix("100".as_bytes()));
+        assert!(!del_prefix.cover_prefix("200".as_bytes()));
+        assert!(!del_prefix.cover_prefix("300".as_bytes()));
+    }
+
+    #[test]
+    fn test_truncate_ts() {
+        let ts = 437598164238729283;
+        let truncate_ts = TruncateTs(ts);
+        assert_eq!(
+            TruncateTs::unmarshal(truncate_ts.marshal().as_slice()),
+            truncate_ts
+        );
+        assert_eq!(truncate_ts.inner(), ts);
+    }
 }
