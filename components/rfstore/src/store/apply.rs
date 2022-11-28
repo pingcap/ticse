@@ -230,7 +230,7 @@ pub(crate) struct Applier {
 
     pub(crate) commit_merge_parent_snaps: VecDeque<kvenginepb::Snapshot>,
 
-    pub(crate) commit_merge_source_tables: Option<ChangeSet>,
+    pub(crate) commit_merge_source_tables: HashMap<u64, ChangeSet>,
 
     pub(crate) paused_apply_queue: Vec<MsgApply>,
 
@@ -902,7 +902,8 @@ impl Applier {
         request: &AdminRequest,
     ) -> Result<(AdminResponse, ApplyResult)> {
         let parent_snap = self.commit_merge_parent_snaps.pop_front().unwrap();
-        let source_tables = self.commit_merge_source_tables.take().unwrap();
+        let source_id = request.get_commit_merge().get_source().get_id();
+        let source_tables = self.commit_merge_source_tables.remove(&source_id).unwrap();
         let region_ver = self.region.get_region_epoch().get_version();
         ctx.engine.commit_merge(
             self.region_id(),
@@ -1213,7 +1214,8 @@ impl Applier {
                 // But we still need to load block index for each file, later we can optimize to copy
                 // the opened tables from source shard.
                 let source_tables = ctx.engine.prepare_change_set(source, !is_leader).unwrap();
-                self.commit_merge_source_tables = Some(source_tables);
+                self.commit_merge_source_tables
+                    .insert(source_shard.id, source_tables);
                 return;
             }
         }
@@ -1228,8 +1230,11 @@ impl Applier {
     }
 
     fn handle_resume_commit_merge(&mut self, ctx: &mut ApplyContext, source: ChangeSet) {
-        self.commit_merge_source_tables = Some(source);
-        self.paused_for_commit_merge = false;
+        self.commit_merge_source_tables
+            .insert(source.shard_id, source);
+        if self.commit_merge_source_tables.len() == self.commit_merge_parent_snaps.len() {
+            self.paused_for_commit_merge = false;
+        }
         if !self.is_paused() {
             for apply in std::mem::take(&mut self.paused_apply_queue) {
                 self.handle_apply(ctx, apply);
