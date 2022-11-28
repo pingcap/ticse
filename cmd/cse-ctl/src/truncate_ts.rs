@@ -2,15 +2,15 @@
 
 use std::{collections::HashMap, path::PathBuf, str::FromStr, sync::mpsc::SyncSender, time::Duration};
 
-use bytes::Bytes;
 use clap::Args;
 use http::{Request, Uri};
 use hyper::Body;
-use kvengine::EngineStats;
+use kvengine::{EngineStats, ShardTruncateTsStats};
 use kvproto::metapb::Store;
 use pd_client::PdClient;
 use security::SecurityConfig;
 use slog_global::{error, info};
+use tokio::runtime::Runtime;
 
 use crate::common::{create_pd_client, send_request_to_store};
 
@@ -49,65 +49,29 @@ pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
         .enable_all()
         .build()
         .unwrap();
-    let num_stores = stores.len();
     let mut remain_stores = HashMap::new();
     for store in stores {
         remain_stores.insert(store.id, store);
     }
-    let (tx, rx) = std::sync::mpsc::sync_channel(num_stores);
     for _ in 0..MAX_TRUNCATE_TS_RETRY_CNT {
-        let remain_cnt = remain_stores.len();
-        for (_, store) in &remain_stores {
-            runtime.spawn(request_truncate_ts_store(
-                cluster_id,
-                store.clone(),
-                truncate_ts,
-                tx.clone(),
-            ));
-        }
-        let mut errs = vec![];
-        for _ in 0..remain_cnt {
-            match rx.recv().unwrap() {
-                Ok((store_id, resp)) => {
-                    info!("Request store {:?} to truncate ts succeed, {:?}", store_id, resp)
+        match request_truncate_ts_on_all_stores(cluster_id, &remain_stores, truncate_ts, &runtime) {
+            Ok(shard_cnt) => {
+                if shard_cnt == 0 {
+                    info!("Current max ts is already smaller than truncate ts {:?}", truncate_ts);
+                    return;
                 }
-                Err(err) => {
-                    errs.push(err);
-                }
+                info!("Send requests to all stores to truncate ts {:?} succeed, {:?} shards is executing truncate ts", truncate_ts, shard_cnt);
+            }
+            Err(e) => {
+                error!("Request to truncate ts failed {:?}", e);
+                return;
             }
         }
-        if errs.len() > 0 {
-            error!("Request to truncate ts failed {:?}", errs);
-            return;
-        } else {
-            info!("Send requests to all stores to truncate ts {:?} succeed", truncate_ts);
+
+        if let Err(e) = wait_truncate_ts_finish(cluster_id, &mut remain_stores, truncate_ts, &runtime, TRUNCATE_TS_RETRY_INTERVAL) {
+            error!("Fail to wait truncate ts finish {:?}", e);
         }
 
-        std::thread::sleep(TRUNCATE_TS_RETRY_INTERVAL);
-
-        let (tx, rx) = std::sync::mpsc::sync_channel(num_stores);
-        for (_, store) in &remain_stores {
-            runtime.spawn(query_max_ts_store(
-                cluster_id,
-                store.clone(),
-                tx.clone(),
-            ));
-        }
-        for _ in 0..remain_cnt {
-            match rx.recv().unwrap() {
-                Ok((store_id, max_ts)) => {
-                    if max_ts <= truncate_ts {
-                        remain_stores.remove(&store_id);
-                        info!("Store {:?} truncate to ts {:?} succeed, cur max ts {:?}", store_id, truncate_ts, max_ts)
-                    } else {
-                        info!("Store {:?}'s max ts {:?} is still larger than truncate ts {:?}", store_id, max_ts, truncate_ts)
-                    }
-                }
-                Err(err) => {
-                    info!("Query store max ts failed, {:?}", err);
-                }
-            }
-        }
         if remain_stores.is_empty() {
             info!("All stores truncate ts to {:?} succeed", truncate_ts);
             return;
@@ -116,11 +80,47 @@ pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
     error!("Check truncate ts timeout.");
 }
 
-pub(crate) async fn request_truncate_ts_store(
+// send truncate ts request and return the count of shard which execute truncate ts.
+fn request_truncate_ts_on_all_stores(
+    cluster_id: u64,
+    stores: &HashMap<u64, Store>,
+    truncate_ts: u64,
+    runtime: &Runtime,
+) -> Result<usize, String> {
+    let mut shard_cnt = 0;
+    let store_cnt = stores.len();
+    let (tx, rx) = std::sync::mpsc::sync_channel(store_cnt);
+    for (_, store) in stores {
+        runtime.spawn(request_truncate_ts_store(
+            cluster_id,
+            store.clone(),
+            truncate_ts,
+            tx.clone(),
+        ));
+    }
+    let mut errs = vec![];
+    for _ in 0..store_cnt {
+        match rx.recv().unwrap() {
+            Ok((store_id, resp)) => {
+                info!("Request store {:?} to truncate ts succeed, {:?}", store_id, resp);
+                shard_cnt += resp.len();
+            }
+            Err(err) => {
+                errs.push(err);
+            }
+        }
+    }
+    if errs.len() > 0 {
+        return Err(errs.join(";"));
+    }
+    Ok(shard_cnt)
+}
+
+async fn request_truncate_ts_store(
     cluster_id: u64,
     store: Store,
     truncate_ts: u64,
-    tx: SyncSender<Result<(u64, Bytes), String>>,
+    tx: SyncSender<Result<(u64, Vec<ShardTruncateTsStats>), String>>,
 ) {
     let uri = Uri::from_str(&format!("http://{}/truncate-ts", &store.status_address)).unwrap();
     let store_id = store.get_id();
@@ -130,14 +130,60 @@ pub(crate) async fn request_truncate_ts_store(
     let json_string = serde_json::to_string(&body_map).unwrap();
     let req = Request::post(uri).body(Body::from(json_string)).unwrap();
     match send_request_to_store(req, store).await {
-        Ok(resp) => tx.send(Ok((store_id, resp))).unwrap(),
+        Ok(resp) => {
+            let resp: Vec<ShardTruncateTsStats> = serde_json::from_slice(&resp.to_vec()).unwrap();
+            tx.send(Ok((store_id, resp))).unwrap()
+        },
         Err(e) => tx
             .send(Err(format!("Store {:?} failed, {:?}", store_id, e)))
             .unwrap(),
     }
 }
 
-pub(crate) async fn query_max_ts_store(
+// query max ts on all stores and remove the finished store in stores.
+fn wait_truncate_ts_finish(
+    cluster_id: u64,
+    stores: &mut HashMap<u64, Store>,
+    truncate_ts: u64,
+    runtime: &Runtime,
+    interval: Duration,
+) -> Result<(), String> {
+    // wait a while for truncate finish.
+    std::thread::sleep(interval);
+
+    let cnt = stores.len();
+    let (tx, rx) = std::sync::mpsc::sync_channel(cnt);
+    for (_, store) in stores.clone() {
+        runtime.spawn(query_max_ts_store(
+            cluster_id,
+            store,
+            tx.clone(),
+        ));
+    }
+    let mut errs = vec![];
+    for _ in 0..cnt {
+        match rx.recv().unwrap() {
+            Ok((store_id, max_ts)) => {
+                if max_ts <= truncate_ts {
+                    stores.remove(&store_id);
+                    info!("Store {:?} truncate to ts {:?} succeed, cur max ts {:?}", store_id, truncate_ts, max_ts)
+                } else {
+                    info!("Store {:?}'s max ts {:?} is still larger than truncate ts {:?}", store_id, max_ts, truncate_ts)
+                }
+            }
+            Err(err) => {
+                info!("Query store max ts failed, {:?}", err);
+                errs.push(err);
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs.join(";"));
+    }
+    Ok(())
+}
+
+async fn query_max_ts_store(
     cluster_id: u64,
     store: Store,
     tx: SyncSender<Result<(u64, u64), String>>,

@@ -164,6 +164,16 @@ pub struct LevelStats {
     pub kv_size: u64,
 }
 
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct ShardTruncateTsStats {
+    pub id: u64,
+    pub ver: u64,
+    pub cur_max_ts: u64,
+    pub truncate_ts: u64,
+}
+
 impl super::Shard {
     pub fn get_stats(&self) -> ShardStats {
         let mut total_size = 0;

@@ -85,16 +85,6 @@ struct LogLevelRequest {
     pub log_level: slog::Level,
 }
 
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-pub struct ShardTruncateTsStats {
-    id: u64,
-    ver: u64,
-    cur_max_ts: u64,
-    truncate_ts: u64,
-}
-
 pub struct StatusServer {
     thread_pool: Runtime,
     tx: Sender<()>,
@@ -593,7 +583,7 @@ impl StatusServer {
                     callback,
                 },
             );
-            let shard_stat = ShardTruncateTsStats {
+            let shard_stat = kvengine::ShardTruncateTsStats {
                 id: id_ver.id,
                 ver: id_ver.ver,
                 cur_max_ts: max_ts,
