@@ -105,7 +105,7 @@ impl Shard {
             shard.set_del_prefix(&val);
         }
         if let Some(val) = get_shard_property(TRUNCATE_TS_KEY, props) {
-            shard.set_truncate_ts(&val, false);
+            shard.set_truncate_ts(&val);
         }
         shard
     }
@@ -203,30 +203,19 @@ impl Shard {
         self.set_data(new_data);
     }
 
-    // Note: if `check_max_ts` is true, should call `Shard::refresh_states` beforehand.
-    pub(crate) fn set_truncate_ts(&self, val: &[u8], check_max_ts: bool) {
+    pub(crate) fn set_truncate_ts(&self, val: &[u8]) {
         let truncate_ts = TruncateTs::unmarshal(val);
         let data = self.get_data();
         if let Some(curr_truncate_ts) = data.truncate_ts {
-            if curr_truncate_ts != truncate_ts {
+            if curr_truncate_ts <= truncate_ts {
                 warn!("Ignore another PiTR before the current one has completed";
                     "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts,
                     "shard.id" => self.id);
-            } else {
-                // May be caused by retry.
-                info!("Receive and ignore a duplicated PiTR request"; "truncate_ts" => ?truncate_ts);
-            }
-            return;
-        }
-
-        if check_max_ts {
-            let max_ts = self.get_max_ts();
-            if truncate_ts.inner() >= max_ts {
-                info!(
-                    "Ignore PiTR, truncate_ts >= shard.max_ts";
-                    "truncate_ts" => ?truncate_ts, "shard.max_ts" => max_ts, "shard.id" => self.id,
-                );
                 return;
+            } else {
+                warn!("Overwrite truncate_ts";
+                    "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts,
+                    "shard.id" => self.id);
             }
         }
 
@@ -1075,6 +1064,12 @@ impl TruncateTs {
 
     pub fn inner(&self) -> u64 {
         self.0
+    }
+}
+
+impl From<u64> for TruncateTs {
+    fn from(ts: u64) -> Self {
+        Self(ts)
     }
 }
 
