@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cmp,
     iter::Iterator,
     ops::Deref,
     sync::{
@@ -46,6 +47,7 @@ pub struct Shard {
 
     pub(crate) estimated_size: AtomicU64,
     pub(crate) estimated_entries: AtomicU64,
+    pub(crate) max_ts: AtomicU64,
     pub(crate) estimated_kv_size: AtomicU64,
 
     // meta_seq is the raft log index of the applied change set.
@@ -92,6 +94,7 @@ impl Shard {
             base_version: Default::default(),
             estimated_size: Default::default(),
             estimated_entries: Default::default(),
+            max_ts: Default::default(),
             estimated_kv_size: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
@@ -151,10 +154,11 @@ impl Shard {
 
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
-        let (mut size, mut entries, mut kv_size) = data.get_l0_stats();
+        let (mut size, mut entries, mut kv_size, mut max_ts) = data.get_l0_stats();
         data.for_each_level(|cf, l| {
-            let (lv_size, lv_entries, lv_kv_size) = data.get_level_stats(l);
+            let (lv_size, lv_entries, lv_kv_size, lv_max_ts) = data.get_level_stats(l);
             size += lv_size;
+            max_ts = cmp::max(max_ts, lv_max_ts);
             entries += lv_entries;
             if cf == WRITE_CF {
                 kv_size += lv_kv_size;
@@ -163,6 +167,7 @@ impl Shard {
         });
         store_u64(&self.estimated_size, size);
         store_u64(&self.estimated_entries, entries);
+        store_u64(&self.max_ts, max_ts);
         store_u64(&self.estimated_kv_size, kv_size);
     }
 
@@ -200,7 +205,7 @@ impl Shard {
             "set truncate ts {:?} for shard {:?}-{:?}",
             truncate_ts, self.engine_id, self.id
         );
-        if self.get_max_ts() < truncate_ts.into_inner() {
+        if self.get_max_ts() < truncate_ts.inner() {
             return;
         }
         let data = self.get_data();
@@ -208,24 +213,35 @@ impl Shard {
             // Accept same value in case of retry.
             if curr_truncate_ts != truncate_ts {
                 warn!("Ignore another PiTR before the current one has completed";
-                    "current_truncated_ts" => ?curr_truncate_ts, "new_truncated_ts" => ?truncate_ts);
+                    "current_truncated_ts" => ?curr_truncate_ts, "new_truncated_ts" => ?truncate_ts,
+                    "shard.id" => self.id);
             }
-        } else {
-            let new_mem_tbls = data.mem_tbls.clone();
-            for mem_tbl in &new_mem_tbls {
-                mem_tbl.truncate_ts(truncate_ts.into_inner());
-            }
-            let new_data = ShardData::new(
-                data.start.clone(),
-                data.end.clone(),
-                data.del_prefixes.clone(),
-                Some(truncate_ts),
-                new_mem_tbls,
-                data.l0_tbls.clone(),
-                data.cfs.clone(),
-            );
-            self.set_data(new_data);
+            return;
         }
+
+        let max_ts = self.get_max_ts();
+        if truncate_ts.inner() >= max_ts {
+            info!(
+                "Ignore PiTR, truncate_ts >= shard.max_ts";
+                "truncate_ts" => ?truncate_ts, "shard.max_ts" => max_ts, "shard.id" => self.id,
+            );
+            return;
+        }
+
+        let new_mem_tbls = data.mem_tbls.clone();
+        for mem_tbl in &new_mem_tbls {
+            mem_tbl.truncate_ts(truncate_ts.inner());
+        }
+        let new_data = ShardData::new(
+            data.start.clone(),
+            data.end.clone(),
+            data.del_prefixes.clone(),
+            Some(truncate_ts),
+            new_mem_tbls,
+            data.l0_tbls.clone(),
+            data.cfs.clone(),
+        );
+        self.set_data(new_data);
     }
 
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
@@ -348,6 +364,10 @@ impl Shard {
     pub fn get_estimated_entries(&self) -> u64 {
         self.estimated_entries.load(Ordering::Relaxed)
     }
+
+    // pub fn get_max_ts(&self) -> u64 {
+    //     self.max_ts.load(Ordering::Relaxed)
+    // }
 
     pub fn get_estimated_kv_size(&self) -> u64 {
         self.estimated_kv_size.load(Ordering::Relaxed)
@@ -575,9 +595,9 @@ impl ShardDataCore {
         total_size
     }
 
-    // Return (total_size, total_entries, total_kv_size).
-    pub(crate) fn get_l0_stats(&self) -> (u64, u64, u64) {
-        let (mut total_size, mut total_entries, mut total_kv_size) = (0, 0, 0);
+    // Return (total_size, total_entries, total_kv_size, max_ts).
+    pub(crate) fn get_l0_stats(&self) -> (u64, u64, u64, u64) {
+        let (mut total_size, mut total_entries, mut total_kv_size, mut max_ts) = (0, 0, 0, 0);
         self.l0_tbls.iter().for_each(|l0| {
             if self.cover_full_table(l0.smallest(), l0.biggest()) {
                 total_size += l0.size();
@@ -588,8 +608,9 @@ impl ShardDataCore {
                 total_entries += l0.entries() / 2;
                 total_kv_size += l0.kv_size() / 2;
             }
+            max_ts = cmp::max(max_ts, l0.max_ts());
         });
-        (total_size, total_entries, total_kv_size)
+        (total_size, total_entries, total_kv_size, max_ts)
     }
 
     pub(crate) fn get_level_total_size(&self, level: &LevelHandler) -> u64 {
@@ -597,9 +618,9 @@ impl ShardDataCore {
         total_size
     }
 
-    // Return (total_size, total_entries, total_kv_size).
-    pub(crate) fn get_level_stats(&self, level: &LevelHandler) -> (u64, u64, u64) {
-        let (mut total_size, mut total_entries, mut total_kv_size) = (0, 0, 0);
+    // Return (total_size, total_entries, total_kv_size, max_ts).
+    pub(crate) fn get_level_stats(&self, level: &LevelHandler) -> (u64, u64, u64, u64) {
+        let (mut total_size, mut total_entries, mut total_kv_size, mut max_ts) = (0, 0, 0, 0);
         level.tables.iter().enumerate().for_each(|(i, tbl)| {
             if self.is_over_bound_table(level, i, tbl) {
                 total_size += tbl.size() / 2;
@@ -610,8 +631,9 @@ impl ShardDataCore {
                 total_entries += tbl.entries as u64;
                 total_kv_size += tbl.kv_size;
             }
+            max_ts = cmp::max(max_ts, tbl.max_ts);
         });
-        (total_size, total_entries, total_kv_size)
+        (total_size, total_entries, total_kv_size, max_ts)
     }
 
     fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SSTable) -> bool {
@@ -1069,7 +1091,7 @@ impl TruncateTs {
         Self(data.get_u64_le())
     }
 
-    pub fn into_inner(self) -> u64 {
+    pub fn inner(&self) -> u64 {
         self.0
     }
 }

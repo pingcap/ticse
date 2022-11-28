@@ -16,7 +16,7 @@ use bytes::Buf;
 use collections::HashMap;
 use flate2::{write::GzEncoder, Compression};
 use futures::{
-    compat::{Compat01As03, Future01CompatExt, Stream01CompatExt},
+    compat::{Compat01As03, Stream01CompatExt},
     future::{ok, poll_fn},
     prelude::*,
 };
@@ -88,11 +88,11 @@ struct LogLevelRequest {
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct ShardRecoverPoint {
+pub struct ShardTruncateTsStats {
     id: u64,
     ver: u64,
     cur_max_ts: u64,
-    recover_ts: u64,
+    truncate_ts: u64,
 }
 
 pub struct StatusServer {
@@ -530,7 +530,7 @@ impl StatusServer {
         })
     }
 
-    async fn get_cluster_and_recover_ts(req: Request<Body>) -> hyper::Result<(u64, u64)> {
+    async fn get_cluster_and_truncate_ts(req: Request<Body>) -> hyper::Result<(u64, u64)> {
         let mut body = Vec::new();
         req.into_body()
             .try_for_each(|bytes| {
@@ -543,41 +543,41 @@ impl StatusServer {
             .get("cluster_id")
             .map(|v| u64::from_str(v).unwrap_or_default())
             .unwrap_or_default();
-        let recover_ts = args
-            .get("recover_ts")
+        let truncate_ts = args
+            .get("truncate_ts")
             .map(|v| u64::from_str(v).unwrap_or_default())
             .unwrap_or_default();
 
-        return Ok((cluster_id, recover_ts));
+        return Ok((cluster_id, truncate_ts));
     }
 
-    async fn recover_point(
+    async fn truncate_ts(
         req: Request<Body>,
         engine: kvengine::Engine,
         router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
-        let (cluster_id, recover_ts) = Self::get_cluster_and_recover_ts(req).await?;
-        if recover_ts == 0 {
-            warn!("Invalid recover ts for cluster {:?}", cluster_id);
-            return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid recover ts"));
+        let (cluster_id, truncate_ts) = Self::get_cluster_and_truncate_ts(req).await?;
+        if truncate_ts == 0 {
+            warn!("Invalid truncate ts for cluster {:?}", cluster_id);
+            return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid truncate ts"));
         }
         info!(
-            "Begin recover to ts {:?} for cluster {:?}",
-            recover_ts, cluster_id
+            "Begin truncate to ts {:?} for cluster {:?}",
+            truncate_ts, cluster_id
         );
         let all_shards = engine.get_all_shard_id_vers();
         let mut region_futures = vec![];
-        let mut shards_recovered = vec![];
+        let mut shards_stat = vec![];
         for id_ver in &all_shards {
             let shard = engine.get_shard(id_ver.id);
             // Skip invalid shard id here. Outside should be retry if engine's max_ts is still
-            // larger than recover_ts after a certain duration.
+            // larger than truncate_ts after a certain duration.
             if shard.is_none() {
                 continue;
             }
             let max_ts = shard.unwrap().get_max_ts();
-            // if shard max_ts is smaller than recover_ts, no need to send message.
-            if max_ts <= recover_ts {
+            // if shard max_ts is smaller than truncate_ts, no need to send message.
+            if max_ts <= truncate_ts {
                 continue;
             }
             let (cb, fu) = paired_future_callback();
@@ -588,21 +588,21 @@ impl StatusServer {
             router.send_casual_msg(
                 id_ver.id,
                 CasualMessage::TruncateTs {
-                    ts: recover_ts,
+                    ts: truncate_ts,
                     shard_ver: id_ver.ver,
                     callback,
                 },
             );
-            let recover_shard = ShardRecoverPoint {
+            let shard_stat = ShardTruncateTsStats {
                 id: id_ver.id,
                 ver: id_ver.ver,
                 cur_max_ts: max_ts,
-                recover_ts,
+                truncate_ts,
             };
-            shards_recovered.push(recover_shard);
+            shards_stat.push(shard_stat);
         }
         let _ = futures::future::join_all(region_futures).await;
-        let encode_res = serde_json::to_string_pretty(&shards_recovered);
+        let encode_res = serde_json::to_string_pretty(&shards_stat);
         Ok(match encode_res {
             Ok(json) => Response::builder()
                 .header(header::CONTENT_TYPE, "application/json")
@@ -782,8 +782,8 @@ impl StatusServer {
                                 )
                                 .await
                             }
-                            (Method::POST, path) if path.starts_with("/recover-point") => {
-                                Self::recover_point(req, engine, router).await
+                            (Method::POST, path) if path.starts_with("/truncate-ts") => {
+                                Self::truncate_ts(req, engine, router).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, engine.comp_client.clone()).await
