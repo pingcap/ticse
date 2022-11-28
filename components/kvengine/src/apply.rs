@@ -109,9 +109,6 @@ impl EngineCore {
         } else if cs.has_ingest_files() {
             self.apply_ingest_files(&shard, &cs)?;
         }
-        if cs.get_property_key() == TRUNCATE_TS_KEY {
-            shard.set_truncate_ts(cs.get_property_value())
-        }
         self.refresh_shard_states(&shard);
         Ok(())
     }
@@ -304,7 +301,7 @@ impl EngineCore {
     }
 
     fn apply_truncate_ts(&self, shard: &Shard, cs: &ChangeSet) {
-        debug!("apply truncate ts in engine, shard {:?}", shard.id);
+        debug!("apply truncate ts in engine, shard {:?}", shard.tag());
         assert!(cs.has_truncate_ts());
         let truncate_ts = cs.get_truncate_ts();
         let data = shard.get_data();
@@ -351,17 +348,22 @@ impl EngineCore {
             }
         }
         assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
+        let mut new_truncate_ts = None;
+        let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
+        // if applied truncate_ts is smaller than truncate ts in shard data, keep it for next apply.
+        if data.truncate_ts.is_some() && truncated_ts < data.truncate_ts.unwrap() {
+            new_truncate_ts = data.truncate_ts;
+        }
         let new_data = ShardData::new(
             shard.start.clone(),
             shard.end.clone(),
             data.del_prefixes.clone(),
-            None, // clean the truncate_ts.
+            new_truncate_ts,
             data.mem_tbls.clone(),
             new_l0s,
             new_cfs,
         );
         shard.set_data(new_data);
-        shard.remove_property(TRUNCATE_TS_KEY);
         let del_files = truncate_ts
             .get_table_deletes()
             .iter()

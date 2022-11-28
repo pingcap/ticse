@@ -373,7 +373,13 @@ impl ShardMeta {
         // TODO: check again.
         assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
         if self.properties.get(TRUNCATE_TS_KEY).is_some() {
-            self.properties.remove(TRUNCATE_TS_KEY);
+            let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
+            let cur_truncate_ts = self.properties.get(TRUNCATE_TS_KEY).unwrap();
+            let cur_truncate_ts = TruncateTs::unmarshal(cur_truncate_ts.chunk());
+            // if applied truncate_ts is larger than truncate ts in Meta, remove it.
+            if truncated_ts >= cur_truncate_ts {
+                self.properties.remove(TRUNCATE_TS_KEY);
+            }
         }
     }
 

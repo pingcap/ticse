@@ -210,12 +210,12 @@ impl Shard {
             if curr_truncate_ts <= truncate_ts {
                 warn!("Ignore another PiTR before the current one has completed";
                     "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts,
-                    "shard.id" => self.id);
+                    "shard" => ?self.tag());
                 return;
             } else {
                 warn!("Overwrite truncate_ts";
                     "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts,
-                    "shard.id" => self.id);
+                    "shard" => ?self.tag());
             }
         }
         let new_mem_tbls = data.mem_tbls.clone();

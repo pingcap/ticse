@@ -157,6 +157,8 @@ impl Engine {
                 shard
                     .properties
                     .set(k.as_str(), &data.del_prefixes.marshal());
+            } else if k == TRUNCATE_TS_KEY {
+                shard.set_truncate_ts(v.chunk());
             } else {
                 shard.properties.set(k.as_str(), v.chunk());
             }
