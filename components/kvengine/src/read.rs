@@ -14,7 +14,7 @@ use protobuf::Message;
 
 use crate::{
     table::{
-        memtable::Hint,
+        memtable::{CFTable, Hint},
         sstable::{InMemFile, L0Table, SSTable},
         table,
     },
@@ -153,7 +153,18 @@ impl SnapAccessCore {
         if !errors.is_empty() {
             panic!("errors is not empty");
         }
-        let shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()));
+        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()));
+        let (l0s, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs);
+        let data = ShardData::new(
+            shard.start.clone(),
+            shard.end.clone(),
+            shard.get_data().del_prefixes.clone(),
+            vec![CFTable::new()],
+            l0s,
+            scfs,
+        );
+        shard.id = cs.shard_id;
+        shard.set_data(data);
         Self::new(&shard)
     }
 
@@ -350,8 +361,8 @@ impl SnapAccessCore {
 
     fn to_change_set(&self) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
-        cs.set_sequence(self.write_sequence);
         let mut snap = pb::Snapshot::new();
+        snap.set_data_sequence(self.write_sequence);
         snap.set_start(self.get_start_key().to_vec());
         snap.set_end(self.get_end_key().to_vec());
         for v in &self.data.l0_tbls {

@@ -164,7 +164,6 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
-        let req_bytes = req.write_to_bytes().unwrap();
         let (context, data, ranges, mut start_ts) = (
             req.take_context(),
             req.take_data(),
@@ -276,12 +275,13 @@ impl<E: Engine> Endpoint<E> {
 
                 self.check_memory_locks(&req_ctx)?;
                 let quota_limiter = self.quota_limiter.clone();
+                let req_bytes = req.write_to_bytes().unwrap();
                 let remote_req = RemoteAnalysisRequest {
                     req_bytes,
                     peer: req_ctx.peer.clone().unwrap_or_default(),
                     recursion_limit: self.recursion_limit,
                     max_handle_duration: self.max_handle_duration,
-                    perf_level: self.perf_level,
+                    perf_level: self.perf_level as u8,
                     snap_bytes: Vec::new(),
                 };
                 builder = Box::new(move |snap, req_ctx| {
@@ -638,23 +638,29 @@ impl<E: Engine> Endpoint<E> {
     }
 }
 
-pub async fn parse_request_and_remote_analyze<S: Snapshot>(
+pub fn parse_request_and_remote_analyze<S: Snapshot>(
     remote_req: RemoteAnalysisRequest,
     snap: S,
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>>
+where
+    S: Send + 'static,
+{
     let mut req = coppb::Request::default();
     req.merge_from_bytes(&remote_req.req_bytes).unwrap();
     let api_version = req.get_context().get_api_version();
     dispatch_api_version!(api_version, {
-        parse_request_and_remote_analyze_impl::<S, API>(req, remote_req, snap).await
+        parse_request_and_remote_analyze_impl::<S, API>(req, remote_req, snap)
     })
 }
 
-async fn parse_request_and_remote_analyze_impl<S: Snapshot, F: KvFormat>(
+fn parse_request_and_remote_analyze_impl<S: Snapshot, F: KvFormat>(
     mut req: coppb::Request,
     remote_req: RemoteAnalysisRequest,
     snap: S,
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>>
+where
+    S: Send + 'static,
+{
     let peer: Option<String> = if !remote_req.peer.is_empty() {
         Some(remote_req.peer)
     } else {
@@ -693,6 +699,7 @@ async fn parse_request_and_remote_analyze_impl<S: Snapshot, F: KvFormat>(
                 AnalyzeType::TypeFullSampling => ReqTag::analyze_full_sampling,
                 AnalyzeType::TypeSampleIndex => unimplemented!(),
             };
+
             req_ctx = ReqContext::new(
                 tag,
                 context,
@@ -702,7 +709,7 @@ async fn parse_request_and_remote_analyze_impl<S: Snapshot, F: KvFormat>(
                 None,
                 start_ts.into(),
                 cache_match_version,
-                remote_req.perf_level,
+                parse_perf_level(remote_req.perf_level),
             );
 
             let quota_limiter = Arc::new(QuotaLimiter::default());
@@ -717,9 +724,33 @@ async fn parse_request_and_remote_analyze_impl<S: Snapshot, F: KvFormat>(
                 RemoteAnalysisRequest::default(),
             )
             .unwrap();
-            return handler.local_handle_request().await;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let thread_pool = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(1)
+                .thread_name("remote analyze")
+                .build()
+                .unwrap();
+            thread_pool.spawn(async move {
+                let result = handler.local_handle_request().await;
+                tx.send(result).unwrap();
+            });
+            return rx.recv().unwrap();
         }
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
+    }
+}
+
+pub fn parse_perf_level(level: u8) -> PerfLevel {
+    match level {
+        0 => PerfLevel::Uninitialized,
+        1 => PerfLevel::Disable,
+        2 => PerfLevel::EnableCount,
+        3 => PerfLevel::EnableTimeExceptForMutex,
+        4 => PerfLevel::EnableTimeAndCPUTimeExceptForMutex,
+        5 => PerfLevel::EnableTime,
+        6 => PerfLevel::OutOfBounds,
+        _ => panic!("Unknown perf level: {}", level),
     }
 }
 

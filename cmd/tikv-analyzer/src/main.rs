@@ -14,6 +14,7 @@ use hyper::{
 use kvengine::{dfs, dfs::DFSConfig, SnapAccess};
 use rfstore::store::RegionSnapshot;
 use slog_global::{error, info};
+use tikv_util::time::Instant;
 
 fn main() {
     init_logger(io::stdout());
@@ -97,6 +98,7 @@ pub async fn handle_remote_analysis(
     dfs: Arc<dyn dfs::DFS>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let start_time = Instant::now();
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
     let result = serde_json::from_slice(req_body.chunk());
     if result.is_err() {
@@ -107,15 +109,22 @@ pub async fn handle_remote_analysis(
             .unwrap());
     }
     let remote_req: tikv::coprocessor::RemoteAnalysisRequest = result.unwrap();
-    let snapAccess = SnapAccess::from_bytes(dfs, &remote_req.snap_bytes);
-    let snap = RegionSnapshot::from_snapshot(snapAccess);
+    let snap_access = SnapAccess::from_bytes(dfs, &remote_req.snap_bytes);
+    let tag = snap_access.core.get_tag();
+    info!("start analyzing for {}", tag);
+    let snap = RegionSnapshot::from_snapshot(snap_access);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || async {
+    std::thread::spawn(move || {
         let result =
-            tikv::coprocessor::parse_request_and_remote_analyze::<RegionSnapshot>(remote_req, snap)
-                .await;
+            tikv::coprocessor::parse_request_and_remote_analyze::<RegionSnapshot>(remote_req, snap);
         tx.send(result).unwrap();
     });
+    info!(
+        "finish analyzing for {} takes {:?}",
+        tag,
+        start_time.saturating_elapsed(),
+    );
+
     match rx.await.unwrap() {
         Ok(data) => Ok(hyper::Response::builder()
             .status(200)

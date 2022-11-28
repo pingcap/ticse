@@ -5,7 +5,7 @@ use std::{cmp::Reverse, collections::BinaryHeap, env, marker::PhantomData, mem, 
 use api_version::KvFormat;
 use async_trait::async_trait;
 use bytes::Buf;
-use engine_traits::{perf_level_serde, PerfLevel};
+use engine_traits::PerfLevel;
 use kvproto::coprocessor::{KeyRange, Response};
 use protobuf::Message;
 use rand::{rngs::StdRng, Rng};
@@ -293,38 +293,43 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             )),
         }
     }
-
-    async fn remote_analyze(&mut self, remote_url: String) -> Result<Vec<u8>> {
-        let body_str = serde_json::to_string(&self.remote_req).unwrap();
-        let req = match hyper::Request::builder()
-            .method(hyper::Method::POST)
-            .uri(remote_url)
-            .header("content-type", "application/json")
-            .body(hyper::Body::from(body_str))
-        {
-            Ok(r) => r,
-            Err(e) => return Err(Error::Other(e.to_string())),
-        };
-        let client = hyper::Client::new();
-        let response = match client.request(req).await {
-            Ok(b) => b,
-            Err(e) => return Err(Error::Other(e.to_string())),
-        };
-        let success = response.status().is_success();
-        let body = match hyper::body::to_bytes(response.into_body()).await {
-            Ok(b) => b,
-            Err(e) => return Err(Error::Other(e.to_string())),
-        };
-        if !success {
-            return Err(Error::Other(
-                String::from_utf8_lossy(body.chunk()).to_string(),
-            ));
-        }
-        Ok(body.to_vec())
-    }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+async fn remote_analyze(remote_url: String, remote_req: RemoteAnalysisRequest) -> Result<Vec<u8>> {
+    let body_str = serde_json::to_string(&remote_req).unwrap();
+    info!("analyze request body len {}", body_str.len());
+    let req = match hyper::Request::builder()
+        .method(hyper::Method::POST)
+        .uri(remote_url)
+        .header("content-type", "application/json")
+        .body(hyper::Body::from(body_str))
+    {
+        Ok(r) => r,
+        Err(e) => return Err(Error::Other(e.to_string())),
+    };
+
+    let client = hyper::Client::new();
+    info!("analyze start request");
+    let response = match client.request(req).await {
+        Ok(b) => b,
+        Err(e) => return Err(Error::Other(e.to_string())),
+    };
+    info!("analyze get response");
+    let success = response.status().is_success();
+    let body = match hyper::body::to_bytes(response.into_body()).await {
+        Ok(b) => b,
+        Err(e) => return Err(Error::Other(e.to_string())),
+    };
+    info!("analyze is success {}", success);
+    if !success {
+        return Err(Error::Other(
+            String::from_utf8_lossy(body.chunk()).to_string(),
+        ));
+    }
+    Ok(body.to_vec())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RemoteAnalysisRequest {
@@ -332,8 +337,7 @@ pub struct RemoteAnalysisRequest {
     pub snap_bytes: Vec<u8>,
     pub recursion_limit: u32,
     pub max_handle_duration: Duration,
-    #[serde(with = "perf_level_serde")]
-    pub perf_level: PerfLevel,
+    pub perf_level: u8,
     pub peer: String,
 }
 
@@ -344,7 +348,7 @@ impl Default for RemoteAnalysisRequest {
             snap_bytes: Vec::default(),
             recursion_limit: 0,
             max_handle_duration: Duration::default(),
-            perf_level: PerfLevel::Uninitialized,
+            perf_level: PerfLevel::Uninitialized as u8,
             peer: String::default(),
         }
     }
@@ -358,26 +362,48 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
             remote_url = addr.clone();
         }
         let ret = if !self.remote_req.req_bytes.is_empty() && !remote_url.is_empty() {
-            match self.remote_analyze(remote_url.clone()).await {
+            info!("remote analyze {}", remote_url);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let remote_req = self.remote_req.clone();
+            let thread_pool = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(1)
+                .thread_name("remote analyze")
+                .build()
+                .unwrap();
+            thread_pool.spawn(async move {
+                let result = remote_analyze(remote_url.clone(), remote_req).await;
+                tx.send(result).unwrap();
+            });
+            match rx.await.unwrap() {
                 result @ Ok(_) => result,
-                Err(_) => self.local_handle_request().await,
+                Err(err) => {
+                    error!("remote analyze error {:?}", err);
+                    self.local_handle_request().await
+                }
             }
         } else {
+            info!("local analyze");
             self.local_handle_request().await
         };
         match ret {
             Ok(data) => {
                 let memory_size = data.capacity();
                 let mut resp = Response::default();
+                info!("analyze response data len {}", data.len());
                 resp.set_data(data);
                 Ok(MEMTRACE_ANALYZE.trace_guard(resp, memory_size))
             }
             Err(Error::Other(e)) => {
                 let mut resp = Response::default();
+                error!("analyze other error {}", e);
                 resp.set_other_error(e);
                 Ok(resp.into())
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                error!("analyze error {:?}", e);
+                Err(e)
+            }
         }
     }
 
