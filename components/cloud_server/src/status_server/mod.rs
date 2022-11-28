@@ -547,8 +547,7 @@ impl StatusServer {
         }
         info!(
             "Begin recover ts {:?} for cluster {:?}",
-            recover_ts,
-            cluster_id
+            recover_ts, cluster_id
         );
         // TODO: implement recover point.
         return Ok(make_response(
