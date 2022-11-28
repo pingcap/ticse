@@ -456,11 +456,15 @@ impl<'a> PeerMsgHandler<'a> {
             return Ok(());
         }
 
-        if msg.get_is_tombstone() || msg.has_merge_target() {
+        if msg.get_is_tombstone() {
             // we receive a message tells us to remove ourself.
-            // we can safely gc merged source because the target doesn't depends on source to
-            // execute commit merge.
             self.handle_gc_peer_msg(&msg);
+            return Ok(());
+        }
+
+        if msg.has_merge_target() {
+            fail_point!("on_has_merge_target", |_| Ok(()));
+            self.on_stale_merge(msg.get_merge_target().get_id());
             return Ok(());
         }
 
@@ -631,6 +635,30 @@ impl<'a> PeerMsgHandler<'a> {
             });
         } else {
             self.ctx.raft_metrics.message_dropped.applying_snap += 1;
+        }
+    }
+
+    fn on_stale_merge(&mut self, target_region_id: u64) {
+        if self.fsm.peer.pending_remove {
+            return;
+        }
+        info!(
+            "successful merge can't be continued, try to gc stale peer";
+            "tag" => self.peer.tag(),
+            "peer_id" => self.fsm.peer_id(),
+            "target_region_id" => target_region_id,
+            "merge_state" => ?self.fsm.peer.pending_merge_state,
+        );
+        // Because of the checking before proposing `PrepareMerge`, which is
+        // no `CompactLog` proposal between the smallest commit index and the latest index.
+        // If the merge succeed, all source peers are impossible in apply snapshot state
+        // and must be initialized.
+        // So `maybe_destroy` must succeed here.
+        if self.fsm.peer.maybe_destroy() {
+            // Destroy the apply fsm first, wait for the reply msg from apply fsm
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::UnsafeDestroy {
+                region_id: self.region_id(),
+            });
         }
     }
 
