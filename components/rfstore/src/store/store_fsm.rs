@@ -27,7 +27,11 @@ use raftstore::{
         split_observer::SplitObserver, BoxAdminObserver, CoprocessorHost, RegionChangeEvent,
         RegionChangeReason,
     },
-    store::{local_metrics::RaftMetrics, util, util::is_initial_msg},
+    store::{
+        local_metrics::RaftMetrics,
+        util,
+        util::{is_initial_msg, is_region_initialized},
+    },
 };
 use rfengine::TRUNCATE_ALL_INDEX;
 use sst_importer::SstImporter;
@@ -277,14 +281,11 @@ impl RaftBatchSystem {
             if local_state.get_state() == PeerState::Merging {
                 info!("{} region is merging", peer.peer.tag());
                 peer.peer.pending_merge_state = Some(local_state.get_merge_state().to_owned());
-            } else {
-                store_meta
-                    .region_ranges
-                    .insert(raw_end_key(region), region.get_id());
             }
             let shard = ctx.engines.kv.get_shard(region.get_id()).unwrap();
             let peer_store = peer.peer.mut_store();
             peer_store.initial_flushed = shard.get_initial_flushed();
+            store_meta.update_region_ranges(region);
             store_meta.regions.insert(region.get_id(), region.clone());
             ctx.coprocessor_host.on_region_changed(
                 region,
@@ -321,6 +322,7 @@ pub struct StoreMeta {
     /// store id
     pub store_id: Option<u64>,
     /// region_end_key -> region_id
+    /// It may have less entries than regions because some entries are removed on overlap.
     pub region_ranges: BTreeMap<Vec<u8>, u64>,
     /// region_id -> region
     pub regions: HashMap<u64, Region>,
@@ -354,14 +356,70 @@ impl StoreMeta {
         reason: RegionChangeReason,
     ) {
         let region_id = region.get_id();
-        let prev = self.regions.insert(region_id, region.clone());
-        if prev.map_or(true, |r| r.get_id() != region_id) {
-            // TODO: may not be a good idea to panic when holding a lock.
-            panic!("{} region corrupted", peer.region_id);
-        }
+        self.update_region_ranges(&region);
+        self.regions.insert(region_id, region.clone());
         peer.set_region(&self.cop_host, region, reason);
         self.readers
             .insert(region_id, ReadDelegate::from_peer(peer));
+    }
+
+    pub(crate) fn destroy_region(&mut self, region: &Region) {
+        if !self.regions.contains_key(&region.id) {
+            return;
+        }
+        if is_region_initialized(region) {
+            let end_key = raw_end_key(region);
+            if let Some(&id) = self.region_ranges.get(&end_key) {
+                if id == region.id {
+                    self.region_ranges.remove(&end_key);
+                }
+            }
+        }
+        self.regions.remove(&region.id);
+        self.readers.remove(&region.id);
+    }
+
+    pub(crate) fn update_region_ranges(&mut self, region: &Region) {
+        let region_id = region.get_id();
+        let prev = self.regions.get(&region_id);
+        let range_change = prev.map_or(true, |prev_region| {
+            prev_region.get_region_epoch().get_version() != region.get_region_epoch().get_version()
+        });
+        if range_change && is_region_initialized(&region) {
+            if let Some(overlap_regions) = self.get_overlap_regions(&region) {
+                for (_, end_key) in overlap_regions {
+                    self.region_ranges.remove(&end_key);
+                }
+                self.region_ranges.insert(raw_end_key(&region), region_id);
+            }
+        }
+    }
+
+    pub(crate) fn get_overlap_regions(
+        &mut self,
+        new_region: &Region,
+    ) -> Option<Vec<(u64, Vec<u8>)>> {
+        let start_key = raw_start_key(new_region);
+        let end_key = raw_end_key(new_region);
+        let new_version = new_region.get_region_epoch().get_version();
+        let mut regions = vec![];
+        for (_, region_id) in self.region_ranges.range((Excluded(start_key), Unbounded)) {
+            let region = self.regions.get(region_id).unwrap();
+            let region_start_key = raw_start_key(region);
+            if region_start_key >= end_key {
+                break;
+            }
+            if region.get_region_epoch().get_version() >= new_version {
+                warn!(
+                    "region {:?} overlap {:?} has newer epoch version",
+                    new_region, region
+                );
+                return None;
+            }
+            let raw_end_key = raw_end_key(region);
+            regions.push((*region_id, raw_end_key));
+        }
+        Some(regions)
     }
 }
 
@@ -1283,7 +1341,7 @@ impl<'a> StoreMsgHandler<'a> {
             .handle_raft_ready(&mut self.ctx.raft_ctx, None);
         if remove_self {
             drop(peer_fsm);
-            self.on_destroy_peer(region_id, false);
+            self.on_destroy_peer(region_id);
         }
         remove_self
     }
@@ -1313,7 +1371,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
-    fn on_destroy_peer(&mut self, region_id: u64, keep_data: bool) {
+    fn on_destroy_peer(&mut self, region_id: u64) {
         let peer = self.get_peer(region_id);
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         fail_point!("destroy_peer");
@@ -1360,7 +1418,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
 
         // Destroy read delegates.
-        self.ctx.store_meta.readers.remove(&region_id);
+        self.ctx.store_meta.destroy_region(peer_fsm.peer.region());
 
         // Trigger region change observer
         self.ctx.global.coprocessor_host.on_region_changed(
@@ -1376,23 +1434,6 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
                 "err" => %e,
             );
-        }
-        let is_initialized = peer_fsm.peer.is_initialized();
-        let pending_merge = peer_fsm.peer.pending_merge_state.is_some();
-        if is_initialized
-            && !pending_merge
-            && !keep_data
-            && self
-                .ctx
-                .store_meta
-                .region_ranges
-                .remove(&raw_end_key(peer_fsm.peer.region()))
-                .is_none()
-        {
-            panic!("{} meta corruption detected", peer_fsm.peer.tag());
-        }
-        if self.ctx.store_meta.regions.remove(&region_id).is_none() && !keep_data {
-            panic!("{} meta corruption detected", peer_fsm.peer.tag())
         }
         if let Err(e) = peer_fsm.peer.destroy(&mut self.ctx.raft_wb) {
             // If not panic here, the peer will be recreated in the next restart,
@@ -1491,7 +1532,7 @@ impl<'a> StoreMsgHandler<'a> {
                         // TODO: clean user properties?
                     }
                     ExecResult::UnsafeDestroy => {
-                        self.on_destroy_peer(region_id, false);
+                        self.on_destroy_peer(region_id);
                         return None;
                     }
                     ExecResult::PrepareMerge { region } => {
@@ -1535,7 +1576,7 @@ impl<'a> StoreMsgHandler<'a> {
             "peer_id" => peer_fsm.peer_id(),
         );
         drop(peer_fsm);
-        self.on_destroy_peer(region_id, false);
+        self.on_destroy_peer(region_id);
     }
 
     fn on_prepare_merge_request(&mut self, region_id: u64, req: RaftCmdRequest) {
@@ -1627,7 +1668,7 @@ impl<'a> StoreMsgHandler<'a> {
             let mut applier = source_peer.applier.lock().unwrap();
             applier.destroy();
             drop(applier);
-            self.on_destroy_peer(source.id, false);
+            self.on_destroy_peer(source.id);
         }
     }
 

@@ -42,8 +42,8 @@ use raftstore::{
         local_metrics::*,
         metrics::*,
         util::{
-            admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg, is_region_initialized,
-            AdminCmdEpochState, ChangePeerI, ConfChangeKind, Lease, LeaseState,
+            admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg, AdminCmdEpochState,
+            ChangePeerI, ConfChangeKind, Lease, LeaseState,
         },
         QueryStats, TxnExt,
     },
@@ -2141,7 +2141,6 @@ impl Peer {
         restore_snap_result: RestoreSnapResult,
         meta: &mut StoreMeta,
     ) -> bool {
-        let prev_region = restore_snap_result.prev_region;
         let region = restore_snap_result.region;
         info!(
             "snapshot is restored";
@@ -2151,43 +2150,10 @@ impl Peer {
         );
 
         // TODO(x) update commit group
-        if let Some(meta_region) = meta.regions.get(&self.region_id) {
-            if !is_region_initialized(&prev_region) && is_region_initialized(meta_region) {
-                // The region is updated by split, the peer is already replaced.
-                return false;
-            }
-        }
-        debug!("meta reader insert read delegate {}", self.region_id);
+        meta.update_region_ranges(&region);
+        meta.regions.insert(region.get_id(), region.clone());
         meta.readers
-            .insert(self.region_id, ReadDelegate::from_peer(self));
-
-        if is_region_initialized(&prev_region) {
-            info!(
-                "region changed after restored snapshot";
-                "tag" => self.tag(),
-                "peer_id" => self.peer_id(),
-                "prev_region" => ?prev_region,
-                "region" => ?region,
-            );
-            let prev = meta.region_ranges.remove(&raw_end_key(&prev_region));
-            if prev != Some(region.get_id()) {
-                panic!(
-                    "{} meta corrupted, expect {:?} got {:?}",
-                    self.tag(),
-                    prev_region,
-                    prev,
-                );
-            }
-        }
-
-        if let Some(r) = meta
-            .region_ranges
-            .insert(raw_end_key(&region), region.get_id())
-        {
-            panic!("{} unexpected region {:?}", self.tag(), r);
-        }
-        let prev = meta.regions.insert(region.get_id(), region);
-        assert_eq!(prev, Some(prev_region));
+            .insert(region.get_id(), ReadDelegate::from_peer(self));
         true
     }
 
