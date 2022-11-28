@@ -105,7 +105,7 @@ impl Shard {
             shard.set_del_prefix(&val);
         }
         if let Some(val) = get_shard_property(TRUNCATE_TS_KEY, props) {
-            shard.set_truncate_ts(&val);
+            shard.set_truncate_ts(&val, false);
         }
         shard
     }
@@ -154,7 +154,7 @@ impl Shard {
 
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
-        let mut max_ts = data.get_mem_table_stats();
+        let mut max_ts = data.get_mem_table_max_ts();
 
         let (mut size, mut entries, mut kv_size, l0_max_ts) = data.get_l0_stats();
         max_ts = cmp::max(max_ts, l0_max_ts);
@@ -203,7 +203,8 @@ impl Shard {
         self.set_data(new_data);
     }
 
-    pub(crate) fn set_truncate_ts(&self, val: &[u8]) {
+    // Note: if `check_max_ts` is true, should call `Shard::refresh_states` beforehand.
+    pub(crate) fn set_truncate_ts(&self, val: &[u8], check_max_ts: bool) {
         let truncate_ts = TruncateTs::unmarshal(val);
         let data = self.get_data();
         if let Some(curr_truncate_ts) = data.truncate_ts {
@@ -218,13 +219,15 @@ impl Shard {
             return;
         }
 
-        let max_ts = self.get_max_ts();
-        if truncate_ts.inner() >= max_ts {
-            info!(
-                "Ignore PiTR, truncate_ts >= shard.max_ts";
-                "truncate_ts" => ?truncate_ts, "shard.max_ts" => max_ts, "shard.id" => self.id,
-            );
-            return;
+        if check_max_ts {
+            let max_ts = self.get_max_ts();
+            if truncate_ts.inner() >= max_ts {
+                info!(
+                    "Ignore PiTR, truncate_ts >= shard.max_ts";
+                    "truncate_ts" => ?truncate_ts, "shard.max_ts" => max_ts, "shard.id" => self.id,
+                );
+                return;
+            }
         }
 
         let new_data = ShardData::new(
@@ -359,7 +362,10 @@ impl Shard {
     // Note: `get_max_ts` would be not up-to-date.
     // Invoke `Shard::refresh_states` to refresh it.
     pub fn get_max_ts(&self) -> u64 {
-        self.max_ts.load(Ordering::Relaxed)
+        cmp::max(
+            self.max_ts.load(Ordering::Relaxed),
+            self.get_data().get_mem_table_max_ts(),
+        )
     }
 
     pub fn get_estimated_kv_size(&self) -> u64 {
@@ -562,7 +568,7 @@ impl ShardDataCore {
     }
 
     // Return (max_ts).
-    pub(crate) fn get_mem_table_stats(&self) -> u64 {
+    pub(crate) fn get_mem_table_max_ts(&self) -> u64 {
         let mut max_ts = 0;
         self.mem_tbls.iter().for_each(|t| {
             max_ts = cmp::max(max_ts, t.data_max_ts());
