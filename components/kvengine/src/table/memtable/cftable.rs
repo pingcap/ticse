@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cmp,
     iter::Iterator as StdIterator,
     ops::Deref,
     sync::{
@@ -9,10 +10,8 @@ use std::{
     },
 };
 
-use super::{Arena, SkipList, WriteBatch};
-use crate::{Iterator, EXTRA_CF, NUM_CFS, WRITE_CF};
-
-const TRUNCATE_TS_CFS: [usize; 2] = [WRITE_CF, EXTRA_CF];
+use super::{Arena, SkipList};
+use crate::{table::memtable::WriteBatch, Iterator, EXTRA_CF, NUM_CFS, WRITE_CF};
 
 #[derive(Clone)]
 pub struct CFTable {
@@ -136,20 +135,16 @@ impl CFTableCore {
     }
 
     pub(crate) fn data_max_ts(&self) -> u64 {
-        let mut max_ts = 0;
-        // LOCK_CF data's ts is generated inner, donn't need truncate.
+        // Ignore LOCK_CF, as `ts` in LOCK_CF is not a TSO.
         // TODO: in async_commit, LOCK_CF may contains data, need handle it later.
-        for cf in TRUNCATE_TS_CFS {
-            let tbl = &self.tbls[cf];
-            if tbl.data_max_ts() > max_ts {
-                max_ts = tbl.data_max_ts();
-            }
-        }
-        return max_ts;
+        cmp::max(
+            self.tbls[WRITE_CF].data_max_ts(),
+            self.tbls[EXTRA_CF].data_max_ts(),
+        )
     }
 
     pub(crate) fn truncate_ts(&self, ts: u64) {
-        for cf in TRUNCATE_TS_CFS {
+        for cf in [WRITE_CF, EXTRA_CF] {
             let skl = &self.tbls[cf];
             if skl.data_max_ts() < ts {
                 continue;

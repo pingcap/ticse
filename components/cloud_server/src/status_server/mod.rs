@@ -549,7 +549,10 @@ impl StatusServer {
         let (cluster_id, truncate_ts) = Self::get_cluster_and_truncate_ts(req).await?;
         if truncate_ts == 0 {
             warn!("Invalid truncate ts for cluster {:?}", cluster_id);
-            return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid truncate ts"));
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid truncate ts",
+            ));
         }
         info!(
             "Begin truncate to ts {:?} for cluster {:?}",

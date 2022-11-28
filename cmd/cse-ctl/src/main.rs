@@ -6,8 +6,8 @@ extern crate serde_derive;
 mod backup;
 mod common;
 mod dfsgc;
-mod truncate_ts;
 mod restore;
+mod truncate_ts;
 mod unsafe_recover;
 
 use std::io;
@@ -17,10 +17,10 @@ use clap::{Parser, Subcommand};
 use crate::{
     backup::{execute_backup, BackupArgs},
     dfsgc::{execute_dfsgc, DFSGCArgs},
-    truncate_ts::{execute_truncate_ts, TruncateTsArgs},
     restore::{execute_restore, RestoreArgs},
+    truncate_ts::{execute_truncate_ts, TruncateTsArgs},
     unsafe_recover::{execute_unsafe_recover, UnsafeRecoverArgs},
-    Commands::{Backup, TruncateTs, Restore, UnsafeRecover, DFSGC},
+    Commands::{Backup, Restore, TruncateTs, UnsafeRecover, DFSGC},
 };
 
 fn main() {

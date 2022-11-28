@@ -1,6 +1,8 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, path::PathBuf, str::FromStr, sync::mpsc::SyncSender, time::Duration};
+use std::{
+    collections::HashMap, path::PathBuf, str::FromStr, sync::mpsc::SyncSender, time::Duration,
+};
 
 use clap::Args;
 use http::{Request, Uri};
@@ -57,10 +59,16 @@ pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
         match request_truncate_ts_on_all_stores(cluster_id, &remain_stores, truncate_ts, &runtime) {
             Ok(shard_cnt) => {
                 if shard_cnt == 0 {
-                    info!("Current max ts is already smaller than truncate ts {:?}", truncate_ts);
+                    info!(
+                        "Current max ts is already smaller than truncate ts {:?}",
+                        truncate_ts
+                    );
                     return;
                 }
-                info!("Send requests to all stores to truncate ts {:?} succeed, {:?} shards is executing truncate ts", truncate_ts, shard_cnt);
+                info!(
+                    "Send requests to all stores to truncate ts {:?} succeed, {:?} shards is executing truncate ts",
+                    truncate_ts, shard_cnt
+                );
             }
             Err(e) => {
                 error!("Request to truncate ts failed {:?}", e);
@@ -68,7 +76,13 @@ pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
             }
         }
 
-        if let Err(e) = wait_truncate_ts_finish(cluster_id, &mut remain_stores, truncate_ts, &runtime, TRUNCATE_TS_RETRY_INTERVAL) {
+        if let Err(e) = wait_truncate_ts_finish(
+            cluster_id,
+            &mut remain_stores,
+            truncate_ts,
+            &runtime,
+            TRUNCATE_TS_RETRY_INTERVAL,
+        ) {
             error!("Fail to wait truncate ts finish {:?}", e);
         }
 
@@ -102,7 +116,10 @@ fn request_truncate_ts_on_all_stores(
     for _ in 0..store_cnt {
         match rx.recv().unwrap() {
             Ok((store_id, resp)) => {
-                info!("Request store {:?} to truncate ts succeed, {:?}", store_id, resp);
+                info!(
+                    "Request store {:?} to truncate ts succeed, {:?}",
+                    store_id, resp
+                );
                 shard_cnt += resp.len();
             }
             Err(err) => {
@@ -133,7 +150,7 @@ async fn request_truncate_ts_store(
         Ok(resp) => {
             let resp: Vec<ShardTruncateTsStats> = serde_json::from_slice(&resp.to_vec()).unwrap();
             tx.send(Ok((store_id, resp))).unwrap()
-        },
+        }
         Err(e) => tx
             .send(Err(format!("Store {:?} failed, {:?}", store_id, e)))
             .unwrap(),
@@ -154,11 +171,7 @@ fn wait_truncate_ts_finish(
     let cnt = stores.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(cnt);
     for (_, store) in stores.clone() {
-        runtime.spawn(query_max_ts_store(
-            cluster_id,
-            store,
-            tx.clone(),
-        ));
+        runtime.spawn(query_max_ts_store(cluster_id, store, tx.clone()));
     }
     let mut errs = vec![];
     for _ in 0..cnt {
@@ -166,9 +179,15 @@ fn wait_truncate_ts_finish(
             Ok((store_id, max_ts)) => {
                 if max_ts <= truncate_ts {
                     stores.remove(&store_id);
-                    info!("Store {:?} truncate to ts {:?} succeed, cur max ts {:?}", store_id, truncate_ts, max_ts)
+                    info!(
+                        "Store {:?} truncate to ts {:?} succeed, cur max ts {:?}",
+                        store_id, truncate_ts, max_ts
+                    )
                 } else {
-                    info!("Store {:?}'s max ts {:?} is still larger than truncate ts {:?}", store_id, max_ts, truncate_ts)
+                    info!(
+                        "Store {:?}'s max ts {:?} is still larger than truncate ts {:?}",
+                        store_id, max_ts, truncate_ts
+                    )
                 }
             }
             Err(err) => {
