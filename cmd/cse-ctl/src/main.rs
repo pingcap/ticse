@@ -71,6 +71,6 @@ pub enum Commands {
     Backup(BackupArgs),
     /// Restore a backup.
     Restore(RestoreArgs),
-    /// Truncate all data new than given ts
+    /// Truncate newer data than given ts
     TruncateTs(TruncateTsArgs),
 }
