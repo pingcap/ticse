@@ -568,8 +568,10 @@ impl StatusServer {
             if shard.is_none() {
                 continue;
             }
-            let max_ts = shard.unwrap().get_max_ts();
-            // if shard max_ts is smaller than truncate_ts, no need to send message.
+            let shard = shard.unwrap();
+            shard.refresh_states();
+            let max_ts = shard.get_max_ts();
+            // if shard max_ts is smaller than truncate_ts, no need to send request.
             if max_ts <= truncate_ts {
                 continue;
             }
@@ -586,13 +588,12 @@ impl StatusServer {
                     callback,
                 },
             );
-            let shard_stat = kvengine::ShardTruncateTsStats {
+            shards_stat.push(kvengine::ShardTruncateTsStats {
                 id: id_ver.id,
                 ver: id_ver.ver,
                 cur_max_ts: max_ts,
                 truncate_ts,
-            };
-            shards_stat.push(shard_stat);
+            });
         }
         let _ = futures::future::join_all(region_futures).await;
         let encode_res = serde_json::to_string_pretty(&shards_stat);

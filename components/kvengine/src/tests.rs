@@ -175,6 +175,56 @@ fn test_destroy_range() {
     wait_for_destroying_range();
 }
 
+#[test]
+fn test_truncate_ts() {
+    init_logger();
+    let (engine, applier_tx) = new_test_engine();
+    let start_ts = 1000;
+    load_data_with_ts(10, 50, start_ts, applier_tx.clone());
+    // truncate ts.
+    let mut wb = WriteBatch::new(1);
+    let truncate_ts = TruncateTs::from(start_ts + 20);
+    wb.set_property(TRUNCATE_TS_KEY, truncate_ts.marshal().as_slice());
+    write_data(wb, &applier_tx);
+    assert_eq!(
+        Some(truncate_ts),
+        engine.get_shard(1).unwrap().get_data().truncate_ts
+    );
+    assert_eq!(
+        truncate_ts.marshal().as_slice(),
+        engine
+            .get_shard(1)
+            .unwrap()
+            .get_property(TRUNCATE_TS_KEY)
+            .unwrap()
+    );
+    let mut cs = pb::ChangeSet::new();
+    cs.set_shard_id(1);
+    cs.set_shard_ver(1);
+    cs.set_sequence(2);
+    let pd_truncate_ts = pb::TruncateTs::new();
+    cs.set_truncate_ts(pd_truncate_ts);
+    cs.set_property_key(TRUNCATE_TS_KEY.to_owned());
+
+    // truncated_ts is smaller than current truncate ts, don't change it.
+    let truncated_ts = TruncateTs::from(start_ts + 10);
+    cs.set_property_value(truncated_ts.marshal().to_vec());
+    let ret = engine.apply_change_set(apply::ChangeSet::new(cs.clone()));
+    assert!(ret.is_ok());
+    assert_eq!(
+        Some(truncate_ts),
+        engine.get_shard(1).unwrap().get_data().truncate_ts
+    );
+
+    // truncated_ts is equal than current truncate ts, remove truncate ts in shard.
+    let truncated_ts = TruncateTs::from(start_ts + 20);
+    cs.set_sequence(3);
+    cs.set_property_value(truncated_ts.marshal().to_vec());
+    let ret = engine.apply_change_set(apply::ChangeSet::new(cs));
+    assert!(ret.is_ok());
+    assert_eq!(None, engine.get_shard(1).unwrap().get_data().truncate_ts);
+}
+
 #[derive(Clone)]
 struct TestMetaChangeListener {
     sender: mpsc::Sender<pb::ChangeSet>,
@@ -265,8 +315,8 @@ impl IDAllocator for EngineTesterCore {
 }
 
 struct MetaListener {
-    meta_rx: mpsc::Receiver<pb::ChangeSet>,
     applier_tx: mpsc::Sender<ApplyTask>,
+    meta_rx: mpsc::Receiver<pb::ChangeSet>,
 }
 
 impl MetaListener {
@@ -449,6 +499,29 @@ fn new_test_options(path: impl AsRef<Path>) -> Options {
 
 fn i_to_key(i: i32) -> Vec<u8> {
     format!("key{:06}", i).into_bytes()
+}
+
+// load data and use the ts from start_ts
+fn load_data_with_ts(begin: usize, end: usize, mut start_ts: u64, tx: mpsc::Sender<ApplyTask>) {
+    let mut wb = WriteBatch::new(1);
+    for i in begin..end {
+        let key = format!("key{:06}", i);
+        for cf in 0..3 {
+            let val = key.repeat(cf + 2);
+            let version = if cf == 1 { 0 } else { start_ts };
+            wb.put(cf, key.as_bytes(), val.as_bytes(), 0, &[], version);
+            start_ts += 1;
+        }
+        if i % 100 == 99 {
+            info!("load data {}:{}", i - 99, i);
+            write_data(wb, &tx);
+            wb = WriteBatch::new(1);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if wb.num_entries() > 0 {
+        write_data(wb, &tx);
+    }
 }
 
 fn load_data(begin: usize, end: usize, tx: mpsc::Sender<ApplyTask>) {
