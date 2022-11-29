@@ -11,7 +11,7 @@ use std::{
 };
 
 use super::{Arena, SkipList};
-use crate::{Iterator, EXTRA_CF, NUM_CFS, WRITE_CF};
+use crate::{table::memtable::WriteBatch, Iterator, EXTRA_CF, NUM_CFS, WRITE_CF};
 
 #[derive(Clone)]
 pub struct CFTable {
@@ -141,5 +141,26 @@ impl CFTableCore {
             self.tbls[WRITE_CF].data_max_ts(),
             self.tbls[EXTRA_CF].data_max_ts(),
         )
+    }
+
+    pub(crate) fn truncate_ts(&self, ts: u64) {
+        for cf in [WRITE_CF, EXTRA_CF] {
+            let skl = &self.tbls[cf];
+            if skl.data_max_ts() <= ts {
+                continue;
+            }
+            let mut write_batch = WriteBatch::new();
+            let mut iter = skl.new_iterator(false);
+            iter.seek_to_first();
+            while iter.valid() {
+                let value = iter.value();
+                if value.version > ts {
+                    write_batch.delete(iter.key(), value.version);
+                }
+                iter.next();
+            }
+            skl.delete_batch(&mut write_batch, cf);
+            skl.update_data_max_ts(ts);
+        }
     }
 }

@@ -17,6 +17,7 @@ use crate::{
     table::{
         is_deleted,
         table::{Iterator, Value},
+        BIT_DELETE,
     },
     SnapAccess,
 };
@@ -58,6 +59,20 @@ impl WriteBatch {
         self.buf.extend_from_slice(key);
         self.buf.extend_from_slice(user_meta);
         self.buf.extend_from_slice(val);
+        self.entries.push(entry);
+    }
+
+    pub fn delete(&mut self, key: &[u8], version: u64) {
+        let offset = self.buf.len();
+        let entry = WriteBatchEntry {
+            buf_off: offset as u32,
+            meta: BIT_DELETE,
+            user_meta_len: 0,
+            key_len: key.len() as u16,
+            version,
+            val_len: 0,
+        };
+        self.buf.extend_from_slice(key);
         self.entries.push(entry);
     }
 
@@ -259,6 +274,10 @@ impl SkipListCore {
 
     pub fn put_batch(&self, batch: &mut WriteBatch, snap: &SnapAccess, cf: usize) {
         self.put_batch_impl(batch, Some(snap), cf)
+    }
+
+    pub fn delete_batch(&self, batch: &mut WriteBatch, cf: usize) {
+        self.put_batch_impl(batch, None, cf)
     }
 
     fn put_batch_impl(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
@@ -671,6 +690,10 @@ impl SkipListCore {
         self.data_max_ts.load(Ordering::Acquire)
     }
 
+    pub(crate) fn update_data_max_ts(&self, ts: u64) {
+        self.data_max_ts.store(ts, Ordering::Release);
+    }
+
     fn delete_with_hint(&self, key: &[u8], h: &mut Hint) -> bool {
         let list_height = self.get_height();
         let recompute_height = self.calculate_recompute_height(key, h, list_height);
@@ -780,7 +803,7 @@ impl SKIterator {
         self.v = self.list.arena.get_val(off);
     }
 
-    fn seek_to_first(&mut self) {
+    pub(crate) fn seek_to_first(&mut self) {
         self.n = self.list.get_next(self.list.head, 0);
         self.load_node()
     }
@@ -942,6 +965,37 @@ mod tests {
         assert_eq!(v.is_empty(), false);
         assert_eq!(v.get_value(), "00072".as_bytes());
         assert_eq!(v.meta, 12);
+    }
+
+    #[test]
+    fn test_batch_delete() {
+        let l = SkipList::new(None);
+        let key_cnt = 10;
+        let mut wb = WriteBatch::new();
+        for i in 0..key_cnt {
+            wb.put(
+                new_key(i).as_bytes(),
+                56,
+                &[0],
+                i as u64,
+                new_value(i).as_bytes(),
+            );
+        }
+        l.put_batch_impl(&mut wb, None, 0);
+        for i in 0..key_cnt {
+            let v = l.get(new_key(i).as_bytes(), u64::MAX);
+            assert_eq!(v.get_value(), new_value(i).as_bytes());
+        }
+
+        let mut wb = WriteBatch::new();
+        for i in 0..key_cnt {
+            wb.delete(new_key(i).as_bytes(), i as u64);
+        }
+        l.delete_batch(&mut wb, 0);
+        for i in 0..key_cnt {
+            let v = l.get(new_key(i).as_bytes(), u64::MAX);
+            assert!(v.is_empty());
+        }
     }
 
     #[test]
