@@ -82,7 +82,6 @@ impl L0TableCore {
             cf_offs[i] = LittleEndian::read_u32(&cf_offs_buf[i * 4..]);
         }
         let mut cfs: [Option<SSTable>; NUM_CFS] = [None, None, None];
-        let mut max_ts = 0;
         let mut entries = 0;
         let mut kv_size = 0;
         for i in 0..NUM_CFS {
@@ -95,7 +94,6 @@ impl L0TableCore {
                 continue;
             }
             let tbl = sstable::SSTable::new_l0_cf(file.clone(), start_off, end_off, cache.clone())?;
-            max_ts = std::cmp::max(max_ts, tbl.max_ts);
             entries += tbl.entries as u64;
             if i == WRITE_CF {
                 kv_size += tbl.kv_size;

@@ -317,76 +317,12 @@ impl EngineCore {
     }
 
     fn apply_truncate_ts(&self, shard: &Shard, cs: &ChangeSet) {
-        assert!(cs.has_truncate_ts());
-        let data = shard.get_data();
-        let tc = cs.get_destroy_range();
-        let (new_l0s, new_cfs) = self.get_sstable_from_table_change(shard, cs, tc);
-        let new_data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
-            data.del_prefixes.clone(),
-            None,
-            data.mem_tbls.clone(),
-            new_l0s,
-            new_cfs,
-        );
-        shard.set_data(new_data);
-        shard.remove_property(TRUNCATE_TS_KEY);
-        let del_files = tc
-            .get_table_deletes()
-            .iter()
-            .map(|deleted| (deleted.get_id(), true))
-            .collect();
-        self.remove_dfs_files(shard, del_files);
-    }
-
-    fn apply_truncate_ts(&self, shard: &Shard, cs: &ChangeSet) {
         debug!("apply truncate ts in engine, shard {:?}", shard.tag());
         assert!(cs.has_truncate_ts());
-        let truncate_ts = cs.get_truncate_ts();
         let data = shard.get_data();
-        let mut new_l0s = data.l0_tbls.clone();
-        let mut new_cfs = data.cfs.clone();
-        // Group files by cf and level.
-        let mut grouped = HashMap::new();
-        for deleted in truncate_ts.get_table_deletes() {
-            grouped
-                .entry((deleted.get_cf() as usize, deleted.get_level() as usize))
-                .or_insert_with(|| (Vec::new(), Vec::new()))
-                .0
-                .push(deleted.get_id());
-        }
-        for created in truncate_ts.get_table_creates() {
-            grouped
-                .entry((created.get_cf() as usize, created.get_level() as usize))
-                .or_insert_with(|| (Vec::new(), Vec::new()))
-                .1
-                .push(created.get_id());
-        }
+        let tc = cs.get_truncate_ts();
+        let (new_l0s, new_cfs) = self.get_sstable_from_table_change(shard, cs, tc);
 
-        for ((cf, level), (deletes, creates)) in grouped {
-            if level == 0 {
-                new_l0s.retain(|l0| !deletes.contains(&l0.id()));
-                new_l0s.extend(
-                    creates
-                        .into_iter()
-                        .map(|id| cs.l0_tables.get(&id).unwrap().clone()),
-                );
-                new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
-            } else {
-                let old_level = new_cfs[cf].get_level(level);
-                let mut new_level_tables = old_level.tables.as_ref().clone();
-                new_level_tables.retain(|t| !deletes.contains(&t.id()));
-                new_level_tables.extend(
-                    creates
-                        .into_iter()
-                        .map(|id| cs.ln_tables.get(&id).unwrap().clone()),
-                );
-                new_level_tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
-                let new_level = LevelHandler::new(level, new_level_tables);
-                new_cfs[cf].set_level(new_level);
-            }
-        }
         assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
         let mut new_truncate_ts = data.truncate_ts;
         let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
@@ -407,7 +343,7 @@ impl EngineCore {
         if new_truncate_ts.is_none() {
             shard.set_property(TRUNCATE_TS_KEY, b"");
         }
-        let del_files = truncate_ts
+        let del_files = tc
             .get_table_deletes()
             .iter()
             .map(|deleted| (deleted.get_id(), true))

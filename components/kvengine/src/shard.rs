@@ -300,10 +300,6 @@ impl Shard {
         self.properties.set(key, val);
     }
 
-    pub fn remove_property(&self, key: &str) -> Option<(String, Bytes)> {
-        self.properties.remove(key)
-    }
-
     pub(crate) fn load_mem_table_version(&self) -> u64 {
         self.base_version + self.write_sequence.load(Acquire)
     }
@@ -882,10 +878,6 @@ impl Properties {
     pub fn get(&self, key: &str) -> Option<Bytes> {
         let bin = self.m.get(key)?;
         Some(bin.value().clone())
-    }
-
-    pub fn remove(&self, key: &str) -> Option<(String, Bytes)> {
-        self.m.remove(key)
     }
 
     pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {
