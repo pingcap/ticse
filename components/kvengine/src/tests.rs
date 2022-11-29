@@ -202,8 +202,8 @@ fn test_truncate_ts() {
     cs.set_shard_id(1);
     cs.set_shard_ver(1);
     cs.set_sequence(2);
-    let pd_truncate_ts = pb::TruncateTs::new();
-    cs.set_truncate_ts(pd_truncate_ts);
+    let tc = pb::TableChange::new();
+    cs.set_truncate_ts(tc);
     cs.set_property_key(TRUNCATE_TS_KEY.to_owned());
 
     // truncated_ts is larger than current truncate ts, don't change it.

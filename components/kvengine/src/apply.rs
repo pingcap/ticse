@@ -235,13 +235,12 @@ impl EngineCore {
         self.remove_dfs_files(shard, del_files);
     }
 
-    fn get_sstable_from_table_change(
+    fn get_sstables_from_table_change(
         &self,
-        shard: &Shard,
+        data: &ShardData,
         cs: &ChangeSet,
         tc: &pb::TableChange,
     ) -> (Vec<L0Table>, [ShardCF; 3]) {
-        let data = shard.get_data();
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();
         // Group files by cf and level.
@@ -292,7 +291,7 @@ impl EngineCore {
         assert!(cs.has_destroy_range());
         let data = shard.get_data();
         let tc = cs.get_destroy_range();
-        let (new_l0s, new_cfs) = self.get_sstable_from_table_change(shard, cs, tc);
+        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
 
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value());
@@ -321,7 +320,7 @@ impl EngineCore {
         assert!(cs.has_truncate_ts());
         let data = shard.get_data();
         let tc = cs.get_truncate_ts();
-        let (new_l0s, new_cfs) = self.get_sstable_from_table_change(shard, cs, tc);
+        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
 
         assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
         let mut new_truncate_ts = data.truncate_ts;
