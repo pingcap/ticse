@@ -875,10 +875,6 @@ impl Properties {
         Some(bin.value().clone())
     }
 
-    pub fn remove(&self, key: &str) -> Option<(String, Bytes)> {
-        self.m.remove(key)
-    }
-
     pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {
         let mut props = kvenginepb::Properties::new();
         props.shard_id = shard_id;
