@@ -708,14 +708,17 @@ impl Engine {
             overlaps.len()
         );
 
-        if overlaps.is_empty() {
-            return Ok(None);
-        }
-        let mut req = self.new_compact_request(shard, 0, 0);
-        req.truncate_ts = Some(truncate_ts.inner());
-        req.in_place_compact_files = overlaps;
-        req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
-        let mut cs = self.comp_client.compact(req)?;
+        let mut cs = if overlaps.is_empty() {
+            let mut cs = pb::ChangeSet::default();
+            cs.set_truncate_ts(pb::TableChange::default());
+            cs
+        } else {
+            let mut req = self.new_compact_request(shard, 0, 0);
+            req.truncate_ts = Some(truncate_ts.inner());
+            req.in_place_compact_files = overlaps;
+            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            self.comp_client.compact(req)?
+        };
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
         Ok(Some(cs))
@@ -1414,6 +1417,7 @@ fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>) -> Resul
                         let key = iter.key();
                         let value = iter.value();
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
+                        // TODO: handle async commit
                         if cf == LOCK_CF || value.version <= truncate_ts {
                             builder.add(cf, key, value);
                         }
