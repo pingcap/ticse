@@ -8,7 +8,6 @@ use hyper::Body;
 use kvproto::metapb::Store;
 use pd_client::RpcClient;
 use security::{SecurityConfig, SecurityManager};
-use slog_global::info;
 
 pub(crate) fn create_pd_client(
     security_conf: &SecurityConfig,
@@ -36,11 +35,8 @@ pub(crate) async fn send_request_to_store(
     if !resp.status().is_success() {
         return Err(format!("{:?} {:?}", &store, resp.status()));
     }
-    let body = hyper::body::to_bytes(resp.into_body()).await;
-    if body.is_err() {
-        return Err(format!("{:?} {:?}", &store, body.unwrap_err()));
+    match hyper::body::to_bytes(resp.into_body()).await {
+        Ok(body) => Ok(body),
+        Err(e) => Err(format!("{:?} {:?}", &store, e)),
     }
-    let body = body.unwrap();
-    info!("store {} got body size {}", store.id, body.len());
-    Ok(body)
 }

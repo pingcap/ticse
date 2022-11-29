@@ -210,13 +210,17 @@ impl Shard {
             if curr_truncate_ts <= truncate_ts {
                 warn!("Ignore another PiTR before the current one has completed";
                     "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts,
-                    "shard.id" => self.id);
+                    "shard" => ?self.tag());
                 return;
             } else {
                 warn!("Overwrite truncate_ts";
                     "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts,
-                    "shard.id" => self.id);
+                    "shard" => ?self.tag());
             }
+        }
+        let new_mem_tbls = data.mem_tbls.clone();
+        for mem_tbl in &new_mem_tbls {
+            mem_tbl.truncate_ts(truncate_ts.inner());
         }
 
         let new_data = ShardData::new(
@@ -224,7 +228,7 @@ impl Shard {
             data.end.clone(),
             data.del_prefixes.clone(),
             Some(truncate_ts),
-            data.mem_tbls.clone(),
+            new_mem_tbls,
             data.l0_tbls.clone(),
             data.cfs.clone(),
         );
@@ -1071,6 +1075,13 @@ impl From<u64> for TruncateTs {
     fn from(ts: u64) -> Self {
         Self(ts)
     }
+}
+
+pub(crate) fn need_update_truncate_ts(cur: Option<TruncateTs>, new: TruncateTs) -> bool {
+    if cur.is_none() {
+        return true;
+    }
+    new <= cur.unwrap()
 }
 
 #[cfg(test)]

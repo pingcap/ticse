@@ -34,6 +34,7 @@ message ChangeSet {
   bytes property_value = 16;
   bool property_merge = 17;
   DestroyRange destroy_range = 18;
+  TruncateTs truncate_ts = 19;
 }
 
 message Compaction {
@@ -102,5 +103,12 @@ message DestroyRange {
   // Tables that full destroyed by destroy range.
   repeated TableDelete tableDeletes = 1;
   // Tables that only partially destroyed by destroy range.
+  repeated TableCreate tableCreates = 2;
+}
+
+message TruncateTs {
+  // Tables that full destroyed by truncate ts.
+  repeated TableDelete tableDeletes = 1;
+  // Tables that only partially destroyed by truncate ts.
   repeated TableCreate tableCreates = 2;
 }
