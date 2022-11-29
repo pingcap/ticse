@@ -146,7 +146,7 @@ impl CFTableCore {
     pub(crate) fn truncate_ts(&self, ts: u64) {
         for cf in [WRITE_CF, EXTRA_CF] {
             let skl = &self.tbls[cf];
-            if skl.data_max_ts() < ts {
+            if skl.data_max_ts() <= ts {
                 continue;
             }
             let mut write_batch = WriteBatch::new();

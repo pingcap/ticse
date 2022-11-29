@@ -538,21 +538,42 @@ impl StatusServer {
             .map(|v| u64::from_str(v).unwrap_or_default())
             .unwrap_or_default();
 
-        return Ok((cluster_id, truncate_ts));
+        Ok((cluster_id, truncate_ts))
+    }
+
+    fn check_truncate_ts_req(
+        rfengine: &rfengine::RfEngine,
+        cluster_id: u64,
+        truncate_ts: u64,
+    ) -> Result<()> {
+        let mut store_ident = StoreIdent::default();
+        let data = rfengine
+            .get_state(0, rfstore::store::STORE_IDENT_KEY)
+            .unwrap_or_default();
+        store_ident.merge_from_bytes(data.chunk()).unwrap();
+        if store_ident.cluster_id != cluster_id {
+            return Err(box_err!(
+                "Cluster id mismatch, got {:?}, expect {:?}",
+                cluster_id,
+                store_ident.cluster_id
+            ));
+        }
+        if truncate_ts == 0 {
+            return Err(box_err!("Invalid truncate ts {:?}", truncate_ts));
+        }
+        Ok(())
     }
 
     async fn truncate_ts(
         req: Request<Body>,
+        rfengine: rfengine::RfEngine,
         engine: kvengine::Engine,
         router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
         let (cluster_id, truncate_ts) = Self::get_cluster_and_truncate_ts(req).await?;
-        if truncate_ts == 0 {
-            warn!("Invalid truncate ts for cluster {:?}", cluster_id);
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "Invalid truncate ts",
-            ));
+        if let Err(e) = Self::check_truncate_ts_req(&rfengine, cluster_id, truncate_ts) {
+            error!("Invalid cluster id or truncate ts, {:?}", e);
+            return Ok(make_response(StatusCode::BAD_REQUEST, e.to_string()));
         }
         info!(
             "Begin truncate to ts {:?} for cluster {:?}",
@@ -569,7 +590,6 @@ impl StatusServer {
                 continue;
             }
             let shard = shard.unwrap();
-            shard.refresh_states();
             let max_ts = shard.get_max_ts();
             // if shard max_ts is smaller than truncate_ts, no need to send request.
             if max_ts <= truncate_ts {
@@ -777,7 +797,7 @@ impl StatusServer {
                                 .await
                             }
                             (Method::POST, path) if path.starts_with("/truncate-ts") => {
-                                Self::truncate_ts(req, engine, router).await
+                                Self::truncate_ts(req, rfengine, engine, router).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, engine.comp_client.clone()).await

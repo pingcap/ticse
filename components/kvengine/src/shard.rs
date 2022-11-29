@@ -147,7 +147,7 @@ impl Shard {
         self.active.load(Acquire)
     }
 
-    pub fn refresh_states(&self) {
+    pub(crate) fn refresh_states(&self) {
         self.refresh_estimated_size_and_entries();
         self.refresh_compaction_priority();
     }
@@ -298,10 +298,6 @@ impl Shard {
 
     pub fn set_property(&self, key: &str, val: &[u8]) {
         self.properties.set(key, val);
-    }
-
-    pub fn remove_property(&self, key: &str) -> Option<(String, Bytes)> {
-        self.properties.remove(key)
     }
 
     pub(crate) fn load_mem_table_version(&self) -> u64 {
@@ -1083,6 +1079,13 @@ impl From<u64> for TruncateTs {
     fn from(ts: u64) -> Self {
         Self(ts)
     }
+}
+
+pub(crate) fn need_update_truncate_ts(cur: Option<TruncateTs>, new: TruncateTs) -> bool {
+    if cur.is_none() {
+        return true;
+    }
+    new <= cur.unwrap()
 }
 
 #[cfg(test)]

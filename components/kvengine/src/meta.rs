@@ -165,6 +165,24 @@ impl ShardMeta {
                         .merge(prefix)
                         .marshal(),
                 );
+            } else if cs.get_property_key() == TRUNCATE_TS_KEY {
+                let truncate_ts = TruncateTs::unmarshal(cs.get_property_value());
+                match self.get_property(TRUNCATE_TS_KEY) {
+                    Some(v) => {
+                        let cur_truncate_ts = if v.is_empty() {
+                            None
+                        } else {
+                            Some(TruncateTs::unmarshal(v.chunk()))
+                        };
+                        if need_update_truncate_ts(cur_truncate_ts, truncate_ts) {
+                            self.properties
+                                .set(cs.get_property_key(), cs.get_property_value());
+                        }
+                    }
+                    None => self
+                        .properties
+                        .set(cs.get_property_key(), cs.get_property_value()),
+                };
             } else {
                 self.properties
                     .set(cs.get_property_key(), cs.get_property_value());
@@ -370,15 +388,18 @@ impl ShardMeta {
             );
         }
         // ChangeSet of TruncateTs contains the corresponding ts which should be cleaned up.
-        // TODO: check again.
         assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
-        if self.properties.get(TRUNCATE_TS_KEY).is_some() {
+        if self.get_property(TRUNCATE_TS_KEY).is_some() {
             let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
-            let cur_truncate_ts = self.properties.get(TRUNCATE_TS_KEY).unwrap();
-            let cur_truncate_ts = TruncateTs::unmarshal(cur_truncate_ts.chunk());
-            // if applied truncate_ts is larger than truncate ts in Meta, remove it.
-            if truncated_ts >= cur_truncate_ts {
-                self.properties.remove(TRUNCATE_TS_KEY);
+            let v = self.get_property(TRUNCATE_TS_KEY).unwrap();
+            let cur_truncate_ts = if v.is_empty() {
+                None
+            } else {
+                Some(TruncateTs::unmarshal(v.chunk()))
+            };
+            // if applied truncate_ts is smaller than truncate ts in Meta, remove it.
+            if need_update_truncate_ts(cur_truncate_ts, truncated_ts) {
+                self.set_property(TRUNCATE_TS_KEY, b"");
             }
         }
     }

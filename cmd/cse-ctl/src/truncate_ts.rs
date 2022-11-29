@@ -12,12 +12,14 @@ use kvproto::metapb::Store;
 use pd_client::PdClient;
 use security::SecurityConfig;
 use slog_global::{error, info};
+use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
 use crate::common::{create_pd_client, send_request_to_store};
 
-const MAX_TRUNCATE_TS_RETRY_CNT: usize = 3;
-const TRUNCATE_TS_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const DEFAULT_TRUNCATE_TS_TIMEOUT: u64 = 5 * 60; // 5 min
+const MAX_WAIT_TRUNCATE_TS_CNT: usize = 10;
+const TRUNCATE_TS_QUERY_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Args)]
 pub struct TruncateTsArgs {
@@ -27,6 +29,9 @@ pub struct TruncateTsArgs {
     /// The truncate ts
     #[clap(long)]
     pub truncate_ts: u64,
+    /// The timeout in seconds
+    #[clap(long, default_value_t)]
+    pub timeout: u64,
 }
 
 pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
@@ -35,27 +40,29 @@ pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
         error!("failed to read config file {:?}", result.unwrap_err());
         return;
     }
-    let data = result.unwrap();
-    let config: TruncateTsConfig = toml::from_slice(&data).unwrap();
+    let timeout = if args.timeout == 0 {
+        Duration::from_secs(DEFAULT_TRUNCATE_TS_TIMEOUT)
+    } else {
+        Duration::from_secs(args.timeout)
+    };
+    let config: TruncateTsConfig = toml::from_slice(&result.unwrap()).unwrap();
     let pd_client = create_pd_client(&config.security, &config.pd);
-    let stores = pd_client.get_all_stores(true).unwrap();
     let truncate_ts = args.truncate_ts;
     let cluster_id = pd_client.get_cluster_id().unwrap();
-    info!(
-        "Cluster truncate ts cluster_id:{}, backup_ts:{}.",
-        cluster_id, truncate_ts,
-    );
+    info!("Cluster {} truncate ts {}.", cluster_id, truncate_ts,);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
         .build()
         .unwrap();
-    let mut remain_stores = HashMap::new();
-    for store in stores {
-        remain_stores.insert(store.id, store);
-    }
-    for _ in 0..MAX_TRUNCATE_TS_RETRY_CNT {
+    let start = Instant::now();
+    while Instant::now().duration_since(start) < timeout {
+        let stores = pd_client.get_all_stores(true).unwrap();
+        let mut remain_stores = HashMap::new();
+        for store in stores {
+            remain_stores.insert(store.id, store);
+        }
         match request_truncate_ts_on_all_stores(cluster_id, &remain_stores, truncate_ts, &runtime) {
             Ok(shard_cnt) => {
                 if shard_cnt == 0 {
@@ -77,11 +84,10 @@ pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
         }
 
         if let Err(e) = wait_truncate_ts_finish(
-            cluster_id,
             &mut remain_stores,
             truncate_ts,
             &runtime,
-            TRUNCATE_TS_RETRY_INTERVAL,
+            TRUNCATE_TS_QUERY_INTERVAL,
         ) {
             error!("Fail to wait truncate ts finish {:?}", e);
         }
@@ -159,63 +165,61 @@ async fn request_truncate_ts_store(
 
 // query max ts on all stores and remove the finished store in stores.
 fn wait_truncate_ts_finish(
-    cluster_id: u64,
     stores: &mut HashMap<u64, Store>,
     truncate_ts: u64,
     runtime: &Runtime,
     interval: Duration,
 ) -> Result<(), String> {
-    // wait a while for truncate finish.
-    std::thread::sleep(interval);
+    for _ in 0..MAX_WAIT_TRUNCATE_TS_CNT {
+        // wait a while for truncate finish.
+        std::thread::sleep(interval);
 
-    let cnt = stores.len();
-    let (tx, rx) = std::sync::mpsc::sync_channel(cnt);
-    for (_, store) in stores.clone() {
-        runtime.spawn(query_max_ts_store(cluster_id, store, tx.clone()));
-    }
-    let mut errs = vec![];
-    for _ in 0..cnt {
-        match rx.recv().unwrap() {
-            Ok((store_id, max_ts)) => {
-                if max_ts <= truncate_ts {
-                    stores.remove(&store_id);
-                    info!(
-                        "Store {:?} truncate to ts {:?} succeed, cur max ts {:?}",
-                        store_id, truncate_ts, max_ts
-                    )
-                } else {
-                    info!(
-                        "Store {:?}'s max ts {:?} is still larger than truncate ts {:?}",
-                        store_id, max_ts, truncate_ts
-                    )
+        let cnt = stores.len();
+        let (tx, rx) = std::sync::mpsc::sync_channel(cnt);
+        for (_, store) in stores.clone() {
+            runtime.spawn(query_max_ts_store(store, tx.clone()));
+        }
+        let mut errs = vec![];
+        for _ in 0..cnt {
+            match rx.recv().unwrap() {
+                Ok((store_id, max_ts)) => {
+                    if max_ts <= truncate_ts {
+                        stores.remove(&store_id);
+                        info!(
+                            "Store {:?} truncate to ts {:?} succeed, cur max ts {:?}",
+                            store_id, truncate_ts, max_ts
+                        )
+                    } else {
+                        info!(
+                            "Store {:?}'s max ts {:?} is still larger than truncate ts {:?}",
+                            store_id, max_ts, truncate_ts
+                        )
+                    }
+                }
+                Err(err) => {
+                    error!("Query store max ts failed, {:?}", err);
+                    errs.push(err);
                 }
             }
-            Err(err) => {
-                info!("Query store max ts failed, {:?}", err);
-                errs.push(err);
-            }
         }
-    }
-    if !errs.is_empty() {
-        return Err(errs.join(";"));
+        if !errs.is_empty() {
+            return Err(errs.join(";"));
+        }
+        if stores.is_empty() {
+            return Ok(());
+        }
     }
     Ok(())
 }
 
-async fn query_max_ts_store(
-    cluster_id: u64,
-    store: Store,
-    tx: SyncSender<Result<(u64, u64), String>>,
-) {
+async fn query_max_ts_store(store: Store, tx: SyncSender<Result<(u64, u64), String>>) {
     let uri = Uri::from_str(&format!("http://{}/kvengine", &store.status_address)).unwrap();
     let store_id = store.get_id();
-    let mut body_map = HashMap::new();
-    body_map.insert("cluster_id".to_string(), cluster_id.to_string());
-    let json_string = serde_json::to_string(&body_map).unwrap();
-    let req = Request::get(uri).body(Body::from(json_string)).unwrap();
-    match send_request_to_store(req, store).await {
+    let client = hyper::Client::new();
+    match client.get(uri).await {
         Ok(resp) => {
-            let engine_stats: EngineStats = serde_json::from_slice(&resp.to_vec()).unwrap();
+            let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+            let engine_stats: EngineStats = serde_json::from_slice(&body.to_vec()).unwrap();
             tx.send(Ok((store_id, engine_stats.max_ts))).unwrap()
         }
         Err(e) => tx

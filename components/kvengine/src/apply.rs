@@ -350,8 +350,8 @@ impl EngineCore {
         assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
         let mut new_truncate_ts = data.truncate_ts;
         let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
-        // if applied truncate_ts is larger than truncate ts in shard, remove it.
-        if data.truncate_ts.is_some() && truncated_ts >= data.truncate_ts.unwrap() {
+        // if applied truncate_ts is smaller than truncate ts in shard, remove it.
+        if need_update_truncate_ts(data.truncate_ts, truncated_ts) {
             new_truncate_ts = None;
         }
         let new_data = ShardData::new(
@@ -365,7 +365,7 @@ impl EngineCore {
         );
         shard.set_data(new_data);
         if new_truncate_ts.is_none() {
-            shard.remove_property(TRUNCATE_TS_KEY);
+            shard.set_property(TRUNCATE_TS_KEY, b"");
         }
         let del_files = truncate_ts
             .get_table_deletes()
