@@ -267,7 +267,7 @@ impl ShardMeta {
                 .iter()
                 .any(|deleted| !self.files.contains_key(&deleted.get_id()))
         {
-            info!("{} skip duplicated destroy range {:?}", self.tag(), cs);
+            info!("{} skip duplicated truncate ts {:?}", self.tag(), cs);
             return true;
         }
         if cs.has_ingest_files() {

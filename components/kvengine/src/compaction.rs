@@ -1508,7 +1508,7 @@ fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>) -> Resul
 }
 
 pub(crate) enum CompactMsg {
-    /// The shard is ready to be compacted or destroyed range.
+    /// The shard is ready to be compacted / destroyed range / truncated ts.
     Compact(IDVer),
 
     /// Compaction finished.
@@ -1677,7 +1677,7 @@ impl CompactRunner {
         self.pending
             .retain(|id_ver| engine.get_shard_with_ver(id_ver.id, id_ver.ver).is_ok());
 
-        // Pick the shard that ready to destroy range.
+        // Pick the shard that ready to destroy range or truncate ts.
         if let Some(id_ver) = self.pending.iter().find(|id_ver| {
             self.engine
                 .get_shard_with_ver(id_ver.id, id_ver.ver)
