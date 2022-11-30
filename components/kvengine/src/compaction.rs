@@ -724,17 +724,17 @@ impl Engine {
 
         let mut cs = if overlaps.is_empty() {
             let mut cs = pb::ChangeSet::default();
-            cs.set_truncate_ts(pb::TableChange::default());
+            cs.mut_truncate_ts().set_table_deletes(deletes.into());
             cs
         } else {
             let mut req = self.new_compact_request(shard, 0, 0);
             req.truncate_ts = Some(truncate_ts.inner());
             req.in_place_compact_files = overlaps;
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
-            let mut cs = self.comp_client.compact(req)?;
 
+            let mut cs = self.comp_client.compact(req)?;
             let tc = cs.mut_truncate_ts();
-            deletes.extend(tc.take_table_deletes().into_iter());
+            assert!(tc.get_table_deletes().is_empty());
             tc.set_table_deletes(deletes.into());
             cs
         };
@@ -1439,7 +1439,6 @@ fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>) -> Resul
                     let mut iter = cf_t.new_iterator(false, false);
                     iter.rewind();
                     while iter.valid() {
-                        // TODO: optimize by iter.seek_to_version()
                         let key = iter.key();
                         let value = iter.value();
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
