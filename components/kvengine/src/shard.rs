@@ -652,6 +652,10 @@ impl ShardDataCore {
 
     pub fn ready_to_truncate_ts(&self) -> bool {
         self.truncate_ts.is_some()
+        // No memtable contains data with version > truncate_ts.
+        && !self.mem_tbls.iter().any(|mem_tbl| {
+            mem_tbl.data_max_ts() > self.truncate_ts.unwrap().inner()
+        })
     }
 }
 
@@ -1075,6 +1079,7 @@ impl TruncateTs {
         Self(data.get_u64_le())
     }
 
+    #[inline]
     pub fn inner(&self) -> u64 {
         self.0
     }

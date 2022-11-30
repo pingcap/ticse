@@ -686,57 +686,38 @@ impl Engine {
 
         // TODO: record min_ts to directly delete a SSTable.
 
-        let mut deletes = vec![];
         let mut overlaps = vec![];
         for t in &data.l0_tbls {
             if truncate_ts.inner() < t.max_ts() {
                 overlaps.push((t.id(), 0, -1));
-
-                let mut delete = pb::TableDelete::default();
-                delete.set_id(t.id());
-                delete.set_level(0);
-                delete.set_cf(-1);
-                deletes.push(delete);
             }
         }
         data.for_each_level(|cf, lh| {
             for t in lh.tables.iter() {
                 if truncate_ts.inner() < t.max_ts {
                     overlaps.push((t.id(), lh.level as u32, cf as i32));
-
-                    let mut delete = pb::TableDelete::default();
-                    delete.set_id(t.id());
-                    delete.set_level(lh.level as u32);
-                    delete.set_cf(cf as i32);
-                    deletes.push(delete);
                 }
             }
             false
         });
 
         info!(
-            "start truncate ts for {}, truncate_ts: {:?}, overlapping: {}, deletes:{}",
+            "start truncate ts for {}, truncate_ts: {:?}, overlaps: {}",
             shard.tag(),
             truncate_ts,
             overlaps.len(),
-            deletes.len(),
         );
 
         let mut cs = if overlaps.is_empty() {
             let mut cs = pb::ChangeSet::default();
-            cs.mut_truncate_ts().set_table_deletes(deletes.into());
+            cs.set_truncate_ts(pb::TableChange::default());
             cs
         } else {
             let mut req = self.new_compact_request(shard, 0, 0);
             req.truncate_ts = Some(truncate_ts.inner());
             req.in_place_compact_files = overlaps;
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
-
-            let mut cs = self.comp_client.compact(req)?;
-            let tc = cs.mut_truncate_ts();
-            assert!(tc.get_table_deletes().is_empty());
-            tc.set_table_deletes(deletes.into());
-            cs
+            self.comp_client.compact(req)?
         };
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
@@ -1427,10 +1408,18 @@ fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>) -> Resul
     .map(|file| (file.id, file))
     .collect();
 
+    let mut deletes = vec![];
     let mut creates = vec![];
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     for (&(id, level, cf), &new_id) in req.in_place_compact_files.iter().zip(req.file_ids.iter()) {
         let file = files.remove(&id).unwrap();
+
+        let mut delete = pb::TableDelete::new();
+        delete.set_id(id);
+        delete.set_level(level);
+        delete.set_cf(cf);
+        deletes.push(delete);
+
         let (data, smallest, biggest) = if level == 0 {
             let t = sstable::L0Table::new(Arc::new(file), None).unwrap();
             let mut builder = L0Builder::new(new_id, req.block_size, t.version());
@@ -1478,11 +1467,13 @@ fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>) -> Resul
             let res = builder.finish(0, &mut buf);
             (buf.freeze(), res.smallest, res.biggest)
         };
+
         let tx = tx.clone();
         let dfs_clone = dfs.clone();
         dfs.get_runtime().spawn(async move {
             tx.send(dfs_clone.create(new_id, data, opts).await).unwrap();
         });
+
         let mut create = pb::TableCreate::new();
         create.set_id(new_id);
         create.set_level(level);
@@ -1503,6 +1494,7 @@ fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>) -> Resul
         return Err(errors.pop().unwrap().into());
     }
     let mut table_change = pb::TableChange::new();
+    table_change.set_table_deletes(deletes.into());
     table_change.set_table_creates(creates.into());
     Ok(table_change)
 }
