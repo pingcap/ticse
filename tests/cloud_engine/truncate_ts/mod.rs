@@ -1,66 +1,143 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, str::FromStr, sync::mpsc::SyncSender, time::Duration};
+use std::{
+    collections::HashMap,
+    str::FromStr,
+    sync::{mpsc::SyncSender, Arc, Mutex},
+    time::Duration,
+};
 
 use futures::executor::block_on;
 use hyper::{Body, Request, Uri};
 use kvengine::{EngineStats, ShardTruncateTsStats};
 use kvproto::metapb::Store;
 use pd_client::PdClient;
+use rand::Rng;
 use test_cloud_server::{client::ClusterClient, ServerCluster};
+use test_raftstore::TestPdClient;
 use tikv_util::{info, time::Instant};
 use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
 
 use crate::alloc_node_id;
 
+struct TruncateTsContext {
+    client: ClusterClient,
+    max_key_idx: usize,
+    timeout: Duration,
+}
+
 #[test]
 fn test_truncate_ts() {
     test_util::init_log_for_test();
-    let node_id = alloc_node_id();
-    let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
-    let mut client = cluster.new_client();
-
-    let test_number = 10;
-    let batch_cnt = 1000;
-    let start = 0;
-    let mut batch_start = start;
-    for _ in 0..test_number {
-        let batch_end = batch_start + batch_cnt;
-        client.put_kv(batch_start..batch_end, i_to_key, i_to_val);
-
-        let saved_tso = must_get_tso(&client);
-        info!("get tso for pitr {}", saved_tso);
-
-        let put_time = Instant::now();
-        // verification is done in put_kv, no need verify again.
-        client.put_kv(batch_start..batch_end, i_to_key, i_to_new_val);
-
-        // truncate ts with saved_tso.
-        execute_truncate_ts(&client, saved_tso.into_inner());
-
-        // All data newer than truncate ts should be truncated.
-        for idx in start..batch_end {
-            client.verify_key_value(&i_to_key(idx), &i_to_val(idx), put_time);
-        }
-        batch_start += batch_cnt;
+    let mut nodes = vec![];
+    for _ in 0..3 {
+        nodes.push(alloc_node_id());
     }
+    let max_key_idx = 1000;
+    let mut cluster = ServerCluster::new(nodes, |_, _| {});
+    let mut client = cluster.new_client();
+    // preload some key-value pairs.
+    client.put_kv(0..max_key_idx, i_to_key, i_to_random_value);
+    let context1 = Arc::new(Mutex::new(TruncateTsContext {
+        client,
+        max_key_idx,
+        timeout: Duration::from_secs(10),
+    }));
+    let context2 = context1.clone();
 
+    // let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    // let runtime = tokio::runtime::Builder::new_multi_thread()
+    //     .worker_threads(2)
+    //     .enable_all()
+    //     .build()
+    //     .unwrap();
+    // runtime.spawn(random_put_kv(context.clone(), tx.clone()));
+    // runtime.spawn(truncate_ts_and_verification(context, tx));
+    let handle1 = std::thread::spawn(move || random_put_kv(context1.clone()));
+    let handle2 = std::thread::spawn(move || truncate_ts_and_verification(context2.clone()));
+    handle1.join().unwrap();
+    handle2.join().unwrap();
+
+    info!("Test stopped.");
     cluster.stop();
 }
 
-fn must_get_tso(client: &ClusterClient) -> TimeStamp {
-    block_on(client.pd_client.get_tso()).unwrap()
+fn random_put_kv(context: Arc<Mutex<TruncateTsContext>>) {
+    let batch_cnt = 10;
+    let start = Instant::now();
+    let mut update_number = 0;
+    loop {
+        {
+            let mut ctx = context.lock().unwrap();
+            if Instant::now().duration_since(start) > ctx.timeout {
+                info!(
+                    "Random update thread finish, update {} kvs totally",
+                    update_number
+                );
+                break;
+            }
+            for _ in 0..batch_cnt {
+                let mut rng = rand::thread_rng();
+                let key_idx: usize = rng.gen_range(0..ctx.max_key_idx);
+                ctx.client
+                    .put_kv(key_idx..key_idx + 1, i_to_key, i_to_random_value)
+            }
+            update_number += batch_cnt;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn must_get_tso(pd_client: Arc<TestPdClient>) -> TimeStamp {
+    block_on(pd_client.get_tso()).unwrap()
+}
+
+fn truncate_ts_and_verification(context: Arc<Mutex<TruncateTsContext>>) {
+    let start = Instant::now();
+    let mut truncate_number = 0;
+    loop {
+        let mut saved_tso = TimeStamp::from(100);
+        {
+            let ctx = context.lock().unwrap();
+            if Instant::now().duration_since(start) > ctx.timeout {
+                info!(
+                    "truncate ts thread finish, test {} times totally",
+                    truncate_number
+                );
+                break;
+            }
+        }
+        saved_tso = must_get_tso(context.lock().unwrap().client.pd_client.clone());
+        // wait a while to let update thread to write some data.
+        std::thread::sleep(Duration::from_secs(1));
+        {
+            info!("Begin truncate ts with {}", saved_tso);
+            let truncate_ts = saved_tso.into_inner();
+            let mut ctx = context.lock().unwrap();
+            execute_truncate_ts(&ctx.client, truncate_ts);
+
+            //do verification
+            let now = Instant::now();
+            for i in 0..ctx.max_key_idx {
+                let key = i_to_key(i);
+                let value = ctx.client.must_get_key_version(&key, truncate_ts, now);
+                let cur_value = ctx.client.must_get_key(&key, now);
+                assert_eq!(value, cur_value);
+            }
+            truncate_number += 1;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 fn execute_truncate_ts(client: &ClusterClient, ts: u64) {
-    let cluster_id = client.pd_client.get_cluster_id().unwrap();
-
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
+        .worker_threads(3)
         .enable_all()
         .build()
         .unwrap();
+    let cluster_id = client.pd_client.get_cluster_id().unwrap();
     let stores = client.pd_client.get_all_stores(true).unwrap();
     let mut remain_stores = HashMap::new();
     for store in stores {
@@ -143,6 +220,7 @@ async fn request_truncate_ts_store(
     if !resp.status().is_success() {
         tx.send(Err(format!("Request to store {:?} failed", store_id)))
             .unwrap();
+        return;
     }
     let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
     let resp: Vec<ShardTruncateTsStats> = serde_json::from_slice(&body.to_vec()).unwrap();
@@ -209,10 +287,7 @@ fn i_to_key(i: usize) -> Vec<u8> {
     format!("key_{:03}", i).into_bytes()
 }
 
-fn i_to_val(i: usize) -> Vec<u8> {
-    format!("val_{:03}", i).into_bytes()
-}
-
-fn i_to_new_val(i: usize) -> Vec<u8> {
-    format!("val_n_{:03}", i).into_bytes()
+fn i_to_random_value(_i: usize) -> Vec<u8> {
+    let random_number: usize = rand::thread_rng().gen();
+    format!("value_{:20}", random_number).into_bytes()
 }

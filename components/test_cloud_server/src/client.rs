@@ -451,6 +451,10 @@ impl ClusterClient {
     }
 
     pub fn must_get_key(&mut self, key: &[u8], put_time: Instant) -> Vec<u8> {
+        self.must_get_key_version(key, u64::MAX, put_time)
+    }
+
+    pub fn must_get_key_version(&mut self, key: &[u8], version: u64, put_time: Instant) -> Vec<u8> {
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
         let mut region_id = 0;
@@ -463,7 +467,7 @@ impl ClusterClient {
             let mut get_req = GetRequest::default();
             get_req.set_context(ctx);
             get_req.set_key(key.to_vec());
-            get_req.set_version(u64::MAX);
+            get_req.set_version(version);
             let result = client.kv_get(&get_req);
             if result.is_err() {
                 store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
