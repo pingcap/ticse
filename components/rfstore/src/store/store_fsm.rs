@@ -1603,12 +1603,6 @@ impl<'a> StoreMsgHandler<'a> {
             .engines
             .kv
             .set_shard_active(region.id, is_leader);
-        // The prepare_merge region can not serve any requests, we can remove it ranges tree to
-        // avoid future range conflict.
-        self.ctx
-            .store_meta
-            .region_ranges
-            .remove(&raw_end_key(&region));
         self.ctx.store_meta.set_region(
             region,
             &mut peer_fsm.peer,
@@ -1678,29 +1672,9 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-
-        let pending_commit = peer_fsm
-            .peer
-            .pending_merge_state
-            .as_ref()
-            .unwrap()
-            .get_commit();
-        if commit != 0 && pending_commit != commit {
-            panic!(
-                "{} rollbacks a wrong merge: {} != {}",
-                peer_fsm.peer.tag(),
-                pending_commit,
-                commit
-            );
-        }
         // Clear merge releted data
         peer_fsm.peer.pending_merge_state = None;
         peer_fsm.peer.want_rollback_merge_peers.clear();
-        // Since we removed the region on prepare merge, we need to add it back.
-        self.ctx
-            .store_meta
-            .region_ranges
-            .insert(raw_end_key(&region), region.get_id());
         self.ctx.store_meta.set_region(
             region,
             &mut peer_fsm.peer,

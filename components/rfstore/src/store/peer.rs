@@ -1761,7 +1761,6 @@ impl Peer {
         let mut new_meta = self.get_store().shard_meta.as_ref().unwrap().clone();
         new_meta.rollback_merge(entry.index);
         self.update_meta_on_version_change(ctx, &new_meta, &region, None);
-        self.pending_merge_state = None;
     }
 
     pub(crate) fn preprocess_commit_merge(
