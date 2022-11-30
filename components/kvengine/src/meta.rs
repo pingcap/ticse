@@ -260,6 +260,16 @@ impl ShardMeta {
             info!("{} skip duplicated destroy range {:?}", self.tag(), cs);
             return true;
         }
+        if cs.has_truncate_ts()
+            && cs
+                .get_truncate_ts()
+                .get_table_deletes()
+                .iter()
+                .any(|deleted| !self.files.contains_key(&deleted.get_id()))
+        {
+            info!("{} skip duplicated truncate ts {:?}", self.tag(), cs);
+            return true;
+        }
         if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
             let ingest_id =
@@ -345,13 +355,11 @@ impl ShardMeta {
         }
     }
 
-    fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
-        assert!(cs.has_destroy_range());
-        let dr = cs.get_destroy_range();
-        for deleted in dr.get_table_deletes() {
+    fn apply_table_change(&mut self, tc: &pb::TableChange) {
+        for deleted in tc.get_table_deletes() {
             self.delete_file(deleted.get_id());
         }
-        for created in dr.get_table_creates() {
+        for created in tc.get_table_creates() {
             self.add_file(
                 created.id,
                 created.cf,
@@ -360,6 +368,11 @@ impl ShardMeta {
                 created.get_biggest(),
             );
         }
+    }
+
+    fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
+        assert!(cs.has_destroy_range());
+        self.apply_table_change(cs.get_destroy_range());
         // ChangeSet of DestroyRange contains the corresponding delete-prefixes which should be
         // cleaned up.
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
@@ -374,19 +387,8 @@ impl ShardMeta {
     fn apply_truncate_ts(&mut self, cs: &pb::ChangeSet) {
         debug!("apply truncate ts in meta {:?}", self.id);
         assert!(cs.has_truncate_ts());
-        let truncate_ts = cs.get_truncate_ts();
-        for deleted in truncate_ts.get_table_deletes() {
-            self.delete_file(deleted.get_id());
-        }
-        for created in truncate_ts.get_table_creates() {
-            self.add_file(
-                created.id,
-                created.cf,
-                created.level,
-                created.get_smallest(),
-                created.get_biggest(),
-            );
-        }
+        self.apply_table_change(cs.get_truncate_ts());
+
         // ChangeSet of TruncateTs contains the corresponding ts which should be cleaned up.
         assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
         if self.get_property(TRUNCATE_TS_KEY).is_some() {

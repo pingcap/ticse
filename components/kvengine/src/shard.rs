@@ -203,24 +203,20 @@ impl Shard {
         self.set_data(new_data);
     }
 
-    pub(crate) fn set_truncate_ts(&self, val: &[u8]) {
+    pub(crate) fn set_truncate_ts(&self, val: &[u8]) -> bool {
         let truncate_ts = TruncateTs::unmarshal(val);
         let data = self.get_data();
         if let Some(curr_truncate_ts) = data.truncate_ts {
             if curr_truncate_ts <= truncate_ts {
-                warn!("Ignore another PiTR before the current one has completed";
+                warn!("ignore another PiTR before the current one has completed";
                     "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts,
                     "shard" => ?self.tag());
-                return;
+                return false;
             } else {
-                warn!("Overwrite truncate_ts";
+                warn!("overwrite truncate_ts";
                     "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts,
                     "shard" => ?self.tag());
             }
-        }
-        let new_mem_tbls = data.mem_tbls.clone();
-        for mem_tbl in &new_mem_tbls {
-            mem_tbl.truncate_ts(truncate_ts.inner());
         }
 
         let new_data = ShardData::new(
@@ -228,11 +224,14 @@ impl Shard {
             data.end.clone(),
             data.del_prefixes.clone(),
             Some(truncate_ts),
-            new_mem_tbls,
+            data.mem_tbls.clone(),
             data.l0_tbls.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
+
+        info!("ready to truncate ts"; "truncate_ts" => ?truncate_ts, "shard" => ?self.tag());
+        true
     }
 
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
@@ -440,7 +439,8 @@ impl Shard {
         self.is_active()
             && self.get_initial_flushed()
             && (self.get_compaction_priority().is_some()
-                || self.get_data().ready_to_destroy_range())
+                || self.get_data().ready_to_destroy_range()
+                || self.get_data().ready_to_truncate_ts())
     }
 
     pub(crate) fn add_parent_mem_tbls(&self, parent: Arc<Shard>) {
@@ -643,6 +643,19 @@ impl ShardDataCore {
                     .delete_ranges()
                     .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
             })
+    }
+
+    pub fn writable_mem_table_need_truncate_ts(&self) -> bool {
+        let mem_tbl = self.get_writable_mem_table();
+        mem_tbl.data_max_ts() > self.truncate_ts.unwrap().inner()
+    }
+
+    pub fn ready_to_truncate_ts(&self) -> bool {
+        self.truncate_ts.is_some()
+        // No memtable contains data with version > truncate_ts.
+        && !self.mem_tbls.iter().any(|mem_tbl| {
+            mem_tbl.data_max_ts() > self.truncate_ts.unwrap().inner()
+        })
     }
 }
 
@@ -1066,6 +1079,7 @@ impl TruncateTs {
         Self(data.get_u64_le())
     }
 
+    #[inline]
     pub fn inner(&self) -> u64 {
         self.0
     }
