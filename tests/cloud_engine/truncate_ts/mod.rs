@@ -34,7 +34,7 @@ fn test_truncate_ts() {
     for _ in 0..3 {
         nodes.push(alloc_node_id());
     }
-    let max_key_idx = 1000;
+    let max_key_idx = 2000;
     let mut cluster = ServerCluster::new(nodes, |_, _| {});
     let mut client = cluster.new_client();
     // preload some key-value pairs.
@@ -42,28 +42,19 @@ fn test_truncate_ts() {
     let context1 = Arc::new(Mutex::new(TruncateTsContext {
         client,
         max_key_idx,
-        timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(30),
     }));
     let context2 = context1.clone();
-
-    // let (tx, rx) = std::sync::mpsc::sync_channel(2);
-    // let runtime = tokio::runtime::Builder::new_multi_thread()
-    //     .worker_threads(2)
-    //     .enable_all()
-    //     .build()
-    //     .unwrap();
-    // runtime.spawn(random_put_kv(context.clone(), tx.clone()));
-    // runtime.spawn(truncate_ts_and_verification(context, tx));
-    let handle1 = std::thread::spawn(move || random_put_kv(context1.clone()));
+    let handle1 = std::thread::spawn(move || random_update_kv(context1.clone()));
     let handle2 = std::thread::spawn(move || truncate_ts_and_verification(context2.clone()));
     handle1.join().unwrap();
     handle2.join().unwrap();
 
-    info!("Test stopped.");
+    info!("Truncate ts test stopped.");
     cluster.stop();
 }
 
-fn random_put_kv(context: Arc<Mutex<TruncateTsContext>>) {
+fn random_update_kv(context: Arc<Mutex<TruncateTsContext>>) {
     let batch_cnt = 10;
     let start = Instant::now();
     let mut update_number = 0;
@@ -77,6 +68,7 @@ fn random_put_kv(context: Arc<Mutex<TruncateTsContext>>) {
                 );
                 break;
             }
+            // update key one by one to use generate more ts and make key_idx randomly.
             for _ in 0..batch_cnt {
                 let mut rng = rand::thread_rng();
                 let key_idx: usize = rng.gen_range(0..ctx.max_key_idx);
@@ -97,18 +89,18 @@ fn truncate_ts_and_verification(context: Arc<Mutex<TruncateTsContext>>) {
     let start = Instant::now();
     let mut truncate_number = 0;
     loop {
-        let mut saved_tso = TimeStamp::from(100);
         {
             let ctx = context.lock().unwrap();
             if Instant::now().duration_since(start) > ctx.timeout {
                 info!(
-                    "truncate ts thread finish, test {} times totally",
+                    "Truncate ts thread finish, test {} times totally",
                     truncate_number
                 );
                 break;
             }
         }
-        saved_tso = must_get_tso(context.lock().unwrap().client.pd_client.clone());
+        let saved_tso = must_get_tso(context.lock().unwrap().client.pd_client.clone());
+        info!("Get ts {} as the truncate ts", saved_tso);
         // wait a while to let update thread to write some data.
         std::thread::sleep(Duration::from_secs(1));
         {
@@ -117,7 +109,7 @@ fn truncate_ts_and_verification(context: Arc<Mutex<TruncateTsContext>>) {
             let mut ctx = context.lock().unwrap();
             execute_truncate_ts(&ctx.client, truncate_ts);
 
-            //do verification
+            // do verification, compare the value with latest version with truncate_ts version.
             let now = Instant::now();
             for i in 0..ctx.max_key_idx {
                 let key = i_to_key(i);
