@@ -1050,6 +1050,15 @@ impl Applier {
             return;
         }
         self.prepared_change_sets.insert(cs.sequence, cs);
+        if self.paused_for_commit_merge {
+            // If the apply is paused we my apply the change set earlier than commit merge.
+            // So we need to wait for resume commit merge to apply the change set.
+            return;
+        }
+        self.apply_prepared_change_set(ctx);
+    }
+
+    fn apply_prepared_change_set(&mut self, ctx: &mut ApplyContext) {
         while let Some(cs) = self.take_prepared_change_set() {
             let seq = cs.sequence;
             let cs_pb = cs.change_set.clone();
@@ -1239,6 +1248,7 @@ impl Applier {
             for apply in std::mem::take(&mut self.paused_apply_queue) {
                 self.handle_apply(ctx, apply);
             }
+            self.apply_prepared_change_set(ctx);
         }
     }
 
