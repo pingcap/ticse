@@ -362,9 +362,12 @@ impl SnapAccessCore {
     fn to_change_set(&self) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         let mut snap = pb::Snapshot::new();
+        let mut properties = pb::Properties::new();
+        properties.shard_id = self.get_tag().id_ver.id;
         snap.set_data_sequence(self.write_sequence);
         snap.set_start(self.get_start_key().to_vec());
         snap.set_end(self.get_end_key().to_vec());
+        snap.set_properties(properties);
         for v in &self.data.l0_tbls {
             let mut l0 = pb::L0Create::new();
             l0.set_id(v.id());

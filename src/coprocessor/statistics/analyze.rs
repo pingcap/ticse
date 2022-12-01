@@ -1,6 +1,6 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Reverse, collections::BinaryHeap, env, marker::PhantomData, mem, sync::Arc};
+use std::{cmp::Reverse, collections::BinaryHeap, marker::PhantomData, mem, sync::Arc};
 
 use api_version::KvFormat;
 use async_trait::async_trait;
@@ -55,7 +55,9 @@ pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
     storage_stats: Statistics,
     quota_limiter: Arc<QuotaLimiter>,
     _phantom: PhantomData<F>,
+    remote_url: String,
     remote_req: RemoteAnalysisRequest,
+    runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
@@ -66,7 +68,9 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         snap: S,
         req_ctx: &ReqContext,
         quota_limiter: Arc<QuotaLimiter>,
+        remote_url: String,
         mut remote_req: RemoteAnalysisRequest,
+        runtime: Arc<tokio::runtime::Runtime>,
     ) -> Result<Self> {
         remote_req.snap_bytes = snap.get_kvengine_snap().unwrap().marshal();
         let store = CloudStore::new(
@@ -82,7 +86,9 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             storage_stats: Statistics::default(),
             quota_limiter,
             _phantom: PhantomData,
+            remote_url,
             remote_req,
+            runtime,
         })
     }
 
@@ -297,7 +303,6 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
 
 async fn remote_analyze(remote_url: String, remote_req: RemoteAnalysisRequest) -> Result<Vec<u8>> {
     let body_str = serde_json::to_string(&remote_req).unwrap();
-    info!("analyze request body len {}", body_str.len());
     let req = match hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(remote_url)
@@ -309,18 +314,15 @@ async fn remote_analyze(remote_url: String, remote_req: RemoteAnalysisRequest) -
     };
 
     let client = hyper::Client::new();
-    info!("analyze start request");
     let response = match client.request(req).await {
         Ok(b) => b,
         Err(e) => return Err(Error::Other(e.to_string())),
     };
-    info!("analyze get response");
     let success = response.status().is_success();
     let body = match hyper::body::to_bytes(response.into_body()).await {
         Ok(b) => b,
         Err(e) => return Err(Error::Other(e.to_string())),
     };
-    info!("analyze is success {}", success);
     if !success {
         return Err(Error::Other(
             String::from_utf8_lossy(body.chunk()).to_string(),
@@ -357,53 +359,40 @@ impl Default for RemoteAnalysisRequest {
 #[async_trait]
 impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
-        let mut remote_url = String::new();
-        if let Ok(addr) = env::var("REMOTE_ANALYZER_ADDR") {
-            remote_url = addr.clone();
-        }
-        let ret = if !self.remote_req.req_bytes.is_empty() && !remote_url.is_empty() {
-            info!("remote analyze {}", remote_url);
-            let (tx, rx) = tokio::sync::oneshot::channel();
+        let ret = if !self.remote_url.is_empty() && !self.remote_req.req_bytes.is_empty() {
+            let remote_url = self.remote_url.clone();
             let remote_req = self.remote_req.clone();
-            let thread_pool = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(1)
-                .thread_name("remote analyze")
-                .build()
-                .unwrap();
-            thread_pool.spawn(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.runtime.spawn(async move {
                 let result = remote_analyze(remote_url.clone(), remote_req).await;
                 tx.send(result).unwrap();
             });
             match rx.await.unwrap() {
                 result @ Ok(_) => result,
                 Err(err) => {
-                    error!("remote analyze error {:?}", err);
+                    warn!(
+                        "remote analyze {} error {:?}, fall back to local analysis",
+                        self.remote_url, err
+                    );
                     self.local_handle_request().await
                 }
             }
         } else {
-            info!("local analyze");
             self.local_handle_request().await
         };
         match ret {
             Ok(data) => {
                 let memory_size = data.capacity();
                 let mut resp = Response::default();
-                info!("analyze response data len {}", data.len());
                 resp.set_data(data);
                 Ok(MEMTRACE_ANALYZE.trace_guard(resp, memory_size))
             }
             Err(Error::Other(e)) => {
                 let mut resp = Response::default();
-                error!("analyze other error {}", e);
                 resp.set_other_error(e);
                 Ok(resp.into())
             }
-            Err(e) => {
-                error!("analyze error {:?}", e);
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 

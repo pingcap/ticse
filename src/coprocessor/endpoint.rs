@@ -67,6 +67,10 @@ pub struct Endpoint<E: Engine> {
     _phantom: PhantomData<E>,
 
     quota_limiter: Arc<QuotaLimiter>,
+
+    runtime: Arc<tokio::runtime::Runtime>,
+
+    remote_url: String,
 }
 
 impl<E: Engine> tikv_util::AssertSend for Endpoint<E> {}
@@ -88,6 +92,14 @@ impl<E: Engine> Endpoint<E> {
             }
             _ => None,
         };
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .thread_name("coprocessor handler")
+                .build()
+                .unwrap(),
+        );
         Self {
             read_pool,
             semaphore,
@@ -102,7 +114,13 @@ impl<E: Engine> Endpoint<E> {
             slow_log_threshold: cfg.end_point_slow_log_threshold.0,
             _phantom: Default::default(),
             quota_limiter,
+            runtime,
+            remote_url: String::default(),
         }
+    }
+
+    pub fn set_remote_url(&mut self, remote_url: String) {
+        self.remote_url = remote_url;
     }
 
     fn check_memory_locks(&self, req_ctx: &ReqContext) -> Result<()> {
@@ -164,6 +182,11 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
+        let req_bytes = if req.get_tp() == REQ_TYPE_ANALYZE {
+            req.write_to_bytes().unwrap()
+        } else {
+            Vec::default()
+        };
         let (context, data, ranges, mut start_ts) = (
             req.take_context(),
             req.take_data(),
@@ -275,7 +298,6 @@ impl<E: Engine> Endpoint<E> {
 
                 self.check_memory_locks(&req_ctx)?;
                 let quota_limiter = self.quota_limiter.clone();
-                let req_bytes = req.write_to_bytes().unwrap();
                 let remote_req = RemoteAnalysisRequest {
                     req_bytes,
                     peer: req_ctx.peer.clone().unwrap_or_default(),
@@ -284,6 +306,8 @@ impl<E: Engine> Endpoint<E> {
                     perf_level: self.perf_level as u8,
                     snap_bytes: Vec::new(),
                 };
+                let remote_url = self.remote_url.clone();
+                let runtime = self.runtime.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     statistics::analyze::AnalyzeContext::<_, F>::new(
                         analyze,
@@ -292,7 +316,9 @@ impl<E: Engine> Endpoint<E> {
                         snap,
                         req_ctx,
                         quota_limiter,
+                        remote_url,
                         remote_req,
+                        runtime,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -641,6 +667,7 @@ impl<E: Engine> Endpoint<E> {
 pub fn parse_request_and_remote_analyze<S: Snapshot>(
     remote_req: RemoteAnalysisRequest,
     snap: S,
+    runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<Vec<u8>>
 where
     S: Send + 'static,
@@ -649,7 +676,7 @@ where
     req.merge_from_bytes(&remote_req.req_bytes).unwrap();
     let api_version = req.get_context().get_api_version();
     dispatch_api_version!(api_version, {
-        parse_request_and_remote_analyze_impl::<S, API>(req, remote_req, snap)
+        parse_request_and_remote_analyze_impl::<S, API>(req, remote_req, snap, runtime)
     })
 }
 
@@ -657,6 +684,7 @@ fn parse_request_and_remote_analyze_impl<S: Snapshot, F: KvFormat>(
     mut req: coppb::Request,
     remote_req: RemoteAnalysisRequest,
     snap: S,
+    runtime: Arc<tokio::runtime::Runtime>,
 ) -> Result<Vec<u8>>
 where
     S: Send + 'static,
@@ -713,7 +741,6 @@ where
             );
 
             let quota_limiter = Arc::new(QuotaLimiter::default());
-
             let mut handler = statistics::analyze::AnalyzeContext::<_, F>::new(
                 analyze,
                 req_ctx.ranges.clone(),
@@ -721,17 +748,13 @@ where
                 snap,
                 &req_ctx,
                 quota_limiter,
+                String::default(),
                 RemoteAnalysisRequest::default(),
+                runtime.clone(),
             )
             .unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
-            let thread_pool = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(1)
-                .thread_name("remote analyze")
-                .build()
-                .unwrap();
-            thread_pool.spawn(async move {
+            runtime.spawn(async move {
                 let result = handler.local_handle_request().await;
                 tx.send(result).unwrap();
             });

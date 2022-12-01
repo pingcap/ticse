@@ -53,12 +53,15 @@ fn main() {
         config.dfs.s3_bucket,
     ));
 
-    let thread_pool = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(16)
-        .thread_name("analysis-server")
-        .build()
-        .unwrap();
+    let thread_pool = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(16)
+            .thread_name("analysis-server")
+            .build()
+            .unwrap(),
+    );
+    let runtime = thread_pool.clone();
     let addr = config.addr.parse().expect("Unable to parse socket address");
 
     let incoming = {
@@ -69,17 +72,19 @@ fn main() {
     let server_builder = hyper::Server::builder(incoming);
     let server = server_builder.serve(make_service_fn(move |_| {
         let dfs = dfs.clone();
+        let runtime = runtime.clone();
         async move {
             // Create a status service.
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
                 let dfs = dfs.clone();
+                let runtime = runtime.clone();
                 async move {
                     match req.uri().path() {
                         "/healthz" => Ok(hyper::Response::builder()
                             .status(200)
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
-                        _ => handle_remote_analysis(dfs, req).await,
+                        _ => handle_remote_analysis(dfs, req, runtime).await,
                     }
                 }
             }))
@@ -97,6 +102,7 @@ fn main() {
 pub async fn handle_remote_analysis(
     dfs: Arc<dyn dfs::DFS>,
     req: hyper::Request<hyper::Body>,
+    runtime: Arc<tokio::runtime::Runtime>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let start_time = Instant::now();
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
@@ -110,29 +116,33 @@ pub async fn handle_remote_analysis(
     }
     let remote_req: tikv::coprocessor::RemoteAnalysisRequest = result.unwrap();
     let snap_access = SnapAccess::from_bytes(dfs, &remote_req.snap_bytes);
-    let tag = snap_access.core.get_tag();
+    let id_ver = snap_access.core.get_tag().id_ver;
+    let tag = format!("[:{}:{}]", id_ver.id, id_ver.ver);
     info!("start analyzing for {}", tag);
     let snap = RegionSnapshot::from_snapshot(snap_access);
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let result =
-            tikv::coprocessor::parse_request_and_remote_analyze::<RegionSnapshot>(remote_req, snap);
+        let result = tikv::coprocessor::parse_request_and_remote_analyze::<RegionSnapshot>(
+            remote_req, snap, runtime,
+        );
         tx.send(result).unwrap();
     });
-    info!(
-        "finish analyzing for {} takes {:?}",
-        tag,
-        start_time.saturating_elapsed(),
-    );
-
     match rx.await.unwrap() {
-        Ok(data) => Ok(hyper::Response::builder()
-            .status(200)
-            .body(data.into())
-            .unwrap()),
+        Ok(data) => {
+            info!(
+                "finish analyzing for {}, takes {:?}, body length {}",
+                tag,
+                start_time.saturating_elapsed(),
+                data.len(),
+            );
+            Ok(hyper::Response::builder()
+                .status(200)
+                .body(data.into())
+                .unwrap())
+        }
         Err(err) => {
             let err_str = format!("{:?}", err);
-            error!("analysis failed {}", err_str);
+            error!("failed to analyze for {}, error {}", tag, err_str);
             let body = hyper::Body::from(err_str);
             Ok(hyper::Response::builder().status(500).body(body).unwrap())
         }
