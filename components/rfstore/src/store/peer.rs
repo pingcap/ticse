@@ -1731,7 +1731,7 @@ impl Peer {
         req: &RaftCmdRequest,
     ) {
         let prepare_merge = req.get_admin_request().get_prepare_merge();
-        let mut region = self.region().clone();
+        let mut region = self.get_preprocessed_region().clone();
         let region_version = region.get_region_epoch().get_version() + 1;
         region.mut_region_epoch().set_version(region_version);
         // In theory conf version should not be increased when executing prepare_merge.
@@ -1773,7 +1773,7 @@ impl Peer {
                 commit
             );
         }
-        let mut region = self.region().clone();
+        let mut region = self.get_preprocessed_region().clone();
         let version = region.get_region_epoch().get_version();
         // Update version to avoid duplicated rollback requests.
         region.mut_region_epoch().set_version(version + 1);
@@ -1798,7 +1798,7 @@ impl Peer {
             .unwrap();
         let source_meta = ShardMeta::new(self.peer.store_id, &source);
         new_meta.commit_merge(&source_meta, entry.index);
-        let merged_region = new_merged_region(source_region, self.region());
+        let merged_region = new_merged_region(source_region, self.get_preprocessed_region());
         self.update_meta_on_version_change(ctx, &new_meta, &merged_region, None);
 
         // set target to tombstone in the same batch, so the commit merge and destroy source would
