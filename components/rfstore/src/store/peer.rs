@@ -1396,16 +1396,38 @@ impl Peer {
         if self.preprocessed_index > 0 && entry.index <= self.preprocessed_index {
             return;
         }
+        let mut need_try_advance_meta = entry.data.is_empty();
         if let Some(cmd) = get_preprocess_cmd(entry) {
             if cmd.has_custom_request() {
                 self.preprocess_change_set(ctx, entry, cmd.get_custom_request());
+                need_try_advance_meta = true;
             } else {
                 self.preprocess_pending_splits(ctx, entry, &cmd);
             }
         } else if entry.entry_type != eraftpb::EntryType::EntryNormal {
             self.preprocess_conf_change(ctx, entry);
+            need_try_advance_meta = true;
+        }
+        if need_try_advance_meta {
+            self.try_advance_meta(ctx, entry);
         }
         self.preprocessed_index = entry.index;
+    }
+
+    pub(crate) fn try_advance_meta(&mut self, ctx: &mut RaftContext, entry: &Entry) {
+        let peer_id = self.peer_id();
+        let store = self.mut_store();
+        let shard_meta = store.mut_engine_meta();
+        if shard_meta.data_sequence + 1 == entry.index {
+            shard_meta.data_sequence += 1;
+            shard_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
+            write_engine_meta(&mut ctx.raft_wb, peer_id, shard_meta);
+            info!(
+                "{} shard meta advanced data sequence to {}",
+                self.tag(),
+                entry.index
+            );
+        }
     }
 
     pub(crate) fn preprocess_change_set(
