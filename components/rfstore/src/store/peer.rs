@@ -208,6 +208,7 @@ pub struct PeerStat {
     pub written_keys: u64,
     pub approximate_size: u64,
     pub approximate_keys: u64,
+    pub approximate_kv_size: u64,
     pub written_query_stats: QueryStats,
 }
 
@@ -416,10 +417,6 @@ pub(crate) struct Peer {
     pub(crate) last_committed_split_idx: u64,
     /// The index of last sent snapshot
     last_sent_snapshot_idx: u64,
-    // The preprocessed_region applies all the committed conf change, we should use it instead of
-    // the current region to do preprocessed_split and preprocessed_conf_change because the current
-    // region may be outdated due to slow apply.
-    pub(crate) preprocessed_region: Option<Region>,
     // preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
 
@@ -537,7 +534,6 @@ impl Peer {
             last_urgent_proposal_idx: u64::MAX,
             last_committed_split_idx: 0,
             last_sent_snapshot_idx: 0,
-            preprocessed_region: None,
             preprocessed_index: 0,
             leader_lease: Lease::new(
                 cfg.raft_store_max_leader_lease(),
@@ -681,7 +677,7 @@ impl Peer {
             self.get_preprocessed_region().get_region_epoch(),
             region.get_region_epoch(),
         ) {
-            self.preprocessed_region = None;
+            self.mut_store().preprocessed_region = None;
         }
         self.mut_store().set_region(region);
 
@@ -1233,6 +1229,7 @@ impl Peer {
             written_query_stats: self.peer_stat.written_query_stats.clone(),
             approximate_size: self.peer_stat.approximate_size,
             approximate_keys: self.peer_stat.approximate_keys,
+            approximate_kv_size: self.peer_stat.approximate_kv_size,
             replication_status: None,
         });
         if let Err(e) = ctx.global.pd_scheduler.schedule(task) {
@@ -1344,7 +1341,7 @@ impl Peer {
             self.mut_store()
                 .handle_raft_ready(ctx, &mut ready, last_preprocessed_index)
         {
-            self.preprocessed_region = None;
+            self.mut_store().preprocessed_region = None;
             // The peer may change from learner to voter after snapshot persisted.
             let peer = self
                 .region()
@@ -1499,9 +1496,11 @@ impl Peer {
         if self.preprocessed_index > 0 && entry.index <= self.preprocessed_index {
             return false;
         }
+        let mut need_try_advance_meta = entry.data.is_empty();
         if let Some(cmd) = get_preprocess_cmd(entry) {
             if cmd.has_custom_request() {
                 self.preprocess_change_set(ctx, entry, cmd.get_custom_request());
+                need_try_advance_meta = true;
             } else {
                 if let Err(err) = check_region_epoch(&cmd, self.get_preprocessed_region(), false) {
                     warn!("preprocess pending admin failed {:?}", err);
@@ -1528,9 +1527,29 @@ impl Peer {
             }
         } else if entry.entry_type != eraftpb::EntryType::EntryNormal {
             self.preprocess_conf_change(ctx, entry);
+            need_try_advance_meta = true;
+        }
+        if need_try_advance_meta {
+            self.try_advance_meta(ctx, entry);
         }
         self.preprocessed_index = entry.index;
         false
+    }
+
+    pub(crate) fn try_advance_meta(&mut self, ctx: &mut RaftContext, entry: &Entry) {
+        let peer_id = self.peer_id();
+        let store = self.mut_store();
+        let shard_meta = store.mut_engine_meta();
+        if shard_meta.data_sequence + 1 == entry.index {
+            shard_meta.data_sequence += 1;
+            shard_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
+            write_engine_meta(&mut ctx.raft_wb, peer_id, shard_meta);
+            info!(
+                "{} shard meta advanced data sequence to {}",
+                self.tag(),
+                entry.index
+            );
+        }
     }
 
     pub(crate) fn preprocess_change_set(
@@ -1702,7 +1721,7 @@ impl Peer {
         // shard_meta has updated, we also need to set the new version's raft state.
         store.write_raft_state(ctx);
         store.initial_flushed = false;
-        self.preprocessed_region = Some(new_region.clone());
+        store.preprocessed_region = Some(new_region.clone());
     }
 
     pub(crate) fn preprocess_prepare_merge(
@@ -1843,12 +1862,13 @@ impl Peer {
                 // It's a remove self conf change, it will be updated in destroy method with
                 // tombstone state.
             }
-            self.preprocessed_region = Some(region);
+            self.mut_store().preprocessed_region = Some(region);
         }
     }
 
     pub(crate) fn get_preprocessed_region(&self) -> &Region {
-        self.preprocessed_region
+        self.get_store()
+            .preprocessed_region
             .as_ref()
             .unwrap_or_else(|| self.region())
     }
