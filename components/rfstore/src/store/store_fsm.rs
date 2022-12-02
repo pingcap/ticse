@@ -1087,29 +1087,12 @@ impl<'a> StoreMsgHandler<'a> {
         }
         peer_fsm.peer.reset_buckets();
 
-        let last_key = raw_end_key(regions.last().unwrap());
-        if self
-            .ctx
-            .store_meta
-            .region_ranges
-            .remove(&last_key)
-            .is_none()
-        {
-            panic!("{} original region should exist", tag);
-        }
         let mut new_peers = vec![];
         for new_region in regions {
             let new_peer_id = get_peer_id_by_store_id(&new_region, self.store.id).unwrap();
             let new_region_id = new_region.get_id();
 
             if new_region_id == region_id {
-                let not_exist = self
-                    .ctx
-                    .store_meta
-                    .region_ranges
-                    .insert(raw_end_key(&new_region), new_region_id)
-                    .is_none();
-                assert!(not_exist, "[region {}] should not exist", new_region_id);
                 continue;
             }
             if let Some(existing) = self.ctx.peers.get(&new_region_id) {
@@ -1193,17 +1176,11 @@ impl<'a> StoreMsgHandler<'a> {
                 RegionChangeEvent::Create,
                 new_peer.peer.get_role(),
             );
+            self.ctx.store_meta.update_region_ranges(&new_region);
             self.ctx
                 .store_meta
                 .regions
                 .insert(new_region_id, new_region.clone());
-            let not_exist = self
-                .ctx
-                .store_meta
-                .region_ranges
-                .insert(raw_end_key(&new_region), new_region_id)
-                .is_none();
-            assert!(not_exist, "[region {}] should not exist", new_region_id);
             let read_delegate = ReadDelegate::from_peer(new_peer.get_peer());
             self.ctx
                 .store_meta
