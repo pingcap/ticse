@@ -1720,7 +1720,6 @@ impl Peer {
         // PeerStore use the shard meta's version to persist raft state, since the
         // shard_meta has updated, we also need to set the new version's raft state.
         store.write_raft_state(ctx);
-        store.initial_flushed = false;
         store.preprocessed_region = Some(new_region.clone());
     }
 

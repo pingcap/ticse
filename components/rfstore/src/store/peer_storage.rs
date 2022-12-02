@@ -90,7 +90,6 @@ pub(crate) struct PeerStorage {
 
     pub(crate) snap_state: SnapState,
 
-    pub(crate) initial_flushed: bool,
     pub(crate) shard_meta: Option<kvengine::ShardMeta>,
     pub(crate) restored_snapshot: Option<(kvenginepb::ChangeSet, u64)>,
     pub(crate) on_apply_snapshot_msgs: Vec<RaftMessage>,
@@ -185,7 +184,7 @@ impl raft::Storage for PeerStorage {
     }
 
     fn snapshot(&self, request_index: u64, to: u64) -> raft::Result<eraftpb::Snapshot> {
-        if !self.initial_flushed || self.shard_meta.is_none() {
+        if !self.initial_flushed() {
             info!("shard has not flushed for generating snapshot"; "region" => self.tag(), "to" => to);
             self.snapshot_not_ready_peers.borrow_mut().insert(to);
             return Err(raft::Error::Store(
@@ -238,13 +237,6 @@ impl PeerStorage {
             shard_meta = Some(meta);
         }
         let last_term = init_last_term(&engines, peer_id, &region, raft_state)?;
-        let mut initial_flushed = false;
-        if let Some(shard) = engines.kv.get_shard(region.get_id()) {
-            initial_flushed = shard.get_initial_flushed();
-            if !initial_flushed {
-                engines.raft.add_dependent(shard.parent_id, shard.id);
-            }
-        }
         Ok(PeerStorage {
             engines,
             peer_id,
@@ -256,7 +248,6 @@ impl PeerStorage {
             truncated_state,
             last_term,
             snap_state: SnapState::Relax,
-            initial_flushed,
             shard_meta,
             restored_snapshot: None,
             on_apply_snapshot_msgs: vec![],
@@ -304,6 +295,10 @@ impl PeerStorage {
 
     pub(crate) fn is_initialized(&self) -> bool {
         self.shard_meta.is_some()
+    }
+
+    pub(crate) fn initial_flushed(&self) -> bool {
+        self.shard_meta.as_ref().map_or(false, |m| m.parent.is_none())
     }
 
     #[inline]

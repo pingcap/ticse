@@ -332,7 +332,7 @@ impl<'a> PeerMsgHandler<'a> {
             // need to check if snapshot is applied.
             return;
         }
-        if peer.pending_merge_state.is_some() && peer.get_store().initial_flushed {
+        if peer.pending_merge_state.is_some() && peer.get_store().initial_flushed() {
             self.ctx
                 .global
                 .router
@@ -1162,7 +1162,7 @@ impl<'a> PeerMsgHandler<'a> {
                 vec![region.to_owned()],
             ));
         }
-        if !self.peer.get_store().initial_flushed {
+        if !self.peer.get_store().initial_flushed() {
             return Err(Error::Transport(DiscardReason::Full));
         }
         Ok(())
@@ -1288,9 +1288,6 @@ impl<'a> PeerMsgHandler<'a> {
                     error!("failed to send on apply snapshot msg {:?}", err);
                 }
             }
-        }
-        if change.has_snapshot() || change.has_initial_flush() {
-            self.peer.mut_store().initial_flushed = true;
         }
     }
 

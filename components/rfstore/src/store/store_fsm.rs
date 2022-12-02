@@ -282,9 +282,6 @@ impl RaftBatchSystem {
                 info!("{} region is merging", peer.peer.tag());
                 peer.peer.pending_merge_state = Some(local_state.get_merge_state().to_owned());
             }
-            let shard = ctx.engines.kv.get_shard(region.get_id()).unwrap();
-            let peer_store = peer.peer.mut_store();
-            peer_store.initial_flushed = shard.get_initial_flushed();
             store_meta.update_region_ranges(region);
             store_meta.regions.insert(region.get_id(), region.clone());
             ctx.coprocessor_host.on_region_changed(
