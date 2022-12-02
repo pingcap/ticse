@@ -176,6 +176,7 @@ impl Engine {
             let mut guard = new_shard.parent_snap.write().unwrap();
             *guard = Some(parent_snap);
         }
+        info!("{} shard prepared merge", new_shard.tag());
         self.shards.insert(new_shard.id, Arc::new(new_shard));
     }
 
@@ -185,6 +186,7 @@ impl Engine {
         let new_shard = self.new_shard_version(&old_shard, sequence);
         // There is no write during merging state, so we can directly set initial_flushed to true.
         new_shard.initial_flushed.store(true, Ordering::Release);
+        info!("{} shard rollback merge", new_shard.tag());
         self.shards.insert(new_shard.id, Arc::new(new_shard));
     }
 
