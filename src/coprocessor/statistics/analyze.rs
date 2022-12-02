@@ -382,6 +382,13 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
         };
         match ret {
             Ok(data) => {
+                if !self.remote_url.is_empty() {
+                    info!(
+                        "remote analyze {} response data size {}",
+                        self.remote_url,
+                        data.len(),
+                    );
+                }
                 let memory_size = data.capacity();
                 let mut resp = Response::default();
                 resp.set_data(data);
