@@ -533,7 +533,7 @@ impl RaftContext {
         if let Err(e) = self.global.trans.send(gc_msg) {
             error!(?e;
                 "send gc message failed";
-                "region_id" => region_id,
+                "tag" => tag,
             );
         }
     }

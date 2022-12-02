@@ -878,7 +878,7 @@ impl<'a> PeerMsgHandler<'a> {
         if let Err(e) = self.check_merge_proposal(&mut msg, store_meta) {
             warn!(
                 "failed to propose merge";
-                "region_id" => self.region_id(),
+                "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
                 "message" => ?msg,
                 "err" => %e,
@@ -1506,7 +1506,7 @@ impl<'a> PeerMsgHandler<'a> {
                 if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
                     error!(
                         "failed to notify pd";
-                        "region_id" => self.fsm.region_id(),
+                        "tag" => self.peer.tag(),
                         "peer_id" => self.fsm.peer_id(),
                         "err" => %e,
                     )
@@ -1521,7 +1521,6 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        let region_id = self.region_id();
         let peer_id = self.fsm.peer_id();
         let buckets = self.fsm.peer.buckets.as_mut().unwrap();
         let stats = std::mem::replace(&mut buckets.stats, new_bucket_write_stats(&buckets.meta));
@@ -1538,7 +1537,7 @@ impl<'a> PeerMsgHandler<'a> {
         {
             error!(
                 "failed to report region buckets";
-                "region_id" => region_id,
+                "tag" => self.peer.tag(),
                 "peer_id" => peer_id,
                 "err" => ?e,
             );
@@ -1577,7 +1576,7 @@ impl<'a> PeerMsgHandler<'a> {
                             "target_peer_id" => target_peer_id,
                             "target_peer_state" => ?target_state.get_state(),
                             "target_region" => ?target_region,
-                            "region_id" => self.fsm.region_id(),
+                            "tag" => self.peer.tag(),
                             "peer_id" => self.fsm.peer_id(),
                         );
                     }
@@ -1597,7 +1596,7 @@ impl<'a> PeerMsgHandler<'a> {
                             "local_target_peer_id" => local_target_peer_id,
                             "target_peer_id" => target_peer_id,
                             "target_region" => ?target_region,
-                            "region_id" => self.fsm.region_id(),
+                            "tag" => self.peer.tag(),
                             "peer_id" => self.fsm.peer_id(),
                         );
                     }
@@ -1608,7 +1607,7 @@ impl<'a> PeerMsgHandler<'a> {
                     "the local target peer does not exist in target region state";
                     "target_region" => ?target_region,
                     "local_target" => ?target_state.get_region(),
-                    "region_id" => self.fsm.region_id(),
+                    "tag" => self.peer.tag(),
                     "peer_id" => self.fsm.peer_id(),
                 );
             }
@@ -1617,7 +1616,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "failed to load target peer's RegionLocalState from kv engine";
                 "target_peer_id" => target_peer_id,
                 "target_region" => ?target_region,
-                "region_id" => self.fsm.region_id(),
+                "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
             );
         }
@@ -1646,7 +1645,7 @@ impl<'a> PeerMsgHandler<'a> {
             if util::is_epoch_stale(exist_epoch, expect_epoch) {
                 info!(
                     "target region still not catch up, skip.";
-                    "region_id" => self.fsm.region_id(),
+                    "tag" => self.peer.tag(),
                     "peer_id" => self.fsm.peer_id(),
                     "target_region" => ?target_region,
                     "exist_region" => ?r,
@@ -1662,7 +1661,7 @@ impl<'a> PeerMsgHandler<'a> {
             Err(e) => {
                 error!(%e;
                     "failed to load region state, ignore";
-                    "region_id" => self.fsm.region_id(),
+                    "tag" => self.peer.tag(),
                     "peer_id" => self.fsm.peer_id(),
                     "target_region_id" => target_region_id,
                 );
@@ -1770,7 +1769,7 @@ impl<'a> PeerMsgHandler<'a> {
                 {
                     info!(
                         "failed to schedule merge, rollback";
-                        "region_id" => self.fsm.region_id(),
+                        "tag" => self.peer.tag(),
                         "peer_id" => self.fsm.peer_id(),
                         "err" => %e,
                         "error_code" => %e.error_code(),
@@ -1780,7 +1779,7 @@ impl<'a> PeerMsgHandler<'a> {
             } else if !is_learner(&self.fsm.peer.peer) {
                 info!(
                     "want to rollback merge";
-                    "region_id" => self.fsm.region_id(),
+                    "tag" => self.peer.tag(),
                     "peer_id" => self.fsm.peer_id(),
                     "leader_id" => self.fsm.peer.leader_id(),
                     "err" => %e,

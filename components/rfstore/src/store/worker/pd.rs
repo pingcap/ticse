@@ -844,7 +844,7 @@ impl PdRunner {
                     PD_HEARTBEAT_COUNTER_VEC.with_label_values(&["merge"]).inc();
 
                     let merge = resp.take_merge();
-                    info!("try to merge"; "region_id" => region_id, "merge" => ?merge);
+                    info!("try to merge"; "region" => tag, "merge" => ?merge);
                     let request = new_merge_request(merge);
                     let req = new_admin_command(region_id, epoch, peer, request);
                     router.send_store(StoreMsg::PrepareMerge {region_id, req});

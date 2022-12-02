@@ -1082,7 +1082,7 @@ impl Peer {
             None => {
                 warn!(
                     "failed to look up recipient peer";
-                    "region_id" => self.region_id,
+                    "tag" => self.tag(),
                     "peer_id" => self.peer.get_id(),
                     "to_peer" => self.leader_id(),
                 );
@@ -1262,7 +1262,7 @@ impl Peer {
         let mut send_msg = self.prepare_raft_message();
         let ty = msg.get_type();
         debug!("send extra msg";
-            "region_id" => self.region_id,
+            "tag" => self.tag(),
             "peer_id" => self.peer.get_id(),
             "msg_type" => ?ty,
             "to" => to.get_id()
@@ -1273,7 +1273,7 @@ impl Peer {
             error!(?e;
                 "failed to send extra message";
                 "type" => ?ty,
-                "region_id" => self.region_id,
+                "tag" => self.tag(),
                 "peer_id" => self.peer.get_id(),
                 "target" => ?to,
             );
@@ -2712,7 +2712,7 @@ impl Peer {
         if min_m < min_c {
             warn!(
                 "min_matched < min_committed, raft progress is inaccurate";
-                "region_id" => self.region_id,
+                "tag" => self.tag(),
                 "peer_id" => self.peer.get_id(),
                 "min_matched" => min_m,
                 "min_committed" => min_c,
@@ -3028,7 +3028,7 @@ impl Peer {
         let region = self.region().clone();
         if check_epoch {
             if let Err(e) = check_region_epoch(&req, &region, true) {
-                debug!("epoch not match"; "region_id" => region.get_id(), "err" => ?e);
+                debug!("epoch not match"; "tag" => self.tag(), "err" => ?e);
                 let mut response = cmd_resp::new_error(e);
                 cmd_resp::bind_term(&mut response, self.term());
                 return ReadResponse {
