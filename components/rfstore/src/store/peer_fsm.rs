@@ -23,7 +23,7 @@ use kvproto::{
 };
 use pd_client::{new_bucket_write_stats, BucketMeta, BucketStat};
 use protobuf::Message;
-use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage, NO_LIMIT};
+use raft::{self, eraftpb::MessageType, Storage};
 use raft_proto::eraftpb;
 use raftstore::store::{util, util::is_learner};
 use rand::{thread_rng, Rng};
@@ -1691,25 +1691,6 @@ impl<'a> PeerMsgHandler<'a> {
             let target_id = expect_region.get_id();
             let sibling_region = expect_region;
 
-            let (min_index, _) = self.fsm.peer.get_min_progress()?;
-            let low = cmp::max(min_index + 1, state.get_min_index());
-            // TODO: move this into raft module.
-            // > over >= to include the PrepareMerge proposal.
-            let entries = if low > state.get_commit() {
-                vec![]
-            } else {
-                // TODO: fetch entries in async way
-                // It is possible that the raft log is truncated after PrepareMerge proposal and
-                // before PrepareMerge commit, then we can not get enough entries for CommitMerge,
-                // return the error and the merge will be rollback.
-                self.fsm.peer.get_store().entries(
-                    low,
-                    state.get_commit() + 1,
-                    NO_LIMIT,
-                    GetEntriesContext::empty(false),
-                )?
-            };
-
             let sibling_peer = util::find_peer(sibling_region, self.store_id()).unwrap();
             let mut request = new_admin_request(sibling_region.get_id(), sibling_peer.clone());
             request
@@ -1721,7 +1702,6 @@ impl<'a> PeerMsgHandler<'a> {
                 .mut_commit_merge()
                 .set_source(self.fsm.peer.region().clone());
             admin.mut_commit_merge().set_commit(state.get_commit());
-            admin.mut_commit_merge().set_entries(entries.into());
             let source_meta = self
                 .fsm
                 .peer

@@ -28,11 +28,11 @@ use kvproto::{
 use pd_client::{simple_merge_bucket_write_stats, BucketStat};
 use protobuf::Message;
 use raft::{
-    self, Changer, GetEntriesContext, LightReady, ProgressState, ProgressTracker, RawNode, Ready,
-    SnapshotStatus, StateRole, Storage, INVALID_ID, INVALID_INDEX, NO_LIMIT,
+    self, Changer, LightReady, ProgressState, ProgressTracker, RawNode, Ready, SnapshotStatus,
+    StateRole, Storage, INVALID_ID, INVALID_INDEX,
 };
 use raft_proto::{
-    eraftpb::{ConfChangeType, Entry, EntryType, MessageType},
+    eraftpb::{ConfChangeType, Entry, MessageType},
     *,
 };
 use raftstore::{
@@ -2724,19 +2724,10 @@ impl Peer {
         Ok((min_m, min_c))
     }
 
-    fn pre_propose_prepare_merge(
-        &self,
-        ctx: &mut RaftContext,
-        req: &mut RaftCmdRequest,
-    ) -> Result<()> {
+    fn pre_propose_prepare_merge(&self, req: &mut RaftCmdRequest) -> Result<()> {
         let last_index = self.raft_group.raft.raft_log.last_index();
         let (min_matched, min_committed) = self.get_min_progress()?;
-        if min_matched == 0
-            || min_committed == 0
-            || last_index - min_matched > ctx.cfg.merge_max_log_gap
-            || last_index - min_committed > ctx.cfg.merge_max_log_gap * 2
-            || min_matched < self.last_sent_snapshot_idx
-        {
+        if last_index != min_matched {
             return Err(box_err!(
                 "log gap too large, skip merge: matched: {}, committed: {}, last index: {}, last_snapshot: {}",
                 min_matched,
@@ -2745,52 +2736,6 @@ impl Peer {
                 self.last_sent_snapshot_idx
             ));
         }
-        let mut entry_size = 0;
-        for entry in self.raft_group.raft.raft_log.entries(
-            min_committed + 1,
-            NO_LIMIT,
-            GetEntriesContext::empty(false),
-        )? {
-            // commit merge only contains entries start from min_matched + 1
-            if entry.index > min_matched {
-                entry_size += entry.get_data().len();
-            }
-            if entry.get_entry_type() == EntryType::EntryConfChange
-                || entry.get_entry_type() == EntryType::EntryConfChangeV2
-            {
-                return Err(box_err!(
-                    "{} log gap contains conf change, skip merging.",
-                    self.tag()
-                ));
-            }
-            if entry.get_data().is_empty() {
-                continue;
-            }
-            let cmd: RaftCmdRequest =
-                parse_data_at(entry.get_data(), entry.get_index(), self.tag());
-            if !cmd.has_admin_request() {
-                continue;
-            }
-            let cmd_type = cmd.get_admin_request().get_cmd_type();
-            match cmd_type {
-                AdminCmdType::TransferLeader
-                | AdminCmdType::ComputeHash
-                | AdminCmdType::VerifyHash
-                | AdminCmdType::InvalidAdmin => continue,
-                _ => {}
-            }
-            // Any command that can change epoch or log gap should be rejected.
-            return Err(box_err!(
-                "log gap contains admin request {:?}, skip merging.",
-                cmd_type
-            ));
-        }
-        let entry_size_limit = ctx.cfg.raft_entry_max_size.0 as usize * 9 / 10;
-        if entry_size > entry_size_limit {
-            return Err(box_err!(
-                "log gap size exceed entry size limit, skip merging."
-            ));
-        };
         req.mut_admin_request()
             .mut_prepare_merge()
             .set_min_index(min_matched + 1);
@@ -2821,7 +2766,7 @@ impl Peer {
                     ctx.insert(ProposalContext::PRE_PROCESS);
                 }
                 AdminCmdType::PrepareMerge => {
-                    self.pre_propose_prepare_merge(raft_ctx, req)?;
+                    self.pre_propose_prepare_merge(req)?;
                     ctx.insert(ProposalContext::PRE_PROCESS);
                 }
                 AdminCmdType::CommitMerge | AdminCmdType::RollbackMerge => {

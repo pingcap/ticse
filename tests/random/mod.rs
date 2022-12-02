@@ -173,7 +173,7 @@ fn test_random_merge() {
         sleep(Duration::from_secs(sleep_sec));
         info!("start node {}", node_id);
         cluster.start_node(node_id, update_conf_fn);
-        sleep(Duration::from_secs(5));
+        sleep(Duration::from_secs(10));
         pd_client.set_gc_safe_point(ts.into_inner());
     }
     info!("stop node thread exit");
