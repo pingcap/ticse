@@ -105,8 +105,6 @@ impl EngineCore {
             self.compact_tx
                 .send(CompactMsg::Applied(IDVer::new(shard.id, shard.ver)))
                 .unwrap();
-        } else if cs.has_truncate_ts() {
-            self.apply_truncate_ts(&shard, &cs);
         } else if cs.has_initial_flush() {
             self.apply_initial_flush(&shard, &cs);
         } else if cs.has_ingest_files() {
