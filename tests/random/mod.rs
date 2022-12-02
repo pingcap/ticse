@@ -148,8 +148,8 @@ fn test_random_merge() {
         .unwrap()
         .clone();
     let mut keys = vec![];
-    for i in 0..100 {
-        let key = i_to_key(i * 20);
+    for i in 0..20 {
+        let key = i_to_key(i * 100);
         keys.push(Key::from_raw(&key).into_encoded());
     }
     cluster

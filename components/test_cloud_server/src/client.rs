@@ -339,9 +339,10 @@ impl ClusterClient {
             .range((Excluded(key.to_vec()), Unbounded))
             .next()
         {
-            let region = self.regions.get(&id_ver.id()).unwrap();
-            if region.id_ver() == id_ver && region.raw_start.as_slice() <= key {
-                return Some(region.clone());
+            if let Some(region) = self.regions.get(&id_ver.id()) {
+                if region.id_ver() == id_ver && region.raw_start.as_slice() <= key {
+                    return Some(region.clone());
+                }
             }
         }
         None
