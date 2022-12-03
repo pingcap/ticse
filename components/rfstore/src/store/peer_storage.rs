@@ -298,7 +298,9 @@ impl PeerStorage {
     }
 
     pub(crate) fn initial_flushed(&self) -> bool {
-        self.shard_meta.as_ref().map_or(false, |m| m.parent.is_none())
+        self.shard_meta
+            .as_ref()
+            .map_or(false, |m| m.parent.is_none())
     }
 
     #[inline]

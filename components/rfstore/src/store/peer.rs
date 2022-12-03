@@ -2792,7 +2792,7 @@ impl Peer {
                 if req.get_admin_request().get_cmd_type() != AdminCmdType::RollbackMerge {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
-            } else {
+            } else if req.has_custom_request() {
                 let custom_log = CustomRaftLog::new_from_data(req.get_custom_request().get_data());
                 if custom_log.get_type() != TYPE_ENGINE_META {
                     return Err(Error::ProposalInMergingMode(self.region_id));

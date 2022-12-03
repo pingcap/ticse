@@ -400,7 +400,13 @@ impl StoreMeta {
         let end_key = raw_end_key(new_region);
         let new_version = new_region.get_region_epoch().get_version();
         let mut regions = vec![];
-        for (_, region_id) in self.region_ranges.range((Excluded(start_key), Unbounded)) {
+        let mut outdated_keys = vec![];
+        for (range_end_key, region_id) in self.region_ranges.range((Excluded(start_key), Unbounded)) {
+            let region = self.regions.get(region_id);
+            if region.is_none() {
+                outdated_keys.push(range_end_key.clone());
+                continue;
+            }
             let region = self.regions.get(region_id).unwrap();
             let region_start_key = raw_start_key(region);
             if region_start_key >= end_key {
@@ -415,6 +421,9 @@ impl StoreMeta {
             }
             let raw_end_key = raw_end_key(region);
             regions.push((*region_id, raw_end_key));
+        }
+        for outdated_key in outdated_keys {
+            self.region_ranges.remove(&outdated_key);
         }
         Some(regions)
     }
@@ -1447,7 +1456,11 @@ impl<'a> StoreMsgHandler<'a> {
             .region_ranges
             .range((Excluded(start), Unbounded))
         {
-            let region = self.ctx.store_meta.regions.get(region_id).unwrap();
+            let region = self.ctx.store_meta.regions.get(region_id);
+            if region.is_none() {
+                continue;
+            }
+            let region = region.unwrap();
             let region_start_key = raw_start_key(region);
             if region_start_key >= end {
                 break;
