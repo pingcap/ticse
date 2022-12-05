@@ -633,11 +633,9 @@ impl<'a> StoreMsgHandler<'a> {
             "unreachable_store_id" => store_id,
         );
         self.store.last_unreachable_report.insert(store_id, now);
-        for id in self.ctx.peers.keys() {
-            if let Some(region) = self.ctx.store_meta.regions.get(id) {
-                if region.get_peers().iter().any(|p| p.store_id == store_id) {
-                    self.ctx.global.router.report_unreachable(*id, store_id);
-                }
+        for (id, region) in &self.ctx.store_meta.regions {
+            if region.get_peers().iter().any(|p| p.store_id == store_id) {
+                self.ctx.global.router.report_unreachable(*id, store_id);
             }
         }
     }
