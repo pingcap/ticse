@@ -1512,6 +1512,12 @@ impl Peer {
                 } else if admin.has_prepare_merge() {
                     self.preprocess_prepare_merge(ctx, entry, &cmd);
                 } else if admin.has_rollback_merge() {
+                    if pos != 0 {
+                        // rollback merge need to insert an ApplyMsg::PrepareRollbackMerge to pause
+                        // the applier. Split the committed entries to ensure all the previous
+                        // entries are applied before the pause.
+                        return true;
+                    }
                     self.preprocess_rollback_merge(ctx, entry, &cmd);
                 } else if admin.has_commit_merge() {
                     if pos != 0 {
@@ -1779,6 +1785,7 @@ impl Peer {
         let mut new_meta = self.get_store().shard_meta.as_ref().unwrap().clone();
         new_meta.rollback_merge(entry.index);
         self.update_meta_on_version_change(ctx, &new_meta, &region, None);
+        ctx.apply_msgs.msgs.push(ApplyMsg::PrepareRollbackMerge);
     }
 
     pub(crate) fn preprocess_commit_merge(

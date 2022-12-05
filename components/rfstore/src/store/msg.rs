@@ -72,6 +72,7 @@ pub(crate) enum ApplyMsg {
     ResumeCommitMerge {
         source: kvengine::ChangeSet,
     },
+    PrepareRollbackMerge,
     UnsafeDestroy {
         region_id: u64,
     },

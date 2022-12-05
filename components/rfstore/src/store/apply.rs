@@ -228,6 +228,8 @@ pub(crate) struct Applier {
 
     pub(crate) paused_for_commit_merge: bool,
 
+    pub(crate) paused_for_rollback_merge: bool,
+
     pub(crate) commit_merge_parent_snaps: VecDeque<kvenginepb::Snapshot>,
 
     pub(crate) commit_merge_source_tables: HashMap<u64, ChangeSet>,
@@ -1005,7 +1007,7 @@ impl Applier {
     }
 
     fn is_paused(&self) -> bool {
-        self.paused_for_ingest || self.paused_for_commit_merge
+        self.paused_for_ingest || self.paused_for_commit_merge || self.paused_for_rollback_merge
     }
 
     fn handle_apply(&mut self, ctx: &mut ApplyContext, mut apply: MsgApply) {
@@ -1063,6 +1065,7 @@ impl Applier {
             let seq = cs.sequence;
             let cs_pb = cs.change_set.clone();
             let is_ingest_files = cs.has_ingest_files();
+            let is_initial_flush = cs.has_initial_flush();
             let result = if cs.has_snapshot() {
                 self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
                 ctx.engine.ingest(cs, false).map(|()| cs_pb)
@@ -1073,10 +1076,13 @@ impl Applier {
             router.send(self.region_id(), PeerMsg::ApplyChangeSetResult(result));
             if is_ingest_files && self.last_ingest_seq == seq {
                 self.paused_for_ingest = false;
-                if !self.is_paused() {
-                    for apply in std::mem::take(&mut self.paused_apply_queue) {
-                        self.handle_apply(ctx, apply);
-                    }
+            }
+            if is_initial_flush && self.paused_for_rollback_merge {
+                self.paused_for_rollback_merge = false;
+            }
+            if !self.is_paused() && !self.paused_apply_queue.is_empty() {
+                for apply in std::mem::take(&mut self.paused_apply_queue) {
+                    self.handle_apply(ctx, apply);
                 }
             }
         }
@@ -1252,6 +1258,14 @@ impl Applier {
         }
     }
 
+    fn handle_prepare_rollback_merge(&mut self, ctx: &mut ApplyContext) {
+        let shard = ctx.engine.get_shard(self.region_id()).unwrap();
+        if !shard.get_initial_flushed() {
+            // Wait for initial flush before apply rollback merge.
+            self.paused_for_rollback_merge = true;
+        }
+    }
+
     pub(crate) fn handle_msg(&mut self, ctx: &mut ApplyContext, msg: ApplyMsg) {
         match msg {
             ApplyMsg::Apply(apply) => {
@@ -1287,6 +1301,9 @@ impl Applier {
             }
             ApplyMsg::ResumeCommitMerge { source } => {
                 self.handle_resume_commit_merge(ctx, source);
+            }
+            ApplyMsg::PrepareRollbackMerge => {
+                self.handle_prepare_rollback_merge(ctx);
             }
         }
     }
