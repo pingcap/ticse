@@ -401,7 +401,8 @@ impl StoreMeta {
         let new_version = new_region.get_region_epoch().get_version();
         let mut regions = vec![];
         let mut outdated_keys = vec![];
-        for (range_end_key, region_id) in self.region_ranges.range((Excluded(start_key), Unbounded)) {
+        for (range_end_key, region_id) in self.region_ranges.range((Excluded(start_key), Unbounded))
+        {
             let region = self.regions.get(region_id);
             if region.is_none() {
                 outdated_keys.push(range_end_key.clone());
