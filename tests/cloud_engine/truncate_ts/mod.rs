@@ -31,27 +31,43 @@ struct TruncateTsContext {
 fn test_truncate_ts() {
     test_util::init_log_for_test();
     let mut nodes = vec![];
-    for _ in 0..3 {
+    let node_cnt = 3;
+    for _ in 0..node_cnt {
         nodes.push(alloc_node_id());
     }
     let max_key_idx = 2000;
-    let mut cluster = ServerCluster::new(nodes, |_, _| {});
+    let mut cluster = ServerCluster::new(nodes.clone(), |_, _| {});
     let mut client = cluster.new_client();
     // preload some key-value pairs.
     client.put_kv(0..max_key_idx, i_to_key, i_to_random_value);
+
+    test_truncate_ts_impl(client, max_key_idx, Duration::from_secs(30));
+
+    // restart one node.
+    let node_id = nodes[rand::thread_rng().gen_range(0..node_cnt)];
+    cluster.stop_node(node_id);
+    cluster.start_node(node_id, |_, _| {});
+    info!("Cluster node {} is restarted.", node_id);
+
+    // test truncate ts after restart
+    let client = cluster.new_client();
+    test_truncate_ts_impl(client, max_key_idx, Duration::from_secs(30));
+
+    info!("Truncate ts test stopped.");
+    cluster.stop();
+}
+
+fn test_truncate_ts_impl(client: ClusterClient, max_key_idx: usize, timeout: Duration) {
     let context1 = Arc::new(Mutex::new(TruncateTsContext {
         client,
         max_key_idx,
-        timeout: Duration::from_secs(60),
+        timeout,
     }));
     let context2 = context1.clone();
     let handle1 = std::thread::spawn(move || random_update_kv(context1.clone()));
     let handle2 = std::thread::spawn(move || truncate_ts_and_verification(context2.clone()));
     handle1.join().unwrap();
     handle2.join().unwrap();
-
-    info!("Truncate ts test stopped.");
-    cluster.stop();
 }
 
 fn random_update_kv(context: Arc<Mutex<TruncateTsContext>>) {

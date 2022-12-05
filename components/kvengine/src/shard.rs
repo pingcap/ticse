@@ -105,7 +105,8 @@ impl Shard {
             shard.set_del_prefix(&val);
         }
         if let Some(val) = get_shard_property(TRUNCATE_TS_KEY, props) {
-            if val.len() != 0 { // when load shard from Meta, the value maybe empty.
+            // when load shard from Meta, the value maybe empty.
+            if val.len() != 0 {
                 shard.set_truncate_ts(&val);
             }
         }
