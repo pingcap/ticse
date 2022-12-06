@@ -244,6 +244,9 @@ impl PeerStorage {
         let mut shard_meta: Option<ShardMeta> = None;
         if apply_state.applied_index > 0 {
             let meta = load_engine_meta(&engines.raft, store_id, peer_id).unwrap();
+            if let Some(parent) = &meta.parent {
+                engines.raft.add_dependent(parent.id, meta.id);
+            }
             shard_meta = Some(meta);
         }
         let last_term = init_last_term(&engines, peer_id, &region, raft_state)?;
