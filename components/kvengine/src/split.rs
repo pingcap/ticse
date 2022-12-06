@@ -88,6 +88,7 @@ impl Engine {
                 new_shard.start.clone(),
                 new_shard.end.clone(),
                 new_del_prefixes,
+                old_data.truncate_ts, // TODO: maybe not necessary to truncate ts on the new shard.
                 new_mem_tbls,
                 new_l0s,
                 new_cfs,
@@ -245,6 +246,7 @@ impl Engine {
             new_shard.start.clone(),
             new_shard.end.clone(),
             old_data.del_prefixes.clone(),
+            old_data.truncate_ts.clone(),
             mem_tbls,
             l0_tbls,
             new_cfs,
