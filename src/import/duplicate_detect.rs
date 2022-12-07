@@ -37,9 +37,11 @@ impl<S: Snapshot> DuplicateDetector<S> {
     ) -> Result<DuplicateDetector<S>> {
         let snap = snapshot.get_kvengine_snap().unwrap();
         let mut iter = snap.new_iterator(WRITE_CF, false, true, None, true);
-        // TODO: remove debug log
         iter.seek(&start_key);
-        info!(
+        if let Some(end_key) = end_key {
+            iter.set_bound(Bytes::from(end_key), false);
+        }
+        debug!(
             "snapshot meta";
             "start_key" => hex::encode_upper(&snap.get_start_key()),
             "end_key" => hex::encode_upper(&snap.get_end_key()),
@@ -47,15 +49,12 @@ impl<S: Snapshot> DuplicateDetector<S> {
             "request_end" => hex::encode_upper(&end_key.as_ref().unwrap_or(&vec![])),
             "valid" => iter.valid(),
         );
-        if let Some(end_key) = end_key {
-            iter.set_bound(Bytes::from(end_key), false);
-        }
         Ok(DuplicateDetector {
             iter,
             key_only,
             min_commit_ts: TimeStamp::new(min_commit_ts),
             valid: true,
-            _phantom: PhantomData
+            _phantom: PhantomData,
         })
     }
 
@@ -131,6 +130,13 @@ impl<S: Snapshot> DuplicateDetector<S> {
             }
             duplicate_pairs.push(self.make_kv_pair(&start_key, write, commit_ts));
             self.iter.next();
+
+            debug!(
+                "found duplicate key";
+                "key" => hex::encode_upper(&start_key),
+                "latest_commit_ts" => end_commit_ts,
+                "commit_ts" => commit_ts,
+            );
         }
 
         Ok(())
