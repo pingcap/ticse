@@ -58,12 +58,18 @@ pub(crate) fn execute_backup(args: BackupArgs) {
         dfs_conf.s3_region,
         dfs_conf.s3_bucket,
     );
-    let mut cluster_backup_meta = runtime
-        .block_on(get_last_backup_meta(&s3fs, cluster_id))
-        .unwrap();
-    // Validate incremental backup can be executed.
-    if args.incremental && !check_incremental_backup(&cluster_backup_meta, &stores) {
-        return;
+    let mut cluster_backup_meta = ClusterBackupMeta::new();
+    if args.incremental {
+        match runtime.block_on(get_last_backup_meta(&s3fs, cluster_id)) {
+            Ok(meta) => cluster_backup_meta = meta,
+            Err(e) => {
+                error!("Fail to get full backup meta: {:?}", e);
+                return;
+            }
+        }
+        if !check_incremental_backup(&cluster_backup_meta, &stores) {
+            return;
+        }
     }
     cluster_backup_meta.set_backup_ts(backup_ts);
     cluster_backup_meta.set_cluster_id(cluster_id);
@@ -205,6 +211,12 @@ async fn get_last_backup_meta(s3fs: &S3FS, cluster_id: u64) -> dfs::Result<Clust
                 if cluster_id == temp_meta.cluster_id && temp_meta.backup_ts > meta.backup_ts {
                     meta = temp_meta;
                 }
+            }
+            if meta.cluster_id == 0 {
+                return Err(dfs::Error::Io(format!(
+                    "No backup meta file of cluster {}",
+                    cluster_id
+                )));
             }
             info!(
                 "Get last cluster {} backup meta, store cnt {}",
