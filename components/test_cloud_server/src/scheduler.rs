@@ -7,7 +7,7 @@ use std::{
 
 use dashmap::DashMap;
 use futures::executor::block_on;
-use kvproto::metapb::{Peer, PeerRole};
+use kvproto::metapb::{Peer, PeerRole, Region};
 use pd_client::PdClient;
 use rand::Rng;
 use test_raftstore::TestPdClient;
@@ -39,12 +39,22 @@ impl Scheduler {
                 !contains
             })
             .unwrap();
+        let mutex = self.get_region_mutex(region.id);
+        let _guard = mutex.lock().unwrap();
+        if self.is_region_changed(region) {
+            return;
+        }
         self.move_peer(region.id, target_store_id);
     }
 
+    fn is_region_changed(&self, region: &Region) -> bool {
+        let new_region = block_on(self.pd.get_region_by_id(region.id)).unwrap();
+        new_region
+            .map(|n| n.get_region_epoch().ne(region.get_region_epoch()))
+            .unwrap_or(true)
+    }
+
     fn move_peer(&self, region_id: u64, store_id: u64) {
-        let mutex = self.get_region_mutex(region_id);
-        let _guard = mutex.lock().unwrap();
         let peer_id = self.pd.alloc_id().unwrap();
         let mut peer = Peer::new();
         peer.store_id = store_id;
@@ -195,25 +205,30 @@ impl Scheduler {
         if !left.end_key.eq(&right.start_key) {
             return false;
         }
-        let left_stores: Vec<u64> = left.get_peers().iter().map(|p| p.store_id).collect();
-        let right_stores: HashSet<u64> = right.get_peers().iter().map(|p| p.store_id).collect();
-        for left_store_id in &left_stores {
-            if !right_stores.contains(left_store_id) {
-                self.move_peer(right.id, *left_store_id);
+        let (source, target) = if merge_idx % 2 == 0 {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let mutex = self.get_region_mutex(source.id);
+        let _guard = mutex.lock().unwrap();
+        if self.is_region_changed(source) {
+            return false;
+        }
+        let source_stores: HashSet<u64> = source.get_peers().iter().map(|p| p.store_id).collect();
+        let target_stores: Vec<u64> = target.get_peers().iter().map(|p| p.store_id).collect();
+        for target_store_id in &target_stores {
+            if !source_stores.contains(target_store_id) {
+                self.move_peer(source.id, *target_store_id);
                 break;
             }
         }
-        let (source, target) = if merge_idx % 2 == 0 {
-            (left.get_id(), right.get_id())
-        } else {
-            (right.get_id(), left.get_id())
-        };
-        let mutex = self.get_region_mutex(source);
-        let _guard = mutex.lock().unwrap();
-        self.pd.try_merge_region(source, target);
+        self.pd.try_merge_region(source.id, target.id);
         try_wait(
             || {
-                let region = block_on(self.pd.get_region_by_id(target)).unwrap().unwrap();
+                let region = block_on(self.pd.get_region_by_id(target.id))
+                    .unwrap()
+                    .unwrap();
                 region.start_key.eq(&left.start_key) && region.end_key.eq(&right.end_key)
             },
             5,
