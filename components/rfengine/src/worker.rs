@@ -4,7 +4,7 @@ use std::{
     cmp::min,
     fs,
     fs::File,
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -72,7 +72,11 @@ impl Worker {
                 Task::Truncates(truncates) => drop(truncates),
                 Task::Close => return,
                 Task::Backup(backup_task) => {
-                    self.backup(backup_task);
+                    if backup_task.config.incremental {
+                        self.incremental_backup(backup_task);
+                    } else {
+                        self.backup(backup_task);
+                    }
                 }
             }
         }
@@ -220,6 +224,81 @@ impl Worker {
             (task.callback)(Ok(backup_meta));
         });
     }
+
+    fn incremental_backup(&mut self, task: BackupTask) {
+        let engine_id = self.manifest.get_engine_id();
+        let wal_epoch = self.manifest.epoch_id + 1;
+        if wal_epoch != task.config.wal_epoch {
+            (task.callback)(Err(format!(
+                "Epoch mismatch expect {}, got {}",
+                wal_epoch, task.config.wal_epoch
+            )));
+            return;
+        }
+        if task.file_off < task.config.start_offset {
+            (task.callback)(Err(format!(
+                "WAL offset invalid, current {}, given start {}",
+                task.file_off, task.config.start_offset
+            )));
+            return;
+        }
+        info!(
+            "{}: start incremental backup task, epoch {}",
+            engine_id, wal_epoch
+        );
+        let wal_file_name = wal_file_name(&self.dir, wal_epoch);
+        let mut wal_file = File::open(&wal_file_name).unwrap();
+        let mut chunks = vec![];
+        let mut total_size = 0;
+        let backup_size = task.file_off - task.config.start_offset;
+        while total_size < backup_size {
+            let chunk_size = min(MAX_WAL_CHUNK_SIZE, backup_size - total_size);
+            let chunk = vec![0u8; chunk_size as usize];
+            chunks.push(chunk);
+            total_size += chunk_size;
+        }
+        let mut objects = vec![];
+        let mut offset = task.config.start_offset;
+        let mut backup_meta = StoreBackupMeta::default();
+        backup_meta.set_store_id(self.manifest.get_engine_id());
+        if let Err(err) = wal_file.seek(SeekFrom::Start(offset)) {
+            (task.callback)(Err(format!("seek to offset failed {:?}", err)));
+            return;
+        }
+        for mut chunk in chunks.drain(..) {
+            if let Err(err) = wal_file.read_exact(chunk.as_mut_slice()) {
+                (task.callback)(Err(format!("read wal failed {:?}", err)));
+                return;
+            }
+            let mut wal_chunk = WalChunk::default();
+            wal_chunk.set_epoch(wal_epoch);
+            wal_chunk.set_start_off(offset as u64);
+            wal_chunk.set_end_off(offset + chunk.len() as u64);
+            let wal_key = wal_file_key(
+                backup_meta.get_store_id(),
+                wal_chunk.get_epoch(),
+                wal_chunk.get_start_off(),
+                wal_chunk.get_end_off(),
+            );
+            backup_meta.mut_wal_chunks().push(wal_chunk);
+            offset += chunk.len() as u64;
+            objects.push((wal_key, Bytes::from(chunk)));
+        }
+        let total_size: usize = objects.iter().map(|(_, data)| data.len()).sum();
+        info!(
+            "incremental backup read file count: {}, size: {}",
+            objects.len(),
+            total_size
+        );
+        // Starts a background task in case the object storage is slow and blocking WAL compaction.
+        thread::spawn(move || {
+            if let Err(err) = task.object_storage.put_objects(objects) {
+                (task.callback)(Err(err));
+                return;
+            }
+            (task.callback)(Ok(backup_meta));
+        });
+    }
 }
 
 pub(crate) fn raft_log_file_name(dir: &Path, peer_id: u64, first: u64, last: u64) -> PathBuf {
@@ -309,21 +388,35 @@ pub(crate) enum Task {
     Backup(BackupTask),
 }
 
+#[derive(Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+// If incremental is true, backup the same `epoch` WAL from the `start_offset`
+pub struct BackupConfig {
+    pub cluster_id: u64,
+    pub store_id: u64,
+    pub incremental: bool,
+    pub wal_epoch: u32,
+    pub start_offset: u64,
+}
 pub struct BackupTask {
     pub object_storage: Box<dyn ObjectStorage>,
     pub callback: Box<dyn FnOnce(std::result::Result<StoreBackupMeta, String>) + Send>,
     pub(crate) file_off: u64,
+    pub(crate) config: BackupConfig,
 }
 
 impl BackupTask {
     pub fn new(
         object_storage: Box<dyn ObjectStorage>,
         callback: Box<dyn FnOnce(std::result::Result<StoreBackupMeta, String>) + Send>,
+        config: BackupConfig,
     ) -> Self {
         Self {
             file_off: 0,
             object_storage,
             callback,
+            config,
         }
     }
 }

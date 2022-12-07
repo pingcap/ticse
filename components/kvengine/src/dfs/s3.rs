@@ -82,7 +82,7 @@ pub struct S3FSCore {
     hostname: String,
     region: Region,
     bucket: String,
-    prefix: String,
+    pub prefix: String,
     runtime: tokio::runtime::Runtime,
     virtual_host: bool,
 }
@@ -377,8 +377,9 @@ impl S3FSCore {
                 }
             }
             let err = result.unwrap_err();
-            if let RusotoError::Service(GetObjectError::NoSuchKey(key)) = err {
-                panic!("file {} not exist, S3 key {}", &file_name, key);
+            if let RusotoError::Service(GetObjectError::NoSuchKey(key)) = &err {
+                error!("file {} not exist, S3 key {}", &file_name, key);
+                return Err(err.into());
             }
             if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
             {
