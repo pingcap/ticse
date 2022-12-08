@@ -607,6 +607,16 @@ impl Peer {
             );
             return false;
         }
+        if !self.get_store().region_match_preprocessed() {
+            // If we don't wait for region applied to latest epoch, the split may failed to execute,
+            // So the dependent may failed to clean up, the destroy would delay forever.
+            info!(
+                "region has not applied to preprocessed epoch, wait for apply";
+                "tag" => self.tag(),
+                "peer_id" => self.peer.get_id(),
+            );
+            return false;
+        }
         self.pending_remove = true;
         true
     }
