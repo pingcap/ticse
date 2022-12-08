@@ -92,15 +92,9 @@ pub(crate) fn execute_backup(args: BackupArgs) {
                 if !args.incremental {
                     cluster_backup_meta.mut_stores().push(store_backup_meta);
                 } else {
-                    let store_id = cluster_backup_meta.mut_stores().iter_mut().find_map(|s| {
-                        if s.store_id == store_backup_meta.store_id {
-                            for chunk in &store_backup_meta.wal_chunks {
-                                s.mut_wal_chunks().push(chunk.clone());
-                            }
-                        }
-                        Some(s.store_id)
-                    });
-                    if store_id.is_none() {
+                    if append_store_wal_chunk(&mut cluster_backup_meta, &store_backup_meta)
+                        .is_none()
+                    {
                         errs.push(format!(
                             "cannot find store {} to update",
                             store_backup_meta.store_id
@@ -150,6 +144,20 @@ pub(crate) fn execute_backup(args: BackupArgs) {
     info!("finished build backup file {}", backup_key);
 }
 
+fn append_store_wal_chunk(
+    cluster_backup_meta: &mut ClusterBackupMeta,
+    store_backup_meta: &StoreBackupMeta,
+) -> Option<u64> {
+    cluster_backup_meta.mut_stores().iter_mut().find_map(|s| {
+        if s.store_id == store_backup_meta.store_id {
+            for chunk in &store_backup_meta.wal_chunks {
+                s.mut_wal_chunks().push(chunk.clone());
+            }
+        }
+        Some(s.store_id)
+    })
+}
+
 fn get_backup_config(
     backup_meta: &ClusterBackupMeta,
     cluster_id: u64,
@@ -168,7 +176,7 @@ fn get_backup_config(
             .get_stores()
             .iter()
             .find(|s| s.get_store_id() == store_id)
-            .unwrap();
+            .unwrap(); // store id existence is checked in check_incremental_backup
         config.wal_epoch = store_meta.get_wal_chunks().last().unwrap().epoch;
         config.start_offset = store_meta
             .get_wal_chunks()
