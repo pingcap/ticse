@@ -220,12 +220,6 @@ impl raft::Storage for PeerStorage {
         let conf_state = conf_state_from_region(self.region());
         snap_meta.set_conf_state(conf_state);
         snap.set_metadata(snap_meta);
-        info!(
-            "{} peer storage generate snapshot index:{}, term:{}",
-            self.tag(),
-            snap_index,
-            snap_term
-        );
         self.snapshot_not_ready_peers.borrow_mut().remove(&to);
         Ok(snap)
     }
