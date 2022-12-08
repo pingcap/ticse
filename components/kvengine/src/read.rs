@@ -87,6 +87,7 @@ pub struct SnapAccessCore {
     tag: ShardTag,
     managed_ts: u64,
     base_version: u64,
+    meta_seq: u64,
     write_sequence: u64,
     data: ShardData,
     get_hint: Mutex<Hint>,
@@ -95,11 +96,13 @@ pub struct SnapAccessCore {
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
         let base_version = shard.base_version;
+        let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
         Self {
             tag: shard.tag(),
             write_sequence,
+            meta_seq,
             base_version,
             managed_ts: 0,
             data,
@@ -365,9 +368,12 @@ impl SnapAccessCore {
         let mut snap = pb::Snapshot::new();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
-        if self.data.l0_tbls.len() > 0 {
-            snap.set_data_sequence(self.data.l0_tbls[0].version() - self.base_version);
-        }
+        let data_sequence = if self.data.l0_tbls.len() > 0 {
+            self.data.l0_tbls[0].version() - self.base_version
+        } else {
+            self.meta_seq
+        };
+        snap.set_data_sequence(data_sequence);
         snap.set_start(self.get_start_key().to_vec());
         snap.set_end(self.get_end_key().to_vec());
         snap.set_properties(properties);

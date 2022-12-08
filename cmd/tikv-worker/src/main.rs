@@ -302,7 +302,7 @@ pub async fn handle_remote_analysis(
         }
         Err(err) => {
             let err_str = format!("{:?}", err);
-            error!("failed to analyze for {}, error {}", key, err_str);
+            error!("failed to analyze for {}, error {}", tag, err_str);
             let body = hyper::Body::from(err_str);
             Ok(hyper::Response::builder().status(500).body(body).unwrap())
         }
