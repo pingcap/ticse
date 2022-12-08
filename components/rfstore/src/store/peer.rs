@@ -1568,7 +1568,8 @@ impl Peer {
         let peer_id = self.peer_id();
         let store = self.mut_store();
         let shard_meta = store.mut_engine_meta();
-        if shard_meta.data_sequence + 1 >= first_no_kv_idx
+        if shard_meta.parent.is_none()
+            && shard_meta.data_sequence + 1 >= first_no_kv_idx
             && shard_meta.data_sequence != last_no_kv_idx
         {
             shard_meta.data_sequence = last_no_kv_idx;
