@@ -363,7 +363,7 @@ impl SnapAccessCore {
         false
     }
 
-    fn to_change_set(&self, ranges: Vec<(Bytes, Bytes)>) -> pb::ChangeSet {
+    fn to_change_set(&self, ranges: &Vec<(Bytes, Bytes)>) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         let mut snap = pb::Snapshot::new();
         let mut properties = pb::Properties::new();
@@ -379,7 +379,7 @@ impl SnapAccessCore {
         snap.set_properties(properties);
         for v in &self.data.l0_tbls {
             let mut overlap = false;
-            for (start, end) in ranges.clone() {
+            for (start, end) in ranges {
                 if v.has_data_in_range(start.as_ref(), end.as_ref()) {
                     overlap = true;
                     break;
@@ -397,7 +397,7 @@ impl SnapAccessCore {
         self.data.for_each_level(|cf, lh| {
             for v in lh.tables.iter() {
                 let mut overlap = false;
-                for (start, end) in ranges.clone() {
+                for (start, end) in ranges {
                     if v.has_overlap(start.as_ref(), end.as_ref(), false) {
                         overlap = true;
                         break;
@@ -420,8 +420,8 @@ impl SnapAccessCore {
         cs
     }
 
-    pub fn marshal(&self, ranges: Vec<(Bytes, Bytes)>) -> (String, Vec<u8>) {
-        let cs = self.to_change_set(ranges.clone());
+    pub fn marshal(&self, ranges: &Vec<(Bytes, Bytes)>) -> (String, Vec<u8>) {
+        let cs = self.to_change_set(ranges);
         let mut ranges_bytes = Vec::new();
         for (start, end) in ranges {
             ranges_bytes.append(start.to_vec().as_mut());

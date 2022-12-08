@@ -85,8 +85,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                     );
                     kv_ranges.push(kv_range)
                 }
-                let (key, snap_bytes) =
-                    snap.get_kvengine_snap().unwrap().marshal(kv_ranges.clone());
+                let (key, snap_bytes) = snap.get_kvengine_snap().unwrap().marshal(&kv_ranges);
                 ctx.remote_req.key = key;
                 ctx.remote_req.snap_bytes = snap_bytes;
                 Some(ctx)
