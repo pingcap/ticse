@@ -1,6 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{path::PathBuf, str::FromStr, sync::mpsc::SyncSender};
+use std::{path::PathBuf, str::FromStr, sync::mpsc::SyncSender, time::Duration};
 
 use bytes::Bytes;
 use clap::Args;
@@ -16,7 +16,7 @@ use security::SecurityConfig;
 use slog_global::{error, info};
 
 use crate::common::{create_pd_client, send_request_to_store};
-
+const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
 #[derive(Args)]
 pub struct BackupArgs {
     /// The path of the config file.
@@ -28,6 +28,9 @@ pub struct BackupArgs {
     /// Incremental backup or full backup.
     #[clap(long)]
     pub incremental: bool,
+    /// Incremental backup interval, in seconds.
+    #[clap(long, default_value_t = INCREMENTAL_BACKUP_INTERVAL)]
+    pub interval: u64,
 }
 
 pub(crate) fn execute_backup(args: BackupArgs) {
@@ -38,6 +41,36 @@ pub(crate) fn execute_backup(args: BackupArgs) {
     }
     let data = result.unwrap();
     let config: BackupConfig = toml::from_slice(&data).unwrap();
+    let mut cluster_backup_meta = ClusterBackupMeta::new();
+    loop {
+        match backup_cluster(
+            config.clone(),
+            args.incremental,
+            args.name.clone(),
+            cluster_backup_meta,
+        ) {
+            Ok(meta) => {
+                // Only execute incremental backup in loop.
+                if !args.incremental {
+                    return;
+                }
+                cluster_backup_meta = meta;
+            }
+            Err(e) => {
+                error!("Backup fail {}", e);
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(args.interval))
+    }
+}
+
+fn backup_cluster(
+    config: BackupConfig,
+    incremental: bool,
+    name: String,
+    mut cluster_backup_meta: ClusterBackupMeta,
+) -> Result<ClusterBackupMeta, String> {
     let pd_client = create_pd_client(&config.security, &config.pd);
     let stores = pd_client.get_all_stores(true).unwrap();
     let backup_ts = block_on(pd_client.get_tso()).unwrap().into_inner();
@@ -58,17 +91,17 @@ pub(crate) fn execute_backup(args: BackupArgs) {
         dfs_conf.s3_region,
         dfs_conf.s3_bucket,
     );
-    let mut cluster_backup_meta = ClusterBackupMeta::new();
-    if args.incremental {
+    if incremental && cluster_backup_meta.cluster_id != cluster_id {
         match runtime.block_on(get_latest_backup_meta(&s3fs, cluster_id)) {
             Ok(meta) => cluster_backup_meta = meta,
             Err(e) => {
-                error!("Fail to get full backup meta: {:?}", e);
-                return;
+                return Err(format!("Fail to get full backup meta: {:?}", e));
             }
         }
         if !check_incremental_backup(&cluster_backup_meta, &stores) {
-            return;
+            return Err(
+                "Cannot execute incremental backup, please backup full firstly".to_string(),
+            );
         }
     }
     cluster_backup_meta.set_backup_ts(backup_ts);
@@ -79,8 +112,7 @@ pub(crate) fn execute_backup(args: BackupArgs) {
         let tx = tx.clone();
         let uri =
             Uri::from_str(&format!("http://{}/rfengine/backup", &store.status_address)).unwrap();
-        let config =
-            get_backup_config(&cluster_backup_meta, cluster_id, store.id, args.incremental);
+        let config = get_backup_config(&cluster_backup_meta, cluster_id, store.id, incremental);
         info!("Start backup with config {:?}", config);
         let json_string = serde_json::to_string(&config).unwrap();
         let req = Request::post(uri).body(Body::from(json_string)).unwrap();
@@ -90,7 +122,7 @@ pub(crate) fn execute_backup(args: BackupArgs) {
     for _ in 0..num_stores {
         match rx.recv().unwrap() {
             Ok(store_backup_meta) => {
-                if !args.incremental {
+                if !incremental {
                     cluster_backup_meta.mut_stores().push(store_backup_meta);
                 } else {
                     // For incremental backup, only WAL is backed up.
@@ -113,17 +145,16 @@ pub(crate) fn execute_backup(args: BackupArgs) {
     if errs.len() > 0 {
         error!("backup errors {:?}", errs);
         if errs.len() > config.tolerate_err {
-            return;
+            return Err(format!("backup errors {:?}", errs));
         }
     }
     let alloc_id = pd_client.alloc_id().unwrap();
     let safe_ts = runtime.block_on(pd_client.get_gc_safe_point()).unwrap();
     if safe_ts > backup_ts {
-        error!(
+        return Err(format!(
             "safe ts {} is greater than backup ts {}",
             safe_ts, backup_ts
-        );
-        return;
+        ));
     }
     cluster_backup_meta.set_alloc_id(alloc_id);
     cluster_backup_meta.set_safe_ts(safe_ts);
@@ -135,16 +166,17 @@ pub(crate) fn execute_backup(args: BackupArgs) {
         cluster_backup_meta.safe_ts,
         cluster_backup_meta.get_stores().len(),
     );
-    let backup_key = if args.name.is_empty() {
+    let backup_key = if name.is_empty() {
         format!("{}/backup/{}.meta", config.dfs.prefix, backup_ts)
     } else {
-        format!("{}/backup/{}", config.dfs.prefix, &args.name)
+        format!("{}/backup/{}", config.dfs.prefix, &name)
     };
     let backup_data = Bytes::from(cluster_backup_meta.write_to_bytes().unwrap());
     runtime
         .block_on(s3fs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
         .unwrap();
     info!("finished build backup file {}", backup_key);
+    Ok(cluster_backup_meta)
 }
 
 fn append_store_wal_chunk(

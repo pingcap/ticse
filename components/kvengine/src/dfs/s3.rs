@@ -82,7 +82,7 @@ pub struct S3FSCore {
     hostname: String,
     region: Region,
     bucket: String,
-    pub prefix: String,
+    prefix: String,
     runtime: tokio::runtime::Runtime,
     virtual_host: bool,
 }
