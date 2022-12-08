@@ -1,11 +1,17 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Reverse, collections::BinaryHeap, marker::PhantomData, mem, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
+    marker::PhantomData,
+    mem,
+    ops::Sub,
+    sync::{Arc, Mutex},
+};
 
 use api_version::KvFormat;
 use async_trait::async_trait;
-use bytes::Buf;
-use engine_traits::PerfLevel;
+use bytes::{Buf, Bytes};
 use kvproto::coprocessor::{KeyRange, Response};
 use protobuf::Message;
 use rand::{rngs::StdRng, Rng};
@@ -55,9 +61,7 @@ pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
     storage_stats: Statistics,
     quota_limiter: Arc<QuotaLimiter>,
     _phantom: PhantomData<F>,
-    remote_url: String,
-    remote_req: RemoteAnalysisRequest,
-    runtime: Arc<tokio::runtime::Runtime>,
+    remote_ctx: Option<RemoteContext>,
 }
 
 impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
@@ -68,11 +72,27 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         snap: S,
         req_ctx: &ReqContext,
         quota_limiter: Arc<QuotaLimiter>,
-        remote_url: String,
-        mut remote_req: RemoteAnalysisRequest,
-        runtime: Arc<tokio::runtime::Runtime>,
+        remote_ctx: Option<RemoteContext>,
     ) -> Result<Self> {
-        remote_req.snap_bytes = snap.get_kvengine_snap().unwrap().marshal();
+        let remote_ctx = match remote_ctx {
+            Some(v) => {
+                let mut ctx = v.clone();
+                let mut kv_ranges = Vec::new();
+                for range in ranges.clone() {
+                    let kv_range = (
+                        Bytes::from(range.start.clone()),
+                        Bytes::from(range.end.clone()),
+                    );
+                    kv_ranges.push(kv_range)
+                }
+                let (key, snap_bytes) =
+                    snap.get_kvengine_snap().unwrap().marshal(kv_ranges.clone());
+                ctx.remote_req.key = key;
+                ctx.remote_req.snap_bytes = snap_bytes;
+                Some(ctx)
+            }
+            None => None,
+        };
         let store = CloudStore::new(
             snap,
             start_ts,
@@ -86,9 +106,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             storage_stats: Statistics::default(),
             quota_limiter,
             _phantom: PhantomData,
-            remote_url,
-            remote_req,
-            runtime,
+            remote_ctx,
         })
     }
 
@@ -331,27 +349,82 @@ async fn remote_analyze(remote_url: String, remote_req: RemoteAnalysisRequest) -
     Ok(body.to_vec())
 }
 
+#[derive(Clone)]
+pub struct RemoteContext {
+    pub remote_url: String,
+    pub remote_req: RemoteAnalysisRequest,
+    pub runtime: Arc<tokio::runtime::Runtime>,
+    pub analyze_results_cache: AnalyzeResultsCache,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RemoteAnalysisRequest {
+    pub key: String,
     pub req_bytes: Vec<u8>,
     pub snap_bytes: Vec<u8>,
-    pub recursion_limit: u32,
     pub max_handle_duration: Duration,
-    pub perf_level: u8,
     pub peer: String,
 }
 
 impl Default for RemoteAnalysisRequest {
     fn default() -> Self {
         Self {
+            key: String::default(),
             req_bytes: Vec::default(),
             snap_bytes: Vec::default(),
-            recursion_limit: 0,
             max_handle_duration: Duration::default(),
-            perf_level: PerfLevel::Uninitialized as u8,
             peer: String::default(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AnalyzeResultsCache {
+    pub cache: Arc<Mutex<AnalyzeResults>>,
+}
+
+impl AnalyzeResultsCache {
+    pub fn new() -> Self {
+        let cache = Arc::new(Mutex::new(AnalyzeResults::new()));
+        Self { cache }
+    }
+}
+
+#[derive(Clone)]
+pub struct AnalyzeResults {
+    pub results: HashMap<String, Vec<u8>>,
+    pub last_results: HashMap<String, Vec<u8>>,
+    pub last_switch_time: Instant,
+}
+
+impl AnalyzeResults {
+    pub fn new() -> Self {
+        Self {
+            results: Default::default(),
+            last_results: Default::default(),
+            last_switch_time: Instant::now(),
+        }
+    }
+    pub fn get(&self, key: String) -> Option<Vec<u8>> {
+        match self.results.get(&key) {
+            Some(v) => return Some(v.clone()),
+            None => {}
+        }
+        return match self.last_results.get(&key) {
+            Some(v) => Some(v.clone()),
+            None => None,
+        };
+    }
+
+    pub fn insert(&mut self, key: String, value: Vec<u8>) {
+        self.results.insert(key, value);
+        let now = Instant::now();
+        if now.sub(self.last_switch_time) > Duration::from_secs(600) {
+            self.last_switch_time = now;
+            self.last_results = self.results.clone();
+            self.results.clear();
         }
     }
 }
@@ -359,21 +432,56 @@ impl Default for RemoteAnalysisRequest {
 #[async_trait]
 impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
-        let ret = if !self.remote_url.is_empty() && !self.remote_req.req_bytes.is_empty() {
-            let remote_url = self.remote_url.clone();
-            let remote_req = self.remote_req.clone();
+        let start_time = Instant::now();
+        let mut is_remote = false;
+        let analyze_result = match self.remote_ctx.clone() {
+            Some(remote_ctx) => {
+                is_remote = true;
+                match remote_ctx
+                    .analyze_results_cache
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .get(remote_ctx.remote_req.key)
+                {
+                    Some(v) => v.clone(),
+                    None => Vec::default(),
+                }
+            }
+            None => Vec::default(),
+        };
+        info!("handle analyze request, is remote {}", is_remote);
+        let ret = if analyze_result.len() > 0 {
+            info!(
+                "found analyze result cache, data size {}",
+                analyze_result.len()
+            );
+            Ok(analyze_result)
+        } else if is_remote {
+            let remote_ctx = self.remote_ctx.as_ref().unwrap();
+            let remote_url = remote_ctx.remote_url.clone();
+            let remote_req = remote_ctx.remote_req.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
-            self.runtime.spawn(async move {
+            remote_ctx.runtime.spawn(async move {
                 let result = remote_analyze(remote_url.clone(), remote_req).await;
                 tx.send(result).unwrap();
             });
             match rx.await.unwrap() {
-                result @ Ok(_) => result,
+                Ok(data) => {
+                    remote_ctx
+                        .analyze_results_cache
+                        .cache
+                        .lock()
+                        .unwrap()
+                        .insert(remote_ctx.remote_req.key.clone(), data.clone());
+                    Ok(data)
+                }
                 Err(err) => {
                     warn!(
-                        "remote analyze {} error {:?}, fall back to local analysis",
-                        self.remote_url, err
+                        "remote analyze [{}] error {:?}, fall back to local analysis",
+                        remote_ctx.remote_url, err
                     );
+                    is_remote = false;
                     self.local_handle_request().await
                 }
             }
@@ -382,24 +490,27 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
         };
         match ret {
             Ok(data) => {
-                if !self.remote_url.is_empty() {
-                    info!(
-                        "remote analyze {} response data size {}",
-                        self.remote_url,
-                        data.len(),
-                    );
-                }
+                info!(
+                    "analyze response data size {}, takes {:?}, is remote {}",
+                    data.len(),
+                    start_time.saturating_elapsed(),
+                    is_remote,
+                );
                 let memory_size = data.capacity();
                 let mut resp = Response::default();
                 resp.set_data(data);
                 Ok(MEMTRACE_ANALYZE.trace_guard(resp, memory_size))
             }
             Err(Error::Other(e)) => {
+                error!("analyze other error {}", e,);
                 let mut resp = Response::default();
                 resp.set_other_error(e);
                 Ok(resp.into())
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                error!("analyze error {:?}", e,);
+                Err(e)
+            }
         }
     }
 

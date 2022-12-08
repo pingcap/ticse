@@ -19,7 +19,10 @@ use tokio::sync::Semaphore;
 use txn_types::Lock;
 
 use crate::{
-    coprocessor::{cache::CachedRequestHandler, interceptors::*, metrics::*, tracker::Tracker, *},
+    coprocessor::{
+        cache::CachedRequestHandler, interceptors::*, metrics::*,
+        statistics::analyze::RemoteContext, tracker::Tracker, *,
+    },
     read_pool::ReadPoolHandle,
     server::Config,
     storage::{
@@ -68,9 +71,7 @@ pub struct Endpoint<E: Engine> {
 
     quota_limiter: Arc<QuotaLimiter>,
 
-    runtime: Arc<tokio::runtime::Runtime>,
-
-    remote_url: String,
+    remote_ctx: Option<RemoteContext>,
 }
 
 impl<E: Engine> tikv_util::AssertSend for Endpoint<E> {}
@@ -92,14 +93,7 @@ impl<E: Engine> Endpoint<E> {
             }
             _ => None,
         };
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .thread_name("coprocessor handler")
-                .build()
-                .unwrap(),
-        );
+
         Self {
             read_pool,
             semaphore,
@@ -114,13 +108,39 @@ impl<E: Engine> Endpoint<E> {
             slow_log_threshold: cfg.end_point_slow_log_threshold.0,
             _phantom: Default::default(),
             quota_limiter,
-            runtime,
-            remote_url: String::default(),
+            remote_ctx: None,
         }
     }
 
     pub fn set_remote_url(&mut self, remote_url: String) {
-        self.remote_url = remote_url;
+        if remote_url.is_empty() {
+            return;
+        }
+        let remote_ctx = match self.remote_ctx.clone() {
+            Some(v) => {
+                let mut ctx = v.clone();
+                ctx.remote_url = remote_url;
+                Some(ctx)
+            }
+            None => {
+                let runtime = Arc::new(
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .thread_name("remote_coprocessor")
+                        .build()
+                        .unwrap(),
+                );
+                let ctx = RemoteContext {
+                    remote_req: RemoteAnalysisRequest::default(),
+                    remote_url,
+                    runtime,
+                    analyze_results_cache: AnalyzeResultsCache::new(),
+                };
+                Some(ctx)
+            }
+        };
+        self.remote_ctx = remote_ctx;
     }
 
     fn check_memory_locks(&self, req_ctx: &ReqContext) -> Result<()> {
@@ -182,7 +202,7 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
-        let req_bytes = if req.get_tp() == REQ_TYPE_ANALYZE {
+        let req_bytes = if self.remote_ctx.is_some() && req.get_tp() == REQ_TYPE_ANALYZE {
             req.write_to_bytes().unwrap()
         } else {
             Vec::default()
@@ -284,11 +304,15 @@ impl<E: Engine> Endpoint<E> {
                     AnalyzeType::TypeFullSampling => ReqTag::analyze_full_sampling,
                     AnalyzeType::TypeSampleIndex => unimplemented!(),
                 };
+                let mut max_handle_duration = self.max_handle_duration;
+                if self.remote_ctx.is_some() {
+                    max_handle_duration *= 5;
+                }
                 req_ctx = ReqContext::new(
                     tag,
                     context,
                     ranges,
-                    self.max_handle_duration,
+                    max_handle_duration,
                     peer,
                     None,
                     start_ts.into(),
@@ -299,15 +323,20 @@ impl<E: Engine> Endpoint<E> {
                 self.check_memory_locks(&req_ctx)?;
                 let quota_limiter = self.quota_limiter.clone();
                 let remote_req = RemoteAnalysisRequest {
+                    key: String::default(),
                     req_bytes,
                     peer: req_ctx.peer.clone().unwrap_or_default(),
-                    recursion_limit: self.recursion_limit,
-                    max_handle_duration: self.max_handle_duration,
-                    perf_level: self.perf_level as u8,
+                    max_handle_duration,
                     snap_bytes: Vec::new(),
                 };
-                let remote_url = self.remote_url.clone();
-                let runtime = self.runtime.clone();
+                let remote_ctx = match self.remote_ctx.clone() {
+                    Some(v) => {
+                        let mut ctx = v.clone();
+                        ctx.remote_req = remote_req;
+                        Some(ctx)
+                    }
+                    None => None,
+                };
                 builder = Box::new(move |snap, req_ctx| {
                     statistics::analyze::AnalyzeContext::<_, F>::new(
                         analyze,
@@ -316,9 +345,7 @@ impl<E: Engine> Endpoint<E> {
                         snap,
                         req_ctx,
                         quota_limiter,
-                        remote_url,
-                        remote_req,
-                        runtime,
+                        remote_ctx,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -707,7 +734,7 @@ where
     };
 
     let mut input = CodedInputStream::from_bytes(&data);
-    input.set_recursion_limit(remote_req.recursion_limit);
+    input.set_recursion_limit(1000);
 
     let req_ctx: ReqContext;
     match req.get_tp() {
@@ -737,7 +764,7 @@ where
                 None,
                 start_ts.into(),
                 cache_match_version,
-                parse_perf_level(remote_req.perf_level),
+                PerfLevel::Uninitialized,
             );
 
             let quota_limiter = Arc::new(QuotaLimiter::default());
@@ -748,9 +775,7 @@ where
                 snap,
                 &req_ctx,
                 quota_limiter,
-                String::default(),
-                RemoteAnalysisRequest::default(),
-                runtime.clone(),
+                None,
             )
             .unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -761,19 +786,6 @@ where
             return rx.recv().unwrap();
         }
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
-    }
-}
-
-pub fn parse_perf_level(level: u8) -> PerfLevel {
-    match level {
-        0 => PerfLevel::Uninitialized,
-        1 => PerfLevel::Disable,
-        2 => PerfLevel::EnableCount,
-        3 => PerfLevel::EnableTimeExceptForMutex,
-        4 => PerfLevel::EnableTimeAndCPUTimeExceptForMutex,
-        5 => PerfLevel::EnableTime,
-        6 => PerfLevel::OutOfBounds,
-        _ => panic!("Unknown perf level: {}", level),
     }
 }
 

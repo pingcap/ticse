@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
+    time,
 };
 
 use clap::{App, Arg, ArgMatches};
@@ -21,6 +22,7 @@ use kvengine::{
 };
 use kvproto::metapb::Store;
 use pd_client::{PdClient, RpcClient};
+use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, info};
@@ -127,8 +129,8 @@ fn main() {
         config.dfs.s3_region,
         config.dfs.s3_bucket,
     ));
-    let dfsclone = dfs.clone();
-
+    let dfs_clone = dfs.clone();
+    let analyze_results_cache = tikv::coprocessor::AnalyzeResultsCache::new();
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -149,11 +151,13 @@ fn main() {
     let server = server_builder.serve(make_service_fn(move |_| {
         let dfs = dfs.clone();
         let runtime = runtime.clone();
+        let analyze_results_cache = analyze_results_cache.clone();
         async move {
             // Create a status service.
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
                 let dfs = dfs.clone();
                 let runtime = runtime.clone();
+                let analyze_results_cache = analyze_results_cache.clone();
                 async move {
                     match req.uri().path() {
                         "/healthz" => Ok(hyper::Response::builder()
@@ -161,7 +165,9 @@ fn main() {
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
                         "/compact" => kvengine::handle_remote_compaction(dfs, req).await,
-                        "/analyze" => handle_remote_analysis(dfs, req, runtime).await,
+                        "/analyze" => {
+                            handle_remote_analysis(dfs, req, runtime, analyze_results_cache).await
+                        }
                         _ => Ok(hyper::Response::builder()
                             .status(404)
                             .body(hyper::Body::from("Not Found"))
@@ -188,7 +194,7 @@ fn main() {
             loop {
                 register_compactor_to_all_stores(
                     pd_client.clone(),
-                    dfsclone.clone(),
+                    dfs_clone.clone(),
                     remote_compact_url.clone(),
                 );
                 std::thread::sleep(duration);
@@ -217,8 +223,9 @@ pub async fn handle_remote_analysis(
     dfs: Arc<dyn dfs::DFS>,
     req: hyper::Request<hyper::Body>,
     runtime: Arc<tokio::runtime::Runtime>,
+    analyze_results_cache: tikv::coprocessor::AnalyzeResultsCache,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let start_time = Instant::now();
+    let mut start_time = Instant::now();
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
     let result = serde_json::from_slice(req_body.chunk());
     if result.is_err() {
@@ -229,26 +236,65 @@ pub async fn handle_remote_analysis(
             .unwrap());
     }
     let remote_req: tikv::coprocessor::RemoteAnalysisRequest = result.unwrap();
-    let snap_access = SnapAccess::from_bytes(dfs, &remote_req.snap_bytes);
-    let id_ver = snap_access.core.get_tag().id_ver;
-    let tag = format!("[:{}:{}]", id_ver.id, id_ver.ver);
-    info!("start analyzing for {}", tag);
+    let key = remote_req.key.clone();
+    let tag = format!("[:{}]", key);
+    for _s in 1..300 {
+        {
+            let mut results = analyze_results_cache.cache.lock().unwrap();
+            match results.get(key.clone()) {
+                Some(v) => {
+                    if v.len() > 0 {
+                        let data = v.clone();
+                        info!(
+                            "found analyze result cache for {}, data size {}",
+                            tag,
+                            data.len()
+                        );
+                        return Ok(hyper::Response::builder()
+                            .status(200)
+                            .body(data.into())
+                            .unwrap());
+                    }
+                }
+                None => {
+                    results.insert(key.clone(), Vec::default());
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(time::Duration::from_secs(1));
+        continue;
+    }
+    let mut change_set = kvenginepb::ChangeSet::default();
+    change_set.merge_from_bytes(&remote_req.snap_bytes).unwrap();
+    let snap_access = SnapAccess::from_change_set(dfs, change_set);
+    info!(
+        "start analyzing for {}, prepare snap time {:?}",
+        tag,
+        start_time.saturating_elapsed()
+    );
+    start_time = Instant::now();
     let snap = RegionSnapshot::from_snapshot(snap_access);
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = tikv::coprocessor::parse_request_and_remote_analyze::<RegionSnapshot>(
             remote_req, snap, runtime,
         );
         tx.send(result).unwrap();
     });
-    match rx.await.unwrap() {
+    match rx.recv().unwrap() {
         Ok(data) => {
             info!(
-                "finish analyzing for {}, takes {:?}, body length {}",
+                "finish analyzing for {}, takes {:?}, data size {}",
                 tag,
                 start_time.saturating_elapsed(),
                 data.len(),
             );
+            analyze_results_cache
+                .cache
+                .lock()
+                .unwrap()
+                .insert(key.clone(), data.clone());
             Ok(hyper::Response::builder()
                 .status(200)
                 .body(data.into())
@@ -256,7 +302,7 @@ pub async fn handle_remote_analysis(
         }
         Err(err) => {
             let err_str = format!("{:?}", err);
-            error!("failed to analyze for {}, error {}", tag, err_str);
+            error!("failed to analyze for {}, error {}", key, err_str);
             let body = hyper::Body::from(err_str);
             Ok(hyper::Response::builder().status(500).body(body).unwrap())
         }

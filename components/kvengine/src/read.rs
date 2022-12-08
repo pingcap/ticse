@@ -63,9 +63,7 @@ impl SnapAccess {
         Self { core }
     }
 
-    pub fn from_bytes(dfs: Arc<dyn dfs::DFS>, bytes: &[u8]) -> Self {
-        let mut change_set = pb::ChangeSet::default();
-        change_set.merge_from_bytes(&bytes).unwrap();
+    pub fn from_change_set(dfs: Arc<dyn dfs::DFS>, change_set: pb::ChangeSet) -> Self {
         let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set));
         Self { core }
     }
@@ -88,6 +86,7 @@ impl Debug for SnapAccess {
 pub struct SnapAccessCore {
     tag: ShardTag,
     managed_ts: u64,
+    base_version: u64,
     write_sequence: u64,
     data: ShardData,
     get_hint: Mutex<Hint>,
@@ -95,11 +94,13 @@ pub struct SnapAccessCore {
 
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
+        let base_version = shard.base_version;
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
         Self {
             tag: shard.tag(),
             write_sequence,
+            base_version,
             managed_ts: 0,
             data,
             get_hint: Mutex::new(Hint::new()),
@@ -359,16 +360,28 @@ impl SnapAccessCore {
         false
     }
 
-    fn to_change_set(&self) -> pb::ChangeSet {
+    fn to_change_set(&self, ranges: Vec<(Bytes, Bytes)>) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         let mut snap = pb::Snapshot::new();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
-        snap.set_data_sequence(self.write_sequence);
+        if self.data.l0_tbls.len() > 0 {
+            snap.set_data_sequence(self.data.l0_tbls[0].version() - self.base_version);
+        }
         snap.set_start(self.get_start_key().to_vec());
         snap.set_end(self.get_end_key().to_vec());
         snap.set_properties(properties);
         for v in &self.data.l0_tbls {
+            let mut overlap = false;
+            for (start, end) in ranges.clone() {
+                if v.has_data_in_range(start.as_ref(), end.as_ref()) {
+                    overlap = true;
+                    break;
+                }
+            }
+            if !overlap {
+                continue;
+            }
             let mut l0 = pb::L0Create::new();
             l0.set_id(v.id());
             l0.set_smallest(v.smallest().to_vec());
@@ -377,6 +390,16 @@ impl SnapAccessCore {
         }
         self.data.for_each_level(|cf, lh| {
             for v in lh.tables.iter() {
+                let mut overlap = false;
+                for (start, end) in ranges.clone() {
+                    if v.has_overlap(start.as_ref(), end.as_ref(), false) {
+                        overlap = true;
+                        break;
+                    }
+                }
+                if !overlap {
+                    continue;
+                }
                 let mut tbl = pb::TableCreate::new();
                 tbl.set_id(v.id());
                 tbl.set_cf(cf as i32);
@@ -391,9 +414,22 @@ impl SnapAccessCore {
         cs
     }
 
-    pub fn marshal(&self) -> Vec<u8> {
-        let cs = self.to_change_set();
-        cs.write_to_bytes().unwrap()
+    pub fn marshal(&self, ranges: Vec<(Bytes, Bytes)>) -> (String, Vec<u8>) {
+        let cs = self.to_change_set(ranges.clone());
+        let mut ranges_bytes = Vec::new();
+        for (start, end) in ranges {
+            ranges_bytes.append(start.to_vec().as_mut());
+            ranges_bytes.append(end.to_vec().as_mut());
+        }
+        let ranges_key = hex::encode(ranges_bytes);
+        let key = format!(
+            "{}:{}:{}:{}",
+            cs.shard_id,
+            cs.shard_ver,
+            cs.get_snapshot().data_sequence,
+            ranges_key,
+        );
+        (key, cs.write_to_bytes().unwrap())
     }
 
     pub fn get_all_files(&self) -> Vec<u64> {
