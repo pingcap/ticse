@@ -5,7 +5,6 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
-    time,
 };
 
 use clap::{App, Arg, ArgMatches};
@@ -130,7 +129,6 @@ fn main() {
         config.dfs.s3_bucket,
     ));
     let dfs_clone = dfs.clone();
-    let analyze_results_cache = tikv::coprocessor::AnalyzeResultsCache::new();
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -151,13 +149,11 @@ fn main() {
     let server = server_builder.serve(make_service_fn(move |_| {
         let dfs = dfs.clone();
         let runtime = runtime.clone();
-        let analyze_results_cache = analyze_results_cache.clone();
         async move {
             // Create a status service.
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
                 let dfs = dfs.clone();
                 let runtime = runtime.clone();
-                let analyze_results_cache = analyze_results_cache.clone();
                 async move {
                     match req.uri().path() {
                         "/healthz" => Ok(hyper::Response::builder()
@@ -165,9 +161,7 @@ fn main() {
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
                         "/compact" => kvengine::handle_remote_compaction(dfs, req).await,
-                        "/analyze" => {
-                            handle_remote_analysis(dfs, req, runtime, analyze_results_cache).await
-                        }
+                        "/analyze" => handle_remote_analysis(dfs, req, runtime).await,
                         _ => Ok(hyper::Response::builder()
                             .status(404)
                             .body(hyper::Body::from("Not Found"))
@@ -223,7 +217,6 @@ pub async fn handle_remote_analysis(
     dfs: Arc<dyn dfs::DFS>,
     req: hyper::Request<hyper::Body>,
     runtime: Arc<tokio::runtime::Runtime>,
-    analyze_results_cache: tikv::coprocessor::AnalyzeResultsCache,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let mut start_time = Instant::now();
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
@@ -236,35 +229,7 @@ pub async fn handle_remote_analysis(
             .unwrap());
     }
     let remote_req: tikv::coprocessor::RemoteAnalysisRequest = result.unwrap();
-    let key = remote_req.key.clone();
-    let tag = format!("[:{}]", key);
-    for _s in 1..300 {
-        {
-            let mut results = analyze_results_cache.cache.lock().unwrap();
-            match results.get(key.clone()) {
-                Some(v) => {
-                    if v.len() > 0 {
-                        let data = v.clone();
-                        info!(
-                            "found analyze result cache for {}, data size {}",
-                            tag,
-                            data.len()
-                        );
-                        return Ok(hyper::Response::builder()
-                            .status(200)
-                            .body(data.into())
-                            .unwrap());
-                    }
-                }
-                None => {
-                    results.insert(key.clone(), Vec::default());
-                    break;
-                }
-            }
-        }
-        std::thread::sleep(time::Duration::from_secs(1));
-        continue;
-    }
+    let tag = format!("[:{}]", remote_req.key);
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(&remote_req.snap_bytes).unwrap();
     let snap_access = SnapAccess::from_change_set(dfs, change_set);
@@ -290,11 +255,6 @@ pub async fn handle_remote_analysis(
                 start_time.saturating_elapsed(),
                 data.len(),
             );
-            analyze_results_cache
-                .cache
-                .lock()
-                .unwrap()
-                .insert(key.clone(), data.clone());
             Ok(hyper::Response::builder()
                 .status(200)
                 .body(data.into())

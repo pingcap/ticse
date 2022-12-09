@@ -21,6 +21,8 @@ pub struct Config {
     pub remote_compactor_addr: String,
 
     pub remote_analyzer_addr: String,
+
+    pub analyze_cache_capacity: u64,
 }
 
 impl Config {
@@ -45,5 +47,10 @@ impl Config {
         Self::env_or_default("DFS_S3_REGION", &mut self.s3_region);
         Self::env_or_default("DFS_REMOTE_COMPACTOR_ADDR", &mut self.remote_compactor_addr);
         Self::env_or_default("DFS_REMOTE_ANALYZER_ADDR", &mut self.remote_analyzer_addr);
+        let mut analyze_cache_capacity = String::default();
+        Self::env_or_default("DFS_ANALYZE_CACHE_CAPACITY", &mut analyze_cache_capacity);
+        if !analyze_cache_capacity.is_empty() {
+            self.analyze_cache_capacity = analyze_cache_capacity.parse::<u64>().unwrap();
+        }
     }
 }

@@ -363,7 +363,7 @@ impl SnapAccessCore {
         false
     }
 
-    fn to_change_set(&self, ranges: &Vec<(Bytes, Bytes)>) -> pb::ChangeSet {
+    fn to_change_set(&self, ranges: &[(Bytes, Bytes)]) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         let mut snap = pb::Snapshot::new();
         let mut properties = pb::Properties::new();
@@ -420,7 +420,7 @@ impl SnapAccessCore {
         cs
     }
 
-    pub fn marshal(&self, ranges: &Vec<(Bytes, Bytes)>) -> (String, Vec<u8>) {
+    pub fn marshal(&self, ranges: &[(Bytes, Bytes)]) -> (String, Vec<u8>) {
         let cs = self.to_change_set(ranges);
         let mut ranges_bytes = Vec::new();
         for (start, end) in ranges {

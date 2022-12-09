@@ -112,35 +112,34 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
-    pub fn set_remote_url(&mut self, remote_url: String) {
+    pub fn set_remote_url(&mut self, remote_url: String, mut analyze_cache_capacity: u64) {
         if remote_url.is_empty() {
             return;
         }
-        let remote_ctx = match self.remote_ctx.clone() {
-            Some(v) => {
-                let mut ctx = v.clone();
-                ctx.remote_url = remote_url;
-                Some(ctx)
-            }
-            None => {
-                let runtime = Arc::new(
-                    tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(2)
-                        .enable_all()
-                        .thread_name("remote_coprocessor")
-                        .build()
-                        .unwrap(),
-                );
-                let ctx = RemoteContext {
-                    remote_req: RemoteAnalysisRequest::default(),
-                    remote_url,
-                    runtime,
-                    analyze_results_cache: AnalyzeResultsCache::new(),
-                };
-                Some(ctx)
+        if analyze_cache_capacity < 64 {
+            analyze_cache_capacity = 64
+        }
+        let remote_ctx = if let Some(v) = self.remote_ctx.as_ref() {
+            let mut ctx = v.clone();
+            ctx.remote_url = remote_url;
+            ctx
+        } else {
+            let runtime = Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .thread_name("remote_coprocessor")
+                    .build()
+                    .unwrap(),
+            );
+            RemoteContext {
+                remote_req: RemoteAnalysisRequest::default(),
+                remote_url,
+                runtime,
+                analyze_cache: moka::future::Cache::new(analyze_cache_capacity),
             }
         };
-        self.remote_ctx = remote_ctx;
+        self.remote_ctx = Some(remote_ctx);
     }
 
     fn check_memory_locks(&self, req_ctx: &ReqContext) -> Result<()> {
@@ -329,14 +328,11 @@ impl<E: Engine> Endpoint<E> {
                     max_handle_duration,
                     snap_bytes: Vec::new(),
                 };
-                let remote_ctx = match self.remote_ctx.clone() {
-                    Some(v) => {
-                        let mut ctx = v.clone();
-                        ctx.remote_req = remote_req;
-                        Some(ctx)
-                    }
-                    None => None,
-                };
+                let remote_ctx = self.remote_ctx.as_ref().map(|v| {
+                    let mut ctx = v.clone();
+                    ctx.remote_req = remote_req;
+                    ctx
+                });
                 builder = Box::new(move |snap, req_ctx| {
                     statistics::analyze::AnalyzeContext::<_, F>::new(
                         analyze,

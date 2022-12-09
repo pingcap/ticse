@@ -1,13 +1,6 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
-    marker::PhantomData,
-    mem,
-    ops::Sub,
-    sync::{Arc, Mutex},
-};
+use std::{cmp::Reverse, collections::BinaryHeap, marker::PhantomData, mem, sync::Arc};
 
 use api_version::KvFormat;
 use async_trait::async_trait;
@@ -74,24 +67,23 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         quota_limiter: Arc<QuotaLimiter>,
         remote_ctx: Option<RemoteContext>,
     ) -> Result<Self> {
-        let remote_ctx = match remote_ctx {
-            Some(v) => {
-                let mut ctx = v.clone();
-                let mut kv_ranges = Vec::new();
-                for range in ranges.clone() {
-                    let kv_range = (
-                        Bytes::from(range.start.clone()),
-                        Bytes::from(range.end.clone()),
-                    );
-                    kv_ranges.push(kv_range)
-                }
-                let (key, snap_bytes) = snap.get_kvengine_snap().unwrap().marshal(&kv_ranges);
-                ctx.remote_req.key = key;
-                ctx.remote_req.snap_bytes = snap_bytes;
-                Some(ctx)
+        let remote_ctx = remote_ctx.map(|mut ctx| {
+            let mut kv_ranges = Vec::new();
+            for range in ranges.clone() {
+                let kv_range = (
+                    Bytes::from(range.start.clone()),
+                    Bytes::from(range.end.clone()),
+                );
+                kv_ranges.push(kv_range)
             }
-            None => None,
-        };
+            let (key, snap_bytes) = snap
+                .get_kvengine_snap()
+                .unwrap()
+                .marshal(kv_ranges.as_slice());
+            ctx.remote_req.key = key;
+            ctx.remote_req.snap_bytes = snap_bytes;
+            ctx
+        });
         let store = CloudStore::new(
             snap,
             start_ts,
@@ -353,7 +345,7 @@ pub struct RemoteContext {
     pub remote_url: String,
     pub remote_req: RemoteAnalysisRequest,
     pub runtime: Arc<tokio::runtime::Runtime>,
-    pub analyze_results_cache: AnalyzeResultsCache,
+    pub analyze_cache: moka::future::Cache<String, Result<Vec<u8>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -379,102 +371,30 @@ impl Default for RemoteAnalysisRequest {
     }
 }
 
-#[derive(Clone)]
-pub struct AnalyzeResultsCache {
-    pub cache: Arc<Mutex<AnalyzeResults>>,
-}
-
-impl AnalyzeResultsCache {
-    pub fn new() -> Self {
-        let cache = Arc::new(Mutex::new(AnalyzeResults::new()));
-        Self { cache }
-    }
-}
-
-#[derive(Clone)]
-pub struct AnalyzeResults {
-    pub results: HashMap<String, Vec<u8>>,
-    pub last_results: HashMap<String, Vec<u8>>,
-    pub last_switch_time: Instant,
-}
-
-impl AnalyzeResults {
-    pub fn new() -> Self {
-        Self {
-            results: Default::default(),
-            last_results: Default::default(),
-            last_switch_time: Instant::now(),
-        }
-    }
-    pub fn get(&self, key: String) -> Option<Vec<u8>> {
-        match self.results.get(&key) {
-            Some(v) => return Some(v.clone()),
-            None => {}
-        }
-        return match self.last_results.get(&key) {
-            Some(v) => Some(v.clone()),
-            None => None,
-        };
-    }
-
-    pub fn insert(&mut self, key: String, value: Vec<u8>) {
-        self.results.insert(key, value);
-        let now = Instant::now();
-        if now.sub(self.last_switch_time) > Duration::from_secs(600) {
-            self.last_switch_time = now;
-            self.last_results = self.results.clone();
-            self.results.clear();
-        }
-    }
-}
-
 #[async_trait]
 impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
         let start_time = Instant::now();
-        let mut is_remote = false;
-        let analyze_result = match self.remote_ctx.clone() {
-            Some(remote_ctx) => {
-                is_remote = true;
-                match remote_ctx
-                    .analyze_results_cache
-                    .cache
-                    .lock()
-                    .unwrap()
-                    .get(remote_ctx.remote_req.key)
-                {
-                    Some(v) => v.clone(),
-                    None => Vec::default(),
-                }
-            }
-            None => Vec::default(),
-        };
+        let mut is_remote = self.remote_ctx.is_some();
         info!("handle analyze request, is remote {}", is_remote);
-        let ret = if analyze_result.len() > 0 {
-            info!(
-                "found analyze result cache, data size {}",
-                analyze_result.len()
-            );
-            Ok(analyze_result)
-        } else if is_remote {
+        let ret = if is_remote {
             let remote_ctx = self.remote_ctx.as_ref().unwrap();
             let remote_url = remote_ctx.remote_url.clone();
             let remote_req = remote_ctx.remote_req.clone();
+            let analyze_cache = remote_ctx.analyze_cache.clone();
+            let key = remote_ctx.remote_req.key.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             remote_ctx.runtime.spawn(async move {
-                let result = remote_analyze(remote_url.clone(), remote_req).await;
+                let result = analyze_cache
+                    .get_with(
+                        key,
+                        async move { remote_analyze(remote_url, remote_req).await },
+                    )
+                    .await;
                 tx.send(result).unwrap();
             });
             match rx.await.unwrap() {
-                Ok(data) => {
-                    remote_ctx
-                        .analyze_results_cache
-                        .cache
-                        .lock()
-                        .unwrap()
-                        .insert(remote_ctx.remote_req.key.clone(), data.clone());
-                    Ok(data)
-                }
+                result @ Ok(_) => result,
                 Err(err) => {
                     warn!(
                         "remote analyze [{}] error {:?}, fall back to local analysis",
