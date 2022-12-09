@@ -1,6 +1,6 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Reverse, collections::BinaryHeap, marker::PhantomData, mem, sync::Arc};
+use std::{cmp::Reverse, collections::BinaryHeap, marker::PhantomData, mem, ops::Add, sync::Arc};
 
 use api_version::KvFormat;
 use async_trait::async_trait;
@@ -310,34 +310,36 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
     }
 }
 
-async fn remote_analyze(remote_url: String, remote_req: RemoteAnalysisRequest) -> Result<Vec<u8>> {
-    let body_str = serde_json::to_string(&remote_req).unwrap();
-    let req = match hyper::Request::builder()
+async fn remote_analyze(remote_ctx: RemoteContext, deadline: Instant) -> Result<Vec<u8>> {
+    let body_str = serde_json::to_string(&remote_ctx.remote_req).unwrap();
+    let req = hyper::Request::builder()
         .method(hyper::Method::POST)
-        .uri(remote_url)
+        .uri(remote_ctx.remote_url)
         .header("content-type", "application/json")
         .body(hyper::Body::from(body_str))
-    {
-        Ok(r) => r,
-        Err(e) => return Err(Error::Other(e.to_string())),
-    };
-
-    let client = hyper::Client::new();
-    let response = match client.request(req).await {
-        Ok(b) => b,
-        Err(e) => return Err(Error::Other(e.to_string())),
-    };
-    let success = response.status().is_success();
-    let body = match hyper::body::to_bytes(response.into_body()).await {
-        Ok(b) => b,
-        Err(e) => return Err(Error::Other(e.to_string())),
-    };
-    if !success {
-        return Err(Error::Other(
-            String::from_utf8_lossy(body.chunk()).to_string(),
-        ));
-    }
-    Ok(body.to_vec())
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let client = remote_ctx.client.clone();
+    tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        async move {
+            let response = client
+                .request(req)
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?;
+            let success = response.status().is_success();
+            let body = hyper::body::to_bytes(response.into_body())
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?;
+            if !success {
+                return Err(Error::Other(
+                    String::from_utf8_lossy(body.chunk()).to_string(),
+                ));
+            }
+            Ok(body.to_vec())
+        },
+    )
+    .await
+    .map_err(|elapsed| Error::Other(elapsed.to_string()))?
 }
 
 #[derive(Clone)]
@@ -346,6 +348,7 @@ pub struct RemoteContext {
     pub remote_req: RemoteAnalysisRequest,
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub analyze_cache: moka::future::Cache<String, Result<Vec<u8>>>,
+    pub client: hyper::Client<hyper::client::HttpConnector>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -379,17 +382,15 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
         info!("handle analyze request, is remote {}", is_remote);
         let ret = if is_remote {
             let remote_ctx = self.remote_ctx.as_ref().unwrap();
-            let remote_url = remote_ctx.remote_url.clone();
-            let remote_req = remote_ctx.remote_req.clone();
+            let ctx = remote_ctx.clone();
             let analyze_cache = remote_ctx.analyze_cache.clone();
             let key = remote_ctx.remote_req.key.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             remote_ctx.runtime.spawn(async move {
                 let result = analyze_cache
-                    .get_with(
-                        key,
-                        async move { remote_analyze(remote_url, remote_req).await },
-                    )
+                    .get_with(key, async move {
+                        remote_analyze(ctx, start_time.add(Duration::from_secs(300))).await
+                    })
                     .await;
                 tx.send(result).unwrap();
             });

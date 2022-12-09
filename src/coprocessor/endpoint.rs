@@ -137,6 +137,7 @@ impl<E: Engine> Endpoint<E> {
                 remote_url,
                 runtime,
                 analyze_cache: moka::future::Cache::new(analyze_cache_capacity),
+                client: hyper::Client::new(),
             }
         };
         self.remote_ctx = Some(remote_ctx);

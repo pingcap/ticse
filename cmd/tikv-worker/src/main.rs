@@ -213,7 +213,7 @@ fn init_logger<W: 'static + io::Write + Send>(writer: W) {
     slog_global::set_global(logger);
 }
 
-pub async fn handle_remote_analysis(
+async fn handle_remote_analysis(
     dfs: Arc<dyn dfs::DFS>,
     req: hyper::Request<hyper::Body>,
     runtime: Arc<tokio::runtime::Runtime>,

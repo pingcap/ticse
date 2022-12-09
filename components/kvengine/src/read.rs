@@ -377,7 +377,10 @@ impl SnapAccessCore {
         snap.set_start(self.get_start_key().to_vec());
         snap.set_end(self.get_end_key().to_vec());
         snap.set_properties(properties);
+        let mut count = 0;
+        let mut overlapped_count = 0;
         for v in &self.data.l0_tbls {
+            count += 1;
             let mut overlap = false;
             for (start, end) in ranges {
                 if v.has_data_in_range(start.as_ref(), end.as_ref()) {
@@ -388,6 +391,7 @@ impl SnapAccessCore {
             if !overlap {
                 continue;
             }
+            overlapped_count += 1;
             let mut l0 = pb::L0Create::new();
             l0.set_id(v.id());
             l0.set_smallest(v.smallest().to_vec());
@@ -396,6 +400,7 @@ impl SnapAccessCore {
         }
         self.data.for_each_level(|cf, lh| {
             for v in lh.tables.iter() {
+                count += 1;
                 let mut overlap = false;
                 for (start, end) in ranges {
                     if v.has_overlap(start.as_ref(), end.as_ref(), false) {
@@ -406,6 +411,7 @@ impl SnapAccessCore {
                 if !overlap {
                     continue;
                 }
+                overlapped_count += 1;
                 let mut tbl = pb::TableCreate::new();
                 tbl.set_id(v.id());
                 tbl.set_cf(cf as i32);
@@ -416,6 +422,12 @@ impl SnapAccessCore {
             }
             false
         });
+        info!(
+            "convert snap access to change set for {}, total files {}, overlapped files {}",
+            self.get_tag(),
+            count,
+            overlapped_count,
+        );
         cs.set_snapshot(snap);
         cs
     }
