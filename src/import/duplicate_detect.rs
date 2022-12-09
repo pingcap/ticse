@@ -43,7 +43,7 @@ impl<S: Snapshot> DuplicateDetector<S> {
             "start_key" => log_wrappers::Value::key(snap.get_start_key()),
             "end_key" => log_wrappers::Value::key(snap.get_end_key()),
             "request_start" => log_wrappers::Value::key(&start_key),
-            "request_end" => end_key.as_ref().map(|k|log_wrappers::Value::key(k)),
+            "request_end" => end_key.as_ref().map(|k| log_wrappers::Value::key(k)),
             "valid" => iter.valid(),
         );
 
