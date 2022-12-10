@@ -32,8 +32,8 @@ use crate::dfs::{Options, DFS};
 const MAX_RETRY_COUNT: u32 = 7;
 const RETRY_SLEEP_MS: u64 = 500;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
-const DISPATCH_TIMEOUT: Duration = Duration::from_secs(20);
-const READ_BODY_TIMEOUT: Duration = Duration::from_secs(20);
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
+const READ_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct S3FS {
@@ -174,6 +174,10 @@ impl S3FSCore {
     fn file_key(&self, file_id: u64) -> String {
         let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
         format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
+    }
+
+    pub fn get_prefix(&self) -> String {
+        self.prefix.clone()
     }
 
     // parse the sst file's suffix with format {idx}/{file_id}.sst

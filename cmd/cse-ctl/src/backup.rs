@@ -13,7 +13,7 @@ use pd_client::PdClient;
 use protobuf::Message;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use security::SecurityConfig;
-use slog_global::{error, info};
+use slog_global::{error, info, warn};
 
 use crate::common::{create_pd_client, send_request_to_store};
 const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
@@ -41,27 +41,47 @@ pub(crate) fn execute_backup(args: BackupArgs) {
     }
     let data = result.unwrap();
     let config: BackupConfig = toml::from_slice(&data).unwrap();
+    if args.incremental {
+        execute_incremental_backup(config, args.name, Duration::from_secs(args.interval))
+    } else {
+        execute_full_backup(config, args.name)
+    }
+}
+
+fn execute_incremental_backup(config: BackupConfig, name: String, interval: Duration) {
     let mut cluster_backup_meta = ClusterBackupMeta::new();
     loop {
-        match backup_cluster(
-            config.clone(),
-            args.incremental,
-            args.name.clone(),
-            cluster_backup_meta,
-        ) {
+        match backup_cluster(config.clone(), true, name.clone(), cluster_backup_meta) {
             Ok(meta) => {
-                // Only execute incremental backup in loop.
-                if !args.incremental {
-                    return;
-                }
                 cluster_backup_meta = meta;
             }
             Err(e) => {
-                error!("Backup fail {}", e);
-                return;
+                warn!(
+                    "Incremental backup fails, restart full backup, err: {:?}",
+                    e
+                );
+                // If incremental backup fails, restart full backup automatically.
+                match backup_cluster(
+                    config.clone(),
+                    false,
+                    name.clone(),
+                    ClusterBackupMeta::new(),
+                ) {
+                    Ok(meta) => cluster_backup_meta = meta,
+                    Err(e) => {
+                        error!("Full backup still fail {:?}", e);
+                        return;
+                    }
+                }
             }
         }
-        std::thread::sleep(Duration::from_secs(args.interval))
+        std::thread::sleep(interval)
+    }
+}
+
+fn execute_full_backup(config: BackupConfig, name: String) {
+    if let Err(e) = backup_cluster(config, false, name, ClusterBackupMeta::new()) {
+        error!("Full backup fail, {:?}", e)
     }
 }
 
@@ -91,6 +111,7 @@ fn backup_cluster(
         dfs_conf.s3_region,
         dfs_conf.s3_bucket,
     );
+    // If input backup meta is invalid, get latest from s3.
     if incremental && cluster_backup_meta.cluster_id != cluster_id {
         match runtime.block_on(get_latest_backup_meta(&s3fs, cluster_id)) {
             Ok(meta) => cluster_backup_meta = meta,
@@ -224,10 +245,17 @@ fn get_backup_config(
 async fn get_all_backup_files(s3fs: &S3FS) -> dfs::Result<Vec<String>> {
     let mut files = vec![];
     let mut start_key = "backup";
+    let prefix = format!("{}/{}", s3fs.get_prefix(), start_key);
     loop {
         match s3fs.list(start_key).await {
-            Ok((mut backup_files, more)) => {
-                files.append(&mut backup_files);
+            Ok((backup_files, mut more)) => {
+                for file in backup_files {
+                    if !file.starts_with(&prefix) {
+                        more = false;
+                        break;
+                    }
+                    files.push(file);
+                }
                 if !more {
                     break;
                 }
