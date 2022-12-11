@@ -483,28 +483,7 @@ impl PdRunner {
             .region_keys_read
             .observe(region_stat.read_keys as f64);
 
-        // If the api-version of region range is api v2,
-        // it will collect region store size by keyspace id label.
-        let startkey = region.start_key.clone();
-        let endkey = region.end_key.clone();
-
-        let start_key_mode = ApiV2::parse_key_mode(startkey.as_slice());
-        let end_key_mode = ApiV2::parse_key_mode(endkey.as_slice());
-
-        if (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
-            && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
-        {
-            let keyspace_id_string = ApiV2::get_keyspace_id_str(startkey.as_slice());
-            let keyspace_id_str = keyspace_id_string.as_str();
-
-            let region_id = region.get_id();
-            let region_id_string = region_id.to_string();
-            let region_id_str = region_id_string.as_str();
-
-            STORE_SIZE_GAUGE_VEC
-                .with_label_values(&["used", region_id_str, keyspace_id_str])
-                .set(region_stat.approximate_kv_size as i64);
-        }
+        PdRunner::set_storage_size_metric(&region, region_stat.approximate_kv_size, false);
 
         STORE_ENGINE_FLOW_VEC
             .with_label_values(&["kv", "bytes_read"])
@@ -539,6 +518,50 @@ impl PdRunner {
             }
         };
         self.remote.spawn(f);
+    }
+
+    pub fn set_storage_size_metric(region: &metapb::Region, kv_size :u64, is_remove :bool){
+        // If the api-version of region range is api v2,
+        // it will collect region store size by keyspace id label.
+        let startkey = region.start_key.clone();
+        let endkey = region.end_key.clone();
+
+        let start_key_mode = ApiV2::parse_key_mode(startkey.as_slice());
+        let end_key_mode = ApiV2::parse_key_mode(endkey.as_slice());
+
+        if (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
+            && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
+        {
+            let keyspace_id_string = ApiV2::get_keyspace_id_str(startkey.as_slice());
+            let keyspace_id_str = keyspace_id_string.as_str();
+
+            let region_id = region.get_id();
+            let region_id_string = region_id.to_string();
+            let region_id_str = region_id_string.as_str();
+            debug!(
+                        "update STORE_SIZE_GAUGE_VEC";
+                        "region_id_str" => region_id_str,
+                        "keyspace_id_str" => keyspace_id_str,
+                        "kv_size"=>kv_size,
+                    );
+            if is_remove {
+                if let Err(err) = STORE_SIZE_GAUGE_VEC.remove_label_values(&["used", region_id_str, keyspace_id_str]) {
+                    warn!("remove label values error.";
+                            "metrics name" => "tikv_store_size_bytes",
+                            "region_id_str" => region_id_str,
+                            "keyspace_id_str" => keyspace_id_str,
+                            "error" => ?err
+                    )
+                }
+            }else{
+                STORE_SIZE_GAUGE_VEC
+                    .with_label_values(&["used", region_id_str, keyspace_id_str])
+                    .set(kv_size as i64);
+            }
+
+
+
+        }
     }
 
     fn handle_store_heartbeat(
