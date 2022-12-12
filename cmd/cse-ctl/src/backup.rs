@@ -17,6 +17,8 @@ use slog_global::{error, info, warn};
 
 use crate::common::{create_pd_client, send_request_to_store};
 const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
+const BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
+
 #[derive(Args)]
 pub struct BackupArgs {
     /// The path of the config file.
@@ -31,6 +33,18 @@ pub struct BackupArgs {
     /// Incremental backup interval, in seconds.
     #[clap(long, default_value_t = INCREMENTAL_BACKUP_INTERVAL)]
     pub interval: u64,
+}
+
+fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
+    let folder = format!(
+        "backup_{}",
+        chrono::Local::now().format(BACKUP_FOLDER_FORMAT)
+    );
+    if name.is_empty() {
+        format!("{}/{}/{}.meta", prefix, folder, backup_ts)
+    } else {
+        format!("{}/{}/{}_{}", prefix, folder, backup_ts, name)
+    }
 }
 
 pub(crate) fn execute_backup(args: BackupArgs) {
@@ -187,11 +201,7 @@ fn backup_cluster(
         cluster_backup_meta.safe_ts,
         cluster_backup_meta.get_stores().len(),
     );
-    let backup_key = if name.is_empty() {
-        format!("{}/backup/{}.meta", config.dfs.prefix, backup_ts)
-    } else {
-        format!("{}/backup/{}", config.dfs.prefix, &name)
-    };
+    let backup_key = backup_file_name(config.dfs.prefix, name, backup_ts);
     let backup_data = Bytes::from(cluster_backup_meta.write_to_bytes().unwrap());
     runtime
         .block_on(s3fs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
@@ -244,10 +254,13 @@ fn get_backup_config(
 
 async fn get_all_backup_files(s3fs: &S3FS) -> dfs::Result<Vec<String>> {
     let mut files = vec![];
-    let mut start_key = "backup";
+    let mut start_key = format!(
+        "backup_{}",
+        chrono::Local::now().format(BACKUP_FOLDER_FORMAT)
+    );
     let prefix = format!("{}/{}", s3fs.get_prefix(), start_key);
     loop {
-        match s3fs.list(start_key).await {
+        match s3fs.list(&start_key).await {
             Ok((backup_files, mut more)) => {
                 for file in backup_files {
                     if !file.starts_with(&prefix) {
@@ -259,7 +272,7 @@ async fn get_all_backup_files(s3fs: &S3FS) -> dfs::Result<Vec<String>> {
                 if !more {
                     break;
                 }
-                start_key = &files.last().unwrap();
+                start_key = files.last().unwrap().clone();
             }
             Err(e) => {
                 return Err(e);
