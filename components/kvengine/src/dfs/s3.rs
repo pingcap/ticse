@@ -382,8 +382,8 @@ impl S3FSCore {
                 }
             }
             let err = result.unwrap_err();
-            if let RusotoError::Service(GetObjectError::NoSuchKey(key)) = &err {
-                error!("file {} not exist, S3 key {}", &file_name, key);
+            if let RusotoError::Service(GetObjectError::NoSuchKey(err_msg)) = &err {
+                error!("file {} not exist, err msg {}", &file_name, err_msg);
                 return Err(err.into());
             }
             if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
