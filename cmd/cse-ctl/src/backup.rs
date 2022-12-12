@@ -25,7 +25,7 @@ pub struct BackupArgs {
     #[clap(long)]
     pub config: PathBuf,
     /// The name of the backup file, if empty, a system generated name will be used.
-    #[clap(long)]
+    #[clap(long, default_value_t = String::new())]
     pub name: String,
     /// Incremental backup or full backup.
     #[clap(long)]
@@ -36,14 +36,14 @@ pub struct BackupArgs {
 }
 
 fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
-    let folder = format!(
-        "backup_{}",
-        chrono::Local::now().format(BACKUP_FOLDER_FORMAT)
-    );
     if name.is_empty() {
+        let folder = format!(
+            "backup/{}",
+            chrono::Local::now().format(BACKUP_FOLDER_FORMAT)
+        );
         format!("{}/{}/{}.meta", prefix, folder, backup_ts)
     } else {
-        format!("{}/{}/{}_{}", prefix, folder, backup_ts, name)
+        format!("{}/backup/{}", prefix, name)
     }
 }
 
@@ -63,6 +63,10 @@ pub(crate) fn execute_backup(args: BackupArgs) {
 }
 
 fn execute_incremental_backup(config: BackupConfig, name: String, interval: Duration) {
+    if !name.is_empty() {
+        error!("Don't support non-empty name for incremental backup.");
+        return;
+    }
     let mut cluster_backup_meta = ClusterBackupMeta::new();
     loop {
         match backup_cluster(config.clone(), true, name.clone(), cluster_backup_meta) {
@@ -255,7 +259,7 @@ fn get_backup_config(
 async fn get_all_backup_files(s3fs: &S3FS) -> dfs::Result<Vec<String>> {
     let mut files = vec![];
     let mut start_key = format!(
-        "backup_{}",
+        "backup/{}",
         chrono::Local::now().format(BACKUP_FOLDER_FORMAT)
     );
     let prefix = format!("{}/{}", s3fs.get_prefix(), start_key);
