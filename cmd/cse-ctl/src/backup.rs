@@ -75,7 +75,7 @@ fn execute_incremental_backup(config: BackupConfig, name: String, interval: Dura
             }
             Err(e) => {
                 warn!(
-                    "Incremental backup fails, restart full backup, err: {:?}",
+                    "Incremental backup fails, fallback to full backup, err: {:?}",
                     e
                 );
                 // If incremental backup fails, restart full backup automatically.
@@ -137,43 +137,23 @@ fn backup_cluster(
                 return Err(format!("Fail to get full backup meta: {:?}", e));
             }
         }
-        if !check_incremental_backup(&cluster_backup_meta, &stores) {
-            return Err(
-                "Cannot execute incremental backup, please backup full firstly".to_string(),
-            );
-        }
+        check_backup_meta_consistency(&cluster_backup_meta, &stores)?;
     }
     cluster_backup_meta.set_backup_ts(backup_ts);
     cluster_backup_meta.set_cluster_id(cluster_id);
     let num_stores = stores.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(num_stores);
     for store in stores {
-        let tx = tx.clone();
-        let uri =
-            Uri::from_str(&format!("http://{}/rfengine/backup", &store.status_address)).unwrap();
         let config = get_backup_config(&cluster_backup_meta, cluster_id, store.id, incremental);
-        info!("Start backup with config {:?}", config);
-        let json_string = serde_json::to_string(&config).unwrap();
-        let req = Request::post(uri).body(Body::from(json_string)).unwrap();
-        runtime.spawn(request_backup_store(req, store, tx));
+        runtime.spawn(backup_store(config, store, tx.clone()));
     }
     let mut errs = vec![];
     for _ in 0..num_stores {
         match rx.recv().unwrap() {
             Ok(store_backup_meta) => {
-                if !incremental {
-                    cluster_backup_meta.mut_stores().push(store_backup_meta);
-                } else {
-                    // For incremental backup, only WAL is backed up.
-                    // Append new WAL chunks to original StoreBackupMeta.
-                    if append_store_wal_chunk(&mut cluster_backup_meta, &store_backup_meta)
-                        .is_none()
-                    {
-                        errs.push(format!(
-                            "cannot find store {} to update",
-                            store_backup_meta.store_id
-                        ));
-                    }
+                if let Err(e) = merge_store_backup_meta(&mut cluster_backup_meta, store_backup_meta)
+                {
+                    errs.push(e);
                 }
             }
             Err(err) => {
@@ -197,6 +177,8 @@ fn backup_cluster(
     }
     cluster_backup_meta.set_alloc_id(alloc_id);
     cluster_backup_meta.set_safe_ts(safe_ts);
+    let stores = pd_client.get_all_stores(true).unwrap();
+    check_backup_meta_consistency(&cluster_backup_meta, &stores)?;
     info!(
         "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}",
         cluster_backup_meta.cluster_id,
@@ -214,20 +196,82 @@ fn backup_cluster(
     Ok(cluster_backup_meta)
 }
 
-fn append_store_wal_chunk(
-    cluster_backup_meta: &mut ClusterBackupMeta,
-    store_backup_meta: &StoreBackupMeta,
-) -> Option<u64> {
-    let store = cluster_backup_meta
-        .mut_stores()
-        .iter_mut()
-        .find(|s| s.store_id == store_backup_meta.store_id);
-    store.map(|s| {
-        for chunk in &store_backup_meta.wal_chunks {
-            s.mut_wal_chunks().push(chunk.clone());
+async fn backup_store(
+    mut config: rfengine::BackupConfig,
+    store: Store,
+    tx: SyncSender<Result<StoreBackupMeta, String>>,
+) {
+    let store_address = &store.status_address;
+    loop {
+        let uri = Uri::from_str(&format!("http://{}/rfengine/backup", store_address)).unwrap();
+        info!("Start backup with config {:?}", config);
+        let json_string = serde_json::to_string(&config).unwrap();
+        let req = Request::post(uri).body(Body::from(json_string)).unwrap();
+        match send_request_to_store(req, store.clone()).await {
+            Ok(resp) => {
+                let mut store_backup_meta = StoreBackupMeta::default();
+                store_backup_meta.merge_from_bytes(&resp).unwrap();
+                return tx.send(Ok(store_backup_meta)).unwrap();
+            }
+            Err(e) => {
+                if config.incremental {
+                    // if incremental backup fails, start full backup
+                    warn!(
+                        "Incremental backup of store {} fails {}, restart full backup",
+                        config.store_id, e
+                    );
+                    config.incremental = false;
+                    config.wal_epoch = 0;
+                    config.start_offset = 0;
+                    continue;
+                } else {
+                    return tx.send(Err(e)).unwrap();
+                }
+            }
         }
-        s.store_id
-    })
+    }
+}
+
+fn merge_store_backup_meta(
+    cluster_backup_meta: &mut ClusterBackupMeta,
+    store_backup_meta: StoreBackupMeta,
+) -> Result<(), String> {
+    // only full backup has manifest
+    if store_backup_meta.has_manifest() {
+        // remove the old one and add the new one.
+        if let Some(index) = cluster_backup_meta
+            .stores
+            .iter()
+            .position(|s| s.store_id == store_backup_meta.store_id)
+        {
+            cluster_backup_meta.stores.remove(index);
+        }
+        cluster_backup_meta.mut_stores().push(store_backup_meta);
+        Ok(())
+    } else {
+        // For incremental backup, only WAL is backed up.
+        // Append new WAL chunks to original StoreBackupMeta.
+        let store = cluster_backup_meta
+            .mut_stores()
+            .iter_mut()
+            .find(|s| s.store_id == store_backup_meta.store_id);
+        if store
+            .map(|s| {
+                for chunk in &store_backup_meta.wal_chunks {
+                    s.mut_wal_chunks().push(chunk.clone());
+                }
+                s.store_id
+            })
+            .is_none()
+        {
+            Err(format!(
+                "cannot find store {} to update",
+                store_backup_meta.store_id
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 fn get_backup_config(
@@ -319,36 +363,34 @@ async fn get_latest_backup_meta(s3fs: &S3FS, cluster_id: u64) -> dfs::Result<Clu
     }
 }
 
-fn check_incremental_backup(backup_meta: &ClusterBackupMeta, stores: &Vec<Store>) -> bool {
-    if backup_meta.stores.len() != stores.len() {
-        error!(
-            "Current store count {} is different with last backup {}",
+fn check_backup_meta_consistency(
+    backup_meta: &ClusterBackupMeta,
+    stores: &Vec<Store>,
+) -> Result<(), String> {
+    if stores.len() != backup_meta.stores.len() {
+        return Err(format!(
+            "Stores' count changed during backup, cur: {}, backed up: {}",
             stores.len(),
             backup_meta.stores.len()
-        );
-        return false;
+        ));
     }
-    for store in &backup_meta.stores {
-        if !stores.iter().any(|s| s.get_id() == store.get_store_id()) {
-            error!("Stores have changed after last backup, cannot start incremental backup");
-            return false;
-        }
-    }
-    true
-}
-
-pub(crate) async fn request_backup_store(
-    req: Request<Body>,
-    store: Store,
-    tx: SyncSender<Result<StoreBackupMeta, String>>,
-) {
-    match send_request_to_store(req, store).await {
-        Ok(resp) => {
-            let mut store_backup_meta = StoreBackupMeta::default();
-            store_backup_meta.merge_from_bytes(&resp).unwrap();
-            tx.send(Ok(store_backup_meta)).unwrap()
-        }
-        Err(e) => tx.send(Err(e)).unwrap(),
+    let remain_stores: Vec<u64> = stores
+        .iter()
+        .filter(|s| {
+            !backup_meta
+                .stores
+                .iter()
+                .any(|s_meta| s_meta.store_id == s.id)
+        })
+        .map(|s| s.id)
+        .collect();
+    if remain_stores.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Check backup meta fails, have no meta for store: {:?}",
+            remain_stores
+        ))
     }
 }
 
@@ -365,17 +407,18 @@ pub struct BackupConfig {
 #[cfg(test)]
 mod tests {
     use kvproto::metapb::Store;
-    use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, WalChunk};
+    use rfenginepb::{ChangeSet, ClusterBackupMeta, StoreBackupMeta, WalChunk};
 
-    use super::{append_store_wal_chunk, check_incremental_backup};
+    use super::{check_backup_meta_consistency, merge_store_backup_meta};
 
     #[test]
-    fn test_append_store_wal_chunk() {
+    fn test_merge_store_backup_meta() {
         let mut cluster_meta = ClusterBackupMeta::new();
         let mut store_meta = StoreBackupMeta::new();
         let store_id = 1;
         let wal_chunk_cnt = 3;
         store_meta.set_store_id(store_id);
+        store_meta.set_manifest(ChangeSet::default());
         for i in 0..wal_chunk_cnt {
             store_meta.mut_wal_chunks().push(WalChunk {
                 epoch: 1,
@@ -384,28 +427,58 @@ mod tests {
                 ..Default::default()
             });
         }
-        // cluster_meta is empty, store is not found
-        assert_eq!(None, append_store_wal_chunk(&mut cluster_meta, &store_meta));
-        cluster_meta.mut_stores().push(StoreBackupMeta {
-            store_id,
-            ..Default::default()
-        });
-        cluster_meta.mut_stores().push(StoreBackupMeta {
-            store_id: store_id + 1,
-            ..Default::default()
-        });
+        // cluster_meta is empty, store meta has manifest, it is added.
         assert_eq!(
-            Some(store_id),
-            append_store_wal_chunk(&mut cluster_meta, &store_meta)
+            Ok(()),
+            merge_store_backup_meta(&mut cluster_meta, store_meta.clone())
         );
-        let store = cluster_meta
-            .stores
-            .iter()
-            .find(|s| s.store_id == store_id)
-            .unwrap();
-        assert_eq!(store.wal_chunks.len(), wal_chunk_cnt as usize);
+        assert_eq!(cluster_meta.stores.len(), 1);
+        assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
+
+        // Add a new store meta
+        store_meta.set_store_id(store_id + 1);
+        assert_eq!(
+            Ok(()),
+            merge_store_backup_meta(&mut cluster_meta, store_meta.clone())
+        );
+        assert_eq!(cluster_meta.stores.len(), 2);
+        assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
+
+        store_meta.set_store_id(store_id);
+        for chunk in store_meta.mut_wal_chunks().iter_mut() {
+            chunk.epoch = 2;
+        }
+        // replace the old one.
+        assert_eq!(
+            Ok(()),
+            merge_store_backup_meta(&mut cluster_meta, store_meta.clone())
+        );
+        assert_eq!(cluster_meta.stores.len(), 2);
+        assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
+
+        // incremental backup, append wal chunks.
+        store_meta.set_store_id(store_id);
+        store_meta.clear_manifest();
+        let mut store_meta = StoreBackupMeta::new();
+        store_meta.set_store_id(store_id);
+        for i in 0..wal_chunk_cnt {
+            store_meta.mut_wal_chunks().push(WalChunk {
+                epoch: 2,
+                start_off: (i + wal_chunk_cnt) * 10,
+                end_off: (i + wal_chunk_cnt) * 20,
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            Ok(()),
+            merge_store_backup_meta(&mut cluster_meta, store_meta.clone())
+        );
+        assert_eq!(cluster_meta.stores.len(), 2);
+        let last_meta = cluster_meta.stores.last().unwrap();
+        assert_eq!(last_meta.wal_chunks.len(), 2 * wal_chunk_cnt as usize);
         let mut i = 0;
-        for chunk in store.wal_chunks.iter() {
+        for chunk in last_meta.wal_chunks.iter() {
+            assert_eq!(chunk.epoch, 2);
             assert_eq!(chunk.start_off, i * 10);
             assert_eq!(chunk.end_off, i * 20);
             i += 1;
@@ -413,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn test_check_incremental_backup() {
+    fn test_check_backup_meta_consistency() {
         let mut meta = ClusterBackupMeta::new();
         let mut stores = vec![];
         for i in 0..3 {
@@ -422,7 +495,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert!(!check_incremental_backup(&meta, &stores));
+        assert!(check_backup_meta_consistency(&meta, &stores).is_err());
 
         for i in 0..3 {
             meta.mut_stores().push(StoreBackupMeta {
@@ -430,7 +503,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert!(!check_incremental_backup(&meta, &stores));
+        assert!(check_backup_meta_consistency(&meta, &stores).is_err());
 
         meta.clear_stores();
         for i in 0..3 {
@@ -439,6 +512,6 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert!(check_incremental_backup(&meta, &stores));
+        assert!(check_backup_meta_consistency(&meta, &stores).is_ok());
     }
 }
