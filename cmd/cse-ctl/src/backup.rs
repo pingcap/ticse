@@ -483,6 +483,10 @@ mod tests {
             assert_eq!(chunk.end_off, i * 20);
             i += 1;
         }
+
+        // incremental backup, but store id not found in ClusterBackupMeta
+        store_meta.set_store_id(store_id + 2);
+        assert!(merge_store_backup_meta(&mut cluster_meta, store_meta).is_err());
     }
 
     #[test]
