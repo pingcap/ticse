@@ -1192,7 +1192,7 @@ impl Peer {
                     self.leader_lease.expire();
                     PdRunner::set_storage_size_metric(self.region(), None)
                 }
-                _ => {PdRunner::set_storage_size_metric(self.region(), None)}
+                _ => {}
             }
             // TODO: it may possible that only the `leader_id` change and the role
             // didn't change
