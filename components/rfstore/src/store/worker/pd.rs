@@ -1417,7 +1417,7 @@ fn get_read_query_num(stat: &pdpb::QueryStats) -> u64 {
 
 #[cfg(test)]
 pub mod tests {
-    use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
+    use api_version::api_v2::TXN_KEY_PREFIX;
     use byteorder::{BigEndian, ByteOrder};
     use kvproto::metapb::Region;
 
