@@ -1417,7 +1417,7 @@ fn get_read_query_num(stat: &pdpb::QueryStats) -> u64 {
 pub mod tests {
     use byteorder::{BigEndian, ByteOrder};
     use kvproto::metapb::Region;
-    use api_version::api_v2::{DEFAULT_KEY_SPACE_ID, DEFAULT_KEY_SPACE_ID_END, TXN_KEY_PREFIX};
+    use api_version::api_v2::TXN_KEY_PREFIX;
     use api_version::ApiV2;
     use crate::store::PdRunner;
 
@@ -1455,9 +1455,5 @@ pub mod tests {
         keyspace_id_buf[3]=keyspace_id_buf[3]+1;
         return keyspace_id_buf
     }
-
-
-
-
 
 }
