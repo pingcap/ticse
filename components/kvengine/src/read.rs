@@ -63,8 +63,8 @@ impl SnapAccess {
         Self { core }
     }
 
-    pub fn from_change_set(dfs: Arc<dyn dfs::DFS>, change_set: pb::ChangeSet) -> Self {
-        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set));
+    pub async fn from_change_set(dfs: Arc<dyn dfs::DFS>, change_set: pb::ChangeSet) -> Self {
+        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set).await);
         Self { core }
     }
 }
@@ -110,7 +110,7 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn from_change_set(dfs: Arc<dyn dfs::DFS>, change_set: pb::ChangeSet) -> Self {
+    pub async fn from_change_set(dfs: Arc<dyn dfs::DFS>, change_set: pb::ChangeSet) -> Self {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
         if cs.has_snapshot() {
@@ -122,7 +122,7 @@ impl SnapAccessCore {
                 ids.insert(ln.id, ln.level);
             }
         }
-        let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
+        let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(ids.len());
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::new(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
@@ -131,13 +131,13 @@ impl SnapAccessCore {
             let tx = result_tx.clone();
             runtime.spawn(async move {
                 let res = fs.read_file(id, opts).await;
-                tx.send(res.map(|data| (id, level, data))).unwrap();
+                tx.send(res.map(|data| (id, level, data))).await.unwrap();
             });
             msg_count += 1;
         }
         let mut errors = vec![];
         for _ in 0..msg_count {
-            match result_rx.recv().unwrap() {
+            match result_rx.recv().await.unwrap() {
                 Ok((id, level, data)) => {
                     let file = InMemFile::new(id, data);
                     if level == 0 {

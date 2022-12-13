@@ -7,6 +7,7 @@ use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
 use futures::{channel::mpsc, prelude::*};
+use futures_executor::block_on;
 use kvproto::{coprocessor as coppb, errorpb, kvrpcpb};
 use protobuf::{CodedInputStream, Message};
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
@@ -38,6 +39,7 @@ use crate::{
 /// Requests that need time of less than `LIGHT_TASK_THRESHOLD` is considered as light ones,
 /// which means they don't need a permit from the semaphore before execution.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
+const ANALYZE_CACHE_CAPACITY: u64 = 64;
 
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
@@ -112,12 +114,9 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
-    pub fn set_remote_url(&mut self, remote_url: String, mut analyze_cache_capacity: u64) {
+    pub fn set_remote_url(&mut self, remote_url: String) {
         if remote_url.is_empty() {
             return;
-        }
-        if analyze_cache_capacity < 64 {
-            analyze_cache_capacity = 64
         }
         let remote_ctx = if let Some(v) = self.remote_ctx.as_ref() {
             let mut ctx = v.clone();
@@ -136,7 +135,7 @@ impl<E: Engine> Endpoint<E> {
                 remote_req: RemoteAnalysisRequest::default(),
                 remote_url,
                 runtime,
-                analyze_cache: moka::future::Cache::new(analyze_cache_capacity),
+                analyze_cache: moka::future::Cache::new(ANALYZE_CACHE_CAPACITY),
                 client: hyper::Client::new(),
             }
         };
@@ -688,31 +687,23 @@ impl<E: Engine> Endpoint<E> {
     }
 }
 
-pub fn parse_request_and_remote_analyze<S: Snapshot>(
+pub fn parse_request_and_remote_analyze<S: 'static + Snapshot>(
     remote_req: RemoteAnalysisRequest,
     snap: S,
-    runtime: Arc<tokio::runtime::Runtime>,
-) -> Result<Vec<u8>>
-where
-    S: Send + 'static,
-{
+) -> Result<Vec<u8>> {
     let mut req = coppb::Request::default();
     req.merge_from_bytes(&remote_req.req_bytes).unwrap();
     let api_version = req.get_context().get_api_version();
     dispatch_api_version!(api_version, {
-        parse_request_and_remote_analyze_impl::<S, API>(req, remote_req, snap, runtime)
+        parse_request_and_remote_analyze_impl::<S, API>(req, remote_req, snap)
     })
 }
 
-fn parse_request_and_remote_analyze_impl<S: Snapshot, F: KvFormat>(
+fn parse_request_and_remote_analyze_impl<S: 'static + Snapshot, F: KvFormat>(
     mut req: coppb::Request,
     remote_req: RemoteAnalysisRequest,
     snap: S,
-    runtime: Arc<tokio::runtime::Runtime>,
-) -> Result<Vec<u8>>
-where
-    S: Send + 'static,
-{
+) -> Result<Vec<u8>> {
     let peer: Option<String> = if !remote_req.peer.is_empty() {
         Some(remote_req.peer)
     } else {
@@ -775,12 +766,7 @@ where
                 None,
             )
             .unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            runtime.spawn(async move {
-                let result = handler.local_handle_request().await;
-                tx.send(result).unwrap();
-            });
-            return rx.recv().unwrap();
+            return block_on(handler.local_handle_request());
         }
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     }

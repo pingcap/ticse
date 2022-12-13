@@ -619,10 +619,7 @@ impl TiKVServer {
             resource_tag_factory,
             Arc::new(QuotaLimiter::default()),
         );
-        copr.set_remote_url(
-            self.config.dfs.remote_analyzer_addr.clone(),
-            self.config.dfs.analyze_cache_capacity,
-        );
+        copr.set_remote_url(self.config.dfs.remote_analyzer_addr.clone());
         // Create server
         let server = Server::new(
             node.id(),

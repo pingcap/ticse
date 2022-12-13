@@ -45,6 +45,7 @@ use crate::{
 
 const ANALYZE_VERSION_V1: i32 = 1;
 const ANALYZE_VERSION_V2: i32 = 2;
+const REMOTE_ANALYZE_TIMEOUT: Duration = Duration::from_secs(300);
 
 // `AnalyzeContext` is used to handle `AnalyzeReq`
 pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
@@ -389,7 +390,7 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
             remote_ctx.runtime.spawn(async move {
                 let result = analyze_cache
                     .get_with(key, async move {
-                        remote_analyze(ctx, start_time.add(Duration::from_secs(300))).await
+                        remote_analyze(ctx, start_time.add(REMOTE_ANALYZE_TIMEOUT)).await
                     })
                     .await;
                 tx.send(result).unwrap();
