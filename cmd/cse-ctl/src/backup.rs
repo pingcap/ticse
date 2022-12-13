@@ -174,10 +174,7 @@ fn backup_cluster(
     for _ in 0..num_stores {
         match rx.recv().unwrap() {
             Ok(store_backup_meta) => {
-                if let Err(e) = merge_store_backup_meta(&mut cluster_backup_meta, store_backup_meta)
-                {
-                    errs.push(e);
-                }
+                merge_store_backup_meta(&mut cluster_backup_meta, store_backup_meta);
             }
             Err(err) => {
                 errs.push(err);
@@ -240,7 +237,7 @@ async fn backup_store(
 fn merge_store_backup_meta(
     cluster_backup_meta: &mut ClusterBackupMeta,
     store_backup_meta: StoreBackupMeta,
-) -> Result<()> {
+) {
     // only full backup has manifest
     if store_backup_meta.has_manifest() {
         // remove the old one and add the new one.
@@ -252,29 +249,16 @@ fn merge_store_backup_meta(
             cluster_backup_meta.stores.remove(index);
         }
         cluster_backup_meta.mut_stores().push(store_backup_meta);
-        Ok(())
     } else {
         // For incremental backup, only WAL is backed up.
         // Append new WAL chunks to original StoreBackupMeta.
         let store = cluster_backup_meta
             .mut_stores()
             .iter_mut()
-            .find(|s| s.store_id == store_backup_meta.store_id);
-        if store
-            .map(|s| {
-                for chunk in &store_backup_meta.wal_chunks {
-                    s.mut_wal_chunks().push(chunk.clone());
-                }
-                s.store_id
-            })
-            .is_none()
-        {
-            Err(Error::TopoChanged(format!(
-                "cannot find store {} to update",
-                store_backup_meta.store_id
-            )))
-        } else {
-            Ok(())
+            .find(|s| s.store_id == store_backup_meta.store_id)
+            .unwrap(); // store existence is checked before.
+        for chunk in &store_backup_meta.wal_chunks {
+            store.mut_wal_chunks().push(chunk.clone());
         }
     }
 }
@@ -440,13 +424,13 @@ mod tests {
             });
         }
         // cluster_meta is empty, store meta has manifest, it is added.
-        assert!(merge_store_backup_meta(&mut cluster_meta, store_meta.clone()).is_ok());
+        merge_store_backup_meta(&mut cluster_meta, store_meta.clone());
         assert_eq!(cluster_meta.stores.len(), 1);
         assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
 
         // Add a new store meta
         store_meta.set_store_id(store_id + 1);
-        assert!(merge_store_backup_meta(&mut cluster_meta, store_meta.clone()).is_ok());
+        merge_store_backup_meta(&mut cluster_meta, store_meta.clone());
         assert_eq!(cluster_meta.stores.len(), 2);
         assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
 
@@ -455,7 +439,7 @@ mod tests {
             chunk.epoch = 2;
         }
         // replace the old one.
-        assert!(merge_store_backup_meta(&mut cluster_meta, store_meta.clone()).is_ok());
+        merge_store_backup_meta(&mut cluster_meta, store_meta.clone());
         assert_eq!(cluster_meta.stores.len(), 2);
         assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
 
@@ -472,7 +456,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert!(merge_store_backup_meta(&mut cluster_meta, store_meta.clone()).is_ok());
+        merge_store_backup_meta(&mut cluster_meta, store_meta.clone());
         assert_eq!(cluster_meta.stores.len(), 2);
         let last_meta = cluster_meta.stores.last().unwrap();
         assert_eq!(last_meta.wal_chunks.len(), 2 * wal_chunk_cnt as usize);
@@ -483,10 +467,6 @@ mod tests {
             assert_eq!(chunk.end_off, i * 20);
             i += 1;
         }
-
-        // incremental backup, but store id not found in ClusterBackupMeta
-        store_meta.set_store_id(store_id + 2);
-        assert!(merge_store_backup_meta(&mut cluster_meta, store_meta).is_err());
     }
 
     #[test]
