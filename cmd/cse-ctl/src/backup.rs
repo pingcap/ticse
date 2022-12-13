@@ -25,6 +25,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("Cluster topology error {0}")]
     TopoChanged(String),
+    #[error("Backup meta of cluster {0} is not found")]
+    MetaNotFound(u64),
     #[error("DFS error {0}")]
     DFSError(dfs::Error),
     #[error("Server error {0}")]
@@ -101,10 +103,7 @@ fn execute_incremental_backup(config: BackupConfig, name: String, interval: Dura
             Err(e) => {
                 // For other errors, retry incremental backup later.
                 if need_full_backup(&e) {
-                    warn!(
-                        "Incremental backup fails, fallback to full backup, err: {:?}",
-                        e
-                    );
+                    warn!("Incremental backup fails {:?}, fallback to full backup", e);
                     // If incremental backup fails, restart full backup automatically.
                     match backup_cluster(config.clone(), false, name.clone(), None) {
                         Ok(meta) => cluster_backup_meta = Some(meta),
@@ -113,6 +112,8 @@ fn execute_incremental_backup(config: BackupConfig, name: String, interval: Dura
                             return;
                         }
                     }
+                } else {
+                    warn!("Incremental backup fails {:?}, retry later", e);
                 }
             }
         }
@@ -322,22 +323,19 @@ async fn get_all_backup_files(s3fs: &S3FS) -> dfs::Result<Vec<String>> {
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
 async fn get_latest_backup_meta(s3fs: &S3FS, cluster_id: u64) -> Result<ClusterBackupMeta> {
     let files = get_all_backup_files(s3fs).await?;
-    let mut meta = ClusterBackupMeta::new();
-    let mut last_file = "".to_string();
-    for file_key in files {
-        let object = s3fs.get_object(file_key.clone(), file_key.clone()).await?;
-        let mut temp_meta = ClusterBackupMeta::new();
-        temp_meta.merge_from_bytes(&object).unwrap();
-        if cluster_id == temp_meta.cluster_id && temp_meta.backup_ts > meta.backup_ts {
-            meta = temp_meta;
-            last_file = file_key;
-        }
+    if files.is_empty() {
+        return Err(Error::MetaNotFound(cluster_id));
     }
-    if meta.cluster_id == 0 {
-        return Err(Error::TopoChanged(format!(
-            "No backup meta file of cluster {}",
-            cluster_id
-        )));
+    // Incremental backup file name is generated with `backup_file_name`.
+    // The last should be the latest one in most cases.
+    let last_file = files.last().unwrap();
+    let object = s3fs
+        .get_object(last_file.clone(), last_file.clone())
+        .await?;
+    let mut meta = ClusterBackupMeta::new();
+    meta.merge_from_bytes(&object).unwrap();
+    if meta.cluster_id != cluster_id {
+        return Err(Error::MetaNotFound(cluster_id));
     }
     info!(
         "Get cluster {} latest backup meta {}, store cnt {}",
@@ -380,10 +378,10 @@ fn check_backup_meta_consistency(
 }
 
 fn need_full_backup(err: &Error) -> bool {
-    if let Error::TopoChanged(_) = err {
-        return true;
+    match err {
+        Error::TopoChanged(_) | Error::MetaNotFound(_) => return true,
+        _ => return false,
     }
-    false
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
