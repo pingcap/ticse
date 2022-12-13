@@ -88,7 +88,7 @@ pub(crate) fn execute_backup(args: BackupArgs) {
     if args.incremental {
         execute_incremental_backup(config, args.name, Duration::from_secs(args.interval))
     } else {
-        execute_full_backup(config, args.name)
+        execute_backup_pd_meta(config, args.name)
     }
 }
 
@@ -390,6 +390,32 @@ fn need_full_backup(err: &Error) -> bool {
         Error::TopoChanged(_) | Error::MetaNotFound(_) => return true,
         _ => return false,
     }
+}
+
+async fn backup_pd_meta(config: BackupConfig, cluster_id: u64) {
+    let option = etcd_client::ConnectOptions::new();
+    let mut etcd_client = etcd_client::Client::connect(config.pd.endpoints, Some(option)).await.unwrap();
+    let key_space_meta_path = format!("/pd/{}/keyspaces/meta/", cluster_id);
+    let resp = etcd_client.get(key_space_meta_path, Some(etcd_client::GetOptions::new().with_all_keys())).await.unwrap();
+    info!("get {} etcd kvs, more: {}", resp.count(), resp.more());
+    for kv in resp.kvs() {
+        info!("get etcd kv pair, key: {} value: {}", kv.key_str().unwrap(), kv.value_str().unwrap());
+    }
+}
+
+
+fn execute_backup_pd_meta(config: BackupConfig, name: String) {
+    let pd_client = create_pd_client(&config.security, &config.pd);
+    let cluster_id = pd_client.get_cluster_id().unwrap();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    runtime.block_on(backup_pd_meta(config, cluster_id));
+    info!("Backup pd meta finished.");
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
