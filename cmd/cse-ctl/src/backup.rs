@@ -19,6 +19,26 @@ use crate::common::{create_pd_client, send_request_to_store};
 const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
 const BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
 
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Cluster topology error {0}")]
+    TopoChanged(String),
+    #[error("DFS error {0}")]
+    DFSError(dfs::Error),
+    #[error("Server error {0}")]
+    ServerError(String),
+    #[error("Safe ts {0} is greater than backup ts {1}")]
+    TsError(u64, u64),
+}
+
+impl From<dfs::Error> for Error {
+    fn from(e: dfs::Error) -> Self {
+        Error::DFSError(e)
+    }
+}
+
 #[derive(Args)]
 pub struct BackupArgs {
     /// The path of the config file.
@@ -67,28 +87,31 @@ fn execute_incremental_backup(config: BackupConfig, name: String, interval: Dura
         error!("Don't support non-empty name for incremental backup.");
         return;
     }
-    let mut cluster_backup_meta = ClusterBackupMeta::new();
+    let mut cluster_backup_meta = None;
     loop {
-        match backup_cluster(config.clone(), true, name.clone(), cluster_backup_meta) {
+        match backup_cluster(
+            config.clone(),
+            true,
+            name.clone(),
+            cluster_backup_meta.clone(),
+        ) {
             Ok(meta) => {
-                cluster_backup_meta = meta;
+                cluster_backup_meta = Some(meta);
             }
             Err(e) => {
-                warn!(
-                    "Incremental backup fails, fallback to full backup, err: {:?}",
-                    e
-                );
-                // If incremental backup fails, restart full backup automatically.
-                match backup_cluster(
-                    config.clone(),
-                    false,
-                    name.clone(),
-                    ClusterBackupMeta::new(),
-                ) {
-                    Ok(meta) => cluster_backup_meta = meta,
-                    Err(e) => {
-                        error!("Full backup still fail {:?}", e);
-                        return;
+                // For other errors, retry incremental backup later.
+                if need_full_backup(&e) {
+                    warn!(
+                        "Incremental backup fails, fallback to full backup, err: {:?}",
+                        e
+                    );
+                    // If incremental backup fails, restart full backup automatically.
+                    match backup_cluster(config.clone(), false, name.clone(), None) {
+                        Ok(meta) => cluster_backup_meta = Some(meta),
+                        Err(e) => {
+                            error!("Full backup still fail {:?}", e);
+                            return;
+                        }
                     }
                 }
             }
@@ -98,7 +121,7 @@ fn execute_incremental_backup(config: BackupConfig, name: String, interval: Dura
 }
 
 fn execute_full_backup(config: BackupConfig, name: String) {
-    if let Err(e) = backup_cluster(config, false, name, ClusterBackupMeta::new()) {
+    if let Err(e) = backup_cluster(config, false, name, None) {
         error!("Full backup fail, {:?}", e)
     }
 }
@@ -107,8 +130,8 @@ fn backup_cluster(
     config: BackupConfig,
     incremental: bool,
     name: String,
-    mut cluster_backup_meta: ClusterBackupMeta,
-) -> Result<ClusterBackupMeta, String> {
+    last_backup_meta: Option<ClusterBackupMeta>,
+) -> Result<ClusterBackupMeta> {
     let pd_client = create_pd_client(&config.security, &config.pd);
     let stores = pd_client.get_all_stores(true).unwrap();
     let backup_ts = block_on(pd_client.get_tso()).unwrap().into_inner();
@@ -129,16 +152,16 @@ fn backup_cluster(
         dfs_conf.s3_region,
         dfs_conf.s3_bucket,
     );
-    // If input backup meta is invalid, get latest from s3.
-    if incremental && cluster_backup_meta.cluster_id != cluster_id {
-        match runtime.block_on(get_latest_backup_meta(&s3fs, cluster_id)) {
-            Ok(meta) => cluster_backup_meta = meta,
-            Err(e) => {
-                return Err(format!("Fail to get full backup meta: {:?}", e));
-            }
-        }
-        check_backup_meta_consistency(&cluster_backup_meta, &stores)?;
-    }
+    let mut cluster_backup_meta = if let Some(meta) = last_backup_meta {
+        meta
+    } else if !incremental {
+        ClusterBackupMeta::new()
+    } else {
+        // If no input backup meta, load latest one from s3.
+        let meta = runtime.block_on(get_latest_backup_meta(&s3fs, cluster_id))?;
+        check_backup_meta_consistency(&meta, &stores)?;
+        meta
+    };
     cluster_backup_meta.set_backup_ts(backup_ts);
     cluster_backup_meta.set_cluster_id(cluster_id);
     let num_stores = stores.len();
@@ -164,16 +187,13 @@ fn backup_cluster(
     if errs.len() > 0 {
         error!("backup errors {:?}", errs);
         if errs.len() > config.tolerate_err {
-            return Err(format!("backup errors {:?}", errs));
+            return Err(Error::ServerError(format!("backup errors {:?}", errs)));
         }
     }
     let alloc_id = pd_client.alloc_id().unwrap();
     let safe_ts = runtime.block_on(pd_client.get_gc_safe_point()).unwrap();
     if safe_ts > backup_ts {
-        return Err(format!(
-            "safe ts {} is greater than backup ts {}",
-            safe_ts, backup_ts
-        ));
+        return Err(Error::TsError(safe_ts, backup_ts));
     }
     cluster_backup_meta.set_alloc_id(alloc_id);
     cluster_backup_meta.set_safe_ts(safe_ts);
@@ -197,37 +217,22 @@ fn backup_cluster(
 }
 
 async fn backup_store(
-    mut config: rfengine::BackupConfig,
+    config: rfengine::BackupConfig,
     store: Store,
-    tx: SyncSender<Result<StoreBackupMeta, String>>,
+    tx: SyncSender<Result<StoreBackupMeta>>,
 ) {
-    let store_address = &store.status_address;
-    loop {
-        let uri = Uri::from_str(&format!("http://{}/rfengine/backup", store_address)).unwrap();
-        info!("Start backup with config {:?}", config);
-        let json_string = serde_json::to_string(&config).unwrap();
-        let req = Request::post(uri).body(Body::from(json_string)).unwrap();
-        match send_request_to_store(req, store.clone()).await {
-            Ok(resp) => {
-                let mut store_backup_meta = StoreBackupMeta::default();
-                store_backup_meta.merge_from_bytes(&resp).unwrap();
-                return tx.send(Ok(store_backup_meta)).unwrap();
-            }
-            Err(e) => {
-                if config.incremental {
-                    // if incremental backup fails, start full backup
-                    warn!(
-                        "Incremental backup of store {} fails {}, restart full backup",
-                        config.store_id, e
-                    );
-                    config.incremental = false;
-                    config.wal_epoch = 0;
-                    config.start_offset = 0;
-                    continue;
-                } else {
-                    return tx.send(Err(e)).unwrap();
-                }
-            }
+    let uri = Uri::from_str(&format!("http://{}/rfengine/backup", &store.status_address)).unwrap();
+    info!("Start backup with config {:?}", config);
+    let json_string = serde_json::to_string(&config).unwrap();
+    let req = Request::post(uri).body(Body::from(json_string)).unwrap();
+    match send_request_to_store(req, store.clone()).await {
+        Ok(resp) => {
+            let mut store_backup_meta = StoreBackupMeta::default();
+            store_backup_meta.merge_from_bytes(&resp).unwrap();
+            return tx.send(Ok(store_backup_meta)).unwrap();
+        }
+        Err(e) => {
+            return tx.send(Err(Error::ServerError(e))).unwrap();
         }
     }
 }
@@ -235,7 +240,7 @@ async fn backup_store(
 fn merge_store_backup_meta(
     cluster_backup_meta: &mut ClusterBackupMeta,
     store_backup_meta: StoreBackupMeta,
-) -> Result<(), String> {
+) -> Result<()> {
     // only full backup has manifest
     if store_backup_meta.has_manifest() {
         // remove the old one and add the new one.
@@ -264,10 +269,10 @@ fn merge_store_backup_meta(
             })
             .is_none()
         {
-            Err(format!(
+            Err(Error::TopoChanged(format!(
                 "cannot find store {} to update",
                 store_backup_meta.store_id
-            ))
+            )))
         } else {
             Ok(())
         }
@@ -292,7 +297,7 @@ fn get_backup_config(
             .get_stores()
             .iter()
             .find(|s| s.get_store_id() == store_id)
-            .unwrap(); // store id existence is checked in check_incremental_backup
+            .unwrap(); // store id existence is checked in check_backup_meta_consistency
         let last_wal = store_meta.get_wal_chunks().last().unwrap();
         config.wal_epoch = last_wal.epoch;
         config.start_offset = last_wal.get_end_off();
@@ -331,7 +336,7 @@ async fn get_all_backup_files(s3fs: &S3FS) -> dfs::Result<Vec<String>> {
 }
 
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
-async fn get_latest_backup_meta(s3fs: &S3FS, cluster_id: u64) -> dfs::Result<ClusterBackupMeta> {
+async fn get_latest_backup_meta(s3fs: &S3FS, cluster_id: u64) -> Result<ClusterBackupMeta> {
     match get_all_backup_files(s3fs).await {
         Ok(files) => {
             let mut meta = ClusterBackupMeta::new();
@@ -346,7 +351,7 @@ async fn get_latest_backup_meta(s3fs: &S3FS, cluster_id: u64) -> dfs::Result<Clu
                 }
             }
             if meta.cluster_id == 0 {
-                return Err(dfs::Error::Io(format!(
+                return Err(Error::TopoChanged(format!(
                     "No backup meta file of cluster {}",
                     cluster_id
                 )));
@@ -359,20 +364,20 @@ async fn get_latest_backup_meta(s3fs: &S3FS, cluster_id: u64) -> dfs::Result<Clu
             );
             Ok(meta)
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
 fn check_backup_meta_consistency(
     backup_meta: &ClusterBackupMeta,
     stores: &Vec<Store>,
-) -> Result<(), String> {
+) -> Result<()> {
     if stores.len() != backup_meta.stores.len() {
-        return Err(format!(
+        return Err(Error::TopoChanged(format!(
             "Stores' count changed during backup, cur: {}, backed up: {}",
             stores.len(),
             backup_meta.stores.len()
-        ));
+        )));
     }
     let remain_stores: Vec<u64> = stores
         .iter()
@@ -387,11 +392,18 @@ fn check_backup_meta_consistency(
     if remain_stores.is_empty() {
         Ok(())
     } else {
-        Err(format!(
+        Err(Error::TopoChanged(format!(
             "Check backup meta fails, have no meta for store: {:?}",
             remain_stores
-        ))
+        )))
     }
+}
+
+fn need_full_backup(err: &Error) -> bool {
+    if let Error::TopoChanged(_) = err {
+        return true;
+    }
+    false
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -428,19 +440,13 @@ mod tests {
             });
         }
         // cluster_meta is empty, store meta has manifest, it is added.
-        assert_eq!(
-            Ok(()),
-            merge_store_backup_meta(&mut cluster_meta, store_meta.clone())
-        );
+        assert!(merge_store_backup_meta(&mut cluster_meta, store_meta.clone()).is_ok());
         assert_eq!(cluster_meta.stores.len(), 1);
         assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
 
         // Add a new store meta
         store_meta.set_store_id(store_id + 1);
-        assert_eq!(
-            Ok(()),
-            merge_store_backup_meta(&mut cluster_meta, store_meta.clone())
-        );
+        assert!(merge_store_backup_meta(&mut cluster_meta, store_meta.clone()).is_ok());
         assert_eq!(cluster_meta.stores.len(), 2);
         assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
 
@@ -449,10 +455,7 @@ mod tests {
             chunk.epoch = 2;
         }
         // replace the old one.
-        assert_eq!(
-            Ok(()),
-            merge_store_backup_meta(&mut cluster_meta, store_meta.clone())
-        );
+        assert!(merge_store_backup_meta(&mut cluster_meta, store_meta.clone()).is_ok());
         assert_eq!(cluster_meta.stores.len(), 2);
         assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
 
@@ -469,10 +472,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert_eq!(
-            Ok(()),
-            merge_store_backup_meta(&mut cluster_meta, store_meta.clone())
-        );
+        assert!(merge_store_backup_meta(&mut cluster_meta, store_meta.clone()).is_ok());
         assert_eq!(cluster_meta.stores.len(), 2);
         let last_meta = cluster_meta.stores.last().unwrap();
         assert_eq!(last_meta.wal_chunks.len(), 2 * wal_chunk_cnt as usize);

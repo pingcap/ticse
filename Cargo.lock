@@ -1409,6 +1409,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "thiserror",
  "tikv_util",
  "tokio",
  "toml",
