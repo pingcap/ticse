@@ -321,35 +321,31 @@ async fn get_all_backup_files(s3fs: &S3FS) -> dfs::Result<Vec<String>> {
 
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
 async fn get_latest_backup_meta(s3fs: &S3FS, cluster_id: u64) -> Result<ClusterBackupMeta> {
-    match get_all_backup_files(s3fs).await {
-        Ok(files) => {
-            let mut meta = ClusterBackupMeta::new();
-            let mut last_file = "".to_string();
-            for file_key in files {
-                let object = s3fs.get_object(file_key.clone(), file_key.clone()).await?;
-                let mut temp_meta = ClusterBackupMeta::new();
-                temp_meta.merge_from_bytes(&object).unwrap();
-                if cluster_id == temp_meta.cluster_id && temp_meta.backup_ts > meta.backup_ts {
-                    meta = temp_meta;
-                    last_file = file_key;
-                }
-            }
-            if meta.cluster_id == 0 {
-                return Err(Error::TopoChanged(format!(
-                    "No backup meta file of cluster {}",
-                    cluster_id
-                )));
-            }
-            info!(
-                "Get cluster {} latest backup meta {}, store cnt {}",
-                meta.cluster_id,
-                last_file,
-                meta.stores.len()
-            );
-            Ok(meta)
+    let files = get_all_backup_files(s3fs).await?;
+    let mut meta = ClusterBackupMeta::new();
+    let mut last_file = "".to_string();
+    for file_key in files {
+        let object = s3fs.get_object(file_key.clone(), file_key.clone()).await?;
+        let mut temp_meta = ClusterBackupMeta::new();
+        temp_meta.merge_from_bytes(&object).unwrap();
+        if cluster_id == temp_meta.cluster_id && temp_meta.backup_ts > meta.backup_ts {
+            meta = temp_meta;
+            last_file = file_key;
         }
-        Err(e) => Err(e.into()),
     }
+    if meta.cluster_id == 0 {
+        return Err(Error::TopoChanged(format!(
+            "No backup meta file of cluster {}",
+            cluster_id
+        )));
+    }
+    info!(
+        "Get cluster {} latest backup meta {}, store cnt {}",
+        meta.cluster_id,
+        last_file,
+        meta.stores.len()
+    );
+    Ok(meta)
 }
 
 fn check_backup_meta_consistency(
