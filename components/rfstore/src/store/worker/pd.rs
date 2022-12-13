@@ -549,18 +549,11 @@ impl PdRunner {
                 let keyspace_id_str = keyspace_id_string.as_str();
                 match kv_size {
                     None => {
-                        if let Err(err) = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "used",
                             region_id_str,
-                            keyspace_id_str,
-                        ]) {
-                            warn!("remove label values error.";
-                                    "metrics name" => "tikv_store_size_bytes",
-                                    "region_id_str" => region_id_str,
-                                    "keyspace_id_str" => keyspace_id_str,
-                                    "error" => ?err
-                            )
-                        }
+                            "test_not_found_metrics",
+                        ]);
                     }
                     Some(size) => {
                         debug!(
