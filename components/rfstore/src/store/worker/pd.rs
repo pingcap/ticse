@@ -483,7 +483,7 @@ impl PdRunner {
             .region_keys_read
             .observe(region_stat.read_keys as f64);
 
-        PdRunner::set_storage_size_metric(&region, region_stat.approximate_kv_size, false);
+        PdRunner::set_storage_size_metric(&region, Some(region_stat.approximate_kv_size));
 
         STORE_ENGINE_FLOW_VEC
             .with_label_values(&["kv", "bytes_read"])
@@ -520,7 +520,8 @@ impl PdRunner {
         self.remote.spawn(f);
     }
 
-    pub fn set_storage_size_metric(region: &metapb::Region, kv_size :u64, is_remove :bool){
+    pub fn get_region_keyspace_id(region: &metapb::Region) -> Option<String> {
+
         // If the api-version of region range is api v2,
         // it will collect region store size by keyspace id label.
         let startkey = region.start_key.clone();
@@ -532,35 +533,45 @@ impl PdRunner {
         if (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
             && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
         {
-            let keyspace_id_string = ApiV2::get_keyspace_id_str(startkey.as_slice());
-            let keyspace_id_str = keyspace_id_string.as_str();
+            let keyspace_id_str = ApiV2::get_keyspace_id_str(startkey.as_slice());
+            return Some(keyspace_id_str)
+        }
+        return None
+    }
 
-            let region_id = region.get_id();
-            let region_id_string = region_id.to_string();
-            let region_id_str = region_id_string.as_str();
-            debug!(
-                        "update STORE_SIZE_GAUGE_VEC";
-                        "region_id_str" => region_id_str,
-                        "keyspace_id_str" => keyspace_id_str,
-                        "kv_size"=>kv_size,
-                    );
-            if is_remove {
-                if let Err(err) = STORE_SIZE_GAUGE_VEC.remove_label_values(&["used", region_id_str, keyspace_id_str]) {
-                    warn!("remove label values error.";
+    pub fn set_storage_size_metric(region: &metapb::Region, kv_size: Option<u64>) {
+        let keyspace_id = PdRunner::get_region_keyspace_id(region);
+        let region_id = region.get_id();
+        let region_id_string = region_id.to_string();
+        let region_id_str = region_id_string.as_str();
+        match keyspace_id {
+            None => {}
+            Some(keyspace_id_string) => {
+                let keyspace_id_str=keyspace_id_string.as_str();
+                match kv_size {
+                    None => {
+                        if let Err(err) = STORE_SIZE_GAUGE_VEC.remove_label_values(&["used", region_id_str, keyspace_id_str]) {
+                            warn!("remove label values error.";
                             "metrics name" => "tikv_store_size_bytes",
                             "region_id_str" => region_id_str,
                             "keyspace_id_str" => keyspace_id_str,
                             "error" => ?err
                     )
+                        }
+                    }
+                    Some(size) => {
+                        debug!(
+                        "update tikv_store_size_bytes";
+                        "region_id_str" => region_id_str,
+                        "keyspace_id_str" => keyspace_id_str,
+                        "kv_size"=>size,
+                    );
+                        STORE_SIZE_GAUGE_VEC
+                            .with_label_values(&["used", region_id_str, keyspace_id_str])
+                            .set(size as i64);
+                    }
                 }
-            }else{
-                STORE_SIZE_GAUGE_VEC
-                    .with_label_values(&["used", region_id_str, keyspace_id_str])
-                    .set(kv_size as i64);
             }
-
-
-
         }
     }
 
@@ -1399,4 +1410,54 @@ fn collect_report_read_peer_stats(
 
 fn get_read_query_num(stat: &pdpb::QueryStats) -> u64 {
     stat.get_get() + stat.get_coprocessor() + stat.get_scan()
+}
+
+
+#[cfg(test)]
+pub mod tests {
+    use byteorder::{BigEndian, ByteOrder};
+    use kvproto::metapb::Region;
+    use api_version::api_v2::{DEFAULT_KEY_SPACE_ID, DEFAULT_KEY_SPACE_ID_END, TXN_KEY_PREFIX};
+    use api_version::ApiV2;
+    use crate::store::PdRunner;
+
+    #[test]
+    fn test_get_region_keyspace_id() {
+        let keyspace_id=1 as u32;
+        let startkey = get_txn_startkey_prefix(keyspace_id);
+        let endkey = get_txn_endkey_prefix(keyspace_id);
+
+        let region = Region {
+            id: keyspace_id as u64,
+            start_key: startkey.to_vec(),
+            end_key: endkey.to_vec(),
+            ..Default::default()
+        };
+
+        let ks = PdRunner::get_region_keyspace_id(&region);
+        match ks {
+            None => {unreachable!()}
+            Some(keyspace_id_str) => {
+                assert_eq!(keyspace_id_str,keyspace_id.to_string())
+            }
+        }
+    }
+
+    fn get_txn_startkey_prefix(keyspace_id:u32) -> [u8; 4] {
+        let mut keyspace_id_buf = [0 as u8; 4];
+        BigEndian::write_u32(&mut keyspace_id_buf,keyspace_id);
+        keyspace_id_buf[0]=TXN_KEY_PREFIX;
+        return keyspace_id_buf
+    }
+
+    fn get_txn_endkey_prefix(keyspace_id:u32) -> [u8; 4] {
+        let mut keyspace_id_buf = get_txn_startkey_prefix(keyspace_id);
+        keyspace_id_buf[3]=keyspace_id_buf[3]+1;
+        return keyspace_id_buf
+    }
+
+
+
+
+
 }

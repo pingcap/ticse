@@ -1190,9 +1190,9 @@ impl Peer {
                 }
                 StateRole::Follower => {
                     self.leader_lease.expire();
-                    PdRunner::set_storage_size_metric(self.region(), 0, true)
+                    PdRunner::set_storage_size_metric(self.region(), None)
                 }
-                _ => {PdRunner::set_storage_size_metric(self.region(), 0, true)}
+                _ => {PdRunner::set_storage_size_metric(self.region(), None)}
             }
             // TODO: it may possible that only the `leader_id` change and the role
             // didn't change
