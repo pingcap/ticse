@@ -19,6 +19,9 @@ use crate::common::{create_pd_client, get_all_stores_except_tiflash, send_reques
 const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
 const BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
 
+// keyspace meta in pd is "/pd/$cluster_id/PD_KEYSPACE_META_PATH"
+const PD_KEY_SPACE_META_PATH: [&str; 2] = ["keyspaces", "region_label/keyspaces/"];
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +38,8 @@ pub enum Error {
     TsError(u64, u64),
     #[error("PD error {0}")]
     PDError(pd_client::Error),
+    #[error("Etcd error {0}")]
+    EtcdError(etcd_client::Error),
 }
 
 impl From<dfs::Error> for Error {
@@ -46,6 +51,12 @@ impl From<dfs::Error> for Error {
 impl From<pd_client::Error> for Error {
     fn from(e: pd_client::Error) -> Self {
         Error::PDError(e)
+    }
+}
+
+impl From<etcd_client::Error> for Error {
+    fn from(e: etcd_client::Error) -> Self {
+        Error::EtcdError(e)
     }
 }
 
@@ -88,7 +99,7 @@ pub(crate) fn execute_backup(args: BackupArgs) {
     if args.incremental {
         execute_incremental_backup(config, args.name, Duration::from_secs(args.interval))
     } else {
-        execute_backup_pd_meta(config, args.name)
+        execute_full_backup(config, args.name)
     }
 }
 
@@ -173,6 +184,7 @@ fn backup_cluster(
     };
     cluster_backup_meta.set_backup_ts(backup_ts);
     cluster_backup_meta.set_cluster_id(cluster_id);
+    runtime.block_on(backup_pd_keyspace_meta(&config, &mut cluster_backup_meta))?;
     let num_stores = stores.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(num_stores);
     for store in stores {
@@ -392,30 +404,41 @@ fn need_full_backup(err: &Error) -> bool {
     }
 }
 
-async fn backup_pd_meta(config: BackupConfig, cluster_id: u64) {
+// Get keyspace meta from etcd and populate them to ClusterBackupMeta
+async fn backup_pd_keyspace_meta(
+    config: &BackupConfig,
+    cluster_backup_meta: &mut ClusterBackupMeta,
+) -> Result<()> {
+    let cluster_id = cluster_backup_meta.cluster_id;
     let option = etcd_client::ConnectOptions::new();
-    let mut etcd_client = etcd_client::Client::connect(config.pd.endpoints, Some(option)).await.unwrap();
-    let key_space_meta_path = format!("/pd/{}/keyspaces/meta/", cluster_id);
-    let resp = etcd_client.get(key_space_meta_path, Some(etcd_client::GetOptions::new().with_all_keys())).await.unwrap();
-    info!("get {} etcd kvs, more: {}", resp.count(), resp.more());
-    for kv in resp.kvs() {
-        info!("get etcd kv pair, key: {} value: {}", kv.key_str().unwrap(), kv.value_str().unwrap());
+    let mut etcd_client = etcd_client::Client::connect(&config.pd.endpoints, Some(option)).await?;
+    let option = etcd_client::GetOptions::new()
+        .with_prefix()
+        .with_revision(cluster_backup_meta.meta_revision);
+    let mut min_revision = 0;
+    for path in PD_KEY_SPACE_META_PATH {
+        let mut meta_path = format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned();
+        loop {
+            let resp = etcd_client.get(meta_path, Some(option.clone())).await?;
+            for kv in resp.kvs() {
+                cluster_backup_meta
+                    .mut_keyspace_meta()
+                    .insert(kv.key().to_vec(), kv.value().to_vec());
+            }
+            min_revision = std::cmp::min(min_revision, resp.header().map_or(0, |h| h.revision()));
+            if !resp.more() {
+                break;
+            }
+            meta_path = resp.kvs().last().unwrap().key().to_owned();
+        }
     }
-}
-
-
-fn execute_backup_pd_meta(config: BackupConfig, name: String) {
-    let pd_client = create_pd_client(&config.security, &config.pd);
-    let cluster_id = pd_client.get_cluster_id().unwrap();
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
-        .enable_all()
-        .build()
-        .unwrap();
-
-    runtime.block_on(backup_pd_meta(config, cluster_id));
-    info!("Backup pd meta finished.");
+    cluster_backup_meta.set_meta_revision(min_revision);
+    info!(
+        "Backed up {} meta kvs, revision: {}",
+        cluster_backup_meta.keyspace_meta.len(),
+        cluster_backup_meta.meta_revision
+    );
+    Ok(())
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
