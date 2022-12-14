@@ -412,14 +412,14 @@ async fn backup_pd_keyspace_meta(
     let cluster_id = cluster_backup_meta.cluster_id;
     let option = etcd_client::ConnectOptions::new();
     let mut etcd_client = etcd_client::Client::connect(&config.pd.endpoints, Some(option)).await?;
-    let option = etcd_client::GetOptions::new()
+    let get_option = etcd_client::GetOptions::new()
         .with_prefix()
         .with_revision(cluster_backup_meta.meta_revision);
     let mut min_revision = 0;
     for path in PD_KEY_SPACE_META_PATH {
         let mut meta_path = format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned();
         loop {
-            let resp = etcd_client.get(meta_path, Some(option.clone())).await?;
+            let resp = etcd_client.get(meta_path, Some(get_option.clone())).await?;
             for kv in resp.kvs() {
                 cluster_backup_meta
                     .mut_keyspace_meta()

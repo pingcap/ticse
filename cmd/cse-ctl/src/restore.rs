@@ -1,13 +1,20 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use clap::Args;
+use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 use kvengine::dfs::{DFSConfig, DFS, S3FS};
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
-use slog_global::error;
+use slog_global::{error, info};
+
+const PD_ROOT_PATH: &str = "/pd";
+const PD_CLUSTER_ID_PATH: &str = "/pd/cluster_id";
 
 #[derive(Args)]
 pub struct RestoreArgs {
@@ -23,6 +30,9 @@ pub struct RestoreArgs {
     /// The store id to restore.
     #[clap(long, default_value_t)]
     pub store_id: u64,
+    /// Restore keyspace meta or not.
+    #[clap(long)]
+    pub with_keyspace_meta: bool,
 }
 
 pub(crate) fn execute_restore(args: RestoreArgs) {
@@ -53,6 +63,15 @@ pub(crate) fn execute_restore(args: RestoreArgs) {
         "cluster_id {}, alloc_id {}, use pd recover",
         cluster_backup.cluster_id, cluster_backup.alloc_id
     );
+    if args.with_keyspace_meta {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(restore_pd_keyspace_meta(&config, &cluster_backup));
+        return;
+    }
     if args.store_id > 0 {
         rfengine::restore(
             Box::new(s3fs),
@@ -61,6 +80,75 @@ pub(crate) fn execute_restore(args: RestoreArgs) {
             &PathBuf::from(&args.path),
         );
     }
+}
+
+async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMeta) {
+    let option = etcd_client::ConnectOptions::new();
+    let mut etcd_client = etcd_client::Client::connect(&config.pd.endpoints, Some(option))
+        .await
+        .unwrap();
+    let mut txn_opts = vec![];
+    let root_path = format!("{}/{}", PD_ROOT_PATH, meta.cluster_id);
+    // recover cluster_id
+    txn_opts.push(TxnOp::put(
+        PD_CLUSTER_ID_PATH.as_bytes().to_vec(),
+        meta.cluster_id.to_be_bytes().to_vec(),
+        None,
+    ));
+    // recover alloc id
+    let alloc_id_path = format!("{}/{}", root_path, "alloc_id");
+    txn_opts.push(TxnOp::put(
+        alloc_id_path.as_bytes().to_vec(),
+        meta.alloc_id.to_be_bytes().to_vec(),
+        None,
+    ));
+    // recover meta of cluster
+    let cluster_raft_path = format!("{}/{}", root_path, "raft");
+    let cluster_meta = kvproto::metapb::Cluster {
+        id: meta.cluster_id,
+        ..Default::default()
+    };
+    txn_opts.push(TxnOp::put(
+        cluster_raft_path.as_bytes().to_vec(),
+        cluster_meta.write_to_bytes().unwrap(),
+        None,
+    ));
+    // set raft bootstrap time
+    let raft_bootstrap_time_path = format!(
+        "{}/{}/{}",
+        cluster_raft_path, "status", "raft_bootstrap_time"
+    );
+    let cur_nano = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    txn_opts.push(TxnOp::put(
+        raft_bootstrap_time_path.as_bytes().to_vec(),
+        cur_nano.to_be_bytes().to_vec(),
+        None,
+    ));
+    // recover key space meta
+    for (key, value) in &meta.keyspace_meta {
+        txn_opts.push(TxnOp::put(key.to_owned(), value.to_owned(), None));
+    }
+    etcd_client
+        .txn(
+            Txn::new()
+                .when(
+                    &[Compare::create_revision(
+                        cluster_raft_path,
+                        CompareOp::Equal,
+                        0,
+                    )][..],
+                )
+                .and_then(txn_opts),
+        )
+        .await
+        .unwrap();
+    info!(
+        "Restored PD meta data of cluster {} successfully",
+        meta.cluster_id
+    );
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
