@@ -63,7 +63,7 @@ lazy_static! {
     )
     .unwrap();
     pub static ref STORE_ENGINE_MEM_SIZE_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_engine_mem_size_bytes",
+        "kv_engine_mem_size_bytes",
         "Sizes of memory used by engine",
         &["db"]
     )
