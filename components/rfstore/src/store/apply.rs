@@ -11,7 +11,7 @@ use std::{
 
 use bytes::Buf;
 use fail::fail_point;
-use kvengine::{ChangeSet, Engine, SnapAccess};
+use kvengine::{ChangeSet, Engine, SnapAccess, TrimOverBoundProposal, TRIM_OVER_BOUND_PROPOSAL};
 use kvproto::{
     metapb,
     metapb::{PeerRole, Region},
@@ -519,15 +519,17 @@ impl Applier {
             }
             TYPE_ENGINE_META => {
                 let cs = cl.get_change_set().unwrap();
-                if !cs.get_property_key().is_empty()
-                    && !cs.has_destroy_range()
-                    && !cs.has_truncate_ts()
-                    && !cs.has_trim_over_bound()
-                {
-                    wb.set_property(cs.get_property_key(), cs.get_property_value());
+                if !cs.get_property_key().is_empty() {
+                    if cs.get_property_key() == TRIM_OVER_BOUND_PROPOSAL {
+                        let proposal = TrimOverBoundProposal::unmarshal(cs.get_property_value());
+                        self.handle_trim_over_bound_proposal(ctx.router.as_ref(), proposal);
+                    } else if !cs.has_destroy_range()
+                        && !cs.has_truncate_ts()
+                        && !cs.has_trim_over_bound()
+                    {
+                        wb.set_property(cs.get_property_key(), cs.get_property_value());
+                    }
                 }
-
-                // TODO: send trim_over_bound proposal to target shard.
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
                 TYPE_COMMIT => self.commit_lock(engine, wb, k, ts, log_index),
@@ -1311,6 +1313,19 @@ impl Applier {
             ApplyMsg::PrepareRollbackMerge => {
                 self.handle_prepare_rollback_merge(ctx);
             }
+        }
+    }
+
+    fn handle_trim_over_bound_proposal(
+        &self,
+        router: Option<&RaftRouter>,
+        proposal: TrimOverBoundProposal,
+    ) {
+        let shard_id = self.region.get_id();
+        if proposal.target_shard_id == Some(shard_id) {
+            // TODO: send trim_over_bound proposal to target shard.
+            info!("send trim_over_bound proposal to {}", shard_id);
+            let _router = router.unwrap();
         }
     }
 }

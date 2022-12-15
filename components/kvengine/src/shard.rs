@@ -249,19 +249,24 @@ impl Shard {
     }
 
     pub(crate) fn set_trim_over_bound(&self, val: &[u8]) {
+        let trim_over_bound = !val.is_empty();
+
         let data = self.get_data();
         let new_data = ShardData::new(
             data.start.clone(),
             data.end.clone(),
             data.del_prefixes.clone(),
             data.truncate_ts,
-            !val.is_empty(),
+            trim_over_bound,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
-        info!("ready to trim over bound data"; "shard" => ?self.tag());
+
+        if trim_over_bound {
+            info!("ready to trim_over_bound data"; "shard" => ?self.tag());
+        }
     }
 
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {

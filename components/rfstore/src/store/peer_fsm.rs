@@ -748,6 +748,10 @@ impl<'a> PeerMsgHandler<'a> {
             let (source_over_bound, target_over_bound) =
                 kv.check_merge(id, version, target_id, target_version)?;
 
+            info!(
+                "[DEBUG]check_merge_proposal, source_over_bound:{}, target_over_bound:{}",
+                source_over_bound, target_over_bound
+            );
             if source_over_bound || target_over_bound {
                 // Propose trim over bound data.
                 let proposal = TrimOverBoundProposal {
@@ -760,7 +764,7 @@ impl<'a> PeerMsgHandler<'a> {
                 };
                 self.propose_trim_over_bound(version, proposal);
                 return Err(kvengine::Error::CheckMerge(format!(
-                    "shards has over bound data, source:{source_over_bound}, target:{target_over_bound}"
+                    "shards have over bound data, source:{source_over_bound}, target:{target_over_bound}"
                 ))
                 .into());
             }

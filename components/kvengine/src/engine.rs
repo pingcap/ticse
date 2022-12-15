@@ -536,6 +536,8 @@ impl EngineCore {
 
     pub(crate) fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
+
+        fail::fail_point!("before_engine_trigger_compact", |_| ());
         if shard.ready_to_compact() {
             self.compact_tx
                 .send(CompactMsg::Compact(IDVer::new(shard.id, shard.ver)))

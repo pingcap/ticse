@@ -164,7 +164,7 @@ impl SnapAccessCore {
             shard.start.clone(),
             shard.end.clone(),
             old_data.del_prefixes.clone(),
-            old_data.truncate_ts,
+            old_data.truncate_ts, // Should be None ?
             old_data.trim_over_bound,
             vec![CFTable::new()],
             l0s,

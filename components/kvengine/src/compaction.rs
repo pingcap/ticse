@@ -746,7 +746,7 @@ impl Engine {
     fn trim_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
         let data = shard.get_data();
         assert!(data.trim_over_bound);
-        // Tables that are totally over bound.
+        // Tables that are entirely over bound.
         let mut deletes = vec![];
         // Tables that are partially over bound.
         let mut overlaps = vec![];
@@ -799,9 +799,9 @@ impl Engine {
             req.in_place_compact_files = overlaps;
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
             let mut cs = self.comp_client.compact(req)?;
-            let dr = cs.mut_trim_over_bound();
-            deletes.extend(dr.take_table_deletes().into_iter());
-            dr.set_table_deletes(deletes.into());
+            let tc = cs.mut_trim_over_bound();
+            deletes.extend(tc.take_table_deletes().into_iter());
+            tc.set_table_deletes(deletes.into());
             cs
         };
         cs.set_shard_id(shard.id);
@@ -1631,11 +1631,10 @@ fn compact_trim_over_bound(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.rewind();
                     iter.seek(&req.start);
                     while iter.valid() {
                         let key = iter.key();
-                        if !req.end.is_empty() && key >= req.end.as_slice() {
+                        if key >= req.end.as_slice() {
                             break;
                         }
                         builder.add(cf, key, iter.value());
@@ -1653,11 +1652,10 @@ fn compact_trim_over_bound(
             let t = sstable::SSTable::new(Arc::new(file), None, false).unwrap();
             let mut builder = sstable::Builder::new(new_id, req.block_size, t.compression_type());
             let mut iter = t.new_iterator(false, false);
-            iter.rewind();
             iter.seek(&req.start);
             while iter.valid() {
                 let key = iter.key();
-                if !req.end.is_empty() && key >= req.end.as_slice() {
+                if key >= req.end.as_slice() {
                     break;
                 }
                 builder.add(key, iter.value());
@@ -1684,6 +1682,7 @@ fn compact_trim_over_bound(
         create.set_biggest(biggest);
         creates.push(create);
     }
+
     let mut errors = creates
         .iter()
         .filter_map(|_| match rx.recv().unwrap() {
@@ -1870,13 +1869,14 @@ impl CompactRunner {
         self.pending
             .retain(|id_ver| engine.get_shard_with_ver(id_ver.id, id_ver.ver).is_ok());
 
-        // Pick the shard that ready to destroy range or truncate ts.
+        // Pick the shard that ready to destroy range / truncate ts / trim over bound.
         if let Some(id_ver) = self.pending.iter().find(|id_ver| {
             self.engine
                 .get_shard_with_ver(id_ver.id, id_ver.ver)
                 .map(|shard| {
                     shard.get_data().ready_to_destroy_range()
                         || shard.get_data().ready_to_truncate_ts()
+                        || shard.get_data().ready_to_trim_over_bound()
                 })
                 .unwrap_or(false)
         }) {

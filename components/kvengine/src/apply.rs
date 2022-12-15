@@ -406,7 +406,7 @@ impl EngineCore {
             new_cfs,
         );
         shard.set_data(new_data);
-        shard.set_property(TRUNCATE_TS_KEY, b"");
+        shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
         let del_files = tc
             .get_table_deletes()
             .iter()

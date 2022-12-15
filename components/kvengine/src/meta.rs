@@ -148,6 +148,7 @@ impl ShardMeta {
         }
         if cs.has_trim_over_bound() {
             self.apply_trim_over_bound(cs);
+            return;
         }
         if cs.has_ingest_files() {
             self.apply_ingest_files(cs.get_ingest_files());
@@ -423,7 +424,7 @@ impl ShardMeta {
         debug!("apply trim_over_bound in meta {:?}", self.id);
         assert!(cs.has_trim_over_bound());
         self.apply_table_change(cs.get_trim_over_bound());
-        self.set_property(TRIM_OVER_BOUND, b"");
+        self.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
     }
 
     fn apply_ingest_files(&mut self, ingest_files: &pb::IngestFiles) {
