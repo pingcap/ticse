@@ -60,8 +60,12 @@ pub(crate) fn execute_restore(args: RestoreArgs) {
     let mut cluster_backup = ClusterBackupMeta::new();
     cluster_backup.merge_from_bytes(&data).unwrap();
     println!(
-        "cluster_id {}, alloc_id {}, use pd recover",
-        cluster_backup.cluster_id, cluster_backup.alloc_id
+        "Restore cluster_id {}, alloc_id {}, backup_ts {}, safe_ts {}, store id {}",
+        cluster_backup.cluster_id,
+        cluster_backup.alloc_id,
+        cluster_backup.backup_ts,
+        cluster_backup.safe_ts,
+        args.store_id
     );
     if args.with_keyspace_meta {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -70,18 +74,18 @@ pub(crate) fn execute_restore(args: RestoreArgs) {
             .build()
             .unwrap();
         runtime.block_on(restore_pd_keyspace_meta(&config, &cluster_backup));
-        return;
     }
     if args.store_id > 0 {
         rfengine::restore(
             Box::new(s3fs),
             &cluster_backup,
             args.store_id,
-            &PathBuf::from(&args.path),
+            &PathBuf::from(&args.path).join("raft"), // rfengine files are in raft dir.
         );
     }
 }
 
+// Mainly ref `recoverFromNewPDCluster` in `pd-recover`.
 async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMeta) {
     let option = etcd_client::ConnectOptions::new();
     let mut etcd_client = etcd_client::Client::connect(&config.pd.endpoints, Some(option))
@@ -131,7 +135,7 @@ async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMe
     for (key, value) in &meta.keyspace_meta {
         txn_opts.push(TxnOp::put(key.to_owned(), value.to_owned(), None));
     }
-    etcd_client
+    let resp = etcd_client
         .txn(
             Txn::new()
                 .when(
@@ -145,6 +149,9 @@ async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMe
         )
         .await
         .unwrap();
+    if !resp.succeeded() {
+        panic!("Failed to restore pd keyspace meta");
+    }
     info!(
         "Restored PD meta data of cluster {} successfully",
         meta.cluster_id
