@@ -522,9 +522,12 @@ impl Applier {
                 if !cs.get_property_key().is_empty()
                     && !cs.has_destroy_range()
                     && !cs.has_truncate_ts()
+                    && !cs.has_trim_over_bound()
                 {
                     wb.set_property(cs.get_property_key(), cs.get_property_value());
                 }
+
+                // TODO: send trim_over_bound proposal to target shard.
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
                 TYPE_COMMIT => self.commit_lock(engine, wb, k, ts, log_index),

@@ -234,6 +234,10 @@ pub struct CompactionRequest {
     /// to filter out data with version > `truncated_ts`.
     pub truncate_ts: Option<u64>,
 
+    /// If `trim_over_bound` is true, `in_place_compact_files` will be compacted in place
+    /// to filter out data out of shard bound.
+    pub trim_over_bound: bool,
+
     // Used for L1+ compaction.
     pub bottoms: Vec<u64>,
 
@@ -462,6 +466,9 @@ impl Engine {
         if shard.get_data().ready_to_truncate_ts() {
             return self.truncate_ts(&shard).transpose();
         }
+        if shard.get_data().ready_to_trim_over_bound() {
+            return Some(self.trim_over_bound(&shard));
+        }
         let pri = shard.get_compaction_priority()?;
         let (req, cd) = self.build_compact_request(&shard, pri)?;
         store_bool(&shard.compacting, true);
@@ -586,6 +593,7 @@ impl Engine {
             del_prefixes: vec![],
             in_place_compact_files: vec![],
             truncate_ts: None,
+            trim_over_bound: false,
             cf,
             level,
             safe_ts: load_u64(&self.managed_safe_ts),
@@ -733,6 +741,74 @@ impl Engine {
         cs.set_property_key(TRUNCATE_TS_KEY.to_string());
         cs.set_property_value(truncate_ts.marshal().to_vec());
         Ok(Some(cs))
+    }
+
+    fn trim_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
+        let data = shard.get_data();
+        assert!(data.trim_over_bound);
+        // Tables that are totally over bound.
+        let mut deletes = vec![];
+        // Tables that are partially over bound.
+        let mut overlaps = vec![];
+        for t in &data.l0_tbls {
+            if t.biggest() < data.start || t.smallest() >= data.end {
+                // -----smallest-----biggest-----[start----------end)
+                // [start----------end)-----smallest-----biggest-----
+                let mut delete = pb::TableDelete::default();
+                delete.set_id(t.id());
+                delete.set_level(0);
+                delete.set_cf(-1);
+                deletes.push(delete);
+            } else if t.smallest() < data.start || t.biggest() >= data.end {
+                // -----smallest-----[start----------end)-----biggest-----
+                overlaps.push((t.id(), 0, -1));
+            }
+        }
+        data.for_each_level(|cf, lh| {
+            for t in lh.tables.iter() {
+                if t.biggest() < data.start || t.smallest() >= data.end {
+                    // -----smallest-----biggest-----[start----------end)
+                    // [start----------end)-----smallest-----biggest-----
+                    let mut delete = pb::TableDelete::default();
+                    delete.set_id(t.id());
+                    delete.set_level(lh.level as u32);
+                    delete.set_cf(cf as i32);
+                    deletes.push(delete);
+                } else if t.smallest() < data.start || t.biggest() >= data.end {
+                    // -----smallest-----[start----------end)-----biggest-----
+                    overlaps.push((t.id(), lh.level as u32, cf as i32));
+                }
+            }
+            false
+        });
+
+        info!(
+            "start trim_over_bound for {}, destroyed: {}, overlapping: {}",
+            shard.tag(),
+            deletes.len(),
+            overlaps.len()
+        );
+
+        let mut cs = if overlaps.is_empty() {
+            let mut cs = pb::ChangeSet::default();
+            cs.mut_trim_over_bound().set_table_deletes(deletes.into());
+            cs
+        } else {
+            let mut req = self.new_compact_request(shard, 0, 0);
+            req.trim_over_bound = true;
+            req.in_place_compact_files = overlaps;
+            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            let mut cs = self.comp_client.compact(req)?;
+            let dr = cs.mut_trim_over_bound();
+            deletes.extend(dr.take_table_deletes().into_iter());
+            dr.set_table_deletes(deletes.into());
+            cs
+        };
+        cs.set_shard_id(shard.id);
+        cs.set_shard_ver(shard.ver);
+        cs.set_property_key(TRIM_OVER_BOUND.to_string());
+        cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
+        Ok(cs)
     }
 
     pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
@@ -1274,6 +1350,14 @@ fn local_compact(dfs: Arc<dyn dfs::DFS>, req: &CompactionRequest) -> Result<pb::
         return Ok(cs);
     }
 
+    if req.trim_over_bound {
+        info!("start trim_over_bound for {}", tag);
+        let tc = compact_trim_over_bound(req, dfs)?;
+        cs.set_trim_over_bound(tc);
+        info!("finish trim_over_bound for {}", tag);
+        return Ok(cs);
+    }
+
     let mut comp = pb::Compaction::new();
     comp.set_top_deletes(req.tops.clone());
     comp.set_cf(req.cf as i32);
@@ -1296,7 +1380,7 @@ fn local_compact(dfs: Arc<dyn dfs::DFS>, req: &CompactionRequest) -> Result<pb::
     Ok(cs)
 }
 
-/// Commpact files in place to remove data covered by delete prefixes.
+/// Compact files in place to remove data covered by delete prefixes.
 fn compact_destroy_range(
     req: &CompactionRequest,
     dfs: Arc<dyn dfs::DFS>,
@@ -1492,6 +1576,114 @@ fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>) -> Resul
         creates.push(create);
     }
 
+    let mut errors = creates
+        .iter()
+        .filter_map(|_| match rx.recv().unwrap() {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        })
+        .collect::<Vec<_>>();
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap().into());
+    }
+    let mut table_change = pb::TableChange::new();
+    table_change.set_table_deletes(deletes.into());
+    table_change.set_table_creates(creates.into());
+    Ok(table_change)
+}
+
+/// Compact files in place to remove data out of shard bound.
+fn compact_trim_over_bound(
+    req: &CompactionRequest,
+    dfs: Arc<dyn dfs::DFS>,
+) -> Result<pb::TableChange> {
+    assert!(req.trim_over_bound && !req.in_place_compact_files.is_empty());
+    assert_eq!(req.in_place_compact_files.len(), req.file_ids.len());
+
+    let opts = dfs::Options::new(req.shard_id, req.shard_ver);
+    let mut files: HashMap<u64, InMemFile> = load_table_files(
+        &req.in_place_compact_files
+            .iter()
+            .map(|(id, ..)| *id)
+            .collect::<Vec<_>>(),
+        dfs.clone(),
+        opts,
+    )?
+    .into_iter()
+    .map(|file| (file.id, file))
+    .collect();
+
+    let mut deletes = vec![];
+    let mut creates = vec![];
+    let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
+    for (&(id, level, cf), &new_id) in req.in_place_compact_files.iter().zip(req.file_ids.iter()) {
+        let file = files.remove(&id).unwrap();
+
+        let mut delete = pb::TableDelete::new();
+        delete.set_id(id);
+        delete.set_level(level);
+        delete.set_cf(cf);
+        deletes.push(delete);
+
+        let (data, smallest, biggest) = if level == 0 {
+            let t = sstable::L0Table::new(Arc::new(file), None).unwrap();
+            let mut builder = L0Builder::new(new_id, req.block_size, t.version());
+            for cf in 0..NUM_CFS {
+                if let Some(cf_t) = t.get_cf(cf) {
+                    let mut iter = cf_t.new_iterator(false, false);
+                    iter.rewind();
+                    iter.seek(&req.start);
+                    while iter.valid() {
+                        let key = iter.key();
+                        if !req.end.is_empty() && key >= req.end.as_slice() {
+                            break;
+                        }
+                        builder.add(cf, key, iter.value());
+                        iter.next_all_version();
+                    }
+                }
+            }
+            if builder.is_empty() {
+                continue;
+            }
+            let data = builder.finish();
+            let (smallest, biggest) = builder.smallest_biggest();
+            (data, smallest.to_vec(), biggest.to_vec())
+        } else {
+            let t = sstable::SSTable::new(Arc::new(file), None, false).unwrap();
+            let mut builder = sstable::Builder::new(new_id, req.block_size, t.compression_type());
+            let mut iter = t.new_iterator(false, false);
+            iter.rewind();
+            iter.seek(&req.start);
+            while iter.valid() {
+                let key = iter.key();
+                if !req.end.is_empty() && key >= req.end.as_slice() {
+                    break;
+                }
+                builder.add(key, iter.value());
+                iter.next_all_version();
+            }
+            if builder.is_empty() {
+                continue;
+            }
+            let mut buf = BytesMut::with_capacity(builder.estimated_size());
+            let res = builder.finish(0, &mut buf);
+            (buf.freeze(), res.smallest, res.biggest)
+        };
+        let tx = tx.clone();
+        let dfs_clone = dfs.clone();
+        dfs.get_runtime().spawn(async move {
+            tx.send(dfs_clone.create(new_id, data, opts).await).unwrap();
+        });
+
+        let mut create = pb::TableCreate::new();
+        create.set_id(new_id);
+        create.set_level(level);
+        create.set_cf(cf);
+        create.set_smallest(smallest);
+        create.set_biggest(biggest);
+        creates.push(create);
+    }
     let mut errors = creates
         .iter()
         .filter_map(|_| match rx.recv().unwrap() {

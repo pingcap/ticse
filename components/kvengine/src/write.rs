@@ -118,6 +118,7 @@ impl Engine {
             shard.end.clone(),
             data.del_prefixes.clone(),
             data.truncate_ts,
+            data.trim_over_bound,
             new_mem_tbls,
             data.l0_tbls.clone(),
             data.cfs.clone(),
@@ -161,6 +162,24 @@ impl Engine {
                 if shard.set_truncate_ts(v.chunk()) {
                     let data = shard.get_data();
                     if data.writable_mem_table_need_truncate_ts() {
+                        wb.set_switch_mem_table();
+                    }
+                    self.refresh_shard_states(&shard);
+                    shard.properties.set(k.as_str(), v.chunk());
+                }
+            } else if k == TRIM_OVER_BOUND_PROPOSAL {
+                let proposal = TrimOverBoundProposal::unmarshal(v.chunk());
+                info!(
+                    "shard {} apply trim_over_bound_proposal: {:?}",
+                    shard.tag(),
+                    proposal
+                );
+                if proposal.source_shard_id == Some(shard.id)
+                    || proposal.target_shard_id == Some(shard.id)
+                {
+                    shard.set_trim_over_bound(TRIM_OVER_BOUND_ENABLE);
+                    let data = shard.get_data();
+                    if data.has_mem_over_bound_data() {
                         wb.set_switch_mem_table();
                     }
                     self.refresh_shard_states(&shard);
