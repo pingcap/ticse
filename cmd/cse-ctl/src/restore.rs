@@ -6,7 +6,9 @@ use std::{
 };
 
 use clap::Args;
-use etcd_client::{Compare, CompareOp, Txn, TxnOp};
+use etcd_client::{
+    Certificate, Compare, CompareOp, ConnectOptions, Identity, TlsOptions, Txn, TxnOp,
+};
 use kvengine::dfs::{DFSConfig, DFS, S3FS};
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
@@ -87,7 +89,15 @@ pub(crate) fn execute_restore(args: RestoreArgs) {
 
 // Mainly ref `recoverFromNewPDCluster` in `pd-recover`.
 async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMeta) {
-    let option = etcd_client::ConnectOptions::new();
+    let mut option = ConnectOptions::new();
+    if !config.security.ca_path.is_empty() {
+        let (ca, cert, key) = config.security.load_certs().unwrap();
+        option = option.with_tls(
+            TlsOptions::new()
+                .ca_certificate(Certificate::from_pem(ca))
+                .identity(Identity::from_pem(cert, key)),
+        );
+    }
     let mut etcd_client = etcd_client::Client::connect(&config.pd.endpoints, Some(option))
         .await
         .unwrap();
