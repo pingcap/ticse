@@ -7,14 +7,14 @@ lazy_static! {
     pub static ref KVENGINE_DFS_THROUGHPUT_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_dfs_throughput_bytes",
         "Throughput of kvengine dfs",
-        &["store", "type"]
+        &["type"]
     )
     .unwrap();
 
     pub static ref KVENGINE_DFS_LATENCY_VEC: HistogramVec = register_histogram_vec!(
         "kv_engine_dfs_latency_ms",
         "Latency of kvengine dfs in ms",
-        &["store", "type"],
+        &["type"],
         exponential_buckets(1.0, 2.0, 21).unwrap()
     )
     .unwrap();
@@ -22,7 +22,7 @@ lazy_static! {
     pub static ref KVENGINE_DFS_RETRY_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_dfs_rw_retry_count",
         "Retries counter of kvengine dfs read/write",
-        &["store", "type"]
+        &["type"]
     )
     .unwrap();  
 }

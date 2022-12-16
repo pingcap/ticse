@@ -378,10 +378,10 @@ impl S3FSCore {
                             retry_cnt
                         );
                         KVENGINE_DFS_THROUGHPUT_VEC
-                            .with_label_values(&["s3", "read"])
+                            .with_label_values(&["read"])
                             .inc_by(data.len() as u64);
                         KVENGINE_DFS_LATENCY_VEC
-                            .with_label_values(&["s3", "read"])
+                            .with_label_values(&["read"])
                             .observe(start_time.saturating_elapsed().as_millis() as f64);
                         return Ok(data);
                     }
@@ -396,7 +396,7 @@ impl S3FSCore {
             if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
             {
                 KVENGINE_DFS_RETRY_COUNTER_VEC
-                    .with_label_values(&["s3", "read"])
+                    .with_label_values(&["read"])
                     .inc();
                 warn!("retry read file {}, error {:?}", &file_name, &err);
                 continue;
@@ -430,10 +430,10 @@ impl S3FSCore {
                     retry_cnt
                 );
                 KVENGINE_DFS_THROUGHPUT_VEC
-                    .with_label_values(&["s3", "write"])
+                    .with_label_values(&["write"])
                     .inc_by(data_len as u64);
                 KVENGINE_DFS_LATENCY_VEC
-                    .with_label_values(&["s3", "write"])
+                    .with_label_values(&["write"])
                     .observe(start_time.saturating_elapsed().as_millis() as f64);
                 return Ok(());
             }
@@ -441,7 +441,7 @@ impl S3FSCore {
             if self.is_err_retryable(&err) {
                 if retry_cnt < MAX_RETRY_COUNT {
                     KVENGINE_DFS_RETRY_COUNTER_VEC
-                        .with_label_values(&["s3", "write"])
+                        .with_label_values(&["write"])
                         .inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;

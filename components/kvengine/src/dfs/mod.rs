@@ -174,7 +174,7 @@ impl DFS for LocalFS {
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf)?;
         KVENGINE_DFS_THROUGHPUT_VEC
-            .with_label_values(&["local", "read"])
+            .with_label_values(&["read"])
             .inc_by(buf.len() as u64);
         Ok(Bytes::from(buf))
     }
@@ -194,7 +194,7 @@ impl DFS for LocalFS {
         std::fs::rename(&tmp_file_name, &local_file_name)?;
         file_system::sync_dir(&self.dir)?;
         KVENGINE_DFS_THROUGHPUT_VEC
-            .with_label_values(&["local", "write"])
+            .with_label_values(&["write"])
             .inc_by(data.len() as u64);
         Ok(())
     }
