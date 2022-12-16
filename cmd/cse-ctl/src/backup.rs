@@ -412,10 +412,12 @@ async fn backup_pd_keyspace_meta(
     let cluster_id = cluster_backup_meta.cluster_id;
     let option = etcd_client::ConnectOptions::new();
     let mut etcd_client = etcd_client::Client::connect(&config.pd.endpoints, Some(option)).await?;
+    let old_revision = cluster_backup_meta.meta_revision;
     let get_option = etcd_client::GetOptions::new()
         .with_prefix()
-        .with_revision(cluster_backup_meta.meta_revision);
-    let mut min_revision = 0;
+        .with_revision(old_revision);
+    let mut min_revision = i64::MAX;
+    let mut new_meta_cnt = 0;
     for path in PD_KEY_SPACE_META_PATH {
         let mut meta_path = format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned();
         loop {
@@ -425,6 +427,7 @@ async fn backup_pd_keyspace_meta(
                     .mut_keyspace_meta()
                     .insert(kv.key().to_vec(), kv.value().to_vec());
             }
+            new_meta_cnt += resp.kvs().len();
             min_revision = std::cmp::min(min_revision, resp.header().map_or(0, |h| h.revision()));
             if !resp.more() {
                 break;
@@ -432,10 +435,14 @@ async fn backup_pd_keyspace_meta(
             meta_path = resp.kvs().last().unwrap().key().to_owned();
         }
     }
-    cluster_backup_meta.set_meta_revision(min_revision);
+    if min_revision != i64::MAX {
+        cluster_backup_meta.set_meta_revision(min_revision);
+    }
     info!(
-        "Backed up {} meta kvs, revision: {}",
+        "Backed up {} pd meta kvs, including {} new meta, revision: {} -> {}",
         cluster_backup_meta.keyspace_meta.len(),
+        new_meta_cnt,
+        old_revision,
         cluster_backup_meta.meta_revision
     );
     Ok(())

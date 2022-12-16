@@ -153,7 +153,9 @@ async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMe
         panic!("Failed to restore pd keyspace meta");
     }
     info!(
-        "Restored PD meta data of cluster {} successfully",
+        "Restore PD {} meta data(revision: {}) of cluster {} successfully",
+        meta.keyspace_meta.len(),
+        meta.meta_revision,
         meta.cluster_id
     );
 }
