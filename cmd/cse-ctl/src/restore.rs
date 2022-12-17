@@ -5,7 +5,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use clap::Args;
+use clap::{Args, Subcommand};
 use etcd_client::{
     Certificate, Compare, CompareOp, ConnectOptions, Identity, TlsOptions, Txn, TxnOp,
 };
@@ -15,11 +15,27 @@ use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
 use slog_global::{error, info};
 
+use crate::restore::Commands::{Tikv, PD};
+
 const PD_ROOT_PATH: &str = "/pd";
 const PD_CLUSTER_ID_PATH: &str = "/pd/cluster_id";
 
 #[derive(Args)]
-pub struct RestoreArgs {
+pub struct RestoreCommand {
+    #[clap(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Restore TiKV raft store data.
+    Tikv(RestoreTiKVArgs),
+    /// Restore PD meta data.
+    PD(RestorePDArgs),
+}
+
+#[derive(Args)]
+struct RestoreTiKVArgs {
     /// The path of the config file.
     #[clap(long)]
     pub config: PathBuf,
@@ -27,17 +43,31 @@ pub struct RestoreArgs {
     #[clap(long)]
     pub name: String,
     /// The local path to load store files.
-    #[clap(long, default_value_t)]
+    #[clap(long)]
     pub path: String,
     /// The store id to restore.
-    #[clap(long, default_value_t)]
-    pub store_id: u64,
-    /// Restore keyspace meta or not.
     #[clap(long)]
-    pub with_keyspace_meta: bool,
+    pub store_id: u64,
 }
 
-pub(crate) fn execute_restore(args: RestoreArgs) {
+#[derive(Args)]
+struct RestorePDArgs {
+    /// The path of the config file.
+    #[clap(long)]
+    pub config: PathBuf,
+    /// The name of the backup file.
+    #[clap(long)]
+    pub name: String,
+}
+
+pub(crate) fn execute_restore_command(cmd: RestoreCommand) {
+    match cmd.command {
+        Tikv(args) => execute_restore_tikv(args),
+        PD(args) => execute_restore_pd(args),
+    }
+}
+
+fn execute_restore_tikv(args: RestoreTiKVArgs) {
     let result = std::fs::read(args.config);
     if result.is_err() {
         error!("failed to read config file {:?}", result.unwrap_err());
@@ -45,8 +75,36 @@ pub(crate) fn execute_restore(args: RestoreArgs) {
     }
     let data = result.unwrap();
     let config: RestoreConfig = toml::from_slice(&data).unwrap();
+    let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
+    if args.store_id > 0 {
+        rfengine::restore(
+            Box::new(s3fs),
+            &cluster_backup,
+            args.store_id,
+            &PathBuf::from(&args.path).join("raft"), // rfengine files are in raft dir.
+        );
+    }
+}
+
+fn execute_restore_pd(args: RestorePDArgs) {
+    let result = std::fs::read(args.config);
+    if result.is_err() {
+        panic!("failed to read config file {:?}", result.unwrap_err());
+    }
+    let data = result.unwrap();
+    let config: RestoreConfig = toml::from_slice(&data).unwrap();
+    let (cluster_backup, _) = get_cluster_backup_meta(&config, args.name);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(restore_pd_keyspace_meta(&config, &cluster_backup));
+}
+
+fn get_cluster_backup_meta(config: &RestoreConfig, name: String) -> (ClusterBackupMeta, S3FS) {
     let dfs_conf = config.dfs.clone();
-    let backup_key = format!("{}/backup/{}", dfs_conf.prefix, args.name);
+    let backup_key = format!("{}/backup/{}", dfs_conf.prefix, name);
     let s3fs = S3FS::new(
         dfs_conf.prefix,
         dfs_conf.s3_endpoint,
@@ -56,35 +114,18 @@ pub(crate) fn execute_restore(args: RestoreArgs) {
         dfs_conf.s3_bucket,
     );
     let runtime = s3fs.get_runtime();
-    let data = runtime
-        .block_on(s3fs.get_object(backup_key, args.name))
-        .unwrap();
+    let data = runtime.block_on(s3fs.get_object(backup_key, name)).unwrap();
     let mut cluster_backup = ClusterBackupMeta::new();
     cluster_backup.merge_from_bytes(&data).unwrap();
     println!(
-        "Restore cluster_id {}, alloc_id {}, backup_ts {}, safe_ts {}, store id {}",
+        "Restore cluster_id {}, alloc_id {}, backup_ts {}, safe_ts {}, store cnt {}",
         cluster_backup.cluster_id,
         cluster_backup.alloc_id,
         cluster_backup.backup_ts,
         cluster_backup.safe_ts,
-        args.store_id
+        cluster_backup.stores.len()
     );
-    if args.with_keyspace_meta {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(restore_pd_keyspace_meta(&config, &cluster_backup));
-    }
-    if args.store_id > 0 {
-        rfengine::restore(
-            Box::new(s3fs),
-            &cluster_backup,
-            args.store_id,
-            &PathBuf::from(&args.path).join("raft"), // rfengine files are in raft dir.
-        );
-    }
+    (cluster_backup, s3fs)
 }
 
 // Mainly ref `recoverFromNewPDCluster` in `pd-recover`.
