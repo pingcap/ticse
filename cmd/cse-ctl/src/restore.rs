@@ -6,16 +6,17 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use etcd_client::{
-    Certificate, Compare, CompareOp, ConnectOptions, Identity, TlsOptions, Txn, TxnOp,
-};
+use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 use kvengine::dfs::{DFSConfig, DFS, S3FS};
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
 use slog_global::{error, info};
 
-use crate::restore::Commands::{Tikv, PD};
+use crate::{
+    common::generate_etcd_connect_opt,
+    restore::Commands::{Tikv, PD},
+};
 
 const PD_ROOT_PATH: &str = "/pd";
 const PD_CLUSTER_ID_PATH: &str = "/pd/cluster_id";
@@ -130,15 +131,7 @@ fn get_cluster_backup_meta(config: &RestoreConfig, name: String) -> (ClusterBack
 
 // Mainly ref `recoverFromNewPDCluster` in `pd-recover`.
 async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMeta) {
-    let mut option = ConnectOptions::new();
-    if !config.security.ca_path.is_empty() {
-        let (ca, cert, key) = config.security.load_certs().unwrap();
-        option = option.with_tls(
-            TlsOptions::new()
-                .ca_certificate(Certificate::from_pem(ca))
-                .identity(Identity::from_pem(cert, key)),
-        );
-    }
+    let option = generate_etcd_connect_opt(&config.security).unwrap();
     let mut etcd_client = etcd_client::Client::connect(&config.pd.endpoints, Some(option))
         .await
         .unwrap();
@@ -201,7 +194,9 @@ async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMe
         .await
         .unwrap();
     if !resp.succeeded() {
-        panic!("Failed to restore pd keyspace meta");
+        panic!(
+            "Failed to restore pd keyspace meta, please JUST start a new pd-server without tikv nodes."
+        );
     }
     info!(
         "Restore PD {} meta data(revision: {}) of cluster {} successfully",
