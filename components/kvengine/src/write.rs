@@ -167,17 +167,11 @@ impl Engine {
                     self.refresh_shard_states(&shard);
                     shard.properties.set(k.as_str(), v.chunk());
                 }
-            } else if k == TRIM_OVER_BOUND_PROPOSAL {
-                let proposal = TrimOverBoundProposal::unmarshal(v.chunk());
-                info!(
-                    "shard {} apply trim_over_bound_proposal: {:?}",
-                    shard.tag(),
-                    proposal
-                );
-                if proposal.source_shard_id() == Some(shard.id)
-                    || proposal.target_shard_id() == Some(shard.id)
-                {
-                    shard.set_trim_over_bound(TRIM_OVER_BOUND_ENABLE);
+            } else if k == TRIM_OVER_BOUND {
+                let value = TrimOverBound::unmarshal(v.chunk());
+                if value.need_for_shard(shard.id) {
+                    info!("shard {} apply trim_over_bound: {:?}", shard.tag(), value);
+                    shard.set_trim_over_bound(v.chunk());
                     let data = shard.get_data();
                     if data.has_mem_over_bound_data() {
                         wb.set_switch_mem_table();

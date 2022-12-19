@@ -139,8 +139,8 @@ pub struct ShardStats {
     pub compaction_level: usize,
     pub compaction_score: f64,
     pub delete_prefixes: String,
-    pub smallest: Vec<u8>,
-    pub biggest: Vec<u8>,
+    pub smallest: Option<Vec<u8>>,
+    pub biggest: Option<Vec<u8>>,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
@@ -164,8 +164,6 @@ pub struct LevelStats {
     pub old_entries: usize,
     pub tombs: usize,
     pub kv_size: u64,
-    pub smallest: Vec<u8>,
-    pub biggest: Vec<u8>,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
@@ -188,8 +186,8 @@ impl super::Shard {
         let mut old_entries = 0;
         let mut tombs = 0;
         let mut kv_size = 0;
-        let mut smallest = GLOBAL_SHARD_END_KEY.to_vec();
-        let mut biggest = vec![];
+        let mut smallest: Option<Vec<u8>> = None;
+        let mut biggest: Option<Vec<u8>> = None;
         let data = self.get_data();
         let mem_table_count = data.mem_tbls.len();
         let mut mem_table_size = 0;
@@ -221,11 +219,11 @@ impl super::Shard {
                     }
                 }
             }
-            if l0_tbl.smallest() < smallest.as_slice() {
-                smallest = l0_tbl.smallest().to_vec();
+            if smallest.map_or(true, |smallest| l0_tbl.smallest() < smallest.as_slice()) {
+                smallest = Some(l0_tbl.smallest().to_vec());
             }
-            if l0_tbl.biggest() > biggest.as_slice() {
-                biggest = l0_tbl.biggest().to_vec();
+            if biggest.map_or(true, |biggest| l0_tbl.biggest() > biggest.as_slice()) {
+                biggest = Some(l0_tbl.biggest().to_vec());
             }
         }
         total_size += l0_table_size;
@@ -238,8 +236,6 @@ impl super::Shard {
                 let mut level_stats = LevelStats::default();
                 level_stats.level = l.level;
                 level_stats.num_tables = l.tables.len();
-                level_stats.smallest = GLOBAL_SHARD_END_KEY.to_vec();
-                level_stats.biggest = vec![];
                 for t in l.tables.as_slice() {
                     if data.cover_full_table(t.smallest(), t.biggest()) {
                         level_stats.data_size += t.size();
@@ -264,11 +260,11 @@ impl super::Shard {
                         partial_tbls += 1;
                     }
                     level_stats.max_ts = max_ts_by_cf(level_stats.max_ts, cf, t.max_ts);
-                    if t.smallest() < level_stats.smallest.as_slice() {
-                        level_stats.smallest = t.smallest().to_vec();
+                    if smallest.map_or(true, |smallest| t.smallest() < smallest.as_slice()) {
+                        smallest = Some(t.smallest().to_vec());
                     }
-                    if t.biggest() > level_stats.biggest.as_slice() {
-                        level_stats.biggest = t.biggest().to_vec();
+                    if biggest.map_or(true, |biggest| t.biggest() > biggest.as_slice()) {
+                        biggest = Some(t.biggest().to_vec());
                     }
                 }
                 total_size += level_stats.data_size;
@@ -279,12 +275,6 @@ impl super::Shard {
                 old_entries += level_stats.old_entries;
                 tombs += level_stats.tombs;
                 kv_size += level_stats.kv_size;
-                if level_stats.smallest < smallest {
-                    smallest = level_stats.smallest.clone();
-                }
-                if level_stats.biggest > biggest {
-                    biggest = level_stats.biggest.clone();
-                }
                 cf_stat.levels.push(level_stats);
             }
             cfs.push(cf_stat);

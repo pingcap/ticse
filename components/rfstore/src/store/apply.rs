@@ -11,7 +11,7 @@ use std::{
 
 use bytes::Buf;
 use fail::fail_point;
-use kvengine::{ChangeSet, Engine, SnapAccess, TrimOverBoundProposal, TRIM_OVER_BOUND_PROPOSAL};
+use kvengine::{ChangeSet, Engine, SnapAccess, TrimOverBound, TRIM_OVER_BOUND};
 use kvproto::{
     metapb,
     metapb::{PeerRole, Region},
@@ -525,9 +525,9 @@ impl Applier {
                         wb.set_property(cs.get_property_key(), cs.get_property_value());
                     }
 
-                    if cs.get_property_key() == TRIM_OVER_BOUND_PROPOSAL {
-                        let proposal = TrimOverBoundProposal::unmarshal(cs.get_property_value());
-                        self.handle_trim_over_bound_proposal(ctx.router.as_ref(), proposal);
+                    if cs.get_property_key() == TRIM_OVER_BOUND {
+                        let value = TrimOverBound::unmarshal(cs.get_property_value());
+                        self.handle_trim_over_bound(value, ctx.router.as_ref());
                     }
                 }
             }
@@ -1316,26 +1316,13 @@ impl Applier {
         }
     }
 
-    fn handle_trim_over_bound_proposal(
-        &self,
-        router: Option<&RaftRouter>,
-        proposal: TrimOverBoundProposal,
-    ) {
-        info!(
-            "{} handle trim_over_bound_proposal: {:?}",
-            self.tag(),
-            proposal
-        );
-        if let Some(target) = proposal.target_shard {
+    fn handle_trim_over_bound(&self, value: TrimOverBound, router: Option<&RaftRouter>) {
+        if let Some(target) = value.target_shard {
             if target.id != self.region.get_id() {
-                info!(
-                    "{} send trim_over_bound proposal to {:?}",
-                    self.tag(),
-                    target
-                );
+                info!("{} send trim_over_bound to {:?}", self.tag(), target);
                 router
                     .unwrap()
-                    .send(target.id, PeerMsg::TrimOverBound(proposal));
+                    .send(target.id, PeerMsg::TrimOverBound(value));
             }
         }
     }

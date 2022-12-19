@@ -68,9 +68,7 @@ pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
 
 pub const TRIM_OVER_BOUND: &str = "_trim_over_bound";
-pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
-pub const TRIM_OVER_BOUND_DISABLE: &[u8] = &[];
-pub const TRIM_OVER_BOUND_PROPOSAL: &str = "_trim_over_bound_proposal";
+pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 
 impl Shard {
     pub fn new(
@@ -249,7 +247,7 @@ impl Shard {
     }
 
     pub(crate) fn set_trim_over_bound(&self, val: &[u8]) {
-        let trim_over_bound = !val.is_empty();
+        let trim_over_bound = TrimOverBound::unmarshal(val);
 
         let data = self.get_data();
         let new_data = ShardData::new(
@@ -264,8 +262,8 @@ impl Shard {
         );
         self.set_data(new_data);
 
-        if trim_over_bound {
-            info!("ready to trim_over_bound data"; "shard" => ?self.tag());
+        if trim_over_bound.need_for_shard(self.id) {
+            info!("ready to trim_over_bound data"; "shard" => ?self.tag(), "trim_over_bound" => ?trim_over_bound);
         }
     }
 
@@ -490,7 +488,7 @@ impl Shard {
             && (self.get_compaction_priority().is_some()
                 || self.get_data().ready_to_destroy_range()
                 || self.get_data().ready_to_truncate_ts()
-                || self.get_data().ready_to_trim_over_bound())
+                || self.ready_to_trim_over_bound())
     }
 
     pub(crate) fn add_parent_mem_tbls(&self, parent: Arc<Shard>) {
@@ -510,6 +508,11 @@ impl Shard {
             shard_data.cfs.clone(),
         );
         self.set_data(new_data);
+    }
+
+    pub fn ready_to_trim_over_bound(&self) -> bool {
+        let data = self.get_data();
+        data.trim_over_bound.need_for_shard(self.id) && !data.has_mem_over_bound_data()
     }
 }
 
@@ -533,7 +536,7 @@ impl ShardData {
             end,
             DeletePrefixes::default(),
             None,
-            false,
+            TrimOverBound::default(),
             vec![CFTable::new()],
             vec![],
             [ShardCF::new(0), ShardCF::new(1), ShardCF::new(2)],
@@ -545,7 +548,7 @@ impl ShardData {
         end: Bytes,
         del_prefixes: DeletePrefixes,
         truncate_ts: Option<TruncateTs>,
-        trim_over_bound: bool,
+        trim_over_bound: TrimOverBound,
         mem_tbls: Vec<memtable::CFTable>,
         l0_tbls: Vec<L0Table>,
         cfs: [ShardCF; 3],
@@ -571,7 +574,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) end: Bytes,
     pub(crate) del_prefixes: DeletePrefixes,
     pub(crate) truncate_ts: Option<TruncateTs>,
-    pub(crate) trim_over_bound: bool,
+    pub(crate) trim_over_bound: TrimOverBound,
     pub(crate) mem_tbls: Vec<memtable::CFTable>,
     pub(crate) l0_tbls: Vec<L0Table>,
     pub(crate) cfs: [ShardCF; 3],
@@ -751,10 +754,6 @@ impl ShardDataCore {
         && !self.mem_tbls.iter().any(|mem_tbl| {
             mem_tbl.data_max_ts() > self.truncate_ts.unwrap().inner()
         })
-    }
-
-    pub fn ready_to_trim_over_bound(&self) -> bool {
-        self.trim_over_bound && !self.has_mem_over_bound_data()
     }
 }
 
@@ -1206,19 +1205,35 @@ pub(crate) fn need_update_truncate_ts(cur: Option<TruncateTs>, new: TruncateTs) 
     new <= cur.unwrap()
 }
 
-#[derive(Clone, Copy, Default, Debug)]
-pub struct TrimOverBoundProposal {
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct TrimOverBound {
     pub source_shard: Option<IDVer>, // `None` means no trim.
     pub target_shard: Option<IDVer>,
 }
 
-impl TrimOverBoundProposal {
+impl TrimOverBound {
     pub fn marshal(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(4 * U64_SIZE);
-        buf.put_u64_le(self.source_shard.map_or(0, |x| x.id));
-        buf.put_u64_le(self.source_shard.map_or(0, |x| x.ver));
-        buf.put_u64_le(self.target_shard.map_or(0, |x| x.id));
-        buf.put_u64_le(self.target_shard.map_or(0, |x| x.ver));
+        let mut buf = Vec::with_capacity(
+            2 + self.source_shard.is_some() as usize * 2 * U64_SIZE
+                + self.target_shard.is_some() as usize * 2 * U64_SIZE,
+        );
+
+        if let Some(source) = self.source_shard {
+            buf.put_u8(1);
+            buf.put_u64_le(source.id);
+            buf.put_u64_le(source.ver);
+        } else {
+            buf.put_u8(0);
+        }
+
+        if let Some(target) = self.target_shard {
+            buf.put_u8(1);
+            buf.put_u64_le(target.id);
+            buf.put_u64_le(target.ver);
+        } else {
+            buf.put_u8(0);
+        }
+
         buf
     }
 
@@ -1226,11 +1241,19 @@ impl TrimOverBoundProposal {
         if data.is_empty() {
             return Self::default();
         }
-        let source = IDVer::new(data.get_u64_le(), data.get_u64_le());
-        let target = IDVer::new(data.get_u64_le(), data.get_u64_le());
+        let source_shard = if data.get_u8() == 1 {
+            Some(IDVer::new(data.get_u64_le(), data.get_u64_le()))
+        } else {
+            None
+        };
+        let target_shard = if data.get_u8() == 1 {
+            Some(IDVer::new(data.get_u64_le(), data.get_u64_le()))
+        } else {
+            None
+        };
         Self {
-            source_shard: if source.id > 0 { Some(source) } else { None },
-            target_shard: if target.id > 0 { Some(target) } else { None },
+            source_shard,
+            target_shard,
         }
     }
 
@@ -1240,6 +1263,10 @@ impl TrimOverBoundProposal {
 
     pub fn target_shard_id(&self) -> Option<u64> {
         self.target_shard.map(|x| x.id)
+    }
+
+    pub fn need_for_shard(&self, shard_id: u64) -> bool {
+        Some(shard_id) == self.source_shard_id() || Some(shard_id) == self.target_shard_id()
     }
 }
 
@@ -1364,5 +1391,31 @@ mod tests {
             truncate_ts
         );
         assert_eq!(truncate_ts.inner(), ts);
+    }
+
+    #[test]
+    fn test_trim_over_bound() {
+        let cases = vec![
+            (None, None),
+            (Some(IDVer { id: 1, ver: 2 }), None),
+            (None, Some(IDVer { id: 2, ver: 3 })),
+            (Some(IDVer { id: 1, ver: 2 }), Some(IDVer { id: 2, ver: 3 })),
+        ];
+
+        for (source_shard, target_shard) in cases {
+            let trim_over_bound = TrimOverBound {
+                source_shard,
+                target_shard,
+            };
+            assert_eq!(
+                trim_over_bound,
+                TrimOverBound::unmarshal(trim_over_bound.marshal().as_slice())
+            );
+        }
+
+        assert_eq!(
+            TrimOverBound::default(),
+            TrimOverBound::unmarshal(vec![].as_slice())
+        );
     }
 }

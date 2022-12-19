@@ -466,7 +466,7 @@ impl Engine {
         if shard.get_data().ready_to_truncate_ts() {
             return self.truncate_ts(&shard).transpose();
         }
-        if shard.get_data().ready_to_trim_over_bound() {
+        if shard.ready_to_trim_over_bound() {
             return Some(self.trim_over_bound(&shard));
         }
         let pri = shard.get_compaction_priority()?;
@@ -745,7 +745,7 @@ impl Engine {
 
     fn trim_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
         let data = shard.get_data();
-        assert!(data.trim_over_bound);
+        assert!(data.trim_over_bound.need_for_shard(shard.id));
         // Tables that are entirely over bound.
         let mut deletes = vec![];
         // Tables that are partially over bound.
@@ -807,7 +807,7 @@ impl Engine {
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
         cs.set_property_key(TRIM_OVER_BOUND.to_string());
-        cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
+        cs.set_property_value(data.trim_over_bound.marshal());
         Ok(cs)
     }
 
@@ -1876,7 +1876,7 @@ impl CompactRunner {
                 .map(|shard| {
                     shard.get_data().ready_to_destroy_range()
                         || shard.get_data().ready_to_truncate_ts()
-                        || shard.get_data().ready_to_trim_over_bound()
+                        || shard.ready_to_trim_over_bound()
                 })
                 .unwrap_or(false)
         }) {
