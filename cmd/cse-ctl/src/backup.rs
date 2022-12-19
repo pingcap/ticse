@@ -415,7 +415,7 @@ async fn backup_pd_keyspace_meta(
     let old_revision = cluster_backup_meta.meta_revision;
     let get_option = etcd_client::GetOptions::new()
         .with_prefix()
-        .with_revision(old_revision);
+        .with_min_mod_revision(old_revision);
     let mut min_revision = i64::MAX;
     let mut new_meta_cnt = 0;
     for path in PD_KEY_SPACE_META_PATH {
