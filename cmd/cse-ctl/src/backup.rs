@@ -15,7 +15,10 @@ use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use security::SecurityConfig;
 use slog_global::{error, info, warn};
 
-use crate::common::{create_pd_client, get_all_stores_except_tiflash, send_request_to_store};
+use crate::common::{
+    create_pd_client, generate_etcd_connect_opt, get_all_stores_except_tiflash,
+    send_request_to_store,
+};
 const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
 const BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
 
@@ -410,7 +413,7 @@ async fn backup_pd_keyspace_meta(
     cluster_backup_meta: &mut ClusterBackupMeta,
 ) -> Result<()> {
     let cluster_id = cluster_backup_meta.cluster_id;
-    let option = etcd_client::ConnectOptions::new();
+    let option = generate_etcd_connect_opt(&config.security).unwrap();
     let mut etcd_client = etcd_client::Client::connect(&config.pd.endpoints, Some(option)).await?;
     let old_revision = cluster_backup_meta.meta_revision;
     let get_option = etcd_client::GetOptions::new()
