@@ -174,8 +174,8 @@ impl Engine {
                     shard.tag(),
                     proposal
                 );
-                if proposal.source_shard_id == Some(shard.id)
-                    || proposal.target_shard_id == Some(shard.id)
+                if proposal.source_shard_id() == Some(shard.id)
+                    || proposal.target_shard_id() == Some(shard.id)
                 {
                     shard.set_trim_over_bound(TRIM_OVER_BOUND_ENABLE);
                     let data = shard.get_data();

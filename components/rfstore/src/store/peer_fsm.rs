@@ -12,7 +12,7 @@ use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    Shard, TrimOverBoundProposal, TruncateTs, DEL_PREFIXES_KEY, TRIM_OVER_BOUND_PROPOSAL,
+    IDVer, Shard, TrimOverBoundProposal, TruncateTs, DEL_PREFIXES_KEY, TRIM_OVER_BOUND_PROPOSAL,
     TRUNCATE_TS_KEY,
 };
 use kvproto::{
@@ -219,6 +219,9 @@ impl<'a> PeerMsgHandler<'a> {
                 }
                 PeerMsg::PrepareCommitMergeResult(res) => {
                     self.on_prepared_commit_merge(res);
+                }
+                PeerMsg::TrimOverBound(proposal) => {
+                    self.propose_trim_over_bound(proposal.target_shard.unwrap().ver, proposal);
                 }
             }
         }
@@ -749,15 +752,18 @@ impl<'a> PeerMsgHandler<'a> {
                 kv.check_merge(id, version, target_id, target_version)?;
 
             info!(
-                "[DEBUG]check_merge_proposal, source_over_bound:{}, target_over_bound:{}",
+                "check_merge_proposal, source_over_bound:{}, target_over_bound:{}",
                 source_over_bound, target_over_bound
             );
             if source_over_bound || target_over_bound {
-                // Propose trim over bound data.
                 let proposal = TrimOverBoundProposal {
-                    source_shard_id: if source_over_bound { Some(id) } else { None },
-                    target_shard_id: if target_over_bound {
-                        Some(target_id)
+                    source_shard: if source_over_bound {
+                        Some(IDVer::new(id, version))
+                    } else {
+                        None
+                    },
+                    target_shard: if target_over_bound {
+                        Some(IDVer::new(target_id, target_version))
                     } else {
                         None
                     },
@@ -1267,7 +1273,7 @@ impl<'a> PeerMsgHandler<'a> {
                 let err_msg = resp.response.get_header().get_error().get_message();
                 warn!("{} failed to propose trim_over_bound: {:?}", tag, err_msg);
             } else {
-                info!("{} proposed trim_over_bound", tag);
+                info!("{} proposed trim_over_bound {:?}", tag, proposal);
             }
         }));
         self.propose_raft_command(cmd, cb, None);

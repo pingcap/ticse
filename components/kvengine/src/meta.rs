@@ -187,6 +187,8 @@ impl ShardMeta {
                         .properties
                         .set(cs.get_property_key(), cs.get_property_value()),
                 };
+            } else if cs.get_property_key() == TRIM_OVER_BOUND_PROPOSAL {
+                // No action, do not persist trim_over_bound proposal.
             } else {
                 self.properties
                     .set(cs.get_property_key(), cs.get_property_value());

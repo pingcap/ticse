@@ -1208,15 +1208,17 @@ pub(crate) fn need_update_truncate_ts(cur: Option<TruncateTs>, new: TruncateTs) 
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct TrimOverBoundProposal {
-    pub source_shard_id: Option<u64>, // `None` means no trim.
-    pub target_shard_id: Option<u64>,
+    pub source_shard: Option<IDVer>, // `None` means no trim.
+    pub target_shard: Option<IDVer>,
 }
 
 impl TrimOverBoundProposal {
     pub fn marshal(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(2 * U64_SIZE);
-        buf.put_u64_le(self.source_shard_id.unwrap_or(0));
-        buf.put_u64_le(self.target_shard_id.unwrap_or(0));
+        let mut buf = Vec::with_capacity(4 * U64_SIZE);
+        buf.put_u64_le(self.source_shard.map_or(0, |x| x.id));
+        buf.put_u64_le(self.source_shard.map_or(0, |x| x.ver));
+        buf.put_u64_le(self.target_shard.map_or(0, |x| x.id));
+        buf.put_u64_le(self.target_shard.map_or(0, |x| x.ver));
         buf
     }
 
@@ -1224,12 +1226,20 @@ impl TrimOverBoundProposal {
         if data.is_empty() {
             return Self::default();
         }
-        let source = data.get_u64_le();
-        let target = data.get_u64_le();
+        let source = IDVer::new(data.get_u64_le(), data.get_u64_le());
+        let target = IDVer::new(data.get_u64_le(), data.get_u64_le());
         Self {
-            source_shard_id: if source > 0 { Some(source) } else { None },
-            target_shard_id: if target > 0 { Some(target) } else { None },
+            source_shard: if source.id > 0 { Some(source) } else { None },
+            target_shard: if target.id > 0 { Some(target) } else { None },
         }
+    }
+
+    pub fn source_shard_id(&self) -> Option<u64> {
+        self.source_shard.map(|x| x.id)
+    }
+
+    pub fn target_shard_id(&self) -> Option<u64> {
+        self.target_shard.map(|x| x.id)
     }
 }
 

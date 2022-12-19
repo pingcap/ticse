@@ -520,14 +520,14 @@ impl Applier {
             TYPE_ENGINE_META => {
                 let cs = cl.get_change_set().unwrap();
                 if !cs.get_property_key().is_empty() {
+                    if !cs.has_destroy_range() && !cs.has_truncate_ts() && !cs.has_trim_over_bound()
+                    {
+                        wb.set_property(cs.get_property_key(), cs.get_property_value());
+                    }
+
                     if cs.get_property_key() == TRIM_OVER_BOUND_PROPOSAL {
                         let proposal = TrimOverBoundProposal::unmarshal(cs.get_property_value());
                         self.handle_trim_over_bound_proposal(ctx.router.as_ref(), proposal);
-                    } else if !cs.has_destroy_range()
-                        && !cs.has_truncate_ts()
-                        && !cs.has_trim_over_bound()
-                    {
-                        wb.set_property(cs.get_property_key(), cs.get_property_value());
                     }
                 }
             }
@@ -1321,11 +1321,22 @@ impl Applier {
         router: Option<&RaftRouter>,
         proposal: TrimOverBoundProposal,
     ) {
-        let shard_id = self.region.get_id();
-        if proposal.target_shard_id == Some(shard_id) {
-            // TODO: send trim_over_bound proposal to target shard.
-            info!("send trim_over_bound proposal to {}", shard_id);
-            let _router = router.unwrap();
+        info!(
+            "{} handle trim_over_bound_proposal: {:?}",
+            self.tag(),
+            proposal
+        );
+        if let Some(target) = proposal.target_shard {
+            if target.id != self.region.get_id() {
+                info!(
+                    "{} send trim_over_bound proposal to {:?}",
+                    self.tag(),
+                    target
+                );
+                router
+                    .unwrap()
+                    .send(target.id, PeerMsg::TrimOverBound(proposal));
+            }
         }
     }
 }
