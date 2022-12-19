@@ -170,7 +170,7 @@ impl Engine {
             } else if k == TRIM_OVER_BOUND {
                 let value = TrimOverBound::unmarshal(v.chunk());
                 if value.need_for_shard(shard.id) {
-                    info!("shard {} apply trim_over_bound: {:?}", shard.tag(), value);
+                    info!("{} apply trim_over_bound: {:?}", shard.tag(), value);
                     shard.set_trim_over_bound(v.chunk());
                     let data = shard.get_data();
                     if data.has_mem_over_bound_data() {

@@ -4,7 +4,7 @@ use std::cmp;
 
 use bytes::Buf;
 
-use crate::{load_bool, EXTRA_CF, GLOBAL_SHARD_END_KEY, NUM_CFS, WRITE_CF};
+use crate::{load_bool, EXTRA_CF, NUM_CFS, WRITE_CF};
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -219,10 +219,16 @@ impl super::Shard {
                     }
                 }
             }
-            if smallest.map_or(true, |smallest| l0_tbl.smallest() < smallest.as_slice()) {
+            if smallest
+                .as_ref()
+                .map_or(true, |smallest| l0_tbl.smallest() < smallest.as_slice())
+            {
                 smallest = Some(l0_tbl.smallest().to_vec());
             }
-            if biggest.map_or(true, |biggest| l0_tbl.biggest() > biggest.as_slice()) {
+            if biggest
+                .as_ref()
+                .map_or(true, |biggest| l0_tbl.biggest() > biggest.as_slice())
+            {
                 biggest = Some(l0_tbl.biggest().to_vec());
             }
         }
@@ -260,10 +266,16 @@ impl super::Shard {
                         partial_tbls += 1;
                     }
                     level_stats.max_ts = max_ts_by_cf(level_stats.max_ts, cf, t.max_ts);
-                    if smallest.map_or(true, |smallest| t.smallest() < smallest.as_slice()) {
+                    if smallest
+                        .as_ref()
+                        .map_or(true, |smallest| t.smallest() < smallest.as_slice())
+                    {
                         smallest = Some(t.smallest().to_vec());
                     }
-                    if biggest.map_or(true, |biggest| t.biggest() > biggest.as_slice()) {
+                    if biggest
+                        .as_ref()
+                        .map_or(true, |biggest| t.biggest() > biggest.as_slice())
+                    {
                         biggest = Some(t.biggest().to_vec());
                     }
                 }

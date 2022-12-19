@@ -421,7 +421,7 @@ impl ShardMeta {
     }
 
     fn apply_trim_over_bound(&mut self, cs: &pb::ChangeSet) {
-        debug!("apply trim_over_bound in meta {:?}", self.id);
+        debug!("apply changeset.trim_over_bound in meta {:?}", self.id);
         assert!(cs.has_trim_over_bound());
         self.apply_table_change(cs.get_trim_over_bound());
         self.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);

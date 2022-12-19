@@ -519,11 +519,12 @@ impl Applier {
             }
             TYPE_ENGINE_META => {
                 let cs = cl.get_change_set().unwrap();
-                if !cs.get_property_key().is_empty() {
-                    if !cs.has_destroy_range() && !cs.has_truncate_ts() && !cs.has_trim_over_bound()
-                    {
-                        wb.set_property(cs.get_property_key(), cs.get_property_value());
-                    }
+                if !cs.get_property_key().is_empty()
+                    && !cs.has_destroy_range()
+                    && !cs.has_truncate_ts()
+                    && !cs.has_trim_over_bound()
+                {
+                    wb.set_property(cs.get_property_key(), cs.get_property_value());
 
                     if cs.get_property_key() == TRIM_OVER_BOUND {
                         let value = TrimOverBound::unmarshal(cs.get_property_value());

@@ -263,7 +263,11 @@ impl Shard {
         self.set_data(new_data);
 
         if trim_over_bound.need_for_shard(self.id) {
-            info!("ready to trim_over_bound data"; "shard" => ?self.tag(), "trim_over_bound" => ?trim_over_bound);
+            info!(
+                "{} ready to trim_over_bound: {:?}",
+                self.tag(),
+                trim_over_bound
+            );
         }
     }
 

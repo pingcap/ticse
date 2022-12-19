@@ -389,7 +389,7 @@ impl EngineCore {
     }
 
     fn apply_trim_over_bound(&self, shard: &Shard, cs: &ChangeSet) {
-        debug!("apply trim_over_bound in engine, shard {:?}", shard.tag());
+        debug!("{} apply changeset.trim_over_bound in engine", shard.tag());
         assert!(cs.has_trim_over_bound());
         let data = shard.get_data();
         let tc = cs.get_trim_over_bound();
