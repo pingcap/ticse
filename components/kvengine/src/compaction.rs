@@ -245,6 +245,7 @@ pub struct CompactionRequest {
     pub block_size: usize,
     pub max_table_size: usize,
     pub compression_tp: u8,
+    pub compression_lvl: i32,
     pub file_ids: Vec<u64>,
 }
 
@@ -592,6 +593,7 @@ impl Engine {
             block_size: self.opts.table_builder_options.block_size,
             max_table_size: self.opts.table_builder_options.max_table_size,
             compression_tp: self.opts.table_builder_options.compression_tps[level],
+            compression_lvl: self.opts.table_builder_options.compression_lvl,
             overlap: level == 0,
             tops: vec![],
             bottoms: vec![],
@@ -957,7 +959,7 @@ impl CompactL0Helper {
     fn new(cf: usize, req: &CompactionRequest) -> Self {
         Self {
             cf,
-            builder: sstable::Builder::new(0, req.block_size, req.compression_tp),
+            builder: sstable::Builder::new(0, req.block_size, req.compression_tp, req.compression_lvl),
             last_key: BytesMut::new(),
             skip_key: BytesMut::new(),
             safe_ts: req.safe_ts,
@@ -1063,7 +1065,7 @@ pub(crate) fn compact_tables(
 
     let mut last_key = BytesMut::new();
     let mut skip_key = BytesMut::new();
-    let mut builder = sstable::Builder::new(0, req.block_size, req.compression_tp);
+    let mut builder = sstable::Builder::new(0, req.block_size, req.compression_tp, req.compression_lvl);
     let mut id_idx = 0;
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut reach_end = false;
@@ -1349,7 +1351,7 @@ fn compact_destroy_range(
             (data, smallest.to_vec(), biggest.to_vec())
         } else {
             let t = sstable::SSTable::new(Arc::new(file), None, false).unwrap();
-            let mut builder = sstable::Builder::new(new_id, req.block_size, t.compression_type());
+            let mut builder = sstable::Builder::new(new_id, req.block_size, t.compression_type(), req.compression_lvl);
             let mut iter = t.new_iterator(false, false);
             iter.rewind();
             while iter.valid() {
@@ -1456,7 +1458,7 @@ fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>) -> Resul
             (data, smallest.to_vec(), biggest.to_vec())
         } else {
             let t = sstable::SSTable::new(Arc::new(file), None, false).unwrap();
-            let mut builder = sstable::Builder::new(new_id, req.block_size, t.compression_type());
+            let mut builder = sstable::Builder::new(new_id, req.block_size, t.compression_type(), req.compression_lvl);
             let mut iter = t.new_iterator(false, false);
             iter.rewind();
             while iter.valid() {

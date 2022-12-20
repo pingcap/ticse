@@ -904,6 +904,9 @@ impl TiKVServer {
         let cf_opt = &conf.rocksdb.writecf;
         kv_opts.table_builder_options.block_size = cf_opt.block_size.0 as usize;
         kv_opts.table_builder_options.max_table_size = cf_opt.target_file_size_base.0 as usize;
+        kv_opts.table_builder_options.compression_lvl = conf.dfs.zstd_compression_level.parse().unwrap_or_else(|_| {
+            fatal!("invalid zstd compression level: {}", conf.dfs.zstd_compression_level)
+        });
         let opts = Arc::new(kv_opts);
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
         let meta_iter = recoverer.clone();
