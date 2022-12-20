@@ -205,7 +205,6 @@ where
                 pb_error_inc(label, header.get_error());
                 resp.set_error(header.take_error());
             }
-
             Ok(resp)
         }
     }
