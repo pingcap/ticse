@@ -146,44 +146,43 @@ impl CompactionClient {
         }
     }
 
-    pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
+    pub(crate) fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
             local_compact(self.dfs.clone(), &req)
         } else {
-            let mut retry_cnt = 0;
-            loop {
-                match self
-                    .remote_compact(&req, remote_compactor.remote_url.clone())
-                    .await
-                {
-                    result @ Ok(_) => break result,
-                    Err(e @ IncompatibleRemoteCompactor { .. }) => {
-                        warn!("fall back to local compactor due to error: {:?}", e);
-                        break local_compact(self.dfs.clone(), &req);
-                    }
-                    Err(e) => {
-                        retry_cnt += 1;
-                        let tag = ShardTag::from_comp_req(&req);
-                        error!(
-                            "shard {} cf: {} level: {} remote compaction failed {:?}, retrying {} remote compactor {}",
-                            tag, req.cf, req.level, e, retry_cnt, remote_compactor.remote_url
-                        );
+            let client = self.clone();
+            let (tx, rx) = tikv_util::mpsc::bounded(1);
+            self.dfs.get_runtime().spawn(async move {
+                let mut retry_cnt = 0;
+                let result = loop {
+                    match client.remote_compact(&req, remote_compactor.remote_url.clone()).await {
+                        result @ Ok(_) => break result,
+                        Err(e @ IncompatibleRemoteCompactor { .. }) => {
+                            warn!("fall back to local compactor due to error: {:?}", e);
+                            break local_compact(client.dfs.clone(), &req);
+                        }
+                        Err(e) => {
+                            retry_cnt += 1;
+                            let tag = ShardTag::from_comp_req(&req);
+                            error!("shard {} cf: {} level: {} remote compaction failed {:?}, retrying {} remote compactor {}",
+                                   tag, req.cf, req.level, e, retry_cnt, remote_compactor.remote_url);
 
-                        if remote_compactor.permanent && retry_cnt >= 5
-                            || !remote_compactor.permanent && retry_cnt >= 3
-                        {
-                            retry_cnt = 0;
-                            self.delete_remote_compactor(&remote_compactor);
-                            remote_compactor = self.get_remote_compactor();
+                            if remote_compactor.permanent && retry_cnt >= 5 || !remote_compactor.permanent && retry_cnt >= 3 {
+                                retry_cnt = 0;
+                                client.delete_remote_compactor(&remote_compactor);
+                                remote_compactor = client.get_remote_compactor();
+                            }
+                            if remote_compactor.remote_url.is_empty() {
+                                break local_compact(client.dfs.clone(), &req)
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
                         }
-                        if remote_compactor.remote_url.is_empty() {
-                            break local_compact(self.dfs.clone(), &req);
-                        }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
-                }
-            }
+                };
+                tx.send(result).unwrap();
+            });
+            rx.recv().unwrap()
         }
     }
 
@@ -497,7 +496,7 @@ impl Engine {
         Some((self.build_compact_ln_request(shard, &cd), Some(cd)))
     }
 
-    pub(crate) async fn compact(&self, id_ver: IDVer) -> Option<Result<pb::ChangeSet>> {
+    pub(crate) fn compact(&self, id_ver: IDVer) -> Option<Result<pb::ChangeSet>> {
         let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
         let tag = shard.tag();
         if !shard.ready_to_compact() {
@@ -506,13 +505,13 @@ impl Engine {
         }
         // Destroy range & truncate ts has higher priority than compaction.
         if shard.get_data().ready_to_destroy_range() {
-            return Some(self.destroy_range(&shard).await);
+            return Some(self.destroy_range(&shard));
         }
         if shard.get_data().ready_to_truncate_ts() {
-            return self.truncate_ts(&shard).await.transpose();
+            return self.truncate_ts(&shard).transpose();
         }
         if shard.ready_to_trim_over_bound() {
-            return Some(self.trim_over_bound(&shard).await);
+            return Some(self.trim_over_bound(&shard));
         }
         let pri = shard.get_compaction_priority()?;
         let (req, cd) = self.build_compact_request(&shard, pri)?;
@@ -555,7 +554,7 @@ impl Engine {
                 return Some(Ok(cs));
             }
         }
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact(req))
     }
 
     pub(crate) fn build_compact_l0_request(&self, shard: &Shard) -> Option<CompactionRequest> {
@@ -670,7 +669,7 @@ impl Engine {
         req
     }
 
-    async fn destroy_range(&self, shard: &Shard) -> Result<pb::ChangeSet> {
+    fn destroy_range(&self, shard: &Shard) -> Result<pb::ChangeSet> {
         let data = shard.get_data();
         assert!(!data.del_prefixes.is_empty());
         // Tables that full covered by delete-prefixes.
@@ -729,7 +728,7 @@ impl Engine {
             req.in_place_compact_files = overlaps;
             req.del_prefixes = data.del_prefixes.marshal();
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
-            let mut cs = self.comp_client.compact(req).await?;
+            let mut cs = self.comp_client.compact(req)?;
             let dr = cs.mut_destroy_range();
             deletes.extend(dr.take_table_deletes().into_iter());
             dr.set_table_deletes(deletes.into());
@@ -742,7 +741,7 @@ impl Engine {
         Ok(cs)
     }
 
-    pub(crate) async fn truncate_ts(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+    pub(crate) fn truncate_ts(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
         let data = shard.get_data();
         let truncate_ts = data.truncate_ts.unwrap();
 
@@ -779,7 +778,7 @@ impl Engine {
             req.truncate_ts = Some(truncate_ts.inner());
             req.in_place_compact_files = overlaps;
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
-            self.comp_client.compact(req).await?
+            self.comp_client.compact(req)?
         };
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
@@ -788,7 +787,7 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    async fn trim_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
+    fn trim_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
         let data = shard.get_data();
         assert!(data.trim_over_bound.need_for_shard(shard.id));
         // Tables that are entirely over bound.
@@ -843,7 +842,7 @@ impl Engine {
             req.set_trim_over_bound();
             req.in_place_compact_files = overlaps;
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
-            let mut cs = self.comp_client.compact(req).await?;
+            let mut cs = self.comp_client.compact(req)?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
             tc.set_table_deletes(deletes.into());
@@ -1796,18 +1795,10 @@ pub(crate) struct CompactRunner {
     notified: HashSet<IDVer>,
     /// `pending` contains shards that want to do compaction but the job queue is full now.
     pending: HashSet<IDVer>,
-    worker: tokio::runtime::Runtime,
 }
 
 impl CompactRunner {
     pub(crate) fn new(engine: Engine, rx: mpsc::Receiver<CompactMsg>) -> Self {
-        let worker = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(engine.opts.num_compactors)
-            .enable_all()
-            .thread_name("compaction_worker")
-            .build()
-            .unwrap();
-
         Self {
             engine,
             rx,
@@ -1815,7 +1806,6 @@ impl CompactRunner {
             running: Default::default(),
             notified: Default::default(),
             pending: Default::default(),
-            worker,
         }
     }
 
@@ -1850,8 +1840,8 @@ impl CompactRunner {
         let task_id = self.task_id;
         self.running.insert(id_ver, task_id);
         let engine = self.engine.clone();
-        self.worker.spawn(async move {
-            let result = Box::new(engine.compact(id_ver).await);
+        std::thread::spawn(move || {
+            let result = Box::new(engine.compact(id_ver));
             engine
                 .compact_tx
                 .send(CompactMsg::Finish {
