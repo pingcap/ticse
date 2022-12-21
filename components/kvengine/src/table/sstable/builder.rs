@@ -23,7 +23,6 @@ pub const BLOCK_FORMAT_V1: u32 = 1;
 pub const NO_COMPRESSION: u8 = 0;
 pub const LZ4_COMPRESSION: u8 = 1;
 pub const ZSTD_COMPRESSION: u8 = 2;
-pub const ZSTD_COMPRESSION_DEFAULT_LEVEL: i32 = 5;
 pub const TABLE_FORMAT_V1: u16 = 1;
 pub const MAGIC_NUMBER: u32 = 2940551257;
 pub const META_HAS_OLD: u8 = 1 << 1;
@@ -43,7 +42,7 @@ impl Default for TableBuilderOptions {
             block_size: 64 * 1024,
             max_table_size: 16 * 1024 * 1024,
             compression_tps: [LZ4_COMPRESSION, ZSTD_COMPRESSION, ZSTD_COMPRESSION],
-            compression_lvl: ZSTD_COMPRESSION_DEFAULT_LEVEL,
+            compression_lvl: 3,
         }
     }
 }

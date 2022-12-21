@@ -35,7 +35,7 @@ impl Default for Config {
             s3_bucket: "".to_string(),
             s3_region: "".to_string(),
             remote_compactor_addr: "".to_string(),
-            zstd_compression_level: "3".to_string(),
+            zstd_compression_level: "".to_string(),
             remote_analyzer_addr: "".to_string(),
         }
     }
