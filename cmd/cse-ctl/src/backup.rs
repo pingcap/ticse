@@ -23,7 +23,7 @@ const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
 const BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
 
 // keyspace meta in pd is "/pd/$cluster_id/PD_KEYSPACE_META_PATH"
-const PD_KEY_SPACE_META_PATH: [&str; 2] = ["keyspaces", "region_label/keyspaces/"];
+const PD_KEY_SPACE_META_PATH: [&str; 3] = ["keyspaces", "region_label/keyspaces/", "rules"];
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -416,11 +416,17 @@ async fn backup_pd_keyspace_meta(
     let option = generate_etcd_connect_opt(&config.security).unwrap();
     let mut etcd_client = etcd_client::Client::connect(&config.pd.endpoints, Some(option)).await?;
     let old_revision = cluster_backup_meta.meta_revision;
+    // Keyspace meta will not be deleted even keyspace is deleted
+    // So incremental backup can be used.
     let get_option = etcd_client::GetOptions::new()
         .with_prefix()
         .with_min_mod_revision(old_revision);
     let mut min_revision = i64::MAX;
     let mut new_meta_cnt = 0;
+    // Only backup raw key-value pairs in etcd.
+    // Content is not parsed as it's hard to align to the format with PD repo.
+    // User cannot set placement rule in serverless cluster expect the tiflash replica.
+    // So all placement rules are created inner, backup all of them.
     for path in PD_KEY_SPACE_META_PATH {
         let mut meta_path = format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned();
         loop {

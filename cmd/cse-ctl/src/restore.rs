@@ -195,7 +195,7 @@ async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMe
         .unwrap();
     if !resp.succeeded() {
         panic!(
-            "Failed to restore pd keyspace meta, please JUST start a new pd-server without tikv nodes."
+            "Failed to restore pd keyspace meta, please JUST start new pd-server(s) without tikv nodes."
         );
     }
     info!(
