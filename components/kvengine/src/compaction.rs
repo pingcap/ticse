@@ -11,7 +11,6 @@ use std::{
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
-use futures::executor::block_on;
 use kvenginepb as pb;
 use protobuf::Message;
 use slog_global::error;
@@ -150,9 +149,19 @@ impl CompactionClient {
         if remote_compactor.remote_url.is_empty() {
             local_compact(self.dfs.clone(), &req)
         } else {
+            let (tx, rx) = tikv_util::mpsc::bounded(1);
+            let req = Arc::new(req);
             let mut retry_cnt = 0;
             loop {
-                match block_on(self.remote_compact(&req, remote_compactor.remote_url.clone())) {
+                let tx = tx.clone();
+                let req_clone = req.clone();
+                let client = self.clone();
+                let remote_url = remote_compactor.remote_url.clone();
+                self.dfs.get_runtime().spawn(async move {
+                    let result = client.remote_compact(&req_clone, remote_url).await;
+                    tx.send(result).unwrap();
+                });
+                match rx.recv().unwrap() {
                     result @ Ok(_) => break result,
                     Err(e) => {
                         retry_cnt += 1;
