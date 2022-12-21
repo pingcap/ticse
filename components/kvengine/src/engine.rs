@@ -93,7 +93,11 @@ impl Engine {
             compact_tx,
             fs: fs.clone(),
             cache,
-            comp_client: CompactionClient::new(fs.clone(), opts.remote_compactor_addr.clone()),
+            comp_client: CompactionClient::new(
+                fs.clone(),
+                opts.remote_compactor_addr.clone(),
+                opts.num_compactors,
+            ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
             tmp_file_id: AtomicU64::new(0),

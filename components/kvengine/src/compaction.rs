@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cmp,
     cmp::Ordering as CmpOrdering,
     collections::{HashMap, HashSet},
     iter::Iterator as StdIterator,
@@ -11,6 +12,7 @@ use std::{
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
+use http::StatusCode;
 use kvenginepb as pb;
 use protobuf::Message;
 use slog_global::error;
@@ -22,7 +24,7 @@ use crate::{
         search,
         sstable::{self, InMemFile, L0Builder, SSTable},
     },
-    Error::RemoteCompaction,
+    Error::{IncompatibleRemoteCompactor, RemoteCompaction},
     Iterator, EXTRA_CF, LOCK_CF, WRITE_CF, *,
 };
 
@@ -68,15 +70,23 @@ pub struct CompactionClient {
     dfs: Arc<dyn dfs::DFS>,
     remote_compactors: Arc<Mutex<RemoteCompactors>>,
     client: Option<hyper::Client<hyper::client::HttpConnector>>,
+    worker: Arc<tokio::runtime::Runtime>,
 }
 
 impl CompactionClient {
-    pub(crate) fn new(dfs: Arc<dyn dfs::DFS>, remote_url: String) -> Self {
+    pub(crate) fn new(dfs: Arc<dyn dfs::DFS>, remote_url: String, num_compactors: usize) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
+        let worker = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(num_compactors)
+            .enable_all()
+            .thread_name("compaction_worker")
+            .build()
+            .unwrap();
         Self {
             dfs,
             remote_compactors: Arc::new(Mutex::new(remote_compactors)),
             client: Some(hyper::Client::new()),
+            worker: Arc::new(worker),
         }
     }
 
@@ -151,11 +161,15 @@ impl CompactionClient {
         } else {
             let mut client = self.clone();
             let (tx, rx) = tikv_util::mpsc::bounded(1);
-            self.dfs.get_runtime().spawn(async move {
+            self.worker.spawn(async move {
                 let mut retry_cnt = 0;
                 let result = loop {
                     match client.remote_compact(&req, remote_compactor.remote_url.clone()).await {
                         result @ Ok(_) => break result,
+                        Err(e @ IncompatibleRemoteCompactor {..}) => {
+                            warn!("fall back to local compactor due to error: {:?}", e);
+                            break local_compact(client.dfs.clone(), &req)
+                        }
                         Err(e) => {
                             retry_cnt += 1;
                             if remote_compactor.permanent && retry_cnt >= 5 || !remote_compactor.permanent && retry_cnt >= 3 {
@@ -187,19 +201,25 @@ impl CompactionClient {
         let body_str = serde_json::to_string(&comp_req).unwrap();
         let req = hyper::Request::builder()
             .method(hyper::Method::POST)
-            .uri(remote_url)
+            .uri(remote_url.clone())
             .header("content-type", "application/json")
             .body(hyper::Body::from(body_str))?;
         let tag = ShardTag::from_comp_req(comp_req);
         info!("{} send request to remote compactor", tag);
         let response = self.client.as_ref().unwrap().request(req).await?;
         info!("{} got response from remote compactor", tag);
-        let success = response.status().is_success();
+        let status = response.status();
         let body = hyper::body::to_bytes(response.into_body()).await?;
-        if !success {
-            return Err(RemoteCompaction(
-                String::from_utf8_lossy(body.chunk()).to_string(),
-            ));
+        if !status.is_success() {
+            let err_msg = String::from_utf8_lossy(body.chunk()).to_string();
+            return if status == StatusCode::NOT_IMPLEMENTED {
+                Err(IncompatibleRemoteCompactor {
+                    url: remote_url,
+                    msg: err_msg,
+                })
+            } else {
+                Err(RemoteCompaction(err_msg))
+            };
         }
         let mut cs = pb::ChangeSet::new();
         if let Err(err) = cs.merge_from_bytes(&body) {
@@ -208,6 +228,14 @@ impl CompactionClient {
         Ok(cs)
     }
 }
+
+/// Version Compatibility of Remote Compactor
+/// When add new feature to remote compactor:
+///  1. Increase `CURRENT_COMPACTOR_VERSION` by 1.
+///  2. Allocate the new value of `CURRENT_COMPACTOR_VERSION` as the required version of the new feature.
+///  3. Set `CompactionRequest.compactor_version` as required version on requesting compact.
+pub const CURRENT_COMPACTOR_VERSION: u32 = 0;
+const COMPACTOR_VERSION_FOR_TRIM_OVER_BOUND: u32 = 1;
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -234,9 +262,10 @@ pub struct CompactionRequest {
     /// to filter out data with version > `truncated_ts`.
     pub truncate_ts: Option<u64>,
 
+    /// Requires `compactor_version >= 1`.
     /// If `trim_over_bound` is true, `in_place_compact_files` will be compacted in place
     /// to filter out data out of shard bound.
-    pub trim_over_bound: bool,
+    trim_over_bound: bool,
 
     // Used for L1+ compaction.
     pub bottoms: Vec<u64>,
@@ -250,6 +279,26 @@ pub struct CompactionRequest {
     pub max_table_size: usize,
     pub compression_tp: u8,
     pub file_ids: Vec<u64>,
+
+    pub compactor_version: u32, // TMP
+}
+
+impl CompactionRequest {
+    pub fn compactor_version(&self) -> u32 {
+        self.compactor_version
+    }
+
+    pub fn set_trim_over_bound(&mut self) {
+        self.trim_over_bound = true;
+        self.compactor_version = cmp::max(
+            self.compactor_version,
+            COMPACTOR_VERSION_FOR_TRIM_OVER_BOUND,
+        );
+    }
+
+    pub fn trim_over_bound(&self) -> bool {
+        self.trim_over_bound
+    }
 }
 
 pub struct CompactDef {
@@ -593,7 +642,6 @@ impl Engine {
             del_prefixes: vec![],
             in_place_compact_files: vec![],
             truncate_ts: None,
-            trim_over_bound: false,
             cf,
             level,
             safe_ts: load_u64(&self.managed_safe_ts),
@@ -605,6 +653,7 @@ impl Engine {
             bottoms: vec![],
             multi_cf_bottoms: vec![],
             file_ids: vec![],
+            ..Default::default()
         }
     }
 
@@ -732,6 +781,7 @@ impl Engine {
         } else {
             let mut req = self.new_compact_request(shard, 0, 0);
             req.truncate_ts = Some(truncate_ts.inner());
+            req.compactor_version = 1; // TMP
             req.in_place_compact_files = overlaps;
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
             self.comp_client.compact(req)?
@@ -795,7 +845,7 @@ impl Engine {
             cs
         } else {
             let mut req = self.new_compact_request(shard, 0, 0);
-            req.trim_over_bound = true;
+            req.set_trim_over_bound();
             req.in_place_compact_files = overlaps;
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
             let mut cs = self.comp_client.compact(req)?;
@@ -1301,6 +1351,21 @@ pub async fn handle_remote_compaction(
             .unwrap());
     }
     let comp_req: CompactionRequest = result.unwrap();
+
+    if comp_req.compactor_version() > CURRENT_COMPACTOR_VERSION {
+        warn!(
+            "received incompatible compactor-version({}). Upgrade tikv-worker (version:{}). Request: {:?}",
+            comp_req.compactor_version(),
+            CURRENT_COMPACTOR_VERSION,
+            comp_req,
+        );
+        let err_str = format!("incompatible compactor version ({CURRENT_COMPACTOR_VERSION})");
+        return Ok(hyper::Response::builder()
+            .status(StatusCode::NOT_IMPLEMENTED)
+            .body(err_str.into())
+            .unwrap());
+    }
+
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let result = local_compact(dfs, &comp_req);
@@ -1350,7 +1415,7 @@ fn local_compact(dfs: Arc<dyn dfs::DFS>, req: &CompactionRequest) -> Result<pb::
         return Ok(cs);
     }
 
-    if req.trim_over_bound {
+    if req.trim_over_bound() {
         info!("start trim_over_bound for {}", tag);
         let tc = compact_trim_over_bound(req, dfs)?;
         cs.set_trim_over_bound(tc);
@@ -1597,7 +1662,7 @@ fn compact_trim_over_bound(
     req: &CompactionRequest,
     dfs: Arc<dyn dfs::DFS>,
 ) -> Result<pb::TableChange> {
-    assert!(req.trim_over_bound && !req.in_place_compact_files.is_empty());
+    assert!(req.trim_over_bound() && !req.in_place_compact_files.is_empty());
     assert_eq!(req.in_place_compact_files.len(), req.file_ids.len());
 
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
