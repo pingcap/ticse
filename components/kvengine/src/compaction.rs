@@ -11,6 +11,7 @@ use std::{
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
+use futures::executor::block_on;
 use kvenginepb as pb;
 use protobuf::Message;
 use slog_global::error;
@@ -102,7 +103,7 @@ impl CompactionClient {
         };
     }
 
-    pub fn delete_remote_compactor(&mut self, remote_compactor: &RemoteCompactor) {
+    pub fn delete_remote_compactor(&self, remote_compactor: &RemoteCompactor) {
         let mut remote_compactors = self.remote_compactors.lock().unwrap();
         if !remote_compactor.permanent {
             remote_compactors
@@ -149,33 +150,31 @@ impl CompactionClient {
         if remote_compactor.remote_url.is_empty() {
             local_compact(self.dfs.clone(), &req)
         } else {
-            let mut client = self.clone();
-            let (tx, rx) = tikv_util::mpsc::bounded(1);
-            self.dfs.get_runtime().spawn(async move {
-                let mut retry_cnt = 0;
-                let result = loop {
-                    match client.remote_compact(&req, remote_compactor.remote_url.clone()).await {
-                        result @ Ok(_) => break result,
-                        Err(e) => {
-                            retry_cnt += 1;
-                            if remote_compactor.permanent && retry_cnt >= 5 || !remote_compactor.permanent && retry_cnt >= 3 {
-                                retry_cnt = 0;
-                                client.delete_remote_compactor(&remote_compactor);
-                                remote_compactor = client.get_remote_compactor();
-                            }
-                            let tag = ShardTag::from_comp_req(&req);
-                            error!("shard {} cf: {} level: {} remote compaction failed {:?}, retrying {} remote compactor {}",
-                                   tag, req.cf, req.level, e, retry_cnt, remote_compactor.remote_url);
-                            if remote_compactor.remote_url.is_empty() {
-                                break local_compact(client.dfs.clone(), &req)
-                            }
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut retry_cnt = 0;
+            loop {
+                match block_on(self.remote_compact(&req, remote_compactor.remote_url.clone())) {
+                    result @ Ok(_) => break result,
+                    Err(e) => {
+                        retry_cnt += 1;
+                        if remote_compactor.permanent && retry_cnt >= 5
+                            || !remote_compactor.permanent && retry_cnt >= 3
+                        {
+                            retry_cnt = 0;
+                            self.delete_remote_compactor(&remote_compactor);
+                            remote_compactor = self.get_remote_compactor();
                         }
+                        let tag = ShardTag::from_comp_req(&req);
+                        error!(
+                            "shard {} cf: {} level: {} remote compaction failed {:?}, retrying {} remote compactor {}",
+                            tag, req.cf, req.level, e, retry_cnt, remote_compactor.remote_url
+                        );
+                        if remote_compactor.remote_url.is_empty() {
+                            break local_compact(self.dfs.clone(), &req);
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
                     }
-                };
-                tx.send(result).unwrap();
-            });
-            rx.recv().unwrap()
+                }
+            }
         }
     }
 
