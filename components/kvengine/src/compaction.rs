@@ -164,6 +164,12 @@ impl CompactionClient {
                     }
                     Err(e) => {
                         retry_cnt += 1;
+                        let tag = ShardTag::from_comp_req(&req);
+                        error!(
+                            "shard {} cf: {} level: {} remote compaction failed {:?}, retrying {} remote compactor {}",
+                            tag, req.cf, req.level, e, retry_cnt, remote_compactor.remote_url
+                        );
+
                         if remote_compactor.permanent && retry_cnt >= 5
                             || !remote_compactor.permanent && retry_cnt >= 3
                         {
@@ -171,11 +177,6 @@ impl CompactionClient {
                             self.delete_remote_compactor(&remote_compactor);
                             remote_compactor = self.get_remote_compactor();
                         }
-                        let tag = ShardTag::from_comp_req(&req);
-                        error!(
-                            "shard {} cf: {} level: {} remote compaction failed {:?}, retrying {} remote compactor {}",
-                            tag, req.cf, req.level, e, retry_cnt, remote_compactor.remote_url
-                        );
                         if remote_compactor.remote_url.is_empty() {
                             break local_compact(self.dfs.clone(), &req);
                         }
