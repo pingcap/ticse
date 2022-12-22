@@ -4,6 +4,7 @@ use std::mem;
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
+use kvengine::TrimOverBoundParameter;
 use kvproto::raft_cmdpb::{CustomRequest, RaftCmdRequest};
 use protobuf::Message;
 
@@ -27,6 +28,7 @@ pub const TYPE_ONE_PC: CustomRaftlogType = 6;
 pub const TYPE_ENGINE_META: CustomRaftlogType = 7;
 pub const TYPE_RESOLVE_LOCK: CustomRaftlogType = 8;
 pub const TYPE_SWITCH_MEM_TABLE: CustomRaftlogType = 9;
+pub const TYPE_TRIGGER_TRIM_OVER_BOUND: CustomRaftlogType = 10;
 
 const HEADER_SIZE: usize = 2;
 
@@ -179,6 +181,11 @@ impl CustomRaftLog<'a> {
         let mut bin = &self.data[HEADER_SIZE..];
         bin.get_u64_le()
     }
+
+    pub(crate) fn get_trigger_trim_over_bound(&self) -> TrimOverBoundParameter {
+        let bin = &self.data[HEADER_SIZE..];
+        TrimOverBoundParameter::unmarshal(bin)
+    }
 }
 
 pub struct CustomBuilder {
@@ -261,6 +268,13 @@ impl CustomBuilder {
         assert_eq!(self.buf.len(), HEADER_SIZE);
         self.buf.put_u64_le(current_size);
         self.set_type(TYPE_SWITCH_MEM_TABLE)
+    }
+
+    pub fn set_trigger_trim_over_bound(&mut self, parameter: &TrimOverBoundParameter) {
+        assert_eq!(self.buf.len(), HEADER_SIZE);
+        let data = parameter.marshal();
+        self.buf.extend_from_slice(&data);
+        self.set_type(TYPE_TRIGGER_TRIM_OVER_BOUND);
     }
 
     pub fn set_type(&mut self, tp: CustomRaftlogType) {

@@ -8,10 +8,11 @@ use std::{
     },
 };
 
-use bytes::Buf;
+use bytes::{Buf, BufMut};
 use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use slog_global::info;
+use tikv_util::codec::number::U64_SIZE;
 
 use crate::*;
 
@@ -295,4 +296,100 @@ pub fn get_split_shard_index(split_keys: &[Vec<u8>], key: &[u8]) -> usize {
         }
     }
     split_keys.len()
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct TrimOverBoundParameter {
+    pub source_shard: Option<IDVer>, // `None` means no trim.
+    pub target_shard: Option<IDVer>,
+}
+
+impl TrimOverBoundParameter {
+    pub fn marshal(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(
+            2 + self.source_shard.is_some() as usize * 2 * U64_SIZE
+                + self.target_shard.is_some() as usize * 2 * U64_SIZE,
+        );
+
+        if let Some(source) = self.source_shard {
+            buf.put_u8(1);
+            buf.put_u64_le(source.id);
+            buf.put_u64_le(source.ver);
+        } else {
+            buf.put_u8(0);
+        }
+
+        if let Some(target) = self.target_shard {
+            buf.put_u8(1);
+            buf.put_u64_le(target.id);
+            buf.put_u64_le(target.ver);
+        } else {
+            buf.put_u8(0);
+        }
+
+        buf
+    }
+
+    pub fn unmarshal(mut data: &[u8]) -> Self {
+        if data.is_empty() {
+            return Self::default();
+        }
+        let source_shard = if data.get_u8() == 1 {
+            Some(IDVer::new(data.get_u64_le(), data.get_u64_le()))
+        } else {
+            None
+        };
+        let target_shard = if data.get_u8() == 1 {
+            Some(IDVer::new(data.get_u64_le(), data.get_u64_le()))
+        } else {
+            None
+        };
+        Self {
+            source_shard,
+            target_shard,
+        }
+    }
+
+    pub fn source_shard_id(&self) -> Option<u64> {
+        self.source_shard.map(|x| x.id)
+    }
+
+    pub fn target_shard_id(&self) -> Option<u64> {
+        self.target_shard.map(|x| x.id)
+    }
+
+    pub fn is_for_shard(&self, shard_id: u64) -> bool {
+        Some(shard_id) == self.source_shard_id() || Some(shard_id) == self.target_shard_id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_trim_over_bound_parameter() {
+        let cases = vec![
+            (None, None),
+            (Some(IDVer { id: 1, ver: 2 }), None),
+            (None, Some(IDVer { id: 2, ver: 3 })),
+            (Some(IDVer { id: 1, ver: 2 }), Some(IDVer { id: 2, ver: 3 })),
+        ];
+
+        for (source_shard, target_shard) in cases {
+            let trim_over_bound = TrimOverBoundParameter {
+                source_shard,
+                target_shard,
+            };
+            assert_eq!(
+                trim_over_bound,
+                TrimOverBoundParameter::unmarshal(trim_over_bound.marshal().as_slice())
+            );
+        }
+
+        assert_eq!(
+            TrimOverBoundParameter::default(),
+            TrimOverBoundParameter::unmarshal(vec![].as_slice())
+        );
+    }
 }

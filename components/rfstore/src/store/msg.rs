@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc};
 
-use kvengine::TrimOverBound;
+use kvengine::TrimOverBoundParameter;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
     metapb, pdpb,
@@ -34,7 +34,7 @@ pub enum PeerMsg {
     PrepareChangeSetResult(kvengine::Result<kvengine::ChangeSet>),
     PrepareCommitMergeResult(kvengine::Result<kvengine::ChangeSet>),
     Persisted(PersistReady),
-    TrimOverBound(TrimOverBound),
+    TriggerTrimOverBound(TrimOverBoundParameter),
 }
 
 impl PeerMsg {

@@ -12,7 +12,7 @@ use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    IDVer, Shard, TrimOverBound, TruncateTs, DEL_PREFIXES_KEY, TRIM_OVER_BOUND, TRUNCATE_TS_KEY,
+    IDVer, Shard, TrimOverBoundParameter, TruncateTs, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY,
 };
 use kvproto::{
     import_sstpb::SwitchMode,
@@ -219,8 +219,8 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::PrepareCommitMergeResult(res) => {
                     self.on_prepared_commit_merge(res);
                 }
-                PeerMsg::TrimOverBound(value) => {
-                    self.propose_trim_over_bound(value.target_shard.unwrap().ver, value);
+                PeerMsg::TriggerTrimOverBound(parameter) => {
+                    self.trigger_trim_over_bound(parameter.target_shard.unwrap().ver, parameter);
                 }
             }
         }
@@ -755,7 +755,7 @@ impl<'a> PeerMsgHandler<'a> {
                 source_over_bound, target_over_bound
             );
             if source_over_bound || target_over_bound {
-                let value = TrimOverBound {
+                let parameter = TrimOverBoundParameter {
                     source_shard: if source_over_bound {
                         Some(IDVer::new(id, version))
                     } else {
@@ -767,7 +767,7 @@ impl<'a> PeerMsgHandler<'a> {
                         None
                     },
                 };
-                self.propose_trim_over_bound(version, value);
+                self.trigger_trim_over_bound(version, parameter);
                 return Err(kvengine::Error::CheckMerge(format!(
                     "shards have over bound data, source:{source_over_bound}, target:{target_over_bound}"
                 ))
@@ -1249,30 +1249,30 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, callback, None);
     }
 
-    fn propose_trim_over_bound(&mut self, shard_ver: u64, value: TrimOverBound) {
+    fn trigger_trim_over_bound(&mut self, shard_ver: u64, parameter: TrimOverBoundParameter) {
         if !self.peer.is_leader() {
             return;
         }
         let tag = self.peer.tag();
         let id_ver = tag.id_ver;
         if shard_ver != id_ver.ver() {
-            warn!("{} trim_over_bound version not match", tag);
+            warn!("{} trigger_trim_over_bound version not match", tag);
             return;
         }
         let mut cmd = self.new_raft_cmd_request();
-        let mut cs = kvengine::new_change_set(id_ver.id(), id_ver.ver());
-        cs.set_property_key(TRIM_OVER_BOUND.to_string());
-        cs.set_property_value(value.marshal());
         let mut custom_builder = CustomBuilder::new();
-        custom_builder.set_change_set(&cs);
+        custom_builder.set_trigger_trim_over_bound(&parameter);
         cmd.set_custom_request(custom_builder.build());
 
         let cb = Callback::write(Box::new(move |resp| {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
-                warn!("{} failed to propose trim_over_bound: {:?}", tag, err_msg);
+                warn!("{} failed to trigger trim_over_bound: {:?}", tag, err_msg);
             } else {
-                info!("{} proposed trim_over_bound {:?}", tag, value);
+                info!(
+                    "{} trigger trim_over_bound successfully {:?}",
+                    tag, parameter
+                );
             }
         }));
         self.propose_raft_command(cmd, cb, None);

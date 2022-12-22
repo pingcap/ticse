@@ -793,7 +793,7 @@ impl Engine {
 
     fn trim_over_bound(&self, shard: &Shard, compression_lvl: i32) -> Result<pb::ChangeSet> {
         let data = shard.get_data();
-        assert!(data.trim_over_bound.need_for_shard(shard.id));
+        assert!(data.trim_over_bound);
         // Tables that are entirely over bound.
         let mut deletes = vec![];
         // Tables that are partially over bound.
@@ -855,7 +855,7 @@ impl Engine {
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
         cs.set_property_key(TRIM_OVER_BOUND.to_string());
-        cs.set_property_value(data.trim_over_bound.marshal());
+        cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
         Ok(cs)
     }
 

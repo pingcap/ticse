@@ -244,7 +244,7 @@ impl RaftWorker {
             PeerMsg::PrepareChangeSetResult(_) => {}
             PeerMsg::Persisted(_) => {}
             PeerMsg::PrepareCommitMergeResult(_) => {}
-            PeerMsg::TrimOverBound(_) => {}
+            PeerMsg::TriggerTrimOverBound(_) => {}
         }
     }
 

@@ -400,7 +400,7 @@ impl EngineCore {
             shard.end.clone(),
             data.del_prefixes.clone(),
             data.truncate_ts,
-            TrimOverBound::default(),
+            false,
             data.mem_tbls.clone(),
             new_l0s,
             new_cfs,

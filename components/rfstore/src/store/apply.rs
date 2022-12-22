@@ -11,7 +11,9 @@ use std::{
 
 use bytes::Buf;
 use fail::fail_point;
-use kvengine::{ChangeSet, Engine, SnapAccess, TrimOverBound, TRIM_OVER_BOUND};
+use kvengine::{
+    ChangeSet, Engine, SnapAccess, TrimOverBoundParameter, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE,
+};
 use kvproto::{
     metapb,
     metapb::{PeerRole, Region},
@@ -525,11 +527,6 @@ impl Applier {
                     && !cs.has_trim_over_bound()
                 {
                     wb.set_property(cs.get_property_key(), cs.get_property_value());
-
-                    if cs.get_property_key() == TRIM_OVER_BOUND {
-                        let value = TrimOverBound::unmarshal(cs.get_property_value());
-                        self.handle_trim_over_bound(value, ctx.router.as_ref());
-                    }
                 }
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
@@ -542,6 +539,10 @@ impl Applier {
                 if self.mut_mem_table_state(engine).mem_table_size >= switch_mem_table_size {
                     wb.set_switch_mem_table();
                 }
+            }
+            TYPE_TRIGGER_TRIM_OVER_BOUND => {
+                let parameter = cl.get_trigger_trim_over_bound();
+                self.trigger_trim_over_bound(parameter, wb, ctx.router.as_ref());
             }
             _ => panic!("unknown custom log type"),
         }
@@ -1317,13 +1318,30 @@ impl Applier {
         }
     }
 
-    fn handle_trim_over_bound(&self, value: TrimOverBound, router: Option<&RaftRouter>) {
-        if let Some(target) = value.target_shard {
+    fn trigger_trim_over_bound(
+        &self,
+        parameter: TrimOverBoundParameter,
+        wb: &mut kvengine::WriteBatch,
+        router: Option<&RaftRouter>,
+    ) {
+        info!(
+            "{} apply trigger_trim_over_bound: {:?}",
+            self.tag(),
+            parameter
+        );
+        if parameter.is_for_shard(self.region.get_id()) {
+            wb.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE);
+        }
+        if let Some(target) = parameter.target_shard {
             if target.id != self.region.get_id() {
-                info!("{} send trim_over_bound to {:?}", self.tag(), target);
+                info!(
+                    "{} send trigger_trim_over_bound to {:?}",
+                    self.tag(),
+                    target
+                );
                 router
                     .unwrap()
-                    .send(target.id, PeerMsg::TrimOverBound(value));
+                    .send(target.id, PeerMsg::TriggerTrimOverBound(parameter));
             }
         }
     }
