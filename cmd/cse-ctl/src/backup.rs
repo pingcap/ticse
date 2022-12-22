@@ -21,9 +21,9 @@ use crate::common::{
 };
 const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
 const BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
-
+const MAX_BATCH_GET_CNT: i64 = 128;
 // keyspace meta in pd is "/pd/$cluster_id/PD_KEYSPACE_META_PATH"
-const PD_KEY_SPACE_META_PATH: [&str; 3] = ["keyspaces", "region_label/keyspaces/", "rules"];
+const PD_KEY_SPACE_META_PATH: [&str; 3] = ["keyspaces/", "region_label/keyspaces/", "rules/"];
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -419,8 +419,9 @@ async fn backup_pd_keyspace_meta(
     // Keyspace meta will not be deleted even keyspace is deleted
     // So incremental backup can be used.
     let get_option = etcd_client::GetOptions::new()
-        .with_prefix()
-        .with_min_mod_revision(old_revision);
+        .with_from_key()
+        .with_min_mod_revision(old_revision)
+        .with_limit(MAX_BATCH_GET_CNT);
     let mut min_revision = i64::MAX;
     let mut new_meta_cnt = 0;
     // Only backup raw key-value pairs in etcd.
@@ -428,20 +429,26 @@ async fn backup_pd_keyspace_meta(
     // User cannot set placement rule in serverless cluster expect the tiflash replica.
     // So all placement rules are created inner, backup all of them.
     for path in PD_KEY_SPACE_META_PATH {
-        let mut meta_path = format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned();
+        let prefix = format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned();
+        let mut seek_key = prefix.clone();
         loop {
-            let resp = etcd_client.get(meta_path, Some(get_option.clone())).await?;
+            let resp = etcd_client.get(seek_key, Some(get_option.clone())).await?;
+            let mut more = resp.more();
             for kv in resp.kvs() {
+                if !kv.key().starts_with(&prefix) {
+                    more = false;
+                    break;
+                }
+                new_meta_cnt += 1;
                 cluster_backup_meta
                     .mut_keyspace_meta()
                     .insert(kv.key().to_vec(), kv.value().to_vec());
             }
-            new_meta_cnt += resp.kvs().len();
             min_revision = std::cmp::min(min_revision, resp.header().map_or(0, |h| h.revision()));
-            if !resp.more() {
+            if !more {
                 break;
             }
-            meta_path = resp.kvs().last().unwrap().key().to_owned();
+            seek_key = resp.kvs().last().unwrap().key().to_owned();
         }
     }
     if min_revision != i64::MAX {
