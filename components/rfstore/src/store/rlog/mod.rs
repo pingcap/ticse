@@ -312,6 +312,10 @@ pub fn is_engine_meta_log(data: &[u8]) -> bool {
     data[0] == TYPE_ENGINE_META
 }
 
+pub fn is_trigger_trim_over_bound(data: &[u8]) -> bool {
+    data[0] == TYPE_TRIGGER_TRIM_OVER_BOUND
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct TrimOverBoundParameter {
     pub source_shard: Option<IDVer>, // `None` means no trim.

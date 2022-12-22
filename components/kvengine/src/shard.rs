@@ -477,6 +477,10 @@ impl Shard {
         self.get_data().has_over_bound_data()
     }
 
+    pub fn get_trim_over_bound(&self) -> bool {
+        self.get_data().trim_over_bound
+    }
+
     pub fn data_all_persisted(&self) -> bool {
         self.data.read().unwrap().all_presisted()
     }

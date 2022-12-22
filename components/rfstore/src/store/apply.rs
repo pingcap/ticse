@@ -540,7 +540,7 @@ impl Applier {
             }
             TYPE_TRIGGER_TRIM_OVER_BOUND => {
                 let parameter = cl.get_trigger_trim_over_bound();
-                self.trigger_trim_over_bound(parameter, wb, ctx.router.as_ref());
+                self.trigger_trim_over_bound(parameter, wb, engine, ctx.router.as_ref());
             }
             _ => panic!("unknown custom log type"),
         }
@@ -1320,6 +1320,7 @@ impl Applier {
         &self,
         parameter: TrimOverBoundParameter,
         wb: &mut kvengine::WriteBatch,
+        engine: &Engine,
         router: Option<&RaftRouter>,
     ) {
         info!(
@@ -1327,20 +1328,29 @@ impl Applier {
             self.tag(),
             parameter
         );
-        if parameter.is_for_shard(self.region.get_id()) {
-            wb.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE);
-        }
-        if let Some(target) = parameter.target_shard {
-            if target.id != self.region.get_id() {
-                info!(
-                    "{} send trigger_trim_over_bound to {:?}",
-                    self.tag(),
-                    target
-                );
-                router
-                    .unwrap()
-                    .send(target.id, PeerMsg::TriggerTrimOverBound(parameter));
+
+        let shard_id = self.region.get_id();
+        if parameter.is_for_shard(shard_id) {
+            let shard = engine.get_shard(shard_id).unwrap();
+            if !shard.get_trim_over_bound() && shard.has_over_bound_data() {
+                wb.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE);
             }
+        }
+
+        match (parameter.target_shard, router) {
+            (Some(target), Some(router)) if target.id != shard_id => {
+                if let Some(target_shard) = engine.get_shard(target.id) {
+                    if !target_shard.get_trim_over_bound() && target_shard.has_over_bound_data() {
+                        info!(
+                            "{} send trigger_trim_over_bound to {:?}",
+                            self.tag(),
+                            target
+                        );
+                        router.send(target.id, PeerMsg::TriggerTrimOverBound(parameter));
+                    }
+                };
+            }
+            _ => {}
         }
     }
 }
