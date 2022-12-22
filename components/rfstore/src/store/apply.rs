@@ -11,9 +11,7 @@ use std::{
 
 use bytes::Buf;
 use fail::fail_point;
-use kvengine::{
-    ChangeSet, Engine, SnapAccess, TrimOverBoundParameter, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE,
-};
+use kvengine::{ChangeSet, Engine, SnapAccess, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE};
 use kvproto::{
     metapb,
     metapb::{PeerRole, Region},

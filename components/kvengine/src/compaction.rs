@@ -235,7 +235,7 @@ impl CompactionClient {
 
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of remote compactor.
 /// NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add new feature to remote compactor.
-pub const CURRENT_COMPACTOR_VERSION: u32 = 1;
+const CURRENT_COMPACTOR_VERSION: u32 = 1;
 
 const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 
@@ -509,7 +509,7 @@ impl Engine {
         if shard.get_data().ready_to_truncate_ts() {
             return self.truncate_ts(&shard, compression_lvl).transpose();
         }
-        if shard.ready_to_trim_over_bound() {
+        if shard.get_data().ready_to_trim_over_bound() {
             return Some(self.trim_over_bound(&shard, compression_lvl));
         }
         let pri = shard.get_compaction_priority()?;
@@ -636,6 +636,7 @@ impl Engine {
             del_prefixes: vec![],
             in_place_compact_files: vec![],
             truncate_ts: None,
+            trim_over_bound: false,
             cf,
             level,
             safe_ts: load_u64(&self.managed_safe_ts),
@@ -648,7 +649,6 @@ impl Engine {
             multi_cf_bottoms: vec![],
             file_ids: vec![],
             compactor_version: CURRENT_COMPACTOR_VERSION,
-            ..Default::default()
         }
     }
 
@@ -1973,7 +1973,7 @@ impl CompactRunner {
                 .map(|shard| {
                     shard.get_data().ready_to_destroy_range()
                         || shard.get_data().ready_to_truncate_ts()
-                        || shard.ready_to_trim_over_bound()
+                        || shard.get_data().ready_to_trim_over_bound()
                 })
                 .unwrap_or(false)
         }) {

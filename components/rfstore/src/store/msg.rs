@@ -2,7 +2,6 @@
 
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc};
 
-use kvengine::TrimOverBoundParameter;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
     metapb, pdpb,
@@ -16,7 +15,9 @@ use raftstore::store::util::KeysInfoFormatter;
 use tikv_util::time::Instant;
 
 use super::{Peer, RaftApplyState};
-use crate::store::{ApplyMetrics, ExecResult, Proposal, RegionIDVer, RegionSnapshot};
+use crate::store::{
+    ApplyMetrics, ExecResult, Proposal, RegionIDVer, RegionSnapshot, TrimOverBoundParameter,
+};
 
 #[derive(Debug)]
 pub enum PeerMsg {

@@ -110,12 +110,14 @@ impl Shard {
         }
         if let Some(val) = get_shard_property(TRUNCATE_TS_KEY, props) {
             // when load shard from Meta, the value maybe empty.
-            if val.len() != 0 {
+            if !val.is_empty() {
                 shard.set_truncate_ts(&val);
             }
         }
         if let Some(val) = get_shard_property(TRIM_OVER_BOUND, props) {
-            shard.set_trim_over_bound(&val);
+            if !val.is_empty() {
+                shard.set_trim_over_bound(&val);
+            }
         }
         shard
     }
@@ -489,7 +491,7 @@ impl Shard {
             && (self.get_compaction_priority().is_some()
                 || self.get_data().ready_to_destroy_range()
                 || self.get_data().ready_to_truncate_ts()
-                || self.ready_to_trim_over_bound())
+                || self.get_data().ready_to_trim_over_bound())
     }
 
     pub(crate) fn add_parent_mem_tbls(&self, parent: Arc<Shard>) {
@@ -509,11 +511,6 @@ impl Shard {
             shard_data.cfs.clone(),
         );
         self.set_data(new_data);
-    }
-
-    pub fn ready_to_trim_over_bound(&self) -> bool {
-        let data = self.get_data();
-        data.trim_over_bound && !data.has_mem_over_bound_data()
     }
 }
 
@@ -755,6 +752,10 @@ impl ShardDataCore {
         && !self.mem_tbls.iter().any(|mem_tbl| {
             mem_tbl.data_max_ts() > self.truncate_ts.unwrap().inner()
         })
+    }
+
+    pub fn ready_to_trim_over_bound(&self) -> bool {
+        self.trim_over_bound && !self.has_mem_over_bound_data()
     }
 }
 

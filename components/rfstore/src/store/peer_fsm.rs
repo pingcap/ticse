@@ -11,9 +11,7 @@ use std::{
 use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
-use kvengine::{
-    IDVer, Shard, TrimOverBoundParameter, TruncateTs, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY,
-};
+use kvengine::{IDVer, Shard, TruncateTs, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY};
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
@@ -43,9 +41,9 @@ use crate::{
         util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
         MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
         RaftCommand, RaftContext, ReadProgress, SignificantMsg, SnapState, StoreMeta, StoreMsg,
-        Ticker, PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT,
-        PEER_TICK_RAFT_LOG_GC, PEER_TICK_REPORT_REGION_BUCKETS, PEER_TICK_SPLIT_CHECK,
-        PEER_TICK_SWITCH_MEM_TABLE_CHECK,
+        Ticker, TrimOverBoundParameter, PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT,
+        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_REPORT_REGION_BUCKETS,
+        PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
     DiscardReason, Error, RaftStoreRouter, Result,
 };
@@ -1270,7 +1268,7 @@ impl<'a> PeerMsgHandler<'a> {
                 warn!("{} failed to trigger trim_over_bound: {:?}", tag, err_msg);
             } else {
                 info!(
-                    "{} trigger trim_over_bound successfully {:?}",
+                    "{} trigger trim_over_bound successfully: {:?}",
                     tag, parameter
                 );
             }
