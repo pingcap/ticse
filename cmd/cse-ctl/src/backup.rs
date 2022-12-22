@@ -449,6 +449,7 @@ async fn backup_pd_keyspace_meta(
                 break;
             }
             seek_key = resp.kvs().last().unwrap().key().to_owned();
+            seek_key.push(0); // exclude the last key
         }
     }
     if min_revision != i64::MAX {
