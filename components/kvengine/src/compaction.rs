@@ -145,7 +145,11 @@ impl CompactionClient {
         }
     }
 
-    pub(crate) fn compact(&self, req: CompactionRequest, compression_lvl: i32) -> Result<pb::ChangeSet> {
+    pub(crate) fn compact(
+        &self,
+        req: CompactionRequest,
+        compression_lvl: i32,
+    ) -> Result<pb::ChangeSet> {
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
             local_compact(self.dfs.clone(), &req, compression_lvl)
@@ -166,7 +170,7 @@ impl CompactionClient {
                     result @ Ok(_) => break result,
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         warn!("fall back to local compactor due to error: {:?}", e);
-                        break local_compact(self.dfs.clone(), &req);
+                        break local_compact(self.dfs.clone(), &req, compression_lvl);
                     }
                     Err(e) => {
                         retry_cnt += 1;
@@ -457,7 +461,11 @@ impl Engine {
         }
     }
 
-    pub(crate) fn run_compaction(&self, compact_rx: mpsc::Receiver<CompactMsg>, compression_lvl: i32) {
+    pub(crate) fn run_compaction(
+        &self,
+        compact_rx: mpsc::Receiver<CompactMsg>,
+        compression_lvl: i32,
+    ) {
         let mut runner = CompactRunner::new(self.clone(), compact_rx, compression_lvl);
         runner.run();
     }
@@ -483,7 +491,11 @@ impl Engine {
         Some((self.build_compact_ln_request(shard, &cd), Some(cd)))
     }
 
-    pub(crate) fn compact(&self, id_ver: IDVer, compression_lvl: i32) -> Option<Result<pb::ChangeSet>> {
+    pub(crate) fn compact(
+        &self,
+        id_ver: IDVer,
+        compression_lvl: i32,
+    ) -> Option<Result<pb::ChangeSet>> {
         let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
         let tag = shard.tag();
         if !shard.ready_to_compact() {
@@ -498,7 +510,7 @@ impl Engine {
             return self.truncate_ts(&shard, compression_lvl).transpose();
         }
         if shard.ready_to_trim_over_bound() {
-            return Some(self.trim_over_bound(&shard));
+            return Some(self.trim_over_bound(&shard, compression_lvl));
         }
         let pri = shard.get_compaction_priority()?;
         let (req, cd) = self.build_compact_request(&shard, pri)?;
@@ -729,7 +741,11 @@ impl Engine {
         Ok(cs)
     }
 
-    pub(crate) fn truncate_ts(&self, shard: &Shard, compression_lvl: i32) -> Result<Option<pb::ChangeSet>> {
+    pub(crate) fn truncate_ts(
+        &self,
+        shard: &Shard,
+        compression_lvl: i32,
+    ) -> Result<Option<pb::ChangeSet>> {
         let data = shard.get_data();
         let truncate_ts = data.truncate_ts.unwrap();
 
@@ -775,7 +791,7 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    fn trim_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
+    fn trim_over_bound(&self, shard: &Shard, compression_lvl: i32) -> Result<pb::ChangeSet> {
         let data = shard.get_data();
         assert!(data.trim_over_bound.need_for_shard(shard.id));
         // Tables that are entirely over bound.
@@ -830,7 +846,7 @@ impl Engine {
             req.trim_over_bound = true;
             req.in_place_compact_files = overlaps;
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
-            let mut cs = self.comp_client.compact(req)?;
+            let mut cs = self.comp_client.compact(req, compression_lvl)?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
             tc.set_table_deletes(deletes.into());
@@ -1371,7 +1387,11 @@ pub async fn handle_remote_compaction(
     }
 }
 
-fn local_compact(dfs: Arc<dyn dfs::DFS>, req: &CompactionRequest, compression_lvl: i32) -> Result<pb::ChangeSet> {
+fn local_compact(
+    dfs: Arc<dyn dfs::DFS>,
+    req: &CompactionRequest,
+    compression_lvl: i32,
+) -> Result<pb::ChangeSet> {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(req.shard_id);
     cs.set_shard_ver(req.shard_ver);
@@ -1400,7 +1420,7 @@ fn local_compact(dfs: Arc<dyn dfs::DFS>, req: &CompactionRequest, compression_lv
 
     if req.trim_over_bound {
         info!("start trim_over_bound for {}", tag);
-        let tc = compact_trim_over_bound(req, dfs)?;
+        let tc = compact_trim_over_bound(req, dfs, compression_lvl)?;
         cs.set_trim_over_bound(tc);
         info!("finish trim_over_bound for {}", tag);
         return Ok(cs);
@@ -1482,7 +1502,12 @@ fn compact_destroy_range(
             (data, smallest.to_vec(), biggest.to_vec())
         } else {
             let t = sstable::SSTable::new(Arc::new(file), None, false).unwrap();
-            let mut builder = sstable::Builder::new(new_id, req.block_size, t.compression_type(), compression_lvl);
+            let mut builder = sstable::Builder::new(
+                new_id,
+                req.block_size,
+                t.compression_type(),
+                compression_lvl,
+            );
             let mut iter = t.new_iterator(false, false);
             iter.rewind();
             while iter.valid() {
@@ -1533,7 +1558,11 @@ fn compact_destroy_range(
     Ok(destroy)
 }
 
-fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>, compression_lvl: i32) -> Result<pb::TableChange> {
+fn compact_truncate_ts(
+    req: &CompactionRequest,
+    dfs: Arc<dyn dfs::DFS>,
+    compression_lvl: i32,
+) -> Result<pb::TableChange> {
     let truncate_ts = req.truncate_ts.unwrap();
     assert!(!req.in_place_compact_files.is_empty());
 
@@ -1589,7 +1618,12 @@ fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>, compress
             (data, smallest.to_vec(), biggest.to_vec())
         } else {
             let t = sstable::SSTable::new(Arc::new(file), None, false).unwrap();
-            let mut builder = sstable::Builder::new(new_id, req.block_size, t.compression_type(), compression_lvl);
+            let mut builder = sstable::Builder::new(
+                new_id,
+                req.block_size,
+                t.compression_type(),
+                compression_lvl,
+            );
             let mut iter = t.new_iterator(false, false);
             iter.rewind();
             while iter.valid() {
@@ -1645,6 +1679,7 @@ fn compact_truncate_ts(req: &CompactionRequest, dfs: Arc<dyn dfs::DFS>, compress
 fn compact_trim_over_bound(
     req: &CompactionRequest,
     dfs: Arc<dyn dfs::DFS>,
+    compression_lvl: i32,
 ) -> Result<pb::TableChange> {
     assert!(req.trim_over_bound && !req.in_place_compact_files.is_empty());
     assert_eq!(req.in_place_compact_files.len(), req.file_ids.len());
@@ -1699,7 +1734,12 @@ fn compact_trim_over_bound(
             (data, smallest.to_vec(), biggest.to_vec())
         } else {
             let t = sstable::SSTable::new(Arc::new(file), None, false).unwrap();
-            let mut builder = sstable::Builder::new(new_id, req.block_size, t.compression_type());
+            let mut builder = sstable::Builder::new(
+                new_id,
+                req.block_size,
+                t.compression_type(),
+                compression_lvl,
+            );
             let mut iter = t.new_iterator(false, false);
             iter.seek(&req.start);
             while iter.valid() {
@@ -1790,7 +1830,11 @@ pub(crate) struct CompactRunner {
 }
 
 impl CompactRunner {
-    pub(crate) fn new(engine: Engine, rx: mpsc::Receiver<CompactMsg>, compression_lvl: i32) -> Self {
+    pub(crate) fn new(
+        engine: Engine,
+        rx: mpsc::Receiver<CompactMsg>,
+        compression_lvl: i32,
+    ) -> Self {
         Self {
             engine,
             rx,
