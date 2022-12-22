@@ -93,8 +93,6 @@ const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
 
 const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 
-const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
-
 /// A complete TiKV server.
 pub struct TiKVServer {
     config: TiKvConfig,
@@ -184,13 +182,9 @@ impl TiKVServer {
 
         // If zstd_compression_level is not set, set it to default value
         if config.dfs.zstd_compression_level.is_empty() {
-            config.dfs.zstd_compression_level = if config.dfs.remote_compactor_addr.is_empty() {
-                ZSTD_COMPRESSION_LEVEL_FOR_LOCAL.to_string()
-            } else {
-                ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.to_string()
-            };
+            config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_LOCAL.to_string();
         }
-
+        
         let dfs_conf = &config.dfs;
         let dfs: Arc<dyn DFS> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
             || dfs_conf.s3_endpoint == "local"
