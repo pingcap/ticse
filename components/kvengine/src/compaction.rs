@@ -1,7 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp,
     cmp::Ordering as CmpOrdering,
     collections::{HashMap, HashSet},
     iter::Iterator as StdIterator,
@@ -230,13 +229,9 @@ impl CompactionClient {
     }
 }
 
-/// Version Compatibility of Remote Compactor.
-/// When add new feature to remote compactor:
-///  1. Increase `CURRENT_COMPACTOR_VERSION` by 1.
-///  2. Assign the new value of `CURRENT_COMPACTOR_VERSION` as the required version of the new feature.
-///  3. Set `CompactionRequest.compactor_version` as required version on requesting compact.
+/// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of remote compactor.
+/// NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add new feature to remote compactor.
 pub const CURRENT_COMPACTOR_VERSION: u32 = 1;
-const MINIMAL_COMPACTOR_VERSION_FOR_TRIM_OVER_BOUND: u32 = 1;
 
 const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 
@@ -268,7 +263,7 @@ pub struct CompactionRequest {
     /// Requires `compactor_version >= 1`.
     /// If `trim_over_bound` is true, `in_place_compact_files` will be compacted in place
     /// to filter out data out of shard bound.
-    trim_over_bound: bool,
+    pub trim_over_bound: bool,
 
     // Used for L1+ compaction.
     pub bottoms: Vec<u64>,
@@ -283,25 +278,9 @@ pub struct CompactionRequest {
     pub compression_tp: u8,
     pub file_ids: Vec<u64>,
 
-    compactor_version: u32,
-}
-
-impl CompactionRequest {
-    pub fn compactor_version(&self) -> u32 {
-        self.compactor_version
-    }
-
-    pub fn set_trim_over_bound(&mut self) {
-        self.trim_over_bound = true;
-        self.compactor_version = cmp::max(
-            self.compactor_version,
-            MINIMAL_COMPACTOR_VERSION_FOR_TRIM_OVER_BOUND,
-        );
-    }
-
-    pub fn trim_over_bound(&self) -> bool {
-        self.trim_over_bound
-    }
+    /// Required version of remote compactor.
+    /// Must be set to `CURRENT_COMPACTOR_VERSION`.
+    pub compactor_version: u32,
 }
 
 pub struct CompactDef {
@@ -656,6 +635,7 @@ impl Engine {
             bottoms: vec![],
             multi_cf_bottoms: vec![],
             file_ids: vec![],
+            compactor_version: CURRENT_COMPACTOR_VERSION,
             ..Default::default()
         }
     }
@@ -847,7 +827,7 @@ impl Engine {
             cs
         } else {
             let mut req = self.new_compact_request(shard, 0, 0);
-            req.set_trim_over_bound();
+            req.trim_over_bound = true;
             req.in_place_compact_files = overlaps;
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
             let mut cs = self.comp_client.compact(req)?;
@@ -1354,12 +1334,10 @@ pub async fn handle_remote_compaction(
     }
     let comp_req: CompactionRequest = result.unwrap();
 
-    if comp_req.compactor_version() > CURRENT_COMPACTOR_VERSION {
+    if comp_req.compactor_version > CURRENT_COMPACTOR_VERSION {
         warn!(
             "received incompatible compactor-version({}). Upgrade tikv-worker (version:{}). Request: {:?}",
-            comp_req.compactor_version(),
-            CURRENT_COMPACTOR_VERSION,
-            comp_req,
+            comp_req.compactor_version, CURRENT_COMPACTOR_VERSION, comp_req,
         );
         let err_str = format!("incompatible compactor version ({CURRENT_COMPACTOR_VERSION})");
         return Ok(hyper::Response::builder()
@@ -1417,7 +1395,7 @@ fn local_compact(dfs: Arc<dyn dfs::DFS>, req: &CompactionRequest) -> Result<pb::
         return Ok(cs);
     }
 
-    if req.trim_over_bound() {
+    if req.trim_over_bound {
         info!("start trim_over_bound for {}", tag);
         let tc = compact_trim_over_bound(req, dfs)?;
         cs.set_trim_over_bound(tc);
@@ -1664,7 +1642,7 @@ fn compact_trim_over_bound(
     req: &CompactionRequest,
     dfs: Arc<dyn dfs::DFS>,
 ) -> Result<pb::TableChange> {
-    assert!(req.trim_over_bound() && !req.in_place_compact_files.is_empty());
+    assert!(req.trim_over_bound && !req.in_place_compact_files.is_empty());
     assert_eq!(req.in_place_compact_files.len(), req.file_ids.len());
 
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
