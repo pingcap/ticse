@@ -20,6 +20,7 @@ use crate::{
 
 const PD_ROOT_PATH: &str = "/pd";
 const PD_CLUSTER_ID_PATH: &str = "/pd/cluster_id";
+const MAX_TXN_OPTS: usize = 128; // Default configuration in etcd server.
 
 #[derive(Args)]
 pub struct RestoreCommand {
@@ -135,7 +136,7 @@ async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMe
     let mut etcd_client = etcd_client::Client::connect(&config.pd.endpoints, Some(option))
         .await
         .unwrap();
-    let mut txn_opts = vec![];
+    let mut txn_opts = Vec::with_capacity(4);
     let root_path = format!("{}/{}", PD_ROOT_PATH, meta.cluster_id);
     // recover cluster_id
     txn_opts.push(TxnOp::put(
@@ -175,10 +176,6 @@ async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMe
         cur_nano.to_be_bytes().to_vec(),
         None,
     ));
-    // recover key space meta
-    for (key, value) in &meta.keyspace_meta {
-        txn_opts.push(TxnOp::put(key.to_owned(), value.to_owned(), None));
-    }
     let resp = etcd_client
         .txn(
             Txn::new()
@@ -198,11 +195,31 @@ async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMe
             "Failed to restore pd keyspace meta, please JUST start new pd-server(s) without tikv nodes."
         );
     }
+    // recover key space meta
+    let meta_cnt = meta.keyspace_meta.len();
+    let mut txn_opts = Vec::with_capacity(std::cmp::min(meta_cnt, MAX_TXN_OPTS));
+    let mut idx = 0;
+    for (key, value) in &meta.keyspace_meta {
+        txn_opts.push(TxnOp::put(key.to_owned(), value.to_owned(), None));
+        idx += 1;
+        if txn_opts.len() == MAX_TXN_OPTS || idx == meta_cnt {
+            // There is no batch put interface now, use txn to do batch.
+            let resp = etcd_client
+                .txn(Txn::new().and_then(txn_opts))
+                .await
+                .unwrap();
+            if !resp.succeeded() {
+                panic!(
+                    "Fail to restore pd meta, cur idx {} total {}",
+                    idx, meta_cnt
+                );
+            }
+            txn_opts = Vec::with_capacity(std::cmp::min(meta_cnt - idx, MAX_TXN_OPTS));
+        }
+    }
     info!(
         "Restore PD {} meta data(revision: {}) of cluster {} successfully",
-        meta.keyspace_meta.len(),
-        meta.meta_revision,
-        meta.cluster_id
+        meta_cnt, meta.meta_revision, meta.cluster_id
     );
 }
 
