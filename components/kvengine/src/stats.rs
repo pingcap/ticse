@@ -139,6 +139,8 @@ pub struct ShardStats {
     pub compaction_level: usize,
     pub compaction_score: f64,
     pub delete_prefixes: String,
+    pub truncate_ts: Option<u64>,
+    pub trim_over_bound: bool,
     pub smallest: Option<Vec<u8>>,
     pub biggest: Option<Vec<u8>>,
 }
@@ -325,6 +327,8 @@ impl super::Shard {
             compaction_level,
             compaction_score,
             delete_prefixes: format!("{:?}", data.del_prefixes),
+            truncate_ts: data.truncate_ts.map(|x| x.inner()),
+            trim_over_bound: data.trim_over_bound,
             smallest,
             biggest,
         }
