@@ -37,17 +37,48 @@ impl RfEngineCore {
             wal_offset = self.load_wal_file(epoch_id)?;
         }
         let mut writer = self.writer.lock().unwrap();
-        writer.open_file(epoch_id, wal_offset)
+        writer.open_file(epoch_id, wal_offset, false)
     }
 
     pub(crate) fn load_wal_file(&mut self, epoch_id: u32) -> Result<u64> {
         info!("load wal {}", epoch_id);
         let mut it = WALIterator::new(self.dir.clone(), epoch_id);
+        let wal_header = match it.get_wal_header() {
+            Ok(wal_header) => wal_header,
+            Err(Error::EOF) => {
+                return Ok(it.offset);
+            }
+            Err(e) => return Err(e),
+        };
+        let mut writer = self.writer.lock().unwrap();
+        let rewrite = wal_header.version != writer.version;
+        if rewrite {
+            writer.open_file(epoch_id, 0, true)?;
+        }
+        let mut count = 0_usize;
         it.iterate(|new_data| {
             let peer_ref = self.get_or_init_peer_data(new_data.peer_id, new_data.meta.region_id);
             let mut peer_data = peer_ref.write().unwrap();
             let _ = peer_data.apply(&new_data);
+            if rewrite {
+                writer.append_region_data(&new_data);
+                count += 1;
+                if count >= 1024 * 64 {
+                    count = 0;
+                    writer.flush().unwrap();
+                }
+            }
         })?;
+        if rewrite {
+            if count > 0 {
+                writer.flush()?;
+            }
+            it.offset = writer.file_off as u64;
+            let from = wal_rewrite_file_name(&writer.dir, epoch_id);
+            let to = wal_file_name(&writer.dir, epoch_id);
+            std::fs::rename(from, to)?;
+            file_system::sync_dir(&writer.dir)?;
+        }
         Ok(it.offset)
     }
 

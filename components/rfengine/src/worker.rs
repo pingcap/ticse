@@ -377,6 +377,10 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     dir.join(format!("{}.wal", idx))
 }
 
+pub(crate) fn wal_rewrite_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
+    wal_file_name(dir, epoch_id).with_extension("tmp")
+}
+
 pub(crate) enum Task {
     Rotate { epoch_id: u32 },
     Truncates(Vec<Vec<RaftLogBlock>>),

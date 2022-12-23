@@ -154,22 +154,33 @@ const WAL_MAGIC_NUMBER: u64 = 0xf126b8135c90588e;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u64)]
-enum Version {
+pub(crate) enum Version {
     V1 = 1,
+    V2 = 2,
+}
+
+impl Version {
+    fn from(version: u64) -> Result<Version> {
+        match version {
+            1 => Ok(Version::V1),
+            2 => Ok(Version::V2),
+            _ => Err(Error::Corruption(format!(
+                "WAL version {:x} mismatch",
+                version
+            ))),
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) struct WalHeader {
-    version: Version,
+    pub(crate) version: Version,
     pub(crate) epoch_id: u32,
 }
 
 impl WalHeader {
-    pub(crate) fn new(epoch_id: u32) -> Self {
-        Self {
-            version: Version::V1,
-            epoch_id,
-        }
+    pub(crate) fn new(version: Version, epoch_id: u32) -> Self {
+        Self { version, epoch_id }
     }
 }
 
@@ -193,31 +204,39 @@ impl WalHeader {
         if magic_number != WAL_MAGIC_NUMBER {
             return Err(Error::Corruption("WAL magic number mismatch".to_owned()));
         }
-        let version = buf.get_u64_le();
-        if version != Version::V1 as u64 {
-            return Err(Error::Corruption("WAL version mismatch".to_owned()));
-        }
+        let version = Version::from(buf.get_u64_le())?;
         let epoch_id = buf.get_u32_le();
-        Ok(Self {
-            version: Version::V1,
-            epoch_id,
-        })
+        Ok(Self { version, epoch_id })
     }
 }
 
 pub(crate) struct WalWriter {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
+    pub(crate) version: Version,
     pub(crate) epoch_id: u32,
     pub(crate) wal_size: usize,
     fd: Option<File>,
     buf: DmaBuffer,
+    compression_threshold: usize,
+    compression_buf: DmaBuffer,
+    rewrite: bool,
     // file_off is always aligned.
     pub(crate) file_off: u64,
     pub(crate) compacted_epoch: Arc<AtomicU32>,
 }
 
 impl WalWriter {
-    pub(crate) fn new(dir: &Path, wal_size: usize, compacted_epoch: Arc<AtomicU32>) -> Self {
+    pub(crate) fn new(
+        dir: &Path,
+        wal_size: usize,
+        compression_threshold: usize,
+        compacted_epoch: Arc<AtomicU32>,
+    ) -> Self {
+        let version = if compression_threshold == 0 {
+            Version::V1
+        } else {
+            Version::V2
+        };
         let mut buf = DmaBuffer::new(INITIAL_BUF_SIZE);
         buf.ensure_space(BATCH_HEADER_SIZE);
         // Safety: ensured enough space and `flush` will init the header.
@@ -226,19 +245,29 @@ impl WalWriter {
         }
         Self {
             dir: dir.to_path_buf(),
+            version,
             epoch_id: 0,
             wal_size: DmaBuffer::aligned_len(wal_size),
             fd: None,
             buf,
+            compression_threshold,
+            compression_buf: DmaBuffer::new(INITIAL_BUF_SIZE),
+            rewrite: false,
             file_off: 0,
             compacted_epoch,
         }
     }
 
-    pub(crate) fn open_file(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
+    pub(crate) fn open_file(&mut self, epoch_id: u32, file_off: u64, rewrite: bool) -> Result<()> {
         self.epoch_id = epoch_id;
         self.file_off = file_off;
-        let file = open_direct_file(&wal_file_name(&self.dir, epoch_id), true)?;
+        self.rewrite = rewrite;
+        let file_name = if !rewrite {
+            wal_file_name(&self.dir, epoch_id)
+        } else {
+            wal_rewrite_file_name(&self.dir, epoch_id)
+        };
+        let file = open_direct_file(&file_name, true)?;
         self.fd = Some(file);
         if file_off == 0 {
             self.write_header()?
@@ -252,22 +281,31 @@ impl WalWriter {
 
     pub(crate) fn append_region_data(&mut self, peer_batch: &PeerBatch) {
         let data_len = peer_batch.encoded_len();
-        self.buf.ensure_space(data_len);
+        let buf = match self.version {
+            Version::V1 => &mut self.buf,
+            Version::V2 => &mut self.compression_buf,
+        };
+        buf.ensure_space(data_len);
         // Safety: `data_len` is the length of data encoded by `encode_to` and
         // `ensure_space` ensures enough space.
         unsafe {
-            peer_batch.encode_to(&mut self.buf.chunk_mut());
-            self.buf.advance_mut(data_len);
+            peer_batch.encode_to(&mut buf.chunk_mut());
+            buf.advance_mut(data_len);
         }
     }
 
     pub(crate) fn flush(&mut self) -> Result<(usize, bool)> {
         let mut rotated = false;
-        if self.should_rotate() {
+        if self.should_rotate() && !self.rewrite {
             self.rotate()?;
             rotated = true;
         }
-
+        match self.version {
+            Version::V1 => (),
+            Version::V2 => {
+                self.compress();
+            }
+        };
         let data_len = self.buf.len();
         let batch = self.buf.as_mut();
         let (mut batch_header, batch_payload) = batch.split_at_mut(BATCH_HEADER_SIZE);
@@ -289,6 +327,42 @@ impl WalWriter {
         Ok((data_len, rotated))
     }
 
+    fn compress(&mut self) {
+        unsafe {
+            let compression = self.compression_buf.len() >= self.compression_threshold;
+            let compression_type = if compression { 1 } else { 0 };
+            self.buf.ensure_space(4);
+            self.buf.chunk_mut().put_u32_le(compression_type);
+            self.buf.advance_mut(4);
+            if compression {
+                self.buf.ensure_space(4);
+                self.buf
+                    .chunk_mut()
+                    .put_u32_le(self.compression_buf.len() as u32);
+                self.buf.advance_mut(4);
+                let compress_bound =
+                    lz4::liblz4::LZ4_compressBound(self.compression_buf.len() as i32);
+                self.buf.ensure_space(compress_bound as usize);
+                let src = self.compression_buf.as_mut();
+                let dst = self.buf.chunk_mut();
+                let size = lz4::liblz4::LZ4_compress_default(
+                    src.as_ptr() as *const libc::c_char,
+                    dst.as_mut_ptr() as *mut libc::c_char,
+                    src.len() as i32,
+                    compress_bound as i32,
+                ) as usize;
+                self.buf.advance_mut(size);
+            } else {
+                self.buf.ensure_space(self.compression_buf.len());
+                self.buf
+                    .chunk_mut()
+                    .put_slice(self.compression_buf.as_ref());
+                self.buf.advance_mut(self.compression_buf.len());
+            }
+            self.compression_buf.truncate(0);
+        }
+    }
+
     fn should_rotate(&self) -> bool {
         let eof_len = DmaBuffer::aligned_len(BATCH_HEADER_SIZE);
         let current_size =
@@ -301,7 +375,7 @@ impl WalWriter {
 
     fn rotate(&mut self) -> Result<()> {
         let timer = Instant::now_coarse();
-        self.open_file(self.epoch_id + 1, 0)?;
+        self.open_file(self.epoch_id + 1, 0, false)?;
         ENGINE_ROTATE_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(())
     }
@@ -309,7 +383,7 @@ impl WalWriter {
     fn write_header(&mut self) -> Result<()> {
         let mut buf = DmaBuffer::new(WalHeader::len());
         unsafe {
-            let header = WalHeader::new(self.epoch_id);
+            let header = WalHeader::new(self.version, self.epoch_id);
             header.encode_to(buf.chunk_mut());
             buf.advance_mut(WalHeader::len());
             buf.pad_to_align();
@@ -340,7 +414,7 @@ pub(crate) fn epoch_to_idx(epoch_id: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::DmaBuffer;
-    use crate::WalHeader;
+    use crate::{Version::V1, WalHeader};
 
     #[test]
     fn test_dma_buffer() {
@@ -366,7 +440,7 @@ mod tests {
 
     #[test]
     fn test_wal_header() {
-        let wal_header = WalHeader::new(1);
+        let wal_header = WalHeader::new(V1, 1);
         let mut buf = [0_u8; WalHeader::len()];
         wal_header.encode_to(buf.as_mut_slice());
         assert_eq!(WalHeader::decode(buf.as_slice()).unwrap(), wal_header);
