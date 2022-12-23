@@ -428,15 +428,6 @@ impl Shard {
         for cf in 0..NUM_CFS {
             let scf = data.get_cf(cf);
             for lh in &scf.levels[..scf.levels.len() - 1] {
-                if lh.has_over_bound_data(&self.start, &self.end) {
-                    // set higher priority for over bound table.
-                    max_pri.score += 1.8;
-                    max_pri.cf = cf as isize;
-                    max_pri.level = lh.level;
-                    let mut lock = self.compaction_priority.write().unwrap();
-                    *lock = Some(max_pri);
-                    return;
-                }
                 let level_total_size = data.get_level_total_size(lh);
                 let score = level_total_size as f64
                     / ((self.opt.base_size as f64) * 10f64.powf((lh.level - 1) as f64));

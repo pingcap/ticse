@@ -45,19 +45,10 @@ fn test_trim_over_bound_impl(split_key_idx: usize, do_leader_transfer: bool) {
         let stats = cluster.get_kvengine(node_ids[0]).get_all_shard_stats();
         info!("engine0 stats: {:?}", stats);
 
-        let (left, right) = if stats[0].start.as_str() == "[]" {
-            (0, 1)
-        } else {
-            (1, 0)
-        };
-
-        if split_key_idx > 100 {
-            assert_eq!(stats[left].smallest, Some(i_to_key(100)));
-            assert_eq!(stats[left].biggest, Some(i_to_key(199)));
-        }
-        if split_key_idx < 200 {
-            assert_eq!(stats[right].smallest, Some(i_to_key(100)));
-            assert_eq!(stats[right].biggest, Some(i_to_key(199)));
+        assert_eq!(stats.len(), 2);
+        if split_key_idx > 100 && split_key_idx < 200 {
+            assert!(stats[0].has_over_bound_data);
+            assert!(stats[1].has_over_bound_data);
         }
     }
 

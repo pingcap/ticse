@@ -138,11 +138,10 @@ pub struct ShardStats {
     pub compaction_cf: isize,
     pub compaction_level: usize,
     pub compaction_score: f64,
+    pub has_over_bound_data: bool,
     pub delete_prefixes: String,
     pub truncate_ts: Option<u64>,
     pub trim_over_bound: bool,
-    pub smallest: Option<Vec<u8>>,
-    pub biggest: Option<Vec<u8>>,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
@@ -188,8 +187,6 @@ impl super::Shard {
         let mut old_entries = 0;
         let mut tombs = 0;
         let mut kv_size = 0;
-        let mut smallest: Option<Vec<u8>> = None;
-        let mut biggest: Option<Vec<u8>> = None;
         let data = self.get_data();
         let mem_table_count = data.mem_tbls.len();
         let mut mem_table_size = 0;
@@ -220,18 +217,6 @@ impl super::Shard {
                         kv_size += cf_tbl.kv_size;
                     }
                 }
-            }
-            if smallest
-                .as_ref()
-                .map_or(true, |smallest| l0_tbl.smallest() < smallest.as_slice())
-            {
-                smallest = Some(l0_tbl.smallest().to_vec());
-            }
-            if biggest
-                .as_ref()
-                .map_or(true, |biggest| l0_tbl.biggest() > biggest.as_slice())
-            {
-                biggest = Some(l0_tbl.biggest().to_vec());
             }
         }
         total_size += l0_table_size;
@@ -268,18 +253,6 @@ impl super::Shard {
                         partial_tbls += 1;
                     }
                     level_stats.max_ts = max_ts_by_cf(level_stats.max_ts, cf, t.max_ts);
-                    if smallest
-                        .as_ref()
-                        .map_or(true, |smallest| t.smallest() < smallest.as_slice())
-                    {
-                        smallest = Some(t.smallest().to_vec());
-                    }
-                    if biggest
-                        .as_ref()
-                        .map_or(true, |biggest| t.biggest() > biggest.as_slice())
-                    {
-                        biggest = Some(t.biggest().to_vec());
-                    }
                 }
                 total_size += level_stats.data_size;
                 tbl_index_size += level_stats.index_size;
@@ -326,11 +299,10 @@ impl super::Shard {
             compaction_cf,
             compaction_level,
             compaction_score,
+            has_over_bound_data: data.has_over_bound_data(),
             delete_prefixes: format!("{:?}", data.del_prefixes),
             truncate_ts: data.truncate_ts.map(|x| x.inner()),
             trim_over_bound: data.trim_over_bound,
-            smallest,
-            biggest,
         }
     }
 }
