@@ -204,14 +204,17 @@ async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMe
         idx += 1;
         if txn_opts.len() == MAX_TXN_OPTS || idx == meta_cnt {
             // There is no batch put interface now, use txn to do batch.
+            let batch_cnt = txn_opts.len();
             let resp = etcd_client
                 .txn(Txn::new().and_then(txn_opts))
                 .await
                 .unwrap();
             if !resp.succeeded() {
                 panic!(
-                    "Fail to restore pd meta, cur idx {} total {}",
-                    idx, meta_cnt
+                    "Fail to restore pd meta, cur idx {} batch {} total {}",
+                    idx - batch_cnt,
+                    batch_cnt,
+                    meta_cnt
                 );
             }
             txn_opts = Vec::with_capacity(std::cmp::min(meta_cnt - idx, MAX_TXN_OPTS));

@@ -426,7 +426,7 @@ async fn backup_pd_keyspace_meta(
     let mut new_meta_cnt = 0;
     // Only backup raw key-value pairs in etcd.
     // Content is not parsed as it's hard to align to the format with PD repo.
-    // User cannot set placement rule in serverless cluster expect the tiflash replica.
+    // User cannot set placement rule in serverless cluster except the tiflash replica.
     // So all placement rules are created inner, backup all of them.
     for path in PD_KEY_SPACE_META_PATH {
         let prefix = format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned();
