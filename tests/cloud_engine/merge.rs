@@ -2,11 +2,12 @@
 
 use futures::executor::block_on;
 use pd_client::PdClient;
+use raftstore::store::util::{find_peer, new_learner_peer};
 use test_cloud_server::{try_wait, ServerCluster};
 use tikv::config::TiKvConfig;
 use tikv_util::config::ReadableDuration;
 
-use crate::{alloc_node_id, find_peer, new_learner_peer};
+use crate::alloc_node_id;
 
 #[test]
 fn test_region_merge() {
