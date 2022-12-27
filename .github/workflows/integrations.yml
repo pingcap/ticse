@@ -48,4 +48,4 @@ jobs:
           CARGO_INCREMENTAL: "0"
         working-directory: ./
         run: |
-          ./scripts/env cargo test -p tests --test ${{ matrix.case }}
+          ./scripts/env cargo test -p tests --test ${{ matrix.case }} -- --test-threads=1 --nocapture
