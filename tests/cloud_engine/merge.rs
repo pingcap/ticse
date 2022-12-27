@@ -1,5 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{thread, time::Duration};
+
 use futures::executor::block_on;
 use pd_client::PdClient;
 use raftstore::store::util::{find_peer, new_learner_peer};
@@ -91,6 +93,7 @@ fn test_region_merge_isolated_peer() {
 
     cluster.stop_node(isolated_node_id);
     pd_client.must_remove_peer(left_id, learner_peer);
+    thread::sleep(Duration::from_millis(500)); // Wait for node to stop completely.
 
     client.merge(&i_to_key(0), &i_to_key(10));
     cluster.wait_pd_region_count(1);
