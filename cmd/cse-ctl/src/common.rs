@@ -31,9 +31,8 @@ pub(crate) fn get_all_stores_except_tiflash(
         .into_iter()
         .filter(|s| {
             !s.get_labels().iter().any(|l| {
-                l.key.to_lowercase() == "engine"
-                    && (l.value.to_lowercase() == "tiflash"
-                        || l.value.to_lowercase() == "tiflash_compute")
+                // including "tiflash" & "tiflash_compute"
+                l.key.to_lowercase() == "engine" && l.value.to_lowercase().starts_with("tiflash")
             })
         })
         .collect())
