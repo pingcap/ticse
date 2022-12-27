@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - cloud-engine
-      - haojinming/fix_tiflash_filter
   workflow_dispatch:
 
 jobs:
