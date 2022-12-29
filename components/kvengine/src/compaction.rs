@@ -22,7 +22,7 @@ use crate::{
         search,
         sstable::{self, InMemFile, L0Builder, SSTable},
     },
-    Error::{IncompatibleRemoteCompactor, LocalCompactorDisabled, RemoteCompaction},
+    Error::{IncompatibleRemoteCompactor, FallbackLocalCompactorDisabled, RemoteCompaction},
     Iterator, EXTRA_CF, LOCK_CF, WRITE_CF, *,
 };
 
@@ -176,7 +176,7 @@ impl CompactionClient {
                             warn!(
                                 "remote compactor is incompatible and local compaction is not allowed"
                             );
-                            break Err(LocalCompactorDisabled);
+                            break Err(FallbackLocalCompactorDisabled);
                         }
                     }
                     Err(e) => {
@@ -201,7 +201,7 @@ impl CompactionClient {
                                 warn!(
                                     "no remote compactor available and local compaction is not allowed"
                                 );
-                                break Err(LocalCompactorDisabled);
+                                break Err(FallbackLocalCompactorDisabled);
                             }
                         }
                         std::thread::sleep(Duration::from_secs(1));
@@ -1964,7 +1964,7 @@ impl CompactRunner {
                 self.notified.insert(id_ver);
                 self.schedule_pending_compaction();
             }
-            Some(Err(LocalCompactorDisabled)) => {
+            Some(Err(FallbackLocalCompactorDisabled)) => {
                 error!("shard {} local compaction disabled, no need retry", tag);
             }
             Some(Err(e)) => {
