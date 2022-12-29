@@ -1603,6 +1603,7 @@ where
                 _ => unreachable!("unexpected custom log type: {:?}", tp),
             }),
             rlog::TYPE_SWITCH_MEM_TABLE => {}
+            rlog::TYPE_TRIGGER_TRIM_OVER_BOUND => {}
             _ => panic!("unknown custom log type"),
         }
 
