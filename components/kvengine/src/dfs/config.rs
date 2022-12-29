@@ -24,7 +24,7 @@ pub struct Config {
 
     pub remote_analyzer_addr: String,
 
-    pub allow_local: bool,
+    pub allow_fallback_local: bool,
 }
 
 impl Default for Config {
@@ -39,7 +39,7 @@ impl Default for Config {
             remote_compactor_addr: "".to_string(),
             zstd_compression_level: "".to_string(),
             remote_analyzer_addr: "".to_string(),
-            allow_local: true,
+            allow_fallback_local: true,
         }
     }
 }
@@ -77,7 +77,7 @@ impl Config {
             &mut self.zstd_compression_level,
         );
 
-        Self::env_or_default_bool("DFS_COMPACTOR_ALLOW_LOCAL", &mut self.allow_local);
+        Self::env_or_default_bool("DFS_ALLOW_FALLBACK_LOCAL", &mut self.allow_fallback_local);
 
     }
 }

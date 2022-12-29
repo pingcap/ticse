@@ -121,7 +121,7 @@ impl Engine {
                 compact_en.run_compaction(
                     compact_rx,
                     opts.table_builder_options.compression_lvl,
-                    opts.allow_local_compaction,
+                    opts.allow_fallback_local,
                 );
             })
             .unwrap();
