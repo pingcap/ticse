@@ -1,10 +1,11 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{error::Error, result::Result, sync::Arc};
+use std::{error::Error, result::Result, str::FromStr, sync::Arc};
 
+use bstr::ByteSlice;
 use bytes::Bytes;
 use etcd_client::ConnectOptions;
 use grpcio::EnvBuilder;
-use http::Request;
+use http::{Request, Uri};
 use hyper::Body;
 use kvproto::metapb::Store;
 use pd_client::{PdClient, RpcClient};
@@ -68,4 +69,55 @@ pub(crate) fn generate_etcd_connect_opt(
         // See: https://github.com/etcdv3/etcd-client/issues/49
     }
     Ok(option)
+}
+
+pub(crate) async fn send_request_to_pd_restful(
+    query: String,
+    pd: &pd_client::Config,
+    _security: &SecurityConfig, // TODO: support https
+) -> Result<Bytes, String> {
+    let client = hyper::Client::new();
+    let mut err_msg = String::new();
+    for endpoint in &pd.endpoints {
+        let uri = if !endpoint.starts_with("http") {
+            format!("http://{endpoint}/{query}")
+        } else {
+            format!("{endpoint}/{query}")
+        };
+        let uri = Uri::from_str(&uri).unwrap();
+        match client.get(uri).await {
+            Err(e) => err_msg = e.to_string(),
+            Ok(resp) => {
+                let status = resp.status();
+                let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                if status.is_success() {
+                    return Ok(body);
+                } else {
+                    err_msg = format!("{endpoint}: {} {}", status, body.to_str_lossy());
+                }
+            }
+        }
+    }
+    return Err(err_msg);
+}
+
+pub(crate) fn get_keyspace_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
+    let mut start_key = keyspace_id.to_be_bytes();
+    start_key[0] = b'x';
+
+    let mut end_key = (keyspace_id + 1).to_be_bytes();
+    end_key[0] = b'x';
+
+    (start_key.to_vec(), end_key.to_vec())
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct KeyspaceMeta {
+    pub id: u32,
+    pub name: String,
+    pub state: String,
+    pub created_at: u64,
+    pub state_changed_at: u64,
 }

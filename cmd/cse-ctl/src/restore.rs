@@ -1,21 +1,32 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    path::PathBuf,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use clap::{Args, Subcommand};
+use cloud_server::TiKVServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
+use grpcio::{EnvBuilder, Environment};
 use kvengine::dfs::{DFSConfig, DFS, S3FS};
+use pd_client::PdClient;
 use protobuf::Message;
+use raft_log_engine::RaftEngineConfig;
 use rfenginepb::ClusterBackupMeta;
-use security::SecurityConfig;
+use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, info};
+use tempdir::TempDir;
+use tikv::config::TiKvConfig;
 
 use crate::{
-    common::generate_etcd_connect_opt,
-    restore::Commands::{Tikv, PD},
+    common::{
+        create_pd_client, generate_etcd_connect_opt, get_keyspace_range,
+        send_request_to_pd_restful, KeyspaceMeta,
+    },
+    restore::Commands::{Keyspace, Tikv, PD},
 };
 
 const PD_ROOT_PATH: &str = "/pd";
@@ -34,6 +45,8 @@ enum Commands {
     Tikv(RestoreTiKVArgs),
     /// Restore PD meta data.
     PD(RestorePDArgs),
+    /// Restore Keyspace data.
+    Keyspace(RestoreKeyspaceArgs),
 }
 
 #[derive(Args)]
@@ -62,10 +75,27 @@ struct RestorePDArgs {
     pub name: String,
 }
 
+#[derive(Args)]
+struct RestoreKeyspaceArgs {
+    /// The path of the config file.
+    #[clap(long)]
+    pub config: PathBuf,
+    /// The name of the backup file.
+    #[clap(long)]
+    pub name: String,
+    /// The keyspace to restore.
+    #[clap(long)]
+    pub keyspace_name: String,
+    /// The local working path for temporary files during restore.
+    #[clap(long)]
+    pub working_path: Option<String>,
+}
+
 pub(crate) fn execute_restore_command(cmd: RestoreCommand) {
     match cmd.command {
         Tikv(args) => execute_restore_tikv(args),
         PD(args) => execute_restore_pd(args),
+        Keyspace(args) => execute_restore_keyspace(args),
     }
 }
 
@@ -80,7 +110,7 @@ fn execute_restore_tikv(args: RestoreTiKVArgs) {
     let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
     if args.store_id > 0 {
         rfengine::restore(
-            Box::new(s3fs),
+            Arc::new(s3fs),
             &cluster_backup,
             args.store_id,
             &PathBuf::from(&args.path),
@@ -102,6 +132,76 @@ fn execute_restore_pd(args: RestorePDArgs) {
         .build()
         .unwrap();
     runtime.block_on(restore_pd_keyspace_meta(&config, &cluster_backup));
+}
+
+fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
+    let config: RestoreConfig = match std::fs::read(args.config) {
+        Ok(data) => toml::from_slice(&data).unwrap(),
+        Err(err) => {
+            error!("failed to read config file {:?}", err);
+            return;
+        }
+    };
+    let working_path = match args.working_path {
+        Some(p) => TempDir::new_in(p, "tenant-restore"),
+        None => TempDir::new("tenant-restore"),
+    }
+    .unwrap();
+    let path = working_path.into_path();
+
+    let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let keyspace_query = format!("pd/api/v2/keyspaces/{}", args.keyspace_name);
+    let keyspace_id = match runtime.block_on(send_request_to_pd_restful(
+        keyspace_query,
+        &config.pd,
+        &config.security,
+    )) {
+        Ok(resp) => {
+            let keyspace: KeyspaceMeta = serde_json::from_slice(&resp).unwrap();
+            info!("keyspace: {:?}", keyspace);
+            keyspace.id
+        }
+        Err(err) => {
+            error!("query keyspace error: {}", err);
+            return;
+        }
+    };
+    let (start_key, end_key) = get_keyspace_range(keyspace_id);
+    info!("keyspace range: [{:?}, {:?})", start_key, end_key);
+
+    let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
+    let dfs = Arc::new(s3fs);
+    let cluster = RestoreCluster::new(&cluster_backup, path, pd_client, dfs);
+
+    // flush mem-table to S3
+    // let mut tasks = Vec::with_capacity(cluster_backup.stores.len());
+    // for store in &cluster_backup.stores {
+    //     let cluster_backup = cluster_backup.clone();
+    //     let pd_client = pd_client.clone();
+    //     let path = working_path.path().join(store.get_store_id().to_string());
+    //     tasks.push(runtime.spawn(flush_keyspace_mem_table(
+    //         store.get_store_id(),
+    //         cluster_backup,
+    //         s3fs.clone(),
+    //         pd_client,
+    //         path,
+    //     )));
+    // }
+    //
+    // runtime.block_on(futures::future::join_all(tasks));
+
+    // replace peers
+
+    // truncate ts
+
+    // untag deleted S3 files
 }
 
 fn get_cluster_backup_meta(config: &RestoreConfig, name: String) -> (ClusterBackupMeta, S3FS) {
@@ -234,3 +334,90 @@ pub struct RestoreConfig {
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
 }
+
+struct RestoreCluster {
+    // store_id -> server.
+    servers: HashMap<u64, TiKVServer>,
+    path: PathBuf,
+    pd_client: Arc<dyn PdClient>,
+    dfs: Arc<S3FS>,
+    env: Arc<Environment>,
+    security_mgr: Arc<SecurityManager>,
+}
+
+impl RestoreCluster {
+    pub fn new(
+        cluster_backup: &ClusterBackupMeta,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<S3FS>,
+    ) -> RestoreCluster {
+        let mut cluster = Self {
+            servers: HashMap::default(),
+            path,
+            pd_client,
+            dfs,
+            env: Arc::new(EnvBuilder::new().cq_count(2).build()),
+            security_mgr: Arc::new(SecurityManager::new(&Default::default()).unwrap()),
+        };
+        for store in &cluster_backup.stores {
+            cluster.setup_store(store.get_store_id(), cluster_backup);
+        }
+        cluster
+    }
+
+    pub fn setup_store(&mut self, store_id: u64, cluster_backup: &ClusterBackupMeta) {
+        let store_path = self.path.join(store_id.to_string());
+        let raft_config = RaftEngineConfig::default();
+        let raft_db_path = store_path.join("raft");
+        rfengine::restore(
+            self.dfs.clone(),
+            cluster_backup,
+            store_id,
+            raft_db_path.as_path(),
+        );
+
+        let config = self.new_config(store_path.as_path(), raft_db_path.as_path());
+        let mut server = TiKVServer::setup(
+            config,
+            self.security_mgr.clone(),
+            self.env.clone(),
+            self.pd_client.clone(),
+            self.dfs.clone(),
+        );
+        self.servers.insert(store_id, server);
+    }
+
+    fn new_config(&self, base_dir: &Path, raft_db_path: &Path) -> TiKvConfig {
+        let mut config = TiKvConfig::default();
+        config.storage.data_dir = base_dir.to_str().unwrap().to_string();
+        config.raft_store.raftdb_path = raft_db_path.to_str().unwrap().to_string();
+        config.dfs.zstd_compression_level = "3".to_string();
+        // config.raft_engine.mut_config().dir = ;
+        // config.dfs = dfs_config.clone();
+        config
+    }
+
+    pub fn flush_mem_table(&mut self, store_id: u64) {
+        let server = self.servers.get_mut(&store_id).unwrap();
+        let rf_engine = server.get_raft_engine();
+        rf_engine.get_last_index()
+        let kv_engine = server.get_kv_engine();
+        let region_peers = rf_engine.get_region_peer_map();
+        for (region_id, peer_id) in region_peers {
+            if region_id == 0
+                continue;
+        }
+        kv_engine
+    }
+}
+
+// async fn flush_keyspace_mem_table(
+//     store_id: u64,
+//     cluster_backup: ClusterBackupMeta,
+//     s3fs: S3FS,
+//     pd_client: Arc<dyn PdClient>,
+//     path: PathBuf,
+// ) {
+//     let engines = init_raw_engines(pd_client, s3fs, path);
+// }
