@@ -9,7 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
 use kvenginepb as pb;
@@ -1035,7 +1034,7 @@ pub(crate) fn load_table_files(
 fn in_mem_files_to_l0_tables(files: Vec<InMemFile>) -> Vec<sstable::L0Table> {
     files
         .into_iter()
-        .map(|f| sstable::L0Table::new(Arc::new(f), None).unwrap())
+        .map(|f| sstable::L0Table::new(Arc::new(f), None, false).unwrap())
         .collect()
 }
 
@@ -1316,9 +1315,9 @@ enum Decision {
 fn filter(safe_ts: u64, cf: usize, val: table::Value) -> Decision {
     let user_meta = val.user_meta();
     if cf == WRITE_CF {
-        if user_meta.len() == 16 {
-            let version = LittleEndian::read_u64(&user_meta[8..]);
-            if version < safe_ts && val.get_value().is_empty() {
+        if user_meta.len() == USER_META_SIZE {
+            let um = UserMeta::from_slice(user_meta);
+            if um.commit_ts < safe_ts && val.get_value().is_empty() {
                 return Decision::MarkTombStone;
             }
         }
@@ -1326,9 +1325,9 @@ fn filter(safe_ts: u64, cf: usize, val: table::Value) -> Decision {
         return Decision::Keep;
     } else {
         assert_eq!(cf, EXTRA_CF);
-        if user_meta.len() == 16 {
-            let start_ts = LittleEndian::read_u64(user_meta);
-            if start_ts < safe_ts {
+        if user_meta.len() == USER_META_SIZE {
+            let um = UserMeta::from_slice(user_meta);
+            if um.start_ts < safe_ts {
                 return Decision::Drop;
             }
         }
@@ -1479,7 +1478,7 @@ fn compact_destroy_range(
     for (&(id, level, cf), &new_id) in req.in_place_compact_files.iter().zip(req.file_ids.iter()) {
         let file = files.remove(&id).unwrap();
         let (data, smallest, biggest) = if level == 0 {
-            let t = sstable::L0Table::new(Arc::new(file), None).unwrap();
+            let t = sstable::L0Table::new(Arc::new(file), None, false).unwrap();
             let mut builder = L0Builder::new(new_id, req.block_size, t.version());
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
@@ -1592,7 +1591,7 @@ fn compact_truncate_ts(
         deletes.push(delete);
 
         let (data, smallest, biggest) = if level == 0 {
-            let t = sstable::L0Table::new(Arc::new(file), None).unwrap();
+            let t = sstable::L0Table::new(Arc::new(file), None, false).unwrap();
             let mut builder = L0Builder::new(new_id, req.block_size, t.version());
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
@@ -1710,7 +1709,7 @@ fn compact_trim_over_bound(
         deletes.push(delete);
 
         let (data, smallest, biggest) = if level == 0 {
-            let t = sstable::L0Table::new(Arc::new(file), None).unwrap();
+            let t = sstable::L0Table::new(Arc::new(file), None, false).unwrap();
             let mut builder = L0Builder::new(new_id, req.block_size, t.version());
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
