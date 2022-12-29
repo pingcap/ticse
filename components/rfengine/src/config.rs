@@ -9,7 +9,7 @@ pub struct Config {
     /// Compress a log batch if its size exceeds this value. Setting it to zero
     /// disables compression.
     ///
-    /// Default: "0KB"
+    /// Default: "8KB"
     pub batch_compression_threshold: ReadableSize,
     /// Target file size for rotating log files.
     ///
@@ -20,7 +20,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            batch_compression_threshold: ReadableSize::kb(0),
+            batch_compression_threshold: ReadableSize::kb(8),
             target_file_size: ReadableSize::mb(512),
         }
     }

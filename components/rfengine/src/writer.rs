@@ -211,15 +211,16 @@ impl WalHeader {
 }
 
 pub(crate) struct WalWriter {
-    pub(crate) dir: PathBuf,
+    dir: PathBuf,
     pub(crate) version: Version,
+    current_version: Version,
     pub(crate) epoch_id: u32,
     pub(crate) wal_size: usize,
     fd: Option<File>,
     buf: DmaBuffer,
+    // batch_buf is unformatted data.
+    batch_buf: DmaBuffer,
     compression_threshold: usize,
-    compression_buf: DmaBuffer,
-    rewrite: bool,
     // file_off is always aligned.
     pub(crate) file_off: u64,
     pub(crate) compacted_epoch: Arc<AtomicU32>,
@@ -246,31 +247,39 @@ impl WalWriter {
         Self {
             dir: dir.to_path_buf(),
             version,
+            current_version: version,
             epoch_id: 0,
             wal_size: DmaBuffer::aligned_len(wal_size),
             fd: None,
             buf,
+            batch_buf: DmaBuffer::new(INITIAL_BUF_SIZE),
             compression_threshold,
-            compression_buf: DmaBuffer::new(INITIAL_BUF_SIZE),
-            rewrite: false,
             file_off: 0,
             compacted_epoch,
         }
     }
 
-    pub(crate) fn open_file(&mut self, epoch_id: u32, file_off: u64, rewrite: bool) -> Result<()> {
+    pub(crate) fn open_file(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
         self.epoch_id = epoch_id;
         self.file_off = file_off;
-        self.rewrite = rewrite;
-        let file_name = if !rewrite {
-            wal_file_name(&self.dir, epoch_id)
-        } else {
-            wal_rewrite_file_name(&self.dir, epoch_id)
-        };
-        let file = open_direct_file(&file_name, true)?;
+        let file = open_direct_file(&wal_file_name(&self.dir, epoch_id), true)?;
         self.fd = Some(file);
         if file_off == 0 {
-            self.write_header()?
+            self.current_version = self.version;
+            self.write_header()?;
+        } else {
+            let mut it = WALIterator::new(self.dir.clone(), epoch_id);
+            match it.get_wal_header() {
+                Ok(wal_header) => {
+                    self.current_version = wal_header.version;
+                }
+                Err(Error::EOF) => {
+                    self.file_off = 0;
+                    self.current_version = self.version;
+                    self.write_header()?;
+                }
+                Err(e) => return Err(e),
+            };
         }
         Ok(())
     }
@@ -281,29 +290,28 @@ impl WalWriter {
 
     pub(crate) fn append_region_data(&mut self, peer_batch: &PeerBatch) {
         let data_len = peer_batch.encoded_len();
-        let buf = match self.version {
-            Version::V1 => &mut self.buf,
-            Version::V2 => &mut self.compression_buf,
-        };
-        buf.ensure_space(data_len);
+        self.batch_buf.ensure_space(data_len);
         // Safety: `data_len` is the length of data encoded by `encode_to` and
         // `ensure_space` ensures enough space.
         unsafe {
-            peer_batch.encode_to(&mut buf.chunk_mut());
-            buf.advance_mut(data_len);
+            peer_batch.encode_to(&mut self.batch_buf.chunk_mut());
+            self.batch_buf.advance_mut(data_len);
         }
     }
 
     pub(crate) fn flush(&mut self) -> Result<(usize, bool)> {
         let mut rotated = false;
-        if self.should_rotate() && !self.rewrite {
+        if self.should_rotate() {
             self.rotate()?;
             rotated = true;
         }
-        match self.version {
-            Version::V1 => (),
+
+        match self.current_version {
+            Version::V1 => {
+                self.format_v1();
+            }
             Version::V2 => {
-                self.compress();
+                self.format_v2();
             }
         };
         let data_len = self.buf.len();
@@ -327,23 +335,29 @@ impl WalWriter {
         Ok((data_len, rotated))
     }
 
-    fn compress(&mut self) {
+    fn format_v1(&mut self) {
         unsafe {
-            let compression = self.compression_buf.len() >= self.compression_threshold;
+            self.buf.ensure_space(self.batch_buf.len());
+            self.buf.chunk_mut().put_slice(self.batch_buf.as_ref());
+            self.buf.advance_mut(self.batch_buf.len());
+            self.batch_buf.truncate(0);
+        }
+    }
+
+    fn format_v2(&mut self) {
+        unsafe {
+            let compression = self.batch_buf.len() >= self.compression_threshold;
             let compression_type = if compression { 1 } else { 0 };
             self.buf.ensure_space(4);
             self.buf.chunk_mut().put_u32_le(compression_type);
             self.buf.advance_mut(4);
             if compression {
                 self.buf.ensure_space(4);
-                self.buf
-                    .chunk_mut()
-                    .put_u32_le(self.compression_buf.len() as u32);
+                self.buf.chunk_mut().put_u32_le(self.batch_buf.len() as u32);
                 self.buf.advance_mut(4);
-                let compress_bound =
-                    lz4::liblz4::LZ4_compressBound(self.compression_buf.len() as i32);
+                let compress_bound = lz4::liblz4::LZ4_compressBound(self.batch_buf.len() as i32);
                 self.buf.ensure_space(compress_bound as usize);
-                let src = self.compression_buf.as_mut();
+                let src = self.batch_buf.as_mut();
                 let dst = self.buf.chunk_mut();
                 let size = lz4::liblz4::LZ4_compress_default(
                     src.as_ptr() as *const libc::c_char,
@@ -353,13 +367,11 @@ impl WalWriter {
                 ) as usize;
                 self.buf.advance_mut(size);
             } else {
-                self.buf.ensure_space(self.compression_buf.len());
-                self.buf
-                    .chunk_mut()
-                    .put_slice(self.compression_buf.as_ref());
-                self.buf.advance_mut(self.compression_buf.len());
+                self.buf.ensure_space(self.batch_buf.len());
+                self.buf.chunk_mut().put_slice(self.batch_buf.as_ref());
+                self.buf.advance_mut(self.batch_buf.len());
             }
-            self.compression_buf.truncate(0);
+            self.batch_buf.truncate(0);
         }
     }
 
@@ -375,7 +387,7 @@ impl WalWriter {
 
     fn rotate(&mut self) -> Result<()> {
         let timer = Instant::now_coarse();
-        self.open_file(self.epoch_id + 1, 0, false)?;
+        self.open_file(self.epoch_id + 1, 0)?;
         ENGINE_ROTATE_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(())
     }

@@ -37,48 +37,38 @@ impl RfEngineCore {
             wal_offset = self.load_wal_file(epoch_id)?;
         }
         let mut writer = self.writer.lock().unwrap();
-        writer.open_file(epoch_id, wal_offset, false)
+        // Delete the following 7 lines and function get_wal_header at the next wal upgrade.
+        if !self.is_empty() {
+            match self.get_wal_header(manifest.epoch_id + 1) {
+                Ok(wal_header) => writer.version = wal_header.version,
+                Err(Error::EOF) => {}
+                Err(e) => return Err(e),
+            };
+        }
+        writer.open_file(epoch_id, wal_offset)
+    }
+
+    pub(crate) fn get_wal_header(&self, mut epoch_id: u32) -> Result<WalHeader> {
+        while wal_exists(self.dir.as_path(), epoch_id) {
+            let mut it = WALIterator::new(self.dir.clone(), epoch_id);
+            match it.get_wal_header() {
+                Ok(wal_header) => return Ok(wal_header),
+                Err(Error::EOF) => {}
+                Err(e) => return Err(e),
+            };
+            epoch_id += 1;
+        }
+        Err(Error::EOF)
     }
 
     pub(crate) fn load_wal_file(&mut self, epoch_id: u32) -> Result<u64> {
         info!("load wal {}", epoch_id);
         let mut it = WALIterator::new(self.dir.clone(), epoch_id);
-        let wal_header = match it.get_wal_header() {
-            Ok(wal_header) => wal_header,
-            Err(Error::EOF) => {
-                return Ok(it.offset);
-            }
-            Err(e) => return Err(e),
-        };
-        let mut writer = self.writer.lock().unwrap();
-        let rewrite = wal_header.version != writer.version;
-        if rewrite {
-            writer.open_file(epoch_id, 0, true)?;
-        }
-        let mut count = 0_usize;
         it.iterate(|new_data| {
             let peer_ref = self.get_or_init_peer_data(new_data.peer_id, new_data.meta.region_id);
             let mut peer_data = peer_ref.write().unwrap();
             let _ = peer_data.apply(&new_data);
-            if rewrite {
-                writer.append_region_data(&new_data);
-                count += 1;
-                if count >= 1024 * 64 {
-                    count = 0;
-                    writer.flush().unwrap();
-                }
-            }
         })?;
-        if rewrite {
-            if count > 0 {
-                writer.flush()?;
-            }
-            it.offset = writer.file_off as u64;
-            let from = wal_rewrite_file_name(&writer.dir, epoch_id);
-            let to = wal_file_name(&writer.dir, epoch_id);
-            std::fs::rename(from, to)?;
-            file_system::sync_dir(&writer.dir)?;
-        }
         Ok(it.offset)
     }
 
