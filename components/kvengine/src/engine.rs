@@ -118,7 +118,11 @@ impl Engine {
         thread::Builder::new()
             .name("compaction".to_string())
             .spawn(move || {
-                compact_en.run_compaction(compact_rx, opts.table_builder_options.compression_lvl);
+                compact_en.run_compaction(
+                    compact_rx,
+                    opts.table_builder_options.compression_lvl,
+                    opts.allow_local_compaction,
+                );
             })
             .unwrap();
         thread::Builder::new()
