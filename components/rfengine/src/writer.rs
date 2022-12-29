@@ -4,6 +4,7 @@ use std::{
     alloc::{self, Layout},
     cmp,
     fs::File,
+    io::Read,
     os::unix::prelude::FileExt,
     path::{Path, PathBuf},
     ptr::NonNull,
@@ -210,6 +211,39 @@ impl WalHeader {
     }
 }
 
+pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
+    let filename = wal_file_name(dir, epoch_id);
+    if let Ok(mut file) = File::open(filename) {
+        let mut buf = vec![0u8; WalHeader::len()];
+        if file.read_exact(&mut buf).is_ok() {
+            return match WalHeader::decode(&buf) {
+                Ok(header) => {
+                    if header.epoch_id != epoch_id {
+                        return Err(Error::Corruption("WAL epoch id mismatch".to_owned()));
+                    }
+                    Ok(header)
+                }
+                Err(err) => {
+                    // Haven't written the header.
+                    if buf.iter().all(|v| *v == 0) {
+                        return Err(Error::EOF);
+                    }
+                    // Header is corrupt, but the first batch header is empty which means there
+                    // is no data in this WAL. Treat it like EOF and WAL writer will rewrite the
+                    // header.
+                    file.read_exact(&mut buf[..BATCH_HEADER_SIZE])?;
+                    if buf.iter().take(BATCH_HEADER_SIZE).all(|v| *v == 0) {
+                        return Err(Error::EOF);
+                    }
+                    // Header corruption.
+                    Err(err)
+                }
+            };
+        }
+    }
+    return Err(Error::EOF);
+}
+
 pub(crate) struct WalWriter {
     dir: PathBuf,
     pub(crate) version: Version,
@@ -268,8 +302,7 @@ impl WalWriter {
             self.current_version = self.version;
             self.write_header()?;
         } else {
-            let mut it = WALIterator::new(self.dir.clone(), epoch_id);
-            match it.get_wal_header() {
+            match check_wal_header(self.dir.as_path(), epoch_id) {
                 Ok(wal_header) => {
                     self.current_version = wal_header.version;
                 }

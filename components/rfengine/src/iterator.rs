@@ -72,13 +72,6 @@ impl WALIterator {
         }
     }
 
-    pub(crate) fn get_wal_header(&mut self) -> Result<WalHeader> {
-        let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
-        let fd = fs::File::open(filename)?;
-        let mut buf_reader = BufReader::new(fd);
-        self.check_wal_header(&mut buf_reader)
-    }
-
     pub(crate) fn check_wal_header(&mut self, reader: &mut BufReader<File>) -> Result<WalHeader> {
         let mut buf = [0u8; WalHeader::len()];
         reader.read_exact(&mut buf)?;
