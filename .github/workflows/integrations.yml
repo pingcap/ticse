@@ -1,4 +1,4 @@
-name: Integrations
+name: CI
 
 on:
   push:
