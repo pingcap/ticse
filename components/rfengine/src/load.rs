@@ -38,7 +38,7 @@ impl RfEngineCore {
         let mut writer = self.writer.lock().unwrap();
         // Delete the following 7 lines and function get_wal_header at the next wal upgrade.
         if !self.is_empty() {
-            match self.get_wal_header(manifest.epoch_id + 1) {
+            match self.get_wal_header(epoch_id) {
                 Ok(wal_header) => writer.version = wal_header.version,
                 Err(Error::EOF) => {}
                 Err(e) => return Err(e),
@@ -54,7 +54,7 @@ impl RfEngineCore {
                     return Ok(wal_header);
                 }
                 Err(Error::EOF) => {
-                    epoch_id += 1;
+                    epoch_id -= 1;
                 }
                 Err(e) => return Err(e),
             };
