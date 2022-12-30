@@ -41,19 +41,9 @@ jobs:
           default: true
           profile: minimal
           components: clippy
-      - uses: actions/cache@v3
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
       - name: Run integrations tests
         env:
           CARGO_INCREMENTAL: "0"
         working-directory: ./
-        # --test-threads=1 to run test case in serial for stability.
         run: |
-          ./scripts/env cargo test -p tests --test cloud_engine --test cloud_engine_failpoints -- --test-threads=1 --nocapture
+          make test-cloud-engine-integration
