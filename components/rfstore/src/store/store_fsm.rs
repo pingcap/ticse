@@ -1113,7 +1113,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_split_region(&mut self, regions: Vec<metapb::Region>) {
-        fail_point!("on_split", self.ctx.store_id() == 3, |_| { None });
+        fail_point!("on_split", self.ctx.store_id() == 3, |_| {});
         let derived = regions.last().unwrap().clone();
         let derived_peer = self.get_peer(derived.get_id());
         let mut peer_fsm = derived_peer.peer_fsm.lock().unwrap();
