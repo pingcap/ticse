@@ -392,12 +392,12 @@ impl RegionMap {
         let range_change = prev.map_or(true, |prev_region| {
             prev_region.get_region_epoch().get_version() != region.get_region_epoch().get_version()
         });
-        if range_change && is_region_initialized(&region) {
-            if let Some(overlap_regions) = self.get_overlap_regions(&region) {
+        if range_change && is_region_initialized(region) {
+            if let Some(overlap_regions) = self.get_overlap_regions(region) {
                 for (_, end_key) in overlap_regions {
                     self.region_ranges.remove(&end_key);
                 }
-                self.region_ranges.insert(raw_end_key(&region), region_id);
+                self.region_ranges.insert(raw_end_key(region), region_id);
             }
         }
     }
@@ -457,6 +457,10 @@ impl RegionMap {
         self.regions.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+
     pub fn get_regions_in_range(&self, start: Vec<u8>, end: Vec<u8>) -> Vec<&Region> {
         let mut regions = vec![];
         let encoded_end = encode_bytes(&end);
@@ -466,7 +470,7 @@ impl RegionMap {
                 continue;
             }
             let region = region.unwrap();
-            if &region.start_key >= &encoded_end {
+            if region.start_key >= encoded_end {
                 break;
             }
             regions.push(region);
