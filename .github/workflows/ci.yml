@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   dev:
-    name: Run clippy and rustfmt then build and test
+    name: Run rustfmt and clippy
     runs-on: x64
     env:
       RUSTFLAGS: -Dwarnings
@@ -51,9 +51,3 @@ jobs:
         working-directory: ./
         run: |
           make clippy
-      - name: Run tests
-        env:
-          CARGO_INCREMENTAL: "0"
-        working-directory: ./
-        run: |
-          make test-cloud-engine
