@@ -1270,7 +1270,7 @@ impl<'a> StoreMsgHandler<'a> {
         for new_peer in new_peers {
             self.register(new_peer);
         }
-        fail_point!("after_split", self.ctx.store_id() == 3, |_| { None });
+        fail_point!("after_split", self.ctx.store_id() == 3, |_| {});
     }
 
     fn on_change_peer(&mut self, cp: ChangePeer) -> bool {
