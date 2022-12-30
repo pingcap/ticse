@@ -124,7 +124,7 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
     }
 }
 
-fn collect_prefix_regions(rf: &RfEngine, prefix: &[u8]) -> Vec<(u64, u64, u64)> {
+pub(crate) fn collect_prefix_regions(rf: &RfEngine, prefix: &[u8]) -> Vec<(u64, u64, u64)> {
     let region_peers = rf.get_region_peer_map();
     let mut prefix_peers = vec![];
     for (region_id, peer_id) in region_peers {

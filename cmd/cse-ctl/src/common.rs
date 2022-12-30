@@ -80,7 +80,7 @@ pub(crate) async fn send_request_to_pd_restful(
     let mut err_msg = String::new();
     for endpoint in &pd.endpoints {
         let uri = if !endpoint.starts_with("http") {
-            format!("http://{endpoint}/{query}")
+            format!("http://{endpoint}{query}")
         } else {
             format!("{endpoint}/{query}")
         };

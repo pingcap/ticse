@@ -876,6 +876,20 @@ impl TiKVServer {
 }
 
 impl TiKVServer {
+    pub fn setup_raw_engines(
+        config: TiKvConfig,
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<dyn DFS>,
+    ) -> Engines {
+        // Initialize and check config
+        let cfg_controller = Self::init_config(config);
+        let config = cfg_controller.get_current();
+        let io_rate_limiter = Arc::new(IORateLimiter::new(IORateLimitMode::WriteOnly, true, true));
+        io_rate_limiter
+            .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+        Self::init_raw_engines(pd_client.clone(), &config, dfs, io_rate_limiter.clone())
+    }
+
     fn init_raw_engines(
         pd: Arc<dyn pd_client::PdClient>,
         conf: &TiKvConfig,

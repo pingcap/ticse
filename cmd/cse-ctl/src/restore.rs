@@ -4,22 +4,26 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use clap::{Args, Subcommand};
 use cloud_server::TiKVServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
-use grpcio::{EnvBuilder, Environment};
-use kvengine::dfs::{DFSConfig, DFS, S3FS};
+use kvengine::{
+    dfs::{DFSConfig, DFS, S3FS},
+    IDVer, ShardStats, ShardTag,
+};
 use pd_client::PdClient;
 use protobuf::Message;
-use raft_log_engine::RaftEngineConfig;
 use rfenginepb::ClusterBackupMeta;
-use security::{SecurityConfig, SecurityManager};
+use rfstore::store::{Engines, StoreMsg, StoreMsg::GenerateEngineChangeSet};
+use security::SecurityConfig;
 use slog_global::{error, info};
 use tempdir::TempDir;
 use tikv::config::TiKvConfig;
+use tikv_util::{mpsc, time::Instant};
 
 use crate::{
     common::{
@@ -27,10 +31,12 @@ use crate::{
         send_request_to_pd_restful, KeyspaceMeta,
     },
     restore::Commands::{Keyspace, Tikv, PD},
+    unsafe_recover::collect_prefix_regions,
 };
 
 const PD_ROOT_PATH: &str = "/pd";
 const PD_CLUSTER_ID_PATH: &str = "/pd/cluster_id";
+const PD_KEYSPACE_PATH: &str = "/pd/api/v2/keyspaces";
 const MAX_TXN_OPTS: usize = 128; // Default configuration in etcd server.
 
 #[derive(Args)]
@@ -95,7 +101,7 @@ pub(crate) fn execute_restore_command(cmd: RestoreCommand) {
     match cmd.command {
         Tikv(args) => execute_restore_tikv(args),
         PD(args) => execute_restore_pd(args),
-        Keyspace(args) => execute_restore_keyspace(args),
+        Keyspace(args) => execute_restore_keyspace(args).expect("restore keyspace"),
     }
 }
 
@@ -132,76 +138,6 @@ fn execute_restore_pd(args: RestorePDArgs) {
         .build()
         .unwrap();
     runtime.block_on(restore_pd_keyspace_meta(&config, &cluster_backup));
-}
-
-fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
-    let config: RestoreConfig = match std::fs::read(args.config) {
-        Ok(data) => toml::from_slice(&data).unwrap(),
-        Err(err) => {
-            error!("failed to read config file {:?}", err);
-            return;
-        }
-    };
-    let working_path = match args.working_path {
-        Some(p) => TempDir::new_in(p, "tenant-restore"),
-        None => TempDir::new("tenant-restore"),
-    }
-    .unwrap();
-    let path = working_path.into_path();
-
-    let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
-        .enable_all()
-        .build()
-        .unwrap();
-
-    let keyspace_query = format!("pd/api/v2/keyspaces/{}", args.keyspace_name);
-    let keyspace_id = match runtime.block_on(send_request_to_pd_restful(
-        keyspace_query,
-        &config.pd,
-        &config.security,
-    )) {
-        Ok(resp) => {
-            let keyspace: KeyspaceMeta = serde_json::from_slice(&resp).unwrap();
-            info!("keyspace: {:?}", keyspace);
-            keyspace.id
-        }
-        Err(err) => {
-            error!("query keyspace error: {}", err);
-            return;
-        }
-    };
-    let (start_key, end_key) = get_keyspace_range(keyspace_id);
-    info!("keyspace range: [{:?}, {:?})", start_key, end_key);
-
-    let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
-    let dfs = Arc::new(s3fs);
-    let cluster = RestoreCluster::new(&cluster_backup, path, pd_client, dfs);
-
-    // flush mem-table to S3
-    // let mut tasks = Vec::with_capacity(cluster_backup.stores.len());
-    // for store in &cluster_backup.stores {
-    //     let cluster_backup = cluster_backup.clone();
-    //     let pd_client = pd_client.clone();
-    //     let path = working_path.path().join(store.get_store_id().to_string());
-    //     tasks.push(runtime.spawn(flush_keyspace_mem_table(
-    //         store.get_store_id(),
-    //         cluster_backup,
-    //         s3fs.clone(),
-    //         pd_client,
-    //         path,
-    //     )));
-    // }
-    //
-    // runtime.block_on(futures::future::join_all(tasks));
-
-    // replace peers
-
-    // truncate ts
-
-    // untag deleted S3 files
 }
 
 fn get_cluster_backup_meta(config: &RestoreConfig, name: String) -> (ClusterBackupMeta, S3FS) {
@@ -335,14 +271,87 @@ pub struct RestoreConfig {
     pub dfs: DFSConfig,
 }
 
+type RestoreResult<T> = std::result::Result<T, String>;
+
+fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
+    let config: RestoreConfig = match std::fs::read(args.config) {
+        Ok(data) => toml::from_slice(&data).unwrap(),
+        Err(err) => {
+            let err_msg = format!("failed to read config file {err:?}");
+            error!("{}", err_msg);
+            return Err(err_msg);
+        }
+    };
+    let working_path = match args.working_path {
+        Some(p) => TempDir::new_in(p, "tenant-restore"),
+        None => TempDir::new("tenant-restore"),
+    }
+    .unwrap();
+    let path = working_path.into_path();
+
+    let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let keyspace_query = format!("{PD_KEYSPACE_PATH}/{}", args.keyspace_name);
+    let keyspace_id = match runtime.block_on(send_request_to_pd_restful(
+        keyspace_query,
+        &config.pd,
+        &config.security,
+    )) {
+        Ok(resp) => {
+            let keyspace: KeyspaceMeta = serde_json::from_slice(&resp).unwrap();
+            info!("keyspace: {:?}", keyspace);
+            keyspace.id
+        }
+        Err(err) => {
+            let err_msg = format!("query keyspace error: {err:?}");
+            error!("{}", err_msg);
+            return Err(err_msg);
+        }
+    };
+    let (start_key, end_key) = get_keyspace_range(keyspace_id);
+    info!("keyspace range: [{:?}, {:?})", start_key, end_key);
+
+    let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
+    let dfs = Arc::new(s3fs);
+    let cluster = RestoreCluster::new(&cluster_backup, path, pd_client, dfs, &start_key);
+
+    // flush mem-table to S3
+    cluster.flush_mem_table()?;
+
+    // replace peers
+
+    // truncate ts
+
+    // untag deleted S3 files
+
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct Leader {
+    pub region_id: u64,
+    pub store_id: u64,
+    pub peer_id: u64,
+    pub ver: u64,
+}
+
 struct RestoreCluster {
-    // store_id -> server.
-    servers: HashMap<u64, TiKVServer>,
     path: PathBuf,
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<S3FS>,
-    env: Arc<Environment>,
-    security_mgr: Arc<SecurityManager>,
+
+    // store_id -> store.
+    stores: HashMap<u64, Engines>,
+    // region_id -> Leader.
+    leaders: HashMap<u64, Leader>,
+    // store_id -> region id of leaders.
+    store_leaders: HashMap<u64, Vec<u64>>,
 }
 
 impl RestoreCluster {
@@ -351,24 +360,25 @@ impl RestoreCluster {
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<S3FS>,
+        keyspace_prefix: &[u8],
     ) -> RestoreCluster {
         let mut cluster = Self {
-            servers: HashMap::default(),
             path,
             pd_client,
             dfs,
-            env: Arc::new(EnvBuilder::new().cq_count(2).build()),
-            security_mgr: Arc::new(SecurityManager::new(&Default::default()).unwrap()),
+            stores: Default::default(),
+            leaders: Default::default(),
+            store_leaders: Default::default(),
         };
         for store in &cluster_backup.stores {
             cluster.setup_store(store.get_store_id(), cluster_backup);
         }
+        cluster.find_leader(keyspace_prefix);
         cluster
     }
 
     pub fn setup_store(&mut self, store_id: u64, cluster_backup: &ClusterBackupMeta) {
         let store_path = self.path.join(store_id.to_string());
-        let raft_config = RaftEngineConfig::default();
         let raft_db_path = store_path.join("raft");
         rfengine::restore(
             self.dfs.clone(),
@@ -378,14 +388,15 @@ impl RestoreCluster {
         );
 
         let config = self.new_config(store_path.as_path(), raft_db_path.as_path());
-        let mut server = TiKVServer::setup(
-            config,
-            self.security_mgr.clone(),
-            self.env.clone(),
-            self.pd_client.clone(),
-            self.dfs.clone(),
-        );
-        self.servers.insert(store_id, server);
+        let store = TiKVServer::setup_raw_engines(config, self.pd_client.clone(), self.dfs.clone());
+
+        let (_, store_receiver) = store.meta_change_channel.lock().unwrap().take().unwrap();
+        let meta_applier = MetaApplier::new(store.kv.clone(), store_receiver);
+        thread::spawn(move || {
+            meta_applier.run();
+        });
+
+        self.stores.insert(store_id, store);
     }
 
     fn new_config(&self, base_dir: &Path, raft_db_path: &Path) -> TiKvConfig {
@@ -393,31 +404,152 @@ impl RestoreCluster {
         config.storage.data_dir = base_dir.to_str().unwrap().to_string();
         config.raft_store.raftdb_path = raft_db_path.to_str().unwrap().to_string();
         config.dfs.zstd_compression_level = "3".to_string();
-        // config.raft_engine.mut_config().dir = ;
-        // config.dfs = dfs_config.clone();
+        config.rocksdb.max_background_jobs = 2;
+        config.rocksdb.max_sub_compactions = 1;
         config
     }
 
-    pub fn flush_mem_table(&mut self, store_id: u64) {
-        let server = self.servers.get_mut(&store_id).unwrap();
-        let rf_engine = server.get_raft_engine();
-        rf_engine.get_last_index()
-        let kv_engine = server.get_kv_engine();
-        let region_peers = rf_engine.get_region_peer_map();
-        for (region_id, peer_id) in region_peers {
-            if region_id == 0
-                continue;
+    fn find_leader(&mut self, keyspace_prefix: &[u8]) {
+        for (store_id, store) in &self.stores {
+            let peers = collect_prefix_regions(&store.raft, keyspace_prefix);
+            for peer in peers {
+                let mut leader = Leader {
+                    region_id: peer.1,
+                    store_id: *store_id,
+                    peer_id: peer.0,
+                    ver: peer.2,
+                };
+                self.leaders
+                    .entry(leader.region_id)
+                    .and_modify(|old| {
+                        if old.ver < leader.ver {
+                            std::mem::swap(old, &mut leader);
+                        }
+                    })
+                    .or_insert(leader);
+            }
         }
-        kv_engine
+        info!("leaders: {:?}", self.leaders);
+
+        for (region_id, leader) in &self.leaders {
+            self.store_leaders
+                .entry(leader.store_id)
+                .and_modify(|leaders| leaders.push(*region_id))
+                .or_insert(vec![*region_id]);
+        }
+        info!("store_leaders: {:?}", self.store_leaders);
+    }
+
+    pub fn flush_mem_table(&self) -> RestoreResult<()> {
+        for (store_id, regions) in &self.store_leaders {
+            // TODO: run in parallel.
+            self.flush_store_mem_table(*store_id, regions)?;
+        }
+
+        for (store_id, regions) in &self.store_leaders {
+            self.wait_for_mem_table_flush(*store_id, regions, Duration::from_secs(30))?;
+
+            let store = self.stores.get(store_id).unwrap();
+            let stats: Vec<_> = regions
+                .iter()
+                .map(|region_id| store.kv.get_shard_stat(*region_id))
+                .filter(|stats| stats.active)
+                .collect();
+            info!("after flush_mem_table: store_id: {}, {:?}", store_id, stats);
+        }
+
+        Ok(())
+    }
+
+    fn flush_store_mem_table(&self, store_id: u64, regions: &Vec<u64>) -> RestoreResult<()> {
+        let store = self.stores.get(&store_id).unwrap();
+        for region_id in regions {
+            let leader = self.leaders.get(region_id).unwrap();
+            let exec_log_idx = store.raft.get_last_index(leader.peer_id);
+            // peer without raft log applied should not have mem-table ?
+            if exec_log_idx.is_some() {
+                let shard = store.kv.get_shard(*region_id).unwrap();
+                store.kv.flush_mem_table(&shard);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn wait_for_mem_table_flush(
+        &self,
+        store_id: u64,
+        regions: &Vec<u64>,
+        timeout: Duration,
+    ) -> RestoreResult<()> {
+        let is_flushed =
+            |stats: &ShardStats| stats.mem_table_size == 0 && stats.mem_table_count == 1;
+
+        let store = self.stores.get(&store_id).unwrap();
+        let begin = Instant::now_coarse();
+        while begin.saturating_elapsed() < timeout {
+            let done = regions
+                .iter()
+                .map(|region_id| store.kv.get_shard_stat(*region_id))
+                .all(|stats| is_flushed(&stats));
+            if done {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        let stats: Vec<_> = regions
+            .iter()
+            .map(|region_id| store.kv.get_shard_stat(*region_id))
+            .filter(|stats| !is_flushed(stats))
+            .collect();
+        error!("wait_for_mem_table_flush timeout, stats: {:?}", stats);
+        Err("wait_for_mem_table_flush timeout".to_string())
     }
 }
 
-// async fn flush_keyspace_mem_table(
-//     store_id: u64,
-//     cluster_backup: ClusterBackupMeta,
-//     s3fs: S3FS,
-//     pd_client: Arc<dyn PdClient>,
-//     path: PathBuf,
-// ) {
-//     let engines = init_raw_engines(pd_client, s3fs, path);
-// }
+struct MetaApplier {
+    engine: kvengine::Engine,
+    store_rx: mpsc::Receiver<StoreMsg>,
+}
+
+impl MetaApplier {
+    fn new(engine: kvengine::Engine, store_rx: mpsc::Receiver<StoreMsg>) -> Self {
+        Self { engine, store_rx }
+    }
+
+    fn run(&self) {
+        loop {
+            let msg = match self.store_rx.recv() {
+                Ok(msg) => msg,
+                Err(err) => {
+                    error!("applier recv task error: {:?}", err);
+                    return;
+                }
+            };
+            match msg {
+                GenerateEngineChangeSet(mut cs) => {
+                    let tag =
+                        ShardTag::new(self.engine.get_engine_id(), IDVer::from_change_set(&cs));
+                    let shard = self.engine.get_shard(cs.shard_id).unwrap();
+                    let seq = shard.get_write_sequence();
+                    cs.set_sequence(seq);
+                    info!("{} apply change set: {:?}", tag, cs);
+
+                    self.engine.meta_committed(&cs, false);
+                    match self
+                        .engine
+                        .prepare_change_set(cs, false)
+                        .and_then(|cs| self.engine.apply_change_set(cs))
+                    {
+                        Ok(()) => info!("{} apply change set succeed", tag),
+                        Err(err) => error!("{} apply change set failed: {:?}", tag, err),
+                    }
+                }
+                _ => {
+                    error!("unexpected msg");
+                }
+            }
+        }
+    }
+}
