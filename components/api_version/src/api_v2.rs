@@ -281,6 +281,16 @@ impl ApiV2 {
         String::new()
     }
 
+    pub fn get_txn_keyspace_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut start_key = keyspace_id.to_be_bytes();
+        start_key[0] = TXN_KEY_PREFIX;
+
+        let mut end_key = (keyspace_id + 1).to_be_bytes();
+        end_key[0] = TXN_KEY_PREFIX;
+
+        (start_key.to_vec(), end_key.to_vec())
+    }
+
     pub const ENCODED_LOGICAL_DELETE: [u8; 1] = [ValueMeta::DELETE_FLAG.bits];
 }
 

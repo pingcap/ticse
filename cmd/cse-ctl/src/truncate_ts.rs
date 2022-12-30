@@ -16,11 +16,16 @@ use tikv_client::transaction::{Client as TiKVClient, ResolveLocksOptions};
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
-use crate::common::{create_pd_client, get_all_stores_except_tiflash, send_request_to_store};
+use crate::{
+    common::{create_pd_client, get_all_stores_except_tiflash, send_request_to_store},
+    error::Error,
+};
 
 const DEFAULT_TRUNCATE_TS_TIMEOUT: u64 = 5 * 60; // 5 min
 const MAX_WAIT_TRUNCATE_TS_CNT: usize = 10;
 const TRUNCATE_TS_QUERY_INTERVAL: Duration = Duration::from_secs(10);
+
+pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Args)]
 pub struct TruncateTsArgs {
@@ -41,12 +46,25 @@ pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
         error!("failed to read config file {:?}", result.unwrap_err());
         return;
     }
-    let timeout = Duration::from_secs(args.timeout);
     let config: TruncateTsConfig = toml::from_slice(&result.unwrap()).unwrap();
+    truncate_ts_with_cfg(
+        config,
+        args.truncate_ts,
+        Duration::from_secs(args.timeout),
+        None,
+    )
+    .unwrap();
+}
+
+pub(crate) fn truncate_ts_with_cfg(
+    config: TruncateTsConfig,
+    truncate_ts: u64,
+    timeout: Duration,
+    keyspaces: Option<Vec<u32>>,
+) -> Result<()> {
     let pd_client = create_pd_client(&config.security, &config.pd);
-    let truncate_ts = args.truncate_ts;
-    let cluster_id = pd_client.get_cluster_id().unwrap();
-    info!("Cluster {} truncate ts {}.", cluster_id, truncate_ts,);
+    let cluster_id = pd_client.get_cluster_id()?;
+    info!("Cluster {} begin truncate ts {}.", cluster_id, truncate_ts);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
@@ -56,24 +74,30 @@ pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
 
     if let Err(e) = runtime.block_on(resolve_async_commit_locks(&config)) {
         error!("resolve_async_commit_locks error: {:?}", e);
-        return;
+        return Err(e);
     }
 
     let start = Instant::now();
     while Instant::now().duration_since(start) < timeout {
-        let stores = get_all_stores_except_tiflash(&pd_client).unwrap();
+        let stores = get_all_stores_except_tiflash(&pd_client)?;
         let mut remain_stores = HashMap::new();
         for store in stores {
             remain_stores.insert(store.id, store);
         }
-        match request_truncate_ts_on_all_stores(cluster_id, &remain_stores, truncate_ts, &runtime) {
+        match request_truncate_ts_on_all_stores(
+            cluster_id,
+            &remain_stores,
+            truncate_ts,
+            keyspaces.clone(),
+            &runtime,
+        ) {
             Ok(shard_cnt) => {
                 if shard_cnt == 0 {
                     info!(
                         "Current max ts is already smaller than truncate ts {:?}",
                         truncate_ts
                     );
-                    return;
+                    return Ok(());
                 }
                 info!(
                     "Send requests to all stores to truncate ts {:?} succeed, {:?} shards is executing truncate ts",
@@ -82,7 +106,7 @@ pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
             }
             Err(e) => {
                 error!("Request to truncate ts failed {:?}", e);
-                return;
+                return Err(e);
             }
         }
 
@@ -97,10 +121,10 @@ pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
 
         if remain_stores.is_empty() {
             info!("All stores truncate ts to {:?} succeed", truncate_ts);
-            return;
+            return Ok(());
         }
     }
-    error!("Check truncate ts timeout.");
+    return Err(Error::Timeout(timeout.as_secs()));
 }
 
 // send truncate ts request and return the count of shard which execute truncate ts.
@@ -108,8 +132,9 @@ fn request_truncate_ts_on_all_stores(
     cluster_id: u64,
     stores: &HashMap<u64, Store>,
     truncate_ts: u64,
+    keyspaces: Option<Vec<u32>>,
     runtime: &Runtime,
-) -> Result<usize, String> {
+) -> Result<usize> {
     let mut shard_cnt = 0;
     let store_cnt = stores.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(store_cnt);
@@ -118,10 +143,11 @@ fn request_truncate_ts_on_all_stores(
             cluster_id,
             store.clone(),
             truncate_ts,
+            keyspaces.clone(),
             tx.clone(),
         ));
     }
-    let mut errs = vec![];
+    let mut last_err = None;
     for _ in 0..store_cnt {
         match rx.recv().unwrap() {
             Ok((store_id, resp)) => {
@@ -132,12 +158,12 @@ fn request_truncate_ts_on_all_stores(
                 shard_cnt += resp.len();
             }
             Err(err) => {
-                errs.push(err);
+                last_err = Some(err);
             }
         }
     }
-    if errs.len() > 0 {
-        return Err(errs.join(";"));
+    if last_err.is_some() {
+        return Err(last_err.unwrap());
     }
     Ok(shard_cnt)
 }
@@ -146,14 +172,17 @@ async fn request_truncate_ts_store(
     cluster_id: u64,
     store: Store,
     truncate_ts: u64,
-    tx: SyncSender<Result<(u64, Vec<ShardTruncateTsStats>), String>>,
+    keyspaces: Option<Vec<u32>>,
+    tx: SyncSender<Result<(u64, Vec<ShardTruncateTsStats>)>>,
 ) {
     let uri = Uri::from_str(&format!("http://{}/truncate-ts", &store.status_address)).unwrap();
     let store_id = store.get_id();
-    let mut body_map = HashMap::new();
-    body_map.insert("cluster_id".to_string(), cluster_id.to_string());
-    body_map.insert("truncate_ts".to_string(), truncate_ts.to_string());
-    let json_string = serde_json::to_string(&body_map).unwrap();
+    let config = kvengine::TruncateTsConfig {
+        cluster_id,
+        ts: truncate_ts,
+        keyspaces,
+    };
+    let json_string = serde_json::to_string(&config).unwrap();
     let req = Request::post(uri).body(Body::from(json_string)).unwrap();
     match send_request_to_store(req, store).await {
         Ok(resp) => {
@@ -161,7 +190,10 @@ async fn request_truncate_ts_store(
             tx.send(Ok((store_id, resp))).unwrap()
         }
         Err(e) => tx
-            .send(Err(format!("Store {:?} failed, {:?}", store_id, e)))
+            .send(Err(Error::ServerError(format!(
+                "Store {:?} failed, {:?}",
+                store_id, e
+            ))))
             .unwrap(),
     }
 }
@@ -172,7 +204,7 @@ fn wait_truncate_ts_finish(
     truncate_ts: u64,
     runtime: &Runtime,
     interval: Duration,
-) -> Result<(), String> {
+) -> Result<()> {
     for _ in 0..MAX_WAIT_TRUNCATE_TS_CNT {
         // wait a while for truncate finish.
         std::thread::sleep(interval);
@@ -182,7 +214,7 @@ fn wait_truncate_ts_finish(
         for (_, store) in stores.clone() {
             runtime.spawn(query_max_ts_store(store, tx.clone()));
         }
-        let mut errs = vec![];
+        let mut last_err = None;
         for _ in 0..cnt {
             match rx.recv().unwrap() {
                 Ok((store_id, max_ts)) => {
@@ -201,12 +233,12 @@ fn wait_truncate_ts_finish(
                 }
                 Err(err) => {
                     error!("Query store max ts failed, {:?}", err);
-                    errs.push(err);
+                    last_err = Some(err);
                 }
             }
         }
-        if !errs.is_empty() {
-            return Err(errs.join(";"));
+        if last_err.is_some() {
+            return Err(last_err.unwrap());
         }
         if stores.is_empty() {
             return Ok(());
@@ -215,7 +247,7 @@ fn wait_truncate_ts_finish(
     Ok(())
 }
 
-async fn query_max_ts_store(store: Store, tx: SyncSender<Result<(u64, u64), String>>) {
+async fn query_max_ts_store(store: Store, tx: SyncSender<Result<(u64, u64)>>) {
     let uri = Uri::from_str(&format!("http://{}/kvengine", &store.status_address)).unwrap();
     let store_id = store.get_id();
     let client = hyper::Client::new();
@@ -226,12 +258,15 @@ async fn query_max_ts_store(store: Store, tx: SyncSender<Result<(u64, u64), Stri
             tx.send(Ok((store_id, engine_stats.max_ts))).unwrap()
         }
         Err(e) => tx
-            .send(Err(format!("Store {:?} failed, {:?}", store_id, e)))
+            .send(Err(Error::ServerError(format!(
+                "Store {:?} failed, {:?}",
+                store_id, e
+            ))))
             .unwrap(),
     }
 }
 
-async fn resolve_async_commit_locks(config: &TruncateTsConfig) -> tikv_client::Result<()> {
+async fn resolve_async_commit_locks(config: &TruncateTsConfig) -> Result<()> {
     let tikv_client_config = if config.security.ca_path.is_empty() {
         tikv_client::Config::default()
     } else {

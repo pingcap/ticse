@@ -31,8 +31,8 @@ use hyper::{
     service::{make_service_fn, service_fn},
     Body, Method, Request, Response, Server, StatusCode,
 };
-use kvengine::dfs::DFSConfig;
-use kvproto::raft_serverpb::StoreIdent;
+use kvengine::{dfs::DFSConfig, Shard};
+use kvproto::{kvrpcpb::KeyRange, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
 use openssl::{
     ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVerifyMode},
@@ -516,27 +516,6 @@ impl StatusServer {
         })
     }
 
-    async fn get_cluster_and_truncate_ts(req: Request<Body>) -> hyper::Result<(u64, u64)> {
-        let mut body = Vec::new();
-        req.into_body()
-            .try_for_each(|bytes| {
-                body.extend(bytes);
-                ok(())
-            })
-            .await?;
-        let args = decode_json(&body).unwrap_or_default();
-        let cluster_id = args
-            .get("cluster_id")
-            .map(|v| u64::from_str(v).unwrap_or_default())
-            .unwrap_or_default();
-        let truncate_ts = args
-            .get("truncate_ts")
-            .map(|v| u64::from_str(v).unwrap_or_default())
-            .unwrap_or_default();
-
-        Ok((cluster_id, truncate_ts))
-    }
-
     fn check_truncate_ts_req(
         rfengine: &rfengine::RfEngine,
         cluster_id: u64,
@@ -560,17 +539,52 @@ impl StatusServer {
         Ok(())
     }
 
+    fn get_ranges_from_keyspace(keyspaces: Option<Vec<u32>>) -> Option<Vec<KeyRange>> {
+        keyspaces.map(|ks| {
+            let mut ranges = vec![];
+            for id in ks {
+                let (start, end) = api_version::ApiV2::get_txn_keyspace_range(id);
+                ranges.push(KeyRange {
+                    start_key: start,
+                    end_key: end,
+                    ..Default::default()
+                });
+            }
+            ranges
+        })
+    }
+
+    fn has_overlap_range(ranges: &Option<Vec<KeyRange>>, shard: &Arc<Shard>) -> bool {
+        ranges.as_ref().map_or(true, |ranges| {
+            for range in ranges {
+                if shard.overlap_table(&range.start_key, &range.end_key) {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
     async fn truncate_ts(
         req: Request<Body>,
         rfengine: rfengine::RfEngine,
         engine: kvengine::Engine,
         router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
-        let (cluster_id, truncate_ts) = Self::get_cluster_and_truncate_ts(req).await?;
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+        let config: serde_json::Result<kvengine::TruncateTsConfig> =
+            serde_json::from_slice(&body.to_vec());
+        if config.is_err() {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body"));
+        }
+        let config = config.unwrap();
+        let cluster_id = config.cluster_id;
+        let truncate_ts = config.ts;
         if let Err(e) = Self::check_truncate_ts_req(&rfengine, cluster_id, truncate_ts) {
             error!("Invalid cluster id or truncate ts, {:?}", e);
             return Ok(make_response(StatusCode::BAD_REQUEST, e.to_string()));
         }
+        let ranges = Self::get_ranges_from_keyspace(config.keyspaces);
         let all_shards = engine.get_all_shard_id_vers();
         let mut region_futures = vec![];
         let mut shards_stat = vec![];
@@ -588,6 +602,9 @@ impl StatusServer {
                 continue;
             }
             let shard = shard.unwrap();
+            if !Self::has_overlap_range(&ranges, &shard) {
+                continue;
+            }
             let max_ts = shard.get_max_ts();
             // if shard max_ts is smaller than truncate_ts, no need to send request.
             if max_ts <= truncate_ts {

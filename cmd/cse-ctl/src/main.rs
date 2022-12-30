@@ -6,6 +6,7 @@ extern crate serde_derive;
 mod backup;
 mod common;
 mod dfsgc;
+mod error;
 mod restore;
 mod truncate_ts;
 mod unsafe_recover;
