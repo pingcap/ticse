@@ -25,7 +25,7 @@ const TRUNCATE_TS_QUERY_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Args)]
 pub struct TruncateTsArgs {
     /// The path of the config file.
-    #[clap(long, default_value="")]
+    #[clap(long, default_value = "")]
     pub config: PathBuf,
     /// The truncate ts
     #[clap(long)]
