@@ -41,22 +41,22 @@ pub(crate) fn get_all_stores_except_tiflash(
 
 pub(crate) async fn send_request_to_store(
     req: Request<Body>,
-    store: Store,
+    store: &Store,
 ) -> Result<Bytes, String> {
     let client = hyper::Client::new();
     let resp = client.request(req).await;
     if resp.is_err() {
-        return Err(format!("{:?} {:?}", &store, resp.unwrap_err()));
+        return Err(format!("{:?} {:?}", store, resp.unwrap_err()));
     }
     let resp = resp.unwrap();
     if !resp.status().is_success() {
         let status = resp.status();
         let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-        return Err(format!("{:?} {:?}: {:?}", &store, status, body));
+        return Err(format!("{:?} {:?}: {:?}", store, status, body));
     }
     match hyper::body::to_bytes(resp.into_body()).await {
         Ok(body) => Ok(body),
-        Err(e) => Err(format!("{:?} {:?}", &store, e)),
+        Err(e) => Err(format!("{:?} {:?}", store, e)),
     }
 }
 

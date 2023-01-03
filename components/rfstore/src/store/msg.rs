@@ -115,6 +115,11 @@ pub enum StoreMsg {
         req: RaftCmdRequest,
     },
     CheckMerge(u64),
+    UnsafeDestroyPeer {
+        region_id: u64,
+        ver: u64,
+        callback: Box<dyn FnOnce(crate::Result<()>) + Send>,
+    },
     Stop,
 }
 

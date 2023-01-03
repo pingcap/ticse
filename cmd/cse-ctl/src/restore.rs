@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::Arc,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -11,24 +12,27 @@ use std::{
 use clap::{Args, Subcommand};
 use cloud_server::TiKVServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
+use http::{Request, Uri};
+use hyper::Body;
 use kvengine::{
     dfs::{DFSConfig, DFS, S3FS},
     IDVer, ShardStats, ShardTag,
 };
-use pd_client::PdClient;
+use kvproto::metapb::{Region, Store};
+use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{Engines, StoreMsg, StoreMsg::GenerateEngineChangeSet};
 use security::SecurityConfig;
-use slog_global::{error, info};
+use slog_global::{error, info, warn};
 use tempdir::TempDir;
 use tikv::config::TiKvConfig;
-use tikv_util::{mpsc, time::Instant};
+use tikv_util::{box_err, mpsc, time::Instant};
 
 use crate::{
     common::{
-        create_pd_client, generate_etcd_connect_opt, get_keyspace_range,
-        send_request_to_pd_restful, KeyspaceMeta,
+        create_pd_client, generate_etcd_connect_opt, get_all_stores_except_tiflash,
+        get_keyspace_range, send_request_to_pd_restful, send_request_to_store, KeyspaceMeta,
     },
     restore::Commands::{Keyspace, Tikv, PD},
     unsafe_recover::collect_prefix_regions,
@@ -271,7 +275,7 @@ pub struct RestoreConfig {
     pub dfs: DFSConfig,
 }
 
-type RestoreResult<T> = std::result::Result<T, String>;
+type RestoreResult<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
 fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
     let config: RestoreConfig = match std::fs::read(args.config) {
@@ -279,7 +283,7 @@ fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
         Err(err) => {
             let err_msg = format!("failed to read config file {err:?}");
             error!("{}", err_msg);
-            return Err(err_msg);
+            return Err(box_err!(err_msg));
         }
     };
     let working_path = match args.working_path {
@@ -311,7 +315,7 @@ fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
         Err(err) => {
             let err_msg = format!("query keyspace error: {err:?}");
             error!("{}", err_msg);
-            return Err(err_msg);
+            return Err(box_err!(err_msg));
         }
     };
     let (start_key, end_key) = get_keyspace_range(keyspace_id);
@@ -319,12 +323,37 @@ fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
 
     let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
     let dfs = Arc::new(s3fs);
-    let cluster = RestoreCluster::new(&cluster_backup, path, pd_client, dfs, &start_key);
+    let cluster = RestoreCluster::new(&cluster_backup, path, pd_client.clone(), dfs, &start_key);
 
     // flush mem-table to S3
     cluster.flush_mem_table()?;
 
     // replace peers
+    let stores = {
+        let store_vec = get_all_stores_except_tiflash(pd_client.as_ref()).unwrap();
+        let mut stores = HashMap::new();
+        for store in store_vec {
+            stores.insert(store.id, store);
+        }
+        Arc::new(stores)
+    };
+    let mut handles = vec![];
+    // let (tx, rx) = std::sync::mpsc::sync_channel(cnt);
+    for (store_id, regions) in cluster.get_store_leaders() {
+        for region_id in regions {
+            let stores = stores.clone();
+            handles.push(runtime.spawn(replace_peers(pd_client.clone(), stores, 1075)));
+            break;
+        }
+    }
+    let errors: Vec<_> = runtime
+        .block_on(futures::future::join_all(handles))
+        .into_iter()
+        .filter_map(|x| x.unwrap().err())
+        .collect();
+    if !errors.is_empty() {
+        return Err(box_err!(errors.first().unwrap()));
+    }
 
     // truncate ts
 
@@ -375,6 +404,10 @@ impl RestoreCluster {
         }
         cluster.find_leader(keyspace_prefix);
         cluster
+    }
+
+    pub fn get_store_leaders(&self) -> &HashMap<u64, Vec<u64>> {
+        &self.store_leaders
     }
 
     pub fn setup_store(&mut self, store_id: u64, cluster_backup: &ClusterBackupMeta) {
@@ -504,7 +537,7 @@ impl RestoreCluster {
             .filter(|stats| !is_flushed(stats))
             .collect();
         error!("wait_for_mem_table_flush timeout, stats: {:?}", stats);
-        Err("wait_for_mem_table_flush timeout".to_string())
+        Err(box_err!("wait_for_mem_table_flush timeout"))
     }
 }
 
@@ -552,4 +585,91 @@ impl MetaApplier {
             }
         }
     }
+}
+
+async fn refresh_region(pd_client: &Arc<RpcClient>, region: &mut Region) -> RestoreResult<()> {
+    match pd_client.get_region_by_id(region.get_id()).await? {
+        Some(r) => {
+            *region = r;
+            Ok(())
+        }
+        None => Err(box_err!("region {} not found", region.get_id())),
+    }
+}
+
+async fn replace_peers(
+    pd_client: Arc<RpcClient>,
+    stores: Arc<HashMap<u64, Store>>,
+    region_id: u64,
+) -> RestoreResult<()> {
+    remove_all_peers(&pd_client, stores, region_id).await?;
+
+    Ok(())
+}
+
+async fn remove_all_peers(
+    pd_client: &Arc<RpcClient>,
+    stores: Arc<HashMap<u64, Store>>,
+    region_id: u64,
+) -> RestoreResult<()> {
+    let cluster_id = pd_client.get_cluster_id().map_err(|e| format!("{:?}", e))?;
+    let mut region = Region::default();
+    region.set_id(region_id);
+    refresh_region(pd_client, &mut region).await?;
+
+    let retry_cnt = region.get_peers().len() * 3;
+    'retry: for i in 0..retry_cnt {
+        let region_clone = region.clone();
+        if region_clone.get_peers().is_empty() {
+            break;
+        }
+
+        for peer in region_clone.get_peers() {
+            info!(
+                "prepare to remove_peer, follower: {:?}, region: {:?}",
+                peer, region,
+            );
+            let store = stores.get(&peer.get_store_id()).unwrap();
+            let res = request_remove_peer(cluster_id, store, &region).await;
+            refresh_region(&pd_client, &mut region).await?;
+            if let Err(e) = res {
+                warn!("remove_peer (follower) error: {:?}", e);
+                // continue 'retry;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+async fn request_remove_peer(cluster_id: u64, store: &Store, region: &Region) -> RestoreResult<()> {
+    let uri = Uri::from_str(&format!("http://{}/remove-peer", &store.status_address)).unwrap();
+    let req = RemovePeerRequest {
+        cluster_id,
+        region_id: region.get_id(),
+        conf_ver: region.get_region_epoch().get_conf_ver(),
+        version: region.get_region_epoch().get_version(),
+    };
+    let json_string = serde_json::to_string(&req).unwrap();
+    let http_req = Request::post(uri).body(Body::from(json_string)).unwrap();
+    match send_request_to_store(http_req, store).await {
+        Ok(resp) => {
+            info!(
+                "request_remove_peer succeed, req: {:?}, resp: {:?}",
+                req, resp
+            );
+            Ok(())
+        }
+        Err(e) => Err(box_err!(e)),
+    }
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+struct RemovePeerRequest {
+    pub cluster_id: u64,
+    pub region_id: u64,
+    pub conf_ver: u64,
+    pub version: u64,
 }
