@@ -1412,6 +1412,7 @@ dependencies = [
 name = "cse-ctl"
 version = "0.1.0"
 dependencies = [
+ "api_version",
  "byteorder",
  "bytes",
  "chrono",
@@ -6742,7 +6743,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.1.0"
-source = "git+http://github.com/tikv/client-rust.git?rev=a04e5510a726102d8e1a6b4b029c6e215fd46aa8#a04e5510a726102d8e1a6b4b029c6e215fd46aa8"
+source = "git+http://github.com/haojinming/client-rust.git?rev=399efc0bc977cc7fa23fd97acbfcf015ecfedf14#399efc0bc977cc7fa23fd97acbfcf015ecfedf14"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -6773,7 +6774,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-common"
 version = "0.1.0"
-source = "git+http://github.com/tikv/client-rust.git?rev=a04e5510a726102d8e1a6b4b029c6e215fd46aa8#a04e5510a726102d8e1a6b4b029c6e215fd46aa8"
+source = "git+http://github.com/haojinming/client-rust.git?rev=399efc0bc977cc7fa23fd97acbfcf015ecfedf14#399efc0bc977cc7fa23fd97acbfcf015ecfedf14"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
@@ -6789,7 +6790,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-pd"
 version = "0.1.0"
-source = "git+http://github.com/tikv/client-rust.git?rev=a04e5510a726102d8e1a6b4b029c6e215fd46aa8#a04e5510a726102d8e1a6b4b029c6e215fd46aa8"
+source = "git+http://github.com/haojinming/client-rust.git?rev=399efc0bc977cc7fa23fd97acbfcf015ecfedf14#399efc0bc977cc7fa23fd97acbfcf015ecfedf14"
 dependencies = [
  "async-trait",
  "futures 0.3.15",
@@ -6802,7 +6803,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-proto"
 version = "0.1.0"
-source = "git+http://github.com/tikv/client-rust.git?rev=a04e5510a726102d8e1a6b4b029c6e215fd46aa8#a04e5510a726102d8e1a6b4b029c6e215fd46aa8"
+source = "git+http://github.com/haojinming/client-rust.git?rev=399efc0bc977cc7fa23fd97acbfcf015ecfedf14#399efc0bc977cc7fa23fd97acbfcf015ecfedf14"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
@@ -6815,7 +6816,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-store"
 version = "0.1.0"
-source = "git+http://github.com/tikv/client-rust.git?rev=a04e5510a726102d8e1a6b4b029c6e215fd46aa8#a04e5510a726102d8e1a6b4b029c6e215fd46aa8"
+source = "git+http://github.com/haojinming/client-rust.git?rev=399efc0bc977cc7fa23fd97acbfcf015ecfedf14#399efc0bc977cc7fa23fd97acbfcf015ecfedf14"
 dependencies = [
  "async-trait",
  "derive-new",

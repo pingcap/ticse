@@ -540,15 +540,20 @@ impl StatusServer {
     }
 
     fn get_ranges_from_keyspace(keyspaces: Option<Vec<u32>>) -> Option<Vec<KeyRange>> {
-        keyspaces.map(|ks| {
-            let mut ranges = vec![];
+        keyspaces.map(|mut ks| {
+            ks.sort();
+            let mut ranges: Vec<KeyRange> = vec![];
             for id in ks {
                 let (start, end) = api_version::ApiV2::get_txn_keyspace_range(id);
-                ranges.push(KeyRange {
-                    start_key: start,
-                    end_key: end,
-                    ..Default::default()
-                });
+                if !ranges.is_empty() && ranges.last().unwrap().end_key == start {
+                    ranges.last_mut().unwrap().end_key = end;
+                } else {
+                    ranges.push(KeyRange {
+                        start_key: start,
+                        end_key: end,
+                        ..Default::default()
+                    });
+                }
             }
             ranges
         })

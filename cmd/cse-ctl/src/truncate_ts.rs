@@ -4,6 +4,7 @@ use std::{
     collections::HashMap, path::PathBuf, str::FromStr, sync::mpsc::SyncSender, time::Duration,
 };
 
+use api_version::ApiV2;
 use clap::Args;
 use http::{Request, Uri};
 use hyper::Body;
@@ -72,7 +73,7 @@ pub(crate) fn truncate_ts_with_cfg(
         .build()
         .unwrap();
 
-    if let Err(e) = runtime.block_on(resolve_async_commit_locks(&config)) {
+    if let Err(e) = runtime.block_on(resolve_async_commit_locks(&config, keyspaces.clone())) {
         error!("resolve_async_commit_locks error: {:?}", e);
         return Err(e);
     }
@@ -266,7 +267,26 @@ async fn query_max_ts_store(store: Store, tx: SyncSender<Result<(u64, u64)>>) {
     }
 }
 
-async fn resolve_async_commit_locks(config: &TruncateTsConfig) -> Result<()> {
+fn get_keyspace_ranges(keyspaces: Option<Vec<u32>>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    keyspaces.map_or(vec![(vec![], vec![])], |mut ks| {
+        let mut ranges: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ks.len());
+        ks.sort();
+        for id in ks {
+            let range = ApiV2::get_txn_keyspace_range(id);
+            if !ranges.is_empty() && ranges.last().unwrap().1 == range.0 {
+                ranges.last_mut().unwrap().1 = range.1;
+            } else {
+                ranges.push(range);
+            }
+        }
+        ranges
+    })
+}
+
+async fn resolve_async_commit_locks(
+    config: &TruncateTsConfig,
+    keyspaces: Option<Vec<u32>>,
+) -> Result<()> {
     let tikv_client_config = if config.security.ca_path.is_empty() {
         tikv_client::Config::default()
     } else {
@@ -284,15 +304,20 @@ async fn resolve_async_commit_locks(config: &TruncateTsConfig) -> Result<()> {
     .await?;
 
     let safepoint = tikv_client.current_timestamp().await?;
-    let options = ResolveLocksOptions {
+    let mut options = ResolveLocksOptions {
         async_commit_only: true,
         ..Default::default()
     };
-    let result = tikv_client.cleanup_locks(&safepoint, options).await?;
-    info!(
-        "resolve_async_commit_locks succeed, meet locks: {}",
-        result.meet_locks
-    );
+    let ranges = get_keyspace_ranges(keyspaces);
+    let mut locks = 0;
+    for range in ranges {
+        (options.start_key, options.end_key) = range;
+        let result = tikv_client
+            .cleanup_locks(&safepoint, options.clone())
+            .await?;
+        locks += result.meet_locks;
+    }
+    info!("resolve_async_commit_locks succeed, meet locks: {}", locks);
     Ok(())
 }
 
@@ -302,4 +327,44 @@ async fn resolve_async_commit_locks(config: &TruncateTsConfig) -> Result<()> {
 pub struct TruncateTsConfig {
     pub pd: pd_client::Config,
     pub security: SecurityConfig,
+}
+
+#[cfg(test)]
+mod tests {
+    use api_version::ApiV2;
+
+    use super::get_keyspace_ranges;
+
+    #[test]
+    fn test_get_keyspace_ranges() {
+        let ranges = get_keyspace_ranges(None);
+        assert_eq!(ranges, vec![(vec![], vec![])]);
+
+        let mut keyspaces = vec![5, 3, 7, 1];
+        let ranges = get_keyspace_ranges(Some(keyspaces.clone()));
+        assert_eq!(ranges.len(), keyspaces.len());
+        assert_eq!(
+            ranges,
+            vec![
+                ApiV2::get_txn_keyspace_range(1),
+                ApiV2::get_txn_keyspace_range(3),
+                ApiV2::get_txn_keyspace_range(5),
+                ApiV2::get_txn_keyspace_range(7)
+            ]
+        );
+
+        keyspaces.append(&mut vec![2, 4]);
+        let ranges = get_keyspace_ranges(Some(keyspaces));
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(
+            ranges,
+            vec![
+                (
+                    ApiV2::get_txn_keyspace_range(1).0,
+                    ApiV2::get_txn_keyspace_range(5).1
+                ),
+                ApiV2::get_txn_keyspace_range(7)
+            ]
+        );
+    }
 }
