@@ -60,7 +60,7 @@ struct RestorePDArgs {
     /// The name of the backup file.
     #[clap(long)]
     pub name: String,
-    /// PD endpoints, Use `,` to separate multiple PDs
+    /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
     /// Path of file that contains list of trusted SSL CAs

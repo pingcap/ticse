@@ -33,7 +33,7 @@ pub struct TruncateTsArgs {
     /// The timeout in seconds
     #[clap(long, default_value_t = DEFAULT_TRUNCATE_TS_TIMEOUT)]
     pub timeout: u64,
-    /// PD endpoints, Use `,` to separate multiple PDs
+    /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
     /// Path of file that contains list of trusted SSL CAs
@@ -282,7 +282,7 @@ fn get_truncate_ts_config_from_args(args: &TruncateTsArgs) -> TruncateTsConfig {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
         config = toml::from_slice(&data).unwrap();
     }
-    // override from args and ENV
+    // override from args
     if !args.pd.is_empty() {
         config.pd.endpoints = args.pd.split(",").map(|x| x.to_owned()).collect();
     }

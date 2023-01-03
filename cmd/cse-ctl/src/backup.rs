@@ -77,7 +77,7 @@ pub struct BackupArgs {
     /// Incremental backup interval, in seconds.
     #[clap(long, default_value_t = INCREMENTAL_BACKUP_INTERVAL)]
     pub interval: u64,
-    /// PD endpoints, Use `,` to separate multiple PDs
+    /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
     /// Path of file that contains list of trusted SSL CAs
