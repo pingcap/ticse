@@ -1,7 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
-mod utils;
-
 use std::{
     error::Error as StdError,
     net::SocketAddr,
@@ -662,10 +660,10 @@ impl StatusServer {
     async fn remove_peer(
         req: Request<Body>,
         rfengine: rfengine::RfEngine,
-        engine: kvengine::Engine,
+        _engine: kvengine::Engine,
         router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
-        let (req, store_id) = match Self::get_remove_peer_request(req).await?.and_then(|req| {
+        let (req, _store_id) = match Self::get_remove_peer_request(req).await?.and_then(|req| {
             let store_id = Self::check_remove_peer_req(&rfengine, &req)?;
             Ok((req, store_id))
         }) {

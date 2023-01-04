@@ -73,6 +73,7 @@ pub(crate) fn generate_etcd_connect_opt(
 
 pub(crate) async fn send_request_to_pd_restful(
     query: String,
+    post_data: Option<Vec<u8>>,
     pd: &pd_client::Config,
     _security: &SecurityConfig, // TODO: support https
 ) -> Result<Bytes, String> {
@@ -85,7 +86,16 @@ pub(crate) async fn send_request_to_pd_restful(
             format!("{endpoint}/{query}")
         };
         let uri = Uri::from_str(&uri).unwrap();
-        match client.get(uri).await {
+        let resp = match post_data {
+            Some(ref post_data) => {
+                let req = Request::post(uri)
+                    .body(Body::from(post_data.to_vec()))
+                    .unwrap();
+                client.request(req).await
+            }
+            None => client.get(uri).await,
+        };
+        match resp {
             Err(e) => err_msg = e.to_string(),
             Ok(resp) => {
                 let status = resp.status();
