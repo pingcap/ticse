@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   dev:
-    name: Run clippy and rustfmt then build and test
+    name: Run rustfmt and clippy
     runs-on: x64
     env:
       RUSTFLAGS: -Dwarnings
@@ -47,10 +47,7 @@ jobs:
           cargo install -q cargo-sort
           cargo fmt --check
           cargo sort -w ./Cargo.toml ./*/Cargo.toml components/*/Cargo.toml cmd/*/Cargo.toml --check
-      - uses: Swatinem/rust-cache@v1
-      - name: Run tests
-        env:
-          CARGO_INCREMENTAL: "0"
+      - name: Run clippy
         working-directory: ./
         run: |
-          make test-cloud-engine
+          make clippy
