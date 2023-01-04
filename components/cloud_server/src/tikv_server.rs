@@ -888,7 +888,7 @@ impl TiKVServer {
         let io_rate_limiter = Arc::new(IORateLimiter::new(IORateLimitMode::WriteOnly, true, true));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
-        Self::init_raw_engines(pd_client.clone(), &config, dfs, io_rate_limiter.clone())
+        Self::init_raw_engines(pd_client.clone(), &config, dfs, io_rate_limiter)
     }
 
     fn init_raw_engines(
