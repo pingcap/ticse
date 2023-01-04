@@ -421,8 +421,8 @@ fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
 
     runtime.block_on(rearrange_regions(
         &config,
-        pd_client.clone(),
-        tikv_client.clone(),
+        pd_client,
+        tikv_client,
         start_key,
         end_key,
         expected_split_keys,
@@ -435,7 +435,7 @@ fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct PeerInfo {
     pub region_id: u64,
     pub store_id: u64,
@@ -483,9 +483,9 @@ impl RestoreCluster {
         cluster
     }
 
-    pub fn get_store_leaders(&self) -> &HashMap<u64, Vec<u64>> {
-        &self.store_leaders
-    }
+    // pub fn get_store_leaders(&self) -> &HashMap<u64, Vec<u64>> {
+    //     &self.store_leaders
+    // }
 
     pub fn setup_store(&mut self, store_id: u64, cluster_backup: &ClusterBackupMeta) {
         let store_path = self.path.join(store_id.to_string());
