@@ -66,7 +66,7 @@ impl From<etcd_client::Error> for Error {
 #[derive(Args)]
 pub struct BackupArgs {
     /// The path of the config file.
-    #[clap(long)]
+    #[clap(long, default_value = "")]
     pub config: PathBuf,
     /// The name of the backup file, if empty, a system generated name will be used.
     #[clap(long, default_value_t = String::new())]
@@ -77,6 +77,18 @@ pub struct BackupArgs {
     /// Incremental backup interval, in seconds.
     #[clap(long, default_value_t = INCREMENTAL_BACKUP_INTERVAL)]
     pub interval: u64,
+    /// PD endpoints, use `,` to separate multiple PDs
+    #[clap(long, default_value_t = String::new())]
+    pub pd: String,
+    /// Path of file that contains list of trusted SSL CAs
+    #[clap(long, default_value = "")]
+    pub cacert: PathBuf,
+    /// Path of file that contains X509 certificate in PEM format
+    #[clap(long, default_value = "")]
+    pub cert: PathBuf,
+    /// Path of file that contains X509 key in PEM format
+    #[clap(long, default_value = "")]
+    pub key: PathBuf,
 }
 
 fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
@@ -92,13 +104,7 @@ fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
 }
 
 pub(crate) fn execute_backup(args: BackupArgs) {
-    let result = std::fs::read(args.config);
-    if result.is_err() {
-        error!("failed to read config file {:?}", result.unwrap_err());
-        return;
-    }
-    let data = result.unwrap();
-    let config: BackupConfig = toml::from_slice(&data).unwrap();
+    let config: BackupConfig = get_backup_config_from_args(&args);
     if args.incremental {
         execute_incremental_backup(config, args.name, Duration::from_secs(args.interval))
     } else {
@@ -205,7 +211,7 @@ fn backup_cluster(
             }
         }
     }
-    if errs.len() > 0 {
+    if !errs.is_empty() {
         error!("backup errors {:?}", errs);
         if errs.len() > config.tolerate_err {
             return Err(Error::ServerError(format!("backup errors {:?}", errs)));
@@ -250,11 +256,9 @@ async fn backup_store(
         Ok(resp) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();
-            return tx.send(Ok(store_backup_meta)).unwrap();
+            tx.send(Ok(store_backup_meta)).unwrap()
         }
-        Err(e) => {
-            return tx.send(Err(Error::ServerError(e))).unwrap();
-        }
+        Err(e) => tx.send(Err(Error::ServerError(e))).unwrap(),
     }
 }
 
@@ -340,7 +344,7 @@ async fn get_all_backup_files(s3fs: &S3FS) -> dfs::Result<Vec<String>> {
             }
         }
     }
-    return Ok(files);
+    Ok(files)
 }
 
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
@@ -369,10 +373,7 @@ async fn get_latest_backup_meta(s3fs: &S3FS, cluster_id: u64) -> Result<ClusterB
     Ok(meta)
 }
 
-fn check_backup_meta_consistency(
-    backup_meta: &ClusterBackupMeta,
-    stores: &Vec<Store>,
-) -> Result<()> {
+fn check_backup_meta_consistency(backup_meta: &ClusterBackupMeta, stores: &[Store]) -> Result<()> {
     if stores.len() != backup_meta.stores.len() {
         return Err(Error::TopoChanged(format!(
             "Stores' count changed during backup, cur: {}, backed up: {}",
@@ -401,10 +402,7 @@ fn check_backup_meta_consistency(
 }
 
 fn need_full_backup(err: &Error) -> bool {
-    match err {
-        Error::TopoChanged(_) | Error::MetaNotFound(_) => return true,
-        _ => return false,
-    }
+    matches!(err, Error::TopoChanged(_) | Error::MetaNotFound(_))
 }
 
 // Get keyspace meta from etcd and populate them to ClusterBackupMeta
@@ -475,6 +473,29 @@ pub struct BackupConfig {
     pub tolerate_err: usize,
 }
 
+fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
+    let mut config = BackupConfig::default();
+    if args.config.exists() {
+        let data = std::fs::read(args.config.clone()).expect("failed to read config file");
+        config = toml::from_slice(&data).unwrap();
+    }
+    // override from args and ENV
+    if !args.pd.is_empty() {
+        config.pd.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
+    }
+    if args.cacert.exists() {
+        config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
+    }
+    if args.cert.exists() {
+        config.security.cert_path = args.cert.to_str().unwrap().to_owned();
+    }
+    if args.key.exists() {
+        config.security.key_path = args.key.to_str().unwrap().to_owned();
+    }
+    config.dfs.override_from_env();
+    config
+}
+
 #[cfg(test)]
 mod tests {
     use kvproto::metapb::Store;
@@ -535,12 +556,10 @@ mod tests {
         assert_eq!(cluster_meta.stores.len(), 2);
         let last_meta = cluster_meta.stores.last().unwrap();
         assert_eq!(last_meta.wal_chunks.len(), 2 * wal_chunk_cnt as usize);
-        let mut i = 0;
-        for chunk in last_meta.wal_chunks.iter() {
+        for (i, chunk) in last_meta.wal_chunks.iter().enumerate() {
             assert_eq!(chunk.epoch, 2);
-            assert_eq!(chunk.start_off, i * 10);
-            assert_eq!(chunk.end_off, i * 20);
-            i += 1;
+            assert_eq!(chunk.start_off, i as u64 * 10);
+            assert_eq!(chunk.end_off, i as u64 * 20);
         }
     }
 

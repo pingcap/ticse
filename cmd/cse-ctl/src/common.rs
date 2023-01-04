@@ -108,7 +108,7 @@ pub(crate) async fn send_request_to_pd_restful(
             }
         }
     }
-    return Err(err_msg);
+    Err(err_msg)
 }
 
 pub(crate) fn get_keyspace_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
