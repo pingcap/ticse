@@ -342,7 +342,7 @@ fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
     for (store_id, regions) in cluster.get_store_leaders() {
         for region_id in regions {
             let stores = stores.clone();
-            handles.push(runtime.spawn(replace_peers(pd_client.clone(), stores, 1075)));
+            handles.push(runtime.spawn(replace_peers(pd_client.clone(), stores, *region_id)));
             break;
         }
     }
