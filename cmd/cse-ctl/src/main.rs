@@ -9,6 +9,7 @@ mod backup;
 mod common;
 mod dfsgc;
 mod restore;
+mod restore_tenant;
 mod truncate_ts;
 mod unsafe_recover;
 
