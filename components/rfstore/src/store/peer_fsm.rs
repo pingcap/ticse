@@ -887,7 +887,7 @@ impl<'a> PeerMsgHandler<'a> {
 
     pub(crate) fn propose_raft_command(
         &mut self,
-        mut msg: RaftCmdRequest,
+        msg: RaftCmdRequest,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
@@ -915,7 +915,7 @@ impl<'a> PeerMsgHandler<'a> {
             _ => (),
         }
 
-        if let Err(e) = self.check_merge_proposal(&mut msg, store_meta) {
+        if let Err(e) = self.check_merge_proposal(&msg, store_meta) {
             warn!(
                 "failed to propose merge";
                 "tag" => self.peer.tag(),
@@ -976,7 +976,8 @@ impl<'a> PeerMsgHandler<'a> {
             let estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
             let estimated_kv_size = shard.get_estimated_kv_size();
-            self.peer.peer_stat.approximate_size = estimated_size;
+            // use 1 for empty size as 0 is for unknown size in PD.
+            self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
             if !self.fsm.peer.is_leader() {

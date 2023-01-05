@@ -31,7 +31,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Args)]
 pub struct TruncateTsArgs {
     /// The path of the config file.
-    #[clap(long)]
+    #[clap(long, default_value = "")]
     pub config: PathBuf,
     /// The truncate ts
     #[clap(long)]
@@ -39,15 +39,22 @@ pub struct TruncateTsArgs {
     /// The timeout in seconds
     #[clap(long, default_value_t = DEFAULT_TRUNCATE_TS_TIMEOUT)]
     pub timeout: u64,
+    /// PD endpoints, use `,` to separate multiple PDs
+    #[clap(long, default_value_t = String::new())]
+    pub pd: String,
+    /// Path of file that contains list of trusted SSL CAs
+    #[clap(long, default_value = "")]
+    pub cacert: PathBuf,
+    /// Path of file that contains X509 certificate in PEM format
+    #[clap(long, default_value = "")]
+    pub cert: PathBuf,
+    /// Path of file that contains X509 key in PEM format
+    #[clap(long, default_value = "")]
+    pub key: PathBuf,
 }
 
 pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
-    let result = std::fs::read(args.config);
-    if result.is_err() {
-        error!("failed to read config file {:?}", result.unwrap_err());
-        return;
-    }
-    let config: TruncateTsConfig = toml::from_slice(&result.unwrap()).unwrap();
+    let config = get_truncate_ts_config_from_args(&args);
     truncate_ts_with_cfg(
         config,
         args.truncate_ts,
@@ -125,7 +132,7 @@ pub(crate) fn truncate_ts_with_cfg(
             return Ok(());
         }
     }
-    return Err(Error::Timeout(timeout.as_secs()));
+    Err(Error::Timeout(timeout.as_secs()))
 }
 
 // send truncate ts request and return the count of shard which execute truncate ts.
@@ -139,7 +146,7 @@ fn request_truncate_ts_on_all_stores(
     let mut shard_cnt = 0;
     let store_cnt = stores.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(store_cnt);
-    for (_, store) in stores {
+    for store in stores.values() {
         runtime.spawn(request_truncate_ts_store(
             cluster_id,
             store.clone(),
@@ -163,8 +170,8 @@ fn request_truncate_ts_on_all_stores(
             }
         }
     }
-    if last_err.is_some() {
-        return Err(last_err.unwrap());
+    if let Some(e) = last_err {
+        return Err(e);
     }
     Ok(shard_cnt)
 }
@@ -238,8 +245,8 @@ fn wait_truncate_ts_finish(
                 }
             }
         }
-        if last_err.is_some() {
-            return Err(last_err.unwrap());
+        if let Some(e) = last_err {
+            return Err(e);
         }
         if stores.is_empty() {
             return Ok(());
@@ -270,7 +277,7 @@ async fn query_max_ts_store(store: Store, tx: SyncSender<Result<(u64, u64)>>) {
 fn get_keyspace_ranges(keyspaces: Option<Vec<u32>>) -> Vec<(Vec<u8>, Vec<u8>)> {
     keyspaces.map_or(vec![(vec![], vec![])], |mut ks| {
         let mut ranges: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ks.len());
-        ks.sort();
+        ks.sort_unstable();
         for id in ks {
             let range = ApiV2::get_txn_keyspace_range(id);
             if !ranges.is_empty() && ranges.last().unwrap().1 == range.0 {
@@ -327,6 +334,28 @@ async fn resolve_async_commit_locks(
 pub struct TruncateTsConfig {
     pub pd: pd_client::Config,
     pub security: SecurityConfig,
+}
+
+fn get_truncate_ts_config_from_args(args: &TruncateTsArgs) -> TruncateTsConfig {
+    let mut config = TruncateTsConfig::default();
+    if args.config.exists() {
+        let data = std::fs::read(args.config.clone()).expect("failed to read config file");
+        config = toml::from_slice(&data).unwrap();
+    }
+    // override from args
+    if !args.pd.is_empty() {
+        config.pd.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
+    }
+    if args.cacert.exists() {
+        config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
+    }
+    if args.cert.exists() {
+        config.security.cert_path = args.cert.to_str().unwrap().to_owned();
+    }
+    if args.key.exists() {
+        config.security.key_path = args.key.to_str().unwrap().to_owned();
+    }
+    config
 }
 
 #[cfg(test)]

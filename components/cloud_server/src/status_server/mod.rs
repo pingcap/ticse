@@ -541,7 +541,7 @@ impl StatusServer {
 
     fn get_ranges_from_keyspace(keyspaces: Option<Vec<u32>>) -> Option<Vec<KeyRange>> {
         keyspaces.map(|mut ks| {
-            ks.sort();
+            ks.sort_unstable();
             let mut ranges: Vec<KeyRange> = vec![];
             for id in ks {
                 let (start, end) = api_version::ApiV2::get_txn_keyspace_range(id);
