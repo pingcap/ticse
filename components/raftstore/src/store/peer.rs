@@ -1068,9 +1068,12 @@ where
             // but commit index is not updated. If other source peers are already destroyed, so the raft
             // group will not make any progress, namely the source peer can not get the latest commit index anymore.
             // Here update the commit index to let source apply rest uncommitted entries.
-            return if merge.get_commit() > self.raft_group.raft.raft_log.committed {
-                self.raft_group.raft.raft_log.commit_to(merge.get_commit());
-                Some(merge.get_commit())
+            //
+            // CSE ensures that the last index is matched, we only need to commit to the last index.
+            let last_index = self.get_store().last_index();
+            return if last_index > self.raft_group.raft.raft_log.committed {
+                self.raft_group.raft.raft_log.commit_to(last_index);
+                Some(last_index)
             } else {
                 None
             };
