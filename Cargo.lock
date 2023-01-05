@@ -1053,6 +1053,7 @@ dependencies = [
  "hyper",
  "keys",
  "kvengine",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "libc 0.2.125",
@@ -1424,6 +1425,7 @@ dependencies = [
  "grpcio",
  "http",
  "hyper",
+ "itertools",
  "kvengine",
  "kvenginepb",
  "kvproto",
@@ -6752,7 +6754,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.1.0"
-source = "git+http://github.com/pingyu/client-rust.git?rev=f69ef93b2067fa24c4fd560c2c6d3702bde34999#f69ef93b2067fa24c4fd560c2c6d3702bde34999"
+source = "git+http://github.com/pingyu/client-rust.git?rev=5c2a2e8569f4424220b7cf0dd283c0bb182ed60f#5c2a2e8569f4424220b7cf0dd283c0bb182ed60f"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -6783,7 +6785,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-common"
 version = "0.1.0"
-source = "git+http://github.com/pingyu/client-rust.git?rev=f69ef93b2067fa24c4fd560c2c6d3702bde34999#f69ef93b2067fa24c4fd560c2c6d3702bde34999"
+source = "git+http://github.com/pingyu/client-rust.git?rev=5c2a2e8569f4424220b7cf0dd283c0bb182ed60f#5c2a2e8569f4424220b7cf0dd283c0bb182ed60f"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
@@ -6799,7 +6801,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-pd"
 version = "0.1.0"
-source = "git+http://github.com/pingyu/client-rust.git?rev=f69ef93b2067fa24c4fd560c2c6d3702bde34999#f69ef93b2067fa24c4fd560c2c6d3702bde34999"
+source = "git+http://github.com/pingyu/client-rust.git?rev=5c2a2e8569f4424220b7cf0dd283c0bb182ed60f#5c2a2e8569f4424220b7cf0dd283c0bb182ed60f"
 dependencies = [
  "async-trait",
  "futures 0.3.15",
@@ -6812,7 +6814,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-proto"
 version = "0.1.0"
-source = "git+http://github.com/pingyu/client-rust.git?rev=f69ef93b2067fa24c4fd560c2c6d3702bde34999#f69ef93b2067fa24c4fd560c2c6d3702bde34999"
+source = "git+http://github.com/pingyu/client-rust.git?rev=5c2a2e8569f4424220b7cf0dd283c0bb182ed60f#5c2a2e8569f4424220b7cf0dd283c0bb182ed60f"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
@@ -6825,7 +6827,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-store"
 version = "0.1.0"
-source = "git+http://github.com/pingyu/client-rust.git?rev=f69ef93b2067fa24c4fd560c2c6d3702bde34999#f69ef93b2067fa24c4fd560c2c6d3702bde34999"
+source = "git+http://github.com/pingyu/client-rust.git?rev=5c2a2e8569f4424220b7cf0dd283c0bb182ed60f#5c2a2e8569f4424220b7cf0dd283c0bb182ed60f"
 dependencies = [
  "async-trait",
  "derive-new",

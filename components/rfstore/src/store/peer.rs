@@ -1642,6 +1642,9 @@ impl Peer {
         if rejected {
             return;
         }
+        if cs.get_restore_shard() {
+            Self::preprocess_restore_shard(shard_meta, &mut cs);
+        }
         shard_meta.apply_change_set(&cs);
         info!(
             "shard meta apply change set {:?}", &cs;
@@ -1670,6 +1673,29 @@ impl Peer {
             }
         }
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet(cs));
+    }
+
+    fn preprocess_restore_shard(meta: &ShardMeta, cs: &mut kvenginepb::ChangeSet) {
+        assert!(cs.get_restore_shard() && cs.has_snapshot());
+
+        // let seq = cs.get_sequence();
+        let snap = cs.mut_snapshot();
+        if snap.get_data_sequence() > meta.data_sequence {
+            // Keep `data_version` unchanged.
+            let base_version =
+                snap.get_base_version() + snap.get_data_sequence() - meta.data_sequence;
+            snap.set_base_version(base_version);
+        }
+        snap.set_data_sequence(meta.data_sequence);
+
+        let props = snap.mut_properties();
+        let term_val = meta.get_property(TERM_KEY).unwrap();
+        for (i, key) in props.mut_keys().iter().enumerate() {
+            if key == TERM_KEY {
+                *props.mut_values().get_mut(i).unwrap() = term_val.into();
+                break;
+            }
+        }
     }
 
     pub(crate) fn preprocess_pending_splits(

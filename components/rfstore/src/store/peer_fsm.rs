@@ -32,7 +32,7 @@ use txn_types::{Key, WriteBatchFlags};
 
 use crate::{
     store::{
-        cmd_resp::{bind_term, new_error},
+        cmd_resp::{bind_term, message_error, new_error},
         ingest::convert_sst,
         load_last_peer_state,
         msg::Callback,
@@ -252,6 +252,7 @@ impl<'a> PeerMsgHandler<'a> {
                 shard_ver,
                 callback,
             } => self.on_truncate_ts(ts, shard_ver, callback),
+            CasualMessage::RestoreShard { cs, callback } => self.on_restore_shard(cs, callback),
         }
     }
 
@@ -1892,6 +1893,44 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             }
         }
+    }
+
+    fn on_restore_shard(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
+        if !self.peer.is_leader() {
+            callback.invoke_with_response(new_error(Error::NotLeader(
+                self.peer.region_id,
+                self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+            )));
+            return;
+        }
+        if !cs.get_restore_shard() || !cs.has_snapshot() {
+            callback.invoke_with_response(message_error("invalid changeset"));
+            return;
+        }
+        let encoded_start_key = Key::from_raw(cs.get_snapshot().get_start()).into_encoded();
+        let encoded_end_key = Key::from_raw(cs.get_snapshot().get_end()).into_encoded();
+        if encoded_start_key != self.region().get_start_key()
+            || encoded_end_key != self.region().get_end_key()
+        {
+            let err_msg = format!(
+                "invalid snapshot range: [{:?},{:?}), expect: [{:?},{:?})",
+                encoded_start_key,
+                encoded_end_key,
+                self.region().get_start_key(),
+                self.region().get_end_key()
+            );
+            callback.invoke_with_response(message_error(err_msg));
+            return;
+        }
+
+        let tag = self.peer.tag();
+        info!("{} on_restore_shard, cs: {:?}", tag, cs);
+
+        let mut cmd = self.new_raft_cmd_request();
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&cs);
+        cmd.set_custom_request(custom_builder.build());
+        self.propose_raft_command(cmd, callback, None);
     }
 }
 

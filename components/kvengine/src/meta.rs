@@ -154,6 +154,10 @@ impl ShardMeta {
             self.apply_ingest_files(cs.get_ingest_files());
             return;
         }
+        if cs.get_restore_shard() {
+            self.apply_restore_shard(cs);
+            return;
+        }
         if !cs.get_property_key().is_empty() {
             if cs.get_property_merge() {
                 // Now only DEL_PREFIXES_KEY is mergeable.
@@ -298,6 +302,9 @@ impl ShardMeta {
                     return true;
                 }
             }
+        }
+        if cs.get_restore_shard() {
+            // TODO: skip duplicated
         }
         false
     }
@@ -449,6 +456,30 @@ impl ShardMeta {
             let val = &props.get_values()[i];
             self.properties.set(key, val.as_slice());
         }
+    }
+
+    fn apply_restore_shard(&mut self, cs: &pb::ChangeSet) {
+        assert!(cs.get_restore_shard() && cs.has_snapshot());
+        assert_eq!(self.id, cs.shard_id);
+        info!(
+            "{} apply_restore_shard in meta: current ver:{}, seq:{}, base_ver:{}, data_seq:{}",
+            self.tag(),
+            self.ver,
+            self.seq,
+            self.base_version,
+            self.data_sequence
+        );
+
+        let new_meta = Self::new(self.engine_id, cs);
+        *self = new_meta;
+        info!(
+            "{} apply_restore_shard in meta: new ver:{}, seq:{}, base_ver:{}, data_seq:{}",
+            self.tag(),
+            self.ver,
+            self.seq,
+            self.base_version,
+            self.data_sequence
+        );
     }
 
     pub fn apply_split(
