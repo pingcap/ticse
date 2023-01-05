@@ -58,7 +58,7 @@ use tikv_util::worker::Scheduler;
 use tikv_util::{box_err, box_try, debug, error, info, safe_panic, slow_log, warn};
 use tikv_util::{Either, MustConsumeVec};
 use time::Timespec;
-use txn_types::Key;
+use txn_types::{Key, LockType};
 use uuid::Builder as UuidBuilder;
 
 use self::memtrace::*;
@@ -1691,6 +1691,10 @@ where
             return;
         }
         let mut lock = txn_types::Lock::parse(&lock_bin).unwrap();
+        if lock.lock_type == LockType::Lock || lock.lock_type == LockType::Pessimistic {
+            Self::del_lock(write_cmds, lock_key);
+            return;
+        }
         let short_value = lock.short_value.take().unwrap_or(vec![]);
         let write_type = if short_value.is_empty() {
             txn_types::WriteType::Delete
