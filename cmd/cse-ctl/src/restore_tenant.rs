@@ -151,6 +151,7 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
 
     let new_regions = runtime.block_on(rearrange_regions(
         &config,
+        &runtime,
         pd_client.clone(),
         tikv_client,
         start_key,
@@ -159,7 +160,7 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
         false,
     ))?;
     let snapshots = cluster.generate_snapshots(&new_regions);
-    restore_snapshots(&runtime, pd_client.clone(), snapshots)?;
+    restore_snapshots(&runtime, pd_client, snapshots)?;
 
     // truncate ts
 
@@ -409,7 +410,7 @@ impl BackupCluster {
         split_keys
     }
 
-    pub fn generate_snapshots(&mut self, new_regions: &Vec<Region>) -> Vec<ChangeSet> {
+    pub fn generate_snapshots(&mut self, new_regions: &[Region]) -> Vec<ChangeSet> {
         assert_eq!(self.sorted_shards.len(), new_regions.len());
 
         let mut snapshots = Vec::with_capacity(self.sorted_shards.len());
@@ -591,6 +592,7 @@ fn collect_prefix_shards(store_id: u64, rf: &RfEngine, prefix: &[u8]) -> Vec<Bac
 
 async fn rearrange_regions(
     config: &RestoreConfig,
+    runtime: &Runtime,
     pd_client: Arc<dyn PdClient>,
     tikv_client: Arc<TiKVClient>,
     start_key: Vec<u8>,
@@ -632,7 +634,7 @@ async fn rearrange_regions(
     let new_regions = if is_regions_equal {
         old_regions
     } else {
-        merge_regions(config, &pd_client, &old_regions).await?;
+        merge_regions(runtime, config, &pd_client, &old_regions).await?;
         split_regions(&tikv_client, &start_key, expected_split_keys).await?
     };
 
@@ -716,6 +718,7 @@ async fn split_regions(
 
 // TODO: make merge_regions parallel. It's slow now.
 async fn merge_regions(
+    _runtime: &Runtime,
     config: &RestoreConfig,
     pd_client: &Arc<dyn PdClient>,
     regions: &[Region],

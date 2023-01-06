@@ -550,7 +550,7 @@ impl EngineCore {
         let snap_data = snap_shard.get_data();
         let old_data = shard.get_data();
 
-        let (l0_tbls, cfs) = create_snapshot_tables(cs.get_restore_shard(), &cs);
+        let (l0_tbls, cfs) = create_snapshot_tables(cs.get_restore_shard(), cs);
         let new_data = ShardData::new(
             shard.start.clone(),
             shard.end.clone(),
