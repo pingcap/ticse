@@ -29,11 +29,15 @@ pub struct ShardMeta {
 
 impl ShardMeta {
     pub fn new(engine_id: u64, cs: &pb::ChangeSet) -> Self {
-        assert!(cs.has_snapshot() || cs.has_initial_flush());
+        assert!(cs.has_snapshot() || cs.has_initial_flush() || cs.has_restore_shard());
         let snap = if cs.has_snapshot() {
             cs.get_snapshot()
-        } else {
+        } else if cs.has_initial_flush() {
             cs.get_initial_flush()
+        } else if cs.has_restore_shard() {
+            cs.get_restore_shard()
+        } else {
+            unreachable!();
         };
         let mut meta = Self {
             engine_id,
@@ -154,7 +158,7 @@ impl ShardMeta {
             self.apply_ingest_files(cs.get_ingest_files());
             return;
         }
-        if cs.get_restore_shard() {
+        if cs.has_restore_shard() {
             self.apply_restore_shard(cs);
             return;
         }
@@ -303,7 +307,7 @@ impl ShardMeta {
                 }
             }
         }
-        if cs.get_restore_shard() {
+        if cs.has_restore_shard() {
             // TODO: skip duplicated
         }
         false
@@ -459,7 +463,7 @@ impl ShardMeta {
     }
 
     fn apply_restore_shard(&mut self, cs: &pb::ChangeSet) {
-        assert!(cs.get_restore_shard() && cs.has_snapshot());
+        assert!(cs.has_restore_shard());
         assert_eq!(self.id, cs.shard_id);
         info!(
             "{} apply_restore_shard in meta: current ver:{}, seq:{}, base_ver:{}, data_seq:{}",

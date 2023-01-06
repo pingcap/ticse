@@ -421,7 +421,8 @@ impl BackupCluster {
 
             let mut cs = ChangeSet::default();
             mem::swap(&mut cs, &mut shard.meta);
-            cs.set_restore_shard(true);
+            let snap = cs.take_snapshot();
+            cs.set_restore_shard(snap);
             cs.shard_id = new_region.get_id();
             cs.shard_ver = new_region.get_region_epoch().get_version();
 

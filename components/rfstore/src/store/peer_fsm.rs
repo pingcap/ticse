@@ -1896,19 +1896,15 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_restore_shard(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
-        if !self.peer.is_leader() {
-            callback.invoke_with_response(new_error(Error::NotLeader(
-                self.peer.region_id,
-                self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
-            )));
-            return;
-        }
-        if !cs.get_restore_shard() || !cs.has_snapshot() {
+        let tag = self.peer.tag();
+
+        // Check request.
+        if !cs.has_restore_shard() {
             callback.invoke_with_response(message_error("invalid changeset"));
             return;
         }
-        let encoded_start_key = Key::from_raw(cs.get_snapshot().get_start()).into_encoded();
-        let encoded_end_key = Key::from_raw(cs.get_snapshot().get_end()).into_encoded();
+        let encoded_start_key = Key::from_raw(cs.get_restore_shard().get_start()).into_encoded();
+        let encoded_end_key = Key::from_raw(cs.get_restore_shard().get_end()).into_encoded();
         if encoded_start_key != self.region().get_start_key()
             || encoded_end_key != self.region().get_end_key()
         {
@@ -1923,9 +1919,31 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        let tag = self.peer.tag();
-        info!("{} on_restore_shard, cs: {:?}", tag, cs);
+        // Check peer.
+        if !self.peer.is_leader() {
+            callback.invoke_with_response(new_error(Error::NotLeader(
+                self.peer.region_id,
+                self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+            )));
+            return;
+        }
+        // TODO: need initial flushed ?
+        match self.ctx.global.engines.kv.get_shard(self.region_id()) {
+            Some(shard) if !shard.get_initial_flushed() => {
+                let err_msg = format!("{tag} not initial flushed, try again");
+                callback.invoke_with_response(message_error(err_msg));
+                return;
+            }
+            None => {
+                let err_msg = format!("{tag} unexpected shard not found");
+                error!("{}", err_msg);
+                callback.invoke_with_response(message_error(err_msg));
+                return;
+            }
+            _ => {}
+        }
 
+        info!("{} on_restore_shard, cs: {:?}", tag, cs);
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);

@@ -140,7 +140,7 @@ impl Engine {
             panic!("{} unable to get shard", tag);
         });
         let snap = shard.new_snap_access();
-        let version = shard.base_version + wb.sequence;
+        let version = shard.base_version() + wb.sequence;
         self.update_write_batch_version(wb, version);
         let data = shard.get_data();
         let mem_tbl = data.get_writable_mem_table();

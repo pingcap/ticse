@@ -1642,7 +1642,7 @@ impl Peer {
         if rejected {
             return;
         }
-        if cs.get_restore_shard() {
+        if cs.has_restore_shard() {
             Self::preprocess_restore_shard(shard_meta, &mut cs);
         }
         shard_meta.apply_change_set(&cs);
@@ -1656,7 +1656,7 @@ impl Peer {
             KV_ENGINE_META_KEY,
             &shard_meta.marshal(),
         );
-        if cs.has_initial_flush() || cs.has_snapshot() {
+        if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
             if let Some(parent_id) = opt_parent_id {
                 if ctx
                     .global
@@ -1676,10 +1676,10 @@ impl Peer {
     }
 
     fn preprocess_restore_shard(meta: &ShardMeta, cs: &mut kvenginepb::ChangeSet) {
-        assert!(cs.get_restore_shard() && cs.has_snapshot());
+        assert!(cs.has_restore_shard());
 
         // let seq = cs.get_sequence();
-        let snap = cs.mut_snapshot();
+        let snap = cs.mut_restore_shard();
         if snap.get_data_sequence() > meta.data_sequence {
             // Keep `data_version` unchanged.
             let base_version =
