@@ -194,7 +194,8 @@ impl GcWorker {
         let opts = dfs::Options::new(0, 0);
         let s3fs = self.s3fs.clone();
         self.s3fs.get_runtime().block_on(async move {
-            if !s3fs.is_removed(id).await {
+            // Regard error as `true` to avoid removing files by mistake.
+            if !s3fs.is_removed(id).await.map_or(true, |r| r) {
                 s3fs.remove(id, opts).await;
                 REMOVED.fetch_add(1, Ordering::SeqCst);
                 info!("removed {}", id);
