@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     default::Default,
     mem,
     path::{Path, PathBuf},
@@ -18,7 +18,7 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{dfs::S3FS, IDVer, ShardStats, ShardTag};
 use kvenginepb::ChangeSet;
-use kvproto::metapb::{Peer, Region, RegionEpoch};
+use kvproto::metapb::Region;
 use pd_client::PdClient;
 use protobuf::Message;
 use rfengine::RfEngine;
@@ -41,9 +41,7 @@ use crate::{
 };
 
 const PD_KEYSPACE_PATH: &str = "/pd/api/v2/keyspaces";
-const PD_OPERATOR_PATH: &str = "/pd/api/v1/operators";
 
-const MERGE_REGION_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 30;
 
 type RestoreResult<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
@@ -64,7 +62,7 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
     .unwrap();
     let path = working_path.into_path();
 
-    let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
+    let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
@@ -72,7 +70,7 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
         .build()
         .unwrap();
 
-    let tikv_client = Arc::new({
+    let _tikv_client = Arc::new({
         let tikv_client_config = if config.security.ca_path.is_empty() {
             tikv_client::Config::default()
         } else {
@@ -116,51 +114,30 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
     let mut cluster =
         BackupCluster::new(&cluster_backup, path, pd_client.clone(), dfs, keyspace_id)?;
 
-    // flush mem-table to S3
+    // flush mem-table to S3.
     cluster.flush_mem_table()?;
 
-    // replace peers
-    // let stores = {
-    //     let store_vec = get_all_stores_except_tiflash(pd_client.as_ref()).unwrap();
-    //     let mut stores = HashMap::new();
-    //     for store in store_vec {
-    //         stores.insert(store.id, store);
-    //     }
-    //     Arc::new(stores)
-    // };
-    // let mut handles = vec![];
-    // // let (tx, rx) = std::sync::mpsc::sync_channel(cnt);
-    // for (store_id, regions) in cluster.get_store_leaders() {
-    //     for region_id in regions {
-    //         let stores = stores.clone();
-    //         handles.push(runtime.spawn(replace_peers(pd_client.clone(), stores, *region_id)));
-    //         break;
-    //     }
-    // }
-    // let errors: Vec<_> = runtime
-    //     .block_on(futures::future::join_all(handles))
-    //     .into_iter()
-    //     .filter_map(|x| x.unwrap().err())
-    //     .collect();
-    // if !errors.is_empty() {
-    //     return Err(box_err!(errors.first().unwrap()));
-    // }
+    // get backup shards ready.
+    let target_regions = runtime.block_on(get_target_regions(&pd_client, &start_key, &end_key))?;
+    info!("target_regions: {:?}", target_regions);
 
-    let expected_split_keys = cluster.get_split_keys();
-    info!("expected_split_keys: {:?}", expected_split_keys);
+    cluster.rearrange_shards(target_regions)?;
 
-    let new_regions = runtime.block_on(rearrange_regions(
-        &config,
-        &runtime,
-        pd_client.clone(),
-        tikv_client,
-        start_key,
-        end_key,
-        expected_split_keys,
-        false,
-    ))?;
-    let snapshots = cluster.generate_snapshots(&new_regions);
-    restore_snapshots(&runtime, pd_client, snapshots)?;
+    // let expected_split_keys = cluster.get_split_keys();
+    // info!("expected_split_keys: {:?}", expected_split_keys);
+    //
+    // let new_regions = runtime.block_on(rearrange_regions(
+    //     &config,
+    //     &runtime,
+    //     pd_client.clone(),
+    //     tikv_client,
+    //     start_key,
+    //     end_key,
+    //     expected_split_keys,
+    //     false,
+    // ))?;
+    // let snapshots = cluster.generate_snapshots(&new_regions);
+    // restore_snapshots(&runtime, pd_client, snapshots)?;
 
     // truncate ts
 
@@ -169,7 +146,7 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct BackupShard {
     pub region_id: u64,
     pub store_id: u64,
@@ -189,6 +166,12 @@ impl BackupShard {
     pub fn end(&self) -> &[u8] {
         self.meta.get_snapshot().get_end()
     }
+}
+
+#[derive(Debug, PartialEq)]
+struct AlignedRegion {
+    target_region: Region,
+    backup_shards_id: Vec<u64>,
 }
 
 struct BackupCluster {
@@ -329,8 +312,12 @@ impl BackupCluster {
         }
     }
 
-    fn get_sorted_shard(&self, idx: usize) -> &BackupShard {
-        self.shards.get(&self.sorted_shards[idx]).unwrap()
+    fn get_sorted_shard(&self, sorted_idx: usize) -> &BackupShard {
+        self.get_shard(self.sorted_shards[sorted_idx]).unwrap()
+    }
+
+    pub fn get_shard(&self, shard_id: u64) -> Option<&BackupShard> {
+        self.shards.get(&shard_id)
     }
 
     pub fn flush_mem_table(&self) -> RestoreResult<()> {
@@ -400,14 +387,112 @@ impl BackupCluster {
         Err(box_err!("wait_for_mem_table_flush timeout"))
     }
 
-    pub fn get_split_keys(&self) -> Vec<Vec<u8>> {
-        let mut split_keys = Vec::with_capacity(self.sorted_shards.len() - 1);
-        for (i, region_id) in self.sorted_shards.iter().enumerate() {
-            if i > 0 {
-                split_keys.push(self.shards.get(region_id).unwrap().start().to_vec());
+    // NOTE: `sorted_backup_shards_id` & `sorted_target_regions` must be sorted by start_key.
+    fn align_regions_impl(
+        sorted_backup_shards_id: &[u64],
+        backup_shards: &HashMap<u64, BackupShard>,
+        sorted_target_regions: Vec<Region>,
+    ) -> Vec<AlignedRegion> {
+        let mut aligned_regions = Vec::with_capacity(sorted_target_regions.len());
+        let mut idx = 0;
+
+        let key_in_shard =
+            |key: &[u8], shard: &BackupShard| key >= shard.start() && key < shard.end();
+
+        let get_backup_shard =
+            |idx: usize| backup_shards.get(&sorted_backup_shards_id[idx]).unwrap();
+
+        for target_region in sorted_target_regions {
+            // Check overlapping with previous backup_region.
+            if idx > 0 && key_in_shard(target_region.get_start_key(), get_backup_shard(idx - 1)) {
+                idx -= 1;
+            }
+
+            let mut aligned_shards_id = vec![];
+            while idx < sorted_backup_shards_id.len()
+                && get_backup_shard(idx).start() < target_region.get_end_key()
+            {
+                aligned_shards_id.push(sorted_backup_shards_id[idx]);
+                idx += 1;
+            }
+
+            aligned_regions.push(AlignedRegion {
+                target_region,
+                backup_shards_id: aligned_shards_id,
+            });
+        }
+
+        aligned_regions
+    }
+
+    fn get_aligned_regions(&self, target_regions: Vec<Region>) -> Vec<AlignedRegion> {
+        let target_regions_count = target_regions.len();
+        let start_key = target_regions.first().unwrap().get_start_key().to_vec();
+        let end_key = target_regions.last().unwrap().get_end_key().to_vec();
+
+        let aligned_regions =
+            Self::align_regions_impl(&self.sorted_shards, &self.shards, target_regions);
+
+        assert_eq!(target_regions_count, aligned_regions.len());
+        let first_shard_id = *aligned_regions
+            .first()
+            .unwrap()
+            .backup_shards_id
+            .first()
+            .unwrap();
+        assert_eq!(self.get_shard(first_shard_id).unwrap().start(), start_key);
+        let last_shard_id = *aligned_regions
+            .last()
+            .unwrap()
+            .backup_shards_id
+            .last()
+            .unwrap();
+        assert_eq!(self.get_shard(last_shard_id).unwrap().end(), end_key);
+
+        aligned_regions
+    }
+
+    fn get_overlapping_shards(&self, aligned_regions: &Vec<AlignedRegion>) -> HashSet<u64> {
+        let mut overlapping_shards = HashSet::new();
+        for region in aligned_regions
+            .iter()
+            .filter(|x| x.backup_shards_id.len() > 1)
+        {
+            for shards in region.backup_shards_id.as_slice().windows(2) {
+                let left = self.get_shard(shards[0]).unwrap();
+                let right = self.get_shard(shards[1]).unwrap();
+
+                if left.end() > right.start() {
+                    overlapping_shards.insert(left.region_id);
+                    overlapping_shards.insert(right.region_id);
+                }
             }
         }
-        split_keys
+
+        overlapping_shards
+    }
+
+    fn merge_shards(&mut self, shards_id: &Vec<u64>) -> RestoreResult<()> {
+        Ok(())
+    }
+
+    pub fn rearrange_shards(&mut self, target_regions: Vec<Region>) -> RestoreResult<()> {
+        let aligned_regions = self.get_aligned_regions(target_regions);
+        info!("aligned_regions: {:?}", aligned_regions);
+
+        let overlapping_shards = self.get_overlapping_shards(&aligned_regions);
+        info!("overlapping_shards: {:?}", overlapping_shards);
+
+        // TODO: trim_over_bound
+
+        for aligned_region in aligned_regions
+            .iter()
+            .filter(|x| x.backup_shards_id.len() > 1)
+        {
+            self.merge_shards(&aligned_region.backup_shards_id)?;
+        }
+
+        Ok(())
     }
 
     pub fn generate_snapshots(&mut self, new_regions: &[Region]) -> Vec<ChangeSet> {
@@ -503,147 +588,32 @@ fn collect_prefix_shards(store_id: u64, rf: &RfEngine, prefix: &[u8]) -> Vec<Bac
     prefix_shards
 }
 
-// async fn refresh_region(pd_client: &Arc<RpcClient>, region: &mut Region) -> RestoreResult<()> {
-//     match pd_client.get_region_by_id(region.get_id()).await? {
-//         Some(r) => {
-//             *region = r;
-//             Ok(())
-//         }
-//         None => Err(box_err!("region {} not found", region.get_id())),
-//     }
-// }
-//
-// async fn replace_peers(
-//     pd_client: Arc<RpcClient>,
-//     stores: Arc<HashMap<u64, Store>>,
-//     region_id: u64,
-// ) -> RestoreResult<()> {
-//     remove_all_peers(&pd_client, stores, region_id).await?;
-//
-//     Ok(())
-// }
-//
-// async fn remove_all_peers(
-//     pd_client: &Arc<RpcClient>,
-//     stores: Arc<HashMap<u64, Store>>,
-//     region_id: u64,
-// ) -> RestoreResult<()> {
-//     let cluster_id = pd_client.get_cluster_id().map_err(|e| format!("{:?}", e))?;
-//     let mut region = Region::default();
-//     region.set_id(region_id);
-//     refresh_region(pd_client, &mut region).await?;
-//
-//     let retry_cnt = region.get_peers().len() * 3;
-//     'retry: for i in 0..retry_cnt {
-//         let region_clone = region.clone();
-//         if region_clone.get_peers().is_empty() {
-//             break;
-//         }
-//
-//         for peer in region_clone.get_peers() {
-//             info!(
-//                 "prepare to remove_peer, follower: {:?}, region: {:?}",
-//                 peer, region,
-//             );
-//             let store = stores.get(&peer.get_store_id()).unwrap();
-//             let res = request_remove_peer(cluster_id, store, &region).await;
-//             refresh_region(&pd_client, &mut region).await?;
-//             if let Err(e) = res {
-//                 warn!("remove_peer (follower) error: {:?}", e);
-//                 // continue 'retry;
-//             }
-//         }
-//         tokio::time::sleep(Duration::from_millis(100)).await;
-//     }
-//     Ok(())
-// }
-//
-// async fn request_remove_peer(cluster_id: u64, store: &Store, region: &Region) -> RestoreResult<()> {
-//     let uri = Uri::from_str(&format!("http://{}/remove-peer", &store.status_address)).unwrap();
-//     let req = RemovePeerRequest {
-//         cluster_id,
-//         region_id: region.get_id(),
-//         conf_ver: region.get_region_epoch().get_conf_ver(),
-//         version: region.get_region_epoch().get_version(),
-//     };
-//     let json_string = serde_json::to_string(&req).unwrap();
-//     let http_req = Request::post(uri).body(Body::from(json_string)).unwrap();
-//     match send_request_to_store(http_req, store).await {
-//         Ok(resp) => {
-//             info!(
-//                 "request_remove_peer succeed, req: {:?}, resp: {:?}",
-//                 req, resp
-//             );
-//             Ok(())
-//         }
-//         Err(e) => Err(box_err!(e)),
-//     }
-// }
-//
-// #[derive(Default, Serialize, Deserialize, Debug)]
-// #[serde(default)]
-// #[serde(rename_all = "kebab-case")]
-// struct RemovePeerRequest {
-//     pub cluster_id: u64,
-//     pub region_id: u64,
-//     pub conf_ver: u64,
-//     pub version: u64,
-// }
-
-async fn rearrange_regions(
-    config: &RestoreConfig,
-    runtime: &Runtime,
-    pd_client: Arc<dyn PdClient>,
-    tikv_client: Arc<TiKVClient>,
-    start_key: Vec<u8>,
-    end_key: Vec<u8>,
-    expected_split_keys: Vec<Vec<u8>>,
-    is_regions_equal: bool,
+async fn get_target_regions(
+    pd_client: &Arc<dyn PdClient>,
+    start_key: &[u8],
+    end_key: &[u8],
 ) -> RestoreResult<Vec<Region>> {
     let encoded_start_key = Key::from_raw(&start_key).into_encoded();
     let encoded_end_key = Key::from_raw(&end_key).into_encoded();
 
-    // TODO: remove shard ?
-    tikv_client
-        .unsafe_destroy_range(start_key.clone(), end_key.clone())
-        .await?;
+    let mut regions = vec![];
+    let mut next_key = encoded_start_key.clone();
+    while next_key < encoded_end_key {
+        let mut region = pd_client.get_region_async(&next_key).await?;
+        next_key = region.get_end_key().to_vec();
 
-    let old_regions = {
-        let mut regions = vec![];
-        let mut next_key = encoded_start_key.clone();
-        while next_key < encoded_end_key {
-            let mut region = pd_client.get_region_async(&next_key).await?;
-            next_key = region.get_end_key().to_vec();
+        let raw_start_key = Key::from_encoded(region.take_start_key()).into_raw()?;
+        let raw_end_key = Key::from_encoded(region.take_end_key()).into_raw()?;
+        region.set_start_key(raw_start_key);
+        region.set_end_key(raw_end_key);
+        regions.push(region);
+    }
 
-            let raw_start_key = Key::from_encoded(region.take_start_key()).into_raw()?;
-            let raw_end_key = Key::from_encoded(region.take_end_key()).into_raw()?;
-            region.set_start_key(raw_start_key);
-            region.set_end_key(raw_end_key);
-            regions.push(region);
-        }
-
-        verify_regions_match_keyspace_boundary(&start_key, &end_key, &regions)?;
-        regions
-    };
-
-    // Wait for unsafe_destroy_range to complete.
-    // TODO: add `delete_prefixes` to /kvengine and check.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-
-    // TODO: verify `old_regions` distributions and skip merge & split when they are equal.
-    let new_regions = if is_regions_equal {
-        old_regions
-    } else {
-        merge_regions(runtime, config, &pd_client, &old_regions).await?;
-        split_regions(&tikv_client, &start_key, expected_split_keys).await?
-    };
-
-    info!("new regions: {:?}", new_regions);
-
-    Ok(new_regions)
+    verify_regions_match_boundary(&start_key, &end_key, &regions)?;
+    Ok(regions)
 }
 
-fn verify_regions_match_keyspace_boundary(
+fn verify_regions_match_boundary(
     start_key: &[u8],
     end_key: &[u8],
     regions: &[Region],
@@ -674,131 +644,6 @@ fn verify_regions_match_keyspace_boundary(
             ))
         } else {
             Ok(())
-        }
-    }
-}
-
-async fn split_regions(
-    tikv_client: &Arc<TiKVClient>,
-    #[allow(clippy::ptr_arg)] start_key: &Vec<u8>,
-    expected_split_keys: Vec<Vec<u8>>,
-) -> RestoreResult<Vec<Region>> {
-    tikv_client
-        .split_region_with_retry(start_key, expected_split_keys, false)
-        .await?
-        .into_iter()
-        .map(|mut r| {
-            let start_key = Key::from_encoded(r.take_start_key()).into_raw()?;
-            let end_key = Key::from_encoded(r.take_end_key()).into_raw()?;
-
-            let mut region = Region::default();
-            region.set_id(r.get_id());
-            region.set_start_key(start_key);
-            region.set_end_key(end_key);
-            region.set_region_epoch(RegionEpoch {
-                conf_ver: r.get_region_epoch().get_conf_ver(),
-                version: r.get_region_epoch().get_version(),
-                ..Default::default()
-            });
-
-            for p in r.take_peers().into_iter() {
-                let peer = Peer {
-                    id: p.get_id(),
-                    store_id: p.get_store_id(),
-                    // `role` is not necessary.
-                    ..Default::default()
-                };
-                region.mut_peers().push(peer);
-            }
-
-            Ok(region)
-        })
-        .collect()
-}
-
-// TODO: make merge_regions parallel. It's slow now.
-async fn merge_regions(
-    _runtime: &Runtime,
-    config: &RestoreConfig,
-    pd_client: &Arc<dyn PdClient>,
-    regions: &[Region],
-) -> RestoreResult<()> {
-    if regions.len() <= 1 {
-        return Ok(());
-    }
-    let mut target_region_id = 0;
-    let mut target_region = Region::default();
-    for (i, region) in regions.iter().enumerate() {
-        if i == 0 {
-            target_region_id = region.get_id();
-            target_region = region.clone();
-            continue;
-        }
-
-        merge_region(config, region.get_id(), target_region_id).await?;
-
-        let begin = Instant::now_coarse();
-        let mut ok = false;
-        while begin.saturating_elapsed() < MERGE_REGION_TIMEOUT {
-            let new_region = pd_client.get_region_async(region.get_start_key()).await;
-            if new_region.is_ok() && new_region.as_ref().unwrap().get_id() == target_region_id {
-                ok = true;
-                break;
-            }
-            info!("wait region merge, current: {:?}", new_region);
-            tokio::time::sleep(Duration::from_millis(1000)).await;
-        }
-
-        if !ok {
-            return Err(box_err!(
-                "merge region timeout, source_region: {:?}, target_region: {:?}",
-                region,
-                target_region
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-async fn merge_region(
-    config: &RestoreConfig,
-    source_region_id: u64,
-    target_region_id: u64,
-) -> RestoreResult<()> {
-    let req = MergeRegionRequest::new(source_region_id, target_region_id);
-    let json_string = serde_json::to_vec(&req).unwrap();
-    match send_request_to_pd_restful(
-        PD_OPERATOR_PATH.to_string(),
-        Some(json_string),
-        &config.pd,
-        &config.security,
-    )
-    .await
-    {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            let err_msg = format!("add operator merge-region error: {err}");
-            error!("{}", err_msg);
-            Err(box_err!(err_msg))
-        }
-    }
-}
-
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct MergeRegionRequest {
-    pub name: String,
-    pub source_region_id: u64,
-    pub target_region_id: u64,
-}
-
-impl MergeRegionRequest {
-    pub fn new(source_region_id: u64, target_region_id: u64) -> Self {
-        Self {
-            name: "merge-region".to_string(),
-            source_region_id,
-            target_region_id,
         }
     }
 }
@@ -869,4 +714,88 @@ async fn request_restore_snapshot(
         }
     }
     Err(error.expect("must has error"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_align_regions() {
+        let cases = vec![
+            // backup_regions, target_regions, align_regions_id
+            (vec![0, 10], vec![0, 10], vec![vec![0]]),
+            (vec![0, 5, 10], vec![0, 5, 10], vec![vec![0], vec![5]]),
+            (
+                vec![0, 3, 6, 10],
+                vec![0, 5, 10],
+                vec![vec![0, 3], vec![3, 6]],
+            ),
+            (
+                vec![0, 5, 10],
+                vec![0, 3, 6, 10],
+                vec![vec![0], vec![0, 5], vec![5]],
+            ),
+            #[cfg_attr(rustfmt, rustfmt_skip)]
+            (
+                vec![   0,       2,                4,       6, 7, 8, 9, 10],
+                vec![   0,       2,       3,       4,       6,          10],
+                vec![vec![0], vec![2], vec![2], vec![4], vec![6,7,8,9]],
+            ),
+        ];
+
+        let make_regions = |keys: Vec<u64>| -> Vec<Region> {
+            let mut regions = Vec::with_capacity(keys.len() - 1);
+            for w in keys.as_slice().windows(2) {
+                regions.push(Region {
+                    id: w[0],
+                    start_key: w[0].to_be_bytes().to_vec(),
+                    end_key: w[1].to_be_bytes().to_vec(),
+                    ..Default::default()
+                });
+            }
+
+            regions
+        };
+
+        let make_backup_shards = |regions: Vec<Region>| {
+            let mut shards = HashMap::with_capacity(regions.len());
+            let mut shards_id = Vec::with_capacity(regions.len());
+            for mut r in regions {
+                let mut shard = BackupShard::default();
+                shard.region_id = r.id;
+                shard.meta.mut_snapshot().set_start(r.take_start_key());
+                shard.meta.mut_snapshot().set_end(r.take_end_key());
+
+                shards_id.push(shard.region_id);
+                shards.insert(shard.region_id, shard);
+            }
+
+            (shards, shards_id)
+        };
+
+        for (case_idx, (backup_shards_key, target_regions_key, expected_regions_id)) in
+            cases.into_iter().enumerate()
+        {
+            let backup_regions = make_regions(backup_shards_key);
+            let (backup_shards, backup_shards_id) = make_backup_shards(backup_regions);
+
+            let target_regions = make_regions(target_regions_key);
+
+            let mut expected = Vec::with_capacity(target_regions.len());
+            for (i, target_region) in target_regions.clone().into_iter().enumerate() {
+                expected.push(AlignedRegion {
+                    target_region,
+                    backup_shards_id: expected_regions_id[i].clone(),
+                });
+            }
+
+            let aligned_regions = BackupCluster::align_regions_impl(
+                &backup_shards_id,
+                &backup_shards,
+                target_regions,
+            );
+            assert_eq!(aligned_regions, expected, "case: {}", case_idx);
+        }
+    }
 }

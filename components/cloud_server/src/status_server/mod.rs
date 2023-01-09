@@ -624,80 +624,6 @@ impl StatusServer {
         })
     }
 
-    async fn get_remove_peer_request(
-        raw_req: Request<Body>,
-    ) -> hyper::Result<Result<RemovePeerRequest>> {
-        let mut body = Vec::new();
-        raw_req
-            .into_body()
-            .try_for_each(|bytes| {
-                body.extend(bytes);
-                ok(())
-            })
-            .await?;
-        Ok(serde_json::from_slice(&body).map_err(Into::into))
-    }
-
-    fn check_remove_peer_req(
-        rfengine: &rfengine::RfEngine,
-        req: &RemovePeerRequest,
-    ) -> Result<u64> {
-        let mut store_ident = StoreIdent::default();
-        let data = rfengine
-            .get_state(0, rfstore::store::STORE_IDENT_KEY)
-            .unwrap_or_default();
-        store_ident.merge_from_bytes(data.chunk()).unwrap();
-        if store_ident.cluster_id != req.cluster_id {
-            return Err(box_err!(
-                "Cluster id mismatch, got {:?}, expect {:?}",
-                req.cluster_id,
-                store_ident.cluster_id
-            ));
-        }
-        Ok(store_ident.get_store_id())
-    }
-
-    async fn remove_peer(
-        req: Request<Body>,
-        rfengine: rfengine::RfEngine,
-        _engine: kvengine::Engine,
-        router: RaftRouter,
-    ) -> hyper::Result<Response<Body>> {
-        let (req, _store_id) = match Self::get_remove_peer_request(req).await?.and_then(|req| {
-            let store_id = Self::check_remove_peer_req(&rfengine, &req)?;
-            Ok((req, store_id))
-        }) {
-            Ok((req, store_id)) => (req, store_id),
-            Err(e) => {
-                error!("remove_peer request error: {:?}", e);
-                return Ok(make_response(StatusCode::BAD_REQUEST, e.to_string()));
-            }
-        };
-
-        info!("begin remove peer: {:?}", req);
-
-        let (callback, fut) = paired_future_callback();
-        router.send_store_msg(StoreMsg::UnsafeDestroyPeer {
-            region_id: req.region_id,
-            ver: req.version,
-            callback,
-        });
-        match fut.await.unwrap() {
-            Ok(()) => {
-                let resp = RemovePeerResponse::default();
-                let json = serde_json::to_string_pretty(&resp).unwrap();
-                Ok(Response::builder()
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(json))
-                    .unwrap())
-            }
-            Err(e) => Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("{:?}", e),
-            )),
-        }
-    }
-
     async fn get_restore_shard_request(
         raw_req: Request<Body>,
     ) -> hyper::Result<RestoreShardRequest> {
@@ -963,9 +889,6 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/truncate-ts") => {
                                 Self::truncate_ts(req, rfengine, engine, router).await
-                            }
-                            (Method::POST, "/remove-peer") => {
-                                Self::remove_peer(req, rfengine, engine, router).await
                             }
                             (Method::POST, "/restore-shard") => {
                                 Self::restore_shard(req, rfengine, engine, router).await
@@ -1251,21 +1174,6 @@ where
         .body(message.into())
         .unwrap()
 }
-
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-struct RemovePeerRequest {
-    pub cluster_id: u64,
-    pub region_id: u64,
-    pub conf_ver: u64,
-    pub version: u64,
-}
-
-#[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-struct RemovePeerResponse {}
 
 #[derive(Debug)]
 struct RestoreShardRequest {

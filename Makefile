@@ -454,7 +454,7 @@ x-build-dist-debug:
 	bash scripts/run-cargo.sh
 
 test-cloud-engine:
-	cargo test -p kvengine -p rfstore -p rfengine --tests
+	cargo test -p kvengine -p rfstore -p rfengine -p cse-ctl --tests
 
 test-cloud-engine-integration:
 	# --test-threads=1 to run test case in serial for stability.
