@@ -2,12 +2,16 @@
 
 use std::{
     borrow::Cow,
+    cmp,
     collections::{HashMap, HashSet},
     default::Default,
     mem,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     thread,
     time::Duration,
 };
@@ -17,7 +21,7 @@ use http::{Request, Uri};
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{dfs::S3FS, IDVer, ShardStats, ShardTag};
-use kvenginepb::ChangeSet;
+use kvenginepb as pb;
 use kvproto::metapb::Region;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -106,8 +110,11 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
             return Err(box_err!(err_msg));
         }
     };
-    let (start_key, end_key) = get_keyspace_range(keyspace_id);
-    info!("keyspace range: [{:?}, {:?})", start_key, end_key);
+    let (keyspace_start_key, keyspace_end_key) = get_keyspace_range(keyspace_id);
+    info!(
+        "keyspace range: [{:?}, {:?})",
+        keyspace_start_key, keyspace_end_key
+    );
 
     let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
     let dfs = Arc::new(s3fs);
@@ -118,26 +125,18 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
     cluster.flush_mem_table()?;
 
     // get backup shards ready.
-    let target_regions = runtime.block_on(get_target_regions(&pd_client, &start_key, &end_key))?;
+    let target_regions = runtime.block_on(get_target_regions(
+        &pd_client,
+        &keyspace_start_key,
+        &keyspace_end_key,
+    ))?;
     info!("target_regions: {:?}", target_regions);
 
-    cluster.rearrange_shards(target_regions)?;
+    let aligned_regions = cluster.rearrange_shards(target_regions)?;
+    info!("aligned_regions: {:?}", aligned_regions);
 
-    // let expected_split_keys = cluster.get_split_keys();
-    // info!("expected_split_keys: {:?}", expected_split_keys);
-    //
-    // let new_regions = runtime.block_on(rearrange_regions(
-    //     &config,
-    //     &runtime,
-    //     pd_client.clone(),
-    //     tikv_client,
-    //     start_key,
-    //     end_key,
-    //     expected_split_keys,
-    //     false,
-    // ))?;
-    // let snapshots = cluster.generate_snapshots(&new_regions);
-    // restore_snapshots(&runtime, pd_client, snapshots)?;
+    let snapshots = cluster.take_shards_and_generate_snapshots(aligned_regions);
+    restore_snapshots(&runtime, pd_client, snapshots)?;
 
     // truncate ts
 
@@ -151,7 +150,7 @@ struct BackupShard {
     pub region_id: u64,
     pub store_id: u64,
     pub peer_id: u64,
-    pub meta: ChangeSet,
+    pub meta: pb::ChangeSet,
 }
 
 impl BackupShard {
@@ -189,6 +188,9 @@ struct BackupCluster {
     store_shards: HashMap<u64, Vec<u64>>,
     // shard_id sorted by start_key.
     sorted_shards: Vec<u64>,
+
+    // To generate shard id for local merge.
+    next_shard_id: AtomicU64,
 }
 
 impl BackupCluster {
@@ -210,6 +212,7 @@ impl BackupCluster {
             stores: Default::default(),
             store_shards: Default::default(),
             sorted_shards: Default::default(),
+            next_shard_id: Default::default(),
         };
         for store in &cluster_meta.stores {
             cluster.setup_store(store.get_store_id(), cluster_meta);
@@ -218,9 +221,9 @@ impl BackupCluster {
         Ok(cluster)
     }
 
-    // pub fn get_store_leaders(&self) -> &HashMap<u64, Vec<u64>> {
-    //     &self.store_leaders
-    // }
+    fn next_shard_id(&self) -> u64 {
+        self.next_shard_id.fetch_add(1, Ordering::Release)
+    }
 
     fn setup_store(&mut self, store_id: u64, cluster_backup: &ClusterBackupMeta) {
         let store_path = self.path.join(store_id.to_string());
@@ -255,9 +258,11 @@ impl BackupCluster {
     }
 
     fn load_shards(&mut self) -> RestoreResult<()> {
+        let mut max_shard_id = 0u64;
         for (store_id, store) in &self.stores {
             let shards = collect_prefix_shards(*store_id, &store.raft, &self.keyspace_prefix);
             for mut shard in shards {
+                max_shard_id = cmp::max(max_shard_id, shard.region_id);
                 self.shards
                     .entry(shard.region_id)
                     .and_modify(|old| {
@@ -270,10 +275,13 @@ impl BackupCluster {
         }
         info!("shards: {:?}", self.shards);
 
+        self.next_shard_id
+            .store(max_shard_id + 1, Ordering::Relaxed);
+
         for (region_id, shard) in &self.shards {
             self.store_shards
                 .entry(shard.store_id)
-                .and_modify(|leaders| leaders.push(*region_id))
+                .and_modify(|ids| ids.push(*region_id))
                 .or_insert_with(|| vec![*region_id]);
         }
         info!("store_leaders: {:?}", self.store_shards);
@@ -287,6 +295,19 @@ impl BackupCluster {
         info!("sorted_shards: {:?}", self.sorted_shards);
 
         self.verify_shards()
+    }
+
+    fn insert_merged_shard(&mut self, shard: BackupShard) {
+        assert!(self.get_shard(shard.region_id).is_none());
+
+        let region_id = shard.region_id;
+        self.store_shards
+            .entry(shard.store_id)
+            .and_modify(|ids| ids.push(region_id))
+            .or_insert_with(|| vec![region_id]);
+        self.shards.insert(region_id, shard);
+
+        // Do NOT insert `sorted_shards` as the new merged shard overlap with existing shards.
     }
 
     fn verify_shards(&self) -> RestoreResult<()> {
@@ -318,6 +339,10 @@ impl BackupCluster {
 
     pub fn get_shard(&self, shard_id: u64) -> Option<&BackupShard> {
         self.shards.get(&shard_id)
+    }
+
+    pub fn get_shard_mut(&mut self, shard_id: u64) -> Option<&mut BackupShard> {
+        self.shards.get_mut(&shard_id)
     }
 
     pub fn flush_mem_table(&self) -> RestoreResult<()> {
@@ -452,7 +477,7 @@ impl BackupCluster {
         aligned_regions
     }
 
-    fn get_overlapping_shards(&self, aligned_regions: &Vec<AlignedRegion>) -> HashSet<u64> {
+    fn get_overlapping_shards(&self, aligned_regions: &[AlignedRegion]) -> HashSet<u64> {
         let mut overlapping_shards = HashSet::new();
         for region in aligned_regions
             .iter()
@@ -472,12 +497,56 @@ impl BackupCluster {
         overlapping_shards
     }
 
-    fn merge_shards(&mut self, shards_id: &Vec<u64>) -> RestoreResult<()> {
-        Ok(())
+    fn local_merge_shards(&mut self, shards_id: &[u64]) -> RestoreResult<BackupShard> {
+        // Merge other shards to shards_id[0].
+        let first_shard = self.get_shard(*shards_id.first().unwrap()).unwrap();
+        let last_shard = self.get_shard(*shards_id.last().unwrap()).unwrap();
+
+        let region_id = self.next_shard_id();
+        let mut new_shard = BackupShard {
+            region_id,
+            store_id: first_shard.store_id,
+            peer_id: first_shard.peer_id,
+            meta: first_shard.meta.clone(),
+        };
+        let new_snap = new_shard.meta.mut_snapshot();
+
+        let mut mem_tbl_ver = new_snap.get_base_version() + first_shard.meta.get_sequence();
+        let mut shard_ver = first_shard.ver();
+
+        let mut do_merge = |source: &BackupShard| {
+            let source_snap = source.meta.get_snapshot();
+            shard_ver = cmp::max(shard_ver, source.ver());
+            mem_tbl_ver = cmp::max(
+                mem_tbl_ver,
+                source_snap.get_base_version() + source.meta.get_sequence(),
+            );
+            for l0_tbls in source_snap.get_l0_creates() {
+                new_snap.mut_l0_creates().push(l0_tbls.clone());
+            }
+            for tbl in source_snap.get_table_creates() {
+                new_snap.mut_table_creates().push(tbl.clone());
+            }
+        };
+        shards_id
+            .iter()
+            .skip(1)
+            .for_each(|shard_id| do_merge(self.get_shard(*shard_id).unwrap()));
+
+        new_snap.set_end(last_shard.end().to_vec());
+        new_snap.set_base_version(mem_tbl_ver - first_shard.meta.get_sequence());
+        new_shard.meta.set_shard_id(region_id);
+        // `shard_ver` is not necessary for restore, but just stay the same as region merge.
+        new_shard.meta.set_shard_ver(shard_ver + 1);
+
+        Ok(new_shard)
     }
 
-    pub fn rearrange_shards(&mut self, target_regions: Vec<Region>) -> RestoreResult<()> {
-        let aligned_regions = self.get_aligned_regions(target_regions);
+    pub fn rearrange_shards(
+        &mut self,
+        target_regions: Vec<Region>,
+    ) -> RestoreResult<Vec<AlignedRegion>> {
+        let mut aligned_regions = self.get_aligned_regions(target_regions);
         info!("aligned_regions: {:?}", aligned_regions);
 
         let overlapping_shards = self.get_overlapping_shards(&aligned_regions);
@@ -486,31 +555,40 @@ impl BackupCluster {
         // TODO: trim_over_bound
 
         for aligned_region in aligned_regions
-            .iter()
+            .iter_mut()
             .filter(|x| x.backup_shards_id.len() > 1)
         {
-            self.merge_shards(&aligned_region.backup_shards_id)?;
+            let merged_shard = self.local_merge_shards(&aligned_region.backup_shards_id)?;
+
+            info!(
+                "local_merge_shards: {:?} merge into {:?}",
+                aligned_region.backup_shards_id, merged_shard
+            );
+            aligned_region.backup_shards_id = vec![merged_shard.region_id];
+            self.insert_merged_shard(merged_shard);
         }
 
-        Ok(())
+        Ok(aligned_regions)
     }
 
-    pub fn generate_snapshots(&mut self, new_regions: &[Region]) -> Vec<ChangeSet> {
-        assert_eq!(self.sorted_shards.len(), new_regions.len());
+    pub fn take_shards_and_generate_snapshots(
+        &mut self,
+        aligned_regions: Vec<AlignedRegion>,
+    ) -> Vec<pb::ChangeSet> {
+        let mut snapshots = Vec::with_capacity(aligned_regions.len());
+        for r in aligned_regions {
+            let target_region = r.target_region;
 
-        let mut snapshots = Vec::with_capacity(self.sorted_shards.len());
-        for (i, region_id) in self.sorted_shards.iter().enumerate() {
-            let shard = self.shards.get_mut(region_id).unwrap();
-            let new_region = new_regions.get(i).unwrap();
-            assert_eq!(shard.start(), new_region.get_start_key());
-            assert_eq!(shard.end(), new_region.get_end_key());
+            assert_eq!(r.backup_shards_id.len(), 1);
+            let shard = self.get_shard_mut(r.backup_shards_id[0]).unwrap();
+            assert_eq!(shard.start(), target_region.get_start_key());
+            assert_eq!(shard.end(), target_region.get_end_key());
 
-            let mut cs = ChangeSet::default();
-            mem::swap(&mut cs, &mut shard.meta);
+            let mut cs = mem::take(&mut shard.meta);
             let snap = cs.take_snapshot();
             cs.set_restore_shard(snap);
-            cs.shard_id = new_region.get_id();
-            cs.shard_ver = new_region.get_region_epoch().get_version();
+            cs.shard_id = target_region.get_id();
+            cs.shard_ver = target_region.get_region_epoch().get_version();
 
             snapshots.push(cs);
         }
@@ -593,8 +671,8 @@ async fn get_target_regions(
     start_key: &[u8],
     end_key: &[u8],
 ) -> RestoreResult<Vec<Region>> {
-    let encoded_start_key = Key::from_raw(&start_key).into_encoded();
-    let encoded_end_key = Key::from_raw(&end_key).into_encoded();
+    let encoded_start_key = Key::from_raw(start_key).into_encoded();
+    let encoded_end_key = Key::from_raw(end_key).into_encoded();
 
     let mut regions = vec![];
     let mut next_key = encoded_start_key.clone();
@@ -609,7 +687,7 @@ async fn get_target_regions(
         regions.push(region);
     }
 
-    verify_regions_match_boundary(&start_key, &end_key, &regions)?;
+    verify_regions_match_boundary(start_key, end_key, &regions)?;
     Ok(regions)
 }
 
@@ -651,7 +729,7 @@ fn verify_regions_match_boundary(
 fn restore_snapshots(
     runtime: &Runtime,
     pd_client: Arc<dyn PdClient>,
-    snapshots: Vec<ChangeSet>,
+    snapshots: Vec<pb::ChangeSet>,
 ) -> RestoreResult<()> {
     let mut handles = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
@@ -674,7 +752,7 @@ fn restore_snapshots(
 
 async fn request_restore_snapshot(
     pd_client: Arc<dyn PdClient>,
-    cs: &ChangeSet,
+    cs: &pb::ChangeSet,
 ) -> RestoreResult<()> {
     let post_data = cs.write_to_bytes().unwrap();
     let post_data = Cow::from(post_data);

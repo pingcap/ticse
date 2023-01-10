@@ -540,7 +540,7 @@ impl EngineCore {
 
         let snap = cs.get_restore_shard();
         let snap_shard = Shard::new(
-            shard.engine_id,
+            self.get_engine_id(),
             snap.get_properties(),
             cs.shard_ver,
             snap.start.as_slice(),

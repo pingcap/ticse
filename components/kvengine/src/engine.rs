@@ -189,14 +189,6 @@ impl Engine {
         }
         Ok(())
     }
-
-    pub fn set_engine_id(&self, engine_id: u64) {
-        self.engine_id.store(engine_id, Ordering::Release);
-    }
-
-    pub fn get_engine_id(&self) -> u64 {
-        self.engine_id.load(Ordering::Acquire)
-    }
 }
 
 pub struct EngineCore {
@@ -216,6 +208,14 @@ pub struct EngineCore {
 }
 
 impl EngineCore {
+    pub fn set_engine_id(&self, engine_id: u64) {
+        self.engine_id.store(engine_id, Ordering::Release);
+    }
+
+    pub fn get_engine_id(&self) -> u64 {
+        self.engine_id.load(Ordering::Acquire)
+    }
+
     fn read_meta(&self, meta_iter: impl MetaIterator) -> Result<HashMap<u64, ShardMeta>> {
         let mut metas = HashMap::new();
         let engine_id = meta_iter.engine_id();
