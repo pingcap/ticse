@@ -642,8 +642,6 @@ impl StatusServer {
 
     async fn restore_shard(
         req: Request<Body>,
-        _rfengine: rfengine::RfEngine,
-        _engine: kvengine::Engine,
         router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
         let req = Self::get_restore_shard_request(req).await?;
@@ -890,8 +888,8 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/truncate-ts") => {
                                 Self::truncate_ts(req, rfengine, engine, router).await
                             }
-                            (Method::POST, "/restore-shard") => {
-                                Self::restore_shard(req, rfengine, engine, router).await
+                            (Method::POST, path) if path.starts_with("/restore-shard") => {
+                                Self::restore_shard(req, router).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, engine.comp_client.clone()).await

@@ -240,8 +240,6 @@ impl EngineCore {
     }
 
     pub fn ingest(&self, cs: ChangeSet, active: bool) -> Result<()> {
-        info!("EngineCore::ingest from changeset: {:?}", cs);
-
         let engine_id = self.engine_id.load(Ordering::Acquire);
         let shard = Shard::from_change_set(engine_id, &cs, self.opts.clone());
         shard.set_active(active);

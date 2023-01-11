@@ -49,11 +49,7 @@ use tikv_util::{
 use time::Timespec;
 
 use super::{Config, *};
-use crate::{
-    store::peer_worker::ApplyWorker,
-    Error::{EpochNotMatch, RegionNotFound},
-    RaftRouter, RaftStoreRouter, Result,
-};
+use crate::{store::peer_worker::ApplyWorker, RaftRouter, RaftStoreRouter, Result};
 
 pub const PENDING_MSG_CAP: usize = 100;
 const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
@@ -686,13 +682,6 @@ impl<'a> StoreMsgHandler<'a> {
             }
             StoreMsg::CheckMerge(region_id) => {
                 self.on_check_merge(region_id);
-            }
-            StoreMsg::UnsafeDestroyPeer {
-                region_id,
-                ver,
-                callback,
-            } => {
-                self.on_unsafe_destroy_peer(region_id, ver, callback);
             }
             StoreMsg::Stop => {
                 self.store.stopped = true;
@@ -1738,43 +1727,5 @@ impl<'a> StoreMsgHandler<'a> {
             );
             peer_fsm.peer.heartbeat_pd(self.ctx);
         }
-    }
-
-    fn on_unsafe_destroy_peer(
-        &mut self,
-        region_id: u64,
-        ver: u64,
-        callback: Box<dyn FnOnce(Result<()>) + Send>,
-    ) {
-        let region = match self.ctx.store_meta.region_map.get(region_id) {
-            Some(region) => region,
-            None => {
-                callback(Err(RegionNotFound(region_id, None)));
-                return;
-            }
-        };
-        let cur_ver = region.get_region_epoch().get_version();
-        if ver != cur_ver {
-            let err_msg = format!(
-                "current version of region {} is {}, but you \
-                 sent {}",
-                region.get_id(),
-                cur_ver,
-                ver,
-            );
-            callback(Err(EpochNotMatch(err_msg, vec![region.clone()])));
-            return;
-        }
-
-        if let Some(peer) = self.ctx.peers.get(&region_id) {
-            let tag = peer.peer_fsm.lock().unwrap().peer.tag();
-            info!("{} unsafe_destroy_peer", tag);
-
-            let mut applier = peer.applier.lock().unwrap();
-            applier.destroy();
-            drop(applier);
-            self.on_destroy_peer(region_id);
-        }
-        callback(Ok(()));
     }
 }

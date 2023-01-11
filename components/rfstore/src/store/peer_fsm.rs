@@ -1927,8 +1927,16 @@ impl<'a> PeerMsgHandler<'a> {
             )));
             return;
         }
-        // TODO: need initial flushed ?
+        if cs.shard_ver != tag.id_ver.ver() {
+            callback.invoke_with_response(new_error(Error::EpochNotMatch(
+                "restore_shard".to_owned(),
+                vec![self.region().clone()],
+            )));
+            return;
+        }
+
         match self.ctx.global.engines.kv.get_shard(self.region_id()) {
+            // initial flushed is necessary ?
             Some(shard) if !shard.get_initial_flushed() => {
                 let err_msg = format!("{tag} not initial flushed, try again");
                 callback.invoke_with_response(message_error(err_msg));

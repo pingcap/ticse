@@ -31,20 +31,18 @@ use rfstore::store::{Engines, StoreMsg, StoreMsg::GenerateEngineChangeSet};
 use slog_global::{error, info};
 use tempdir::TempDir;
 use tikv::{config::TiKvConfig, storage::mvcc::Key};
-use tikv_client::transaction::Client as TiKVClient;
 use tikv_util::{box_err, mpsc, time::Instant};
 use tokio::runtime::Runtime;
 
 use crate::{
-    common::{
-        create_pd_client, get_keyspace_range, send_request_to_pd_restful, send_request_to_store,
-        KeyspaceMeta,
-    },
+    common::{create_pd_client, send_request_to_store},
+    pd_control::{get_keyspace_range, PdControl},
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
     unsafe_recover::load_engine_meta,
 };
 
-const PD_KEYSPACE_PATH: &str = "/pd/api/v2/keyspaces";
+const WORKING_PATH_PREFIX: &str = "tenant-restore";
+const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
 
 const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 30;
 
@@ -54,19 +52,18 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
     let config: RestoreConfig = match std::fs::read(args.config) {
         Ok(data) => toml::from_slice(&data).unwrap(),
         Err(err) => {
-            let err_msg = format!("failed to read config file {err:?}");
-            error!("{}", err_msg);
-            return Err(box_err!(err_msg));
+            return Err(box_err!("failed to read config file {:?}", err));
         }
     };
-    let working_path = match args.working_path {
-        Some(p) => TempDir::new_in(p, "tenant-restore"),
-        None => TempDir::new("tenant-restore"),
+    let working_dir = match args.working_path {
+        Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
+        None => TempDir::new(WORKING_PATH_PREFIX),
     }
     .unwrap();
-    let path = working_path.into_path();
+    let working_path = working_dir.into_path();
 
     let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
+    let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
@@ -74,61 +71,34 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
         .build()
         .unwrap();
 
-    let _tikv_client = Arc::new({
-        let tikv_client_config = if config.security.ca_path.is_empty() {
-            tikv_client::Config::default()
-        } else {
-            tikv_client::Config::default().with_security(
-                config.security.ca_path.clone(),
-                config.security.cert_path.clone(),
-                config.security.key_path.clone(),
-            )
-        };
-        let tikv_client = runtime.block_on(TiKVClient::new_with_config(
-            config.pd.endpoints.clone(),
-            tikv_client_config,
-            Some(slog_global::get_global().new(slog::o!())),
-        ))?;
-        tikv_client
-    });
-
-    let keyspace_query = format!("{PD_KEYSPACE_PATH}/{}", args.keyspace_name);
-    let keyspace_id = match runtime.block_on(send_request_to_pd_restful(
-        keyspace_query,
-        None,
-        &config.pd,
-        &config.security,
-    )) {
-        Ok(resp) => {
-            let keyspace: KeyspaceMeta = serde_json::from_slice(&resp).unwrap();
-            info!("keyspace: {:?}", keyspace);
-            keyspace.id
-        }
-        Err(err) => {
-            let err_msg = format!("query keyspace error: {err:?}");
-            error!("{}", err_msg);
-            return Err(box_err!(err_msg));
-        }
+    let keyspace_id = {
+        let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?;
+        info!("keyspace: {:?}", keyspace);
+        keyspace.id
     };
-    let (keyspace_start_key, keyspace_end_key) = get_keyspace_range(keyspace_id);
-    info!(
-        "keyspace range: [{:?}, {:?})",
-        keyspace_start_key, keyspace_end_key
-    );
+    let (keyspace_start, keyspace_end) = get_keyspace_range(keyspace_id);
+    info!("keyspace range: [{:?},{:?})", keyspace_start, keyspace_end);
 
     let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
     let dfs = Arc::new(s3fs);
-    let mut cluster =
-        BackupCluster::new(&cluster_backup, path, pd_client.clone(), dfs, keyspace_id)?;
+    let mut cluster = BackupCluster::new(
+        &cluster_backup,
+        working_path,
+        pd_client.clone(),
+        dfs,
+        keyspace_id,
+    )?;
 
     // flush mem-table to S3.
     cluster.flush_mem_table()?;
 
+    // TODO: remove replicas on TiFlash
+
     // get backup shards ready.
     let target_regions = runtime.block_on(get_target_regions(
         &pd_client,
-        &keyspace_start_key,
-        &keyspace_end_key,
+        &keyspace_start,
+        &keyspace_end,
     ))?;
     info!("target_regions: {:?}", target_regions);
 
@@ -251,29 +221,52 @@ impl BackupCluster {
         let mut config = TiKvConfig::default();
         config.storage.data_dir = base_dir.to_str().unwrap().to_string();
         config.raft_store.raftdb_path = raft_db_path.to_str().unwrap().to_string();
-        config.dfs.zstd_compression_level = "3".to_string();
+        config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
         config.rocksdb.max_background_jobs = 2;
         config.rocksdb.max_sub_compactions = 1;
         config
     }
 
+    fn collect_prefix_shards(store_id: u64, rf: &RfEngine, prefix: &[u8]) -> Vec<BackupShard> {
+        let region_peers = rf.get_region_peer_map();
+        let mut prefix_shards = vec![];
+        for (region_id, peer_id) in region_peers {
+            if region_id == 0 {
+                continue;
+            }
+            let meta = load_engine_meta(rf, peer_id);
+            assert_eq!(region_id, meta.shard_id);
+            let snap = meta.get_snapshot();
+            if snap.get_start().starts_with(prefix) {
+                let shard = BackupShard {
+                    region_id,
+                    store_id,
+                    peer_id,
+                    meta,
+                };
+                prefix_shards.push(shard);
+            }
+        }
+        prefix_shards
+    }
+
     fn load_shards(&mut self) -> RestoreResult<()> {
         let mut max_shard_id = 0u64;
         for (store_id, store) in &self.stores {
-            let shards = collect_prefix_shards(*store_id, &store.raft, &self.keyspace_prefix);
+            let shards = Self::collect_prefix_shards(*store_id, &store.raft, &self.keyspace_prefix);
             for mut shard in shards {
                 max_shard_id = cmp::max(max_shard_id, shard.region_id);
                 self.shards
                     .entry(shard.region_id)
                     .and_modify(|old| {
                         if old.ver() < shard.ver() {
-                            std::mem::swap(old, &mut shard);
+                            mem::swap(old, &mut shard);
                         }
                     })
                     .or_insert(shard);
             }
         }
-        info!("shards: {:?}", self.shards);
+        info!("load_shards: {:?}", self.shards);
 
         self.next_shard_id
             .store(max_shard_id + 1, Ordering::Relaxed);
@@ -284,7 +277,6 @@ impl BackupCluster {
                 .and_modify(|ids| ids.push(*region_id))
                 .or_insert_with(|| vec![*region_id]);
         }
-        info!("store_leaders: {:?}", self.store_shards);
 
         self.sorted_shards = self
             .shards
@@ -313,24 +305,37 @@ impl BackupCluster {
     fn verify_shards(&self) -> RestoreResult<()> {
         let (start, end) = get_keyspace_range(self.keyspace_id);
         if self.sorted_shards.is_empty() {
-            Err(box_err!("no shard"))
-        } else {
-            let first_shard = self.get_sorted_shard(0);
-            let last_shard = self.get_sorted_shard(self.sorted_shards.len() - 1);
-            if first_shard.start() != start {
-                Err(box_err!(
-                    "start key of first region not match: {:?}",
-                    first_shard
-                ))
-            } else if last_shard.end() != end {
-                Err(box_err!(
-                    "end key of last region not match: {:?}",
-                    last_shard
-                ))
-            } else {
-                Ok(())
+            return Err(box_err!("no shard"));
+        }
+
+        let first_shard = self.get_sorted_shard(0);
+        let last_shard = self.get_sorted_shard(self.sorted_shards.len() - 1);
+        if first_shard.start() != start {
+            return Err(box_err!(
+                "start key of first region not match: {:?}",
+                first_shard
+            ));
+        }
+        if last_shard.end() != end {
+            return Err(box_err!(
+                "end key of last region not match: {:?}",
+                last_shard
+            ));
+        }
+
+        for shards_id in self.sorted_shards.windows(2) {
+            let left = self.get_shard(shards_id[0]).unwrap();
+            let right = self.get_shard(shards_id[1]).unwrap();
+            if left.end() != right.start() {
+                return Err(box_err!(
+                    "region boundary not match: {:?}, {:?}",
+                    left,
+                    right
+                ));
             }
         }
+
+        Ok(())
     }
 
     fn get_sorted_shard(&self, sorted_idx: usize) -> &BackupShard {
@@ -346,35 +351,27 @@ impl BackupCluster {
     }
 
     pub fn flush_mem_table(&self) -> RestoreResult<()> {
-        for (store_id, regions) in &self.store_shards {
+        for (store_id, shards_id) in &self.store_shards {
             // TODO: run in parallel.
-            self.flush_store_mem_table(*store_id, regions)?;
+            self.flush_store_mem_table(*store_id, shards_id)?;
         }
 
         for (store_id, regions) in &self.store_shards {
             self.wait_for_mem_table_flush(*store_id, regions, Duration::from_secs(30))?;
-
-            let store = self.stores.get(store_id).unwrap();
-            let stats: Vec<_> = regions
-                .iter()
-                .map(|region_id| store.kv.get_shard_stat(*region_id))
-                .filter(|stats| stats.active)
-                .collect();
-            info!("after flush_mem_table: store_id: {}, {:?}", store_id, stats);
         }
 
         Ok(())
     }
 
-    fn flush_store_mem_table(&self, store_id: u64, regions: &Vec<u64>) -> RestoreResult<()> {
+    fn flush_store_mem_table(&self, store_id: u64, shards_id: &Vec<u64>) -> RestoreResult<()> {
         let store = self.stores.get(&store_id).unwrap();
-        for region_id in regions {
-            let leader = self.shards.get(region_id).unwrap();
-            let exec_log_idx = store.raft.get_last_index(leader.peer_id);
-            // peer without raft log applied should not have mem-table ?
+        for shard_id in shards_id {
+            let shard = self.get_shard(*shard_id).unwrap();
+            let exec_log_idx = store.raft.get_last_index(shard.peer_id);
+            // shard without raft log applied should not have mem-table ?
             if exec_log_idx.is_some() {
-                let shard = store.kv.get_shard(*region_id).unwrap();
-                store.kv.flush_mem_table(&shard);
+                let engine_shard = store.kv.get_shard(*shard_id).unwrap();
+                store.kv.flush_mem_table_for_restore(&engine_shard);
             }
         }
 
@@ -400,7 +397,7 @@ impl BackupCluster {
             if done {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(500));
         }
 
         let stats: Vec<_> = regions
@@ -714,29 +711,6 @@ impl MetaApplier {
             }
         }
     }
-}
-
-fn collect_prefix_shards(store_id: u64, rf: &RfEngine, prefix: &[u8]) -> Vec<BackupShard> {
-    let region_peers = rf.get_region_peer_map();
-    let mut prefix_shards = vec![];
-    for (region_id, peer_id) in region_peers {
-        if region_id == 0 {
-            continue;
-        }
-        let engine_meta = load_engine_meta(rf, peer_id);
-        assert_eq!(region_id, engine_meta.shard_id);
-        let snap = engine_meta.get_snapshot();
-        if snap.get_start().starts_with(prefix) {
-            let peer = BackupShard {
-                region_id,
-                store_id,
-                peer_id,
-                meta: engine_meta,
-            };
-            prefix_shards.push(peer);
-        }
-    }
-    prefix_shards
 }
 
 async fn get_target_regions(

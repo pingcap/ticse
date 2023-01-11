@@ -115,11 +115,6 @@ pub enum StoreMsg {
         req: RaftCmdRequest,
     },
     CheckMerge(u64),
-    UnsafeDestroyPeer {
-        region_id: u64,
-        ver: u64,
-        callback: Box<dyn FnOnce(crate::Result<()>) + Send>,
-    },
     Stop,
 }
 
@@ -381,7 +376,7 @@ impl fmt::Debug for CasualMessage {
                 write!(fmt, "truncate ts {:?}, shard ver {:?}", ts, shard_ver)
             }
             CasualMessage::RestoreShard { cs, .. } => {
-                write!(fmt, "restore from {:?}", cs)
+                write!(fmt, "restore shard from {:?}", cs)
             }
         }
     }

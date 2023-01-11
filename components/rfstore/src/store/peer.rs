@@ -1678,7 +1678,6 @@ impl Peer {
     fn preprocess_restore_shard(meta: &ShardMeta, cs: &mut kvenginepb::ChangeSet) {
         assert!(cs.has_restore_shard());
 
-        // let seq = cs.get_sequence();
         let snap = cs.mut_restore_shard();
         if snap.get_data_sequence() > meta.data_sequence {
             // Keep `data_version` unchanged.

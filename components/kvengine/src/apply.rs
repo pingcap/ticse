@@ -539,6 +539,10 @@ impl EngineCore {
         // TODO: skip duplicated.
 
         let snap = cs.get_restore_shard();
+        assert_eq!(shard.ver, cs.shard_ver);
+        assert_eq!(shard.start, snap.start);
+        assert_eq!(shard.end, snap.end);
+
         let snap_shard = Shard::new(
             self.get_engine_id(),
             snap.get_properties(),

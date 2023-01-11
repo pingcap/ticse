@@ -207,9 +207,9 @@ impl Engine {
         // make sure the new mem-table version is greater than source.
         let source_mem_tbl_version = source_snap.base_version + source.sequence;
         let target_mem_tbl_version = old_shard.base_version() + sequence;
-        new_shard.base_version.store(
+        store_u64(
+            &new_shard.base_version,
             max(source_mem_tbl_version, target_mem_tbl_version) - sequence,
-            Release,
         );
         let old_data = old_shard.get_data();
         let mem_tbls = old_data.mem_tbls.clone();
