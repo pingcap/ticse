@@ -477,24 +477,100 @@ impl BackupCluster {
         aligned_regions
     }
 
-    fn get_overlapping_shards(&self, aligned_regions: &[AlignedRegion]) -> HashSet<u64> {
-        let mut overlapping_shards = HashSet::new();
+    fn apply_trim_over_bound(shard: &mut BackupShard, mut tc: pb::TableChange) {
+        let snap = shard.meta.mut_snapshot();
+
+        // Group files by level.
+        let mut grouped = HashMap::new();
+        for deleted in tc.take_table_deletes().into_iter() {
+            grouped
+                .entry(deleted.get_level() == 0)
+                .or_insert_with(|| (Vec::new(), Vec::new()))
+                .0
+                .push(deleted.get_id());
+        }
+        for created in tc.take_table_creates().into_iter() {
+            grouped
+                .entry(created.get_level() == 0)
+                .or_insert_with(|| (Vec::new(), Vec::new()))
+                .1
+                .push(created);
+        }
+
+        for (is_l0, (deletes, creates)) in grouped {
+            if is_l0 {
+                if !deletes.is_empty() {
+                    let new_l0 = snap
+                        .take_l0_creates()
+                        .into_iter()
+                        .filter(|t| !deletes.contains(&t.id))
+                        .collect();
+                    snap.set_l0_creates(new_l0);
+                }
+                for mut t in creates {
+                    snap.mut_l0_creates().push(pb::L0Create {
+                        id: t.id,
+                        smallest: t.take_smallest(),
+                        biggest: t.take_biggest(),
+                        ..Default::default()
+                    });
+                }
+            } else {
+                if !deletes.is_empty() {
+                    let new_cfs = snap
+                        .take_table_creates()
+                        .into_iter()
+                        .filter(|t| !deletes.contains(&t.id))
+                        .collect();
+                    snap.set_table_creates(new_cfs);
+                }
+                for t in creates {
+                    snap.mut_table_creates().push(t);
+                }
+            }
+        }
+    }
+
+    fn trim_over_bound(&mut self, shard_id: u64) -> RestoreResult<()> {
+        let shard = self.get_shard(shard_id).unwrap();
+        let kvengine = &self.stores.get(&shard.store_id).unwrap().kv;
+
+        let mut res_cs = kvengine.trim_snapshot_over_bound(&shard.meta)?;
+        if res_cs.has_trim_over_bound() {
+            let shard = self.get_shard_mut(shard_id).unwrap();
+            info!(
+                "before trim_over_bound: {:?}, table change: {:?}",
+                shard,
+                res_cs.get_trim_over_bound()
+            );
+            Self::apply_trim_over_bound(shard, res_cs.take_trim_over_bound());
+            info!("after apply_trim_over_bound: {:?}", shard);
+        }
+
+        Ok(())
+    }
+
+    fn trim_over_bound_shards(
+        &mut self,
+        aligned_regions: &mut [AlignedRegion],
+    ) -> RestoreResult<()> {
+        let mut unique_shards = HashSet::new();
         for region in aligned_regions
             .iter()
             .filter(|x| x.backup_shards_id.len() > 1)
         {
-            for shards in region.backup_shards_id.as_slice().windows(2) {
-                let left = self.get_shard(shards[0]).unwrap();
-                let right = self.get_shard(shards[1]).unwrap();
-
-                if left.end() > right.start() {
-                    overlapping_shards.insert(left.region_id);
-                    overlapping_shards.insert(right.region_id);
+            for shard_id in &region.backup_shards_id {
+                if unique_shards.contains(shard_id) {
+                    continue;
                 }
+                unique_shards.insert(*shard_id);
+
+                // TODO: Run in parallel.
+                self.trim_over_bound(*shard_id)?;
             }
         }
 
-        overlapping_shards
+        Ok(())
     }
 
     fn local_merge_shards(&mut self, shards_id: &[u64]) -> RestoreResult<BackupShard> {
@@ -549,10 +625,7 @@ impl BackupCluster {
         let mut aligned_regions = self.get_aligned_regions(target_regions);
         info!("aligned_regions: {:?}", aligned_regions);
 
-        let overlapping_shards = self.get_overlapping_shards(&aligned_regions);
-        info!("overlapping_shards: {:?}", overlapping_shards);
-
-        // TODO: trim_over_bound
+        self.trim_over_bound_shards(&mut aligned_regions)?;
 
         for aligned_region in aligned_regions
             .iter_mut()
