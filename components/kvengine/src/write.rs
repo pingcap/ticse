@@ -196,21 +196,12 @@ impl Engine {
         }
     }
 
-    pub fn flush_mem_table(&self, shard: &Shard) {
+    pub fn flush_mem_table_for_restore(&self, shard: &Shard) {
         let ver = shard.load_mem_table_version();
+        info!("{} flush_mem_table_for_restore, ver: {}", shard.tag(), ver);
+
         self.switch_mem_table(shard, ver);
-        let stats = self.get_shard_stat(shard.id);
-        info!(
-            "mem_table_count 0: {}, mem_table_size: {}",
-            stats.mem_table_count, stats.mem_table_size
-        );
         self.set_shard_active(shard.id, true);
-        let stats = self.get_shard_stat(shard.id);
-        info!(
-            "mem_table_count 1: {}, mem_table_size: {}",
-            stats.mem_table_count, stats.mem_table_size
-        );
         self.trigger_flush(shard);
-        info!("{} flush_mem_table, ver: {}", shard.tag(), ver);
     }
 }

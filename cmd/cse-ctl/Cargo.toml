@@ -12,17 +12,16 @@ chrono = "0.4"
 clap = { version = "3.2", features = ["derive"] }
 cloud_server = { path = "../../components/cloud_server" }
 etcd-client = { version = "0.7.2", features = ["pub-response-field"] }
-file_system = { path = "../../components/file_system", default-features = false }
 futures = "0.3"
 grpcio = { version = "0.10", default-features = false, features = ["openssl-vendored", "protobuf-codec"] }
 http = "0.2.8"
 hyper = "0.14"
+itertools = "0.10"
 kvengine = { path = "../../components/kvengine" }
 kvenginepb = { path = "../../components/kvenginepb" }
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
 pd_client = { path = "../../components/pd_client", default-features = false }
 protobuf = "2.8"
-raft_log_engine = { path = "../../components/raft_log_engine", default-features = false }
 rfengine = { path = "../../components/rfengine" }
 rfenginepb = { path = "../../components/rfenginepb" }
 rfstore = { path = "../../components/rfstore" }

@@ -124,7 +124,7 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
     }
 }
 
-pub(crate) fn collect_prefix_regions(rf: &RfEngine, prefix: &[u8]) -> Vec<(u64, u64, u64)> {
+fn collect_prefix_regions(rf: &RfEngine, prefix: &[u8]) -> Vec<(u64, u64, u64)> {
     let region_peers = rf.get_region_peer_map();
     let mut prefix_peers = vec![];
     for (region_id, peer_id) in region_peers {
@@ -157,7 +157,7 @@ fn load_region_state(rf: &RfEngine, peer_id: u64, key: &[u8]) -> RegionLocalStat
     region_local_state
 }
 
-fn load_engine_meta(rf: &RfEngine, peer_id: u64) -> kvenginepb::ChangeSet {
+pub(crate) fn load_engine_meta(rf: &RfEngine, peer_id: u64) -> kvenginepb::ChangeSet {
     let engine_meta_val = rf
         .get_state(peer_id, KV_ENGINE_META_KEY)
         .expect("engine meta not found");
