@@ -646,7 +646,7 @@ impl StatusServer {
     ) -> hyper::Result<Response<Body>> {
         let req = Self::get_restore_shard_request(req).await?;
         let shard_id = req.cs.get_shard_id();
-        info!("[{}] begin restore_shard: {:?}", shard_id, req);
+        info!("[{}] receive restore_shard request: {:?}", shard_id, req);
 
         let (cb, fut) = paired_future_callback();
         let callback = Callback::write(Box::new(move |res| {

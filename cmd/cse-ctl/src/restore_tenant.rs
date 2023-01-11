@@ -28,7 +28,7 @@ use protobuf::Message;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{Engines, StoreMsg, StoreMsg::GenerateEngineChangeSet};
-use slog_global::{error, info};
+use slog_global::{error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TiKvConfig, storage::mvcc::Key};
 use tikv_util::{box_err, mpsc, time::Instant};
@@ -44,7 +44,7 @@ use crate::{
 const WORKING_PATH_PREFIX: &str = "tenant-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
 
-const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 30;
+const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 10;
 
 type RestoreResult<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
@@ -94,6 +94,7 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
 
     // TODO: remove replicas on TiFlash
 
+    // TODO: retry on EpochNotMatch.
     // get backup shards ready.
     let target_regions = runtime.block_on(get_target_regions(
         &pd_client,
@@ -229,7 +230,7 @@ impl BackupCluster {
 
     fn collect_prefix_shards(store_id: u64, rf: &RfEngine, prefix: &[u8]) -> Vec<BackupShard> {
         let region_peers = rf.get_region_peer_map();
-        let mut prefix_shards = vec![];
+        let mut prefix_shards = Vec::with_capacity(region_peers.len());
         for (region_id, peer_id) in region_peers {
             if region_id == 0 {
                 continue;
@@ -734,43 +735,34 @@ async fn get_target_regions(
         regions.push(region);
     }
 
-    verify_regions_match_boundary(start_key, end_key, &regions)?;
+    verify_regions_boundary(start_key, end_key, &regions)?;
     Ok(regions)
 }
 
-fn verify_regions_match_boundary(
+fn verify_regions_boundary(
     start_key: &[u8],
     end_key: &[u8],
     regions: &[Region],
 ) -> RestoreResult<()> {
-    for r in regions {
-        info!(
-            "original region: {}: [{:?},{:?})",
-            r.get_id(),
-            r.get_start_key(),
-            r.get_end_key()
-        );
+    if regions.is_empty() {
+        return Err(box_err!("no region"));
     }
 
-    if regions.is_empty() {
-        Err(box_err!("no region"))
-    } else {
-        let first_region = regions.first().unwrap();
-        let last_region = regions.last().unwrap();
-        if first_region.get_start_key() != start_key {
-            Err(box_err!(
-                "unexpected start key of first region: {:?}",
-                first_region
-            ))
-        } else if last_region.get_end_key() != end_key {
-            Err(box_err!(
-                "unexpected end key of last region: {:?}",
-                last_region
-            ))
-        } else {
-            Ok(())
-        }
+    let first_region = regions.first().unwrap();
+    let last_region = regions.last().unwrap();
+    if first_region.get_start_key() != start_key {
+        return Err(box_err!(
+            "unexpected start key of first region: {:?}",
+            first_region
+        ));
+    } else if last_region.get_end_key() != end_key {
+        return Err(box_err!(
+            "unexpected end key of last region: {:?}",
+            last_region
+        ));
     }
+
+    Ok(())
 }
 
 fn restore_snapshots(
@@ -801,20 +793,30 @@ async fn request_restore_snapshot(
     pd_client: Arc<dyn PdClient>,
     cs: &pb::ChangeSet,
 ) -> RestoreResult<()> {
-    let post_data = cs.write_to_bytes().unwrap();
-    let post_data = Cow::from(post_data);
-    let mut error = None;
+    let post_data = Cow::from(cs.write_to_bytes().unwrap());
+    let mut err = None;
     'retry: for i in 0..REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT {
-        let (_region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
+        let (region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
             Some((region, leader)) => (region, leader),
             None => {
                 let err_msg = format!("no leader of region {}", cs.shard_id);
-                error!("{}", err_msg);
-                error = box_err!(err_msg);
+                warn!("{}", err_msg);
+                err = box_err!(err_msg);
                 tokio::time::sleep(Duration::from_millis(1000)).await;
                 continue 'retry;
             }
         };
+
+        let region_ver = region.get_region_epoch().get_version();
+        let shard_ver = cs.get_shard_ver();
+        if region_ver != shard_ver {
+            return Err(box_err!(
+                "region version not match (region.ver {}, cs.ver {}), try again",
+                region_ver,
+                shard_ver
+            ));
+        }
+
         let store = pd_client.get_store_async(leader.get_store_id()).await?;
         let uri =
             Uri::from_str(&format!("http://{}/restore-shard", &store.status_address)).unwrap();
@@ -831,14 +833,14 @@ async fn request_restore_snapshot(
                     "[{}] request_restore_snapshot #{i} error: {:?}",
                     cs.shard_id, e
                 );
-                error!("{}", err_msg);
-                error = box_err!(err_msg);
+                warn!("{}", err_msg);
+                err = box_err!(err_msg);
                 tokio::time::sleep(Duration::from_millis(1000)).await;
                 continue 'retry;
             }
         }
     }
-    Err(error.expect("must has error"))
+    Err(err.expect("there must be error"))
 }
 
 #[cfg(test)]

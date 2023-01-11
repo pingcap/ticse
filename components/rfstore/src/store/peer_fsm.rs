@@ -1897,6 +1897,7 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_restore_shard(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
         let tag = self.peer.tag();
+        let region = self.peer.get_preprocessed_region();
 
         // Check request.
         if !cs.has_restore_shard() {
@@ -1905,15 +1906,13 @@ impl<'a> PeerMsgHandler<'a> {
         }
         let encoded_start_key = Key::from_raw(cs.get_restore_shard().get_start()).into_encoded();
         let encoded_end_key = Key::from_raw(cs.get_restore_shard().get_end()).into_encoded();
-        if encoded_start_key != self.region().get_start_key()
-            || encoded_end_key != self.region().get_end_key()
-        {
+        if encoded_start_key != region.get_start_key() || encoded_end_key != region.get_end_key() {
             let err_msg = format!(
                 "invalid snapshot range: [{:?},{:?}), expect: [{:?},{:?})",
                 encoded_start_key,
                 encoded_end_key,
-                self.region().get_start_key(),
-                self.region().get_end_key()
+                region.get_start_key(),
+                region.get_end_key()
             );
             callback.invoke_with_response(message_error(err_msg));
             return;
@@ -1927,10 +1926,10 @@ impl<'a> PeerMsgHandler<'a> {
             )));
             return;
         }
-        if cs.shard_ver != tag.id_ver.ver() {
+        if cs.shard_ver != region.get_region_epoch().get_version() {
             callback.invoke_with_response(new_error(Error::EpochNotMatch(
                 "restore_shard".to_owned(),
-                vec![self.region().clone()],
+                vec![region.clone()],
             )));
             return;
         }

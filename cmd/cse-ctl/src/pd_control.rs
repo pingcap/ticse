@@ -49,17 +49,17 @@ impl PdControl {
                 None => client.get(uri).await,
             };
             match resp {
-                Err(e) => err = Some(box_err!(e)),
+                Err(e) => err = box_err!(e),
                 Ok(resp) => {
                     let status = resp.status();
                     let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
                     if status.is_success() {
                         return Ok(body);
                     } else {
-                        err = Some(box_err!(
+                        err = box_err!(
                             "PD({endpoint}) return error: {status}: {}",
                             body.to_str_lossy()
-                        ));
+                        );
                     }
                 }
             }

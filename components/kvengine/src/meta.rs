@@ -464,8 +464,6 @@ impl ShardMeta {
 
     fn apply_restore_shard(&mut self, cs: &pb::ChangeSet) {
         assert!(cs.has_restore_shard());
-        assert_eq!(self.id, cs.shard_id);
-        assert_eq!(self.ver, cs.shard_ver);
         assert_eq!(self.start, cs.get_restore_shard().start);
         assert_eq!(self.end, cs.get_restore_shard().end);
         info!(
