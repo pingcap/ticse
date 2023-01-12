@@ -520,7 +520,7 @@ impl Engine {
             return self.truncate_ts(&shard).transpose();
         }
         if shard.get_data().ready_to_trim_over_bound() {
-            return Some(self.trim_over_bound(&shard));
+            return Some(self.trim_shard_over_bound(&shard));
         }
         let pri = shard.get_compaction_priority()?;
         let (req, cd) = self.build_compact_request(&shard, pri)?;
@@ -797,7 +797,7 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    fn trim_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
+    fn trim_shard_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
         let data = shard.get_data();
         assert!(data.trim_over_bound);
         // Tables that are entirely over bound.
@@ -837,7 +837,7 @@ impl Engine {
         });
 
         info!(
-            "start trim_over_bound for {}, destroyed: {}, overlapping: {}",
+            "start trim_shard_over_bound for {}, destroyed: {}, overlapping: {}",
             shard.tag(),
             deletes.len(),
             overlaps.len()
@@ -863,6 +863,78 @@ impl Engine {
         cs.set_property_key(TRIM_OVER_BOUND.to_string());
         cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
         Ok(cs)
+    }
+
+    // TODO: eliminate some duplicated codes with `trim_shard_over_bound`.
+    pub fn trim_snapshot_over_bound(&self, cs: &pb::ChangeSet) -> Result<pb::ChangeSet> {
+        assert!(cs.has_snapshot());
+        let snap = cs.get_snapshot();
+
+        // Tables that are entirely over bound.
+        let mut deletes = vec![];
+        // Tables that are partially over bound.
+        let mut overlaps = vec![];
+        for t in snap.get_l0_creates() {
+            if t.biggest < snap.start || t.smallest >= snap.end {
+                // -----smallest-----biggest-----[start----------end)
+                // [start----------end)-----smallest-----biggest-----
+                let mut delete = pb::TableDelete::default();
+                delete.set_id(t.id);
+                delete.set_level(0);
+                delete.set_cf(-1);
+                deletes.push(delete);
+            } else if t.smallest < snap.start || t.biggest >= snap.end {
+                // -----smallest-----[start----------end)-----biggest-----
+                overlaps.push((t.id, 0, -1));
+            }
+        }
+        for t in snap.get_table_creates() {
+            if t.biggest < snap.start || t.smallest >= snap.end {
+                // -----smallest-----biggest-----[start----------end)
+                // [start----------end)-----smallest-----biggest-----
+                let mut delete = pb::TableDelete::default();
+                delete.set_id(t.id);
+                delete.set_level(t.level);
+                delete.set_cf(t.cf);
+                deletes.push(delete);
+            } else if t.smallest < snap.start || t.biggest >= snap.end {
+                // -----smallest-----[start----------end)-----biggest-----
+                overlaps.push((t.id, t.level, t.cf));
+            }
+        }
+
+        info!(
+            "start trim_snapshot_over_bound for {}:{}, destroyed: {}, overlapping: {}",
+            cs.shard_id,
+            cs.shard_ver,
+            deletes.len(),
+            overlaps.len()
+        );
+
+        let mut res_cs = if overlaps.is_empty() {
+            let mut cs = pb::ChangeSet::default();
+            if !deletes.is_empty() {
+                cs.mut_trim_over_bound().set_table_deletes(deletes.into());
+            }
+            cs
+        } else {
+            let shard_for_request =
+                Shard::from_change_set(self.get_engine_id(), cs, self.opts.clone());
+            let mut req = self.new_compact_request(&shard_for_request, 0, 0);
+            req.trim_over_bound = true;
+            req.in_place_compact_files = overlaps;
+            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            let mut cs = self.comp_client.compact(req)?;
+            let tc = cs.mut_trim_over_bound();
+            deletes.extend(tc.take_table_deletes().into_iter());
+            tc.set_table_deletes(deletes.into());
+            cs
+        };
+        res_cs.set_shard_id(cs.shard_id);
+        res_cs.set_shard_ver(cs.shard_ver);
+        res_cs.set_property_key(TRIM_OVER_BOUND.to_string());
+        res_cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
+        Ok(res_cs)
     }
 
     pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {

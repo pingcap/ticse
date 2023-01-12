@@ -19,5 +19,5 @@ security = { path = "../security", default-features = false }
 tempfile = "3.0"
 test_raftstore = { path = "../test_raftstore" }
 test_util = { path = "../test_util" }
-tikv = { path = "../.." }
+tikv = { path = "../..", default-features = false }
 tikv_util = { path = "../tikv_util" }
