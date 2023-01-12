@@ -817,6 +817,8 @@ async fn request_restore_snapshot(
         }
 
         let store = pd_client.get_store_async(leader.get_store_id()).await?;
+        let tag = ShardTag::new(store.get_id(), IDVer::new(cs.shard_id, cs.shard_ver));
+
         let uri =
             Uri::from_str(&format!("http://{}/restore-shard", &store.status_address)).unwrap();
         let req = Request::post(uri)
@@ -824,14 +826,11 @@ async fn request_restore_snapshot(
             .unwrap();
         match send_request_to_store(req, &store).await {
             Ok(_resp) => {
-                info!("[{}] request_restore_snapshot succeed", cs.shard_id);
+                info!("{} request_restore_snapshot succeed", tag);
                 return Ok(());
             }
             Err(e) => {
-                let err_msg = format!(
-                    "[{}] request_restore_snapshot #{i} error: {:?}",
-                    cs.shard_id, e
-                );
+                let err_msg = format!("{} request_restore_snapshot #{i} error: {:?}", tag, e);
                 warn!("{}", err_msg);
                 err = box_err!(err_msg);
                 tokio::time::sleep(Duration::from_millis(1000)).await;
