@@ -1,7 +1,7 @@
 name: CI
 
 on:
-  pull_request:
+  push:
     branches:
       - cloud-engine
       - haojinming/etcd_tls_support
