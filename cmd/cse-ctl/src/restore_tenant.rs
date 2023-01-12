@@ -89,13 +89,10 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
         keyspace_id,
     )?;
 
-    // flush mem-table to S3.
+    // flush mem-table to S3
     cluster.flush_mem_table()?;
 
-    // TODO: remove replicas on TiFlash
-
-    // TODO: retry on EpochNotMatch.
-    // get backup shards ready.
+    // get backup shards ready
     let target_regions = runtime.block_on(get_target_regions(
         &pd_client,
         &keyspace_start,
@@ -106,6 +103,8 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
     let aligned_regions = cluster.rearrange_shards(target_regions)?;
     info!("aligned_regions: {:?}", aligned_regions);
 
+    // TODO: remove replicas on TiFlash
+    // TODO: retry on EpochNotMatch from `get_target_regions`.
     let snapshots = cluster.take_shards_and_generate_snapshots(aligned_regions);
     restore_snapshots(&runtime, pd_client, snapshots)?;
 
