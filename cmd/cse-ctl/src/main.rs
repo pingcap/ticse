@@ -49,9 +49,13 @@ fn main() {
 
 fn init_logger<W: 'static + io::Write + Send>(writer: W) {
     use slog::Drain;
+    let level = tikv_util::logger::get_level_by_string(
+        &std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_owned()),
+    )
+    .unwrap();
     let decorator = slog_term::PlainDecorator::new(writer);
     let drain = slog_term::CompactFormat::new(decorator).build();
-    let drain = std::sync::Mutex::new(drain).fuse();
+    let drain = std::sync::Mutex::new(drain).filter_level(level).fuse();
     let logger = slog::Logger::root(drain, slog::o!());
     slog_global::set_global(logger);
 }

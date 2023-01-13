@@ -16,7 +16,7 @@ use pd_client::PdClient;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{Engines, StoreMsg, StoreMsg::GenerateEngineChangeSet};
-use slog_global::{error, info};
+use slog_global::{debug, error, info};
 use tempdir::TempDir;
 use tikv::config::TiKvConfig;
 use tikv_util::{box_err, mpsc, time::Instant};
@@ -58,18 +58,25 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
 
     let keyspace_id = {
         let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?;
-        info!("keyspace: {:?}", keyspace);
         keyspace.id
     };
     let (keyspace_start, keyspace_end) = get_keyspace_range(keyspace_id);
-    info!("keyspace range: [{:?},{:?})", keyspace_start, keyspace_end);
+    info!(
+        "Start restore tenant {} from backup <{}>, tenant id:{} range:[{:?},{:?})",
+        args.keyspace_name, args.name, keyspace_id, keyspace_start, keyspace_end
+    );
 
     let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
     let dfs = Arc::new(s3fs);
     let cluster = BackupCluster::new(&cluster_backup, working_path, pd_client, dfs, keyspace_id)?;
+    info!(
+        "Restore {} shards from backup",
+        cluster.get_all_shards().len()
+    );
 
     // flush mem-table to S3
-    cluster.flush_mem_table()?;
+    let flush_cnt = cluster.flush_mem_table()?;
+    info!("Flush mem-table for {} shards", flush_cnt);
 
     // remove replicas on TiFlash
 
@@ -217,7 +224,7 @@ impl BackupCluster {
                     .or_insert(shard);
             }
         }
-        info!("load_shards: {:?}", self.shards);
+        debug!("BackupCluster.load_shards: {:?}", self.shards);
 
         for (region_id, shard) in &self.shards {
             self.store_shards
@@ -232,7 +239,7 @@ impl BackupCluster {
             .sorted_by(|a, b| Ord::cmp(a.start(), b.start()))
             .map(|x| x.region_id)
             .collect();
-        info!("sorted_shards: {:?}", self.sorted_shards);
+        debug!("BackupCluster.sorted_shards: {:?}", self.sorted_shards);
 
         self.verify_shards()
     }
@@ -281,21 +288,29 @@ impl BackupCluster {
         self.shards.get(&shard_id)
     }
 
-    pub fn flush_mem_table(&self) -> RestoreResult<()> {
+    pub fn get_all_shards(&self) -> &HashMap<u64, BackupShard> {
+        &self.shards
+    }
+
+    // Return number of flushed shards.
+    pub fn flush_mem_table(&self) -> RestoreResult<usize> {
+        let mut flush_cnt = 0_usize;
         for (store_id, shards_id) in &self.store_shards {
             // TODO: run in parallel.
             self.flush_store_mem_table(*store_id, shards_id)?;
+            flush_cnt += 1;
         }
 
         for (store_id, regions) in &self.store_shards {
             self.wait_for_mem_table_flush(*store_id, regions, Duration::from_secs(30))?;
         }
 
-        Ok(())
+        Ok(flush_cnt)
     }
 
-    fn flush_store_mem_table(&self, store_id: u64, shards_id: &Vec<u64>) -> RestoreResult<()> {
+    fn flush_store_mem_table(&self, store_id: u64, shards_id: &Vec<u64>) -> RestoreResult<usize> {
         let store = self.stores.get(&store_id).unwrap();
+        let mut flush_cnt = 0_usize;
         for shard_id in shards_id {
             let shard = self.get_shard(*shard_id).unwrap();
             let exec_log_idx = store.raft.get_last_index(shard.peer_id);
@@ -303,10 +318,11 @@ impl BackupCluster {
             if exec_log_idx.is_some() {
                 let engine_shard = store.kv.get_shard(*shard_id).unwrap();
                 store.kv.flush_mem_table_for_restore(&engine_shard);
+                flush_cnt += 1;
             }
         }
 
-        Ok(())
+        Ok(flush_cnt)
     }
 
     fn wait_for_mem_table_flush(
@@ -367,7 +383,7 @@ impl MetaApplier {
                     let shard = self.engine.get_shard(cs.shard_id).unwrap();
                     let seq = shard.get_write_sequence();
                     cs.set_sequence(seq);
-                    info!("{} apply change set: {:?}", tag, cs);
+                    debug!("{} apply change set: {:?}", tag, cs);
 
                     self.engine.meta_committed(&cs, false);
                     match self
@@ -375,7 +391,7 @@ impl MetaApplier {
                         .prepare_change_set(cs, false)
                         .and_then(|cs| self.engine.apply_change_set(cs))
                     {
-                        Ok(()) => info!("{} apply change set succeed", tag),
+                        Ok(()) => debug!("{} apply change set succeed", tag),
                         Err(err) => error!("{} apply change set failed: {:?}", tag, err),
                     }
                 }
