@@ -16,7 +16,7 @@ use pd_client::PdClient;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{Engines, StoreMsg, StoreMsg::GenerateEngineChangeSet};
-use slog_global::{debug, error, info};
+use slog_global::{debug, error};
 use tempdir::TempDir;
 use tikv::config::TiKvConfig;
 use tikv_util::{box_err, mpsc, time::Instant};
@@ -33,7 +33,19 @@ const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_
 
 type RestoreResult<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
-pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
+pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
+    let keyspace = args.keyspace_name.clone();
+    match execute_restore_keyspace_impl(args) {
+        Ok(()) => {
+            println!("Restore tenant {} succeed", keyspace);
+        }
+        Err(err) => {
+            eprintln!("Restore tenant {} error: {:?}", keyspace, err);
+        }
+    }
+}
+
+fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
     let config: RestoreConfig = match std::fs::read(args.config) {
         Ok(data) => toml::from_slice(&data).unwrap(),
         Err(err) => {
@@ -61,7 +73,7 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
         keyspace.id
     };
     let (keyspace_start, keyspace_end) = get_keyspace_range(keyspace_id);
-    info!(
+    println!(
         "Start restore tenant {} from backup <{}>, tenant id:{} range:[{:?},{:?})",
         args.keyspace_name, args.name, keyspace_id, keyspace_start, keyspace_end
     );
@@ -69,14 +81,14 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
     let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
     let dfs = Arc::new(s3fs);
     let cluster = BackupCluster::new(&cluster_backup, working_path, pd_client, dfs, keyspace_id)?;
-    info!(
+    println!(
         "Restore {} shards from backup",
         cluster.get_all_shards().len()
     );
 
     // flush mem-table to S3
     let flush_cnt = cluster.flush_mem_table()?;
-    info!("Flush mem-table for {} shards", flush_cnt);
+    println!("Flush mem-table for {} shards", flush_cnt);
 
     // remove replicas on TiFlash
 
