@@ -203,7 +203,8 @@ impl BackupCluster {
         }
         cluster.load_shards()?;
 
-        for store_id in cluster.get_all_stores_id() {
+        let stores_id: Vec<_> = cluster.get_all_stores_id().collect();
+        for store_id in stores_id {
             cluster.setup_kv_engine(store_id)?;
         }
         Ok(cluster)
@@ -242,10 +243,7 @@ impl BackupCluster {
     }
 
     fn setup_kv_engine(&mut self, store_id: u64) -> RestoreResult<()> {
-        let rf_engine = match self.raft_engines.get(&store_id) {
-            Some(rf_engine) => rf_engine,
-            None => return Ok(()),
-        };
+        let rf_engine = self.raft_engines.get(&store_id).unwrap();
 
         let store_path = self.get_store_path(store_id);
         let config = TiKVServer::init_config(self.new_config(store_path.as_path())).get_current();
@@ -460,9 +458,7 @@ impl BackupCluster {
         let mut flush_cnt = 0_usize;
         for shard_id in shards_id {
             let shard = self.get_shard(*shard_id).unwrap();
-            if !shard.need_flush_mem_table {
-                continue;
-            }
+            assert!(shard.need_flush_mem_table);
             let engine_shard = kv_engine.get_shard(*shard_id).unwrap();
             kv_engine.flush_mem_table_for_restore(&engine_shard);
             flush_cnt += 1;
