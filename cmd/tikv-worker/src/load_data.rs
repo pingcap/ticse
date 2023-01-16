@@ -13,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-use api_version::api_v2;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{future::ok, TryStreamExt};
 use http::{header, Method, Response, StatusCode};
@@ -58,13 +57,16 @@ pub(crate) async fn handle_load_data(
             "cluster id mismatch",
         ));
     }
-    let task_id = get_u64_param(&query_pairs, "task_id").unwrap_or_default();
-    if task_id == 0 {
-        return Ok(make_response(StatusCode::BAD_REQUEST, "task id is missing"));
+    let start_ts = get_u64_param(&query_pairs, "start_ts").unwrap_or_default();
+    if start_ts == 0 {
+        return Ok(make_response(
+            StatusCode::BAD_REQUEST,
+            "start_ts is missing",
+        ));
     }
     match req.method() {
         &Method::GET => {
-            if let Some(states) = manager.get_task_states(task_id) {
+            if let Some(states) = manager.get_task_states(start_ts) {
                 let json = serde_json::to_string(&states).unwrap();
                 Ok(Response::builder()
                     .header(header::CONTENT_TYPE, "application/json")
@@ -76,27 +78,23 @@ pub(crate) async fn handle_load_data(
         }
         &Method::POST => {
             if query_pairs.get("build").map(|x| x.as_ref()) == Some("true") {
-                if !manager.has_task(task_id) {
+                if !manager.has_task(start_ts) {
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
                     let compression = query_pairs
                         .get("compression")
                         .map(|x| x.to_string())
                         .unwrap_or_default();
-                    let body = get_body(req).await?;
-                    manager.build(task_id, &compression, body);
+                    let chunk_id = get_u64_param(&query_pairs, "chunk_id").unwrap_or_default();
+                    manager.build(start_ts, &compression, chunk_id);
                     Ok(make_response(StatusCode::OK, ""))
                 }
             } else {
-                if manager.has_task(task_id) {
+                if manager.has_task(start_ts) {
                     Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
                 } else {
-                    let tenant_id = get_u64_param(&query_pairs, "tenant").unwrap_or_default();
-                    let start_ts = get_u64_param(&query_pairs, "start_ts").unwrap_or_default();
                     let commit_ts = get_u64_param(&query_pairs, "commit_ts").unwrap_or_default();
                     let task_ctx = TaskContext {
-                        task_id,
-                        tenant_id,
                         start_ts,
                         commit_ts,
                     };
@@ -114,14 +112,14 @@ pub(crate) async fn handle_load_data(
                 ));
             }
             let body = get_body(req).await?;
-            manager.put_chunk(task_id, chunk_id, body.into());
+            manager.put_chunk(start_ts, chunk_id, body.into());
             Ok(make_response(StatusCode::OK, "chunk added"))
         }
         &Method::DELETE => {
-            if !manager.has_task(task_id) {
+            if !manager.has_task(start_ts) {
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             } else {
-                manager.delete(task_id);
+                manager.delete(start_ts);
                 Ok(make_response(StatusCode::OK, "task deleted"))
             }
         }
@@ -256,14 +254,8 @@ pub(crate) struct LoadTaskWorker {
 }
 
 pub(crate) enum LoadTaskMsg {
-    AddChunk {
-        chunk_id: u64,
-        chunk_data: Bytes,
-    },
-    Build {
-        chunk_ids: Vec<u64>,
-        compression_type: u8,
-    },
+    AddChunk { chunk_id: u64, chunk_data: Bytes },
+    Build { chunk_id: u64, compression_type: u8 },
 }
 
 #[derive(Clone)]
@@ -295,8 +287,6 @@ pub(crate) struct LoadDataContext {
 
 #[derive(Copy, Clone)]
 pub(crate) struct TaskContext {
-    task_id: u64,
-    tenant_id: u64,
     start_ts: u64,
     commit_ts: u64,
 }
@@ -346,10 +336,10 @@ impl LoadTaskWorker {
                     self.handle_add_chunk(chunk_id, chunk_data);
                 }
                 LoadTaskMsg::Build {
-                    chunk_ids,
+                    chunk_id,
                     compression_type,
                 } => {
-                    if !self.check_chunks(chunk_ids) {
+                    if !self.check_chunks(chunk_id) {
                         self.scheduler.cancel();
                     } else {
                         self.build(compression_type);
@@ -375,7 +365,7 @@ impl LoadTaskWorker {
         if self.handled_chunks.contains(&chunk_id) {
             warn!(
                 "{} skip duplicated chunk {}",
-                self.task_ctx.task_id, chunk_id
+                self.task_ctx.start_ts, chunk_id
             );
             return;
         }
@@ -396,7 +386,7 @@ impl LoadTaskWorker {
         if self.in_mem_size > self.ctx.max_in_mem_size {
             info!(
                 "{} flush to local file on in_mem_size {}",
-                self.task_ctx.task_id, self.in_mem_size
+                self.task_ctx.start_ts, self.in_mem_size
             );
             let ctx = self.ctx.clone();
             let kv_pairs = mem::take(&mut self.kv_pairs);
@@ -441,10 +431,10 @@ impl LoadTaskWorker {
         }
     }
 
-    fn check_chunks(&mut self, chunk_ids: Vec<u64>) -> bool {
-        for id in &chunk_ids {
-            if !self.handled_chunks.contains(id) {
-                error!("{} chunk {} is not handled", self.task_ctx.task_id, id);
+    fn check_chunks(&mut self, chunk_id: u64) -> bool {
+        for id in 1..=chunk_id {
+            if !self.handled_chunks.contains(&id) {
+                error!("{} chunk {} is not handled", self.task_ctx.start_ts, id);
                 return false;
             }
         }
@@ -469,7 +459,7 @@ impl LoadTaskWorker {
             self.readers.push(reader);
         }
         self.readers.sort_by(|a, b| a.file_idx.cmp(&b.file_idx));
-        info!("{} start build", self.task_ctx.task_id);
+        info!("{} start build", self.task_ctx.start_ts);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
@@ -488,7 +478,7 @@ impl LoadTaskWorker {
             if sent_count > CREATE_FILE_CONCURRENCY {
                 recv_count += 1;
                 if let Err(err) = rx.recv().unwrap() {
-                    error!("{} create file failed {}", self.task_ctx.task_id, err);
+                    error!("{} create file failed {}", self.task_ctx.start_ts, err);
                     errs.push(err);
                     break;
                 }
@@ -497,7 +487,7 @@ impl LoadTaskWorker {
         for _ in 0..(sent_count - recv_count) {
             match rx.recv().unwrap() {
                 Err(err) => {
-                    error!("{} create file failed {}", self.task_ctx.task_id, err);
+                    error!("{} create file failed {}", self.task_ctx.start_ts, err);
                     errs.push(err);
                 }
                 Ok(sst_meta) => {
@@ -521,9 +511,9 @@ impl LoadTaskWorker {
         compression_type: u8,
     ) {
         let ctx = self.ctx.clone();
-        let task_id = self.task_ctx.task_id;
+        let start_ts = self.task_ctx.start_ts;
         self.ctx.runtime.spawn(async move {
-            info!("{} start build sst file {}", task_id, file_id);
+            info!("{} start build sst file {}", start_ts, file_id);
             let mut builder = Builder::new(
                 file_id,
                 BLOCK_SIZE,
@@ -551,7 +541,7 @@ impl LoadTaskWorker {
                 biggest: hex::encode(builder.get_biggest()),
                 size: data.len(),
             };
-            info!("{} finish build sst file {:?}", task_id, sst_meta);
+            info!("{} finish build sst file {:?}", start_ts, sst_meta);
             let opts = Options::new(0, 0);
             let res = ctx.dfs.create(file_id, data, opts).await.map(|_| sst_meta);
             sender.send(res).unwrap();
@@ -589,7 +579,7 @@ fn flush_to_local_file(
     kv_pairs.sort_by(|a, b| a.key.cmp(&b.key));
     let path = ctx
         .dir
-        .join(format!("kv_pairs_{}_{}", task_ctx.task_id, file_idx));
+        .join(format!("kv_pairs_{}_{}", task_ctx.start_ts, file_idx));
     let mut file = fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -598,23 +588,9 @@ fn flush_to_local_file(
         .unwrap_or_else(|e| {
             panic!("failed to open file {:?} {:?}", path, e);
         });
-    let mut capacity = in_mem_size;
-    if task_ctx.tenant_id > 0 {
-        capacity += api_v2::KEYSPACE_PREFIX_LEN * kv_pairs.len();
-    }
-    let mut buf: Vec<u8> = Vec::with_capacity(capacity);
+    let mut buf: Vec<u8> = Vec::with_capacity(in_mem_size);
     for pair in &kv_pairs {
-        let mut key_len = pair.key.len();
-        if task_ctx.tenant_id > 0 {
-            key_len += api_v2::KEYSPACE_PREFIX_LEN;
-        }
-        buf.put_u16_le(key_len as u16);
-        if task_ctx.tenant_id > 0 {
-            let mut keyspace_prefix: [u8; api_v2::KEYSPACE_PREFIX_LEN] =
-                (task_ctx.tenant_id as u32).to_be_bytes();
-            keyspace_prefix[0] = api_v2::TXN_KEY_PREFIX;
-            buf.extend_from_slice(keyspace_prefix.as_slice());
-        }
+        buf.put_u16_le(pair.key.len() as u16);
         buf.extend_from_slice(pair.key.chunk());
         buf.put_u32_le(pair.val.len() as u32);
         buf.extend_from_slice(pair.val.chunk());
@@ -738,14 +714,14 @@ impl LoadDataManager {
         }
     }
 
-    pub(crate) fn get_task_states(&self, task_id: u64) -> Option<LoadTaskStates> {
+    pub(crate) fn get_task_states(&self, start_ts: u64) -> Option<LoadTaskStates> {
         self.running_tasks
-            .get(&task_id)
+            .get(&start_ts)
             .map(|x| x.states.lock().unwrap().clone())
     }
 
-    pub(crate) fn has_task(&self, task_id: u64) -> bool {
-        self.running_tasks.contains_key(&task_id)
+    pub(crate) fn has_task(&self, start_ts: u64) -> bool {
+        self.running_tasks.contains_key(&start_ts)
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
@@ -754,32 +730,27 @@ impl LoadDataManager {
         std::thread::spawn(move || {
             worker.run();
         });
-        self.running_tasks.insert(task_ctx.task_id, scheduler);
+        self.running_tasks.insert(task_ctx.start_ts, scheduler);
     }
 
-    pub(crate) fn build(&self, task_id: u64, compression: &str, body: Vec<u8>) {
-        let mut chunk_ids = vec![];
-        let mut data = body.as_slice();
-        while data.len() >= 8 {
-            chunk_ids.push(data.get_u64_le());
-        }
+    pub(crate) fn build(&self, start_ts: u64, compression: &str, chunk_id: u64) {
         let compression_type = match compression {
             "lz4" => LZ4_COMPRESSION,
             "zstd" => ZSTD_COMPRESSION,
             _ => NO_COMPRESSION,
         };
-        let scheduler = self.running_tasks.get(&task_id).unwrap().clone();
+        let scheduler = self.running_tasks.get(&start_ts).unwrap().clone();
         scheduler
             .sender
             .send(LoadTaskMsg::Build {
-                chunk_ids,
+                chunk_id,
                 compression_type,
             })
             .unwrap();
     }
 
-    pub(crate) fn put_chunk(&self, task_id: u64, chunk_id: u64, chunk_data: Bytes) {
-        let scheduler = self.running_tasks.get(&task_id).unwrap().clone();
+    pub(crate) fn put_chunk(&self, start_ts: u64, chunk_id: u64, chunk_data: Bytes) {
+        let scheduler = self.running_tasks.get(&start_ts).unwrap().clone();
         scheduler
             .sender
             .send(LoadTaskMsg::AddChunk {
@@ -789,8 +760,8 @@ impl LoadDataManager {
             .unwrap();
     }
 
-    pub(crate) fn delete(&self, task_id: u64) {
-        if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
+    pub(crate) fn delete(&self, start_ts: u64) {
+        if let Some((_, scheduler)) = self.running_tasks.remove(&start_ts) {
             scheduler.cancel();
         }
     }
@@ -827,22 +798,20 @@ mod tests {
         );
         let manager =
             LoadDataManager::new(pd, dir.into_path(), dfs.clone(), runtime, 8 * 1024 * 1024);
-        let task_id = 10;
         let start_ts = 100;
         let commit_ts = 101;
         let task_ctx = TaskContext {
-            task_id,
-            tenant_id: 2,
             start_ts,
             commit_ts,
         };
         manager.init_task(task_ctx);
-        assert!(manager.has_task(10));
+        assert!(manager.has_task(100));
         let mut buf = BytesMut::new();
         let mut rng = rand::thread_rng();
         let mut ref_store = HashMap::<Vec<u8>, Vec<u8>>::default();
-        let mut chunk_ids = vec![];
-        for i in 1..=10000000 {
+        let mut chunk_id = 0;
+        let num_entries = 1000000;
+        for i in 1..=num_entries {
             let r = rng.next_u64();
             let key = i_to_key(r);
             let r = rng.next_u64();
@@ -853,19 +822,15 @@ mod tests {
             buf.put_u32_le(val.len() as u32);
             buf.extend_from_slice(val.as_bytes());
             if i % 10000 == 0 {
-                manager.put_chunk(task_id, i, buf.freeze());
-                chunk_ids.push(i);
+                chunk_id += 1;
+                manager.put_chunk(start_ts, chunk_id, buf.freeze());
                 buf = BytesMut::new();
             }
         }
-        let mut chunk_ids_buf = BytesMut::new();
-        for chunk_id in chunk_ids {
-            chunk_ids_buf.put_u64_le(chunk_id);
-        }
-        manager.build(task_id, "lz4", chunk_ids_buf.to_vec());
+        manager.build(start_ts, "lz4", chunk_id);
         let start = Instant::now();
         while start.saturating_elapsed() < Duration::from_secs(100) {
-            let state = manager.get_task_states(task_id).unwrap();
+            let state = manager.get_task_states(start_ts).unwrap();
             if state.files.len() > 0 {
                 let mut last_key = vec![];
                 let mut entry_count = 0;
@@ -885,7 +850,7 @@ mod tests {
                         assert_eq!(value.version, commit_ts);
                         let um = UserMeta::from_slice(value.user_meta());
                         assert_eq!(um.start_ts, start_ts);
-                        assert_eq!(ref_store.get(&key[4..]).unwrap().clone(), value.get_value());
+                        assert_eq!(ref_store.get(key).unwrap().clone(), value.get_value());
                         assert!(last_key.as_slice() < key);
                         last_key = key.to_vec();
                         iter.next();
