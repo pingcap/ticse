@@ -438,6 +438,67 @@ impl StatusServer {
         })
     }
 
+    async fn get_change_set_request(
+        raw_req: Request<Body>,
+    ) -> hyper::Result<kvenginepb::ChangeSet> {
+        let mut body = Vec::new();
+        raw_req
+            .into_body()
+            .try_for_each(|bytes| {
+                body.extend(bytes);
+                ok(())
+            })
+            .await?;
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.merge_from_bytes(&body).unwrap();
+        Ok(cs)
+    }
+
+    async fn ingest_files(
+        req: Request<Body>,
+        router: RaftRouter,
+    ) -> hyper::Result<Response<Body>> {
+        let cs = Self::get_change_set_request(req).await?;
+        let shard_id = req.cs.get_shard_id();
+        info!("[{}] receive restore_shard request: {:?}", shard_id, cs);
+
+        let (cb, fut) = paired_future_callback();
+        let callback = Callback::write(Box::new(move |res| {
+            cb(res);
+        }));
+        router.send_casual_msg(
+            req.cs.get_shard_id(),
+            CasualMessage::IngestFiles {
+                cs,
+                callback,
+            },
+        );
+
+        let res = fut.await.unwrap();
+        if res.response.get_header().has_error() {
+            error!(
+                "{} restore_shard error: {:?}",
+                shard_id,
+                res.response.get_header().get_error()
+            );
+            Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                res.response
+                    .get_header()
+                    .get_error()
+                    .get_message()
+                    .to_string(),
+            ))
+        } else {
+            let resp = RestoreShardResponse::default();
+            let json = serde_json::to_string_pretty(&resp).unwrap();
+            Ok(Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json))
+                .unwrap())
+        }
+    }
+
     async fn dump_rfengine_stats(
         req: Request<Body>,
         engine: rfengine::RfEngine,
@@ -829,6 +890,9 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, engine.comp_client.clone()).await
+                            }
+                            (Method::POST, path) if path.starts_with("/ingest_files") => {
+                                Self::ingest_files(req, router).await
                             }
                             _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
                         }

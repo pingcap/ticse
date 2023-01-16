@@ -274,6 +274,11 @@ impl LoadTaskScheduler {
         let states = self.states.lock().unwrap();
         states.canceled
     }
+
+    pub(crate) fn add_file_count(&self) {
+        let mut states = self.states.lock().unwrap();
+        states.created_files += 1;
+    }
 }
 
 #[derive(Clone)]
@@ -296,8 +301,6 @@ pub(crate) struct TaskContext {
 #[serde(rename_all = "kebab-case")]
 pub struct LoadTaskStates {
     pub canceled: bool,
-    pub flushed_files: usize,
-    pub built_files: usize,
     pub created_files: usize,
     pub files: Vec<SstMeta>,
 }
@@ -477,10 +480,15 @@ impl LoadTaskWorker {
             sent_count += 1;
             if sent_count > CREATE_FILE_CONCURRENCY {
                 recv_count += 1;
-                if let Err(err) = rx.recv().unwrap() {
-                    error!("{} create file failed {}", self.task_ctx.start_ts, err);
-                    errs.push(err);
-                    break;
+                match rx.recv().unwrap() {
+                    Err(err) => {
+                        error!("{} create file failed {}", self.task_ctx.start_ts, err);
+                        break;
+                    }
+                    Ok(sst_meta) => {
+                        sst_metas.push(sst_meta);
+                        self.scheduler.add_file_count();
+                    }
                 }
             }
         }
@@ -492,6 +500,7 @@ impl LoadTaskWorker {
                 }
                 Ok(sst_meta) => {
                     sst_metas.push(sst_meta);
+                    self.scheduler.add_file_count();
                 }
             }
         }
