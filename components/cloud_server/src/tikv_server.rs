@@ -311,7 +311,9 @@ impl TiKVServer {
     /// - If the config can't pass `validate()`
     /// - If the max open file descriptor limit is not high enough to support
     ///   the main database and the raft database.
-    fn init_config(mut config: TiKvConfig) -> ConfigController {
+    ///
+    ///  The method is public as it's also used for cluster restore.
+    pub fn init_config(mut config: TiKvConfig) -> ConfigController {
         validate_and_persist_config(&mut config, true);
 
         ensure_dir_exist(&config.storage.data_dir).unwrap();
@@ -877,18 +879,34 @@ impl TiKVServer {
 }
 
 impl TiKVServer {
-    pub fn setup_raw_engines(
-        config: TiKvConfig,
-        pd_client: Arc<dyn PdClient>,
-        dfs: Arc<dyn DFS>,
-    ) -> Engines {
-        // Initialize and check config
-        let cfg_controller = Self::init_config(config);
-        let config = cfg_controller.get_current();
-        let io_rate_limiter = Arc::new(IORateLimiter::new(IORateLimitMode::WriteOnly, true, true));
-        io_rate_limiter
-            .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
-        Self::init_raw_engines(pd_client.clone(), &config, dfs, io_rate_limiter)
+    // `init_kv_engine_options` is public as it's also used for cluster restore.
+    pub fn init_kv_engine_options(conf: &TiKvConfig) -> kvengine::Options {
+        let mut kv_opts = kvengine::Options::default();
+        let capacity = match conf.storage.block_cache.capacity {
+            None => {
+                let total_mem = SysQuota::memory_limit_in_bytes();
+                ((total_mem as f64) * tikv::config::BLOCK_CACHE_RATE) as usize
+            }
+            Some(c) => c.0 as usize,
+        };
+        kv_opts.local_dir = PathBuf::from(&conf.storage.data_dir).join(Path::new("db"));
+        kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
+        kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
+        kv_opts.base_size = conf.coprocessor.region_split_size.0 / 16;
+        kv_opts.max_block_cache_size = capacity as i64;
+        kv_opts.remote_compactor_addr = conf.dfs.remote_compactor_addr.clone();
+        let cf_opt = &conf.rocksdb.writecf;
+        kv_opts.table_builder_options.block_size = cf_opt.block_size.0 as usize;
+        kv_opts.table_builder_options.max_table_size = cf_opt.target_file_size_base.0 as usize;
+        kv_opts.table_builder_options.compression_lvl =
+            conf.dfs.zstd_compression_level.parse().unwrap_or_else(|_| {
+                fatal!(
+                    "invalid zstd compression level: {}",
+                    conf.dfs.zstd_compression_level
+                )
+            });
+        kv_opts.allow_fallback_local = conf.dfs.allow_fallback_local;
+        kv_opts
     }
 
     fn init_raw_engines(
@@ -906,35 +924,10 @@ impl TiKVServer {
         set_panic_mark();
         // Create raft engine.
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-        let kv_engine_path = PathBuf::from(&conf.storage.data_dir).join(Path::new("db"));
         let wal_size = conf.rfengine.target_file_size.0 as usize;
         let compression_threshold = conf.rfengine.batch_compression_threshold.0 as usize;
         let rf_engine = RfEngine::open(raft_db_path, wal_size, compression_threshold).unwrap();
-        let mut kv_opts = kvengine::Options::default();
-        let capacity = match conf.storage.block_cache.capacity {
-            None => {
-                let total_mem = SysQuota::memory_limit_in_bytes();
-                ((total_mem as f64) * tikv::config::BLOCK_CACHE_RATE) as usize
-            }
-            Some(c) => c.0 as usize,
-        };
-        kv_opts.local_dir = kv_engine_path;
-        kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
-        kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
-        kv_opts.base_size = conf.coprocessor.region_split_size.0 / 16;
-        kv_opts.max_block_cache_size = capacity as i64;
-        kv_opts.remote_compactor_addr = conf.dfs.remote_compactor_addr.clone();
-        let cf_opt = &conf.rocksdb.writecf;
-        kv_opts.table_builder_options.block_size = cf_opt.block_size.0 as usize;
-        kv_opts.table_builder_options.max_table_size = cf_opt.target_file_size_base.0 as usize;
-        kv_opts.table_builder_options.compression_lvl =
-            conf.dfs.zstd_compression_level.parse().unwrap_or_else(|_| {
-                fatal!(
-                    "invalid zstd compression level: {}",
-                    conf.dfs.zstd_compression_level
-                )
-            });
-        kv_opts.allow_fallback_local = conf.dfs.allow_fallback_local;
+        let kv_opts = Self::init_kv_engine_options(conf);
         let opts = Arc::new(kv_opts);
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
         let meta_iter = recoverer.clone();
@@ -958,8 +951,9 @@ impl TiKVServer {
     }
 }
 
-struct PdIDAllocator {
-    pd: Arc<dyn pd_client::PdClient>,
+// `PdIDAllocator` is public as it's also used for cluster restore.
+pub struct PdIDAllocator {
+    pub pd: Arc<dyn pd_client::PdClient>,
 }
 
 const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
