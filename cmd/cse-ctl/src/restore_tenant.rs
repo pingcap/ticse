@@ -29,7 +29,7 @@ use protobuf::Message;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::StoreMsg;
-use slog_global::{debug, error, info, warn};
+use slog_global::{error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TiKvConfig, storage::mvcc::Key};
 use tikv_util::{box_err, mpsc, time::Instant};
@@ -120,7 +120,7 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) -> RestoreResu
 struct BackupShard {
     pub region_id: u64,
     pub store_id: u64,
-    pub _peer_id: u64,
+    pub peer_id: u64,
     pub need_flush_mem_table: bool,
     pub meta: pb::ChangeSet,
 }
@@ -321,7 +321,7 @@ impl BackupCluster {
                 let shard = BackupShard {
                     region_id,
                     store_id,
-                    _peer_id: peer_id,
+                    peer_id,
                     need_flush_mem_table,
                     meta,
                 };
@@ -442,15 +442,14 @@ impl BackupCluster {
         for store_id in self.get_all_stores_id() {
             let shards_id = self.get_shards_need_flush_mem_table(store_id);
             // TODO: run in parallel.
-            self.flush_store_mem_table(store_id, &shards_id)?;
-            flush_cnt += 1;
+            flush_cnt += self.flush_store_mem_table(store_id, &shards_id)?;
         }
 
         for store_id in self.get_all_stores_id() {
             self.check_mem_table_flushed(store_id, Duration::from_secs(30))?;
         }
 
-        Ok(())
+        Ok(flush_cnt)
     }
 
     fn flush_store_mem_table(&self, store_id: u64, shards_id: &Vec<u64>) -> RestoreResult<usize> {
@@ -464,7 +463,7 @@ impl BackupCluster {
             flush_cnt += 1;
         }
 
-        Ok(())
+        Ok(flush_cnt)
     }
 
     fn check_mem_table_flushed(&self, store_id: u64, timeout: Duration) -> RestoreResult<()> {
@@ -614,7 +613,7 @@ impl BackupCluster {
 
     fn trim_over_bound(&mut self, shard_id: u64) -> RestoreResult<()> {
         let shard = self.get_shard(shard_id).unwrap();
-        let kvengine = &self.stores.get(&shard.store_id).unwrap().kv;
+        let kvengine = &self.kv_engines.get(&shard.store_id).unwrap();
 
         let mut res_cs = kvengine.trim_snapshot_over_bound(&shard.meta)?;
         if res_cs.has_trim_over_bound() {
@@ -664,6 +663,7 @@ impl BackupCluster {
             region_id,
             store_id: first_shard.store_id,
             peer_id: first_shard.peer_id,
+            need_flush_mem_table: false,
             meta: first_shard.meta.clone(),
         };
         let new_snap = new_shard.meta.mut_snapshot();
