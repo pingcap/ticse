@@ -1464,6 +1464,7 @@ dependencies = [
  "clap 3.2.22",
  "cloud_server",
  "etcd-client 0.10.2",
+ "file_system",
  "futures 0.3.15",
  "grpcio",
  "http",

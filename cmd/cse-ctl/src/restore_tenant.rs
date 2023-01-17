@@ -9,13 +9,14 @@ use std::{
 };
 
 use cloud_server::TiKVServer;
+use file_system::{IORateLimitMode, IORateLimiter};
 use itertools::Itertools;
 use kvengine::{dfs::S3FS, IDVer, ShardStats, ShardTag};
 use kvenginepb as pb;
 use pd_client::PdClient;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
-use rfstore::store::{Engines, StoreMsg, StoreMsg::GenerateEngineChangeSet};
+use rfstore::store::StoreMsg;
 use slog_global::{debug, error};
 use tempdir::TempDir;
 use tikv::config::TiKvConfig;
@@ -105,7 +106,8 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
 struct BackupShard {
     pub region_id: u64,
     pub store_id: u64,
-    pub peer_id: u64,
+    pub _peer_id: u64,
+    pub need_flush_mem_table: bool,
     pub meta: pb::ChangeSet,
 }
 
@@ -121,6 +123,13 @@ impl BackupShard {
     pub fn end(&self) -> &[u8] {
         self.meta.get_snapshot().get_end()
     }
+
+    pub fn is_newer(&self, rhs: &Self) -> bool {
+        self.ver() > rhs.ver()
+            || (self.ver() == rhs.ver()
+                && self.meta.get_snapshot().get_data_sequence()
+                    > rhs.meta.get_snapshot().get_data_sequence())
+    }
 }
 
 struct BackupCluster {
@@ -130,8 +139,11 @@ struct BackupCluster {
     keyspace_id: u32,
     keyspace_prefix: Vec<u8>,
 
-    // store_id -> store.
-    stores: HashMap<u64, Engines>,
+    // store_id -> rf_engine.
+    raft_engines: HashMap<u64, RfEngine>,
+    // store_id -> kv_engine
+    kv_engines: HashMap<u64, kvengine::Engine>,
+
     // region_id -> shard.
     shards: HashMap<u64, BackupShard>,
     // store_id -> Vec<shard_id>.
@@ -156,47 +168,102 @@ impl BackupCluster {
             keyspace_id,
             keyspace_prefix,
             shards: Default::default(),
-            stores: Default::default(),
+            raft_engines: Default::default(),
+            kv_engines: Default::default(),
             store_shards: Default::default(),
             sorted_shards: Default::default(),
         };
+
+        let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
+
         for store in &cluster_meta.stores {
-            cluster.setup_store(store.get_store_id(), cluster_meta);
+            let store_id = store.get_store_id();
+            let store_config = cluster.generate_store_config(store_id);
+            store_configs.insert(store_id, store_config);
+
+            cluster.setup_raft_engine(
+                store_id,
+                cluster_meta,
+                store_configs.get(&store_id).unwrap(),
+            )?;
         }
         cluster.load_shards()?;
+
+        let stores_id: Vec<_> = cluster.get_all_stores_id().collect();
+        for store_id in stores_id {
+            cluster.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
+        }
         Ok(cluster)
     }
 
-    fn setup_store(&mut self, store_id: u64, cluster_backup: &ClusterBackupMeta) {
-        let store_path = self.path.join(store_id.to_string());
-        let raft_db_path = store_path.join("raft");
+    fn setup_raft_engine(
+        &mut self,
+        store_id: u64,
+        cluster_backup: &ClusterBackupMeta,
+        conf: &TiKvConfig,
+    ) -> RestoreResult<()> {
         rfengine::restore(
             self.dfs.clone(),
             cluster_backup,
             store_id,
-            raft_db_path.as_path(),
+            Path::new(&conf.raft_store.raftdb_path),
+            false, // load_raft_log = false, as we don't need peer replication.
         );
 
-        let config = self.new_config(store_path.as_path(), raft_db_path.as_path());
-        let store = TiKVServer::setup_raw_engines(config, self.pd_client.clone(), self.dfs.clone());
+        let rf_engine = TiKVServer::init_raft_engine(conf)?;
+        self.raft_engines.insert(store_id, rf_engine);
+        Ok(())
+    }
 
-        let (_, store_receiver) = store.meta_change_channel.lock().unwrap().take().unwrap();
-        let meta_applier = MetaApplier::new(store.kv.clone(), store_receiver);
+    fn setup_kv_engine(&mut self, store_id: u64, conf: &TiKvConfig) -> RestoreResult<()> {
+        let rf_engine = self.raft_engines.get(&store_id).unwrap();
+        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+        let meta_iter = MetaIterator::new(store_id, self);
+        let io_rate_limiter = Arc::new(IORateLimiter::new(IORateLimitMode::WriteOnly, true, true));
+        io_rate_limiter.set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+
+        let (kv_engine, _, receiver) = TiKVServer::init_kv_engine(
+            self.pd_client.clone(),
+            conf,
+            self.dfs.clone(),
+            io_rate_limiter,
+            meta_iter,
+            recoverer,
+        )?;
+
+        let meta_applier = MetaApplier::new(kv_engine.clone(), receiver);
         thread::spawn(move || {
             meta_applier.run();
         });
 
-        self.stores.insert(store_id, store);
+        self.kv_engines.insert(store_id, kv_engine);
+        Ok(())
     }
 
-    fn new_config(&self, base_dir: &Path, raft_db_path: &Path) -> TiKvConfig {
+    pub(crate) fn get_shards_need_flush_mem_table(&self, store_id: u64) -> Vec<u64> {
+        self.store_shards
+            .get(&store_id)
+            .map_or(vec![], |shards_id| {
+                shards_id
+                    .iter()
+                    .filter(|shard_id| self.get_shard(**shard_id).unwrap().need_flush_mem_table)
+                    .copied()
+                    .collect()
+            })
+    }
+
+    fn generate_store_config(&self, store_id: u64) -> TiKvConfig {
+        let store_path = self.path.join(store_id.to_string());
+        let rf_engine_path = store_path.join("raft");
+
         let mut config = TiKvConfig::default();
-        config.storage.data_dir = base_dir.to_str().unwrap().to_string();
-        config.raft_store.raftdb_path = raft_db_path.to_str().unwrap().to_string();
+        config.storage.data_dir = store_path.to_str().unwrap().to_string();
+        config.raft_store.raftdb_path = rf_engine_path.to_str().unwrap().to_string();
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
         config.rocksdb.max_background_jobs = 2;
         config.rocksdb.max_sub_compactions = 1;
-        config
+
+        TiKVServer::init_config(config).get_current()
     }
 
     fn collect_prefix_shards(store_id: u64, rf: &RfEngine, prefix: &[u8]) -> Vec<BackupShard> {
@@ -208,12 +275,18 @@ impl BackupCluster {
             }
             let meta = load_engine_meta(rf, peer_id);
             assert_eq!(region_id, meta.shard_id);
+
             let snap = meta.get_snapshot();
+            let need_flush_mem_table = rf.get_last_index(peer_id).map_or(false, |last_idx| {
+                assert!(last_idx >= snap.get_data_sequence());
+                last_idx > snap.get_data_sequence()
+            });
             if snap.get_start().starts_with(prefix) {
                 let shard = BackupShard {
                     region_id,
                     store_id,
-                    peer_id,
+                    _peer_id: peer_id,
+                    need_flush_mem_table,
                     meta,
                 };
                 prefix_shards.push(shard);
@@ -223,13 +296,13 @@ impl BackupCluster {
     }
 
     fn load_shards(&mut self) -> RestoreResult<()> {
-        for (store_id, store) in &self.stores {
-            let shards = Self::collect_prefix_shards(*store_id, &store.raft, &self.keyspace_prefix);
+        for (store_id, rf_engine) in &self.raft_engines {
+            let shards = Self::collect_prefix_shards(*store_id, rf_engine, &self.keyspace_prefix);
             for mut shard in shards {
                 self.shards
                     .entry(shard.region_id)
                     .and_modify(|old| {
-                        if old.ver() < shard.ver() {
+                        if shard.is_newer(old) {
                             std::mem::swap(old, &mut shard);
                         }
                     })
@@ -304,54 +377,51 @@ impl BackupCluster {
         &self.shards
     }
 
+    #[inline]
+    fn get_all_stores_id(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.store_shards.keys().copied()
+    }
+
     // Return number of flushed shards.
     pub fn flush_mem_table(&self) -> RestoreResult<usize> {
         let mut flush_cnt = 0_usize;
-        for (store_id, shards_id) in &self.store_shards {
+        for store_id in self.get_all_stores_id() {
+            let shards_id = self.get_shards_need_flush_mem_table(store_id);
             // TODO: run in parallel.
-            self.flush_store_mem_table(*store_id, shards_id)?;
-            flush_cnt += 1;
+            flush_cnt += self.flush_store_mem_table(store_id, &shards_id)?;
         }
 
-        for (store_id, regions) in &self.store_shards {
-            self.wait_for_mem_table_flush(*store_id, regions, Duration::from_secs(30))?;
+        for store_id in self.get_all_stores_id() {
+            self.check_mem_table_flushed(store_id, Duration::from_secs(30))?;
         }
 
         Ok(flush_cnt)
     }
 
     fn flush_store_mem_table(&self, store_id: u64, shards_id: &Vec<u64>) -> RestoreResult<usize> {
-        let store = self.stores.get(&store_id).unwrap();
+        let kv_engine = self.kv_engines.get(&store_id).unwrap();
         let mut flush_cnt = 0_usize;
         for shard_id in shards_id {
             let shard = self.get_shard(*shard_id).unwrap();
-            let exec_log_idx = store.raft.get_last_index(shard.peer_id);
-            // shard without raft log applied should not have mem-table ?
-            if exec_log_idx.is_some() {
-                let engine_shard = store.kv.get_shard(*shard_id).unwrap();
-                store.kv.flush_mem_table_for_restore(&engine_shard);
-                flush_cnt += 1;
-            }
+            assert!(shard.need_flush_mem_table);
+            let engine_shard = kv_engine.get_shard(*shard_id).unwrap();
+            kv_engine.flush_mem_table_for_restore(&engine_shard);
+            flush_cnt += 1;
         }
 
         Ok(flush_cnt)
     }
 
-    fn wait_for_mem_table_flush(
-        &self,
-        store_id: u64,
-        regions: &[u64],
-        timeout: Duration,
-    ) -> RestoreResult<()> {
+    fn check_mem_table_flushed(&self, store_id: u64, timeout: Duration) -> RestoreResult<()> {
         let is_flushed =
             |stats: &ShardStats| stats.mem_table_size == 0 && stats.mem_table_count == 1;
 
-        let store = self.stores.get(&store_id).unwrap();
+        let kv_engine = self.kv_engines.get(&store_id).unwrap();
         let begin = Instant::now_coarse();
         while begin.saturating_elapsed() < timeout {
-            let done = regions
-                .iter()
-                .map(|region_id| store.kv.get_shard_stat(*region_id))
+            let done = kv_engine
+                .get_all_shard_stats()
+                .into_iter()
                 .all(|stats| is_flushed(&stats));
             if done {
                 return Ok(());
@@ -359,9 +429,9 @@ impl BackupCluster {
             std::thread::sleep(Duration::from_millis(500));
         }
 
-        let stats: Vec<_> = regions
-            .iter()
-            .map(|region_id| store.kv.get_shard_stat(*region_id))
+        let stats: Vec<_> = kv_engine
+            .get_all_shard_stats()
+            .into_iter()
             .filter(|stats| !is_flushed(stats))
             .collect();
         error!("wait_for_mem_table_flush timeout, stats: {:?}", stats);
@@ -389,7 +459,7 @@ impl MetaApplier {
                 }
             };
             match msg {
-                GenerateEngineChangeSet(mut cs) => {
+                StoreMsg::GenerateEngineChangeSet(mut cs) => {
                     let tag =
                         ShardTag::new(self.engine.get_engine_id(), IDVer::from_change_set(&cs));
                     let shard = self.engine.get_shard(cs.shard_id).unwrap();
@@ -412,5 +482,33 @@ impl MetaApplier {
                 }
             }
         }
+    }
+}
+
+struct MetaIterator<'a> {
+    store_id: u64,
+    cluster: &'a BackupCluster,
+}
+
+impl<'a> MetaIterator<'a> {
+    pub fn new(store_id: u64, cluster: &'a BackupCluster) -> Self {
+        Self { store_id, cluster }
+    }
+}
+
+impl<'a> kvengine::MetaIterator for MetaIterator<'a> {
+    fn iterate<F>(&self, mut f: F) -> kvengine::Result<()>
+    where
+        F: FnMut(kvenginepb::ChangeSet),
+    {
+        for shard_id in self.cluster.get_shards_need_flush_mem_table(self.store_id) {
+            let shard = self.cluster.get_shard(shard_id).unwrap();
+            f(shard.meta.to_owned());
+        }
+        Ok(())
+    }
+
+    fn engine_id(&self) -> u64 {
+        self.store_id
     }
 }
