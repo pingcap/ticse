@@ -102,7 +102,7 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     let flush_cnt = cluster.flush_mem_table()?;
     println!("Flush mem-table for {flush_cnt} shards");
 
-    // get backup shards ready.
+    // get backup shards ready
     let target_regions = runtime.block_on(get_target_regions(
         &pd_client,
         &keyspace_start,
