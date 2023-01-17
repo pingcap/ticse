@@ -6,6 +6,7 @@ use bstr::ByteSlice;
 use bytes::Bytes;
 use http::{Request, Uri};
 use hyper::Body;
+use slog_global::debug;
 use tikv_util::box_err;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
@@ -70,7 +71,11 @@ impl PdControl {
     pub async fn get_keyspace_by_name(&self, keyspace_name: &str) -> Result<KeyspaceMeta> {
         let query = format!("{PD_KEYSPACE_PATH}/{}", keyspace_name);
         match self.request_pd_restful(query, None).await {
-            Ok(resp) => Ok(serde_json::from_slice(&resp)?),
+            Ok(resp) => {
+                let keyspace = serde_json::from_slice(&resp)?;
+                debug!("get_keyspace: {:?}", keyspace);
+                Ok(keyspace)
+            }
             Err(err) => Err(box_err!("get_keyspace_by_name error: {:?}", err)),
         }
     }

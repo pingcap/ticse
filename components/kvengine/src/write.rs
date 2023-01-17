@@ -198,7 +198,7 @@ impl Engine {
 
     pub fn flush_mem_table_for_restore(&self, shard: &Shard) {
         let ver = shard.load_mem_table_version();
-        info!("{} flush_mem_table_for_restore, ver: {}", shard.tag(), ver);
+        debug!("{} flush_mem_table_for_restore, ver: {}", shard.tag(), ver);
 
         self.switch_mem_table(shard, ver);
         self.set_shard_active(shard.id, true);

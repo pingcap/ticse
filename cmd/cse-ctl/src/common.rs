@@ -2,13 +2,14 @@
 use std::{error::Error, result::Result, sync::Arc};
 
 use bytes::Bytes;
-use etcd_client::ConnectOptions;
+use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::Request;
 use hyper::Body;
-use kvproto::metapb::Store;
+use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use security::{SecurityConfig, SecurityManager};
+use tikv_util::codec::bytes::decode_bytes;
 
 pub(crate) fn create_pd_client(
     security_conf: &SecurityConfig,
@@ -62,10 +63,67 @@ pub(crate) async fn send_request_to_store(
 pub(crate) fn generate_etcd_connect_opt(
     security: &SecurityConfig,
 ) -> Result<ConnectOptions, Box<dyn Error>> {
-    let option = ConnectOptions::new();
+    let mut option = ConnectOptions::new();
     if !security.ca_path.is_empty() {
-        // TODO: add tls support, the etcd-client tls has issue
-        // See: https://github.com/etcdv3/etcd-client/issues/49
+        let (ca, cert, key) = security.load_certs()?;
+        option = option.with_openssl_tls(
+            OpenSslClientConfig::default()
+                .ca_cert_pem(&ca)
+                .client_cert_pem_and_key(&cert, &key),
+        );
     }
     Ok(option)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RawRegion {
+    pub id: u64,
+    pub raw_start: Vec<u8>,
+    pub raw_end: Vec<u8>,
+    pub epoch: metapb::RegionEpoch,
+    pub peers: Vec<metapb::Peer>,
+}
+
+impl RawRegion {
+    pub fn get_start_key(&self) -> &[u8] {
+        self.raw_start.as_slice()
+    }
+
+    pub fn get_end_key(&self) -> &[u8] {
+        self.raw_end.as_slice()
+    }
+
+    #[cfg(test)]
+    pub fn take_start_key(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.raw_start)
+    }
+
+    #[cfg(test)]
+    pub fn take_end_key(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.raw_end)
+    }
+}
+
+impl From<metapb::Region> for RawRegion {
+    fn from(mut region: metapb::Region) -> Self {
+        let raw_start = if region.start_key.is_empty() {
+            vec![]
+        } else {
+            let mut slice = region.start_key.as_slice();
+            decode_bytes(&mut slice, false).unwrap()
+        };
+        let raw_end = if region.end_key.is_empty() {
+            vec![255; 8]
+        } else {
+            let mut slice = region.end_key.as_slice();
+            decode_bytes(&mut slice, false).unwrap()
+        };
+        RawRegion {
+            id: region.id,
+            raw_start,
+            raw_end,
+            epoch: region.take_region_epoch(),
+            peers: region.take_peers().into_vec(),
+        }
+    }
 }
