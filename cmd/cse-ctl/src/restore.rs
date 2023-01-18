@@ -111,7 +111,6 @@ fn execute_restore_tikv(args: RestoreTiKVArgs) {
             &cluster_backup,
             args.store_id,
             &PathBuf::from(&args.path),
-            true, /* load_raft_log */
         );
     }
 }

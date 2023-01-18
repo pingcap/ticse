@@ -214,7 +214,6 @@ impl BackupCluster {
             cluster_backup,
             store_id,
             Path::new(&conf.raft_store.raftdb_path),
-            false, // load_raft_log = false, as we don't need peer replication.
         );
 
         let rf_engine = TiKVServer::init_raft_engine(conf)?;
