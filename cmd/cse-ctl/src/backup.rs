@@ -103,7 +103,7 @@ fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
     }
 }
 
-pub(crate) fn execute_backup(args: BackupArgs) {
+pub fn execute_backup(args: BackupArgs) {
     let config: BackupConfig = get_backup_config_from_args(&args);
     if args.incremental {
         execute_incremental_backup(config, args.name, Duration::from_secs(args.interval))
