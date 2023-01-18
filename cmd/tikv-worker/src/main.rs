@@ -369,6 +369,7 @@ async fn register_compactor_to_store(store: Store, remote_url: String) -> bool {
 
 #[macro_use]
 extern crate serde_derive;
+extern crate core;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]

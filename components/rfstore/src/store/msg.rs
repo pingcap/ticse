@@ -12,7 +12,6 @@ use kvproto::{
 };
 use pd_client::{BucketMeta, BucketStat};
 use raft_proto::eraftpb;
-use kvengine::ChangeSet;
 use raftstore::store::util::KeysInfoFormatter;
 use tikv_util::time::Instant;
 
@@ -348,9 +347,9 @@ pub enum CasualMessage {
         callback: Callback,
     },
     IngestFiles {
-        cs: ChangeSet,
+        cs: kvenginepb::ChangeSet,
         callback: Callback,
-    }
+    },
 }
 
 impl fmt::Debug for CasualMessage {
@@ -374,6 +373,9 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::TruncateTs { ts, shard_ver, .. } => {
                 write!(fmt, "truncate ts {:?}, shard ver {:?}", ts, shard_ver)
+            }
+            CasualMessage::IngestFiles { cs, .. } => {
+                write!(fmt, "ingest files {:?}", cs)
             }
         }
     }

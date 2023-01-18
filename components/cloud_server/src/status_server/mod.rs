@@ -454,12 +454,9 @@ impl StatusServer {
         Ok(cs)
     }
 
-    async fn ingest_files(
-        req: Request<Body>,
-        router: RaftRouter,
-    ) -> hyper::Result<Response<Body>> {
+    async fn ingest_files(req: Request<Body>, router: RaftRouter) -> hyper::Result<Response<Body>> {
         let cs = Self::get_change_set_request(req).await?;
-        let shard_id = req.cs.get_shard_id();
+        let shard_id = cs.get_shard_id();
         info!("[{}] receive restore_shard request: {:?}", shard_id, cs);
 
         let (cb, fut) = paired_future_callback();
@@ -467,35 +464,26 @@ impl StatusServer {
             cb(res);
         }));
         router.send_casual_msg(
-            req.cs.get_shard_id(),
-            CasualMessage::IngestFiles {
-                cs,
-                callback,
-            },
+            cs.get_shard_id(),
+            CasualMessage::IngestFiles { cs, callback },
         );
 
         let res = fut.await.unwrap();
         if res.response.get_header().has_error() {
             error!(
-                "{} restore_shard error: {:?}",
+                "{} ingest_files error: {:?}",
                 shard_id,
                 res.response.get_header().get_error()
             );
-            Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                res.response
-                    .get_header()
-                    .get_error()
-                    .get_message()
-                    .to_string(),
-            ))
+            let err_data = res
+                .response
+                .get_header()
+                .get_error()
+                .write_to_bytes()
+                .unwrap();
+            Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_data))
         } else {
-            let resp = RestoreShardResponse::default();
-            let json = serde_json::to_string_pretty(&resp).unwrap();
-            Ok(Response::builder()
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json))
-                .unwrap())
+            Ok(make_response(StatusCode::OK, ""))
         }
     }
 

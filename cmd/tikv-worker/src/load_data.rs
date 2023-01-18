@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom, Write},
@@ -15,8 +15,8 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{future::ok, TryStreamExt};
-use http::{header, Method, Response, StatusCode};
-use hyper::Body;
+use http::{header, Method, Request, Response, StatusCode, Uri};
+use hyper::{client::HttpConnector, Body};
 use kvengine::{
     dfs,
     dfs::Options,
@@ -26,8 +26,11 @@ use kvengine::{
     },
     UserMeta,
 };
+use kvproto::metapb;
 use pd_client::PdClient;
+use protobuf::Message;
 use tikv_util::{
+    codec::bytes::encode_bytes,
     error, info,
     mpsc::{Receiver, Sender},
     time::Instant,
@@ -36,7 +39,9 @@ use tikv_util::{
 
 pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
 
-const SST_FILE_SIZE: usize = 32 * 1024 * 1024;
+const SST_FILE_SIZE: usize = 16 * 1024 * 1024;
+const REGION_SIZE: usize = 256 * 1024 * 1024;
+const REGION_KEYS: usize = 12_800_000;
 const BLOCK_SIZE: usize = 64 * 1024;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const FLUSH_FILE_CONCURRENCY: usize = 8;
@@ -73,7 +78,7 @@ pub(crate) async fn handle_load_data(
                     .body(json.into())
                     .unwrap())
             } else {
-                Ok(make_response(StatusCode::NOT_FOUND, "task id npt found"))
+                Ok(make_response(StatusCode::NOT_FOUND, ""))
             }
         }
         &Method::POST => {
@@ -85,9 +90,16 @@ pub(crate) async fn handle_load_data(
                         .get("compression")
                         .map(|x| x.to_string())
                         .unwrap_or_default();
-                    let chunk_id = get_u64_param(&query_pairs, "chunk_id").unwrap_or_default();
-                    manager.build(start_ts, &compression, chunk_id);
-                    Ok(make_response(StatusCode::OK, ""))
+                    let body = get_body(req).await?;
+                    match serde_json::from_slice(&body) {
+                        Ok(chunk_ids) => {
+                            manager.build(start_ts, &compression, chunk_ids);
+                            Ok(make_response(StatusCode::OK, ""))
+                        }
+                        Err(err) => {
+                            Ok(make_response(StatusCode::BAD_REQUEST, format!("{:?}", err)))
+                        }
+                    }
                 }
             } else {
                 if manager.has_task(start_ts) {
@@ -98,6 +110,7 @@ pub(crate) async fn handle_load_data(
                         start_ts,
                         commit_ts,
                     };
+                    // step 1: on start, client call init task
                     manager.init_task(task_ctx);
                     Ok(make_response(StatusCode::OK, ""))
                 }
@@ -113,14 +126,15 @@ pub(crate) async fn handle_load_data(
             }
             let body = get_body(req).await?;
             manager.put_chunk(start_ts, chunk_id, body.into());
-            Ok(make_response(StatusCode::OK, "chunk added"))
+            Ok(make_response(StatusCode::OK, ""))
         }
         &Method::DELETE => {
             if !manager.has_task(start_ts) {
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             } else {
+                // step 4: on finish, client call DELETE task
                 manager.delete(start_ts);
-                Ok(make_response(StatusCode::OK, "task deleted"))
+                Ok(make_response(StatusCode::OK, ""))
             }
         }
         _ => Ok(make_response(StatusCode::BAD_REQUEST, "invalid method")),
@@ -233,9 +247,12 @@ impl KvPairsReader {
 #[serde(rename_all = "kebab-case")]
 pub struct SstMeta {
     pub id: u64,
-    pub smallest: String,
-    pub biggest: String,
+    pub smallest: Vec<u8>,
+    pub biggest: Vec<u8>,
     pub size: usize,
+    pub keys: usize,
+    pub encoded_smallest: Vec<u8>,
+    pub encoded_biggest: Vec<u8>,
 }
 
 pub(crate) struct LoadTaskWorker {
@@ -245,17 +262,25 @@ pub(crate) struct LoadTaskWorker {
     in_mem_size: usize,
     file_idx: usize,
     readers: Vec<KvPairsReader>,
+    reader_errs: Vec<Error>,
     scheduler: LoadTaskScheduler,
     receiver: Receiver<LoadTaskMsg>,
     handled_chunks: HashSet<u64>,
     cached_file_ids: Vec<u64>,
-    file_tx: Sender<KvPairsReader>,
-    file_rx: Receiver<KvPairsReader>,
+    file_tx: Sender<Result<KvPairsReader>>,
+    file_rx: Receiver<Result<KvPairsReader>>,
+    http_client: hyper::Client<HttpConnector>,
 }
 
 pub(crate) enum LoadTaskMsg {
-    AddChunk { chunk_id: u64, chunk_data: Bytes },
-    Build { chunk_id: u64, compression_type: u8 },
+    AddChunk {
+        chunk_id: u64,
+        chunk_data: Bytes,
+    },
+    Build {
+        chunk_ids: Vec<u64>,
+        compression_type: u8,
+    },
 }
 
 #[derive(Clone)]
@@ -266,6 +291,7 @@ pub(crate) struct LoadTaskScheduler {
 
 impl LoadTaskScheduler {
     pub(crate) fn cancel(&self) {
+        warn!("canceled");
         let mut states = self.states.lock().unwrap();
         states.canceled = true;
     }
@@ -275,9 +301,19 @@ impl LoadTaskScheduler {
         states.canceled
     }
 
-    pub(crate) fn add_file_count(&self) {
+    pub(crate) fn add_created_files_count(&self) {
         let mut states = self.states.lock().unwrap();
         states.created_files += 1;
+    }
+
+    pub(crate) fn add_ingested_regions(&self) {
+        let mut states = self.states.lock().unwrap();
+        states.ingested_regions += 1;
+    }
+
+    pub(crate) fn set_finished(&self) {
+        let mut states = self.states.lock().unwrap();
+        states.finished = true;
     }
 }
 
@@ -301,8 +337,10 @@ pub(crate) struct TaskContext {
 #[serde(rename_all = "kebab-case")]
 pub struct LoadTaskStates {
     pub canceled: bool,
+    pub finished: bool,
+    pub error: String,
     pub created_files: usize,
-    pub files: Vec<SstMeta>,
+    pub ingested_regions: usize,
 }
 
 impl LoadTaskWorker {
@@ -320,12 +358,14 @@ impl LoadTaskWorker {
             in_mem_size: 0,
             file_idx: 0,
             readers: vec![],
+            reader_errs: vec![],
             scheduler,
             receiver,
             handled_chunks: Default::default(),
             cached_file_ids: vec![],
             file_tx,
             file_rx,
+            http_client: hyper::Client::new(),
         }
     }
 
@@ -337,26 +377,25 @@ impl LoadTaskWorker {
                     chunk_data,
                 } => {
                     self.handle_add_chunk(chunk_id, chunk_data);
+                    if !self.reader_errs.is_empty() {
+                        self.scheduler.cancel();
+                        let remained = self.file_idx - self.reader_errs.len() - self.readers.len();
+                        for _ in 0..remained {
+                            self.recv_reader();
+                        }
+                    }
                 }
                 LoadTaskMsg::Build {
-                    chunk_id,
+                    chunk_ids,
                     compression_type,
                 } => {
-                    if !self.check_chunks(chunk_id) {
+                    if let Err(err) = self.build(chunk_ids, compression_type) {
+                        error!("build failed {:?}", err);
                         self.scheduler.cancel();
-                    } else {
-                        self.build(compression_type);
                     }
                     return;
                 }
             }
-        }
-    }
-
-    fn finish(&mut self, files: Vec<SstMeta>) {
-        let mut states = self.scheduler.states.lock().unwrap();
-        if !states.canceled {
-            states.files = files;
         }
     }
 
@@ -365,11 +404,15 @@ impl LoadTaskWorker {
     }
 
     pub(crate) fn handle_add_chunk(&mut self, chunk_id: u64, chunk_data: Bytes) {
+        info!("handle add chunk {}, len {}", chunk_id, chunk_data.len());
         if self.handled_chunks.contains(&chunk_id) {
             warn!(
                 "{} skip duplicated chunk {}",
                 self.task_ctx.start_ts, chunk_id
             );
+            return;
+        }
+        if self.scheduler.is_canceled() {
             return;
         }
         self.handled_chunks.insert(chunk_id);
@@ -399,13 +442,24 @@ impl LoadTaskWorker {
             let in_mem_size = self.in_mem_size;
             self.file_idx += 1;
             std::thread::spawn(move || {
-                flush_to_local_file(ctx, kv_pairs, tx, task_ctx, file_idx, in_mem_size);
+                let res = flush_to_local_file(ctx, kv_pairs, task_ctx, file_idx, in_mem_size);
+                tx.send(res).unwrap();
             });
             if self.file_idx + FLUSH_FILE_CONCURRENCY > self.readers.len() {
-                let reader = self.file_rx.recv().unwrap();
-                self.readers.push(reader);
+                self.recv_reader();
             }
             self.in_mem_size = 0;
+        }
+    }
+
+    fn recv_reader(&mut self) {
+        match self.file_rx.recv().unwrap() {
+            Err(err) => {
+                self.reader_errs.push(err);
+            }
+            Ok(reader) => {
+                self.readers.push(reader);
+            }
         }
     }
 
@@ -434,33 +488,34 @@ impl LoadTaskWorker {
         }
     }
 
-    fn check_chunks(&mut self, chunk_id: u64) -> bool {
-        for id in 1..=chunk_id {
+    fn build(&mut self, chunk_ids: Vec<u64>, compression_type: u8) -> Result<()> {
+        for id in chunk_ids {
             if !self.handled_chunks.contains(&id) {
-                error!("{} chunk {} is not handled", self.task_ctx.start_ts, id);
-                return false;
+                return Err(Error::CheckError(format!(
+                    "{} chunk {} is not handled",
+                    self.task_ctx.start_ts, id
+                )));
             }
         }
-        true
-    }
-
-    fn build(&mut self, compression_type: u8) {
+        while self.readers.len() + self.reader_errs.len() < self.file_idx {
+            self.recv_reader();
+        }
+        if !self.reader_errs.is_empty() {
+            return Err(self.reader_errs.pop().unwrap());
+        }
         if !self.kv_pairs.is_empty() {
             let kv_pairs = mem::take(&mut self.kv_pairs);
-            flush_to_local_file(
+            let reader = flush_to_local_file(
                 self.ctx.clone(),
                 kv_pairs,
-                self.file_tx.clone(),
                 self.task_ctx,
                 self.file_idx,
                 self.in_mem_size,
-            );
+            )?;
+            self.readers.push(reader);
             self.file_idx += 1;
         }
-        while self.readers.len() < self.file_idx {
-            let reader = self.file_rx.recv().unwrap();
-            self.readers.push(reader);
-        }
+
         self.readers.sort_by(|a, b| a.file_idx.cmp(&b.file_idx));
         info!("{} start build", self.task_ctx.start_ts);
         let (tx, rx) = tikv_util::mpsc::unbounded();
@@ -472,7 +527,10 @@ impl LoadTaskWorker {
         let mut errs = vec![];
         while merge_iter.valid() {
             let batch = self.read_batch(&mut merge_iter);
-            if self.scheduler.is_canceled() || batch.is_empty() {
+            if self.scheduler.is_canceled() {
+                break;
+            }
+            if batch.is_empty() {
                 break;
             }
             let file_id = self.alloc_file_id();
@@ -480,15 +538,13 @@ impl LoadTaskWorker {
             sent_count += 1;
             if sent_count > CREATE_FILE_CONCURRENCY {
                 recv_count += 1;
-                match rx.recv().unwrap() {
-                    Err(err) => {
-                        error!("{} create file failed {}", self.task_ctx.start_ts, err);
-                        break;
-                    }
-                    Ok(sst_meta) => {
-                        sst_metas.push(sst_meta);
-                        self.scheduler.add_file_count();
-                    }
+                let sst_meta_result = rx.recv().unwrap();
+                if sst_meta_result.is_err() {
+                    errs.push(sst_meta_result.unwrap_err());
+                    break;
+                } else {
+                    sst_metas.push(sst_meta_result.unwrap());
+                    self.scheduler.add_created_files_count();
                 }
             }
         }
@@ -500,23 +556,21 @@ impl LoadTaskWorker {
                 }
                 Ok(sst_meta) => {
                     sst_metas.push(sst_meta);
-                    self.scheduler.add_file_count();
+                    self.scheduler.add_created_files_count();
                 }
             }
         }
         if !errs.is_empty() {
-            self.scheduler.cancel();
-            return;
+            return Err(errs.pop().unwrap());
         }
-        sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
-        self.finish(sst_metas);
+        self.ingest(sst_metas)
     }
 
     fn spawn_build_file(
         &self,
         file_id: u64,
         mut batch: BytesMut,
-        sender: Sender<dfs::Result<SstMeta>>,
+        sender: Sender<Result<SstMeta>>,
         compression_type: u8,
     ) {
         let ctx = self.ctx.clone();
@@ -529,6 +583,7 @@ impl LoadTaskWorker {
                 compression_type,
                 ZSTD_COMPRESSION_LEVEL,
             );
+            let mut entries = 0;
             let mut offset = 0;
             while offset < batch.len() {
                 let key_len = (&batch[offset..]).get_u16_le() as usize;
@@ -540,20 +595,29 @@ impl LoadTaskWorker {
                 let val = &batch[offset..offset + val_len];
                 offset += val_len;
                 builder.add(key, Value::decode(val));
+                entries += 1;
             }
             batch.clear();
             builder.finish(0, &mut batch);
             let data = batch.freeze();
             let sst_meta = SstMeta {
                 id: file_id,
-                smallest: hex::encode(builder.get_smallest()),
-                biggest: hex::encode(builder.get_biggest()),
+                smallest: builder.get_smallest().to_vec(),
+                biggest: builder.get_biggest().to_vec(),
                 size: data.len(),
+                keys: entries,
+                encoded_smallest: encode_bytes(builder.get_smallest()),
+                encoded_biggest: encode_bytes(builder.get_biggest()),
             };
             info!("{} finish build sst file {:?}", start_ts, sst_meta);
             let opts = Options::new(0, 0);
-            let res = ctx.dfs.create(file_id, data, opts).await.map(|_| sst_meta);
-            sender.send(res).unwrap();
+            let res = ctx
+                .dfs
+                .create(file_id, data, opts)
+                .await
+                .map(|_| sst_meta)
+                .map_err(|e| Error::from(e));
+            sender.send(res.into()).unwrap();
         });
     }
 
@@ -575,16 +639,226 @@ impl LoadTaskWorker {
         }
         buf
     }
+
+    fn ingest(&mut self, mut sst_metas: Vec<SstMeta>) -> Result<()> {
+        if sst_metas.is_empty() {
+            return Ok(());
+        }
+        info!("start ingest");
+        sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut sst_metas: VecDeque<SstMeta> = sst_metas.into();
+        let mut split_keys = vec![];
+        let mut size = 0;
+        let mut keys = 0;
+        for meta in &sst_metas {
+            if size > REGION_SIZE || keys > REGION_KEYS {
+                split_keys.push(meta.smallest.clone());
+                size = 0;
+                keys = 0;
+            }
+            size += meta.size;
+            keys += meta.keys;
+        }
+        // TODO: limit the number of split keys.
+        self.ctx
+            .runtime
+            .block_on(self.ctx.pd.split_regions(split_keys))?;
+        let first_key = sst_metas.front().unwrap().encoded_smallest.clone();
+        let mut last_key = encode_bytes(&sst_metas.back().as_ref().unwrap().biggest);
+        last_key.push(0);
+        let regions =
+            self.ctx
+                .runtime
+                .block_on(self.ctx.pd.scan_regions(first_key, last_key, usize::MAX))?;
+        info!("scanned regions {:?}", regions);
+        for mut pd_region in regions {
+            let region = pd_region.get_region();
+            let cs = collect_files(region, &mut sst_metas, self.task_ctx.start_ts);
+            if cs.get_ingest_files().get_table_creates().is_empty() {
+                continue;
+            }
+            if self.scheduler.is_canceled() {
+                return Err(Error::Canceled);
+            }
+            info!("ingest file {:?}", cs);
+            self.ingest_files_to_leader(cs, pd_region.take_region(), pd_region.take_leader())?;
+            self.scheduler.add_ingested_regions();
+        }
+        self.scheduler.set_finished();
+        Ok(())
+    }
+
+    fn ingest_files_to_leader(
+        &self,
+        cs: kvenginepb::ChangeSet,
+        region: metapb::Region,
+        mut leader: metapb::Peer,
+    ) -> Result<()> {
+        loop {
+            let store_id = if leader.store_id > 0 {
+                leader.store_id
+            } else {
+                self.get_leader_store(region.get_id())?
+            };
+            let store = self.ctx.pd.get_store(store_id)?;
+            let uri = Uri::from_str(&format!(
+                "http://{}/ingest_files?cluster_id={}",
+                &store.status_address,
+                self.ctx.pd.get_cluster_id().unwrap()
+            ))
+            .unwrap();
+            let body = cs.write_to_bytes().unwrap();
+            let req = Request::post(uri).body(Body::from(body))?;
+            let resp = self.ctx.runtime.block_on(self.http_client.request(req))?;
+            if !resp.status().is_success() {
+                let body = self
+                    .ctx
+                    .runtime
+                    .block_on(hyper::body::to_bytes(resp.into_body()))?;
+                let mut errpb = kvproto::errorpb::Error::new();
+                errpb.merge_from_bytes(&body).unwrap();
+                if errpb.has_not_leader() {
+                    leader = errpb.mut_not_leader().take_leader();
+                    if leader.store_id == 0 {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    continue;
+                } else {
+                    return Err(Error::IngestFiles(format!("{:?}", errpb)));
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    fn get_leader_store(&self, region_id: u64) -> Result<u64> {
+        let start = Instant::now();
+        let timeout = Duration::from_secs(60);
+        while start.saturating_elapsed() < timeout {
+            let res = self
+                .ctx
+                .runtime
+                .block_on(self.ctx.pd.get_region_leader_by_id(region_id))?;
+            if res.is_none() {
+                return Err(Error::RegionNotFound(region_id));
+            }
+            let (_, leader) = res.unwrap();
+            if leader.store_id > 0 {
+                return Ok(leader.store_id);
+            }
+            warn!("leader not found, retry get region leader by id");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        Err(Error::LeaderNotFound(region_id))
+    }
+}
+
+fn collect_files(
+    region: &metapb::Region,
+    sst_metas: &mut VecDeque<SstMeta>,
+    start_ts: u64,
+) -> kvenginepb::ChangeSet {
+    let mut cs = kvenginepb::ChangeSet::default();
+    cs.set_shard_id(region.get_id());
+    cs.set_shard_ver(region.get_region_epoch().get_version());
+    let ingest_files = cs.mut_ingest_files();
+    let properties = ingest_files.mut_properties();
+    properties.mut_keys().push(kvengine::INGEST_ID_KEY.into());
+    properties
+        .mut_values()
+        .push(start_ts.to_le_bytes().to_vec());
+    let table_creates = ingest_files.mut_table_creates();
+    while let Some(sst_meta) = sst_metas.pop_front() {
+        let file_on_left = sst_meta.encoded_biggest.as_slice() < region.get_start_key();
+        if file_on_left {
+            continue;
+        }
+        let file_on_right = !region.get_end_key().is_empty()
+            && sst_meta.encoded_smallest.as_slice() > region.get_end_key();
+        if file_on_right {
+            sst_metas.push_front(sst_meta);
+            return cs;
+        }
+        let mut table_create = kvenginepb::TableCreate::new();
+        table_create.set_id(sst_meta.id);
+        table_create.set_cf(0);
+        table_create.set_level(3);
+        table_create.set_smallest(sst_meta.smallest.clone());
+        table_create.set_biggest(sst_meta.biggest.clone());
+        table_creates.push(table_create);
+        let file_over_bound = !region.get_end_key().is_empty()
+            && sst_meta.encoded_biggest.as_slice() > region.get_end_key();
+        if file_over_bound {
+            sst_metas.push_front(sst_meta);
+            return cs;
+        }
+    }
+    cs
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("check {0}")]
+    CheckError(String),
+    #[error("canceled")]
+    Canceled,
+    #[error("pd error {0}")]
+    PDError(pd_client::Error),
+    #[error("ingest files {0}")]
+    IngestFiles(String),
+    #[error("dfs error {0}")]
+    DFSError(dfs::Error),
+    #[error("hyper error {0}")]
+    HyperError(hyper::Error),
+    #[error("http error {0}")]
+    HttpError(http::Error),
+    #[error("io error {0}")]
+    IoError(std::io::Error),
+    #[error("region {0} not found")]
+    RegionNotFound(u64),
+    #[error("leader of region {0} not found")]
+    LeaderNotFound(u64),
+}
+
+impl From<dfs::Error> for Error {
+    fn from(e: dfs::Error) -> Self {
+        Error::DFSError(e)
+    }
+}
+
+impl From<pd_client::Error> for Error {
+    fn from(e: pd_client::Error) -> Self {
+        Error::PDError(e)
+    }
+}
+
+impl From<hyper::Error> for Error {
+    fn from(e: hyper::Error) -> Self {
+        Error::HyperError(e)
+    }
+}
+
+impl From<http::Error> for Error {
+    fn from(e: http::Error) -> Self {
+        Error::HttpError(e)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::IoError(e)
+    }
 }
 
 fn flush_to_local_file(
     ctx: LoadDataContext,
     mut kv_pairs: Vec<KvPair>,
-    tx: Sender<KvPairsReader>,
     task_ctx: TaskContext,
     file_idx: usize,
     in_mem_size: usize,
-) {
+) -> Result<KvPairsReader> {
     kv_pairs.sort_by(|a, b| a.key.cmp(&b.key));
     let path = ctx
         .dir
@@ -593,10 +867,7 @@ fn flush_to_local_file(
         .create(true)
         .write(true)
         .read(true)
-        .open(&path)
-        .unwrap_or_else(|e| {
-            panic!("failed to open file {:?} {:?}", path, e);
-        });
+        .open(&path)?;
     let mut buf: Vec<u8> = Vec::with_capacity(in_mem_size);
     for pair in &kv_pairs {
         buf.put_u16_le(pair.key.len() as u16);
@@ -609,16 +880,15 @@ fn flush_to_local_file(
         }
     }
     if buf.len() > 0 {
-        file.write(&buf).unwrap();
+        file.write(&buf)?;
     }
-    let reader = KvPairsReader::new(
+    Ok(KvPairsReader::new(
         file_idx,
         task_ctx.start_ts,
         task_ctx.commit_ts,
         kv_pairs.len(),
         file,
-    );
-    tx.send(reader).unwrap();
+    ))
 }
 
 struct MergeIterator {
@@ -742,7 +1012,7 @@ impl LoadDataManager {
         self.running_tasks.insert(task_ctx.start_ts, scheduler);
     }
 
-    pub(crate) fn build(&self, start_ts: u64, compression: &str, chunk_id: u64) {
+    pub(crate) fn build(&self, start_ts: u64, compression: &str, chunk_ids: Vec<u64>) {
         let compression_type = match compression {
             "lz4" => LZ4_COMPRESSION,
             "zstd" => ZSTD_COMPRESSION,
@@ -752,7 +1022,7 @@ impl LoadDataManager {
         scheduler
             .sender
             .send(LoadTaskMsg::Build {
-                chunk_id,
+                chunk_ids,
                 compression_type,
             })
             .unwrap();
@@ -818,6 +1088,7 @@ mod tests {
         let mut buf = BytesMut::new();
         let mut rng = rand::thread_rng();
         let mut ref_store = HashMap::<Vec<u8>, Vec<u8>>::default();
+        let mut chunk_ids = vec![];
         let mut chunk_id = 0;
         let num_entries = 1000000;
         for i in 1..=num_entries {
@@ -832,11 +1103,12 @@ mod tests {
             buf.extend_from_slice(val.as_bytes());
             if i % 10000 == 0 {
                 chunk_id += 1;
+                chunk_ids.push(chunk_id);
                 manager.put_chunk(start_ts, chunk_id, buf.freeze());
                 buf = BytesMut::new();
             }
         }
-        manager.build(start_ts, "lz4", chunk_id);
+        manager.build(start_ts, "lz4", chunk_ids);
         let start = Instant::now();
         while start.saturating_elapsed() < Duration::from_secs(100) {
             let state = manager.get_task_states(start_ts).unwrap();
