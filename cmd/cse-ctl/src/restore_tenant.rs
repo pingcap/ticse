@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cmp,
     cmp::Ordering,
     collections::{HashMap, HashSet},
     mem,
@@ -19,16 +20,16 @@ use pd_client::PdClient;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::StoreMsg;
-use slog_global::{debug, error};
+use slog_global::{debug, error, warn};
 use tempdir::TempDir;
 use tikv::config::TiKvConfig;
 use tikv_util::{box_err, mpsc, time::Instant};
 
 use crate::{
+    common,
     common::create_pd_client,
     pd_control::{get_keyspace_range, PdControl},
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
-    unsafe_recover::load_engine_meta,
 };
 
 const WORKING_PATH_PREFIX: &str = "tenant-restore";
@@ -279,7 +280,16 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
-            let meta = load_engine_meta(rf, peer_id);
+            let meta = match common::load_rf_engine_meta(rf, peer_id) {
+                Some(meta) => meta,
+                None => {
+                    warn!(
+                        "region {} peer {} has no rf_engine meta",
+                        region_id, peer_id
+                    );
+                    continue;
+                }
+            };
             assert_eq!(region_id, meta.shard_id);
 
             let snap = meta.get_snapshot();
@@ -541,7 +551,7 @@ impl MetaApplier {
                     let tag =
                         ShardTag::new(self.engine.get_engine_id(), IDVer::from_change_set(&cs));
                     let shard = self.engine.get_shard(cs.shard_id).unwrap();
-                    let seq = shard.get_write_sequence();
+                    let seq = cmp::max(shard.get_write_sequence(), shard.get_meta_sequence()) + 1;
                     cs.set_sequence(seq);
                     debug!("{} apply change set: {:?}", tag, cs);
 

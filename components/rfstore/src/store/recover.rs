@@ -144,6 +144,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
         let mut applier = Applier::new_for_recover(self.store_id, region_meta, snap, apply_state);
 
         for e in &entries {
+            info!("rfstore recover entry: {:?}", e);
             if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
                 continue;
             }
