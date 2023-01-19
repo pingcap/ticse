@@ -72,7 +72,7 @@ const VALUE_PTR_OFF: usize = 10;
 #[derive(Debug, Clone, Copy)]
 pub struct ExternalLink {
     /// ID of file where the data is stored.
-    pub file_id: u32,
+    pub fid: u64,
     /// Absolute offset within the file. Apparently SST max size is <= 4GB.
     pub offset: u32,
     /// Original value length.
@@ -81,12 +81,12 @@ pub struct ExternalLink {
 
 impl ExternalLink {
     fn new() -> Self {
-        Self { file_id: 0, offset: 0, len: 0 }
+        Self { fid: 0, offset: 0, len: 0 }
     }
 
     fn read(&mut self, buf: &[u8]) -> u8 {
         //FIXME: Use varint for all the fields.
-        self.file_id = LittleEndian::read_u32(&buf[0..4]);
+        self.fid = LittleEndian::read_u32(&buf[0..4]);
         self.offset = LittleEndian::read_u32(&buf[4..8]);
         self.len = LittleEndian::read_u32(&buf[8..12]);
 
@@ -97,7 +97,7 @@ impl ExternalLink {
     /// Return the number of bytes written.
     fn write(&self, buf: &mut [u8]) -> u8 {
         //FIXME: Use varint for all the fields.
-        LittleEndian::write_u32(buf, self.file_id);
+        LittleEndian::write_u32(buf, self.fid);
         LittleEndian::write_u32(&mut buf[4..8], self.offset);
         LittleEndian::write_u32(&mut buf[8..12], self.len);
 
