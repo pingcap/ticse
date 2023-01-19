@@ -545,6 +545,14 @@ impl BackupCluster {
         let mut shards = self.meta_applier.as_ref().unwrap().take_shards().unwrap();
         self.shards = mem::take(&mut shards);
 
+        // TODO: remove after integration tests are added.
+        for &shard_id in self.shards_need_flush.values().flatten() {
+            debug!(
+                "after flush_mem_table: {:?}",
+                self.get_shard(shard_id).unwrap()
+            );
+        }
+
         Ok(flush_cnt)
     }
 
