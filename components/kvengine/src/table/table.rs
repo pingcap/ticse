@@ -286,7 +286,7 @@ impl Value {
 
     #[inline(always)]
     pub fn get_value(&self) -> &[u8] {
-        assert!(!self.is_external_link());
+        assert!(!self.is_external_link() || self.is_external_data_loaded());
         unsafe {
             slice::from_raw_parts::<u8>(
                 self.ptr.add(self.user_meta_len as usize),
@@ -300,7 +300,7 @@ impl Value {
     }
 
     pub fn get_external_link(&self) -> ExternalLink {
-        assert!(self.is_external_link());
+        assert!(self.is_external_link() && !self.is_external_data_loaded());
         let mut external_link = ExternalLink::new();
 
         let buf = unsafe {
