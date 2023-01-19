@@ -157,7 +157,7 @@ fn load_region_state(rf: &RfEngine, peer_id: u64, key: &[u8]) -> RegionLocalStat
     region_local_state
 }
 
-fn load_engine_meta(rf: &RfEngine, peer_id: u64) -> kvenginepb::ChangeSet {
+pub(crate) fn load_engine_meta(rf: &RfEngine, peer_id: u64) -> kvenginepb::ChangeSet {
     let engine_meta_val = rf
         .get_state(peer_id, KV_ENGINE_META_KEY)
         .expect("engine meta not found");

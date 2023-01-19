@@ -2,6 +2,7 @@
 
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -15,7 +16,8 @@ use slog_global::info;
 
 use crate::{
     common::generate_etcd_connect_opt,
-    restore::Commands::{Tikv, PD},
+    restore::Commands::{Keyspace, Tikv, PD},
+    restore_tenant::execute_restore_keyspace,
 };
 
 const PD_ROOT_PATH: &str = "/pd";
@@ -34,6 +36,8 @@ enum Commands {
     Tikv(RestoreTiKVArgs),
     /// Restore PD meta data.
     PD(RestorePDArgs),
+    /// Restore Keyspace data.
+    Keyspace(RestoreKeyspaceArgs),
 }
 
 #[derive(Args)]
@@ -74,10 +78,27 @@ struct RestorePDArgs {
     pub key: PathBuf,
 }
 
+#[derive(Args)]
+pub(crate) struct RestoreKeyspaceArgs {
+    /// The path of the config file.
+    #[clap(long)]
+    pub config: PathBuf,
+    /// The name of the backup file.
+    #[clap(long)]
+    pub name: String,
+    /// The keyspace to restore.
+    #[clap(long)]
+    pub keyspace_name: String,
+    /// The local working path for temporary files during restore.
+    #[clap(long)]
+    pub working_path: Option<String>,
+}
+
 pub(crate) fn execute_restore_command(cmd: RestoreCommand) {
     match cmd.command {
         Tikv(args) => execute_restore_tikv(args),
         PD(args) => execute_restore_pd(args),
+        Keyspace(args) => execute_restore_keyspace(args),
     }
 }
 
@@ -86,7 +107,7 @@ fn execute_restore_tikv(args: RestoreTiKVArgs) {
     let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
     if args.store_id > 0 {
         rfengine::restore(
-            Box::new(s3fs),
+            Arc::new(s3fs),
             &cluster_backup,
             args.store_id,
             &PathBuf::from(&args.path),
@@ -105,7 +126,10 @@ fn execute_restore_pd(args: RestorePDArgs) {
     runtime.block_on(restore_pd_keyspace_meta(&config, &cluster_backup));
 }
 
-fn get_cluster_backup_meta(config: &RestoreConfig, name: String) -> (ClusterBackupMeta, S3FS) {
+pub(crate) fn get_cluster_backup_meta(
+    config: &RestoreConfig,
+    name: String,
+) -> (ClusterBackupMeta, S3FS) {
     let dfs_conf = config.dfs.clone();
     let backup_key = format!("{}/backup/{}", dfs_conf.prefix, name);
     let s3fs = S3FS::new(

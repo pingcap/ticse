@@ -509,7 +509,7 @@ impl RfEngineCore {
 }
 
 pub fn restore(
-    object_storage: Box<dyn ObjectStorage>,
+    object_storage: Arc<dyn ObjectStorage>,
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
     dir: &Path,
