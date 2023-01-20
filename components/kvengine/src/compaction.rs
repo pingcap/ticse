@@ -80,10 +80,13 @@ impl CompactionClient {
         allow_fallback_local: bool,
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
+        let client = hyper::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build_http();
         Self {
             dfs,
             remote_compactors: Arc::new(Mutex::new(remote_compactors)),
-            client: Some(hyper::Client::new()),
+            client: Some(client),
             compression_lvl,
             allow_fallback_local,
         }
@@ -520,7 +523,7 @@ impl Engine {
             return self.truncate_ts(&shard).transpose();
         }
         if shard.get_data().ready_to_trim_over_bound() {
-            return Some(self.trim_shard_over_bound(&shard));
+            return Some(self.trim_over_bound(&shard));
         }
         let pri = shard.get_compaction_priority()?;
         let (req, cd) = self.build_compact_request(&shard, pri)?;
@@ -797,7 +800,7 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    fn trim_shard_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
+    fn trim_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
         let data = shard.get_data();
         assert!(data.trim_over_bound);
         // Tables that are entirely over bound.
@@ -837,7 +840,7 @@ impl Engine {
         });
 
         info!(
-            "start trim_shard_over_bound for {}, destroyed: {}, overlapping: {}",
+            "start trim_over_bound for {}, destroyed: {}, overlapping: {}",
             shard.tag(),
             deletes.len(),
             overlaps.len()
@@ -865,48 +868,27 @@ impl Engine {
         Ok(cs)
     }
 
-    // TODO: eliminate some duplicated codes with `trim_shard_over_bound`.
-    pub fn trim_snapshot_over_bound(&self, cs: &pb::ChangeSet) -> Result<pb::ChangeSet> {
-        assert!(cs.has_snapshot());
-        let snap = cs.get_snapshot();
-
+    pub fn trim_over_bound_by_meta(&self, meta: &ShardMeta) -> Result<pb::ChangeSet> {
         // Tables that are entirely over bound.
         let mut deletes = vec![];
         // Tables that are partially over bound.
         let mut overlaps = vec![];
-        for t in snap.get_l0_creates() {
-            if t.biggest < snap.start || t.smallest >= snap.end {
-                // -----smallest-----biggest-----[start----------end)
-                // [start----------end)-----smallest-----biggest-----
+        for (&id, f) in &meta.files {
+            if meta.entirely_over_bound_table(&f.smallest, &f.biggest) {
                 let mut delete = pb::TableDelete::default();
-                delete.set_id(t.id);
-                delete.set_level(0);
-                delete.set_cf(-1);
+                delete.set_id(id);
+                delete.set_level(f.level as u32);
+                delete.set_cf(f.cf as i32);
                 deletes.push(delete);
-            } else if t.smallest < snap.start || t.biggest >= snap.end {
-                // -----smallest-----[start----------end)-----biggest-----
-                overlaps.push((t.id, 0, -1));
-            }
-        }
-        for t in snap.get_table_creates() {
-            if t.biggest < snap.start || t.smallest >= snap.end {
-                // -----smallest-----biggest-----[start----------end)
-                // [start----------end)-----smallest-----biggest-----
-                let mut delete = pb::TableDelete::default();
-                delete.set_id(t.id);
-                delete.set_level(t.level);
-                delete.set_cf(t.cf);
-                deletes.push(delete);
-            } else if t.smallest < snap.start || t.biggest >= snap.end {
-                // -----smallest-----[start----------end)-----biggest-----
-                overlaps.push((t.id, t.level, t.cf));
+            } else if meta.partially_over_bound_table(&f.smallest, &f.biggest) {
+                overlaps.push((id, f.level as u32, f.cf as i32));
             }
         }
 
-        info!(
-            "start trim_snapshot_over_bound for {}:{}, destroyed: {}, overlapping: {}",
-            cs.shard_id,
-            cs.shard_ver,
+        debug!(
+            "start trim_over_bound_by_meta for {}:{}, destroyed: {}, overlapping: {}",
+            meta.id,
+            meta.ver,
             deletes.len(),
             overlaps.len()
         );
@@ -918,8 +900,7 @@ impl Engine {
             }
             cs
         } else {
-            let shard_for_request =
-                Shard::from_change_set(self.get_engine_id(), cs, self.opts.clone());
+            let shard_for_request = Shard::from_meta(self.get_engine_id(), meta, self.opts.clone());
             let mut req = self.new_compact_request(&shard_for_request, 0, 0);
             req.trim_over_bound = true;
             req.in_place_compact_files = overlaps;
@@ -930,8 +911,8 @@ impl Engine {
             tc.set_table_deletes(deletes.into());
             cs
         };
-        res_cs.set_shard_id(cs.shard_id);
-        res_cs.set_shard_ver(cs.shard_ver);
+        res_cs.set_shard_id(meta.id);
+        res_cs.set_shard_ver(meta.ver);
         res_cs.set_property_key(TRIM_OVER_BOUND.to_string());
         res_cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
         Ok(res_cs)

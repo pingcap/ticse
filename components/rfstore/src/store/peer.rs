@@ -1680,7 +1680,7 @@ impl Peer {
 
         let snap = cs.mut_restore_shard();
         if snap.get_data_sequence() > meta.data_sequence {
-            // Keep `data_version` unchanged.
+            // Keep `mem_table_version` non-decreasing.
             let base_version =
                 snap.get_base_version() + snap.get_data_sequence() - meta.data_sequence;
             snap.set_base_version(base_version);

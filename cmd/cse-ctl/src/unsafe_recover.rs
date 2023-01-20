@@ -9,6 +9,8 @@ use protobuf::Message;
 use rfengine::{RfEngine, WriteBatch};
 use tikv_util::{codec::number::NumberEncoder, info};
 
+use crate::common;
+
 #[derive(Args)]
 pub struct UnsafeRecoverArgs {
     /// The path of the raft engine.
@@ -46,7 +48,6 @@ pub struct UnsafeRecoverArgs {
 }
 
 const REGION_META_KEY_BYTE: u8 = 2;
-const KV_ENGINE_META_KEY: &[u8] = &[5];
 
 pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
     let rf = rfengine::RfEngine::open(&args.path, 512 * 1024 * 1024, 8 * 1024).unwrap();
@@ -54,7 +55,7 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
         let region_to_peers = rf.get_region_peer_map();
         let &peer_id = region_to_peers.get(&region_id).unwrap();
         let v = rf
-            .get_state(peer_id, KV_ENGINE_META_KEY)
+            .get_state(peer_id, common::KV_ENGINE_META_KEY)
             .expect("region not found");
         let mut cs = kvenginepb::ChangeSet::new();
         cs.merge_from_bytes(&v).unwrap();
@@ -131,7 +132,7 @@ fn collect_prefix_regions(rf: &RfEngine, prefix: &[u8]) -> Vec<(u64, u64, u64)> 
         if region_id == 0 {
             continue;
         }
-        let engine_meta = load_engine_meta(rf, peer_id);
+        let engine_meta = common::load_rf_engine_meta(rf, peer_id).expect("engine meta not found");
         let snap = engine_meta.get_snapshot();
         let start = snap.get_start();
         if start.starts_with(prefix) {
@@ -155,15 +156,6 @@ fn load_region_state(rf: &RfEngine, peer_id: u64, key: &[u8]) -> RegionLocalStat
         .merge_from_bytes(&region_state_val)
         .unwrap();
     region_local_state
-}
-
-pub(crate) fn load_engine_meta(rf: &RfEngine, peer_id: u64) -> kvenginepb::ChangeSet {
-    let engine_meta_val = rf
-        .get_state(peer_id, KV_ENGINE_META_KEY)
-        .expect("engine meta not found");
-    let mut cs = kvenginepb::ChangeSet::new();
-    cs.merge_from_bytes(&engine_meta_val).unwrap();
-    cs
 }
 
 fn region_state_key(version: u64) -> Bytes {

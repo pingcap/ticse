@@ -46,7 +46,8 @@ use raftstore::{
 use rfengine::RfEngine;
 use rfstore::{
     store::{
-        Engines, LocalReader, MetaChangeListener, RaftBatchSystem, StoreMeta, PENDING_MSG_CAP,
+        Engines, LocalReader, MetaChangeListener, RaftBatchSystem, StoreMeta, StoreMsg,
+        PENDING_MSG_CAP,
     },
     RaftRouter, ServerRaftStoreRouter,
 };
@@ -66,7 +67,7 @@ use tikv_kv::Engine;
 use tikv_util::{
     check_environment_variables,
     config::{ensure_dir_exist, VersionTrack},
-    panic_mark_file_exists,
+    mpsc, panic_mark_file_exists,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     set_panic_mark,
     sys::{register_memory_usage_high_water, SysQuota},
@@ -303,6 +304,7 @@ impl TiKVServer {
     /// Initialize and check the config
     ///
     /// Warnings are logged and fatal errors exist.
+    /// This method is also used by cse-ctl for cluster restore.
     ///
     /// #  Fatal errors
     ///
@@ -311,8 +313,6 @@ impl TiKVServer {
     /// - If the config can't pass `validate()`
     /// - If the max open file descriptor limit is not high enough to support
     ///   the main database and the raft database.
-    ///
-    ///  The method is public as it's also used for cluster restore.
     pub fn init_config(mut config: TiKvConfig) -> ConfigController {
         validate_and_persist_config(&mut config, true);
 
@@ -463,10 +463,7 @@ impl TiKVServer {
 
     fn init_engines(&mut self) {
         info!("init engines");
-        let store_meta = StoreMeta::new(
-            PENDING_MSG_CAP,
-            self.coprocessor_host.as_ref().unwrap().clone(),
-        );
+        let store_meta = StoreMeta::new(PENDING_MSG_CAP);
         let engine = RaftKv::new(
             ServerRaftStoreRouter::new(
                 self.router.clone(),
@@ -879,8 +876,28 @@ impl TiKVServer {
 }
 
 impl TiKVServer {
-    // `init_kv_engine_options` is public as it's also used for cluster restore.
-    pub fn init_kv_engine_options(conf: &TiKvConfig) -> kvengine::Options {
+    // This method is also used by cse-ctl for cluster restore.
+    pub fn init_raft_engine(conf: &TiKvConfig) -> rfengine::Result<RfEngine> {
+        let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
+        let wal_size = conf.rfengine.target_file_size.0 as usize;
+        let compression_threshold = conf.rfengine.batch_compression_threshold.0 as usize;
+        RfEngine::open(raft_db_path, wal_size, compression_threshold)
+    }
+
+    // This method is also used by cse-ctl for cluster restore.
+    pub fn init_kv_engine(
+        pd: Arc<dyn pd_client::PdClient>,
+        conf: &TiKvConfig,
+        dfs: Arc<dyn DFS>,
+        rate_limiter: Arc<IORateLimiter>,
+        meta_iter: impl kvengine::MetaIterator,
+        recoverer: impl kvengine::RecoverHandler + 'static,
+    ) -> kvengine::Result<(
+        kvengine::Engine,
+        mpsc::Sender<StoreMsg>,
+        mpsc::Receiver<StoreMsg>,
+    )> {
+        let kv_engine_path = PathBuf::from(&conf.storage.data_dir).join(Path::new("db"));
         let mut kv_opts = kvengine::Options::default();
         let capacity = match conf.storage.block_cache.capacity {
             None => {
@@ -889,7 +906,7 @@ impl TiKVServer {
             }
             Some(c) => c.0 as usize,
         };
-        kv_opts.local_dir = PathBuf::from(&conf.storage.data_dir).join(Path::new("db"));
+        kv_opts.local_dir = kv_engine_path;
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
         kv_opts.base_size = conf.coprocessor.region_split_size.0 / 16;
@@ -906,7 +923,22 @@ impl TiKVServer {
                 )
             });
         kv_opts.allow_fallback_local = conf.dfs.allow_fallback_local;
-        kv_opts
+        let opts = Arc::new(kv_opts);
+        let id_allocator = Arc::new(PdIDAllocator { pd });
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        let meta_change_listener = Box::new(MetaChangeListener {
+            sender: sender.clone(),
+        });
+        let kv_engine = kvengine::Engine::open(
+            dfs,
+            opts,
+            meta_iter,
+            recoverer,
+            id_allocator,
+            meta_change_listener,
+            rate_limiter,
+        )?;
+        Ok((kv_engine, sender, receiver))
     }
 
     fn init_raw_engines(
@@ -922,38 +954,20 @@ impl TiKVServer {
             }
         }
         set_panic_mark();
-        // Create raft engine.
-        let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-        let wal_size = conf.rfengine.target_file_size.0 as usize;
-        let compression_threshold = conf.rfengine.batch_compression_threshold.0 as usize;
-        let rf_engine = RfEngine::open(raft_db_path, wal_size, compression_threshold).unwrap();
-        let kv_opts = Self::init_kv_engine_options(conf);
-        let opts = Arc::new(kv_opts);
+
+        let rf_engine = Self::init_raft_engine(conf).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
         let meta_iter = recoverer.clone();
-        let id_allocator = Arc::new(PdIDAllocator { pd });
-        let (sender, receiver) = tikv_util::mpsc::unbounded();
-        let meta_change_listener = Box::new(MetaChangeListener {
-            sender: sender.clone(),
-        });
-        let kv_engine = kvengine::Engine::open(
-            dfs,
-            opts,
-            meta_iter,
-            recoverer,
-            id_allocator,
-            meta_change_listener,
-            rate_limiter,
-        )
-        .unwrap();
+        let (kv_engine, sender, receiver) =
+            Self::init_kv_engine(pd, conf, dfs, rate_limiter, meta_iter, recoverer).unwrap();
+
         unset_panic_mark();
         Engines::new(kv_engine, rf_engine, (sender, receiver))
     }
 }
 
-// `PdIDAllocator` is public as it's also used for cluster restore.
-pub struct PdIDAllocator {
-    pub pd: Arc<dyn pd_client::PdClient>,
+struct PdIDAllocator {
+    pd: Arc<dyn pd_client::PdClient>,
 }
 
 const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);

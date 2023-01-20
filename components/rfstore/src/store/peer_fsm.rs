@@ -1942,7 +1942,7 @@ impl<'a> PeerMsgHandler<'a> {
                 return;
             }
             None => {
-                let err_msg = format!("{tag} unexpected shard not found");
+                let err_msg = format!("{tag} shard not found");
                 error!("{}", err_msg);
                 callback.invoke_with_response(message_error(err_msg));
                 return;

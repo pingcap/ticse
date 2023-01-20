@@ -151,6 +151,33 @@ impl Shard {
         shard
     }
 
+    pub fn from_meta(engine_id: u64, meta: &ShardMeta, opt: Arc<Options>) -> Self {
+        let mut shard = Self::new(
+            engine_id,
+            &meta.properties.to_pb(meta.id),
+            meta.ver,
+            &meta.start,
+            &meta.end,
+            opt,
+        );
+        if let Some(parent) = meta.parent.as_ref() {
+            shard.parent_id = parent.id;
+            let mut guard = shard.parent_snap.write().unwrap();
+            *guard = Some(parent.to_change_set().take_snapshot());
+        } else {
+            store_bool(&shard.initial_flushed, true);
+        }
+        shard.base_version.store(meta.base_version, Release);
+        shard.meta_seq.store(meta.seq, Release);
+        shard.write_sequence.store(meta.data_sequence, Release);
+        debug!(
+            "shard {} from_meta, mem_table_version {}",
+            shard.tag(),
+            shard.load_mem_table_version(),
+        );
+        shard
+    }
+
     pub(crate) fn set_active(&self, active: bool) {
         self.active.store(active, Release);
     }
@@ -336,7 +363,7 @@ impl Shard {
     }
 
     pub(crate) fn load_mem_table_version(&self) -> u64 {
-        self.base_version() + self.write_sequence.load(Acquire)
+        self.get_base_version() + self.write_sequence.load(Acquire)
     }
 
     pub fn get_all_files(&self) -> Vec<u64> {
@@ -372,8 +399,8 @@ impl Shard {
         self.set_data(new_data);
     }
 
-    pub(crate) fn base_version(&self) -> u64 {
-        self.base_version.load(Acquire)
+    pub(crate) fn get_base_version(&self) -> u64 {
+        self.base_version.load(Ordering::Acquire)
     }
 
     pub fn get_write_sequence(&self) -> u64 {
