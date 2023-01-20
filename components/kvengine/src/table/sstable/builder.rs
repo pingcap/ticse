@@ -119,8 +119,10 @@ pub struct Builder {
     max_ts: u64,
     old_entries: u32,
     tombs: u32,
-    // Total size of key-value before compression of latest entries, excluding meta and version field.
+    /// Total size of key-value before compression of latest entries, excluding meta and version field.
     kv_size: u64,
+    /// Total size of the blobs that are stored externally.
+    in_use_blob_size: u64,
 }
 
 impl Builder {
@@ -178,7 +180,12 @@ impl Builder {
             if self.max_ts < val.version {
                 self.max_ts = val.version;
             }
-            self.kv_size += (key.len() + val.value_len()) as u64;
+            if !val.is_external_link() {
+                self.kv_size += (key.len() + val.value_len()) as u64;
+            } else {
+                self.in_use_blob_size += val.value_len() as u64;
+                self.kv_size += (key.len() + val.link_len()) as u64; 
+            }
         }
         if val.value_len() == 0 {
             self.tombs += 1;
@@ -275,6 +282,11 @@ impl Builder {
             buf,
             PROP_KEY_KV_SIZE.as_bytes(),
             &self.kv_size.to_le_bytes(),
+        );
+        Builder::add_property(
+            buf,
+            PROP_KEY_IN_USE_BLOB_SIZE.as_bytes(),
+            &self.in_use_blob_size.to_le_bytes(),
         );
         if self.checksum_tp == CRC32C {
             let checksum = crc32c::crc32c(&buf[(origin_len + 4)..]);

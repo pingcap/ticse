@@ -195,7 +195,6 @@ pub struct L0Builder {
     version: u64,
     count: usize,
     fid: u64,
-    in_use_blob_size: u64,
 }
 
 impl L0Builder {
@@ -210,14 +209,10 @@ impl L0Builder {
             version,
             count: 0,
             fid,
-            in_use_blob_size: 0,
         }
     }
 
     pub fn add(&mut self, cf: usize, key: &[u8], val: Value) {
-        if val.is_external_link() {
-            self.in_use_blob_size += val.value_len() as u64;
-        }
         self.builders[cf].add(key, val);
         self.count += 1;
     }
