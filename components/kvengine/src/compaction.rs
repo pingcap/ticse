@@ -508,6 +508,23 @@ impl Engine {
         Some((self.build_compact_ln_request(shard, &cd), Some(cd)))
     }
 
+    pub(crate) fn get_in_use_blob_size(&self, id_ver: IDVer) -> Option<HashMap<u64, u64>> {
+        let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
+        let pri = shard.get_compaction_priority()?;
+        let (_, cd) = self.build_compact_request(&shard, pri)?;
+        let mut in_use_blob_size = HashMap::<u64, u64>::default();
+
+        for sstable in cd.unwrap().top {
+            for (fid, len) in &sstable.in_use_blob_size {
+                let v = in_use_blob_size.entry(*fid)
+                    .or_insert_with(|| 0);
+                *v += len;
+            }
+        }
+
+        Some(in_use_blob_size)
+    }
+
     pub(crate) fn compact(&self, id_ver: IDVer) -> Option<Result<pb::ChangeSet>> {
         let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
         let tag = shard.tag();
