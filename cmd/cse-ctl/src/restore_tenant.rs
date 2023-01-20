@@ -5,7 +5,6 @@ use std::{
     collections::{HashMap, HashSet},
     fmt, mem,
     path::{Path, PathBuf},
-    sync,
     sync::{atomic, atomic::AtomicU64, Arc, RwLock},
     thread,
     time::Duration,
@@ -26,7 +25,6 @@ use tikv::{config::TiKvConfig, storage::mvcc::Key};
 use tikv_util::{box_err, mpsc, time::Instant, HandyRwLock};
 
 use crate::{
-    common,
     common::{create_pd_client, load_rf_engine_meta, RawRegion},
     pd_control::{get_keyspace_range, PdControl},
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
@@ -355,7 +353,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
-            let meta = match common::load_rf_engine_meta(rf, peer_id) {
+            let meta = match load_rf_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
                     warn!(
@@ -402,10 +400,6 @@ impl BackupCluster {
         debug!("BackupCluster.load_shards: {:?}", self.shards);
         debug!("BackupCluster.sorted_shards: {:?}", self.sorted_shards);
 
-        let max_shard_id = self.shards.keys().max().unwrap();
-        self.next_shard_id
-            .store(max_shard_id + 1, atomic::Ordering::Relaxed);
-
         for (shard_id, shard) in &self.shards {
             self.store_shards
                 .entry(shard.store_id)
@@ -421,6 +415,10 @@ impl BackupCluster {
                 .collect();
             self.shards_need_flush.insert(store_id, shards_need_flush);
         }
+
+        let max_shard_id = self.shards.keys().max().unwrap();
+        self.next_shard_id
+            .store(max_shard_id + 1, atomic::Ordering::Relaxed);
 
         self.verify_shards()
     }
@@ -708,65 +706,11 @@ impl BackupCluster {
         aligned_regions
     }
 
-    fn apply_trim_over_bound(shard: &mut BackupShard, mut tc: pb::TableChange) {
-        let snap = shard.meta.mut_snapshot();
-
-        // Group files by level.
-        let mut grouped = HashMap::new();
-        for deleted in tc.take_table_deletes().into_iter() {
-            grouped
-                .entry(deleted.get_level() == 0)
-                .or_insert_with(|| (Vec::new(), Vec::new()))
-                .0
-                .push(deleted.get_id());
-        }
-        for created in tc.take_table_creates().into_iter() {
-            grouped
-                .entry(created.get_level() == 0)
-                .or_insert_with(|| (Vec::new(), Vec::new()))
-                .1
-                .push(created);
-        }
-
-        for (is_l0, (deletes, creates)) in grouped {
-            if is_l0 {
-                if !deletes.is_empty() {
-                    let new_l0 = snap
-                        .take_l0_creates()
-                        .into_iter()
-                        .filter(|t| !deletes.contains(&t.id))
-                        .collect();
-                    snap.set_l0_creates(new_l0);
-                }
-                for mut t in creates {
-                    snap.mut_l0_creates().push(pb::L0Create {
-                        id: t.id,
-                        smallest: t.take_smallest(),
-                        biggest: t.take_biggest(),
-                        ..Default::default()
-                    });
-                }
-            } else {
-                if !deletes.is_empty() {
-                    let new_cfs = snap
-                        .take_table_creates()
-                        .into_iter()
-                        .filter(|t| !deletes.contains(&t.id))
-                        .collect();
-                    snap.set_table_creates(new_cfs);
-                }
-                for t in creates {
-                    snap.mut_table_creates().push(t);
-                }
-            }
-        }
-    }
-
     fn trim_over_bound(&mut self, shard_id: u64) -> RestoreResult<()> {
         let shard = self.get_shard(shard_id).unwrap();
         let kvengine = &self.kv_engines.get(&shard.store_id).unwrap();
 
-        let mut res_cs = kvengine.trim_snapshot_over_bound(&shard.meta)?;
+        let res_cs = kvengine.trim_over_bound_by_meta(&shard.meta)?;
         if res_cs.has_trim_over_bound() {
             let shard = self.get_shard_mut(shard_id).unwrap();
             debug!(
@@ -774,7 +718,7 @@ impl BackupCluster {
                 shard,
                 res_cs.get_trim_over_bound()
             );
-            Self::apply_trim_over_bound(shard, res_cs.take_trim_over_bound());
+            shard.meta.apply_change_set(&res_cs);
             debug!("after apply_trim_over_bound: {:?}", shard);
         }
 
@@ -809,8 +753,6 @@ impl BackupCluster {
     fn local_merge_shards(&mut self, shards_id: &[u64]) -> RestoreResult<BackupShard> {
         // Merge other shards to shards_id[0].
         let first_shard = self.get_shard(*shards_id.first().unwrap()).unwrap();
-        let last_shard = self.get_shard(*shards_id.last().unwrap()).unwrap();
-
         let region_id = self.next_shard_id();
         let mut new_shard = BackupShard {
             region_id,
@@ -820,35 +762,15 @@ impl BackupCluster {
             meta: first_shard.meta.clone(),
             raw_meta: None,
         };
-        let new_snap = new_shard.meta.mut_snapshot();
 
-        let mut mem_tbl_ver = new_snap.get_base_version() + first_shard.meta.get_sequence();
-        let mut shard_ver = first_shard.ver();
-
+        let sequence = cmp::max(new_shard.meta.seq, new_shard.meta.data_sequence) + 1;
         let mut do_merge = |source: &BackupShard| {
-            let source_snap = source.meta.get_snapshot();
-            shard_ver = cmp::max(shard_ver, source.ver());
-            mem_tbl_ver = cmp::max(
-                mem_tbl_ver,
-                source_snap.get_base_version() + source.meta.get_sequence(),
-            );
-            for l0_tbls in source_snap.get_l0_creates() {
-                new_snap.mut_l0_creates().push(l0_tbls.clone());
-            }
-            for tbl in source_snap.get_table_creates() {
-                new_snap.mut_table_creates().push(tbl.clone());
-            }
+            new_shard.meta.merge_for_restore(&source.meta, sequence);
         };
         shards_id
             .iter()
             .skip(1)
             .for_each(|shard_id| do_merge(self.get_shard(*shard_id).unwrap()));
-
-        new_snap.set_end(last_shard.end().to_vec());
-        new_snap.set_base_version(mem_tbl_ver - first_shard.meta.get_sequence());
-        new_shard.meta.set_shard_id(region_id);
-        // `shard_ver` is not necessary for restore, but just stay the same as region merge.
-        new_shard.meta.set_shard_ver(shard_ver + 1);
 
         Ok(new_shard)
     }
@@ -1190,9 +1112,9 @@ mod tests {
             ),
             #[cfg_attr(rustfmt, rustfmt_skip)]
             (
-            vec![   0,       2,                4,       6, 7, 8, 9, 10],
-            vec![   0,       2,       3,       4,       6,          10],
-            vec![vec![0], vec![2], vec![2], vec![4], vec![6,7,8,9]],
+                vec![   0,       2,                4,       6, 7, 8, 9, 10],
+                vec![   0,       2,       3,       4,       6,          10],
+                vec![vec![0], vec![2], vec![2], vec![4], vec![6,7,8,9]],
             ),
         ];
 
@@ -1216,8 +1138,8 @@ mod tests {
             for mut r in regions {
                 let mut shard = BackupShard::default();
                 shard.region_id = r.id;
-                shard.meta.mut_snapshot().set_start(r.take_start_key());
-                shard.meta.mut_snapshot().set_end(r.take_end_key());
+                shard.meta.start = r.take_start_key();
+                shard.meta.end = r.take_end_key();
 
                 shards_id.push(shard.region_id);
                 shards.insert(shard.region_id, shard);

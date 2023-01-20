@@ -151,6 +151,33 @@ impl Shard {
         shard
     }
 
+    pub fn from_meta(engine_id: u64, meta: &ShardMeta, opt: Arc<Options>) -> Self {
+        let mut shard = Self::new(
+            engine_id,
+            &meta.properties.to_pb(meta.id),
+            meta.ver,
+            &meta.start,
+            &meta.end,
+            opt,
+        );
+        if let Some(parent) = meta.parent.as_ref() {
+            shard.parent_id = parent.id;
+            let mut guard = shard.parent_snap.write().unwrap();
+            *guard = Some(parent.to_change_set().take_snapshot());
+        } else {
+            store_bool(&shard.initial_flushed, true);
+        }
+        shard.base_version = meta.base_version;
+        shard.meta_seq.store(meta.seq, Release);
+        shard.write_sequence.store(meta.data_sequence, Release);
+        debug!(
+            "shard {} from_meta, mem_table_version {}",
+            shard.tag(),
+            shard.load_mem_table_version(),
+        );
+        shard
+    }
+
     pub(crate) fn set_active(&self, active: bool) {
         self.active.store(active, Release);
     }

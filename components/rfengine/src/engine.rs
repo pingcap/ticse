@@ -539,7 +539,6 @@ pub fn restore(
         file.write_at(&eof, end_off).unwrap();
         file.sync_data().unwrap();
     }
-
     let mut key_path_map = HashMap::new();
     for peer in store_meta.get_manifest().get_peers() {
         for file in peer.get_files() {
@@ -559,7 +558,6 @@ pub fn restore(
         let path = key_path_map.get(&key).unwrap();
         fs::write(path, &data).unwrap();
     }
-
     let manifest_file = OpenOptions::new()
         .create(true)
         .truncate(true)
