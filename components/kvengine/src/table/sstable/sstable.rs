@@ -11,6 +11,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use moka::sync::SegmentedCache;
 use xorf::{BinaryFuse8, Filter};
+use std::collections::HashMap;
 
 use super::{builder::*, iterator::TableIterator};
 use crate::table::{sstable::File, table::Result, *};
@@ -132,7 +133,7 @@ pub struct SSTableCore {
     pub old_entries: u32,
     pub tombs: u32,
     pub kv_size: u64,
-    pub in_use_blob_size: u64,
+    pub in_use_blob_size: HashMap<u64, u64>,
     pub idx: Index,
     pub old_idx: Index,
 }
@@ -195,7 +196,7 @@ impl SSTableCore {
             } else if key == PROP_KEY_KV_SIZE.as_bytes() {
                 kv_size = Some(LittleEndian::read_u64(val));
             } else if key == PROP_KEY_IN_USE_BLOB_SIZE.as_bytes() {
-                in_use_blob_size = Some(LittleEndian::read_u64(val));
+                in_use_blob_size = Some(bincode::deserialize(val).unwrap());
             }
         }
         let mut core = Self {
@@ -211,7 +212,7 @@ impl SSTableCore {
             old_entries,
             tombs,
             kv_size: kv_size.unwrap_or(size),
-            in_use_blob_size: in_use_blob_size.unwrap_or(0),
+            in_use_blob_size: in_use_blob_size.unwrap_or(HashMap::default()),
             idx,
             old_idx,
         };

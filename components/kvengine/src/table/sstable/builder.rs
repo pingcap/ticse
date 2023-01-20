@@ -6,6 +6,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, BytesMut};
 use farmhash;
 use xorf::BinaryFuse8;
+use std::collections::HashMap;
 
 use super::super::table::Value;
 
@@ -121,8 +122,9 @@ pub struct Builder {
     tombs: u32,
     /// Total size of key-value before compression of latest entries, excluding meta and version field.
     kv_size: u64,
-    /// Total size of the blobs that are stored externally.
-    in_use_blob_size: u64,
+    /// The key is the blob storage fid and the value is the total
+    /// size of active blobs in that file.
+    in_use_blob_size: HashMap<u64, u64>,
 }
 
 impl Builder {
@@ -183,7 +185,10 @@ impl Builder {
             if !val.is_external_link() {
                 self.kv_size += (key.len() + val.value_len()) as u64;
             } else {
-                self.in_use_blob_size += val.value_len() as u64;
+                let external_link = val.get_external_link();
+                let v = self.in_use_blob_size.entry(external_link.fid).
+                    or_insert_with(|| 0);
+                *v += external_link.len as u64;
                 self.kv_size += (key.len() + val.link_len()) as u64; 
             }
         }
@@ -283,10 +288,11 @@ impl Builder {
             PROP_KEY_KV_SIZE.as_bytes(),
             &self.kv_size.to_le_bytes(),
         );
+        let bytes = bincode::serialize(&self.in_use_blob_size).unwrap();
         Builder::add_property(
             buf,
             PROP_KEY_IN_USE_BLOB_SIZE.as_bytes(),
-            &self.in_use_blob_size.to_le_bytes(),
+            &bytes,
         );
         if self.checksum_tp == CRC32C {
             let checksum = crc32c::crc32c(&buf[(origin_len + 4)..]);
