@@ -86,23 +86,29 @@ impl ExternalLink {
 
     fn read(&mut self, buf: &[u8]) -> u8 {
         //FIXME: Use varint for all the fields.
-        self.fid = LittleEndian::read_u32(&buf[0..4]);
-        self.offset = LittleEndian::read_u32(&buf[4..8]);
-        self.len = LittleEndian::read_u32(&buf[8..12]);
+        self.fid = LittleEndian::read_u64(&buf[0..8]);
+        self.offset = LittleEndian::read_u32(&buf[8..12]);
+        self.len = LittleEndian::read_u32(&buf[12..16]);
 
-        // FIXME
-        size_of::<u32>() as u8 * 3
+        // FIXME: Return encoded length when using varint
+        Self::max_encoding_len() as u8
     }
 
     /// Return the number of bytes written.
     fn write(&self, buf: &mut [u8]) -> u8 {
         //FIXME: Use varint for all the fields.
-        LittleEndian::write_u32(buf, self.fid);
-        LittleEndian::write_u32(&mut buf[4..8], self.offset);
-        LittleEndian::write_u32(&mut buf[8..12], self.len);
+        LittleEndian::write_u64(buf, self.fid);
+        LittleEndian::write_u32(&mut buf[8..12], self.offset);
+        LittleEndian::write_u32(&mut buf[12..16], self.len);
 
-        // FIXME
-        size_of::<u32>() as u8 * 3
+        // FIXME: Return encoded length when using varint
+        Self::max_encoding_len() as u8
+    }
+
+    /// Maximum storage size reqiured to serialize the data.
+    fn max_encoding_len() -> usize {
+        // FIXME: Add an extra byte for each field when using varint, to handle worst case.
+        size_of::<Self>()
     }
 }
 
@@ -113,10 +119,13 @@ unsafe impl Send for Value {}
 // As long as the value is never escaped, there will be no dangling pointer.
 #[derive(Debug, Clone, Copy)]
 pub struct Value {
+    /// Points to start of user_meta_len at offset VALUE_PTR_OFF.
     ptr: *const u8,
+    /// Bit flags
     pub meta: u8,
+    /// User defined opaque meta data,
     user_meta_len: u8,
-    /// External link encoded len
+    /// External link encoded len.
     link_len: u8,
     /// Length of the actual value, not that of the external link if the
     /// value is stored externally.
@@ -125,9 +134,6 @@ pub struct Value {
 }
 
 impl Value {
-    /// Store the value in blob storage if the value length is greater.
-    const EXTERNAL_STORAGE_THRESHOLD : u32 = 64;
-
     pub(crate) fn new() -> Self {
         Self {
             ptr: ptr::null(),
@@ -139,10 +145,6 @@ impl Value {
         }
     }
 
-    pub(crate) fn should_store_externally(&self) -> bool {
-        self.val_len > Value::EXTERNAL_STORAGE_THRESHOLD
-    }
-
     pub(crate) fn encode(&self, buf: &mut [u8]) {
         assert!(!self.is_external_link() || self.is_external_data_loaded());
 
@@ -151,7 +153,7 @@ impl Value {
 
         buf[0] = meta;
         buf[1] = self.user_meta_len;
-        LittleEndian::write_u64(&mut buf[2..10], self.version);
+        LittleEndian::write_u64(&mut buf[2..VALUE_PTR_OFF], self.version);
         unsafe {
             if self.user_meta_len > 0 {
                 ptr::copy(
@@ -170,17 +172,15 @@ impl Value {
     }
 
     pub fn encode_buf(meta: u8, user_meta: &[u8], version: u64, val: &[u8]) -> Vec<u8> {
-        assert!(!is_external_link(meta) || is_external_data_loaded(meta));
-
         let mut buf = Vec::with_capacity(VALUE_PTR_OFF + user_meta.len() + val.len());
         buf.resize(buf.capacity(), 0);
         let m_buf = buf.as_mut_slice();
         m_buf[0] = meta;
         m_buf[1] = user_meta.len() as u8;
         LittleEndian::write_u64(&mut m_buf[2..], version);
-        let off = 10usize;
+        let off = VALUE_PTR_OFF;
         m_buf[off..off + user_meta.len()].copy_from_slice(user_meta);
-        let off = 10 + user_meta.len();
+        let off = VALUE_PTR_OFF + user_meta.len();
         m_buf[off..off + val.len()].copy_from_slice(val);
         buf
     }
@@ -191,7 +191,7 @@ impl Value {
         assert!(!is_external_data_loaded(meta));
 
         let user_meta_len = bin[1];
-        let version = LittleEndian::read_u64(&bin[2..10]);
+        let version = LittleEndian::read_u64(&bin[2..VALUE_PTR_OFF]);
 
         let val_len: u32;
         let link_len: u8;
@@ -202,8 +202,9 @@ impl Value {
         } else {
             // We need to set the val_len to the original value length and not the link len.
             let mut external_link = ExternalLink::new();
+            let off = VALUE_PTR_OFF + user_meta_len as usize;
 
-            link_len = external_link.read(&bin[10..]);
+            link_len = external_link.read(&bin[off..]);
             assert!(link_len <= size_of::<ExternalLink>() as u8);
 
             val_len = external_link.len;
@@ -271,8 +272,16 @@ impl Value {
         is_external_data_loaded(self.meta)
     }
 
+    /// This will always return the blob size length, even if the blob data
+    /// has not been loaded from blob storage.
     pub fn value_len(&self) -> usize {
         self.val_len as usize
+    }
+
+    /// If the data is stored externally then this will return the external link len.
+    pub fn link_len(&self) -> usize {
+        assert!(self.is_external_link());
+        self.link_len as usize
     }
 
     pub fn user_meta_len(&self) -> usize {
@@ -287,6 +296,7 @@ impl Value {
     #[inline(always)]
     pub fn get_value(&self) -> &[u8] {
         assert!(!self.is_external_link() || self.is_external_data_loaded());
+
         unsafe {
             slice::from_raw_parts::<u8>(
                 self.ptr.add(self.user_meta_len as usize),
@@ -297,6 +307,30 @@ impl Value {
 
     pub fn encoded_size(&self) -> usize {
         self.user_meta_len as usize + self.value_len() as usize + VALUE_PTR_OFF
+    }
+
+    pub fn set_external_link(&mut self, external_link: &ExternalLink) {
+        assert!(!self.is_external_link());
+        assert!(!self.is_external_data_loaded());
+
+        self.meta |= BIT_EXTERNAL_LINK;
+        self.meta &= !BIT_EXTERNAL_DATA_LOADED;
+
+        let mut external_link_buf = Vec::with_capacity(ExternalLink::max_encoding_len());
+
+        self.link_len = external_link.write(&mut external_link_buf);
+
+        let value_buf = Vec::with_capacity((self.user_meta_len + self.link_len).into());
+
+        self.ptr = value_buf.as_ptr();
+
+        unsafe {
+            ptr::copy(
+                self.ptr.add(self.user_meta_len as usize),
+                external_link_buf.as_mut_ptr(),
+                self.link_len as usize,
+            );
+        }
     }
 
     pub fn get_external_link(&self) -> ExternalLink {
@@ -310,10 +344,11 @@ impl Value {
             )
         };
 
-        external_link.read(&buf[10..]);
+        external_link.read(&buf);
         external_link
     }
 }
+
 pub struct EmptyIterator;
 
 impl Iterator for EmptyIterator {
