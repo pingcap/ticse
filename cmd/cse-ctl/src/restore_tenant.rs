@@ -25,7 +25,7 @@ use protobuf::Message;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::StoreMsg;
-use slog_global::{debug, error, info, warn};
+use slog_global::{debug, error, warn};
 use tempdir::TempDir;
 use tikv::{config::TiKvConfig, storage::mvcc::Key};
 use tikv_util::{box_err, mpsc, time::Instant, HandyRwLock};
@@ -124,7 +124,7 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     let snapshots = cluster.generate_snapshots(aligned_regions);
     let snapshots_count = snapshots.len();
     restore_snapshots(&runtime, pd_client, snapshots)?;
-    println!("{snapshots_count} regions restored");
+    println!("Restore {snapshots_count} regions");
 
     // truncate ts
 
@@ -1071,7 +1071,7 @@ async fn request_restore_snapshot(
             .unwrap();
         match send_request_to_store(req, &store).await {
             Ok(_resp) => {
-                info!("{} request_restore_snapshot succeed", tag);
+                debug!("{} request_restore_snapshot succeed", tag);
                 return Ok(());
             }
             Err(e) => {
