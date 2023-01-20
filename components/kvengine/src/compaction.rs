@@ -514,6 +514,10 @@ impl Engine {
         let (_, cd) = self.build_compact_request(&shard, pri)?;
         let mut in_use_blob_size = HashMap::<u64, u64>::default();
 
+        if let None = cd {
+            return None;
+        }
+
         for sstable in cd.unwrap().top {
             for (fid, len) in &sstable.in_use_blob_size {
                 let v = in_use_blob_size.entry(*fid)
