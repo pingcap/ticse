@@ -196,7 +196,7 @@ impl Engine {
                 if rc && prev_key == it.key() {
                     // For read committed CF, we can discard all the old versions.
                 } else {
-                    l0_builder.add(cf, it.key(), it.value());
+                    l0_builder.add(cf, it.key(), &mut it.value());
                     if rc {
                         prev_key.truncate(0);
                         prev_key.extend_from_slice(it.key());

@@ -3,7 +3,7 @@ use std::{mem, slice};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::table::Value;
+use crate::table::{ExternalLink, Value};
 
 pub type ValueLength = u32; // Max value length is 4GB
 type BlobOffset = u32; // Max blob file size is 4GB
@@ -84,6 +84,7 @@ impl BlobFooter {
 
 #[derive(Default)]
 pub struct BlobTableBuilder {
+    blob_fid: u64,
     version: u64,
     buf: Vec<u8>,
     blob_addrs: Vec<u32>, // for self-contained blob file.
@@ -93,24 +94,20 @@ pub struct BlobTableBuilder {
 }
 
 impl BlobTableBuilder {
-    pub fn new(version: u64, checksum_tp: u8, compression_tp: u8) -> Self {
-        Self {
-            version,
-            buf: vec![],
-            blob_addrs: vec![],
-            checksum_tp,
-            compression_tp,
-            total_blob_size: 0,
-        }
+    pub fn new(blob_fid: u64) -> Self {
+        let mut builder: Self = Default::default();
+        builder.blob_fid = blob_fid;
+        builder
     }
 
-    pub fn add(&mut self, value: Value) -> u32 {
+    pub fn add(&mut self, value: Value) -> Option<ExternalLink> {
+        assert!(!value.is_external_link());
         let begin_off = self.buf.len();
         self.buf
             .resize(self.buf.len() + mem::size_of::<Checksum>(), 0);
-        self.buf.put_u32_le(value.value_len() as ValueLength);
-        self.total_blob_size += value.value_len() as BlobOffset;
-        self.buf.extend_from_slice(value.get_value());
+        self.buf.put_u32_le(value.blob_size() as ValueLength);
+        self.total_blob_size += value.blob_size() as BlobOffset;
+        self.buf.extend_from_slice(value.get_blob());
         let mut checksum = 0u32;
         if self.checksum_tp == CRC32C {
             checksum = crc32c::crc32c(
@@ -121,7 +118,11 @@ impl BlobTableBuilder {
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[begin_off..], checksum); // put checksum at the reserved place.
         self.blob_addrs.push(begin_off as BlobOffset);
-        begin_off as u32
+        let mut external_link = ExternalLink::new();
+        external_link.fid = self.blob_fid;
+        external_link.offset = begin_off as u32;
+        external_link.len = value.blob_size() as u32;
+        Some(external_link)
     }
 
     pub fn compress_lz4(&mut self) {}
@@ -158,5 +159,9 @@ impl BlobTableBuilder {
         footer.magic = BLOB_MAGIC_NUMBER;
         buf.extend_from_slice(footer.marshal());
         buf.freeze()
+    }
+
+    pub fn fid(&self) -> u64 {
+        self.blob_fid
     }
 }

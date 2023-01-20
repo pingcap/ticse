@@ -508,6 +508,29 @@ impl Engine {
         Some((self.build_compact_ln_request(shard, &cd), Some(cd)))
     }
 
+    /*
+    pub(crate) fn get_in_use_blob_size(&self, id_ver: IDVer) -> Option<HashMap<u64, u64>> {
+        let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
+        let pri = shard.get_compaction_priority()?;
+        let (_, cd) = self.build_compact_request(&shard, pri)?;
+        let mut in_use_blob_size = HashMap::<u64, u64>::default();
+
+        if let None = cd {
+            return None;
+        }
+
+        for sstable in cd.unwrap().top {
+            for (fid, len) in &sstable.in_use_blob_size {
+                let v = in_use_blob_size.entry(*fid)
+                    .or_insert_with(|| 0);
+                *v += len;
+            }
+        }
+
+        Some(in_use_blob_size)
+    }
+    */
+
     pub(crate) fn compact(&self, id_ver: IDVer) -> Option<Result<pb::ChangeSet>> {
         let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
         let tag = shard.tag();
@@ -1134,13 +1157,13 @@ impl CompactL0Helper {
 
             // Only consider the versions which are below the safeTS, otherwise, we might end up discarding the
             // only valid version for a running transaction.
-            let val = iter.value();
+            let mut val = iter.value().clone();
             if val.version <= self.safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the rest of the versions.
                 self.skip_key.clear();
                 self.skip_key.extend_from_slice(key);
                 if !val.is_deleted() {
-                    match filter(self.safe_ts, self.cf, val) {
+                    match filter(self.safe_ts, self.cf, val.clone()) {
                         Decision::Keep => {}
                         Decision::Drop => {
                             iter.next_all_version();
@@ -1149,14 +1172,14 @@ impl CompactL0Helper {
                         Decision::MarkTombStone => {
                             // There may have old versions for this key, so convert to delete tombstone.
                             self.builder
-                                .add(key, table::Value::new_tombstone(val.version));
+                                .add(key, &mut table::Value::new_tombstone(val.version));
                             iter.next_all_version();
                             continue;
                         }
                     }
                 }
             }
-            self.builder.add(key, val);
+            self.builder.add(key, &mut val);
             iter.next_all_version();
         }
         if self.builder.is_empty() {
@@ -1215,7 +1238,7 @@ pub(crate) fn compact_tables(
         builder.reset(id);
         last_key.clear();
         while iter.valid() {
-            let val = iter.value();
+            let mut val = iter.value();
             let key = iter.key();
             let kv_size = val.encoded_size() + key.len();
             // See if we need to skip this key.
@@ -1255,7 +1278,7 @@ pub(crate) fn compact_tables(
                         continue;
                     }
                 } else {
-                    match filter(req.safe_ts, req.cf as usize, val) {
+                    match filter(req.safe_ts, req.cf as usize, val.clone()) {
                         Decision::Keep => {}
                         Decision::Drop => {
                             iter.next_all_version();
@@ -1264,7 +1287,7 @@ pub(crate) fn compact_tables(
                         Decision::MarkTombStone => {
                             if req.overlap {
                                 // There may have old versions for this key, so convert to delete tombstone.
-                                builder.add(key, table::Value::new_tombstone(val.version));
+                                builder.add(key, &mut table::Value::new_tombstone(val.version));
                             }
                             iter.next_all_version();
                             continue;
@@ -1272,7 +1295,7 @@ pub(crate) fn compact_tables(
                     }
                 }
             }
-            builder.add(key, val);
+            builder.add(key, &mut val);
             iter.next_all_version();
         }
         if builder.is_empty() {
@@ -1327,7 +1350,7 @@ fn filter(safe_ts: u64, cf: usize, val: table::Value) -> Decision {
     if cf == WRITE_CF {
         if user_meta.len() == USER_META_SIZE {
             let um = UserMeta::from_slice(user_meta);
-            if um.commit_ts < safe_ts && val.get_value().is_empty() {
+            if um.commit_ts < safe_ts && val.is_value_empty() {
                 return Decision::MarkTombStone;
             }
         }
@@ -1497,7 +1520,7 @@ fn compact_destroy_range(
                     while iter.valid() {
                         let key = iter.key();
                         if !del_prefixes.cover_prefix(key) {
-                            builder.add(cf, key, iter.value());
+                            builder.add(cf, key, &mut iter.value());
                         }
                         iter.next_all_version();
                     }
@@ -1522,7 +1545,7 @@ fn compact_destroy_range(
             while iter.valid() {
                 let key = iter.key();
                 if !del_prefixes.cover_prefix(key) {
-                    builder.add(key, iter.value());
+                    builder.add(key, &mut iter.value());
                 }
                 iter.next_all_version();
             }
@@ -1609,11 +1632,11 @@ fn compact_truncate_ts(
                     iter.rewind();
                     while iter.valid() {
                         let key = iter.key();
-                        let value = iter.value();
+                        let mut value = iter.value();
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                         // TODO: handle async commit
                         if cf == LOCK_CF || value.version <= truncate_ts {
-                            builder.add(cf, key, value);
+                            builder.add(cf, key, &mut value);
                         }
                         iter.next_all_version();
                     }
@@ -1637,11 +1660,11 @@ fn compact_truncate_ts(
             iter.rewind();
             while iter.valid() {
                 let key = iter.key();
-                let value = iter.value();
+                let mut value = iter.value();
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                 // TODO: handle async commit
                 if cf as usize == LOCK_CF || value.version <= truncate_ts {
-                    builder.add(key, value);
+                    builder.add(key, &mut value);
                 }
                 iter.next_all_version();
             }
@@ -1730,7 +1753,7 @@ fn compact_trim_over_bound(
                         if key >= req.end.as_slice() {
                             break;
                         }
-                        builder.add(cf, key, iter.value());
+                        builder.add(cf, key, &mut iter.value());
                         iter.next_all_version();
                     }
                 }
@@ -1756,7 +1779,7 @@ fn compact_trim_over_bound(
                 if key >= req.end.as_slice() {
                     break;
                 }
-                builder.add(key, iter.value());
+                builder.add(key, &mut iter.value());
                 iter.next_all_version();
             }
             if builder.is_empty() {

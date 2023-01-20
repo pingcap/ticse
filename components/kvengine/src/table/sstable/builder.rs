@@ -3,11 +3,14 @@
 use std::{convert::TryFrom, mem, slice};
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, BytesMut, Bytes};
 use farmhash;
 use xorf::BinaryFuse8;
+use std::collections::HashMap;
 
-use super::super::table::Value;
+use crate::table::{BIT_HAS_OLD_VERSION, blobtable::builder::BlobTableBuilder as BlobTableBuilder};
+
+use super::super::table::{Value};
 
 pub const CRC32C: u8 = 1;
 pub const PROP_KEY_SMALLEST: &str = "smallest";
@@ -26,7 +29,6 @@ pub const LZ4_COMPRESSION: u8 = 1;
 pub const ZSTD_COMPRESSION: u8 = 2;
 pub const TABLE_FORMAT_V1: u16 = 1;
 pub const MAGIC_NUMBER: u32 = 2940551257;
-pub const META_HAS_OLD: u8 = 1 << 1;
 pub const BLOCK_ADDR_SIZE: usize = mem::size_of::<BlockAddress>();
 
 #[derive(Clone, Copy)]
@@ -107,10 +109,10 @@ impl EntrySlice {
 
 #[derive(Default)]
 pub struct Builder {
-    fid: u64,
-
+    sst_fid: u64,
     block_builder: BlockBuilder,
     old_builder: BlockBuilder,
+    pub blob_builder: Option<BlobTableBuilder>,
     block_size: usize,
     checksum_tp: u8,
     key_hashes: Vec<u64>,
@@ -119,26 +121,52 @@ pub struct Builder {
     max_ts: u64,
     old_entries: u32,
     tombs: u32,
-    // Total size of key-value before compression of latest entries, excluding meta and version field.
+    /// Total size of key-value before compression of latest entries, excluding meta and version field.
     kv_size: u64,
+    /// The key is the blob storage fid and the value is the total
+    /// size of active blobs in that file.
+    in_use_blob_size: HashMap<u64, u64>,
+    // Any value larger than this will be stor4ed in blob storage.
+    max_value_size: usize,
 }
+
+// FIXME: 16 is an arbitrary value, should be configurable.
+const MAX_VALUE_SIZE: usize = 16usize;
 
 impl Builder {
     // compression_lvl is the compression level for zstd compression only.
-    pub fn new(fid: u64, block_size: usize, compression_tp: u8, compression_lvl: i32) -> Self {
+    pub fn new(sst_fid: u64, block_size: usize, compression_tp: u8, compression_lvl: i32) -> Self {
         let mut x = Self::default();
-        x.fid = fid;
+        x.sst_fid = sst_fid;
         x.checksum_tp = CRC32C;
         x.block_size = block_size;
         x.block_builder.compression_tp = compression_tp;
         x.block_builder.compression_lvl = compression_lvl;
         x.old_builder.compression_tp = compression_tp;
         x.old_builder.compression_lvl = compression_lvl;
+        x.max_value_size = MAX_VALUE_SIZE;
         x
     }
 
-    pub fn reset(&mut self, fid: u64) {
-        self.fid = fid;
+    // compression_lvl is the compression level for zstd compression only.
+    pub fn new_with_blob_builder(sst_fid: u64, blob_fid: u64, block_size: usize, compression_tp: u8, compression_lvl: i32) -> Self {
+        let mut x = Self::default();
+        x.sst_fid = sst_fid;
+        x.blob_builder = Some(BlobTableBuilder::new(blob_fid));
+        x.checksum_tp = CRC32C;
+        x.block_size = block_size;
+        x.block_builder.compression_tp = compression_tp;
+        x.block_builder.compression_lvl = compression_lvl;
+        x.old_builder.compression_tp = compression_tp;
+        x.old_builder.compression_lvl = compression_lvl;
+        x.max_value_size = MAX_VALUE_SIZE;
+        x.in_use_blob_size.entry(blob_fid).or_insert_with(|| 0);
+        x
+    }
+
+    pub fn reset(&mut self, sst_fid: u64) {
+        self.sst_fid = sst_fid;
+        // FIXME: We need to pass a new blob fid to blob_builder and reset it.
         self.block_builder.reset_all();
         self.old_builder.reset_all();
         self.key_hashes.truncate(0);
@@ -156,21 +184,34 @@ impl Builder {
         buf.put_slice(val);
     }
 
-    pub fn add(&mut self, key: &[u8], val: Value) {
+    pub fn add(&mut self, key: &[u8], val: &mut Value) {
         if self.block_builder.same_last_key(key) {
             self.block_builder
                 .set_last_entry_old_ver_if_zero(val.version);
-            self.old_builder.add_entry(key, val);
+            self.old_builder.add_entry(key, (*val).clone());
             self.old_entries += 1;
         } else {
             // Only try to finish block when the key is different than last.
             if self.block_builder.need_finish_block(self.block_size) {
-                self.block_builder.finish_block(self.fid, self.checksum_tp);
+                self.block_builder.finish_block(self.sst_fid, self.checksum_tp);
             }
             if self.old_builder.need_finish_block(self.block_size) {
-                self.old_builder.finish_block(self.fid, self.checksum_tp);
+                self.old_builder.finish_block(self.sst_fid, self.checksum_tp);
             }
-            self.block_builder.add_entry(key, val);
+
+            if val.value_len() > self.max_value_size && !self.blob_builder.is_none() {
+                let blob_builder = self.blob_builder.as_mut().unwrap();
+                let external_link = blob_builder.add((*val).clone()).unwrap();
+                let v = self.in_use_blob_size.entry(external_link.fid).
+                    or_insert_with(|| 0);
+                val.set_external_link(&external_link);
+                *v += val.blob_size() as u64;
+                self.kv_size += (key.len() + val.link_len()) as u64;
+            } else {
+                self.kv_size += (key.len() + val.value_len()) as u64;
+            }
+
+            self.block_builder.add_entry(key, (*val).clone());
             self.key_hashes.push(farmhash::fingerprint64(key));
             if self.smallest.is_empty() {
                 self.smallest.extend_from_slice(key);
@@ -178,7 +219,6 @@ impl Builder {
             if self.max_ts < val.version {
                 self.max_ts = val.version;
             }
-            self.kv_size += (key.len() + val.value_len()) as u64;
         }
         if val.value_len() == 0 {
             self.tombs += 1;
@@ -198,10 +238,10 @@ impl Builder {
         if self.block_builder.block.kv_size > 0 {
             let last_key = self.block_builder.block.tmp_keys.get_last();
             self.biggest.extend_from_slice(last_key);
-            self.block_builder.finish_block(self.fid, self.checksum_tp);
+            self.block_builder.finish_block(self.sst_fid, self.checksum_tp);
         }
         if self.old_builder.block.kv_size > 0 {
-            self.old_builder.finish_block(self.fid, self.checksum_tp);
+            self.old_builder.finish_block(self.sst_fid, self.checksum_tp);
         }
         assert_eq!(self.block_builder.block_keys.length() > 0, true);
         data_buf.extend_from_slice(self.block_builder.buf.as_slice());
@@ -238,10 +278,19 @@ impl Builder {
         footer.table_format_version = TABLE_FORMAT_V1;
         footer.magic = MAGIC_NUMBER;
         data_buf.extend_from_slice(footer.marshal());
+
+        let mut blob_bytes: Option<Bytes> = None;
+
+        if !self.blob_builder.is_none() {
+           let blob_builder = self.blob_builder.as_ref().unwrap();
+           blob_bytes = Some(blob_builder.finish(self.get_smallest(), self.get_biggest()));
+        }
+
         BuildResult {
-            id: self.fid,
+            id: self.sst_fid,
             smallest: self.smallest.clone(),
             biggest: self.biggest.clone(),
+            blob_bytes: blob_bytes,
         }
     }
 
@@ -275,6 +324,12 @@ impl Builder {
             buf,
             PROP_KEY_KV_SIZE.as_bytes(),
             &self.kv_size.to_le_bytes(),
+        );
+        let bytes = bincode::serialize(&self.in_use_blob_size).unwrap();
+        Builder::add_property(
+            buf,
+            PROP_KEY_IN_USE_BLOB_SIZE.as_bytes(),
+            &bytes,
         );
         if self.checksum_tp == CRC32C {
             let checksum = crc32c::crc32c(&buf[(origin_len + 4)..]);
@@ -377,15 +432,17 @@ impl BlockBuffer {
         let mut meta = v.meta;
         let old_ver = self.old_vers[i];
         if old_ver != 0 {
-            meta |= META_HAS_OLD;
+            meta |= BIT_HAS_OLD_VERSION;
         } else {
             // The val meta from the old table may have `metaHasOld` flag, need to unset it.
-            meta &= !META_HAS_OLD;
+            meta &= !BIT_HAS_OLD_VERSION;
         }
         buf.push(meta);
-        buf.put_u64_le(v.version);
+        {
+            buf.extend_from_slice(&Value::get_encoded_version(v.version));
+        }
         if old_ver != 0 {
-            buf.put_u64_le(old_ver);
+            buf.extend_from_slice(&Value::get_encoded_version(old_ver));
         }
         buf.push(v.user_meta().len() as u8);
         buf.extend_from_slice(v.user_meta());
@@ -418,13 +475,13 @@ impl BlockBuilder {
         if self.block.old_vers[last_old_ver_idx] == 0 {
             self.block.old_vers[last_old_ver_idx] = ver;
             let last_entry_size_idx = self.block.entry_sizes.len() - 1;
-            self.block.entry_sizes[last_entry_size_idx] += 8;
+            self.block.entry_sizes[last_entry_size_idx] += Value::get_encoded_version_len(ver) as u32;
         }
     }
 
     fn add_entry(&mut self, key: &[u8], val: Value) {
         self.block.tmp_keys.append(key);
-        self.block.tmp_vals.append_value(val);
+        self.block.tmp_vals.append_value(val.clone());
         self.block.old_vers.push(0);
         let entry_size = 2 + key.len() + val.encoded_size();
         self.block.entry_sizes.push(entry_size as u32);
@@ -441,10 +498,10 @@ impl BlockBuilder {
         block_size > target_block_size
     }
 
-    fn finish_block(&mut self, fid: u64, checksum_tp: u8) {
+    fn finish_block(&mut self, sst_fid: u64, checksum_tp: u8) {
         self.block_keys.append(self.block.tmp_keys.get_entry(0));
         self.block_addrs
-            .push(BlockAddress::new(fid, self.buf.len() as u32));
+            .push(BlockAddress::new(sst_fid, self.buf.len() as u32));
         self.buf.put_u32_le(0); // checksum place holder.
         let begin_off = self.buf.len();
         let common_prefix_len = self.get_block_common_prefix_len();
@@ -588,9 +645,9 @@ pub struct BlockAddress {
 }
 
 impl BlockAddress {
-    fn new(fid: u64, offset: u32) -> Self {
+    fn new(sst_fid: u64, offset: u32) -> Self {
         Self {
-            origin_fid: fid,
+            origin_fid: sst_fid,
             origin_off: offset,
             curr_off: offset,
         }
@@ -612,6 +669,7 @@ pub struct BuildResult {
     pub id: u64,
     pub smallest: Vec<u8>,
     pub biggest: Vec<u8>,
+    pub blob_bytes: Option<Bytes>,
 }
 
 fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {

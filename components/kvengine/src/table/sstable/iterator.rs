@@ -5,8 +5,13 @@ use std::mem;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 
-use super::{builder::META_HAS_OLD, SSTable};
-use crate::table::{search, sstable::BLOCK_FORMAT_V1, table, LocalAddr};
+use super::SSTable;
+use crate::table::{
+    search,
+    sstable::BLOCK_FORMAT_V1,
+    table::{self, Value},
+    LocalAddr,
+    is_old_version};
 
 #[derive(Default)]
 pub struct BlockIterator {
@@ -139,11 +144,15 @@ impl BlockIterator {
         let mut field_off = 2 + diff_key_len;
         self.meta = entry_data[field_off];
         field_off += 1;
-        self.ver = LittleEndian::read_u64(&entry_data[field_off..]);
-        field_off += 8;
-        if self.meta & META_HAS_OLD != 0 {
-            self.old_ver = LittleEndian::read_u64(&entry_data[field_off..]);
-            field_off += 8;
+        {
+            let (version, len) = Value::get_version(&entry_data[field_off..]);
+            self.ver = version;
+            field_off += len;
+        }
+        if is_old_version(self.meta) {
+            let (version, len) = Value::get_version(&entry_data[field_off..]);
+            self.old_ver = version;
+            field_off += len;
         } else {
             self.old_ver = 0;
         }
@@ -486,7 +495,11 @@ impl table::Iterator for TableIterator {
             &self.old_bi
         };
         let bin = bi.val_addr.get(bi.b.chunk());
-        table::Value::new_with_meta_version(bi.meta, bi.ver, bi.user_meta_len, bin)
+        let mut v = table::Value::new_with_meta_version(bi.meta, bi.ver, bi.user_meta_len, bin);
+        if v.is_external_link() {
+            self.t.deref(&mut v);
+        }
+        v
     }
 
     fn valid(&self) -> bool {

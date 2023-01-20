@@ -535,7 +535,7 @@ impl Iterator {
 
     pub fn item(&self) -> Item<'_> {
         Item {
-            val: self.val,
+            val: self.val.clone(),
             path: AccessPath::default(),
             phantom: Default::default(),
         }

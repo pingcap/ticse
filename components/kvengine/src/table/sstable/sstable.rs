@@ -11,9 +11,10 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use moka::sync::SegmentedCache;
 use xorf::{BinaryFuse8, Filter};
+use std::collections::HashMap;
 
 use super::{builder::*, iterator::TableIterator};
-use crate::table::{sstable::File, table::Result, *};
+use crate::table::{sstable::File, table::Result, blobtable::blobtable::BlobTable as BlobTable, *};
 
 #[derive(Clone)]
 pub struct SSTable {
@@ -35,6 +36,22 @@ impl SSTable {
     ) -> Result<Self> {
         let size = file.size();
         let core = SSTableCore::new(file, 0, size, cache, load_filter)?;
+        Ok(Self {
+            core: Arc::new(core),
+        })
+    }
+    
+    pub fn new_with_blob_table<F>(
+        file: Arc<dyn File>,
+        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        load_filter: bool,
+        f: F) -> Result<Self>
+        where F: FnOnce(&HashMap<u64, u64>) -> BlobTable {
+        let size = file.size();
+        let mut core = SSTableCore::new(file, 0,size, cache, load_filter)?;
+
+        core.bt = Some(f(core.in_use_blob_size.as_ref().unwrap()));
+
         Ok(Self {
             core: Arc::new(core),
         })
@@ -121,6 +138,10 @@ impl SSTable {
 
 pub struct SSTableCore {
     file: Arc<dyn File>,
+    /// FIXME: Currently we store a 1 -> N mapping from blob_fid to size. This
+    /// implies that we can stored blobs from a single SST in many BLOB files.
+    /// For now we assume a 1 -> 1 mapping.
+    bt: Option<BlobTable>,
     cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     filter: Option<BinaryFuse8>,
     start_off: u64,
@@ -132,6 +153,8 @@ pub struct SSTableCore {
     pub old_entries: u32,
     pub tombs: u32,
     pub kv_size: u64,
+    /// Map of blob file id to blob in use size for that file.
+    pub in_use_blob_size: Option<HashMap<u64, u64>>,
     pub idx: Index,
     pub old_idx: Index,
 }
@@ -142,8 +165,7 @@ impl SSTableCore {
         start_off: u64,
         end_off: u64,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
-        load_filter: bool,
-    ) -> Result<Self> {
+        load_filter: bool) -> Result<Self> {
         let size = end_off - start_off;
         let mut footer = Footer::default();
         if size < FOOTER_SIZE as u64 {
@@ -175,6 +197,7 @@ impl SSTableCore {
         let mut old_entries = 0;
         let mut tombs = 0;
         let mut kv_size = None;
+        let mut in_use_blob_size: Option<HashMap<u64, u64>> = None;
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
             prop_slice = remain;
@@ -192,10 +215,13 @@ impl SSTableCore {
                 tombs = LittleEndian::read_u32(val);
             } else if key == PROP_KEY_KV_SIZE.as_bytes() {
                 kv_size = Some(LittleEndian::read_u64(val));
+            } else if key == PROP_KEY_IN_USE_BLOB_SIZE.as_bytes() {
+                in_use_blob_size = Some(bincode::deserialize(val).unwrap());
             }
         }
         let mut core = Self {
             file,
+            bt: None,
             cache,
             filter: None,
             start_off,
@@ -207,6 +233,7 @@ impl SSTableCore {
             old_entries,
             tombs,
             kv_size: kv_size.unwrap_or(size),
+            in_use_blob_size: in_use_blob_size,
             idx,
             old_idx,
         };
@@ -370,6 +397,16 @@ impl SSTableCore {
 
     pub fn biggest(&self) -> &[u8] {
         self.biggest_buf.chunk()
+    }
+
+    pub fn deref(&self, v: &mut table::Value) {
+        assert!(v.is_external_link());
+        if let Some(bt) = &self.bt {
+            let external_link = v.get_external_link();
+            let blob = bt.get(&external_link).unwrap();
+            v.set_value(&blob);
+            assert!(v.is_external_data_loaded());
+        }
     }
 
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
@@ -540,39 +577,66 @@ pub(crate) static TEST_ID_ALLOC: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(test)]
+pub(crate) fn new_blob_table(map: &HashMap<u64, u64>, bytes: Bytes) -> BlobTable {
+    assert_eq!(map.keys().len(), 1);
+    let (blob_fid, _) = match map.iter().next() {
+        Some((&fid, &size)) => (fid, size),
+        None => panic!("sstable.in_use_blob_size can't be empty!"),
+    };
+    let blob_file = sstable::InMemFile::new(blob_fid, bytes);
+    BlobTable::new(Arc::new(blob_file)).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn get_test_value(n: usize) -> String {
+    format!("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx - {}", n)
+}
+
+#[cfg(test)]
 pub(crate) fn generate_key_values(prefix: &str, n: usize) -> Vec<(String, String)> {
-    let mut results = Vec::with_capacity(n);
     assert!(n <= 10000);
+    let mut results = Vec::with_capacity(n);
     for i in 0..n {
         let k = test_key(prefix, i);
-        let v = format!("{}", i);
+        let v = get_test_value(i);
         results.push((k, v));
     }
     results
 }
 
 #[cfg(test)]
-pub(crate) fn build_test_table_with_kvs(key_vals: Vec<(String, String)>) -> Arc<dyn File> {
-    let id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let mut builder = new_table_builder_for_test(id);
-    for (k, v) in key_vals {
-        let val_buf = Value::encode_buf(b'A', &[0], 0, v.as_bytes());
-        builder.add(k.as_bytes(), Value::decode(val_buf.as_slice()));
+pub(crate) fn build_test_table_with_kvs(kvs: &Vec<(String, String)>, load_filter: bool) -> SSTable {
+    let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let blob_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let mut sst_builder = new_table_builder_for_test(sst_fid, blob_fid);
+    let meta = 0u8;
+
+    for (k, v) in kvs {
+        let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
+        let value = &mut Value::decode(value_buf.as_slice());
+        sst_builder.add(k.as_bytes(), value);
     }
-    let mut buf = BytesMut::with_capacity(builder.estimated_size());
-    builder.finish(0, &mut buf);
-    Arc::new(sstable::InMemFile::new(id, buf.freeze()))
+
+    let mut buf = BytesMut::with_capacity(sst_builder.estimated_size());
+    let result = sst_builder.finish(0, &mut buf);
+    let sst_file = sstable::InMemFile::new(sst_fid, buf.freeze());
+    let bt_create= |map: &HashMap<u64, u64>| {
+        assert!(!result.blob_bytes.is_none());
+        new_blob_table(map, result.blob_bytes.unwrap())
+    };
+    SSTable::new_with_blob_table(Arc::new(sst_file), new_test_cache(), load_filter, bt_create).unwrap()
+    // SSTable::new(Arc::new(sst_file), new_test_cache(), load_filter).unwrap()
 }
 
 #[cfg(test)]
-pub(crate) fn new_table_builder_for_test(id: u64) -> Builder {
-    Builder::new(id, 4096, NO_COMPRESSION, 0)
+pub(crate) fn new_table_builder_for_test(sst_fid: u64, blob_fid: u64) -> Builder {
+    Builder::new_with_blob_builder(sst_fid, blob_fid, 4096, NO_COMPRESSION, 0)
 }
 
 #[cfg(test)]
-pub(crate) fn build_test_table_with_prefix(prefix: &str, n: usize) -> Arc<dyn File> {
+pub(crate) fn build_test_table_with_prefix(prefix: &str, n: usize, load_filter: bool) -> (SSTable, Vec<(String, String)>) {
     let kvs = generate_key_values(prefix, n);
-    build_test_table_with_kvs(kvs)
+    (build_test_table_with_kvs(&kvs, load_filter), kvs)
 }
 
 #[cfg(test)]
@@ -595,35 +659,46 @@ mod tests {
     use super::*;
     use crate::Iterator;
 
-    fn build_multi_vesion_table(mut key_vals: Vec<(String, String)>) -> (Arc<dyn File>, usize) {
-        let id = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut builder = new_table_builder_for_test(id);
-        key_vals.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut all_cnt = key_vals.len();
-        for (k, v) in &key_vals {
+    fn create_sst_with_blob_table(prefix: &str, n: usize, load_filter: bool) -> (SSTable, Vec<(String, String)>) {
+        let kvs = generate_key_values(prefix, n);
+        (build_test_table_with_kvs(&kvs, load_filter), kvs)
+    }
+
+    fn create_multi_version_sst_with_blob_table(mut kvs: Vec<(String, String)>) -> (SSTable, usize) {
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1;
+        let blob_fid = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_fid, blob_fid);
+        kvs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut all_cnt = kvs.len();
+        let meta = 0u8;
+        for (k, v) in &kvs {
             let val_str = format!("{}_{}", v, 9);
-            let val_buf = Value::encode_buf(b'A', &[0], 9, val_str.as_bytes());
-            builder.add(k.as_bytes(), Value::decode(val_buf.as_slice()));
+            let val_buf = Value::encode_buf(meta, &[0], 9, val_str.as_bytes());
+            sst_builder.add(k.as_bytes(), &mut Value::decode(val_buf.as_slice()));
             let mut r = rand::thread_rng();
             for i in (1..=8).rev() {
                 if r.gen_range(0..4) == 0usize {
                     let val_str = format!("{}_{}", v, i);
-                    let val_buf = Value::encode_buf(b'A', &[0], i, val_str.as_bytes());
-                    builder.add(k.as_bytes(), Value::decode(val_buf.as_slice()));
+                    let val_buf = Value::encode_buf(meta, &[0], i, val_str.as_bytes());
+                    sst_builder.add(k.as_bytes(), &mut Value::decode(val_buf.as_slice()));
                     all_cnt += 1;
                 }
             }
         }
-        let mut buf = BytesMut::with_capacity(builder.estimated_size());
-        builder.finish(0, &mut buf);
-        (Arc::new(sstable::InMemFile::new(id, buf.freeze())), all_cnt)
-    }
+        let mut sst_buf = BytesMut::with_capacity(sst_builder.estimated_size());
+        let result = sst_builder.finish(0, &mut sst_buf);
+        let sst_file = Arc::new(sstable::InMemFile::new(sst_fid, sst_buf.freeze()));
+        let bt_create = |map: &HashMap<u64, u64>| {
+            assert!(!result.blob_bytes.is_none());
+            new_blob_table(map, result.blob_bytes.unwrap())
+        };
+        (SSTable::new_with_blob_table(sst_file, new_test_cache(), true, bt_create).unwrap(), all_cnt)
+}
 
     #[test]
     fn test_table_iterator() {
         for n in 99..=101 {
-            let file = build_test_table_with_prefix("key", n);
-            let t = SSTable::new(file, new_test_cache(), true).unwrap();
+            let (t, _) = create_sst_with_blob_table("key", n, true);
             let mut it = t.new_iterator(false, true);
             let mut count = 0;
             it.rewind();
@@ -631,7 +706,7 @@ mod tests {
                 let k = it.key();
                 assert_eq!(k, test_key("key", count).as_bytes());
                 let v = it.value();
-                assert_eq!(v.get_value(), format!("{}", count).as_bytes());
+                assert_eq!(v.get_value(), get_test_value(count).as_bytes());
                 count += 1;
                 it.next()
             }
@@ -640,9 +715,7 @@ mod tests {
 
     #[test]
     fn test_point_get() {
-        let kvs = generate_key_values("key", 8000);
-        let tf = build_test_table_with_kvs(kvs);
-        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
+        let (t, _) = create_sst_with_blob_table("key", 8000, true);
         for i in 0..8000 {
             let k = test_key("key", i);
             let k_h = farmhash::fingerprint64(k.as_bytes());
@@ -661,14 +734,12 @@ mod tests {
     fn test_seek_to_first() {
         let nums = &[99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
-            let tf = build_test_table_with_prefix("key", *n);
-            let t = SSTable::new(tf, new_test_cache(), true).unwrap();
+            let (t, _) = create_sst_with_blob_table("key", *n, true);
             let mut it = t.new_iterator(false, true);
             it.rewind();
             assert!(it.valid());
             let v = it.value();
-            assert_eq!(v.get_value(), "0".as_bytes());
-            assert_eq!(v.meta, b'A');
+            assert_eq!(v.get_value(), get_test_value(0).as_bytes());
             assert_eq!(v.user_meta(), &[0u8]);
         }
     }
@@ -692,20 +763,19 @@ mod tests {
     fn test_seek_to_last() {
         let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
-            let tf = build_test_table_with_prefix("key", n);
-            let t = SSTable::new(tf, new_test_cache(), true).unwrap();
+            let (t, _) = create_sst_with_blob_table("key", n, true);
             let mut it = t.new_iterator(true, true);
             it.rewind();
             assert!(it.valid());
             let v = it.value();
-            assert_eq!(v.get_value(), format!("{}", n - 1).as_bytes());
-            assert_eq!(v.meta, b'A');
+            assert_eq!(v.get_value(), get_test_value(n - 1).as_bytes());
+            assert!(v.is_external_link());
             assert_eq!(v.user_meta(), &[0u8]);
             it.next();
             assert!(it.valid());
             let v = it.value();
-            assert_eq!(v.get_value(), format!("{}", n - 2).as_bytes());
-            assert_eq!(v.meta, b'A');
+            assert_eq!(v.get_value(), get_test_value(n - 2).as_bytes());
+            assert!(v.is_external_link());
             assert_eq!(v.user_meta(), &[0u8]);
         }
     }
@@ -721,8 +791,7 @@ mod tests {
             TestData::new("k9999", true, "k9999"),
             TestData::new("z", false, ""),
         ];
-        let tf = build_test_table_with_prefix("k", 10000);
-        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
+        let (t, _)  = create_sst_with_blob_table("k", 10000, true);
         let mut it = t.new_iterator(false, true);
         for td in test_datas {
             it.seek(td.input.as_bytes());
@@ -746,8 +815,7 @@ mod tests {
             TestData::new("k9999", true, "k9999"),
             TestData::new("z", true, "k9999"),
         ];
-        let tf = build_test_table_with_prefix("k", 10000);
-        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
+        let (t, _) = create_sst_with_blob_table("k", 10000, true);
         let mut it = t.new_iterator(true, true);
         for td in test_datas {
             it.seek(td.input.as_bytes());
@@ -762,10 +830,9 @@ mod tests {
 
     #[test]
     fn test_iterate_from_start() {
-        let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
+        let nums = vec![99 , 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
-            let file = build_test_table_with_prefix("key", n);
-            let t = SSTable::new(file, new_test_cache(), true).unwrap();
+            let (t, _) = create_sst_with_blob_table("key", n, true);
             let mut it = t.new_iterator(false, true);
             let mut count = 0;
             it.rewind();
@@ -774,8 +841,8 @@ mod tests {
                 let k = it.key();
                 assert_eq!(k, test_key("key", count).as_bytes());
                 let v = it.value();
-                assert_eq!(v.get_value(), format!("{}", count).as_bytes());
-                assert_eq!(v.meta, b'A');
+                assert_eq!(v.get_value(), get_test_value(count).as_bytes());
+                assert!(v.is_external_link());
                 count += 1;
                 it.next()
             }
@@ -786,8 +853,7 @@ mod tests {
     fn test_iterate_from_end() {
         let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
-            let file = build_test_table_with_prefix("key", n);
-            let t = SSTable::new(file, new_test_cache(), true).unwrap();
+            let (t, _) = create_sst_with_blob_table("key", n, true);
             let mut it = t.new_iterator(true, true);
             it.seek("zzzzzz".as_bytes()); // Seek to end, an invalid element.
             assert!(it.valid());
@@ -795,8 +861,8 @@ mod tests {
             for i in (0..n).rev() {
                 assert!(it.valid());
                 let v = it.value();
-                assert_eq!(v.get_value(), format!("{}", i).as_bytes());
-                assert_eq!(v.meta, b'A');
+                assert_eq!(v.get_value(), get_test_value(i).as_bytes());
+                assert!(v.is_external_link());
                 it.next();
             }
             it.next();
@@ -806,8 +872,7 @@ mod tests {
 
     #[test]
     fn test_table() {
-        let tf = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
+        let (t, _) = create_sst_with_blob_table("key", 10000, true);
         let mut it = t.new_iterator(false, true);
         let mut kid = 1010_usize;
         let seek = test_key("key", kid);
@@ -829,9 +894,7 @@ mod tests {
 
     #[test]
     fn test_iterate_back_and_forth() {
-        let tf = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
-
+        let (t, _)  = create_sst_with_blob_table("key", 10000, true);
         let seek = test_key("key", 1010);
         let mut it = t.new_iterator(false, true);
         it.seek(seek.as_bytes());
@@ -867,8 +930,8 @@ mod tests {
     #[test]
     fn test_iterate_multi_version() {
         let num = 4000;
-        let (tf, all_cnt) = build_multi_vesion_table(generate_key_values("key", num));
-        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
+        let kvs = generate_key_values("key", num);
+        let (t, all_cnt) = create_multi_version_sst_with_blob_table(kvs);
         let mut it = t.new_iterator(false, true);
         let mut it_cnt = 0;
         let mut last_key = BytesMut::new();
@@ -921,16 +984,15 @@ mod tests {
 
     #[test]
     fn test_uni_iterator() {
-        let tf = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(tf, new_test_cache(), true).unwrap();
+        let (t, _)  = create_sst_with_blob_table("key", 10000, true);
         {
             let mut it = t.new_iterator(false, true);
             let mut cnt = 0;
             it.rewind();
             while it.valid() {
                 let v = it.value();
-                assert_eq!(v.get_value(), format!("{}", cnt).as_bytes());
-                assert_eq!(v.meta, b'A');
+                assert_eq!(v.get_value(), get_test_value(cnt).as_bytes());
+                assert!(v.is_external_link());
                 cnt += 1;
                 it.next();
             }
@@ -942,8 +1004,8 @@ mod tests {
             it.rewind();
             while it.valid() {
                 let v = it.value();
-                assert_eq!(v.get_value(), format!("{}", 10000 - 1 - cnt).as_bytes());
-                assert_eq!(v.meta, b'A');
+                assert_eq!(v.get_value(), get_test_value(10000 - 1 - cnt).as_bytes());
+                assert!(v.is_external_link());
                 cnt += 1;
                 it.next();
             }
@@ -952,9 +1014,7 @@ mod tests {
 
     #[test]
     fn test_build_and_load_filter() {
-        let kvs = generate_key_values("key", 10000);
-        let tf = build_test_table_with_kvs(kvs.clone());
-        let t = SSTable::new(tf, new_test_cache(), false).unwrap();
+        let (t, kvs) = create_sst_with_blob_table("key", 10000, false);
         let cache_key = BlockCacheKey::new(t.id(), t.filter_offset());
         assert!(t.cache.as_ref().unwrap().get(&cache_key).is_none());
         let filter = t.load_filter().unwrap();
@@ -967,8 +1027,7 @@ mod tests {
 
     #[bench]
     fn bench_load_filter(b: &mut test::Bencher) {
-        let file = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(file, new_test_cache(), true).unwrap();
+        let (t, _)  = create_sst_with_blob_table("key", 10000, true);
         b.iter(|| {
             test::black_box(t.load_filter().unwrap());
         });
@@ -976,8 +1035,7 @@ mod tests {
 
     #[bench]
     fn bench_cache_filter(b: &mut test::Bencher) {
-        let file = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(file, new_test_cache(), true).unwrap();
+        let (t, _)  = create_sst_with_blob_table("key", 10000, true);
         t.load_filter().unwrap();
         let cache_key = BlockCacheKey::new(t.id(), t.filter_offset());
         b.iter(|| {
@@ -987,8 +1045,7 @@ mod tests {
 
     #[bench]
     fn bench_decode_filter(b: &mut test::Bencher) {
-        let file = build_test_table_with_prefix("key", 10000);
-        let t = SSTable::new(file, new_test_cache(), true).unwrap();
+        let (t, _)  = create_sst_with_blob_table("key", 10000, true);
         let data = t.read_filter_data_from_file().unwrap();
         b.iter(|| {
             test::black_box(t.decode_filter(&data).unwrap());

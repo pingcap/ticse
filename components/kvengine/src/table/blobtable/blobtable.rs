@@ -4,8 +4,9 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 
 use super::builder::*;
-use crate::table::{sstable::File, Error, Result};
+use crate::table::{ExternalLink, sstable::File, Error, Result};
 
+#[allow(dead_code)]
 pub struct BlobTable {
     file: Arc<dyn File>,
     footer: BlobFooter,
@@ -46,16 +47,16 @@ impl BlobTable {
         })
     }
 
-    pub fn get(&self, offset: u32, size: u32) -> Result<Bytes> {
+    pub fn get(&self, external_link: &ExternalLink) -> Result<Bytes> {
         let mut data = self.file.read(
-            offset as u64,
-            size as usize + mem::size_of::<Checksum>() + mem::size_of::<ValueLength>(),
+            external_link.offset as u64,
+            external_link.len as usize + mem::size_of::<Checksum>() + mem::size_of::<ValueLength>(),
         )?;
         let checksum = LittleEndian::read_u32(&data);
         data.advance(4);
         let val_len = LittleEndian::read_u32(&data);
         data.advance(4);
-        assert!(val_len == size);
+        assert_eq!(val_len, external_link.len);
         let val = data.chunk();
         if self.footer.checksum_type == CRC32C {
             if checksum != crc32c::crc32c(val) {
@@ -81,27 +82,68 @@ fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use bytes::Bytes;
+
+    use rand::{
+        rngs::ThreadRng,
+        distributions::Alphanumeric,
+        Rng};
 
     use crate::table::{sstable, Value};
 
+    fn get_blob_text(max_len: usize, rng: &mut ThreadRng) -> String {
+        let len = rng.gen_range(1..max_len) as usize;
+        rng.sample_iter(&Alphanumeric)
+            .take(len)
+            .map(char::from)
+            .collect()
+    }
+
+    struct TestData {
+        value: Value,
+        blob: String,
+    }
+
+    impl TestData {
+        fn set_value(&mut self, blob: &Bytes) {
+            self.value.set_value(blob);
+        }
+    }
+
     #[test]
     fn test_basic() {
-        let mut builder = super::BlobTableBuilder::new(0, 0, 0);
-        let mut offsets = Vec::new();
-        for i in 0..100 {
-            let val_str = format!("test{}", i);
-            let val_buf = Value::encode_buf(b'A', &[0], 0, val_str.as_bytes());
-            let offset = builder.add(Value::decode(val_buf.as_slice()));
-            offsets.push(offset);
+        let mut rng = rand::thread_rng();
+        let mut builder = super::BlobTableBuilder::new(0);
+        let mut test_data = Vec::new();
+        let meta: u8 = 0;
+
+        for _ in 0..128 {
+            let blob = get_blob_text(8192, &mut rng);
+            let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
+            let mut value = Value::decode(encoded.as_slice());
+            // In this test assume that all values are converted to external links.
+            let external_link = builder.add(value.clone()).unwrap();
+            value.set_external_link(&external_link);
+            assert!(value.is_external_link());
+            assert!(!value.is_external_data_loaded());
+            assert!(value.link_len() > 0);
+            assert!(value.get_external_link() == external_link); 
+
+            test_data.push(TestData{ value: value, blob: blob });
         }
-        let file = sstable::InMemFile::new(1, builder.finish(b"smallest_key", b"biggest_key"));
+
+        let file = sstable::InMemFile::new(1, builder.finish("smallest_key".as_bytes(), "biggest_key".as_bytes()));
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
-        for i in 0..100 {
-            let expected_val = format!("test{}", i);
-            let val = table.get(offsets[i], expected_val.len() as u32).unwrap();
-            assert_eq!(val, expected_val.as_bytes());
+
+        for td in &mut test_data {
+            let external_link = td.value.get_external_link();
+            let blob = table.get(&external_link).unwrap();
+            td.set_value(&blob);
+            assert!(td.value.is_external_data_loaded());
+            assert_eq!(td.blob.as_bytes(), td.value.get_value());
         }
-        assert_eq!(table.smallest_key, "smallest_key".as_bytes());
+
         assert_eq!(table.biggest_key, "biggest_key".as_bytes());
+        assert_eq!(table.smallest_key, "smallest_key".as_bytes());
     }
 }
