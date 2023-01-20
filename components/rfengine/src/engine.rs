@@ -513,7 +513,6 @@ pub fn restore(
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
     dir: &Path,
-    load_raft_log: bool,
 ) {
     let store_meta = cluster_backup
         .get_stores()
@@ -541,26 +540,24 @@ pub fn restore(
         file.sync_data().unwrap();
     }
 
-    if load_raft_log {
-        let mut key_path_map = HashMap::new();
-        for peer in store_meta.get_manifest().get_peers() {
-            for file in peer.get_files() {
-                let rlog_key = raft_log_file_key(
-                    store_id,
-                    peer.get_peer_id(),
-                    file.get_first_index(),
-                    file.get_last_index(),
-                );
-                let path = raft_log_file_name(dir, peer.peer_id, file.first_index, file.last_index);
-                key_path_map.insert(rlog_key, path);
-            }
+    let mut key_path_map = HashMap::new();
+    for peer in store_meta.get_manifest().get_peers() {
+        for file in peer.get_files() {
+            let rlog_key = raft_log_file_key(
+                store_id,
+                peer.get_peer_id(),
+                file.get_first_index(),
+                file.get_last_index(),
+            );
+            let path = raft_log_file_name(dir, peer.peer_id, file.first_index, file.last_index);
+            key_path_map.insert(rlog_key, path);
         }
-        let keys: Vec<String> = key_path_map.keys().cloned().collect();
-        let objects = object_storage.get_objects(keys).unwrap();
-        for (key, data) in objects {
-            let path = key_path_map.get(&key).unwrap();
-            fs::write(path, &data).unwrap();
-        }
+    }
+    let keys: Vec<String> = key_path_map.keys().cloned().collect();
+    let objects = object_storage.get_objects(keys).unwrap();
+    for (key, data) in objects {
+        let path = key_path_map.get(&key).unwrap();
+        fs::write(path, &data).unwrap();
     }
 
     let manifest_file = OpenOptions::new()

@@ -8,8 +8,11 @@ use http::Request;
 use hyper::Body;
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
+use protobuf::Message;
 use security::{SecurityConfig, SecurityManager};
 use tikv_util::codec::bytes::decode_bytes;
+
+pub(crate) const KV_ENGINE_META_KEY: &[u8] = &[5];
 
 pub(crate) fn create_pd_client(
     security_conf: &SecurityConfig,
@@ -73,6 +76,18 @@ pub(crate) fn generate_etcd_connect_opt(
         );
     }
     Ok(option)
+}
+
+pub(crate) fn load_rf_engine_meta(
+    rf: &rfengine::RfEngine,
+    peer_id: u64,
+) -> Option<kvenginepb::ChangeSet> {
+    rf.get_state(peer_id, KV_ENGINE_META_KEY)
+        .map(|engine_meta_val| {
+            let mut cs = kvenginepb::ChangeSet::new();
+            cs.merge_from_bytes(&engine_meta_val).unwrap();
+            cs
+        })
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
