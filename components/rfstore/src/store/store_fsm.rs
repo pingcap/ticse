@@ -385,7 +385,8 @@ impl RegionMap {
                     self.region_ranges.remove(&end_key);
                 }
             }
-            self.region_ranges.insert(raw_end_key(region), region.get_id());
+            self.region_ranges
+                .insert(raw_end_key(region), region.get_id());
         }
     }
 
