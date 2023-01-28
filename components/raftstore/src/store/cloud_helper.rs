@@ -115,6 +115,7 @@ pub struct CloudSstReader {
     val_buf: Vec<u8>,
     start: Vec<u8>,
     end: Vec<u8>,
+    cs: kvenginepb::ChangeSet,
 }
 
 impl CloudSstReader {
@@ -132,6 +133,7 @@ impl CloudSstReader {
             val_buf: vec![],
             start,
             end,
+            cs: cs.change_set.clone(),
         };
         reader.iter.seek(&reader.start);
         reader.sync_iter();
@@ -158,6 +160,9 @@ impl CloudSstReader {
             }
             self.key_buf.encode_bytes(self.iter.key(), false).unwrap();
             let short_value = self.iter.value().get_value().to_vec();
+            if self.iter.value().user_meta().is_empty() {
+                panic!("empty user meta {:?}", self.cs);
+            }
             let mut user_meta = UserMeta::from_slice(self.iter.value().user_meta());
             self.key_buf.encode_u64_desc(user_meta.commit_ts);
             let write_type = if short_value.len() > 0 {
