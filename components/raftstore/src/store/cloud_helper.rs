@@ -175,6 +175,7 @@ impl CloudSstReader {
                 Some(short_value),
             );
             self.val_buf = write.as_ref().to_bytes();
+            return;
         }
     }
 
