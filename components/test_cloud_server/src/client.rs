@@ -29,6 +29,7 @@ use rfstore::store::RegionIDVer;
 use test_raftstore::TestPdClient;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
+    box_err,
     codec::bytes::{decode_bytes, encode_bytes},
     time::Instant,
 };
@@ -152,13 +153,15 @@ impl ClusterClient {
             m.set_value(gen_val(i));
             mutations.push(m)
         }
+        println!("mutations: {mutations:?}");
         let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
         let put_time = Instant::now();
         self.kv_prewrite(mutations.clone(), start_key, start_ts);
         let commit_ts = self.get_ts();
         self.kv_commit(keys, start_ts, commit_ts);
         let first = mutations.first().unwrap();
-        self.verify_key_value(first.get_key(), first.get_value(), put_time);
+        self.verify_key_value(first.get_key(), first.get_value(), put_time)
+            .unwrap();
         self.put_kv_in_ref_store(mutations);
         self.set_max_ts(commit_ts.into_inner());
     }
@@ -592,35 +595,51 @@ impl ClusterClient {
     }
 
     pub fn verify_data_with_ref_store(&mut self) {
-        let put_time = Instant::now();
         let ref_store = self.ref_store.lock().unwrap().clone();
-        for (k, v) in ref_store {
-            self.verify_key_value(&k, &v, put_time);
-        }
+        self.verify_data_with_given_ref_store(&ref_store)
+            .expect("verify_data_with_ref_store");
     }
 
-    pub fn verify_key_value(&mut self, key: &[u8], expect_val: &[u8], put_time: Instant) {
+    pub fn verify_data_with_given_ref_store(
+        &mut self,
+        ref_store: &RefStore,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let put_time = Instant::now();
+        for (k, v) in ref_store {
+            self.verify_key_value(&k, &v, put_time)?;
+        }
+        Ok(())
+    }
+
+    pub fn verify_key_value(
+        &mut self,
+        key: &[u8],
+        expect_val: &[u8],
+        put_time: Instant,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let (val, ctx) = self.must_get_key(key, put_time);
         if val.as_slice() != expect_val {
             let region_id = ctx.region_id;
             let region_ver = ctx.get_region_epoch().get_version();
-            panic!(
+            return Err(format!(
                 "val not equal for key {:?} on region {}:{}, db_len:{}, ref_store_len:{}",
                 key,
                 region_id,
                 region_ver,
                 val.len(),
                 expect_val.len()
-            );
+            )
+            .into());
         }
+        Ok(())
     }
 
     pub fn ref_store_contains_key(&self, key: &[u8]) -> bool {
         self.ref_store.lock().unwrap().contains_key(key)
     }
 
-    pub fn take_ref_store(&mut self) -> RefStore {
-        std::mem::take(&mut self.ref_store.lock().unwrap())
+    pub fn dump_ref_store(&mut self) -> RefStore {
+        self.ref_store.lock().unwrap().clone()
     }
 
     pub fn ingest_ref_store(&mut self, mut ref_store: RefStore) {
