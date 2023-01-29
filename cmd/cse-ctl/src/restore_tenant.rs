@@ -45,33 +45,52 @@ const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 10;
 type RestoreResult<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
 pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
-    let keyspace = args.keyspace_name.clone();
-    match execute_restore_keyspace_impl(args) {
+    match execute_restore_keyspace_impl(&args) {
         Ok(()) => {
-            println!("Restore tenant {} succeed", keyspace);
+            println!("Restore tenant {} succeed", args.keyspace_name);
         }
         Err(err) => {
-            eprintln!("Restore tenant {} error: {:?}", keyspace, err);
+            eprintln!("Restore tenant {} error: {:?}", args.keyspace_name, err);
         }
     }
 }
 
-fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
-    let config: RestoreConfig = match std::fs::read(args.config) {
+fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> RestoreResult<()> {
+    let config: RestoreConfig = match std::fs::read(&args.config) {
         Ok(data) => toml::from_slice(&data).unwrap(),
         Err(err) => {
             return Err(box_err!("failed to read config file {:?}", err));
         }
     };
-    let working_dir = match args.working_path {
+
+    let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
+    let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
+    let keyspace =
+        futures::executor::block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?;
+    assert_eq!(args.keyspace_name, keyspace.name);
+
+    restore_keyspace(
+        keyspace.id,
+        &args.name,
+        args.working_path.as_deref(),
+        &config,
+        pd_client,
+    )
+}
+
+pub fn restore_keyspace(
+    keyspace_id: u32,
+    backup_name: &str,
+    working_path: Option<&str>,
+    config: &RestoreConfig,
+    pd_client: Arc<dyn PdClient>,
+) -> RestoreResult<()> {
+    let working_dir = match working_path {
         Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
         None => TempDir::new(WORKING_PATH_PREFIX),
     }
     .unwrap();
     let working_path = working_dir.into_path();
-
-    let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
-    let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
@@ -79,17 +98,13 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
         .build()
         .unwrap();
 
-    let keyspace_id = {
-        let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?;
-        keyspace.id
-    };
     let (keyspace_start, keyspace_end) = get_keyspace_range(keyspace_id);
     println!(
         "Start restore tenant {} from backup <{}>, tenant id:{} range:[{:?},{:?})",
-        args.keyspace_name, args.name, keyspace_id, keyspace_start, keyspace_end
+        keyspace_id, backup_name, keyspace_id, keyspace_start, keyspace_end
     );
 
-    let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
+    let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, backup_name.to_owned());
     let dfs = Arc::new(s3fs);
     let mut cluster = BackupCluster::new(
         &cluster_backup,

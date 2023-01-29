@@ -29,7 +29,6 @@ use rfstore::store::RegionIDVer;
 use test_raftstore::TestPdClient;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
-    box_err,
     codec::bytes::{decode_bytes, encode_bytes},
     time::Instant,
 };
@@ -153,7 +152,6 @@ impl ClusterClient {
             m.set_value(gen_val(i));
             mutations.push(m)
         }
-        println!("mutations: {mutations:?}");
         let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
         let put_time = Instant::now();
         self.kv_prewrite(mutations.clone(), start_key, start_ts);

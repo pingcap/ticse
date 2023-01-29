@@ -1,17 +1,13 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    iter::FromIterator,
-    path::{Path, PathBuf},
-};
+use std::iter::FromIterator;
 
-use cse_ctl::{backup, restore};
+use cse_ctl::{backup, restore, restore_tenant};
 use kvengine::dfs::DFSConfig;
 use rand::Rng;
-use test_cloud_server::{client, ServerCluster};
+use test_cloud_server::{try_wait, ServerCluster};
 use tikv::config::TiKvConfig;
-use tikv_util::{info, time::Instant, warn};
-use tipb::ScalarFuncSig::DecimalAnyValue;
+use tikv_util::{info, warn};
 
 use crate::alloc_node_id;
 
@@ -51,11 +47,7 @@ fn test_inplace_restore_tenant() {
 
         // Import data.
         for keyspace_id in 0..=2 {
-            client.put_kv(
-                0..DATA_SIZE,
-                gen_keyspace_key(keyspace_id),
-                i_to_random_value,
-            );
+            client.put_kv(0..DATA_SIZE, gen_keyspace_key(keyspace_id), i_to_val_a);
         }
     }
     let origin_ref_store = client.dump_ref_store();
@@ -63,13 +55,13 @@ fn test_inplace_restore_tenant() {
     {
         // Execute backup.
         let backup_config = backup::BackupConfig {
-            dfs: dfs_config,
+            dfs: dfs_config.clone(),
             ..Default::default()
         };
         let backup_meta = backup::backup_cluster(
             backup_config,
             false,
-            backup_name,
+            backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             None,
         )
@@ -80,17 +72,36 @@ fn test_inplace_restore_tenant() {
     }
 
     {
-        let now = Instant::now();
-
-        // Put other data to keyspace 1.
-        let mut client1 = cluster.new_client();
-        client1.put_kv(0..DATA_SIZE, gen_keyspace_key(1), i_to_random_value);
-        client1.verify_data_with_ref_store();
+        // Put another data to keyspace 1.
+        client.put_kv(0..DATA_SIZE, gen_keyspace_key(1), i_to_val_b);
+        client.verify_data_with_ref_store();
         assert!(
             client
                 .verify_data_with_given_ref_store(&origin_ref_store)
                 .is_err()
         );
+
+        let config = restore::RestoreConfig {
+            dfs: dfs_config,
+            ..Default::default()
+        };
+        restore_tenant::restore_keyspace(1, &backup_name, None, &config, cluster.get_pd_client())
+            .unwrap();
+
+        // Retry as shard restore is asynchronously applied.
+        let ok = try_wait(
+            || {
+                client
+                    .verify_data_with_given_ref_store(&origin_ref_store)
+                    .is_ok()
+            },
+            10,
+        );
+        if !ok {
+            client
+                .verify_data_with_given_ref_store(&origin_ref_store)
+                .unwrap();
+        }
     }
 
     cluster.stop();
@@ -100,14 +111,13 @@ fn i_to_key(i: usize) -> Vec<u8> {
     format!("key_{:08}", i).into_bytes()
 }
 
-fn i_to_random_value(_i: usize) -> Vec<u8> {
-    let random_number: usize = rand::thread_rng().gen();
-    format!("value_{:20}", random_number).into_bytes()
+fn i_to_val_a(i: usize) -> Vec<u8> {
+    format!("A_{:08}", i).into_bytes()
 }
 
-// fn i_to_val(i: usize) -> Vec<u8> {
-//     format!("val_{:08}", i).into_bytes().repeat(100)
-// }
+fn i_to_val_b(i: usize) -> Vec<u8> {
+    format!("B_{:016}", i).into_bytes()
+}
 
 fn get_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
     let mut prefix = keyspace_id.to_be_bytes();
@@ -119,7 +129,6 @@ fn gen_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
     move |i: usize| -> Vec<u8> {
         let mut key = get_keyspace_prefix(keyspace_id);
         key.extend(i_to_key(i));
-        println!("key: {:?}", key);
         key
     }
 }
