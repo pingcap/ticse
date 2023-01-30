@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::collections::HashMap;
+use std::{cmp, collections::HashMap};
 
 use bytes::{Buf, BytesMut};
 use slog_global::info;
@@ -197,8 +197,17 @@ impl Engine {
     }
 
     pub fn flush_mem_table_for_restore(&self, shard: &Shard) {
-        let ver = shard.load_mem_table_version();
-        debug!("{} flush_mem_table_for_restore, ver: {}", shard.tag(), ver);
+        let ver = shard.base_version
+            + cmp::max(shard.get_write_sequence(), shard.get_meta_sequence())
+            + 1;
+        debug!(
+            "{} flush_mem_table_for_restore, ver: {}, base_ver: {}, write_seq: {}, meta_seq: {}",
+            shard.tag(),
+            ver,
+            shard.base_version,
+            shard.get_write_sequence(),
+            shard.get_meta_sequence(),
+        );
 
         self.switch_mem_table(shard, ver);
         self.set_shard_active(shard.id, true);
