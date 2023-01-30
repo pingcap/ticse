@@ -12,12 +12,9 @@ use protobuf::Message;
 use security::{SecurityConfig, SecurityManager};
 use tikv_util::codec::bytes::decode_bytes;
 
-pub(crate) const KV_ENGINE_META_KEY: &[u8] = &[5];
+pub const KV_ENGINE_META_KEY: &[u8] = &[5];
 
-pub(crate) fn create_pd_client(
-    security_conf: &SecurityConfig,
-    pd_conf: &pd_client::Config,
-) -> RpcClient {
+pub fn create_pd_client(security_conf: &SecurityConfig, pd_conf: &pd_client::Config) -> RpcClient {
     let security_mgr = Arc::new(
         SecurityManager::new(security_conf)
             .unwrap_or_else(|e| panic!("failed to create security manager: {:?}", e)),
@@ -27,7 +24,7 @@ pub(crate) fn create_pd_client(
         .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e))
 }
 
-pub(crate) fn get_all_stores_except_tiflash(
+pub fn get_all_stores_except_tiflash(
     pd_client: &dyn PdClient,
 ) -> Result<Vec<Store>, pd_client::Error> {
     Ok(pd_client
@@ -42,10 +39,7 @@ pub(crate) fn get_all_stores_except_tiflash(
         .collect())
 }
 
-pub(crate) async fn send_request_to_store(
-    req: Request<Body>,
-    store: Store,
-) -> Result<Bytes, String> {
+pub async fn send_request_to_store(req: Request<Body>, store: Store) -> Result<Bytes, String> {
     let client = hyper::Client::new();
     let resp = client.request(req).await;
     if resp.is_err() {
@@ -63,7 +57,7 @@ pub(crate) async fn send_request_to_store(
     }
 }
 
-pub(crate) fn generate_etcd_connect_opt(
+pub fn generate_etcd_connect_opt(
     security: &SecurityConfig,
 ) -> Result<ConnectOptions, Box<dyn Error>> {
     let mut option = ConnectOptions::new();
@@ -78,10 +72,7 @@ pub(crate) fn generate_etcd_connect_opt(
     Ok(option)
 }
 
-pub(crate) fn load_rf_engine_meta(
-    rf: &rfengine::RfEngine,
-    peer_id: u64,
-) -> Option<kvenginepb::ChangeSet> {
+pub fn load_rf_engine_meta(rf: &rfengine::RfEngine, peer_id: u64) -> Option<kvenginepb::ChangeSet> {
     rf.get_state(peer_id, KV_ENGINE_META_KEY)
         .map(|engine_meta_val| {
             let mut cs = kvenginepb::ChangeSet::new();
