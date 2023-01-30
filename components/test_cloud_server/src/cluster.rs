@@ -351,7 +351,7 @@ where
     false
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct ClusterDataStats {
     regions: HashMap<u64, RegionShardStats>,
 }

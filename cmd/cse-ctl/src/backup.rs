@@ -122,7 +122,8 @@ fn execute_incremental_backup(config: BackupConfig, name: String, interval: Dura
     loop {
         match backup_cluster(
             config.clone(),
-            true,
+            true, /* incremental */
+            true, /* backup_pd */
             name.clone(),
             &pd_client,
             cluster_backup_meta.clone(),
@@ -135,7 +136,14 @@ fn execute_incremental_backup(config: BackupConfig, name: String, interval: Dura
                 if need_full_backup(&e) {
                     warn!("Incremental backup fails {:?}, fallback to full backup", e);
                     // If incremental backup fails, restart full backup automatically.
-                    match backup_cluster(config.clone(), false, name.clone(), &pd_client, None) {
+                    match backup_cluster(
+                        config.clone(),
+                        false, /* incremental */
+                        true,  /* backup_pd */
+                        name.clone(),
+                        &pd_client,
+                        None,
+                    ) {
                         Ok(meta) => cluster_backup_meta = Some(meta),
                         Err(e) => {
                             error!("Full backup still fail {:?}", e);
@@ -153,7 +161,11 @@ fn execute_incremental_backup(config: BackupConfig, name: String, interval: Dura
 
 fn execute_full_backup(config: BackupConfig, name: String) {
     let pd_client = create_pd_client(&config.security, &config.pd);
-    if let Err(e) = backup_cluster(config, false, name, &pd_client, None) {
+    if let Err(e) = backup_cluster(
+        config, false, /* incremental */
+        true,  /* backup_pd */
+        name, &pd_client, None,
+    ) {
         error!("Full backup fail, {:?}", e)
     }
 }
@@ -161,6 +173,7 @@ fn execute_full_backup(config: BackupConfig, name: String) {
 pub fn backup_cluster(
     config: BackupConfig,
     incremental: bool,
+    backup_pd: bool,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
@@ -196,7 +209,9 @@ pub fn backup_cluster(
     };
     cluster_backup_meta.set_backup_ts(backup_ts);
     cluster_backup_meta.set_cluster_id(cluster_id);
-    runtime.block_on(backup_pd_keyspace_meta(&config, &mut cluster_backup_meta))?;
+    if backup_pd {
+        runtime.block_on(backup_pd_keyspace_meta(&config, &mut cluster_backup_meta))?;
+    }
     let num_stores = stores.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(num_stores);
     for store in stores {

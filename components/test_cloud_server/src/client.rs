@@ -604,7 +604,7 @@ impl ClusterClient {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let put_time = Instant::now();
         for (k, v) in ref_store {
-            self.verify_key_value(&k, &v, put_time)?;
+            self.verify_key_value(k, v, put_time)?;
         }
         Ok(())
     }
