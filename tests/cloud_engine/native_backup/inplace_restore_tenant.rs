@@ -3,7 +3,7 @@
 use std::iter::FromIterator;
 
 use cse_ctl::{backup, restore, restore_tenant};
-use kvengine::dfs::DFSConfig;
+use kvengine::{dfs::DFSConfig, WRITE_CF};
 use rand::Rng;
 use test_cloud_server::{try_wait, ServerCluster};
 use tikv::config::TiKvConfig;
@@ -52,6 +52,9 @@ fn test_inplace_restore_tenant_impl(case_idx: usize, data_size: usize, shuffle_r
         conf.dfs = dfs_config.clone();
         // Set small mem-table size to make data reach L1 and generate over bound shards.
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+        // conf.rocksdb.writecf.block_size = ReadableSize::kb(1);
+        // conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(2);
+        conf.coprocessor.region_split_size = ReadableSize::kb(64); // kv_opts.base_size = 4kb
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -67,24 +70,62 @@ fn test_inplace_restore_tenant_impl(case_idx: usize, data_size: usize, shuffle_r
     for keyspace_id in 0..=2 {
         client.put_kv(0..data_size, gen_keyspace_key(keyspace_id), i_to_val_a);
     }
-    let origin_ref_store = client.dump_ref_store();
 
-    let stats = cluster.get_data_stats();
-    info!("before stats: {:?}", stats);
+    let keyspace_prefix = get_keyspace_prefix(1);
+    let keyspace_prefix_str = format!("{:?}", keyspace_prefix);
+    let check_cfs = || {
+        let cluster_stats = cluster.get_data_stats();
+        // info!("before stats: {:?}", stats);
+
+        let mut has_data_in_cfs = false;
+        cluster_stats.iter_shard_stats(|_, shard| -> bool {
+            let kv_size = shard.cfs[WRITE_CF]
+                .levels
+                .iter()
+                .filter(|l| l.level >= 1)
+                .map(|l| l.kv_size)
+                .sum::<u64>();
+            info!(
+                "{}, {:?}, {}, {:?}",
+                shard.active, shard.start, kv_size, keyspace_prefix_str
+            );
+            if shard.active
+            /*&& shard.start.starts_with(&keyspace_prefix_str)*/
+            {
+                has_data_in_cfs = kv_size > 0;
+            }
+            has_data_in_cfs
+        });
+
+        if !has_data_in_cfs {
+            let idx: u8 = rand::thread_rng().gen();
+            client.put_kv(
+                idx as usize..idx as usize + 100,
+                gen_keyspace_key(1),
+                i_to_val_a,
+            );
+        }
+
+        has_data_in_cfs
+    };
 
     if shuffle_regions {
+        let ok = try_wait(check_cfs, 10);
+        assert!(ok, "cluster_stats: {:?}", cluster.get_data_stats());
+
         // Shuffle after import to make over bound shards.
-        let i_to_key = gen_keyspace_key(1);
-        client.split(&i_to_key(data_size * 3 / 10));
-        client.split(&i_to_key(data_size * 5 / 10));
-        client.split(&i_to_key(data_size * 7 / 10));
-        client.split(&i_to_key(data_size * 9 / 10));
-        cluster.wait_pd_region_count(9);
+        // let i_to_key = gen_keyspace_key(1);
+        // client.split(&i_to_key(data_size * 3 / 10));
+        // client.split(&i_to_key(data_size * 5 / 10));
+        // client.split(&i_to_key(data_size * 7 / 10));
+        // client.split(&i_to_key(data_size * 9 / 10));
+        // cluster.wait_pd_region_count(9);
     }
 
     let stats = cluster.get_data_stats();
     info!("after stats: {:?}", stats);
 
+    let origin_ref_store = client.dump_ref_store();
     // Execute backup.
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),

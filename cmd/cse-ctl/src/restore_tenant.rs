@@ -930,15 +930,27 @@ impl BackupCluster {
     ) -> Vec<pb::ChangeSet> {
         let mut snapshots = Vec::with_capacity(aligned_regions.len());
         for r in aligned_regions {
-            let target_region = r.target_region;
+            let mut target_region = r.target_region;
 
             assert_eq!(r.backup_shards_id.len(), 1);
             let shard = self.get_shard(r.backup_shards_id[0]).unwrap();
-            assert_eq!(shard.start(), target_region.get_start_key());
-            assert_eq!(shard.end(), target_region.get_end_key());
+            assert!(
+                shard.start() <= target_region.get_start_key(),
+                "shard: {:?}, target_region: {:?}",
+                shard,
+                target_region
+            );
+            assert!(
+                shard.end() >= target_region.get_end_key(),
+                "shard: {:?}, target_region: {:?}",
+                shard,
+                target_region
+            );
 
             let mut cs = shard.meta().to_change_set();
-            let snap = cs.take_snapshot();
+            let mut snap = cs.take_snapshot();
+            snap.set_start(target_region.take_start_key());
+            snap.set_end(target_region.take_end_key());
             cs.set_restore_shard(snap);
             cs.shard_id = target_region.id;
             cs.shard_ver = target_region.epoch.get_version();

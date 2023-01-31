@@ -99,12 +99,10 @@ impl RawRegion {
         self.raw_end.as_slice()
     }
 
-    #[cfg(test)]
     pub fn take_start_key(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.raw_start)
     }
 
-    #[cfg(test)]
     pub fn take_end_key(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.raw_end)
     }
