@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 
+use chrono::Local;
 use cloud_server::TiKVServer;
 use crossbeam::channel::RecvTimeoutError;
 use file_system::{IORateLimitMode, IORateLimiter};
@@ -52,10 +53,19 @@ type RestoreResult<T> = std::result::Result<T, Box<dyn std::error::Error + Sync 
 pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
     match execute_restore_keyspace_impl(&args) {
         Ok(()) => {
-            println!("Restore tenant {} succeed", args.keyspace_name);
+            println!(
+                "[{}] Restore tenant {} succeed",
+                Local::now().to_rfc3339(),
+                args.keyspace_name
+            );
         }
         Err(err) => {
-            eprintln!("Restore tenant {} error: {:?}", args.keyspace_name, err);
+            eprintln!(
+                "[{}] Restore tenant {} error: {:?}",
+                Local::now().to_rfc3339(),
+                args.keyspace_name,
+                err
+            );
         }
     }
 }
@@ -99,8 +109,13 @@ pub fn restore_keyspace(
 
     let (keyspace_start, keyspace_end) = get_keyspace_range(keyspace_id);
     println!(
-        "Start restore tenant {} from backup <{}>, tenant id:{} range:[{:?},{:?})",
-        keyspace_id, backup_name, keyspace_id, keyspace_start, keyspace_end
+        "[{}] Start restore tenant {} from backup <{}>, tenant id:{} range:[{:?},{:?})",
+        Local::now().to_rfc3339(),
+        keyspace_id,
+        backup_name,
+        keyspace_id,
+        keyspace_start,
+        keyspace_end
     );
 
     let (cluster_backup, s3fs) = get_cluster_backup_meta(config, backup_name.to_owned());
@@ -121,12 +136,16 @@ pub fn restore_keyspace(
         keyspace_id,
         &runtime,
     )?;
-    println!("Restore {} shards from backup", cluster.shards_count());
+    println!(
+        "[{}] Restore {} shards from backup",
+        Local::now().to_rfc3339(),
+        cluster.shards_count()
+    );
 
     // trigger initial flush & flush mem-table to S3
     // NOTE: `cluster.shards.meta` is NOT available before `flush_shards` finished.
     let flush_cnt = cluster.flush_shards()?;
-    println!("Flush {} shards", flush_cnt);
+    println!("[{}] Flush {} shards", Local::now().to_rfc3339(), flush_cnt);
 
     // get backup shards ready
     let target_regions = runtime.block_on(get_target_regions(
@@ -136,7 +155,8 @@ pub fn restore_keyspace(
     ))?;
     let (aligned_regions, trimmed_shards_cnt) = cluster.rearrange_shards(target_regions)?;
     println!(
-        "Rearrange shards finished, trim {} over bound shards, merge {} backup shards to {} target regions",
+        "[{}] Rearrange shards finished, trim {} over bound shards, merge {} backup shards to {} target regions",
+        Local::now().to_rfc3339(),
         trimmed_shards_cnt,
         cluster.shards_count(),
         aligned_regions.len()
@@ -147,13 +167,17 @@ pub fn restore_keyspace(
     let snapshots = cluster.generate_snapshots(aligned_regions);
     let snapshots_count = snapshots.len();
     restore_snapshots(&runtime, pd_client, snapshots)?;
-    println!("Restore {snapshots_count} regions");
+    println!(
+        "[{}] Restore {snapshots_count} regions",
+        Local::now().to_rfc3339()
+    );
 
     // truncate ts
 
     // untag deleted S3 files
 
     cluster.shutdown();
+    runtime.shutdown_timeout(Duration::from_secs(3));
     Ok(())
 }
 

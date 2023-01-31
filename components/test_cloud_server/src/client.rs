@@ -33,7 +33,7 @@ use tikv_util::{
     time::Instant,
 };
 
-use crate::try_wait;
+use crate::{raw_end_key, try_wait};
 
 pub type RefStore = HashMap<Vec<u8>, Vec<u8>>;
 
@@ -495,6 +495,10 @@ impl ClusterClient {
     }
 
     pub fn split(&mut self, key: &[u8]) {
+        self.try_split(key).expect("ClusterClient::split");
+    }
+
+    pub fn try_split(&mut self, key: &[u8]) -> std::result::Result<(), Box<dyn std::error::Error>> {
         for _ in 0..10 {
             let region_id = self.get_region_id(key);
             let ctx = self.new_rpc_ctx(region_id).unwrap();
@@ -513,11 +517,11 @@ impl ClusterClient {
                     sleep(Duration::from_millis(100));
                     continue;
                 }
-                panic!("failed to split key {:?} error {:?}", key, region_err);
+                return Err(format!("failed to split key {:?} error {:?}", key, region_err).into());
             }
-            return;
+            return Ok(());
         }
-        panic!("failed to split key {:?}", key);
+        Err(format!("failed to split key {:?}", key).into())
     }
 
     pub fn merge(&mut self, source_key: &[u8], target_key: &[u8]) {
@@ -526,6 +530,46 @@ impl ClusterClient {
         assert_ne!(source_region.id, target_region.id);
         self.pd_client
             .merge_region(source_region.id, target_region.id);
+    }
+
+    pub fn try_merge_adjacent_region(
+        &mut self,
+        source_key: &[u8],
+        boundary_prefix: Option<&[u8]>,
+        timeout: Duration,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let source_region = self.pd_client.get_region(source_key)?;
+        let raw_end_key = raw_end_key(&source_region);
+        if let Some(prefix) = boundary_prefix {
+            if !raw_end_key.starts_with(prefix) {
+                return Err(format!(
+                    "adjacent region out of boundary prefix, raw_end_key: {:?}",
+                    raw_end_key,
+                )
+                .into());
+            }
+        }
+
+        let target_region = self.pd_client.get_region(source_region.get_end_key())?;
+        assert_ne!(source_region.id, target_region.id);
+        self.pd_client
+            .merge_region(source_region.id, target_region.id);
+
+        let start = Instant::now();
+        loop {
+            if block_on(self.pd_client.get_region_by_id(source_region.id))
+                .unwrap()
+                .is_none()
+            {
+                break;
+            }
+            if start.saturating_elapsed() >= timeout {
+                return Err(format!("region {:?} is still not merged.", source_region).into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        Ok(())
     }
 
     pub fn must_get_key(&mut self, key: &[u8], put_time: Instant) -> (Vec<u8>, Context) {

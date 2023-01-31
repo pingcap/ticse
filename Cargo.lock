@@ -6514,6 +6514,7 @@ dependencies = [
  "byteorder",
  "causal_ts",
  "cdc",
+ "chrono",
  "collections",
  "concurrency_manager",
  "crc64fast",
