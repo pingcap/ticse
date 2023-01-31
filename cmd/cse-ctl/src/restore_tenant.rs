@@ -79,9 +79,14 @@ fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> RestoreResult<()
     };
 
     let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
-    let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
-    let keyspace =
-        futures::executor::block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?;
+    let keyspace = {
+        let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?
+    };
     assert_eq!(args.keyspace_name, keyspace.name);
 
     restore_keyspace(
