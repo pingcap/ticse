@@ -559,7 +559,6 @@ impl ShardData {
         assert!(!mem_tbls.is_empty());
         let mut blob_table_map = HashMap::new();
         for blob_table in &blob_tbls {
-            println!("map id: {}", blob_table.id());
             blob_table_map.insert(blob_table.id(), blob_table.clone());
         }
 
