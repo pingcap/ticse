@@ -107,7 +107,7 @@ fn test_destroy_range() {
     // Memtable is switched because it contains data covered by the delete-prefixes.
     let stats = engine.get_shard_stat(1);
     assert_eq!(
-        stats.mem_table_count + stats.l0_table_count,
+        stats.mem_table_count + stats.l0_table_count + stats.blob_table_count,
         mem_table_count
     );
     let wait_for_destroying_range = || {

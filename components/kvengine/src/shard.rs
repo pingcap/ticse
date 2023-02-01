@@ -423,6 +423,7 @@ impl Shard {
             let num_tbl_score = data.l0_tbls.len() as f64 / 4.0;
             max_pri.score = size_score * 0.6 + num_tbl_score * 0.4;
         }
+        // FIXME: Does this apply to blob tables too?
         for l0 in &data.l0_tbls {
             if !data.cover_full_table(l0.smallest(), l0.biggest()) {
                 // set highest priority for newly split L0.
@@ -660,6 +661,20 @@ impl ShardDataCore {
             max_ts = cmp::max(max_ts, l0.max_ts());
         });
         (total_size, total_entries, total_kv_size, max_ts)
+    }
+
+    // Return (total_size, total_blob_size).
+    pub(crate) fn get_blob_total_size(&self) -> u64 {
+        let mut total_size = 0u64;
+
+        self.blob_tbls.iter().for_each(|blob_tbl| {
+            if self.cover_full_table(blob_tbl.smallest_key(), blob_tbl.biggest_key()) {
+                total_size += blob_tbl.size();
+            } else {
+                total_size += blob_tbl.size() / 2;
+            };
+        });
+        total_size
     }
 
     pub(crate) fn get_level_total_size(&self, level: &LevelHandler) -> u64 {
