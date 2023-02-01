@@ -165,7 +165,7 @@ impl EngineCore {
             let l0_id = flush.get_l0_create().get_id();
             let l0_tbl = cs.l0_tables.get(&l0_id).unwrap().clone();
             let blob_id = flush.get_blob_create().get_id();
-            let blob_tbl = cs.blob_tables.get(&blob_id).unwrap().clone();
+            let blob_tbl = cs.blob_tables.get(&blob_id);
             let old_data = shard.get_data();
             let mut new_mem_tbls = old_data.mem_tbls.clone();
             let last = new_mem_tbls.pop().unwrap();
@@ -181,9 +181,12 @@ impl EngineCore {
                     cs.sequence,
                 );
             }
+
             let mut new_blob_tbls: Vec<BlobTable> = Vec::with_capacity(old_data.blob_tbls.len() + 1);
-            new_blob_tbls.push(blob_tbl);
-            new_blob_tbls.extend_from_slice(old_data.blob_tbls.as_slice());
+            if let Some(blob_tbl) = blob_tbl {
+                new_blob_tbls.push((*blob_tbl).clone());
+                new_blob_tbls.extend_from_slice(old_data.blob_tbls.as_slice());
+            }
 
             let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + 1);
             new_l0_tbls.push(l0_tbl);
@@ -343,9 +346,14 @@ impl EngineCore {
                 new_blobs.extend(
                     creates
                         .into_iter()
-                        .map(|id| cs.blob_tables.get(&id).unwrap().clone()),
+                        .filter(|id: &u64| cs.blob_tables.get(id).is_some() )
+                        .map(|id| {
+                            (*(cs.blob_tables.get(&id).unwrap())).clone()
+                        }
+                    )
                 );
                 new_blobs.sort_by(|a, b| b.version().cmp(&a.version()));
+
             } else {
                 let old_level = new_cfs[cf].get_level(level);
                 let mut new_level_tables = old_level.tables.as_ref().clone();

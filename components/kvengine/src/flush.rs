@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::collections::{HashMap, VecDeque};
+use std::{mem::size_of, collections::{HashMap, VecDeque}};
 
 use bytes::BytesMut;
 use fail::fail_point;
@@ -124,16 +124,21 @@ impl Engine {
         let (tx, rx) = tikv_util::mpsc::bounded(2);
         self.persist_tables(l0_builder, blob_builder, tx, task.id_ver);
         for _ in 0..2 {
+            println!("Wait for flush to complete");
             match rx.recv() {
                 Ok(persisted) => {
                     match persisted.unwrap() {
                         Persisted::L0{table} => {
+                            println!("L0 Flushed");
                             flush.set_l0_create(table);
-                        }
+                        },
                         Persisted::Blob{table} => {
                             match table {
-                                Some(table) => flush.set_blob_create(table),
-                                None => {}
+                                Some(table) => {
+                                    println!("Blob flushed");
+                                    flush.set_blob_create(table);
+                                }
+                                None => { println!("No blob"); }
                             }
                         }
                     }
@@ -188,6 +193,7 @@ impl Engine {
                     Ok(persisted) => {
                         match persisted {
                             Persisted::L0{table} => {
+                                println!("Persist 1");
                                 initial_flush.mut_l0_creates().push(table);
                             }
                             Persisted::Blob{table} => {
@@ -239,13 +245,15 @@ impl Engine {
                     // For read committed CF, we can discard all the old versions.
                 } else {
                     let mut v = it.value();
-                    // FIXME: Make the value length (24) check configurable.
-                    if v.value_len() > 24usize {
+                    /*
+                    // FIXME: Make the value length check configurable.
+                    if v.value_len() > size_of::<table::ExternalLink>() + v.user_meta_len() {
                         external_link.len = v.blob_size() as u32;
                         external_link.offset = blob_builder.add(&v);
                         v.set_external_link(&external_link);
                     }
-                    l0_builder.add(cf, it.key(), &mut v);
+                    */
+                    l0_builder.add(cf, it.key(), &v);
                     if rc {
                         prev_key.truncate(0);
                         prev_key.extend_from_slice(it.key());
@@ -271,7 +279,7 @@ impl Engine {
         let l0_data = l0_builder.finish();
         let (smallest_key, biggest_key) = l0_builder.smallest_biggest();
         
-        let blob_data = if blob_builder.is_none() {
+        let blob_data = if blob_builder.is_some() {
             Some(blob_builder.as_ref().unwrap().finish(&smallest_key, &biggest_key))
         } else {
             None

@@ -212,7 +212,7 @@ impl L0Builder {
         }
     }
 
-    pub fn add(&mut self, cf: usize, key: &[u8], val: &mut Value) {
+    pub fn add(&mut self, cf: usize, key: &[u8], val: &Value) {
         self.builders[cf].add(key, val);
         self.count += 1;
     }

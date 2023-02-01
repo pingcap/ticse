@@ -250,8 +250,10 @@ impl SnapAccessCore {
             if let Some(tbl) = &l0.get_cf(cf) {
                 let mut v = tbl.get(key, version, key_hash);
                 path.l0 = path.l0.saturating_add(1);
-                if v.is_valid() && v.is_external_link() {
-                    v.set_value(&self.fetch_value_data(v.clone()));
+                if v.is_valid() {
+                    if v.is_external_link() {
+                        v.set_value(&self.fetch_value_data(v.clone()));
+                    }
                     return v;
                 }
             }
@@ -260,8 +262,10 @@ impl SnapAccessCore {
         for lh in &scf.levels {
             let mut v = lh.get(key, version, key_hash);
             path.ln += 1;
-            if v.is_valid() && v.is_external_link() {
-                v.set_value(&self.fetch_value_data(v.clone()));
+            if v.is_valid() {
+                if v.is_external_link() {
+                    v.set_value(&self.fetch_value_data(v.clone()));
+                }
                 return v;
             }
         }
@@ -493,8 +497,10 @@ impl SnapAccessCore {
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
                 let mut v = tbl.get_newer(key, version, key_hash);
-                if v.is_valid() && v.is_external_link() {
-                    v.set_value(&self.fetch_value_data(v.clone()));
+                if v.is_valid() {
+                    if v.is_external_link() {
+                        v.set_value(&self.fetch_value_data(v.clone()));
+                    }
                     return v;
                 }
             }
@@ -502,8 +508,10 @@ impl SnapAccessCore {
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
             let mut v = lh.get_newer(key, version, key_hash);
-            if v.is_valid() && v.is_external_link() {
-                v.set_value(&self.fetch_value_data(v.clone()));
+            if v.is_valid() {
+                if v.is_external_link() {
+                    v.set_value(&self.fetch_value_data(v.clone()));
+                }
                 return v;
             }
         }

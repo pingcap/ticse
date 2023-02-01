@@ -64,6 +64,7 @@ impl BlobTable {
                 return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
             }
         }
+        println!("Fetch: {} : {}, {:?}", off, len, val);
         Ok(Bytes::copy_from_slice(val))
     }
 
