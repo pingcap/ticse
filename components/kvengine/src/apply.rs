@@ -56,7 +56,10 @@ impl ChangeSet {
         level: u32,
         cache: SegmentedCache<BlockCacheKey, Bytes>,
     ) -> Result<()> {
-        if level == 0 {
+        if is_blob_file(level) {
+            let blob_table = BlobTable::new(Arc::new(file))?;
+            self.blob_tables.insert(id, blob_table);
+        } else if level == 0 {
             let l0_table = L0Table::new(Arc::new(file), Some(cache), false)?;
             self.l0_tables.insert(id, l0_table);
         } else {
@@ -71,6 +74,7 @@ pub(crate) fn create_snapshot_tables(
     snap: &kvenginepb::Snapshot,
     tables: &ChangeSet,
 ) -> (Vec<L0Table>, Vec<BlobTable>, [ShardCF; 3]) {
+    println!("create_snapshot_tables: {}", snap.get_blob_creates().len());
     let mut blob_tbls = vec![];
     for blob_create in snap.get_blob_creates() {
         let blob_tbl = tables.blob_tables.get(&blob_create.id).unwrap().clone();
@@ -184,8 +188,11 @@ impl EngineCore {
 
             let mut new_blob_tbls: Vec<BlobTable> = Vec::with_capacity(old_data.blob_tbls.len() + 1);
             if let Some(blob_tbl) = blob_tbl {
+                println!("BLOB table: {}", blob_tbl.id());
                 new_blob_tbls.push((*blob_tbl).clone());
                 new_blob_tbls.extend_from_slice(old_data.blob_tbls.as_slice());
+            } else {
+                println!("BLOB table not found");
             }
 
             let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + 1);

@@ -683,7 +683,8 @@ fn check_iterater(begin: usize, end: usize, en: &Engine) {
                 let key = format!("key{:06}", i);
                 assert_eq!(iter.key(), key.as_bytes());
                 let item = iter.item();
-                assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
+                let v = item.get_value();
+                assert_eq!(v, key.repeat(cf + 2).as_bytes());
                 i += 1;
                 iter.next();
             }

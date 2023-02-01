@@ -9,6 +9,12 @@ use crate::{
     apply::ChangeSet, metrics::KVENGINE_LEVEL_WRITE_VEC, table::sstable::LocalFile, EngineCore, *,
 };
 
+const BIT_BLOB: u32 = 1 << 31;
+
+pub fn is_blob_file(flags: u32) -> bool {
+    flags & BIT_BLOB > 0
+}
+
 impl EngineCore {
     pub fn prepare_change_set(
         &self,
@@ -21,6 +27,9 @@ impl EngineCore {
             let flush = cs.get_flush();
             if flush.has_l0_create() {
                 ids.insert(flush.get_l0_create().id, 0);
+            }
+            if flush.has_blob_create() {
+                ids.insert(flush.get_blob_create().id, BIT_BLOB);
             }
         }
         if cs.has_compaction() {
@@ -60,6 +69,9 @@ impl EngineCore {
             for tbl in ingest_files.get_table_creates() {
                 ids.insert(tbl.id, tbl.level);
             }
+            for blob in ingest_files.get_blob_creates() {
+                ids.insert(blob.id, BIT_BLOB);
+            }
         }
         self.load_tables_by_ids(cs.shard_id, cs.shard_ver, ids, &mut cs, use_direct_io)?;
         Ok(cs)
@@ -87,10 +99,15 @@ impl EngineCore {
         let opts = dfs::Options::new(shard_id, shard_ver);
         let mut msg_count = 0;
         for (&id, &level) in &ids {
+            println!("load_tables_by_ids: {}", id);
+
             if let Ok(file) = self.open_sstable_file(id) {
                 cs.add_file(id, file, level, self.cache.clone())?;
                 continue;
             }
+
+            println!("load_tables_by_ids - else");
+
             let fs = self.fs.clone();
             let tx = result_tx.clone();
             runtime.spawn(async move {

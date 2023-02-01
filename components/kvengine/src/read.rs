@@ -14,6 +14,7 @@ use protobuf::Message;
 
 use crate::{
     table::{
+        blobtable::blobtable::BlobTable,
         memtable::{CFTable, Hint},
         sstable::{InMemFile, L0Table, SSTable},
         table,
@@ -202,6 +203,7 @@ impl SnapAccessCore {
             end: self.clone_end_key(),
             bound: None,
             bound_include: false,
+            blob_table_map: self.data.blob_table_map.clone(),
         }
     }
 
@@ -221,7 +223,8 @@ impl SnapAccessCore {
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
         let blobtable = self.data.blob_table_map.get(&external_link.fid).unwrap();
-        blobtable.get(external_link.offset, external_link.len).unwrap()
+        let bytes = blobtable.get(external_link.offset, external_link.len).unwrap();
+        bytes
     }
 
     fn get_value(
@@ -242,6 +245,7 @@ impl SnapAccessCore {
             };
             path.mem_table += 1;
             if v.is_valid() {
+                assert!(!v.is_external_link());
                 return v;
             }
         }
@@ -542,6 +546,7 @@ pub struct Iterator {
     end: Bytes,
     pub bound: Option<Bytes>,
     pub bound_include: bool,
+    blob_table_map: HashMap<u64, BlobTable>,
 }
 
 impl Iterator {
@@ -578,6 +583,13 @@ impl Iterator {
         self.key.truncate(0);
         self.key.extend_from_slice(self.inner.key());
         self.val = self.inner.value();
+        if self.val.is_external_link() && !self.val.is_external_data_loaded() {
+            // FIXME: This should be done in one place.
+            let external_link = self.val.get_external_link();
+            let blobtable = self.blob_table_map.get(&external_link.fid).unwrap();
+            let bytes = blobtable.get(external_link.offset, external_link.len).unwrap();
+            self.val.set_value(&bytes);
+        }
     }
 
     fn parse_item(&mut self) {

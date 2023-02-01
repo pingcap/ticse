@@ -118,7 +118,6 @@ impl BlobTableBuilder {
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[begin_off..], checksum); // put checksum at the reserved place.
         self.blob_addrs.push(begin_off as BlobOffset);
-        println!("Store: {} : {:?}", begin_off, value);
         begin_off as u32
     }
 
