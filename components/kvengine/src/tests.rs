@@ -590,8 +590,10 @@ fn new_test_options(path: impl AsRef<Path>) -> Options {
     opts
 }
 
+pub const KEY_SIZE: usize = 6;
+
 fn i_to_key(i: i32) -> String {
-    format!("key{:032}", i)
+    format!("key{:0>1$}", i, KEY_SIZE)
 }
 
 fn load_data(begin: usize, end: usize, version: u64, tx: mpsc::Sender<ApplyTask>) {
