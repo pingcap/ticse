@@ -575,6 +575,22 @@ impl UnsafeRecoveryExecutePlanSyncer {
         }
     }
 
+    pub fn new_no_report(report_id: u64) -> Self {
+        let abort = Arc::new(Mutex::new(false));
+        let abort_clone = abort.clone();
+        let closure = InvokeClosureOnDrop(Box::new(move || {
+            info!("Unsafe recovery, plan execution finished");
+            if *abort_clone.lock().unwrap() {
+                warn!("Unsafe recovery, plan execution aborted");
+                return;
+            }
+        }));
+        UnsafeRecoveryExecutePlanSyncer {
+            _closure: Arc::new(closure),
+            abort,
+        }
+    }
+
     pub fn abort(&self) {
         *self.abort.lock().unwrap() = true;
     }
