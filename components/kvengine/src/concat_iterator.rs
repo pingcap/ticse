@@ -147,11 +147,7 @@ impl Iterator for ConcatIterator {
     }
 
     fn value(&self) -> Value {
-        let mut v = self.iter.as_ref().unwrap().value();
-        if v.is_external_link() {
-            self.get_table(self.idx as usize).deref(&mut v);
-        }
-        v
+        self.iter.as_ref().unwrap().value()
     }
 
     fn valid(&self) -> bool {

@@ -388,3 +388,114 @@ fn test_multi_version_merge_iterator() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+
+    use crate::{
+        table::{
+            sstable::{
+                file::InMemFile,
+                sstable::{
+                    SSTable, get_test_key, TEST_ID_ALLOC,
+                    new_table_builder_for_test, new_test_cache,
+                },
+            },
+            blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
+            Iterator,
+        },
+    };
+
+    use std::{sync::{Arc}, mem::size_of};
+
+    use bytes::BytesMut;
+
+    use super::*;
+
+    #[cfg(test)]
+    pub(crate) fn get_blob_test_value(n: usize) -> String {
+        format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa - {}", n)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generate_key_values(prefix: &str, n: usize) -> Vec<(String, String)> {
+        assert!(n <= 10000);
+        let mut results = Vec::with_capacity(n);
+        for i in 0..n {
+            let k = get_test_key(prefix, i);
+            let v = get_blob_test_value(i);
+            results.push((k, v));
+        }
+        results
+    }
+
+    #[cfg(test)]
+    fn test_fetch_value_from_blob_table(bt: &BlobTable, v: &mut Value) {
+        assert!(v.is_external_link());
+        let external_link = v.get_external_link();
+        assert_eq!(bt.id(), external_link.fid);
+        v.set_value(&bt.get(external_link.offset, external_link.len).unwrap());
+    }
+
+    #[cfg(test)]
+    fn test_store_value_in_blob_table(blob_builder: &mut BlobTableBuilder, v: &mut Value) {
+        assert!(v.value_len() > size_of::<ExternalLink>() + v.user_meta_len());
+        let mut external_link = ExternalLink::new();
+        external_link.fid = blob_builder.get_fid();
+        external_link.len = v.blob_size() as u32;
+        external_link.offset = blob_builder.add(v);
+        v.set_external_link(&external_link);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_blob_test_table_with_kvs(kvs: &Vec<(String, String)>, load_filter: bool) -> (SSTable, BlobTable) {
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let blob_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_fid);
+        let mut blob_builder = BlobTableBuilder::new(blob_fid);
+        let meta = 0u8;
+
+        for (k, v) in kvs {
+            let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
+            let v= &mut Value::decode(value_buf.as_slice());
+
+            test_store_value_in_blob_table(&mut blob_builder, v);
+            sst_builder.add(k.as_bytes(), v);
+        }
+
+        let mut buf = BytesMut::with_capacity(sst_builder.estimated_size());
+
+        sst_builder.finish(0, &mut buf);
+
+        let bytes = blob_builder.finish(sst_builder.get_smallest(), sst_builder.get_biggest());
+
+        let sst_file = InMemFile::new(sst_fid, buf.freeze());
+        let blob_file = InMemFile::new(blob_fid, bytes);
+
+        (SSTable::new(Arc::new(sst_file), new_test_cache(), load_filter).unwrap(),
+        BlobTable::new(Arc::new(blob_file)).unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_blob_sst_table(prefix: &str, n: usize, load_filter: bool) -> ((SSTable, BlobTable), Vec<(String, String)>) {
+        let kvs = generate_key_values(prefix, n);
+        (build_blob_test_table_with_kvs(&kvs, load_filter), kvs)
+    }
+
+    #[test]
+    fn test_value_external_storage() {
+        let ((t, bt), _) = create_blob_sst_table("key", 10000, true);
+        let mut it = t.new_iterator(false, true);
+        let mut count = 0;
+        it.rewind();
+        while it.valid() {
+            let k = it.key();
+            assert_eq!(k, get_test_key("key", count).as_bytes());
+            let mut v = it.value();
+            test_fetch_value_from_blob_table(&bt, &mut v);
+            assert_eq!(v.get_value(), get_blob_test_value(count).as_bytes());
+            count += 1;
+            it.next()
+        }
+    }
+}

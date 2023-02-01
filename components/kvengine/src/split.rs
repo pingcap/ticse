@@ -67,6 +67,12 @@ impl Engine {
                     new_l0s.push(l0.clone());
                 }
             }
+            let mut new_blobs = vec![];
+            for blob_table in &old_data.blob_tbls {
+                if new_shard.overlap_table(blob_table.smallest_key(), blob_table.biggest_key()) {
+                    new_blobs.push(blob_table.clone());
+                }
+            }
             let mut new_cfs = [ShardCF::new(0), ShardCF::new(1), ShardCF::new(2)];
             for cf in 0..NUM_CFS {
                 let old_scf = old_data.get_cf(cf);
@@ -92,6 +98,7 @@ impl Engine {
                 old_data.trim_over_bound,
                 new_mem_tbls,
                 new_l0s,
+                new_blobs,
                 new_cfs,
             );
             new_shard.set_data(new_data);
@@ -210,6 +217,11 @@ impl Engine {
         new_shard.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         let old_data = old_shard.get_data();
         let mem_tbls = old_data.mem_tbls.clone();
+        let mut blob_tbls = old_data.blob_tbls.clone();
+        for blob_table in source.blob_tables.values() {
+            blob_tbls.push(blob_table.clone())
+        }
+        blob_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
         let mut l0_tbls = old_data.l0_tbls.clone();
         for l0 in source.l0_tables.values() {
             l0_tbls.push(l0.clone())
@@ -248,6 +260,7 @@ impl Engine {
             old_data.trim_over_bound,
             mem_tbls,
             l0_tbls,
+            blob_tbls,
             new_cfs,
         );
         new_shard.set_data(data);

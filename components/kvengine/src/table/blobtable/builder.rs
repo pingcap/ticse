@@ -3,7 +3,7 @@ use std::{mem, slice};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::table::{ExternalLink, Value};
+use crate::table::{Value};
 
 pub type ValueLength = u32; // Max value length is 4GB
 type BlobOffset = u32; // Max blob file size is 4GB
@@ -100,7 +100,7 @@ impl BlobTableBuilder {
         builder
     }
 
-    pub fn add(&mut self, value: Value) -> Option<ExternalLink> {
+    pub fn add(&mut self, value: &Value) -> u32 {
         assert!(!value.is_external_link());
         let begin_off = self.buf.len();
         self.buf
@@ -118,11 +118,7 @@ impl BlobTableBuilder {
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[begin_off..], checksum); // put checksum at the reserved place.
         self.blob_addrs.push(begin_off as BlobOffset);
-        let mut external_link = ExternalLink::new();
-        external_link.fid = self.blob_fid;
-        external_link.offset = begin_off as u32;
-        external_link.len = value.blob_size() as u32;
-        Some(external_link)
+        begin_off as u32
     }
 
     pub fn compress_lz4(&mut self) {}
@@ -161,7 +157,12 @@ impl BlobTableBuilder {
         buf.freeze()
     }
 
-    pub fn fid(&self) -> u64 {
+    pub fn get_fid(&self) -> u64 {
         self.blob_fid
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_blob_size == 0
+
     }
 }

@@ -13,6 +13,7 @@ use moka::sync::SegmentedCache;
 
 use crate::{
     meta::is_move_down,
+    table::blobtable::blobtable::BlobTable,
     table::sstable::{BlockCacheKey, L0Table, LocalFile, SSTable},
     *,
 };
@@ -21,6 +22,7 @@ pub struct ChangeSet {
     pub change_set: kvenginepb::ChangeSet,
     pub l0_tables: HashMap<u64, L0Table>,
     pub ln_tables: HashMap<u64, SSTable>,
+    pub blob_tables: HashMap<u64, BlobTable>,
 }
 
 impl Deref for ChangeSet {
@@ -43,6 +45,7 @@ impl ChangeSet {
             change_set,
             l0_tables: HashMap::new(),
             ln_tables: HashMap::new(),
+            blob_tables: HashMap::new(),
         }
     }
 
@@ -67,13 +70,21 @@ impl ChangeSet {
 pub(crate) fn create_snapshot_tables(
     snap: &kvenginepb::Snapshot,
     tables: &ChangeSet,
-) -> (Vec<L0Table>, [ShardCF; 3]) {
+) -> (Vec<L0Table>, Vec<BlobTable>, [ShardCF; 3]) {
+    let mut blob_tbls = vec![];
+    for blob_create in snap.get_blob_creates() {
+        let blob_tbl = tables.blob_tables.get(&blob_create.id).unwrap().clone();
+        blob_tbls.push(blob_tbl);
+    }
+    blob_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
+
     let mut l0_tbls = vec![];
     for l0_create in snap.get_l0_creates() {
         let l0_tbl = tables.l0_tables.get(&l0_create.id).unwrap().clone();
         l0_tbls.push(l0_tbl);
     }
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
+
     let mut scf_builders = vec![];
     for cf in 0..NUM_CFS {
         let scf = ShardCFBuilder::new(cf);
@@ -89,7 +100,7 @@ pub(crate) fn create_snapshot_tables(
         let scf = &mut scf_builders.as_mut_slice()[cf];
         scfs[cf] = scf.build();
     }
-    (l0_tbls, scfs)
+    (l0_tbls, blob_tbls, scfs)
 }
 
 impl EngineCore {
@@ -151,8 +162,10 @@ impl EngineCore {
     fn apply_flush(&self, shard: &Shard, cs: &ChangeSet) {
         let flush = cs.get_flush();
         if flush.has_l0_create() {
-            let id = flush.get_l0_create().get_id();
-            let l0_tbl = cs.l0_tables.get(&id).unwrap().clone();
+            let l0_id = flush.get_l0_create().get_id();
+            let l0_tbl = cs.l0_tables.get(&l0_id).unwrap().clone();
+            let blob_id = flush.get_blob_create().get_id();
+            let blob_tbl = cs.blob_tables.get(&blob_id).unwrap().clone();
             let old_data = shard.get_data();
             let mut new_mem_tbls = old_data.mem_tbls.clone();
             let last = new_mem_tbls.pop().unwrap();
@@ -168,9 +181,14 @@ impl EngineCore {
                     cs.sequence,
                 );
             }
+            let mut new_blob_tbls: Vec<BlobTable> = Vec::with_capacity(old_data.blob_tbls.len() + 1);
+            new_blob_tbls.push(blob_tbl);
+            new_blob_tbls.extend_from_slice(old_data.blob_tbls.as_slice());
+
             let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + 1);
             new_l0_tbls.push(l0_tbl);
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
+
             let new_data = ShardData::new(
                 shard.start.clone(),
                 shard.end.clone(),
@@ -179,6 +197,7 @@ impl EngineCore {
                 old_data.trim_over_bound,
                 new_mem_tbls,
                 new_l0_tbls,
+                new_blob_tbls,
                 old_data.cfs.clone(),
             );
             shard.set_data(new_data);
@@ -190,7 +209,8 @@ impl EngineCore {
         let initial_flush = cs.get_initial_flush();
         let data = shard.get_data();
         let mut mem_tbls = data.mem_tbls.clone();
-        let (l0s, scfs) = create_snapshot_tables(initial_flush, cs);
+
+        let (l0s, blob_tbls, scfs) = create_snapshot_tables(initial_flush, cs);
         mem_tbls.retain(|x| {
             let version = x.get_version();
             let flushed =
@@ -208,6 +228,7 @@ impl EngineCore {
             data.trim_over_bound,
             mem_tbls,
             l0s,
+            blob_tbls,
             scfs,
         );
         shard.set_data(new_data);
@@ -218,6 +239,7 @@ impl EngineCore {
     }
 
     fn apply_compaction(&self, shard: &Shard, cs: &ChangeSet) {
+        // FIXME: Reify Blobtables from persistent data
         let comp = cs.get_compaction();
         let mut del_files = HashMap::new();
         if comp.conflicted {
@@ -232,6 +254,8 @@ impl EngineCore {
             return;
         }
         let data = shard.get_data();
+
+        let mut new_blobs = data.blob_tbls.clone();
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();
         if comp.level == 0 {
@@ -239,6 +263,13 @@ impl EngineCore {
                 let is_deleted = comp.get_top_deletes().contains(&x.id());
                 if is_deleted {
                     del_files.insert(x.id(), shard.cover_full_table(x.smallest(), x.biggest()));
+                }
+                !is_deleted
+            });
+            new_blobs.retain(|x| {
+                let is_deleted = comp.get_top_deletes().contains(&x.id());
+                if is_deleted {
+                    del_files.insert(x.id(), shard.cover_full_table(x.smallest_key(), x.biggest_key()));
                 }
                 !is_deleted
             });
@@ -265,6 +296,7 @@ impl EngineCore {
             data.trim_over_bound,
             data.mem_tbls.clone(),
             new_l0s,
+            new_blobs,
             new_cfs,
         );
         shard.set_data(new_data);
@@ -276,8 +308,9 @@ impl EngineCore {
         data: &ShardData,
         cs: &ChangeSet,
         tc: &pb::TableChange,
-    ) -> (Vec<L0Table>, [ShardCF; 3]) {
+    ) -> (Vec<L0Table>, Vec<BlobTable>, [ShardCF; 3]) {
         let mut new_l0s = data.l0_tbls.clone();
+        let mut new_blobs = data.blob_tbls.clone();
         let mut new_cfs = data.cfs.clone();
         // Group files by cf and level.
         let mut grouped = HashMap::new();
@@ -300,11 +333,19 @@ impl EngineCore {
             if level == 0 {
                 new_l0s.retain(|l0| !deletes.contains(&l0.id()));
                 new_l0s.extend(
-                    creates
+                    creates.clone()
                         .into_iter()
                         .map(|id| cs.l0_tables.get(&id).unwrap().clone()),
                 );
                 new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
+                
+                new_blobs.retain(|blob| !deletes.contains(&blob.id()));
+                new_blobs.extend(
+                    creates
+                        .into_iter()
+                        .map(|id| cs.blob_tables.get(&id).unwrap().clone()),
+                );
+                new_blobs.sort_by(|a, b| b.version().cmp(&a.version()));
             } else {
                 let old_level = new_cfs[cf].get_level(level);
                 let mut new_level_tables = old_level.tables.as_ref().clone();
@@ -320,14 +361,14 @@ impl EngineCore {
             }
         }
 
-        (new_l0s, new_cfs)
+        (new_l0s, new_blobs, new_cfs)
     }
 
     fn apply_destroy_range(&self, shard: &Shard, cs: &ChangeSet) {
         assert!(cs.has_destroy_range());
         let data = shard.get_data();
         let tc = cs.get_destroy_range();
-        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
+        let (new_l0s, blob_tbls, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
 
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value());
@@ -339,6 +380,7 @@ impl EngineCore {
             data.trim_over_bound,
             data.mem_tbls.clone(),
             new_l0s,
+            blob_tbls,
             new_cfs,
         );
         let new_del_prefixes = new_data.del_prefixes.marshal();
@@ -357,8 +399,7 @@ impl EngineCore {
         assert!(cs.has_truncate_ts());
         let data = shard.get_data();
         let tc = cs.get_truncate_ts();
-        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
-
+        let (new_l0s, blob_tbls, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
         assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
         let mut new_truncate_ts = data.truncate_ts;
         let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
@@ -374,6 +415,7 @@ impl EngineCore {
             data.trim_over_bound,
             data.mem_tbls.clone(),
             new_l0s,
+            blob_tbls,
             new_cfs,
         );
         shard.set_data(new_data);
@@ -393,7 +435,7 @@ impl EngineCore {
         assert!(cs.has_trim_over_bound());
         let data = shard.get_data();
         let tc = cs.get_trim_over_bound();
-        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
+        let (new_l0s, blob_tbls, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
 
         let new_data = ShardData::new(
             shard.start.clone(),
@@ -403,6 +445,7 @@ impl EngineCore {
             false,
             data.mem_tbls.clone(),
             new_l0s,
+            blob_tbls,
             new_cfs,
         );
         shard.set_data(new_data);
@@ -496,6 +539,13 @@ impl EngineCore {
             }
         }
         let old_data = shard.get_data();
+
+        let mut new_blob_tbls = old_data.blob_tbls.clone();
+        for blob_table_create in ingest_files.get_blob_creates() {
+            let blob_table = cs.blob_tables.get(&blob_table_create.get_id()).unwrap().clone();
+            new_blob_tbls.insert(0, blob_table);
+        }
+
         let mut new_l0s = old_data.l0_tbls.clone();
         for l0_create in ingest_files.get_l0_creates() {
             let l0_table = cs.l0_tables.get(&l0_create.get_id()).unwrap().clone();
@@ -523,6 +573,7 @@ impl EngineCore {
             old_data.trim_over_bound,
             old_data.mem_tbls.clone(),
             new_l0s,
+            new_blob_tbls,
             new_cfs,
         );
         shard.set_data(new_data);

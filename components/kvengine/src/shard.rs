@@ -8,6 +8,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
         Arc, RwLock,
     },
+    collections::HashMap,
 };
 
 use bytes::{Buf, BufMut, Bytes};
@@ -22,6 +23,7 @@ use crate::{
         memtable::{self, CFTable},
         search,
         sstable::{L0Table, SSTable},
+        blobtable::blobtable::BlobTable,
     },
     Iterator as TableIterator, *,
 };
@@ -197,6 +199,7 @@ impl Shard {
             data.trim_over_bound,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
+            data.blob_tbls.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
@@ -212,6 +215,7 @@ impl Shard {
             data.trim_over_bound,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
+            data.blob_tbls.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
@@ -241,6 +245,7 @@ impl Shard {
             data.trim_over_bound,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
+            data.blob_tbls.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
@@ -261,6 +266,7 @@ impl Shard {
             trim_over_bound,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
+            data.blob_tbls.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
@@ -367,6 +373,7 @@ impl Shard {
             old_data.trim_over_bound,
             new_mem_tbls,
             old_data.l0_tbls.clone(),
+            old_data.blob_tbls.clone(),
             old_data.cfs.clone(),
         );
         self.set_data(new_data);
@@ -503,6 +510,7 @@ impl Shard {
             shard_data.trim_over_bound,
             mem_tbls,
             shard_data.l0_tbls.clone(),
+            shard_data.blob_tbls.clone(),
             shard_data.cfs.clone(),
         );
         self.set_data(new_data);
@@ -532,6 +540,7 @@ impl ShardData {
             false,
             vec![CFTable::new()],
             vec![],
+            vec![],
             [ShardCF::new(0), ShardCF::new(1), ShardCF::new(2)],
         )
     }
@@ -544,9 +553,14 @@ impl ShardData {
         trim_over_bound: bool,
         mem_tbls: Vec<memtable::CFTable>,
         l0_tbls: Vec<L0Table>,
+        blob_tbls: Vec<BlobTable>,
         cfs: [ShardCF; 3],
     ) -> Self {
         assert!(!mem_tbls.is_empty());
+        let mut blob_table_map = HashMap::new();
+        for blob_table in &blob_tbls {
+            blob_table_map.insert(blob_table.id(), blob_table.clone());
+        }
         Self {
             core: Arc::new(ShardDataCore {
                 start,
@@ -556,7 +570,9 @@ impl ShardData {
                 trim_over_bound,
                 mem_tbls,
                 l0_tbls,
+                blob_tbls,
                 cfs,
+                blob_table_map,
             }),
         }
     }
@@ -570,7 +586,9 @@ pub(crate) struct ShardDataCore {
     pub(crate) trim_over_bound: bool,
     pub(crate) mem_tbls: Vec<memtable::CFTable>,
     pub(crate) l0_tbls: Vec<L0Table>,
+    pub(crate) blob_tbls: Vec<BlobTable>,
     pub(crate) cfs: [ShardCF; 3],
+    pub(crate) blob_table_map: HashMap<u64, BlobTable>,
 }
 
 impl ShardDataCore {

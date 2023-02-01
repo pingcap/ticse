@@ -488,18 +488,14 @@ impl table::Iterator for TableIterator {
         self.key_buf.chunk()
     }
 
-    fn value(&self) -> table::Value {
+    fn value(&self) -> Value {
         let bi = if self.iter_state == IterState::NewVersion {
             &self.bi
         } else {
             &self.old_bi
         };
-        let bin = bi.val_addr.get(bi.b.chunk());
-        let mut v = table::Value::new_with_meta_version(bi.meta, bi.ver, bi.user_meta_len, bin);
-        if v.is_external_link() {
-            self.t.deref(&mut v);
-        }
-        v
+        let buf = bi.val_addr.get(bi.b.chunk());
+        Value::new_with_meta_version(bi.meta, bi.ver, bi.user_meta_len, buf)
     }
 
     fn valid(&self) -> bool {

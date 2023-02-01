@@ -334,7 +334,7 @@ impl Value {
         let (version, len) = Version::deserialize(&buf[offset..]);
         offset += len;
         let mut external_link = ExternalLink::new();
-        let external_link_len = if is_external_link(meta) {
+        let _external_link_len = if is_external_link(meta) {
             external_link.deserialize(&buf[offset + user_meta_len as usize..])
         } else {
             external_link.len = (buf.len() - offset) as u32;
@@ -345,7 +345,7 @@ impl Value {
             meta,
             user_meta_len,
             #[cfg(external_link_encoding = "varint")]
-            external_link_len: external_link_len as u8,
+            external_link_len: _external_link_len as u8,
             external_link: external_link,
             bytes: Default::default(),
             version: version,
@@ -370,7 +370,7 @@ impl Value {
     ) -> Self {
         assert!(!is_external_data_loaded(meta));
         let mut external_link: ExternalLink = Default::default();
-        let external_link_len= if is_external_link(meta) {
+        let _external_link_len  = if is_external_link(meta) {
             external_link.deserialize(&buf[user_meta_len as usize..])
         } else {
             external_link.len = buf.len() as u32;
@@ -381,7 +381,7 @@ impl Value {
             meta: meta,
             user_meta_len: user_meta_len,
             #[cfg(external_link_encoding = "varint")]
-            external_link_len: external_link_len,
+            external_link_len: _external_link_len,
             external_link: external_link,
             bytes: Default::default(),
             version: version,

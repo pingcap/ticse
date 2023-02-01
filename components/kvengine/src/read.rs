@@ -158,7 +158,7 @@ impl SnapAccessCore {
             panic!("errors is not empty");
         }
         let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()));
-        let (l0s, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs);
+        let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs);
         let old_data = shard.get_data();
         let data = ShardData::new(
             shard.start.clone(),
@@ -168,6 +168,7 @@ impl SnapAccessCore {
             old_data.trim_over_bound,
             vec![CFTable::new()],
             l0s,
+            blob_tbls,
             scfs,
         );
         shard.id = cs.shard_id;
@@ -216,6 +217,13 @@ impl SnapAccessCore {
         item
     }
 
+    fn fetch_value_data(&self, v: table::Value) -> Bytes {
+        assert!(v.is_external_link());
+        let external_link = v.get_external_link();
+        let blobtable = self.data.blob_table_map.get(&external_link.fid).unwrap();
+        blobtable.get(external_link.offset, external_link.len).unwrap()
+    }
+
     fn get_value(
         &self,
         cf: usize,
@@ -240,18 +248,20 @@ impl SnapAccessCore {
         let key_hash = farmhash::fingerprint64(key);
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let v = tbl.get(key, version, key_hash);
+                let mut v = tbl.get(key, version, key_hash);
                 path.l0 = path.l0.saturating_add(1);
-                if v.is_valid() {
+                if v.is_valid() && v.is_external_link() {
+                    v.set_value(&self.fetch_value_data(v.clone()));
                     return v;
                 }
             }
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let v = lh.get(key, version, key_hash);
+            let mut v = lh.get(key, version, key_hash);
             path.ln += 1;
-            if v.is_valid() {
+            if v.is_valid() && v.is_external_link() {
+                v.set_value(&self.fetch_value_data(v.clone()));
                 return v;
             }
         }
@@ -482,16 +492,18 @@ impl SnapAccessCore {
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let v = tbl.get_newer(key, version, key_hash);
-                if v.is_valid() {
+                let mut v = tbl.get_newer(key, version, key_hash);
+                if v.is_valid() && v.is_external_link() {
+                    v.set_value(&self.fetch_value_data(v.clone()));
                     return v;
                 }
             }
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let v = lh.get_newer(key, version, key_hash);
-            if v.is_valid() {
+            let mut v = lh.get_newer(key, version, key_hash);
+            if v.is_valid() && v.is_external_link() {
+                v.set_value(&self.fetch_value_data(v.clone()));
                 return v;
             }
         }

@@ -4,9 +4,10 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 
 use super::builder::*;
-use crate::table::{ExternalLink, sstable::File, Error, Result};
+use crate::table::{sstable::File, Error, Result};
 
 #[allow(dead_code)]
+#[derive(Clone)] 
 pub struct BlobTable {
     file: Arc<dyn File>,
     footer: BlobFooter,
@@ -47,16 +48,16 @@ impl BlobTable {
         })
     }
 
-    pub fn get(&self, external_link: &ExternalLink) -> Result<Bytes> {
+    pub fn get(&self, off: u32, len: u32) -> Result<Bytes> {
         let mut data = self.file.read(
-            external_link.offset as u64,
-            external_link.len as usize + mem::size_of::<Checksum>() + mem::size_of::<ValueLength>(),
+            off as u64,
+            len as usize + mem::size_of::<Checksum>() + mem::size_of::<ValueLength>(),
         )?;
         let checksum = LittleEndian::read_u32(&data);
         data.advance(4);
         let val_len = LittleEndian::read_u32(&data);
         data.advance(4);
-        assert_eq!(val_len, external_link.len);
+        assert_eq!(val_len, len);
         let val = data.chunk();
         if self.footer.checksum_type == CRC32C {
             if checksum != crc32c::crc32c(val) {
@@ -65,6 +66,23 @@ impl BlobTable {
         }
         Ok(Bytes::copy_from_slice(val))
     }
+
+    pub fn id(&self) -> u64 {
+        self.file.id()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.footer.version
+    }
+
+    pub fn smallest_key(&self) -> &[u8] {
+        &self.smallest_key
+    }
+    
+    pub fn biggest_key(&self) -> &[u8] {
+        &self.biggest_key
+    }
+
 }
 
 fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
@@ -89,7 +107,7 @@ mod tests {
         distributions::Alphanumeric,
         Rng};
 
-    use crate::table::{sstable, Value};
+    use crate::table::{sstable, Value, ExternalLink};
 
     fn get_blob_text(max_len: usize, rng: &mut ThreadRng) -> String {
         let len = rng.gen_range(1..max_len) as usize;
@@ -122,7 +140,8 @@ mod tests {
             let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
             let mut value = Value::decode(encoded.as_slice());
             // In this test assume that all values are converted to external links.
-            let external_link = builder.add(value.clone()).unwrap();
+            let mut external_link = ExternalLink::new();
+            external_link.offset = builder.add(&value);
             value.set_external_link(&external_link);
             assert!(value.is_external_link());
             assert!(!value.is_external_data_loaded());
@@ -137,7 +156,7 @@ mod tests {
 
         for td in &mut test_data {
             let external_link = td.value.get_external_link();
-            let blob = table.get(&external_link).unwrap();
+            let blob = table.get(external_link.offset, external_link.len).unwrap();
             td.set_value(&blob);
             assert!(td.value.is_external_data_loaded());
             assert_eq!(td.blob.as_bytes(), td.value.get_value());
