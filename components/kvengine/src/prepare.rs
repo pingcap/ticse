@@ -99,15 +99,10 @@ impl EngineCore {
         let opts = dfs::Options::new(shard_id, shard_ver);
         let mut msg_count = 0;
         for (&id, &level) in &ids {
-            println!("load_tables_by_ids: {}", id);
-
             if let Ok(file) = self.open_sstable_file(id) {
                 cs.add_file(id, file, level, self.cache.clone())?;
                 continue;
             }
-
-            println!("load_tables_by_ids - else");
-
             let fs = self.fs.clone();
             let tx = result_tx.clone();
             runtime.spawn(async move {
