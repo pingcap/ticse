@@ -939,10 +939,7 @@ where
                 self.register_raft_base_tick();
 
                 if is_learner(&self.fsm.peer.peer) {
-                    // FIXME: should use `bcast_check_stale_peer_message` instead.
-                    // Sending a new enum type msg to a old tikv may cause panic during rolling update
-                    // we should change the protobuf behavior and check if properly handled in all place
-                    self.fsm.peer.bcast_wake_up_message(self.ctx);
+                    self.fsm.peer.bcast_check_stale_peer_message(self.ctx);
                 }
             }
             CasualMessage::SnapshotGenerated => {
