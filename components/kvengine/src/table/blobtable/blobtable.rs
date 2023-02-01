@@ -82,7 +82,9 @@ impl BlobTable {
     pub fn biggest_key(&self) -> &[u8] {
         &self.biggest_key
     }
-
+    pub fn size(&self) -> u64 {
+        self.file.size()
+    }
 }
 
 fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {

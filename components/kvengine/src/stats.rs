@@ -18,7 +18,10 @@ pub struct EngineStats {
     pub mem_tables_size: u64,
     pub l0_tables_count: usize,
     pub l0_tables_size: u64,
+    pub blob_tables_count: usize,
+    pub blob_tables_size: u64,
     pub partial_l0_count: usize,
+    pub partial_blob_count: usize,
     pub partial_ln_count: usize,
     pub cfs_num_files: Vec<usize>,
     pub cf_total_sizes: Vec<u64>,
@@ -77,7 +80,10 @@ impl super::Engine {
             engine_stats.mem_tables_size += shard.mem_table_size;
             engine_stats.l0_tables_count += shard.l0_table_count;
             engine_stats.l0_tables_size += shard.l0_table_size;
+            engine_stats.blob_tables_count += shard.blob_table_count;
+            engine_stats.blob_tables_size += shard.blob_table_size;
             engine_stats.partial_l0_count += shard.partial_l0s;
+            engine_stats.partial_blob_count += shard.partial_blobs;
             engine_stats.partial_ln_count += shard.partial_tbls;
             engine_stats.tbl_index_size += shard.tbl_index_size;
             engine_stats.tbl_filter_size += shard.tbl_filter_size;
@@ -122,7 +128,9 @@ pub struct ShardStats {
     pub mem_table_count: usize,
     pub mem_table_size: u64,
     pub l0_table_count: usize,
+    pub blob_table_count: usize,
     pub l0_table_size: u64,
+    pub blob_table_size: u64,
     pub cfs: Vec<CFStats>,
     pub tbl_index_size: u64,
     pub tbl_filter_size: u64,
@@ -137,6 +145,7 @@ pub struct ShardStats {
     pub write_sequence: u64,
     pub total_size: u64,
     pub partial_l0s: usize,
+    pub partial_blobs: usize,
     pub partial_tbls: usize,
     pub compaction_cf: isize,
     pub compaction_level: usize,
@@ -201,8 +210,21 @@ impl super::Shard {
         }
         total_size += mem_table_size;
         let mut partial_l0s = 0;
+        let mut partial_blobs = 0;
         let l0_table_count = data.l0_tbls.len();
+        let blob_table_count = data.blob_tbls.len();
         let mut l0_table_size = 0;
+        // FIXME: Calculate the total size of blob files.
+        let mut blob_table_size = 0;
+        for blob_tbl in data.blob_tbls.as_slice() {
+            if self.cover_full_table(blob_tbl.smallest_key(), blob_tbl.biggest_key()) {
+                blob_table_size += blob_tbl.size();
+            } else {
+                blob_table_size += blob_tbl.size() / 2;
+                partial_blobs += 1;
+            }
+        }
+        total_size += blob_table_size;
         for l0_tbl in data.l0_tbls.as_slice() {
             if self.cover_full_table(l0_tbl.smallest(), l0_tbl.biggest()) {
                 l0_table_size += l0_tbl.size();
@@ -291,7 +313,9 @@ impl super::Shard {
             mem_table_count,
             mem_table_size,
             l0_table_count,
+            blob_table_count,
             l0_table_size,
+            blob_table_size,
             cfs,
             base_version: self.base_version,
             meta_sequence: self.get_meta_sequence(),
@@ -306,6 +330,7 @@ impl super::Shard {
             tombs,
             kv_size,
             partial_l0s,
+            partial_blobs,
             partial_tbls,
             compaction_cf,
             compaction_level,

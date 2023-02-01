@@ -589,6 +589,8 @@ impl Engine {
     }
 
     pub(crate) fn build_compact_l0_request(&self, shard: &Shard) -> Option<CompactionRequest> {
+        println!("**************** build_compact_l0_request ******************");
+
         let tag = shard.tag();
         let data = shard.get_data();
         if data.l0_tbls.is_empty() {
