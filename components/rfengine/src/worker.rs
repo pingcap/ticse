@@ -23,6 +23,7 @@ use tikv_util::{mpsc::Receiver, time::Instant};
 use crate::{log_batch::RaftLogBlock, manifest::Manifest, write_batch::PeerBatch, *};
 
 const MAX_WAL_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+const MIN_RAFT_LOG_FILES: u64 = 8 * 1024 * 1024;
 
 pub(crate) struct Worker {
     dir: PathBuf,
@@ -164,7 +165,7 @@ impl Worker {
             }
         }
         let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
-        match self.backup_raft_log_files(&manifest, 8 * 1024 * 1024) {
+        match self.backup_raft_log_files(&manifest, MIN_RAFT_LOG_FILES) {
             Ok(mut objs) => objects.append(&mut objs),
             Err(e) => {
                 (task.callback)(Err(format!("backup raft log failed {:?}", e)));
