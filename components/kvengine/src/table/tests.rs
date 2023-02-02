@@ -392,25 +392,21 @@ fn test_multi_version_merge_iterator() {
 #[cfg(test)]
 mod tests {
 
-    use crate::{
-        table::{
-            sstable::{
-                file::InMemFile,
-                sstable::{
-                    SSTable, get_test_key, TEST_ID_ALLOC,
-                    new_table_builder_for_test, new_test_cache,
-                },
-            },
-            blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
-            Iterator,
-        },
-    };
-
-    use std::{sync::{Arc}, mem::size_of};
+    use std::{mem::size_of, sync::Arc};
 
     use bytes::BytesMut;
 
     use super::*;
+    use crate::table::{
+        blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
+        sstable::{
+            file::InMemFile,
+            sstable::{
+                get_test_key, new_table_builder_for_test, new_test_cache, SSTable, TEST_ID_ALLOC,
+            },
+        },
+        Iterator,
+    };
 
     #[cfg(test)]
     pub(crate) fn get_blob_test_value(n: usize) -> String {
@@ -448,7 +444,10 @@ mod tests {
     }
 
     #[cfg(test)]
-    pub(crate) fn build_blob_test_table_with_kvs(kvs: &Vec<(String, String)>, load_filter: bool) -> (SSTable, BlobTable) {
+    pub(crate) fn build_blob_test_table_with_kvs(
+        kvs: &Vec<(String, String)>,
+        load_filter: bool,
+    ) -> (SSTable, BlobTable) {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let blob_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
@@ -457,7 +456,7 @@ mod tests {
 
         for (k, v) in kvs {
             let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
-            let v= &mut Value::decode(value_buf.as_slice());
+            let v = &mut Value::decode(value_buf.as_slice());
 
             test_store_value_in_blob_table(&mut blob_builder, v);
             sst_builder.add(k.as_bytes(), v);
@@ -472,12 +471,18 @@ mod tests {
         let sst_file = InMemFile::new(sst_fid, buf.freeze());
         let blob_file = InMemFile::new(blob_fid, bytes);
 
-        (SSTable::new(Arc::new(sst_file), new_test_cache(), load_filter).unwrap(),
-        BlobTable::new(Arc::new(blob_file)).unwrap())
+        (
+            SSTable::new(Arc::new(sst_file), new_test_cache(), load_filter).unwrap(),
+            BlobTable::new(Arc::new(blob_file)).unwrap(),
+        )
     }
 
     #[cfg(test)]
-    pub(crate) fn create_blob_sst_table(prefix: &str, n: usize, load_filter: bool) -> ((SSTable, BlobTable), Vec<(String, String)>) {
+    pub(crate) fn create_blob_sst_table(
+        prefix: &str,
+        n: usize,
+        load_filter: bool,
+    ) -> ((SSTable, BlobTable), Vec<(String, String)>) {
         let kvs = generate_key_values(prefix, n);
         (build_blob_test_table_with_kvs(&kvs, load_filter), kvs)
     }

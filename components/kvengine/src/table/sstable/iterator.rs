@@ -7,11 +7,11 @@ use bytes::{Buf, Bytes, BytesMut};
 
 use super::SSTable;
 use crate::table::{
-    search,
+    is_old_version, search,
     sstable::BLOCK_FORMAT_V1,
     table::{self, Value},
     LocalAddr,
-    is_old_version};
+};
 
 #[derive(Default)]
 pub struct BlockIterator {

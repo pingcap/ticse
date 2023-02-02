@@ -130,7 +130,7 @@ impl Arena {
         m_buf[0] = entry.meta;
         m_buf[1] = entry.user_meta_len;
         let mut offset = VALUE_VERSION_OFF;
-        m_buf[offset..offset+version.len()].copy_from_slice(&version);
+        m_buf[offset..offset + version.len()].copy_from_slice(&version);
         offset += version.len();
         m_buf[offset..offset + entry.user_meta_len as usize].copy_from_slice(entry.user_meta(buf));
         offset += entry.user_meta_len as usize;

@@ -519,8 +519,9 @@ impl Engine {
         }
 
         for sstable in cd.unwrap().top {
-            let v = in_use_total_blob_size.entry(sstable.id())
-                    .or_insert_with(|| 0);
+            let v = in_use_total_blob_size
+                .entry(sstable.id())
+                .or_insert_with(|| 0);
             *v += sstable.in_use_total_blob_size;
         }
 

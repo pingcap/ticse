@@ -7,7 +7,7 @@ use super::builder::*;
 use crate::table::{sstable::File, Error, Result};
 
 #[allow(dead_code)]
-#[derive(Clone)] 
+#[derive(Clone)]
 pub struct BlobTable {
     file: Arc<dyn File>,
     footer: BlobFooter,
@@ -78,7 +78,7 @@ impl BlobTable {
     pub fn smallest_key(&self) -> &[u8] {
         &self.smallest_key
     }
-    
+
     pub fn biggest_key(&self) -> &[u8] {
         &self.biggest_key
     }
@@ -102,14 +102,11 @@ fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
     use bytes::Bytes;
+    use rand::{distributions::Alphanumeric, rngs::ThreadRng, Rng};
 
-    use rand::{
-        rngs::ThreadRng,
-        distributions::Alphanumeric,
-        Rng};
-
-    use crate::table::{sstable, Value, ExternalLink};
+    use crate::table::{sstable, ExternalLink, Value};
 
     fn get_blob_text(max_len: usize, rng: &mut ThreadRng) -> String {
         let len = rng.gen_range(1..max_len) as usize;
@@ -149,12 +146,15 @@ mod tests {
             assert!(value.is_external_link());
             assert!(!value.is_external_data_loaded());
             assert!(value.link_len() > 0);
-            assert!(value.get_external_link() == external_link); 
+            assert!(value.get_external_link() == external_link);
 
-            test_data.push(TestData{ value: value, blob: blob });
+            test_data.push(TestData { value, blob });
         }
 
-        let file = sstable::InMemFile::new(1, builder.finish("smallest_key".as_bytes(), "biggest_key".as_bytes()));
+        let file = sstable::InMemFile::new(
+            1,
+            builder.finish("smallest_key".as_bytes(), "biggest_key".as_bytes()),
+        );
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
 
         for td in &mut test_data {

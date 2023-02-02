@@ -39,7 +39,7 @@ impl SSTable {
             core: Arc::new(core),
         })
     }
-    
+
     pub fn new_l0_cf(
         file: Arc<dyn File>,
         start: u64,
@@ -143,7 +143,8 @@ impl SSTableCore {
         start_off: u64,
         end_off: u64,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
-        load_filter: bool) -> Result<Self> {
+        load_filter: bool,
+    ) -> Result<Self> {
         let size = end_off - start_off;
         let mut footer = Footer::default();
         if size < FOOTER_SIZE as u64 {
@@ -210,7 +211,7 @@ impl SSTableCore {
             old_entries,
             tombs,
             kv_size: kv_size.unwrap_or(size),
-            in_use_total_blob_size: in_use_total_blob_size,
+            in_use_total_blob_size,
             idx,
             old_idx,
         };
@@ -585,7 +586,11 @@ pub(crate) fn new_table_builder_for_test(sst_fid: u64) -> Builder {
 }
 
 #[cfg(test)]
-pub(crate) fn build_test_table_with_prefix(prefix: &str, n: usize, load_filter: bool) -> (SSTable, Vec<(String, String)>) {
+pub(crate) fn build_test_table_with_prefix(
+    prefix: &str,
+    n: usize,
+    load_filter: bool,
+) -> (SSTable, Vec<(String, String)>) {
     let kvs = generate_key_values(prefix, n);
     (build_test_table_with_kvs(&kvs, load_filter), kvs)
 }
@@ -601,7 +606,11 @@ pub(crate) fn get_test_key(prefix: &str, i: usize) -> String {
 }
 
 #[cfg(test)]
-pub(crate) fn create_sst_table(prefix: &str, n: usize, load_filter: bool) -> (SSTable, Vec<(String, String)>) {
+pub(crate) fn create_sst_table(
+    prefix: &str,
+    n: usize,
+    load_filter: bool,
+) -> (SSTable, Vec<(String, String)>) {
     let kvs = generate_key_values(prefix, n);
     (build_test_table_with_kvs(&kvs, load_filter), kvs)
 }
@@ -639,8 +648,11 @@ mod tests {
         let mut sst_buf = BytesMut::with_capacity(sst_builder.estimated_size());
         sst_builder.finish(0, &mut sst_buf);
         let sst_file = Arc::new(sstable::InMemFile::new(sst_fid, sst_buf.freeze()));
-        (SSTable::new(sst_file, new_test_cache(), true).unwrap(), all_cnt)
-}
+        (
+            SSTable::new(sst_file, new_test_cache(), true).unwrap(),
+            all_cnt,
+        )
+    }
 
     #[test]
     fn test_table_iterator() {
@@ -738,7 +750,7 @@ mod tests {
             TestData::new("k9999", true, "k9999"),
             TestData::new("z", false, ""),
         ];
-        let (t, _)  = create_sst_table("k", 10000, true);
+        let (t, _) = create_sst_table("k", 10000, true);
         let mut it = t.new_iterator(false, true);
         for td in test_datas {
             it.seek(td.input.as_bytes());
@@ -777,7 +789,7 @@ mod tests {
 
     #[test]
     fn test_iterate_from_start() {
-        let nums = vec![99 , 100, 101, 199, 200, 250, 9999, 10000];
+        let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
             let (t, _) = create_sst_table("key", n, true);
             let mut it = t.new_iterator(false, true);
@@ -841,7 +853,7 @@ mod tests {
 
     #[test]
     fn test_iterate_back_and_forth() {
-        let (t, _)  = create_sst_table("key", 10000, true);
+        let (t, _) = create_sst_table("key", 10000, true);
         let seek = get_test_key("key", 1010);
         let mut it = t.new_iterator(false, true);
         it.seek(seek.as_bytes());
@@ -931,7 +943,7 @@ mod tests {
 
     #[test]
     fn test_uni_iterator() {
-        let (t, _)  = create_sst_table("key", 10000, true);
+        let (t, _) = create_sst_table("key", 10000, true);
         {
             let mut it = t.new_iterator(false, true);
             let mut cnt = 0;
@@ -974,7 +986,7 @@ mod tests {
 
     #[bench]
     fn bench_load_filter(b: &mut test::Bencher) {
-        let (t, _)  = create_sst_table("key", 10000, true);
+        let (t, _) = create_sst_table("key", 10000, true);
         b.iter(|| {
             test::black_box(t.load_filter().unwrap());
         });
@@ -982,7 +994,7 @@ mod tests {
 
     #[bench]
     fn bench_cache_filter(b: &mut test::Bencher) {
-        let (t, _)  = create_sst_table("key", 10000, true);
+        let (t, _) = create_sst_table("key", 10000, true);
         t.load_filter().unwrap();
         let cache_key = BlockCacheKey::new(t.id(), t.filter_offset());
         b.iter(|| {
@@ -992,7 +1004,7 @@ mod tests {
 
     #[bench]
     fn bench_decode_filter(b: &mut test::Bencher) {
-        let (t, _)  = create_sst_table("key", 10000, true);
+        let (t, _) = create_sst_table("key", 10000, true);
         let data = t.read_filter_data_from_file().unwrap();
         b.iter(|| {
             test::black_box(t.decode_filter(&data).unwrap());

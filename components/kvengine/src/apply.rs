@@ -13,8 +13,10 @@ use moka::sync::SegmentedCache;
 
 use crate::{
     meta::is_move_down,
-    table::blobtable::blobtable::BlobTable,
-    table::sstable::{BlockCacheKey, L0Table, LocalFile, SSTable},
+    table::{
+        blobtable::blobtable::BlobTable,
+        sstable::{BlockCacheKey, L0Table, LocalFile, SSTable},
+    },
     *,
 };
 
@@ -185,7 +187,8 @@ impl EngineCore {
                 );
             }
 
-            let mut new_blob_tbls: Vec<BlobTable> = Vec::with_capacity(old_data.blob_tbls.len() + 1);
+            let mut new_blob_tbls: Vec<BlobTable> =
+                Vec::with_capacity(old_data.blob_tbls.len() + 1);
             if let Some(blob_tbl) = blob_tbl {
                 new_blob_tbls.push((*blob_tbl).clone());
                 new_blob_tbls.extend_from_slice(old_data.blob_tbls.as_slice());
@@ -275,7 +278,10 @@ impl EngineCore {
             new_blobs.retain(|x| {
                 let is_deleted = comp.get_top_deletes().contains(&x.id());
                 if is_deleted {
-                    del_files.insert(x.id(), shard.cover_full_table(x.smallest_key(), x.biggest_key()));
+                    del_files.insert(
+                        x.id(),
+                        shard.cover_full_table(x.smallest_key(), x.biggest_key()),
+                    );
                 }
                 !is_deleted
             });
@@ -339,24 +345,21 @@ impl EngineCore {
             if level == 0 {
                 new_l0s.retain(|l0| !deletes.contains(&l0.id()));
                 new_l0s.extend(
-                    creates.clone()
+                    creates
+                        .clone()
                         .into_iter()
                         .map(|id| cs.l0_tables.get(&id).unwrap().clone()),
                 );
                 new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
-                
+
                 new_blobs.retain(|blob| !deletes.contains(&blob.id()));
                 new_blobs.extend(
                     creates
                         .into_iter()
-                        .filter(|id: &u64| cs.blob_tables.get(id).is_some() )
-                        .map(|id| {
-                            (*(cs.blob_tables.get(&id).unwrap())).clone()
-                        }
-                    )
+                        .filter(|id: &u64| cs.blob_tables.get(id).is_some())
+                        .map(|id| (*(cs.blob_tables.get(&id).unwrap())).clone()),
                 );
                 new_blobs.sort_by(|a, b| b.version().cmp(&a.version()));
-
             } else {
                 let old_level = new_cfs[cf].get_level(level);
                 let mut new_level_tables = old_level.tables.as_ref().clone();
@@ -553,7 +556,11 @@ impl EngineCore {
 
         let mut new_blob_tbls = old_data.blob_tbls.clone();
         for blob_table_create in ingest_files.get_blob_creates() {
-            let blob_table = cs.blob_tables.get(&blob_table_create.get_id()).unwrap().clone();
+            let blob_table = cs
+                .blob_tables
+                .get(&blob_table_create.get_id())
+                .unwrap()
+                .clone();
             new_blob_tbls.insert(0, blob_table);
         }
 

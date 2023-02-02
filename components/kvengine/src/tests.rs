@@ -1,13 +1,13 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    env,
     ops::Deref,
     path::Path,
     sync::{atomic::AtomicU64, Arc},
     thread,
     time::Duration,
     vec,
-    env,
 };
 
 use bytes::Buf;
@@ -80,7 +80,16 @@ fn test_engine() {
     let (begin, end) = (0, 10000);
     load_data(begin, end, 1, applier_tx, engine.opts.use_blob_storage);
     // handle.join().unwrap();
-    check_get(begin, end, 2, &[0, 1, 2], &engine, true, None, engine.opts.use_blob_storage);
+    check_get(
+        begin,
+        end,
+        2,
+        &[0, 1, 2],
+        &engine,
+        true,
+        None,
+        engine.opts.use_blob_storage,
+    );
     check_iterater(begin, end, &engine);
 }
 
@@ -134,13 +143,37 @@ fn test_destroy_range() {
     };
     wait_for_destroying_range();
     // After destroying range, key [10, 30) should be removed.
-    check_get(10, 30, 2, &[0, 1, 2], &engine, false, None, engine.opts.use_blob_storage);
-    check_get(30, 50, 2, &[0, 1, 2], &engine, true, None, engine.opts.use_blob_storage);
+    check_get(
+        10,
+        30,
+        2,
+        &[0, 1, 2],
+        &engine,
+        false,
+        None,
+        engine.opts.use_blob_storage,
+    );
+    check_get(
+        30,
+        50,
+        2,
+        &[0, 1, 2],
+        &engine,
+        true,
+        None,
+        engine.opts.use_blob_storage,
+    );
     check_iterater(30, 50, &engine);
 
     // Trigger L0 compaction.
     for i in 1..=10 {
-        load_data(50 + (i - 1) * 10, 50 + i * 10, 1, applier_tx.clone(), engine.opts.use_blob_storage);
+        load_data(
+            50 + (i - 1) * 10,
+            50 + i * 10,
+            1,
+            applier_tx.clone(),
+            engine.opts.use_blob_storage,
+        );
         let mut wb = WriteBatch::new(1);
         wb.set_switch_mem_table();
         write_data(wb, &applier_tx);
@@ -159,15 +192,42 @@ fn test_destroy_range() {
     wb.set_property(DEL_PREFIXES_KEY, &key[..key.len() - 2].as_bytes());
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
-    check_get(100, 150, 2, &[0, 1, 2], &engine, false, None, engine.opts.use_blob_storage);
-    check_get(50, 100, 2, &[0, 1, 2], &engine, true, None, engine.opts.use_blob_storage);
+    check_get(
+        100,
+        150,
+        2,
+        &[0, 1, 2],
+        &engine,
+        false,
+        None,
+        engine.opts.use_blob_storage,
+    );
+    check_get(
+        50,
+        100,
+        2,
+        &[0, 1, 2],
+        &engine,
+        true,
+        None,
+        engine.opts.use_blob_storage,
+    );
 
     // Clean all data.
     let mut wb = WriteBatch::new(1);
     wb.set_property(DEL_PREFIXES_KEY, b"key");
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
-    check_get(10, 150, 2, &[0, 1, 2], &engine, false, None, engine.opts.use_blob_storage);
+    check_get(
+        10,
+        150,
+        2,
+        &[0, 1, 2],
+        &engine,
+        false,
+        None,
+        engine.opts.use_blob_storage,
+    );
 
     // No data exists and delete-prefixes can be cleaned too.
     let mut wb = WriteBatch::new(1);
@@ -182,7 +242,13 @@ fn test_truncate_ts_request() {
     // TODO: disable compaction, otherwise this case would be unstable.
     let (engine, applier_tx) = new_test_engine();
     let version = 1000;
-    load_data(10, 50, version, applier_tx.clone(), engine.opts.use_blob_storage);
+    load_data(
+        10,
+        50,
+        version,
+        applier_tx.clone(),
+        engine.opts.use_blob_storage,
+    );
     // truncate ts.
     let mut wb = WriteBatch::new(1);
     let truncate_ts = TruncateTs::from(version + 10);
@@ -276,9 +342,27 @@ fn test_truncate_ts() {
         assert_eq!(length, 0);
     };
 
-    load_data(0, 300, 1000, applier_tx.clone(), engine.opts.use_blob_storage);
-    load_data(100, 400, 2000, applier_tx.clone(), engine.opts.use_blob_storage);
-    load_data(200, 500, 3000, applier_tx.clone(), engine.opts.use_blob_storage);
+    load_data(
+        0,
+        300,
+        1000,
+        applier_tx.clone(),
+        engine.opts.use_blob_storage,
+    );
+    load_data(
+        100,
+        400,
+        2000,
+        applier_tx.clone(),
+        engine.opts.use_blob_storage,
+    );
+    load_data(
+        200,
+        500,
+        3000,
+        applier_tx.clone(),
+        engine.opts.use_blob_storage,
+    );
 
     const ALL_CFS: &[usize] = &[0, 1, 2];
     const WRT_EXT_CFS: &[usize] = &[0, 2];
@@ -288,34 +372,142 @@ fn test_truncate_ts() {
         set_truncate_ts(3000);
         thread::sleep(Duration::from_secs(1));
         wait_for_truncate_ts();
-        check_get(0, 100, u64::MAX, ALL_CFS, &engine, true, Some(1000), engine.opts.use_blob_storage);
-        check_get(100, 300, 1000, ALL_CFS, &engine, true, Some(1000), engine.opts.use_blob_storage);
-        check_get(100, 200, u64::MAX, ALL_CFS, &engine, true, Some(2000), engine.opts.use_blob_storage);
-        check_get(200, 400, 2000, ALL_CFS, &engine, true, Some(2000), engine.opts.use_blob_storage);
-        check_get(200, 500, u64::MAX, ALL_CFS, &engine, true, Some(3000), engine.opts.use_blob_storage);
+        check_get(
+            0,
+            100,
+            u64::MAX,
+            ALL_CFS,
+            &engine,
+            true,
+            Some(1000),
+            engine.opts.use_blob_storage,
+        );
+        check_get(
+            100,
+            300,
+            1000,
+            ALL_CFS,
+            &engine,
+            true,
+            Some(1000),
+            engine.opts.use_blob_storage,
+        );
+        check_get(
+            100,
+            200,
+            u64::MAX,
+            ALL_CFS,
+            &engine,
+            true,
+            Some(2000),
+            engine.opts.use_blob_storage,
+        );
+        check_get(
+            200,
+            400,
+            2000,
+            ALL_CFS,
+            &engine,
+            true,
+            Some(2000),
+            engine.opts.use_blob_storage,
+        );
+        check_get(
+            200,
+            500,
+            u64::MAX,
+            ALL_CFS,
+            &engine,
+            true,
+            Some(3000),
+            engine.opts.use_blob_storage,
+        );
     }
 
     for truncate_ts in [2999, 2000] {
         set_truncate_ts(truncate_ts);
         wait_for_truncate_ts();
-        check_get(0, 100, u64::MAX, ALL_CFS, &engine, true, Some(1000), engine.opts.use_blob_storage);
-        check_get(100, 300, 1000, ALL_CFS, &engine, true, Some(1000), engine.opts.use_blob_storage);
-        check_get(100, 400, u64::MAX, ALL_CFS, &engine, true, Some(2000), engine.opts.use_blob_storage);
-        check_get(400, 500, u64::MAX, WRT_EXT_CFS, &engine, false, None, engine.opts.use_blob_storage);
+        check_get(
+            0,
+            100,
+            u64::MAX,
+            ALL_CFS,
+            &engine,
+            true,
+            Some(1000),
+            engine.opts.use_blob_storage,
+        );
+        check_get(
+            100,
+            300,
+            1000,
+            ALL_CFS,
+            &engine,
+            true,
+            Some(1000),
+            engine.opts.use_blob_storage,
+        );
+        check_get(
+            100,
+            400,
+            u64::MAX,
+            ALL_CFS,
+            &engine,
+            true,
+            Some(2000),
+            engine.opts.use_blob_storage,
+        );
+        check_get(
+            400,
+            500,
+            u64::MAX,
+            WRT_EXT_CFS,
+            &engine,
+            false,
+            None,
+            engine.opts.use_blob_storage,
+        );
     }
 
     for truncate_ts in [1999, 1000] {
         set_truncate_ts(truncate_ts as u64);
         wait_for_truncate_ts();
-        check_get(0, 300, u64::MAX, ALL_CFS, &engine, true, Some(1000), engine.opts.use_blob_storage);
-        check_get(300, 500, u64::MAX, WRT_EXT_CFS, &engine, false, None, engine.opts.use_blob_storage);
+        check_get(
+            0,
+            300,
+            u64::MAX,
+            ALL_CFS,
+            &engine,
+            true,
+            Some(1000),
+            engine.opts.use_blob_storage,
+        );
+        check_get(
+            300,
+            500,
+            u64::MAX,
+            WRT_EXT_CFS,
+            &engine,
+            false,
+            None,
+            engine.opts.use_blob_storage,
+        );
     }
 
     {
         // Truncate all.
         set_truncate_ts(999);
         wait_for_truncate_ts();
-        check_get(0, 500, u64::MAX, WRT_EXT_CFS, &engine, false, None, engine.opts.use_blob_storage);
+        check_get(
+            0,
+            500,
+            u64::MAX,
+            WRT_EXT_CFS,
+            &engine,
+            false,
+            None,
+            engine.opts.use_blob_storage,
+        );
     }
 }
 
@@ -582,11 +774,9 @@ fn new_initial_cs() -> pb::ChangeSet {
 
 fn new_test_options(path: impl AsRef<Path>) -> Options {
     let use_blob_storage = match env::var("USE_BLOB_STORAGE") {
-        Ok(val) => {
-            match val.trim().to_lowercase().as_str() {
-                "1" | "t" | "true" => true,
-                _ => false,
-            }
+        Ok(val) => match val.trim().to_lowercase().as_str() {
+            "1" | "t" | "true" => true,
+            _ => false,
         },
         Err(e) => false,
     };
@@ -610,7 +800,13 @@ fn i_to_key(i: i32, use_blob_storage: bool) -> String {
     }
 }
 
-fn load_data(begin: usize, end: usize, version: u64, tx: mpsc::Sender<ApplyTask>, use_blob_storage: bool) {
+fn load_data(
+    begin: usize,
+    end: usize,
+    version: u64,
+    tx: mpsc::Sender<ApplyTask>,
+    use_blob_storage: bool,
+) {
     let mut wb = WriteBatch::new(1);
     for i in begin..end {
         let key = i_to_key(i as i32, use_blob_storage);
@@ -662,7 +858,11 @@ fn check_get(
                     let shard_stats = shard.get_stats();
                     panic!(
                         "got key {}, shard {}:{}, cf {}, stats {:?}",
-                        key.to_string(), shard.id, shard.ver, cf, shard_stats,
+                        key.to_string(),
+                        shard.id,
+                        shard.ver,
+                        cf,
+                        shard_stats,
                     );
                 }
                 assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());

@@ -118,11 +118,18 @@ impl WriteBatchEntry {
     }
 
     pub fn encoded_val_size(self) -> usize {
-        VALUE_VERSION_OFF + Value::get_encoded_version_len(self.version) + self.user_meta_len as usize + self.val_len as usize
+        VALUE_VERSION_OFF
+            + Value::get_encoded_version_len(self.version)
+            + self.user_meta_len as usize
+            + self.val_len as usize
     }
 
     pub fn encoded_full_size(self) -> usize {
-        2 + self.key_len as usize + VALUE_VERSION_OFF + Value::get_encoded_version_len(self.version) + self.user_meta_len as usize + self.val_len as usize
+        2 + self.key_len as usize
+            + VALUE_VERSION_OFF
+            + Value::get_encoded_version_len(self.version)
+            + self.user_meta_len as usize
+            + self.val_len as usize
     }
 }
 

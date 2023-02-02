@@ -1,6 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{mem::size_of, collections::{HashMap, VecDeque}};
+use std::{
+    collections::{HashMap, VecDeque},
+    mem::size_of,
+};
 
 use bytes::BytesMut;
 use fail::fail_point;
@@ -13,18 +16,17 @@ use tikv_util::{
 };
 
 use crate::{
-    table::{memtable, memtable::CFTable, sstable, sstable::L0Builder, blobtable::builder::BlobTableBuilder},
+    table::{
+        blobtable::builder::BlobTableBuilder, memtable, memtable::CFTable, sstable,
+        sstable::L0Builder,
+    },
     *,
 };
 
 #[derive(Debug)]
 pub enum Persisted {
-    L0 {
-        table: pb::L0Create,
-    },
-    Blob {
-        table: Option<pb::BlobCreate>,
-    }
+    L0 { table: pb::L0Create },
+    Blob { table: Option<pb::BlobCreate> },
 }
 
 #[derive(Clone)]
@@ -117,7 +119,8 @@ impl Engine {
         if let Some(props) = m.get_properties() {
             flush.set_properties(props);
         }
-        let (l0_builder, blob_builder)  = self.build_l0_table(m, task.start.as_slice(), task.end.as_slice());
+        let (l0_builder, blob_builder) =
+            self.build_l0_table(m, task.start.as_slice(), task.end.as_slice());
         if l0_builder.is_empty() {
             return Ok(cs);
         }
@@ -125,22 +128,20 @@ impl Engine {
         self.persist_tables(l0_builder, blob_builder, tx, task.id_ver);
         for _ in 0..2 {
             match rx.recv() {
-                Ok(persisted) => {
-                    match persisted.unwrap() {
-                        Persisted::L0{table} => {
-                            flush.set_l0_create(table);
-                        },
-                        Persisted::Blob{table} => {
-                            match table {
-                                Some(table) => {
-                                    flush.set_blob_create(table);
-                                }
-                                None => { }
-                            }
-                        }
+                Ok(persisted) => match persisted.unwrap() {
+                    Persisted::L0 { table } => {
+                        flush.set_l0_create(table);
                     }
+                    Persisted::Blob { table } => match table {
+                        Some(table) => {
+                            flush.set_blob_create(table);
+                        }
+                        None => {}
+                    },
+                },
+                Err(err) => {
+                    panic!("{}", err);
                 }
-                Err(err) => { panic!("{}", err); }
             }
         }
         Ok(cs)
@@ -175,7 +176,7 @@ impl Engine {
         }
         let mut builders = vec![];
         for m in &flush.mem_tbls {
-            let (l0_builder, blob_builder )= self.build_l0_table(m, &task.start, &task.end);
+            let (l0_builder, blob_builder) = self.build_l0_table(m, &task.start, &task.end);
             builders.push((l0_builder, blob_builder));
         }
         let num_mem_tables = builders.len();
@@ -187,21 +188,17 @@ impl Engine {
         for _ in 0..num_mem_tables {
             for _ in 0..2 {
                 match rx.recv().unwrap() {
-                    Ok(persisted) => {
-                        match persisted {
-                            Persisted::L0{table} => {
-                                initial_flush.mut_l0_creates().push(table);
-                            }
-                            Persisted::Blob{table} => {
-                                match table {
-                                    Some(table) => {
-                                        initial_flush.mut_blob_creates().push(table);
-                                    },
-                                    None => { }
-                                }
-                            }
+                    Ok(persisted) => match persisted {
+                        Persisted::L0 { table } => {
+                            initial_flush.mut_l0_creates().push(table);
                         }
-                    }
+                        Persisted::Blob { table } => match table {
+                            Some(table) => {
+                                initial_flush.mut_blob_creates().push(table);
+                            }
+                            None => {}
+                        },
+                    },
                     Err(err) => {
                         errs.push(err);
                         break;
@@ -215,7 +212,12 @@ impl Engine {
         Err(errs.pop().unwrap())
     }
 
-    pub(crate) fn build_l0_table(&self, m: &CFTable, start: &[u8], end: &[u8]) -> (L0Builder, Option<BlobTableBuilder>) {
+    pub(crate) fn build_l0_table(
+        &self,
+        m: &CFTable,
+        start: &[u8],
+        end: &[u8],
+    ) -> (L0Builder, Option<BlobTableBuilder>) {
         let sst_fid = self.id_allocator.alloc_id(1).pop().unwrap();
         let mut l0_builder = sstable::L0Builder::new(
             sst_fid,
@@ -243,7 +245,9 @@ impl Engine {
                     // For read committed CF, we can discard all the old versions.
                 } else {
                     let mut v = it.value();
-                    if self.opts.use_blob_storage && v.value_len() > size_of::<table::ExternalLink>() + v.user_meta_len() {
+                    if self.opts.use_blob_storage
+                        && v.value_len() > size_of::<table::ExternalLink>() + v.user_meta_len()
+                    {
                         external_link.len = v.blob_size() as u32;
                         external_link.offset = blob_builder.add(&v);
                         v.set_external_link(&external_link);
@@ -273,15 +277,20 @@ impl Engine {
     ) {
         let l0_data = l0_builder.finish();
         let (smallest_key, biggest_key) = l0_builder.smallest_biggest();
-        
+
         let blob_data = if blob_builder.is_some() {
-            Some(blob_builder.as_ref().unwrap().finish(&smallest_key, &biggest_key))
+            Some(
+                blob_builder
+                    .as_ref()
+                    .unwrap()
+                    .finish(&smallest_key, &biggest_key),
+            )
         } else {
             None
         };
 
         let fs = self.fs.clone();
-        let runtime = self.fs.get_runtime(); 
+        let runtime = self.fs.get_runtime();
         let tx_blob_create = tx.clone();
 
         let l0_persist = async move {
@@ -300,13 +309,15 @@ impl Engine {
             l0_create.set_id(l0_builder.get_fid());
             l0_create.set_smallest(smallest_key.to_vec());
             l0_create.set_biggest(biggest_key.to_vec());
-            tx.send(Ok(Persisted::L0 { table: l0_create } )).unwrap();
+            tx.send(Ok(Persisted::L0 { table: l0_create })).unwrap();
         };
 
         runtime.spawn(l0_persist);
 
         if blob_data.is_none() {
-            tx_blob_create.send(Ok(Persisted::Blob { table: None } )).unwrap();
+            tx_blob_create
+                .send(Ok(Persisted::Blob { table: None }))
+                .unwrap();
             return;
         }
 
@@ -327,7 +338,11 @@ impl Engine {
             }
             let mut blob_create = pb::BlobCreate::new();
             blob_create.set_id(blob_builder.get_fid());
-            tx_blob_create.send(Ok(Persisted::Blob { table: Some(blob_create) } )).unwrap();
+            tx_blob_create
+                .send(Ok(Persisted::Blob {
+                    table: Some(blob_create),
+                }))
+                .unwrap();
         };
 
         runtime.spawn(blob_persist);

@@ -163,19 +163,20 @@ mod tests {
     use crate::{
         concat_iterator::ConcatIterator,
         table::{
-            sstable::{
-                build_test_table_with_kvs, build_test_table_with_prefix, get_test_value
-            },
+            sstable::{build_test_table_with_kvs, build_test_table_with_prefix, get_test_value},
             Iterator,
         },
     };
 
     #[test]
     fn test_concat_iterator_one_table() {
-        let t = build_test_table_with_kvs(&vec![
-            ("k1".to_string(), "a1".to_string()),
-            ("k2".to_string(), "a2".to_string()),
-        ], true);
+        let t = build_test_table_with_kvs(
+            &vec![
+                ("k1".to_string(), "a1".to_string()),
+                ("k2".to_string(), "a2".to_string()),
+            ],
+            true,
+        );
         let tables = vec![t];
         let mut it = ConcatIterator::new_with_tables(tables, false, true);
         it.rewind();

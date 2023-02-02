@@ -223,7 +223,9 @@ impl SnapAccessCore {
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
         let blobtable = self.data.blob_table_map.get(&external_link.fid).unwrap();
-        let bytes = blobtable.get(external_link.offset, external_link.len).unwrap();
+        let bytes = blobtable
+            .get(external_link.offset, external_link.len)
+            .unwrap();
         bytes
     }
 
@@ -587,7 +589,9 @@ impl Iterator {
             // FIXME: This should be done in one place.
             let external_link = self.val.get_external_link();
             let blobtable = self.blob_table_map.get(&external_link.fid).unwrap();
-            let bytes = blobtable.get(external_link.offset, external_link.len).unwrap();
+            let bytes = blobtable
+                .get(external_link.offset, external_link.len)
+                .unwrap();
             self.val.set_value(&bytes);
         }
     }

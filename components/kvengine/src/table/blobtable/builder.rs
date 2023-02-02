@@ -3,7 +3,7 @@ use std::{mem, slice};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::table::{Value};
+use crate::table::Value;
 
 pub type ValueLength = u32; // Max value length is 4GB
 type BlobOffset = u32; // Max blob file size is 4GB
@@ -163,6 +163,5 @@ impl BlobTableBuilder {
 
     pub fn is_empty(&self) -> bool {
         self.total_blob_size == 0
-
     }
 }

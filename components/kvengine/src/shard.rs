@@ -2,13 +2,13 @@
 
 use std::{
     cmp,
+    collections::HashMap,
     iter::Iterator,
     ops::Deref,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
         Arc, RwLock,
     },
-    collections::HashMap,
 };
 
 use bytes::{Buf, BufMut, Bytes};
@@ -20,10 +20,10 @@ use tikv_util::codec::number::U64_SIZE;
 use crate::{
     table::{
         self,
+        blobtable::blobtable::BlobTable,
         memtable::{self, CFTable},
         search,
         sstable::{L0Table, SSTable},
-        blobtable::blobtable::BlobTable,
     },
     Iterator as TableIterator, *,
 };

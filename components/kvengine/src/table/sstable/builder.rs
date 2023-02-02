@@ -7,9 +7,8 @@ use bytes::{Buf, BufMut, BytesMut};
 use farmhash;
 use xorf::BinaryFuse8;
 
-use crate::table::{BIT_HAS_OLD_VERSION};
-
-use super::super::table::{Value};
+use super::super::table::Value;
+use crate::table::BIT_HAS_OLD_VERSION;
 
 pub const CRC32C: u8 = 1;
 pub const PROP_KEY_SMALLEST: &str = "smallest";
@@ -166,10 +165,12 @@ impl Builder {
         } else {
             // Only try to finish block when the key is different than last.
             if self.block_builder.need_finish_block(self.block_size) {
-                self.block_builder.finish_block(self.sst_fid, self.checksum_tp);
+                self.block_builder
+                    .finish_block(self.sst_fid, self.checksum_tp);
             }
             if self.old_builder.need_finish_block(self.block_size) {
-                self.old_builder.finish_block(self.sst_fid, self.checksum_tp);
+                self.old_builder
+                    .finish_block(self.sst_fid, self.checksum_tp);
             }
 
             if val.is_external_link() {
@@ -205,10 +206,12 @@ impl Builder {
         if self.block_builder.block.kv_size > 0 {
             let last_key = self.block_builder.block.tmp_keys.get_last();
             self.biggest.extend_from_slice(last_key);
-            self.block_builder.finish_block(self.sst_fid, self.checksum_tp);
+            self.block_builder
+                .finish_block(self.sst_fid, self.checksum_tp);
         }
         if self.old_builder.block.kv_size > 0 {
-            self.old_builder.finish_block(self.sst_fid, self.checksum_tp);
+            self.old_builder
+                .finish_block(self.sst_fid, self.checksum_tp);
         }
         assert_eq!(self.block_builder.block_keys.length() > 0, true);
         data_buf.extend_from_slice(self.block_builder.buf.as_slice());
@@ -433,7 +436,8 @@ impl BlockBuilder {
         if self.block.old_vers[last_old_ver_idx] == 0 {
             self.block.old_vers[last_old_ver_idx] = ver;
             let last_entry_size_idx = self.block.entry_sizes.len() - 1;
-            self.block.entry_sizes[last_entry_size_idx] += Value::get_encoded_version_len(ver) as u32;
+            self.block.entry_sizes[last_entry_size_idx] +=
+                Value::get_encoded_version_len(ver) as u32;
         }
     }
 
