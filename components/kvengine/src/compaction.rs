@@ -1898,7 +1898,7 @@ fn rebuild_blob_tables_for_cf(
                     iter.next_all_version();
                     continue;
                 } else {
-                    match filter(req.safe_ts, cf, val) {
+                    match filter(req.safe_ts, cf, val.clone()) {
                         Decision::Keep => {}
                         Decision::Drop | Decision::MarkTombStone => {
                             iter.next_all_version();
@@ -1908,7 +1908,7 @@ fn rebuild_blob_tables_for_cf(
                 }
             }
             // FIXME: support blob value
-            builder.add(key, val);
+            builder.add(key, &val);
             iter.next_all_version();
         }
         if builder.is_empty() {
