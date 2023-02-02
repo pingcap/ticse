@@ -873,21 +873,6 @@ impl ShardCF {
         Self { levels }
     }
 
-    pub(crate) fn set_has_overlapping(&self, cd: &mut CompactDef) {
-        if cd.move_down() {
-            return;
-        }
-        let kr = get_key_range(&cd.top);
-        for lvl_idx in (cd.level + 1)..self.levels.len() {
-            let lh = &self.levels[lvl_idx];
-            let (left, right) = lh.overlapping_tables(&kr);
-            if left < right {
-                cd.has_overlap = true;
-                return;
-            }
-        }
-    }
-
     pub(crate) fn get_level(&self, level: usize) -> &LevelHandler {
         &self.levels[level - 1]
     }

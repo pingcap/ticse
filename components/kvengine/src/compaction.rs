@@ -19,6 +19,7 @@ use tikv_util::mpsc;
 use crate::{
     dfs,
     table::{
+        blobtable::blobtable::BlobTable,
         search,
         sstable::{self, InMemFile, L0Builder, SSTable},
     },
@@ -264,16 +265,16 @@ const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTE
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CompactionRequest {
-    pub cf: isize,
-    pub level: usize,
-    pub tops: Vec<u64>,
-
     pub engine_id: u64,
     pub shard_id: u64,
     pub shard_ver: u64,
     pub start: Vec<u8>,
     pub end: Vec<u8>,
 
+    // Deprecating, these members will be removed, once all remote compactors are compatibile with compaction_type
+    pub cf: isize,
+    pub level: usize,
+    pub tops: Vec<u64>,
     /// If `destroy_range` is true, `in_place_compact_files` will be compacted in place
     /// to filter out data that covered by `del_prefixes`.
     pub destroy_range: bool,
@@ -295,7 +296,7 @@ pub struct CompactionRequest {
 
     // Used for L0 compaction.
     pub multi_cf_bottoms: Vec<Vec<u64>>,
-
+    // End of deprecating members
     pub overlap: bool,
     pub safe_ts: u64,
     pub block_size: usize,
@@ -303,166 +304,245 @@ pub struct CompactionRequest {
     pub compression_tp: u8,
     pub file_ids: Vec<u64>,
 
+    pub compaction_type: CompactionType,
     /// Required version of remote compactor.
     /// Must be set to `CURRENT_COMPACTOR_VERSION`.
     pub compactor_version: u32,
 }
 
-pub struct CompactDef {
+#[derive(Debug, Serialize, Deserialize)]
+pub enum CompactionType {
+    Unkonwn,
+    L0(L0Compaction),
+    L1PlusMerge(L1PlusMerge),
+    RebuildBlobTables(RebuildBlobTablesCompaction),
+    TruncateTs(u64),
+    DestroyRange(Vec<u8>),
+    TrimOverBound,
+}
+
+impl Default for CompactionType {
+    fn default() -> Self {
+        Self::Unkonwn
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct L0Compaction {
+    pub(crate) tops: Vec<u64>,
+    pub(crate) multi_cf_bottoms: Vec<Vec<u64>>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct L1PlusMerge {
     pub(crate) cf: usize,
     pub(crate) level: usize,
 
-    pub(crate) top: Vec<sstable::SSTable>,
-    pub(crate) bot: Vec<sstable::SSTable>,
+    pub(crate) top: Vec<u64>,
+    pub(crate) bot: Vec<u64>,
 
     pub(crate) has_overlap: bool,
+    // this_range: KeyRange,
+    // next_range: KeyRange,
+}
 
-    this_range: KeyRange,
-    next_range: KeyRange,
-
-    top_size: u64,
-    top_left_idx: usize,
-    top_right_idx: usize,
-    bot_size: u64,
-    bot_left_idx: usize,
-    bot_right_idx: usize,
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RebuildBlobTablesCompaction {
+    // sstables of all cfs, map from cf id to sstables that are organized by level.
+    pub(crate) sstables: HashMap<usize, Vec<Vec<u64>>>,
+    pub(crate) blob_tables: Vec<u64>,
 }
 
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
-impl CompactDef {
-    pub(crate) fn new(cf: usize, level: usize) -> Self {
-        Self {
-            cf,
-            level,
-            top: vec![],
-            bot: vec![],
-            has_overlap: false,
-            this_range: KeyRange::default(),
-            next_range: KeyRange::default(),
-            top_size: 0,
-            top_left_idx: 0,
-            top_right_idx: 0,
-            bot_size: 0,
-            bot_left_idx: 0,
-            bot_right_idx: 0,
+impl Engine {
+    pub fn update_managed_safe_ts(&self, ts: u64) {
+        loop {
+            let old = load_u64(&self.managed_safe_ts);
+            if old < ts
+                && self
+                    .managed_safe_ts
+                    .compare_exchange(old, ts, Ordering::Release, Ordering::Relaxed)
+                    .is_err()
+            {
+                continue;
+            }
+            break;
         }
     }
 
-    pub(crate) fn fill_table(
-        &mut self,
+    pub(crate) fn run_compaction(&self, compact_rx: mpsc::Receiver<CompactMsg>) {
+        let mut runner = CompactRunner::new(self.clone(), compact_rx);
+        runner.run();
+    }
+
+    fn compact_l1_plus(
+        &self,
         shard: &Shard,
-        this_level: &LevelHandler,
-        next_level: &LevelHandler,
-    ) -> bool {
-        if this_level.tables.len() == 0 {
-            return false;
+        pri: CompactionPriority,
+        id_ver: IDVer,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        let data = shard.get_data();
+        let scf = data.get_cf(pri.cf as usize);
+        let upper_level = &scf.levels[pri.level - 1];
+        let lower_level = &scf.levels[pri.level];
+        if upper_level.tables.len() == 0 {
+            return None;
         }
-        let this = if this_level.has_over_bound_data(&shard.start, &shard.end) {
-            if this_level.tables.first().unwrap().smallest() < shard.start {
-                Arc::new(vec![this_level.tables.first().unwrap().clone()])
+        let upper_level_candidates = if upper_level.has_over_bound_data(&shard.start, &shard.end) {
+            if upper_level.tables.first().unwrap().smallest() < shard.start {
+                Arc::new(vec![upper_level.tables.first().unwrap().clone()])
             } else {
-                Arc::new(vec![this_level.tables.last().unwrap().clone()])
+                Arc::new(vec![lower_level.tables.last().unwrap().clone()])
             }
         } else {
-            this_level.tables.clone()
+            upper_level.tables.clone()
         };
-        let next = next_level.tables.clone();
 
+        let sum_tbl_size = |tbls: &[sstable::SSTable]| tbls.iter().map(|tbl| tbl.size()).sum();
+
+        let calc_ratio = |upper_size: u64, lower_size: u64| {
+            if lower_size == 0 {
+                return upper_size as f64;
+            }
+            upper_size as f64 / lower_size as f64
+        };
         // First pick one table has max topSize/bottomSize ratio.
         let mut candidate_ratio = 0f64;
-        for (i, tbl) in this.iter().enumerate() {
-            let (left, right) = get_tables_in_range(&next, tbl.smallest(), tbl.biggest());
-            let bot_size: u64 = Self::sume_tbl_size(&next[left..right]);
-            let ratio = Self::calc_ratio(tbl.size(), bot_size);
+        let mut upper_left_idx = 0;
+        let mut upper_right_idx = 0;
+        let mut upper_size = 0;
+        let mut lower_left_idx = 0;
+        let mut lower_right_idx = 0;
+        let mut lower_size = 0;
+        for (i, tbl) in upper_level_candidates.iter().enumerate() {
+            let (left, right) =
+                get_tables_in_range(&lower_level.tables, tbl.smallest(), tbl.biggest());
+            let new_lower_size: u64 = sum_tbl_size(&lower_level.tables[left..right]);
+            let ratio = calc_ratio(tbl.size(), new_lower_size);
             if candidate_ratio < ratio {
                 candidate_ratio = ratio;
-                self.top_left_idx = i;
-                self.top_right_idx = i + 1;
-                self.top_size = tbl.size();
-                self.bot_left_idx = left;
-                self.bot_right_idx = right;
-                self.bot_size = bot_size;
+                upper_left_idx = i;
+                upper_right_idx = i + 1;
+                upper_size = tbl.size();
+                lower_left_idx = left;
+                lower_right_idx = right;
+                lower_size = new_lower_size;
             }
         }
-        if self.top_left_idx == self.top_right_idx {
-            return false;
+        if upper_left_idx == upper_right_idx {
+            return None;
         }
         // Expand to left to include more tops as long as the ratio doesn't decrease and the total size
         // do not exceed maxCompactionExpandSize.
-        for i in (0..self.top_left_idx).rev() {
-            let t = &this[i];
-            let (left, right) = get_tables_in_range(&next, t.smallest(), t.biggest());
-            if right < self.bot_left_idx {
+        for i in (0..upper_left_idx).rev() {
+            let t = &upper_level_candidates[i];
+            let (left, right) = get_tables_in_range(&lower_level.tables, t.smallest(), t.biggest());
+            if right < lower_left_idx {
                 // A bottom table is skipped, we can compact in another run.
                 break;
             }
-            let new_top_size = t.size() + self.top_size;
-            let new_bot_size = Self::sume_tbl_size(&next[left..self.bot_left_idx]) + self.bot_size;
-            let new_ratio = Self::calc_ratio(new_top_size, new_bot_size);
+            let new_upper_size = t.size() + upper_size;
+            let new_lower_size =
+                sum_tbl_size(&lower_level.tables[left..lower_left_idx]) + lower_size;
+            let new_ratio = calc_ratio(new_upper_size, new_lower_size);
             if new_ratio > candidate_ratio {
-                self.top_left_idx -= 1;
-                self.bot_left_idx = left;
-                self.top_size = new_top_size;
-                self.bot_size = new_bot_size;
+                upper_left_idx -= 1;
+                lower_left_idx = left;
+                upper_size = new_upper_size;
+                lower_size = new_lower_size;
             } else {
                 break;
             }
         }
         // Expand to right to include more tops as long as the ratio doesn't decrease and the total size
         // do not exceeds maxCompactionExpandSize.
-        for i in self.top_right_idx..this.len() {
-            let t = &this[i];
-            let (left, right) = get_tables_in_range(&next, t.smallest(), t.biggest());
-            if left > self.bot_right_idx {
+        for i in upper_right_idx..upper_level_candidates.len() {
+            let t = &upper_level_candidates[i];
+            let (left, right) = get_tables_in_range(&lower_level.tables, t.smallest(), t.biggest());
+            if left > lower_right_idx {
                 // A bottom table is skipped, we can compact in another run.
                 break;
             }
-            let new_top_size = t.size() + self.top_size;
-            let new_bot_size =
-                Self::sume_tbl_size(&next[self.bot_right_idx..right]) + self.bot_size;
-            let new_ratio = Self::calc_ratio(new_top_size, new_bot_size);
+            let new_upper_size = t.size() + upper_size;
+            let new_lower_size =
+                sum_tbl_size(&lower_level.tables[lower_right_idx..right]) + lower_size;
+            let new_ratio = calc_ratio(new_upper_size, new_lower_size);
             if new_ratio > candidate_ratio
-                && (new_top_size + new_bot_size) < MAX_COMPACTION_EXPAND_SIZE
+                && (new_upper_size + new_lower_size) < MAX_COMPACTION_EXPAND_SIZE
             {
-                self.top_right_idx += 1;
-                self.bot_right_idx = right;
-                self.top_size = new_top_size;
-                self.bot_size = new_bot_size;
+                upper_right_idx += 1;
+                lower_right_idx = right;
+                upper_size = new_upper_size;
+                lower_size = new_lower_size;
             } else {
                 break;
             }
         }
-        self.top = this[self.top_left_idx..self.top_right_idx].to_vec();
-        self.bot = next[self.bot_left_idx..self.bot_right_idx].to_vec();
-        self.this_range = KeyRange {
-            left: Bytes::copy_from_slice(self.top[0].smallest()),
-            right: Bytes::copy_from_slice(self.top.last().unwrap().biggest()),
+        let upper_level_table_ids: Vec<_> = upper_level_candidates[upper_left_idx..upper_right_idx]
+            .iter()
+            .map(|t| t.id())
+            .collect();
+        let lower_level_table_ids: Vec<_> = lower_level.tables[lower_left_idx..lower_right_idx]
+            .iter()
+            .map(|t| t.id())
+            .collect();
+        if lower_level_table_ids.is_empty() && pri.cf as usize == WRITE_CF {
+            info!("move down L{} CF{} for {}", pri.level, pri.cf, tag);
+            // Move down. only write CF benefits from this optimization.
+            let mut comp = pb::Compaction::new();
+            comp.set_cf(pri.cf as i32);
+            comp.set_level(pri.level as u32);
+            comp.set_top_deletes(upper_level_table_ids.clone());
+            let tbl_creates = upper_level_candidates[upper_left_idx..upper_right_idx]
+                .into_iter()
+                .map(|top_tbl| {
+                    let mut tbl_create = pb::TableCreate::new();
+                    tbl_create.set_id(top_tbl.id());
+                    tbl_create.set_cf(pri.cf as i32);
+                    tbl_create.set_level(pri.level as u32 + 1);
+                    tbl_create.set_smallest(top_tbl.smallest().to_vec());
+                    tbl_create.set_biggest(top_tbl.biggest().to_vec());
+                    tbl_create
+                })
+                .collect::<Vec<_>>();
+            comp.set_table_creates(tbl_creates.into());
+            let mut cs = new_change_set(id_ver.id, id_ver.ver);
+            cs.set_compaction(comp);
+            return Some(Ok(cs));
+        }
+        let mut has_overlap = false;
+        let kr = get_key_range(&upper_level_candidates[upper_left_idx..upper_right_idx]);
+        for lvl_idx in (pri.level + 1)..scf.levels.len() {
+            let lh = &scf.levels[lvl_idx];
+            let (left, right) = lh.overlapping_tables(&kr);
+            if left < right {
+                has_overlap = true;
+            }
+        }
+        let l1_plus_merge = L1PlusMerge {
+            cf: pri.cf as usize,
+            level: pri.level,
+            top: upper_level_table_ids.clone(),
+            bot: lower_level_table_ids.clone(),
+            has_overlap,
         };
-        if !self.bot.is_empty() {
-            self.next_range = KeyRange {
-                left: Bytes::copy_from_slice(self.bot[0].smallest()),
-                right: Bytes::copy_from_slice(self.bot.last().unwrap().biggest()),
-            };
-        } else {
-            self.next_range = self.this_range.clone();
-        }
-        true
-    }
-
-    fn sume_tbl_size(tbls: &[sstable::SSTable]) -> u64 {
-        tbls.iter().map(|tbl| tbl.size()).sum()
-    }
-
-    fn calc_ratio(top_size: u64, bot_size: u64) -> f64 {
-        if bot_size == 0 {
-            return top_size as f64;
-        }
-        top_size as f64 / bot_size as f64
-    }
-
-    pub(crate) fn move_down(&self) -> bool {
-        self.level > 0 && self.bot.is_empty()
+        let mut req = self.new_compact_request(shard, pri.cf as isize, pri.level);
+        req.overlap = has_overlap;
+        req.tops = upper_level_table_ids;
+        req.bottoms = lower_level_table_ids;
+        self.set_alloc_ids_for_request(&mut req, upper_size + lower_size);
+        req.compaction_type = CompactionType::L1PlusMerge(l1_plus_merge);
+        info!(
+            "start compact L{} CF{} for {}, num_ids: {}, input_size: {}",
+            pri.level,
+            pri.cf,
+            tag,
+            req.file_ids.len(),
+            upper_size + lower_size,
+        );
+        Some(self.comp_client.compact(req))
     }
 }
 
@@ -547,51 +627,16 @@ impl Engine {
         if shard.get_data().ready_to_trim_over_bound() {
             return Some(self.trim_over_bound(&shard));
         }
-        let pri = shard.get_compaction_priority()?;
-        let (req, cd) = self.build_compact_request(&shard, pri)?;
         store_bool(&shard.compacting, true);
-        if req.level == 0 {
-            info!("start compact L0 for {}", tag);
+        let pri = shard.get_compaction_priority()?;
+        if pri.cf == -1 {
+            return self.compact_l0(&shard);
         } else {
-            let cd = cd.unwrap();
-            info!(
-                "start compact L{} CF{} for {}, num_ids: {}, input_size: {}",
-                req.level,
-                req.cf,
-                tag,
-                req.file_ids.len(),
-                cd.top_size + cd.bot_size,
-            );
-            if req.bottoms.is_empty() && req.cf as usize == WRITE_CF {
-                info!("move down L{} CF{} for {}", req.level, req.cf, tag);
-                // Move down. only write CF benefits from this optimization.
-                let mut comp = pb::Compaction::new();
-                comp.set_cf(req.cf as i32);
-                comp.set_level(req.level as u32);
-                comp.set_top_deletes(req.tops.clone());
-                let tbl_creates = cd
-                    .top
-                    .into_iter()
-                    .map(|top_tbl| {
-                        let mut tbl_create = pb::TableCreate::new();
-                        tbl_create.set_id(top_tbl.id());
-                        tbl_create.set_cf(req.cf as i32);
-                        tbl_create.set_level(req.level as u32 + 1);
-                        tbl_create.set_smallest(top_tbl.smallest().to_vec());
-                        tbl_create.set_biggest(top_tbl.biggest().to_vec());
-                        tbl_create
-                    })
-                    .collect::<Vec<_>>();
-                comp.set_table_creates(tbl_creates.into());
-                let mut cs = new_change_set(id_ver.id, id_ver.ver);
-                cs.set_compaction(comp);
-                return Some(Ok(cs));
-            }
+            return self.compact_l1_plus(&shard, pri, id_ver);
         }
-        Some(self.comp_client.compact(req))
     }
 
-    pub(crate) fn build_compact_l0_request(&self, shard: &Shard) -> Option<CompactionRequest> {
+    pub(crate) fn compact_l0(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
         if data.l0_tbls.is_empty() {
@@ -634,10 +679,12 @@ impl Engine {
             req.multi_cf_bottoms.push(bottoms);
         }
         self.set_alloc_ids_for_request(&mut req, total_size);
-        Some(req)
+        info!("start compact L0 for {}", tag);
+        return Some(self.comp_client.compact(req));
     }
 
     pub(crate) fn set_alloc_ids_for_request(&self, req: &mut CompactionRequest, total_size: u64) {
+        // FIXME: support blob case.
         let tag = ShardTag::from_comp_req(req);
         // We must ensure there are enough ids for remote compactor to use, so we need to allocate
         // more ids than needed.
@@ -683,25 +730,9 @@ impl Engine {
             bottoms: vec![],
             multi_cf_bottoms: vec![],
             file_ids: vec![],
+            compaction_type: CompactionType::Unkonwn,
             compactor_version: CURRENT_COMPACTOR_VERSION,
         }
-    }
-
-    pub(crate) fn build_compact_ln_request(
-        &self,
-        shard: &Shard,
-        cd: &CompactDef,
-    ) -> CompactionRequest {
-        let mut req = self.new_compact_request(shard, cd.cf as isize, cd.level);
-        req.overlap = cd.has_overlap;
-        for top in &cd.top {
-            req.tops.push(top.id());
-        }
-        for bot in &cd.bot {
-            req.bottoms.push(bot.id());
-        }
-        self.set_alloc_ids_for_request(&mut req, cd.top_size + cd.bot_size);
-        req
     }
 
     fn destroy_range(&self, shard: &Shard) -> Result<pb::ChangeSet> {
@@ -762,6 +793,7 @@ impl Engine {
             req.destroy_range = true;
             req.in_place_compact_files = overlaps;
             req.del_prefixes = data.del_prefixes.marshal();
+            req.compaction_type = CompactionType::DestroyRange(req.del_prefixes.clone());
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
             let mut cs = self.comp_client.compact(req)?;
             let dr = cs.mut_destroy_range();
@@ -812,6 +844,7 @@ impl Engine {
             let mut req = self.new_compact_request(shard, 0, 0);
             req.truncate_ts = Some(truncate_ts.inner());
             req.in_place_compact_files = overlaps;
+            req.compaction_type = CompactionType::TruncateTs(req.truncate_ts.unwrap());
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
             self.comp_client.compact(req)?
         };
@@ -877,6 +910,7 @@ impl Engine {
             req.trim_over_bound = true;
             req.in_place_compact_files = overlaps;
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            req.compaction_type = CompactionType::TrimOverBound;
             let mut cs = self.comp_client.compact(req)?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
@@ -950,6 +984,7 @@ pub(crate) fn get_key_range(tables: &[SSTable]) -> KeyRange {
     }
 }
 
+// returns the indexes of the tables that overlap with the given range, close open interval, [start, end)
 pub(crate) fn get_tables_in_range(tables: &[SSTable], start: &[u8], end: &[u8]) -> (usize, usize) {
     let left = search(tables.len(), |i| start <= tables[i].biggest());
     let right = search(tables.len(), |i| end < tables[i].smallest());
@@ -1457,6 +1492,18 @@ fn local_compact(
         return Ok(cs);
     }
 
+    if CURRENT_COMPACTOR_VERSION == 2 {
+        if let CompactionType::RebuildBlobTables(r) = &req.compaction_type {
+            cs.set_rebuild_blob_tables(compact_rebuild_blob_tables(
+                req,
+                r,
+                dfs.clone(),
+                compression_lvl,
+            )?);
+            return Ok(cs);
+        }
+    }
+
     let mut comp = pb::Compaction::new();
     comp.set_top_deletes(req.tops.clone());
     comp.set_cf(req.cf as i32);
@@ -1817,6 +1864,169 @@ fn compact_trim_over_bound(
     table_change.set_table_deletes(deletes.into());
     table_change.set_table_creates(creates.into());
     Ok(table_change)
+}
+
+fn rebuild_blob_tables_for_cf(
+    req: &CompactionRequest,
+    fs: Arc<dyn dfs::DFS>,
+    compression_lvl: i32,
+    opts: dfs::Options,
+    cf: usize,
+    sstables: &Vec<Vec<u64>>,
+    blob_tables: &HashMap<u64, BlobTable>,
+    mut id_idx: usize,
+    rebuild_blob_tables: &mut pb::RebuildBlobTables,
+) -> Result<usize> {
+    let mut level_iters: Vec<Box<dyn Iterator>> = vec![];
+    for level in sstables {
+        let files = load_table_files(&level, fs.clone(), opts.clone())?;
+        let mut tables = in_mem_files_to_tables(files);
+        tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
+        let level_concat_iter = Box::new(ConcatIterator::new_with_tables(tables, false, false));
+        level_iters.push(level_concat_iter);
+    }
+    let mut iter = table::new_merge_iterator(level_iters, false);
+    iter.seek(&req.start);
+    let mut last_key = BytesMut::new();
+    let mut skip_key = BytesMut::new();
+    let mut builder = sstable::Builder::new(0, req.block_size, req.compression_tp, compression_lvl);
+    let old_id_idx = id_idx;
+    let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
+    let mut reach_end = false;
+    while iter.valid() && !reach_end {
+        if id_idx >= req.file_ids.len() {
+            panic!(
+                "index out of bounds: the len is {} but the index is {}, req {:?}",
+                req.file_ids.len(),
+                id_idx,
+                req
+            );
+        }
+        let id = req.file_ids[id__idx];
+        builder.reset(id);
+        last_key.clear();
+        while iter.valid() {
+            let val = iter.value();
+            let key = iter.key();
+            let kv_size = val.encoded_size() + key.len();
+            // See if we need to skip this key.
+            if !skip_key.is_empty() {
+                if key == skip_key {
+                    iter.next_all_version();
+                    continue;
+                } else {
+                    skip_key.clear();
+                }
+            }
+            if key != last_key {
+                if !last_key.is_empty() && builder.estimated_size() + kv_size > req.max_table_size {
+                    break;
+                }
+                if key >= req.end.as_slice() {
+                    reach_end = true;
+                    break;
+                }
+                last_key.clear();
+                last_key.extend_from_slice(key);
+            }
+
+            // Only consider the versions which are below the minReadTs, otherwise, we might end up discarding the
+            // only valid version for a running transaction.
+            if cf == LOCK_CF || val.version <= req.safe_ts {
+                // key is the latest readable version of this key, so we simply discard all the rest of the versions.
+                skip_key.clear();
+                skip_key.extend_from_slice(key);
+
+                if val.is_deleted() {
+                    iter.next_all_version();
+                    continue;
+                } else {
+                    match filter(req.safe_ts, cf, val) {
+                        Decision::Keep => {}
+                        Decision::Drop | Decision::MarkTombStone => {
+                            iter.next_all_version();
+                            continue;
+                        }
+                    }
+                }
+            }
+            // FIXME: support blob value
+            builder.add(key, val);
+            iter.next_all_version();
+        }
+        if builder.is_empty() {
+            continue;
+        }
+        let mut buf = BytesMut::with_capacity(builder.estimated_size());
+        let res = builder.finish(0, &mut buf);
+        let mut tbl_create = pb::TableCreate::new();
+        tbl_create.set_id(id);
+        tbl_create.set_cf(cf as i32);
+        tbl_create.set_level(CF_LEVELS[cf] as u32);
+        tbl_create.set_smallest(res.smallest);
+        tbl_create.set_biggest(res.biggest);
+        let afs = fs.clone();
+        let atx = tx.clone();
+        fs.get_runtime().spawn(async move {
+            atx.send(
+                afs.create(tbl_create.id, buf.freeze(), opts)
+                    .await
+                    .map(|_| tbl_create),
+            )
+            .unwrap();
+        });
+        id_idx += 1;
+    }
+    let cnt = id_idx - old_id_idx;
+    let mut errors = vec![];
+    for _ in 0..cnt {
+        match rx.recv().unwrap() {
+            Err(err) => errors.push(err),
+            Ok(tbl_create) => {
+                rebuild_blob_tables
+                    .mut_sstable_change()
+                    .mut_table_creates()
+                    .push(tbl_create);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap().into());
+    }
+    Ok(id_idx)
+}
+
+fn load_blob_tables(
+    fs: Arc<dyn dfs::DFS>,
+    blob_table_ids: &[u64],
+) -> Result<HashMap<u64, BlobTable>> {
+    unimplemented!()
+}
+
+fn compact_rebuild_blob_tables(
+    req: &CompactionRequest,
+    rebuild_blob_tables_compaction: &RebuildBlobTablesCompaction,
+    fs: Arc<dyn dfs::DFS>,
+    compression_lvl: i32,
+) -> Result<pb::RebuildBlobTables> {
+    let opts = dfs::Options::new(req.shard_id, req.shard_ver);
+    let mut rebuild_blob_tables = pb::RebuildBlobTables::new();
+    let mut id_idx = 0;
+    let blob_tables = load_blob_tables(fs.clone(), &rebuild_blob_tables_compaction.blob_tables)?;
+    for (cf, sstables) in &rebuild_blob_tables_compaction.sstables {
+        id_idx = rebuild_blob_tables_for_cf(
+            req,
+            fs.clone(),
+            compression_lvl,
+            opts.clone(),
+            *cf,
+            sstables,
+            &blob_tables,
+            id_idx,
+            &mut rebuild_blob_tables,
+        )?;
+    }
+    Ok(rebuild_blob_tables)
 }
 
 pub(crate) enum CompactMsg {
