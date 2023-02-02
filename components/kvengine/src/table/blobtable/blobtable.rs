@@ -1,3 +1,4 @@
+// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{mem, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -59,10 +60,8 @@ impl BlobTable {
         data.advance(4);
         assert_eq!(val_len, len);
         let val = data.chunk();
-        if self.footer.checksum_type == CRC32C {
-            if checksum != crc32c::crc32c(val) {
-                return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
-            }
+        if self.footer.checksum_type == CRC32C && checksum != crc32c::crc32c(val) {
+            return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
         }
         Ok(Bytes::copy_from_slice(val))
     }

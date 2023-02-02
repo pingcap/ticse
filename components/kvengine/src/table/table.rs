@@ -80,20 +80,12 @@ pub const VALUE_VERSION_OFF: usize = 2;
 
 #[inline(always)]
 pub fn is_version_varint_encoding() -> bool {
-    if cfg!(version_encoding = "varint") {
-        true
-    } else {
-        false
-    }
+    cfg!(version_encoding = "varint")
 }
 
 #[inline(always)]
 pub fn is_external_link_varint_encoding() -> bool {
-    if cfg!(external_link_encoding = "varint") {
-        true
-    } else {
-        false
-    }
+    cfg!(external_link_encoding = "varint")
 }
 
 /// Disk format is: [VAR_PTR_OFF + version: (varint) u64 + [user_meta_len + data]]
@@ -532,8 +524,7 @@ impl Value {
         // FIXME: Get rid of this buffer allocation. Write directly into the passed in buffer.
         let mut buf = Vec::<u8>::with_capacity(Value::get_encoded_version_len(version));
         buf.resize(buf.capacity(), 0);
-        let mut slice = buf.as_mut_slice();
-        Version::serialize(&mut slice, version);
+        Version::serialize(buf.as_mut_slice(), version);
         buf
     }
 

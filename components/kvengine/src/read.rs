@@ -223,10 +223,9 @@ impl SnapAccessCore {
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
         let blobtable = self.data.blob_table_map.get(&external_link.fid).unwrap();
-        let bytes = blobtable
+        blobtable
             .get(external_link.offset, external_link.len)
-            .unwrap();
-        bytes
+            .unwrap()
     }
 
     fn get_value(

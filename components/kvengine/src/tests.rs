@@ -97,13 +97,13 @@ fn test_engine() {
 fn test_destroy_range() {
     init_logger();
     let (engine, applier_tx) = new_test_engine();
-    let mut mem_table_count = engine.get_shard_stat(1).mem_table_count;
+    let mem_table_count = engine.get_shard_stat(1).mem_table_count;
     load_data(10, 50, 1, applier_tx.clone(), engine.opts.use_blob_storage);
     // Unsafe destroy keys [10, 30).
     for prefix in [10, 20] {
         let mut wb = WriteBatch::new(1);
         let key = i_to_key(prefix, engine.opts.use_blob_storage);
-        wb.set_property(DEL_PREFIXES_KEY, &key[..key.len() - 1].as_bytes());
+        wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 1].as_bytes());
         write_data(wb, &applier_tx);
     }
     assert!(
@@ -189,7 +189,7 @@ fn test_destroy_range() {
     // Unsafe destroy keys [100, 150).
     let mut wb = WriteBatch::new(1);
     let key = i_to_key(100, engine.opts.use_blob_storage);
-    wb.set_property(DEL_PREFIXES_KEY, &key[..key.len() - 2].as_bytes());
+    wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 2].as_bytes());
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
     check_get(
@@ -774,11 +774,8 @@ fn new_initial_cs() -> pb::ChangeSet {
 
 fn new_test_options(path: impl AsRef<Path>) -> Options {
     let use_blob_storage = match env::var("USE_BLOB_STORAGE") {
-        Ok(val) => match val.trim().to_lowercase().as_str() {
-            "1" | "t" | "true" => true,
-            _ => false,
-        },
-        Err(e) => false,
+        Ok(val) => matches!(val.trim().to_lowercase().as_str(), "1" | "t" | "true"),
+        Err(_) => false,
     };
     info!("USE_BLOB_STORAGE={}", use_blob_storage);
     let mut opts = Options::default();
@@ -858,11 +855,7 @@ fn check_get(
                     let shard_stats = shard.get_stats();
                     panic!(
                         "got key {}, shard {}:{}, cf {}, stats {:?}",
-                        key.to_string(),
-                        shard.id,
-                        shard.ver,
-                        cf,
-                        shard_stats,
+                        key, shard.id, shard.ver, cf, shard_stats,
                     );
                 }
                 assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
@@ -873,7 +866,7 @@ fn check_get(
                 let shard_stats = shard.get_stats();
                 panic!(
                     "failed to get key {}, shard {}, stats {:?}",
-                    key.to_string(),
+                    key,
                     shard.tag(),
                     shard_stats,
                 );
