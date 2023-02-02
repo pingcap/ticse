@@ -553,6 +553,7 @@ impl UnsafeRecoveryForceLeaderSyncer {
 pub struct UnsafeRecoveryExecutePlanSyncer {
     _closure: Arc<InvokeClosureOnDrop>,
     abort: Arc<Mutex<bool>>,
+    pub force: bool,
 }
 
 impl UnsafeRecoveryExecutePlanSyncer {
@@ -572,10 +573,11 @@ impl UnsafeRecoveryExecutePlanSyncer {
         UnsafeRecoveryExecutePlanSyncer {
             _closure: Arc::new(closure),
             abort,
+            force: false,
         }
     }
 
-    pub fn new_no_report(report_id: u64) -> Self {
+    pub fn new_no_report(report_id: u64, force: bool) -> Self {
         let abort = Arc::new(Mutex::new(false));
         let abort_clone = abort.clone();
         let closure = InvokeClosureOnDrop(Box::new(move || {
@@ -588,6 +590,7 @@ impl UnsafeRecoveryExecutePlanSyncer {
         UnsafeRecoveryExecutePlanSyncer {
             _closure: Arc::new(closure),
             abort,
+            force,
         }
     }
 

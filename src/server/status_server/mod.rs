@@ -579,7 +579,9 @@ where
                 "region is is missing",
             ));
         }
-        let syncer = raftstore::store::UnsafeRecoveryExecutePlanSyncer::new_no_report(region_id);
+        let force = query_pairs.get("force").map(|x| x.as_ref()) == Some("true");
+        let syncer =
+            raftstore::store::UnsafeRecoveryExecutePlanSyncer::new_no_report(region_id, force);
         let msg = raftstore::store::msg::SignificantMsg::UnsafeRecoveryDestroy(syncer.clone());
         if let Err(err) = router.significant_send(region_id, msg) {
             return Ok(make_response(

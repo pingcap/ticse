@@ -832,7 +832,7 @@ where
     }
 
     fn on_unsafe_recovery_destroy(&mut self, syncer: UnsafeRecoveryExecutePlanSyncer) {
-        if self.fsm.peer.unsafe_recovery_state.is_some() {
+        if self.fsm.peer.unsafe_recovery_state.is_some() && !syncer.force {
             warn!(
                 "Unsafe recovery, can't destroy, another plan is executing in progress";
                 "region_id" => self.region_id(),
@@ -841,9 +841,16 @@ where
             syncer.abort();
             return;
         }
+        info!(
+            "unsafe destroy region";
+            "region_id" => self.region_id(),
+            "peer_id" => self.fsm.peer_id(),
+            "force" => syncer.force,
+        );
+        let initialized = self.fsm.peer.is_initialized() && !syncer.force;
         self.fsm.peer.unsafe_recovery_state = Some(UnsafeRecoveryState::Destroy(syncer));
         self.handle_destroy_peer(DestroyPeerJob {
-            initialized: self.fsm.peer.is_initialized(),
+            initialized,
             region_id: self.region_id(),
             peer: self.fsm.peer.peer.clone(),
         });
