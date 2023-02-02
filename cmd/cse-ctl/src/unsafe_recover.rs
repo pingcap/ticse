@@ -4,7 +4,13 @@ use std::{collections::HashSet, path::PathBuf, str::FromStr};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use clap::Args;
-use cse_ctl::common;
+use cse_ctl::{
+    common,
+    common::{
+        raft_state_key, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, REGION_META_KEY_BYTE,
+        STORE_IDENT_KEY, TERM_KEY,
+    },
+};
 use kvproto::{
     metapb,
     metapb::PeerRole,
@@ -56,13 +62,6 @@ pub struct UnsafeRecoverArgs {
     #[clap(long)]
     pub all: bool,
 }
-
-const RAFT_STATE_KEY_BYTE: u8 = 1;
-const REGION_META_KEY_BYTE: u8 = 2;
-const STORE_IDENT_KEY: &[u8] = &[3];
-const RAFT_INIT_LOG_TERM: u64 = 5;
-const RAFT_INIT_LOG_INDEX: u64 = 5;
-const TERM_KEY: &str = "term";
 
 pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
     let rf = rfengine::RfEngine::open(&args.path, 512 * 1024 * 1024, 8 * 1024).unwrap();
@@ -175,13 +174,6 @@ fn load_region_state(rf: &RfEngine, peer_id: u64, key: &[u8]) -> RegionLocalStat
         .merge_from_bytes(&region_state_val)
         .unwrap();
     region_local_state
-}
-
-fn raft_state_key(version: u64) -> Bytes {
-    let mut key = BytesMut::with_capacity(5);
-    key.put_u8(RAFT_STATE_KEY_BYTE);
-    key.put_u32(version as u32);
-    key.freeze()
 }
 
 fn region_state_key(version: u64) -> Bytes {

@@ -475,8 +475,7 @@ impl ShardMeta {
             self.data_sequence
         );
 
-        let mut new_meta = Self::new(self.engine_id, cs);
-        new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
+        let new_meta = Self::new(self.engine_id, cs);
         *self = new_meta;
         info!(
             "{} apply_restore_shard in meta: new ver:{}, seq:{}, base_ver:{}, data_seq:{}",

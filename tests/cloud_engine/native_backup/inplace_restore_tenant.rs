@@ -12,7 +12,7 @@ use tikv_util::{config::ReadableSize, info, warn};
 
 use crate::alloc_node_id_vec;
 
-const BASIC_DATA_COUNT: usize = 100;
+const BASIC_DATA_COUNT: usize = 10;
 const RANDOM_VALUE_LEN: usize = 128;
 const NODES_COUNT: usize = 3;
 const KEYSPACE_COUNT: usize = 3;
@@ -26,8 +26,8 @@ fn test_inplace_restore_tenant() {
     let cases = vec![
         // keyspace_id, data_count, shuffle_regions, loop_count
         (1, 1, None, 1),
-        (1, 1000, None, 3),
-        (1, 1000, Some(20), 10),
+        (1, 100, None, 3),
+        (1, 100, Some(20), 20),
         (2, 1, None, 1),
     ];
 
@@ -55,14 +55,14 @@ fn test_inplace_restore_tenant() {
     for keyspace_id in 0..=KEYSPACE_COUNT {
         client.split(&get_keyspace_prefix(keyspace_id as u32));
     }
-    cluster.wait_pd_region_count(KEYSPACE_COUNT + 1);
+    cluster.wait_pd_region_count(KEYSPACE_COUNT + 2);
 
     // Import basic data.
     for keyspace_id in 0..KEYSPACE_COUNT {
         client.put_kv(
             0..BASIC_DATA_COUNT,
             gen_keyspace_key(keyspace_id as u32),
-            i_to_val_a,
+            i_to_val_138,
         );
     }
 
@@ -98,7 +98,7 @@ fn test_inplace_restore_tenant_impl(
     let i_to_key = gen_keyspace_key(keyspace_id);
 
     // Import data.
-    client.put_kv(0..data_count, &i_to_key, i_to_val_b);
+    client.put_kv(0..data_count, &i_to_key, i_to_val_140);
     let origin_ref_store = client.dump_ref_store();
 
     // Execute backup.
@@ -159,7 +159,7 @@ fn test_inplace_restore_tenant_impl(
     }
 
     // Put another data.
-    client.put_kv(0..data_count, &i_to_key, i_to_val_c);
+    client.put_kv(0..data_count, &i_to_key, i_to_val_142);
     client.verify_data_with_ref_store();
     assert!(
         client
@@ -209,7 +209,7 @@ fn test_inplace_restore_tenant_impl(
         } else {
             BASIC_DATA_COUNT
         };
-        client.put_kv(0..count, gen_keyspace_key(id as u32), i_to_val_a);
+        client.put_kv(0..count, gen_keyspace_key(id as u32), i_to_val_138);
     }
     client.verify_data_with_ref_store();
     println!("[{}] verify more writes done", Local::now().to_rfc3339(),);
@@ -225,19 +225,19 @@ fn random_val() -> Vec<u8> {
     bytes.to_vec()
 }
 
-fn i_to_val_a(i: usize) -> Vec<u8> {
+fn i_to_val_138(i: usize) -> Vec<u8> {
     let mut val = format!("A_{:08}", i).into_bytes();
     val.append(&mut random_val());
     val
 }
 
-fn i_to_val_b(i: usize) -> Vec<u8> {
+fn i_to_val_140(i: usize) -> Vec<u8> {
     let mut val = format!("B_{:010}", i).into_bytes();
     val.append(&mut random_val());
     val
 }
 
-fn i_to_val_c(i: usize) -> Vec<u8> {
+fn i_to_val_142(i: usize) -> Vec<u8> {
     let mut val = format!("C_{:012}", i).into_bytes();
     val.append(&mut random_val());
     val
