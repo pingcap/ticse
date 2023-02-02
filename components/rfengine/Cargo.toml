@@ -35,3 +35,6 @@ thiserror = "1.0"
 tikv_alloc = { path = "../tikv_alloc" }
 tikv_util = { path = "../tikv_util" }
 zstd-sys = "2.0.1"
+
+[dev-dependencies]
+rand = "0.8"

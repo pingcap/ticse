@@ -5195,6 +5195,7 @@ dependencies = [
  "protobuf",
  "raft",
  "raft-proto",
+ "rand 0.8.3",
  "rfenginepb",
  "serde",
  "serde_derive",

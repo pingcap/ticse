@@ -164,25 +164,11 @@ impl Worker {
             }
         }
         let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
-        for peer in manifest.get_peers() {
-            for file in peer.get_files() {
-                let file_name =
-                    raft_log_file_name(&self.dir, peer.peer_id, file.first_index, file.last_index);
-                match fs::read(&file_name) {
-                    Ok(rlog_data) => {
-                        let rlog_key = raft_log_file_key(
-                            backup_meta.get_store_id(),
-                            peer.get_peer_id(),
-                            file.first_index,
-                            file.last_index,
-                        );
-                        objects.push((rlog_key, Bytes::from(rlog_data)));
-                    }
-                    Err(err) => {
-                        (task.callback)(Err(format!("read {:?} failed {:?}", &file_name, err)));
-                        return;
-                    }
-                }
+        match self.backup_raft_log_files(&manifest, 8 * 1024 * 1024) {
+            Ok(mut objs) => objects.append(&mut objs),
+            Err(e) => {
+                (task.callback)(Err(format!("backup raft log failed {:?}", e)));
+                return;
             }
         }
         backup_meta.set_manifest(manifest);
@@ -200,6 +186,56 @@ impl Worker {
             }
             (task.callback)(Ok(backup_meta));
         });
+    }
+
+    fn backup_raft_log_files(
+        &self,
+        manifest: &rfenginepb::ChangeSet,
+        min_file_size: usize,
+    ) -> Result<Vec<(String, Bytes)>> {
+        let store_id = self.manifest.get_engine_id();
+        let mut objects = vec![];
+        for peer in manifest.get_peers() {
+            let peer_id = peer.get_peer_id();
+            let mut peer_rlog_files = peer.get_files().to_vec();
+            peer_rlog_files.sort_by(|l, r| l.first_index.cmp(&r.first_index));
+            let mut cur_start_index = u64::MAX; // invalid index
+            let mut last_end_index = 0;
+            let mut rlog_data = vec![];
+            for file in peer_rlog_files {
+                if cur_start_index == u64::MAX {
+                    cur_start_index = file.first_index;
+                }
+                last_end_index = file.last_index;
+                let file_name =
+                    raft_log_file_name(&self.dir, peer_id, file.first_index, file.last_index);
+                match fs::read(&file_name) {
+                    Ok(mut data) => {
+                        rlog_data.append(&mut data);
+                        if rlog_data.len() >= min_file_size {
+                            let rlog_key = raft_log_file_key(
+                                store_id,
+                                peer_id,
+                                cur_start_index,
+                                file.last_index,
+                            );
+                            objects.push((rlog_key, Bytes::from(rlog_data.clone())));
+                            rlog_data.clear();
+                            cur_start_index = u64::MAX;
+                        }
+                    }
+                    Err(err) => {
+                        return Err(Error::Io(err));
+                    }
+                }
+            }
+            if !rlog_data.is_empty() {
+                let rlog_key =
+                    raft_log_file_key(store_id, peer_id, cur_start_index, last_end_index);
+                objects.push((rlog_key, Bytes::from(rlog_data)));
+            }
+        }
+        Ok(objects)
     }
 
     fn backup_wal(
@@ -413,6 +449,120 @@ impl BackupTask {
             object_storage,
             callback,
             config,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        fs, iter,
+        sync::atomic::{AtomicU32, AtomicU64},
+    };
+
+    use rand::{distributions::Alphanumeric, Rng};
+    use rfenginepb::ChangeSet;
+    use tikv_util::defer;
+
+    use crate::{manifest::Manifest, raft_log_file_name, Worker};
+
+    fn generate_random_str() -> Vec<u8> {
+        let mut rng = rand::thread_rng();
+        let len = rng.gen::<usize>() % 1024 + 1;
+        iter::repeat(())
+            .map(|()| rng.sample(Alphanumeric))
+            .take(len)
+            .collect()
+    }
+
+    fn parse_to_u64(str: &str) -> u64 {
+        let str = str.to_owned();
+        let str = str.trim_start_matches("0").to_owned();
+        let mut ret: u64 = 0;
+        for byte in str.into_bytes() {
+            let num = if byte >= b'0' && byte <= b'9' {
+                byte - b'0'
+            } else {
+                byte - b'a' + 10
+            };
+            ret = ret * 16 + num as u64;
+        }
+        ret
+    }
+
+    // return (store_id, peer_id, first_index, last_index)
+    fn parse_rlog_backup_key(key: String) -> (u64, u64, u64, u64) {
+        let split = key.split("/").collect::<Vec<&str>>();
+        let store_id: u64 = parse_to_u64(split[0]);
+        let peer_id_str = split[1].to_owned();
+        let peer_id: u64 = parse_to_u64(peer_id_str.trim_start_matches("p"));
+        let index_str = split[2].to_owned();
+        let index_str = index_str.trim_end_matches(".rlog");
+        let splits = index_str.split("_").collect::<Vec<&str>>();
+        let first_index: u64 = parse_to_u64(splits[0]);
+        let last_index: u64 = parse_to_u64(splits[1]);
+        (store_id, peer_id, first_index, last_index)
+    }
+
+    #[test]
+    fn test_backup_raft_log_files() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let engine_id = 999;
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
+        let worker = Worker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+        );
+        let mut cs = ChangeSet::new();
+        let mut peer_rlog_files = HashMap::new();
+        for i in 100..103 {
+            // peers
+            let peer_id = i;
+            let mut meta_pb = rfenginepb::PeerMeta::new();
+            meta_pb.set_peer_id(peer_id);
+            meta_pb.set_region_id(i * 2);
+            meta_pb.set_truncated_index(i * 10);
+            let mut files = vec![];
+            for j in 0..100 {
+                // files
+                let mut raft_log_file = rfenginepb::RaftLogFile::default();
+                let first_index = j * 100;
+                let last_index = (j + 1) * 100 - 1;
+                raft_log_file.set_first_index(first_index);
+                raft_log_file.set_last_index(last_index);
+                meta_pb.mut_files().push(raft_log_file);
+                let file_name = raft_log_file_name(tmp_path, peer_id, first_index, last_index);
+                let content = generate_random_str();
+                fs::write(file_name, &content).unwrap();
+                files.push(content);
+            }
+            peer_rlog_files.insert(peer_id, files);
+            cs.mut_peers().push(meta_pb);
+        }
+        let objects = worker.backup_raft_log_files(&cs, 1024).unwrap();
+        for (key, object) in objects {
+            let (store_id, peer_id, first_index, last_index) = parse_rlog_backup_key(key.clone());
+            println!(
+                "rlog backup key {}, store id {}, peer id {}, first index {}, last index {}",
+                key, store_id, peer_id, first_index, last_index
+            );
+            assert_eq!(store_id, engine_id);
+            let rlog_files = peer_rlog_files[&peer_id].clone();
+            let start_idx = first_index / 100;
+            let end_idx = (last_index + 1) / 100 - 1;
+            let mut tmp_data = vec![];
+            for i in start_idx..=end_idx {
+                let mut file = rlog_files[i as usize].clone();
+                tmp_data.append(&mut file);
+            }
+            assert_eq!(tmp_data.len(), object.len(), "peer id {}", peer_id);
+            assert_eq!(tmp_data, object.to_vec(), "peer id {}", peer_id);
         }
     }
 }
