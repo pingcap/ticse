@@ -567,8 +567,6 @@ impl EngineCore {
         shard.set_data(new_data);
 
         store_u64(&shard.base_version, snap.base_version);
-        store_u64(&shard.meta_seq, cs.sequence);
-        store_u64(&shard.write_sequence, snap.data_sequence);
         assert!(!cs.has_parent());
         store_bool(&shard.initial_flushed, true);
 

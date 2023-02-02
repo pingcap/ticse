@@ -170,6 +170,8 @@ pub fn restore_keyspace(
         aligned_regions.len()
     );
 
+    cluster.stop_engines();
+
     // TODO: remove replicas on TiFlash
     // TODO: retry on EpochNotMatch from `get_target_regions`.
     let snapshots = cluster.generate_snapshots(aligned_regions);
@@ -184,8 +186,6 @@ pub fn restore_keyspace(
 
     // untag deleted S3 files
 
-    cluster.shutdown();
-    runtime.shutdown_timeout(Duration::from_secs(3));
     Ok(())
 }
 
@@ -379,10 +379,6 @@ impl BackupCluster {
         self.next_shard_id.fetch_add(1, atomic::Ordering::Release)
     }
 
-    pub fn shutdown(&mut self) {
-        self.shutdown_mark.shutdown();
-    }
-
     fn setup_raft_engine(
         &mut self,
         store_id: u64,
@@ -491,6 +487,19 @@ impl BackupCluster {
 
         self.kv_engines.insert(store_id, kv_engine);
         Ok(())
+    }
+
+    pub fn stop_engines(&mut self) {
+        let raft_engines = mem::take(&mut self.raft_engines);
+        for rf in raft_engines.into_values() {
+            rf.stop_worker();
+            drop(rf);
+        }
+        let kv_engines = mem::take(&mut self.kv_engines);
+        for kv in kv_engines.into_values() {
+            drop(kv);
+        }
+        self.shutdown_mark.shutdown();
     }
 
     fn generate_store_config(&self, store_id: u64) -> TiKvConfig {
