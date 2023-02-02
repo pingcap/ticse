@@ -479,13 +479,15 @@ mod tests {
 
     fn parse_to_u64(str: &str) -> u64 {
         let str = str.to_owned();
-        let str = str.trim_start_matches("0").to_owned();
+        let str = str.trim_start_matches('0').to_owned();
         let mut ret: u64 = 0;
         for byte in str.into_bytes() {
-            let num = if byte >= b'0' && byte <= b'9' {
+            let num = if (b'0'..=b'9').contains(&byte) {
                 byte - b'0'
-            } else {
+            } else if (b'a'..=b'z').contains(&byte) {
                 byte - b'a' + 10
+            } else {
+                panic!("invalid char");
             };
             ret = ret * 16 + num as u64;
         }
@@ -494,13 +496,13 @@ mod tests {
 
     // return (store_id, peer_id, first_index, last_index)
     fn parse_rlog_backup_key(key: String) -> (u64, u64, u64, u64) {
-        let split = key.split("/").collect::<Vec<&str>>();
+        let split = key.split('/').collect::<Vec<&str>>();
         let store_id: u64 = parse_to_u64(split[0]);
         let peer_id_str = split[1].to_owned();
-        let peer_id: u64 = parse_to_u64(peer_id_str.trim_start_matches("p"));
+        let peer_id: u64 = parse_to_u64(peer_id_str.trim_start_matches('p'));
         let index_str = split[2].to_owned();
         let index_str = index_str.trim_end_matches(".rlog");
-        let splits = index_str.split("_").collect::<Vec<&str>>();
+        let splits = index_str.split('_').collect::<Vec<&str>>();
         let first_index: u64 = parse_to_u64(splits[0]);
         let last_index: u64 = parse_to_u64(splits[1]);
         (store_id, peer_id, first_index, last_index)
