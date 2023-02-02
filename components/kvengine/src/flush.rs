@@ -243,8 +243,7 @@ impl Engine {
                     // For read committed CF, we can discard all the old versions.
                 } else {
                     let mut v = it.value();
-                    // FIXME: Make the value length check configurable.
-                    if v.value_len() > size_of::<table::ExternalLink>() + v.user_meta_len() {
+                    if self.opts.use_blob_storage && v.value_len() > size_of::<table::ExternalLink>() + v.user_meta_len() {
                         external_link.len = v.blob_size() as u32;
                         external_link.offset = blob_builder.add(&v);
                         v.set_external_link(&external_link);
