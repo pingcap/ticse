@@ -278,15 +278,15 @@ impl Engine {
         let l0_data = l0_builder.finish();
         let (smallest_key, biggest_key) = l0_builder.smallest_biggest();
 
-        let blob_data = if blob_builder.is_some() {
-            Some(
+        let (blob_data, blob_smallest_key, blob_biggest_key) = if blob_builder.is_some() {
+            (Some(
                 blob_builder
                     .as_ref()
                     .unwrap()
                     .finish(&smallest_key, &biggest_key),
-            )
+            ), Some(smallest_key.to_vec()), Some(biggest_key.to_vec()))
         } else {
-            None
+            (None, None, None)
         };
 
         let fs = self.fs.clone();
@@ -338,6 +338,8 @@ impl Engine {
             }
             let mut blob_create = pb::BlobCreate::new();
             blob_create.set_id(blob_builder.get_fid());
+            blob_create.set_smallest(blob_smallest_key.unwrap());
+            blob_create.set_biggest(blob_biggest_key.unwrap());
             tx_blob_create
                 .send(Ok(Persisted::Blob {
                     table: Some(blob_create),
