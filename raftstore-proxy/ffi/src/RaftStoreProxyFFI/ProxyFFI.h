@@ -215,5 +215,7 @@ struct EngineStoreServerHelper {
   void (*fn_handle_safe_ts_update)(EngineStoreServerWrap *, uint64_t region_id,
                                    uint64_t self_safe_ts,
                                    uint64_t leader_safe_ts);
+  BaseBuffView (*fn_get_lock_by_key)(const EngineStoreServerWrap *, uint64_t,
+                                  BaseBuffView);
 };
 }  // namespace DB

@@ -13,6 +13,7 @@ extern crate test;
 extern crate tikv_alloc;
 
 mod file;
+mod direct;
 mod io_stats;
 mod metrics;
 mod metrics_manager;
@@ -32,6 +33,8 @@ use std::{
     str::FromStr,
     sync::{Arc, Mutex},
 };
+
+pub use direct::{open_direct_file, DirectWriter};
 
 pub use file::{File, OpenOptions};
 pub use io_stats::{get_io_type, init as init_io_stats_collector, set_io_type};
