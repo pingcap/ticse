@@ -170,8 +170,6 @@ pub fn restore_keyspace(
         aligned_regions.len()
     );
 
-    cluster.stop_engines();
-
     // TODO: remove replicas on TiFlash
     // TODO: retry on EpochNotMatch from `get_target_regions`.
     let snapshots = cluster.generate_snapshots(aligned_regions);
@@ -186,6 +184,7 @@ pub fn restore_keyspace(
 
     // untag deleted S3 files
 
+    cluster.stop_engines();
     Ok(())
 }
 
@@ -1066,7 +1065,7 @@ impl MetaApplier {
     }
 
     fn run(&self, mark: Arc<ShutdownMark>) {
-        while !mark.is_shutdown() {
+        'outer: while !mark.is_shutdown() {
             let (store_id, msg) = match self.store_rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(m) => m,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -1094,6 +1093,11 @@ impl MetaApplier {
                             let meta = metas.get_mut(&cs.shard_id).unwrap();
                             meta.apply_change_set(&cs);
                         } else {
+                            if cs.has_compaction() {
+                                debug!("MetaApplier: ignore changeset: {:?}", cs);
+                                engine.meta_committed(&cs, true);
+                                continue 'outer;
+                            }
                             panic!(
                                 "MetaApplier: changeset is lost due to meta map had be taken: {:?}",
                                 cs
