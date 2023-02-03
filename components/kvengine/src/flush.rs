@@ -1,8 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{HashMap, VecDeque},
-};
+use std::collections::{HashMap, VecDeque};
 
 use bytes::BytesMut;
 use fail::fail_point;
@@ -244,7 +242,9 @@ impl Engine {
                     // For read committed CF, we can discard all the old versions.
                 } else {
                     let mut v = it.value();
-                    if self.opts.min_blob_size > 0 && v.value_len() >= self.opts.min_blob_size as usize {
+                    if self.opts.min_blob_size > 0
+                        && v.value_len() >= self.opts.min_blob_size as usize
+                    {
                         external_link.len = v.blob_size() as u32;
                         external_link.offset = blob_builder.add(&v);
                         v.set_external_link(&external_link);
