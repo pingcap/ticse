@@ -1678,14 +1678,7 @@ impl Peer {
     fn preprocess_restore_shard(meta: &ShardMeta, cs: &mut kvenginepb::ChangeSet) {
         assert!(cs.has_restore_shard());
 
-        let sequence = cs.sequence;
         let snap = cs.mut_restore_shard();
-        let old_mem_tbl_version = meta.base_version + meta.data_sequence;
-        let new_mem_tbl_version =
-            std::cmp::max(snap.get_base_version() + sequence, old_mem_tbl_version);
-        snap.set_base_version(new_mem_tbl_version - sequence);
-        snap.set_data_sequence(sequence);
-
         let props = snap.mut_properties();
         let term_val = meta.get_property(TERM_KEY).unwrap();
         for (i, key) in props.mut_keys().iter().enumerate() {

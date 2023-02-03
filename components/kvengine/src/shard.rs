@@ -399,7 +399,7 @@ impl Shard {
         self.set_data(new_data);
     }
 
-    pub(crate) fn get_base_version(&self) -> u64 {
+    pub fn get_base_version(&self) -> u64 {
         self.base_version.load(Ordering::Acquire)
     }
 

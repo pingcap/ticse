@@ -1897,7 +1897,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_restore_shard(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
+    fn on_restore_shard(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
         let tag = self.peer.tag();
         let region = self.peer.get_preprocessed_region();
 
@@ -1936,7 +1936,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        match self.ctx.global.engines.kv.get_shard(self.region_id()) {
+        let shard = match self.ctx.global.engines.kv.get_shard(self.region_id()) {
             // initial flushed is necessary ?
             Some(shard) if !shard.get_initial_flushed() => {
                 let err_msg = format!("{tag} not initial flushed, try again");
@@ -1949,10 +1949,21 @@ impl<'a> PeerMsgHandler<'a> {
                 callback.invoke_with_response(message_error(err_msg));
                 return;
             }
-            _ => {}
-        }
+            Some(shard) => shard,
+        };
 
-        info!("{} on_restore_shard, cs: {:?}", tag, cs);
+        debug!("{} on_restore_shard, original changeset: {:?}", tag, cs);
+
+        // Adjust base version.
+        let snap = cs.mut_restore_shard();
+        let write_seq = shard.get_write_sequence();
+        let old_mem_tbl_version = shard.get_base_version() + write_seq;
+        let new_mem_tbl_version =
+            cmp::max(snap.base_version + snap.data_sequence, old_mem_tbl_version);
+        snap.set_base_version(new_mem_tbl_version - write_seq);
+        snap.set_data_sequence(write_seq); // not necessary but just keep fields consistency.
+        info!("{} on_restore_shard, adjusted changeset: {:?}", tag, cs);
+
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
