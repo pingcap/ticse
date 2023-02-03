@@ -279,12 +279,16 @@ impl Engine {
         let (smallest_key, biggest_key) = l0_builder.smallest_biggest();
 
         let (blob_data, blob_smallest_key, blob_biggest_key) = if blob_builder.is_some() {
-            (Some(
-                blob_builder
-                    .as_ref()
-                    .unwrap()
-                    .finish(&smallest_key, &biggest_key),
-            ), Some(smallest_key.to_vec()), Some(biggest_key.to_vec()))
+            (
+                Some(
+                    blob_builder
+                        .as_ref()
+                        .unwrap()
+                        .finish(&smallest_key, &biggest_key),
+                ),
+                Some(smallest_key.to_vec()),
+                Some(biggest_key.to_vec()),
+            )
         } else {
             (None, None, None)
         };
