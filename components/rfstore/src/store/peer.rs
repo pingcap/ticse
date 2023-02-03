@@ -427,6 +427,7 @@ pub(crate) struct Peer {
 
     /// True if the peer is being destroyed, but waiting for dependents empty.
     pub(crate) delay_destroy: bool,
+    /// True if the delay_destroy is caused by successful commit merge.
     pub(crate) delay_destroy_merged: bool,
 
     /// Record the instants of peers being added into the configuration.
