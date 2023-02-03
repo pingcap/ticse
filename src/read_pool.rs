@@ -172,7 +172,7 @@ impl ReadPoolHandle {
             ReadPoolHandle::FuturePools {
                 read_pool_normal, ..
             } => {
-                read_pool_normal.get_running_task_count() as usize
+                read_pool_normal.get_running_task_count()
                     / read_pool_normal.get_pool_size()
             }
             ReadPoolHandle::Yatp {
