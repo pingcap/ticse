@@ -23,7 +23,7 @@ use tikv_util::{mpsc::Receiver, time::Instant};
 use crate::{log_batch::RaftLogBlock, manifest::Manifest, write_batch::PeerBatch, *};
 
 const MAX_WAL_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
-const MIN_RAFT_LOG_FILES: usize = 8 * 1024 * 1024;
+const MIN_RAFT_LOG_FILE_SIZE: usize = 8 * 1024 * 1024;
 
 pub(crate) struct Worker {
     dir: PathBuf,
@@ -124,7 +124,7 @@ impl Worker {
         Ok(())
     }
 
-    // rfenginepb::RaftLogFile format
+    // rfenginepb::RaftLogFile format:
     // RlogHeader + [endoffset] + [RaftLogOp + checksum]
     fn write_raft_log_file(&mut self, peer_batch: PeerBatch) -> Result<rfenginepb::RaftLogFile> {
         let first = peer_batch.raft_logs.front().unwrap().index;
@@ -167,7 +167,7 @@ impl Worker {
             }
         }
         let mut manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
-        match self.backup_raft_log_files(&mut manifest, MIN_RAFT_LOG_FILES) {
+        match self.backup_raft_log_files(&mut manifest, MIN_RAFT_LOG_FILE_SIZE) {
             Ok(mut objs) => objects.append(&mut objs),
             Err(e) => {
                 (task.callback)(Err(format!("backup raft log failed {:?}", e)));
