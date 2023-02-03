@@ -114,7 +114,6 @@ impl BlobTableBuilder {
         self.total_blob_size = 0;
         self.smallest_key.clear();
         self.last_key.clear();
-        self.smallest_key.clear();
     }
 
     pub fn add(&mut self, key: &[u8], value: &Value) -> u32 {

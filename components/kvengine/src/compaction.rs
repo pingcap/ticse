@@ -3,6 +3,7 @@
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::{HashMap, HashSet},
+    hash::Hash,
     iter::Iterator as StdIterator,
     ops::Sub,
     sync::{atomic::Ordering, Arc, Mutex},
@@ -13,13 +14,15 @@ use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
 use kvenginepb as pb;
 use protobuf::Message;
+use slog::Level;
 use slog_global::error;
 use tikv_util::mpsc;
+use tokio::try_join;
 
 use crate::{
     dfs,
     table::{
-        blobtable::blobtable::BlobTable,
+        blobtable::{self, blobtable::BlobTable},
         search,
         sstable::{self, InMemFile, L0Builder, SSTable},
     },
@@ -349,7 +352,7 @@ pub struct L1PlusMerge {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RebuildBlobTablesCompaction {
     // sstables of all cfs, map from cf id to sstables that are organized by level.
-    pub(crate) sstables: HashMap<usize, Vec<Vec<u64>>>,
+    pub(crate) sstables: HashMap<usize, HashMap<usize, Vec<u64>>>,
     pub(crate) blob_tables: Vec<u64>,
 }
 
@@ -1872,14 +1875,14 @@ fn rebuild_blob_tables_for_cf(
     compression_lvl: i32,
     opts: dfs::Options,
     cf: usize,
-    sstables: &Vec<Vec<u64>>,
+    sstables: &HashMap<u64, Vec<u64>>,
     blob_tables: &HashMap<u64, BlobTable>,
     mut id_idx: usize,
     rebuild_blob_tables: &mut pb::RebuildBlobTables,
 ) -> Result<usize> {
     let mut level_iters: Vec<Box<dyn Iterator>> = vec![];
-    for level in sstables {
-        let files = load_table_files(&level, fs.clone(), opts.clone())?;
+    for (_, table_ids) in sstables {
+        let files = load_table_files(table_ids, fs.clone(), opts.clone())?;
         let mut tables = in_mem_files_to_tables(files);
         tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
         let level_concat_iter = Box::new(ConcatIterator::new_with_tables(tables, false, false));
@@ -1890,6 +1893,7 @@ fn rebuild_blob_tables_for_cf(
     let mut last_key = BytesMut::new();
     let mut skip_key = BytesMut::new();
     let mut builder = sstable::Builder::new(0, req.block_size, req.compression_tp, compression_lvl);
+    let mut blob_builder = blobtable::builder::BlobTableBuilder::new(0);
     let old_id_idx = id_idx;
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut reach_end = false;
@@ -1904,9 +1908,12 @@ fn rebuild_blob_tables_for_cf(
         }
         let id = req.file_ids[id__idx];
         builder.reset(id);
+        blob_builder.reset();
+        let blob_table_id = req.file_ids[id_idx + 1];
+
         last_key.clear();
         while iter.valid() {
-            let val = iter.value();
+            let mut val = iter.value();
             let key = iter.key();
             let kv_size = val.encoded_size() + key.len();
             // See if we need to skip this key.
@@ -1950,8 +1957,21 @@ fn rebuild_blob_tables_for_cf(
                     }
                 }
             }
-            // FIXME: support blob value
-            builder.add(key, val);
+            // FIXME: support tunnable blob size limit.
+
+            if val.value_len() > 1 * 1000 * 1000 {
+                let offset = blob_builder.add(&val);
+                let external_link = table::ExternalLink {
+                    offset,
+                    len: val.blob_size() as u32,
+                    fid: blob_table_id,
+                };
+                val.set_external_link(&external_link);
+                builder.add(key, &val);
+            } else {
+                builder.add(key, &val);
+            }
+            builder.add(key, &val);
             iter.next_all_version();
         }
         if builder.is_empty() {
@@ -1965,28 +1985,39 @@ fn rebuild_blob_tables_for_cf(
         tbl_create.set_level(CF_LEVELS[cf] as u32);
         tbl_create.set_smallest(res.smallest);
         tbl_create.set_biggest(res.biggest);
+
+        let blob_buf = blob_builder.finish(&res.smallest, &res.biggest);
         let afs = fs.clone();
         let atx = tx.clone();
         fs.get_runtime().spawn(async move {
-            atx.send(
-                afs.create(tbl_create.id, buf.freeze(), opts)
-                    .await
-                    .map(|_| tbl_create),
-            )
-            .unwrap();
+            let ret = try_join!(
+                afs.create(blob_table_id, blob_buf, opts.clone()),
+                afs.create(id, buf.freeze(), opts),
+            );
+            match ret {
+                Ok(_) => {
+                    atx.send(Ok((tbl_create, blob_table_id))).unwrap();
+                }
+                Err(err) => {
+                    atx.send(Err(err)).unwrap();
+                }
+            }
         });
-        id_idx += 1;
+        id_idx += 2;
     }
     let cnt = id_idx - old_id_idx;
     let mut errors = vec![];
     for _ in 0..cnt {
         match rx.recv().unwrap() {
             Err(err) => errors.push(err),
-            Ok(tbl_create) => {
+            Ok((tbl_create, blob_table_id)) => {
                 rebuild_blob_tables
                     .mut_sstable_change()
                     .mut_table_creates()
                     .push(tbl_create);
+                rebuild_blob_tables
+                    .mut_new_blob_tables()
+                    .push(blob_table_id);
             }
         }
     }
@@ -2011,9 +2042,24 @@ fn compact_rebuild_blob_tables(
 ) -> Result<pb::RebuildBlobTables> {
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
     let mut rebuild_blob_tables = pb::RebuildBlobTables::new();
+    rebuild_blob_tables
+        .mut_old_blob_tables()
+        .extend_from_slice(&rebuild_blob_tables_compaction.blob_tables);
     let mut id_idx = 0;
     let blob_tables = load_blob_tables(fs.clone(), &rebuild_blob_tables_compaction.blob_tables)?;
     for (cf, sstables) in &rebuild_blob_tables_compaction.sstables {
+        sstables.iter().for_each(|(level, tables)| {
+            tables.iter().for_each(|t| {
+                let mut tbl_delete = pb::TableDelete::new();
+                tbl_delete.set_cf(*cf as i32);
+                tbl_delete.set_level(*level as u32);
+                tbl_delete.set_id(*t);
+                rebuild_blob_tables
+                    .mut_sstable_change()
+                    .mut_table_deletes()
+                    .push(tbl_delete);
+            });
+        });
         id_idx = rebuild_blob_tables_for_cf(
             req,
             fs.clone(),
