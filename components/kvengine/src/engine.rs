@@ -346,7 +346,9 @@ impl EngineCore {
             // writable mem-table's version is 0.
             if mem_tbl.get_version() != 0 {
                 self.flush_tx
-                    .send(FlushMsg::Task(Box::new(FlushTask::new_normal(shard, mem_tbl))))
+                    .send(FlushMsg::Task(Box::new(FlushTask::new_normal(
+                        shard, mem_tbl,
+                    ))))
                     .unwrap();
             }
         }
