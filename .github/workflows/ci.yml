@@ -37,7 +37,7 @@ jobs:
       - name: Install `rust` toolchain
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: nightly-2022-02-14
+          toolchain: nightly-2022-11-15
           default: true
           profile: minimal
           components: clippy, rustfmt

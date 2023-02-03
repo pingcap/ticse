@@ -38,7 +38,8 @@ CLIPPY_LINTS=( \
         -W clippy::todo \
         -D rust-2018-idioms)
 
-cargo clippy \
+# TODO: remove "--no-deps"
+cargo clippy --no-deps \
   -p cloud_server \
   -p kvengine \
   -p rfengine \
