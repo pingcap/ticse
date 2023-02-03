@@ -83,6 +83,7 @@ impl RfEngineCore {
         let bin = fs::read(&rlog_filename)?;
         // See format in Worker::write_raft_log_file
         let mut data = &bin[..];
+        // For restore scenario, the file maybe one grouped from several raft log files.
         while !data.is_empty() {
             let header = RlogHeader::decode(data)?;
             data = &data[RlogHeader::len()..];
