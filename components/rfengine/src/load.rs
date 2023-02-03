@@ -83,6 +83,8 @@ impl RfEngineCore {
         let bin = fs::read(&rlog_filename)?;
         // See format in Worker::write_raft_log_file
         let mut data = &bin[..];
+        let peer_data_ref = self.get_or_init_peer_data(peer_id, region_id);
+        let mut peer_data = peer_data_ref.write().unwrap();
         // For restore scenario, the file maybe one grouped from several raft log files.
         while !data.is_empty() {
             let header = RlogHeader::decode(data)?;
@@ -91,8 +93,6 @@ impl RfEngineCore {
             for _ in 0..header.count {
                 end_offs.push(data.get_u32_le());
             }
-            let peer_data_ref = self.get_or_init_peer_data(peer_id, region_id);
-            let mut peer_data = peer_data_ref.write().unwrap();
             for i in 0..header.count as usize {
                 if first + i as u64 <= peer_data.truncated_idx {
                     continue;
