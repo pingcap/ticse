@@ -71,14 +71,14 @@ fn test_engine() {
     //
     // let mut keys = vec![];
     // for i in &[1000, 3000, 6000, 9000] {
-    // keys.push(i_to_key(*i, engine.opts.use_blob_storage));
+    // keys.push(i_to_key(*i, engine.opts.min_blob_size));
     // }
     // let mut splitter = Splitter::new(keys.clone(), applier_tx.clone());
     // let handle = thread::spawn(move || {
     // splitter.run();
     // });
     let (begin, end) = (0, 10000);
-    load_data(begin, end, 1, applier_tx, engine.opts.use_blob_storage);
+    load_data(begin, end, 1, applier_tx, engine.opts.min_blob_size);
     // handle.join().unwrap();
     check_get(
         begin,
@@ -88,7 +88,7 @@ fn test_engine() {
         &engine,
         true,
         None,
-        engine.opts.use_blob_storage,
+        engine.opts.min_blob_size,
     );
     check_iterater(begin, end, &engine);
 }
@@ -98,11 +98,11 @@ fn test_destroy_range() {
     init_logger();
     let (engine, applier_tx) = new_test_engine();
     let mem_table_count = engine.get_shard_stat(1).mem_table_count;
-    load_data(10, 50, 1, applier_tx.clone(), engine.opts.use_blob_storage);
+    load_data(10, 50, 1, applier_tx.clone(), engine.opts.min_blob_size);
     // Unsafe destroy keys [10, 30).
     for prefix in [10, 20] {
         let mut wb = WriteBatch::new(1);
-        let key = i_to_key(prefix, engine.opts.use_blob_storage);
+        let key = i_to_key(prefix, engine.opts.min_blob_size);
         wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 1].as_bytes());
         write_data(wb, &applier_tx);
     }
@@ -151,7 +151,7 @@ fn test_destroy_range() {
         &engine,
         false,
         None,
-        engine.opts.use_blob_storage,
+        engine.opts.min_blob_size,
     );
     check_get(
         30,
@@ -161,7 +161,7 @@ fn test_destroy_range() {
         &engine,
         true,
         None,
-        engine.opts.use_blob_storage,
+        engine.opts.min_blob_size,
     );
     check_iterater(30, 50, &engine);
 
@@ -172,7 +172,7 @@ fn test_destroy_range() {
             50 + i * 10,
             1,
             applier_tx.clone(),
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
         let mut wb = WriteBatch::new(1);
         wb.set_switch_mem_table();
@@ -188,7 +188,7 @@ fn test_destroy_range() {
     assert!(engine.get_shard_stat(1).l0_table_count < 10);
     // Unsafe destroy keys [100, 150).
     let mut wb = WriteBatch::new(1);
-    let key = i_to_key(100, engine.opts.use_blob_storage);
+    let key = i_to_key(100, engine.opts.min_blob_size);
     wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 2].as_bytes());
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
@@ -200,7 +200,7 @@ fn test_destroy_range() {
         &engine,
         false,
         None,
-        engine.opts.use_blob_storage,
+        engine.opts.min_blob_size,
     );
     check_get(
         50,
@@ -210,7 +210,7 @@ fn test_destroy_range() {
         &engine,
         true,
         None,
-        engine.opts.use_blob_storage,
+        engine.opts.min_blob_size,
     );
 
     // Clean all data.
@@ -226,7 +226,7 @@ fn test_destroy_range() {
         &engine,
         false,
         None,
-        engine.opts.use_blob_storage,
+        engine.opts.min_blob_size,
     );
 
     // No data exists and delete-prefixes can be cleaned too.
@@ -247,7 +247,7 @@ fn test_truncate_ts_request() {
         50,
         version,
         applier_tx.clone(),
-        engine.opts.use_blob_storage,
+        engine.opts.min_blob_size,
     );
     // truncate ts.
     let mut wb = WriteBatch::new(1);
@@ -347,21 +347,21 @@ fn test_truncate_ts() {
         300,
         1000,
         applier_tx.clone(),
-        engine.opts.use_blob_storage,
+        engine.opts.min_blob_size,
     );
     load_data(
         100,
         400,
         2000,
         applier_tx.clone(),
-        engine.opts.use_blob_storage,
+        engine.opts.min_blob_size,
     );
     load_data(
         200,
         500,
         3000,
         applier_tx.clone(),
-        engine.opts.use_blob_storage,
+        engine.opts.min_blob_size,
     );
 
     const ALL_CFS: &[usize] = &[0, 1, 2];
@@ -380,7 +380,7 @@ fn test_truncate_ts() {
             &engine,
             true,
             Some(1000),
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
         check_get(
             100,
@@ -390,7 +390,7 @@ fn test_truncate_ts() {
             &engine,
             true,
             Some(1000),
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
         check_get(
             100,
@@ -400,7 +400,7 @@ fn test_truncate_ts() {
             &engine,
             true,
             Some(2000),
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
         check_get(
             200,
@@ -410,7 +410,7 @@ fn test_truncate_ts() {
             &engine,
             true,
             Some(2000),
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
         check_get(
             200,
@@ -420,7 +420,7 @@ fn test_truncate_ts() {
             &engine,
             true,
             Some(3000),
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
     }
 
@@ -435,7 +435,7 @@ fn test_truncate_ts() {
             &engine,
             true,
             Some(1000),
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
         check_get(
             100,
@@ -445,7 +445,7 @@ fn test_truncate_ts() {
             &engine,
             true,
             Some(1000),
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
         check_get(
             100,
@@ -455,7 +455,7 @@ fn test_truncate_ts() {
             &engine,
             true,
             Some(2000),
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
         check_get(
             400,
@@ -465,7 +465,7 @@ fn test_truncate_ts() {
             &engine,
             false,
             None,
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
     }
 
@@ -480,7 +480,7 @@ fn test_truncate_ts() {
             &engine,
             true,
             Some(1000),
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
         check_get(
             300,
@@ -490,7 +490,7 @@ fn test_truncate_ts() {
             &engine,
             false,
             None,
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
     }
 
@@ -506,7 +506,7 @@ fn test_truncate_ts() {
             &engine,
             false,
             None,
-            engine.opts.use_blob_storage,
+            engine.opts.min_blob_size,
         );
     }
 }
@@ -773,11 +773,18 @@ fn new_initial_cs() -> pb::ChangeSet {
 }
 
 fn new_test_options(path: impl AsRef<Path>) -> Options {
-    let use_blob_storage = match env::var("USE_BLOB_STORAGE") {
-        Ok(val) => matches!(val.trim().to_lowercase().as_str(), "1" | "t" | "true"),
-        Err(_) => false,
+    let min_blob_size: u32 = match env::var("MIN_BLOB_SIZE") {
+        Ok(val) => 
+            match val.trim().parse() {
+                Ok(n) => n,
+                Err(e) => {
+                    warn!("MIN_BLOB_SIZE=<number>, got {}", e);
+                    1024
+                }
+            }
+        Err(_) => 1024,
     };
-    info!("USE_BLOB_STORAGE={}", use_blob_storage);
+    info!("MIN_BLOB_SIZE={}", min_blob_size);
     let mut opts = Options::default();
     opts.local_dir = path.as_ref().to_path_buf();
     opts.base_size = 64 << 10;
@@ -785,13 +792,14 @@ fn new_test_options(path: impl AsRef<Path>) -> Options {
     opts.table_builder_options.max_table_size = 16 << 10;
     opts.max_mem_table_size = 16 << 10;
     opts.num_compactors = 2;
-    opts.use_blob_storage = use_blob_storage;
+    opts.min_blob_size = min_blob_size;
     opts
 }
 
-fn i_to_key(i: i32, use_blob_storage: bool) -> String {
-    if use_blob_storage {
-        format!("key{:0>1$}", i, 32)
+fn i_to_key(i: i32, min_blob_size: u32) -> String {
+    if min_blob_size > 0 {
+        // 3 -> strlen("key")
+        format!("key{:0>1$}", i, min_blob_size as usize - 3)
     } else {
         format!("key{:0>1$}", i, 6)
     }
@@ -802,11 +810,11 @@ fn load_data(
     end: usize,
     version: u64,
     tx: mpsc::Sender<ApplyTask>,
-    use_blob_storage: bool,
+    min_blob_size: u32,
 ) {
     let mut wb = WriteBatch::new(1);
     for i in begin..end {
-        let key = i_to_key(i as i32, use_blob_storage);
+        let key = i_to_key(i as i32, min_blob_size);
         for cf in 0..3 {
             let val = key.repeat(cf + 2);
             let version = if cf == 1 { 0 } else { version };
@@ -841,10 +849,10 @@ fn check_get(
     en: &Engine,
     exist: bool,
     check_version: Option<u64>,
-    use_blob_storage: bool,
+    min_blob_size: u32,
 ) {
     for i in begin..end {
-        let key = i_to_key(i as i32, use_blob_storage);
+        let key = i_to_key(i as i32, min_blob_size);
         let shard = get_shard_for_key(key.as_bytes(), en);
         let snap = SnapAccess::new(&shard);
         for &cf in cfs {
@@ -890,7 +898,7 @@ fn check_iterater(begin: usize, end: usize, en: &Engine) {
                 if iter.key.chunk() >= shard.end.chunk() {
                     break;
                 }
-                let key = i_to_key(i as i32, en.opts.use_blob_storage);
+                let key = i_to_key(i as i32, en.opts.min_blob_size);
                 assert_eq!(iter.key(), key.as_bytes());
                 let item = iter.item();
                 let v = item.get_value();

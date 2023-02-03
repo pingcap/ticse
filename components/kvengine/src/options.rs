@@ -34,7 +34,7 @@ pub struct Options {
 
     pub allow_fallback_local: bool,
 
-    pub use_blob_storage: bool,
+    pub min_blob_size: u32,
 }
 
 impl Default for Options {
@@ -50,7 +50,7 @@ impl Default for Options {
             preparation_concurrency: Default::default(),
             max_mem_table_size: 96 << 20,
             allow_fallback_local: true,
-            use_blob_storage: true,
+            min_blob_size: 1024u32,
         }
     }
 }
