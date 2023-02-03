@@ -342,13 +342,7 @@ fn test_truncate_ts() {
         assert_eq!(length, 0);
     };
 
-    load_data(
-        0,
-        300,
-        1000,
-        applier_tx.clone(),
-        engine.opts.min_blob_size,
-    );
+    load_data(0, 300, 1000, applier_tx.clone(), engine.opts.min_blob_size);
     load_data(
         100,
         400,
@@ -774,14 +768,13 @@ fn new_initial_cs() -> pb::ChangeSet {
 
 fn new_test_options(path: impl AsRef<Path>) -> Options {
     let min_blob_size: u32 = match env::var("MIN_BLOB_SIZE") {
-        Ok(val) => 
-            match val.trim().parse() {
-                Ok(n) => n,
-                Err(e) => {
-                    warn!("MIN_BLOB_SIZE=<number>, got {}", e);
-                    1024
-                }
+        Ok(val) => match val.trim().parse() {
+            Ok(n) => n,
+            Err(e) => {
+                warn!("MIN_BLOB_SIZE=<number>, got {}", e);
+                1024
             }
+        },
         Err(_) => 1024,
     };
     info!("MIN_BLOB_SIZE={}", min_blob_size);
