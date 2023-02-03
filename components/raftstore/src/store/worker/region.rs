@@ -20,6 +20,7 @@ use engine_traits::{DeleteStrategy, KvEngine, Mutable, Range, WriteBatch, CF_LOC
 use fail::fail_point;
 use file_system::{IoType, WithIoType};
 use kvproto::raft_serverpb::{PeerState, RaftApplyState, RegionLocalState};
+use protobuf::Message;
 use pd_client::PdClient;
 use raft::eraftpb::Snapshot as RaftSnapshot;
 use tikv_util::{
@@ -36,6 +37,7 @@ use yatp::{
 };
 
 use super::metrics::*;
+
 use crate::{
     coprocessor::CoprocessorHost,
     store::{
@@ -72,6 +74,7 @@ pub enum Task<S> {
         region_id: u64,
         status: Arc<AtomicUsize>,
         peer_id: u64,
+        change_set: kvenginepb::ChangeSet,
     },
     /// Destroy data between [start_key, end_key).
     ///
@@ -700,12 +703,13 @@ where
     /// Calls observer `pre_apply_snapshot` for every task.
     /// Multiple task can be `pre_apply_snapshot` at the same time.
     fn pre_apply_snapshot(&self, task: &Task<EK::Snapshot>) -> Result<()> {
-        let (region_id, abort, peer_id) = match task {
+        let (region_id, abort, peer_id, change_set) = match task {
             Task::Apply {
                 region_id,
                 status,
                 peer_id,
-            } => (region_id, status.clone(), peer_id),
+                change_set,
+            } => (region_id, status.clone(), peer_id, change_set),
             _ => panic!("invalid apply snapshot task"),
         };
 
@@ -761,6 +765,7 @@ where
                     region_id,
                     status,
                     peer_id,
+                    change_set,
                 }) = self.pending_applies.pop_front()
                 {
                     new_batch = false;
@@ -1215,6 +1220,7 @@ pub(crate) mod tests {
                     region_id: id,
                     status,
                     peer_id: 1,
+                    change_set: kvenginepb::ChangeSet::default(),
                 })
                 .unwrap();
         };

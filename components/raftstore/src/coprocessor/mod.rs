@@ -162,7 +162,7 @@ pub trait QueryObserver: Coprocessor {
         &self,
         _: &mut ObserverContext<'_>,
         _: &Cmd,
-        _: &RaftApplyState,
+        _: &mut RaftApplyState,
         _: &RegionState,
         _: &mut ApplyCtxInfo<'_>,
     ) -> bool {

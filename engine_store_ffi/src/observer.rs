@@ -1,11 +1,13 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    ops::DerefMut,
+    ops::{DerefMut, Sub},
     path::PathBuf,
     str::FromStr,
     sync::{atomic::Ordering, mpsc, Arc, Mutex, RwLock},
 };
+
+use crate::time::{Instant, Duration};
 
 use collections::HashMap;
 use engine_tiflash::FsStatsExt;
@@ -13,8 +15,9 @@ use engine_traits::SstMetaInfo;
 use kvproto::{
     metapb::Region,
     raft_cmdpb::{AdminCmdType, AdminRequest, AdminResponse, CmdType, RaftCmdRequest},
-    raft_serverpb::RaftApplyState,
+    raft_serverpb::{RaftApplyState, RaftTruncatedState},
 };
+use protobuf::Message;
 use raft::StateRole;
 use raftstore::{
     coprocessor::{
@@ -25,20 +28,23 @@ use raftstore::{
         StoreSizeInfo, UpdateSafeTsObserver,
     },
     store,
-    store::{check_sst_for_ingestion, snap::plain_file_used, SnapKey},
+    store::{check_sst_for_ingestion, fsm::{apply::ApplyResult, ExecResult}, rlog, snap::plain_file_used, SnapKey},
 };
 use sst_importer::SstImporter;
 use tikv_util::{debug, error, info, warn};
+use txn_types::{Key, LockType};
 use yatp::{
     pool::{Builder, ThreadPool},
     task::future::TaskCell,
 };
 
+
+
 use crate::{
     gen_engine_store_server_helper,
     interfaces::root::{DB as ffi_interfaces, DB::EngineStoreApplyRes},
     name_to_cf, ColumnFamilyType, EngineStoreServerHelper, RaftCmdHeader, RawCppPtr, TiFlashEngine,
-    WriteCmdType, WriteCmds, CF_LOCK,
+    WriteCmdType, WriteCmd, WriteCmds, CF_LOCK,
 };
 
 #[allow(clippy::from_over_into)]
@@ -99,6 +105,11 @@ pub struct TiFlashObserver {
     pub snap_handle_pool_size: usize,
     pub apply_snap_pool: Option<Arc<ThreadPool<TaskCell>>>,
     pub pending_delete_ssts: Arc<RwLock<Vec<SstMetaInfo>>>,
+
+    commited_locks: Arc<Mutex<HashMap<(Vec<u8>, u64), Vec<u8>>>>,
+    last_commited_locks: Arc<Mutex<HashMap<(Vec<u8>, u64), Vec<u8>>>>,
+    last_switch_time: Arc<Mutex<Instant>>,
+
 }
 
 impl Clone for TiFlashObserver {
@@ -112,6 +123,9 @@ impl Clone for TiFlashObserver {
             snap_handle_pool_size: self.snap_handle_pool_size,
             apply_snap_pool: self.apply_snap_pool.clone(),
             pending_delete_ssts: self.pending_delete_ssts.clone(),
+            commited_locks: self.commited_locks.clone(),
+            last_commited_locks: self.last_commited_locks.clone(),
+            last_switch_time: self.last_switch_time.clone(),
         }
     }
 }
@@ -142,6 +156,9 @@ impl TiFlashObserver {
             snap_handle_pool_size,
             apply_snap_pool: Some(Arc::new(snap_pool)),
             pending_delete_ssts: Arc::new(RwLock::new(vec![])),
+            commited_locks: Arc::new(Mutex::new(Default::default())),
+            last_commited_locks: Arc::new(Mutex::new(Default::default())),
+            last_switch_time: Arc::new(Mutex::new(Instant::now())),
         }
     }
 
@@ -242,6 +259,87 @@ impl TiFlashObserver {
             EngineStoreApplyRes::Persist => !region_state.pending_remove,
             EngineStoreApplyRes::NotFound => false,
         }
+    }
+
+    fn commit_lock(
+        &self,
+        region_id: u64,
+        write_cmds: &mut Vec<WriteCmd>,
+        log_index: u64,
+        k: &[u8],
+        commit_ts: u64,
+    ) {
+        let lock_key = Key::from_raw(k).into_encoded();
+        let lock_bin = self
+            .engine_store_server_helper
+            .get_lock_by_key(region_id, &lock_key);
+        let commit_key = (lock_key.clone(), commit_ts.into());
+
+        let mut commited_locks = self.commited_locks.lock().unwrap();
+        let mut last_commited_locks = self.last_commited_locks.lock().unwrap();
+        let mut last_switch_time = self.last_switch_time.lock().unwrap();
+
+        if commited_locks.contains_key(&commit_key)
+            || last_commited_locks.contains_key(&commit_key) {
+            warn!(
+                "duplicated commit for key {:?}, region id {}, commit ts {}, log index {}",
+                k, region_id, commit_ts, log_index,
+            );
+        } else {
+            commited_locks.insert(commit_key, lock_bin.to_vec());
+        }
+        let now = Instant::now();
+        if now.sub(*last_switch_time) > Duration::from_secs(60) {
+            *last_switch_time = now;
+            *last_commited_locks = commited_locks.clone();
+            commited_locks.clear();
+        }
+        if lock_bin.is_empty() {
+            warn!(
+                "get empty lock, region id {} key {:?}, commit ts {}, log index {}",
+                region_id, k, commit_ts, log_index,
+            );
+            return;
+        }
+        let mut lock = txn_types::Lock::parse(&lock_bin).unwrap();
+        if lock.lock_type == LockType::Lock || lock.lock_type == LockType::Pessimistic {
+            Self::del_lock(write_cmds, lock_key);
+            return;
+        }
+        let short_value = lock.short_value.take().unwrap_or(vec![]);
+        let write_type = if short_value.is_empty() {
+            txn_types::WriteType::Delete
+        } else {
+            txn_types::WriteType::Put
+        };
+        let write_key = Key::from_raw(k).append_ts(commit_ts.into()).into_encoded();
+        let write = txn_types::Write::new(write_type, lock.ts.into(), Some(short_value));
+        let write_val = write.as_ref().to_bytes();
+        write_cmds.push(WriteCmd::new(
+            write_key,
+            write_val,
+            WriteCmdType::Put,
+            ColumnFamilyType::Write,
+        ));
+        Self::del_lock(write_cmds, lock_key);
+    }
+
+    fn put_lock(write_cmds: &mut Vec<WriteCmd>, raw_key: &[u8], v: &[u8]) {
+        write_cmds.push(WriteCmd::new(
+            Key::from_raw(raw_key).into_encoded(),
+            v.to_vec(),
+            WriteCmdType::Put,
+            ColumnFamilyType::Lock,
+        ));
+    }
+
+    fn del_lock(write_cmds: &mut Vec<WriteCmd>, encoded_lock_key: Vec<u8>) {
+        write_cmds.push(WriteCmd::new(
+            encoded_lock_key,
+            vec![],
+            WriteCmdType::Del,
+            ColumnFamilyType::Lock,
+        ));
     }
 }
 
@@ -435,151 +533,135 @@ impl QueryObserver for TiFlashObserver {
         &self,
         ob_ctx: &mut ObserverContext<'_>,
         cmd: &Cmd,
-        apply_state: &RaftApplyState,
+        apply_state: &mut RaftApplyState,
         region_state: &RegionState,
         apply_ctx_info: &mut ApplyCtxInfo<'_>,
     ) -> bool {
         fail::fail_point!("on_post_exec_normal", |e| {
             e.unwrap().parse::<bool>().unwrap()
         });
-        const NONE_STR: &str = "";
-        let requests = cmd.request.get_requests();
-        let response = &cmd.response;
-        if response.get_header().has_error() {
-            let proto_err = response.get_header().get_error();
-            if proto_err.has_flashback_in_progress() {
-                debug!(
-                    "error occurs when apply_write_cmd, {:?}",
-                    response.get_header().get_error()
-                );
-            } else {
-                info!(
-                    "error occurs when apply_write_cmd, {:?}",
-                    response.get_header().get_error()
-                );
-            }
-            return self.handle_error_apply(ob_ctx, cmd, region_state);
-        }
-
-        let mut ssts = vec![];
-        let mut cmds = WriteCmds::with_capacity(requests.len());
-        for req in requests {
-            let cmd_type = req.get_cmd_type();
-            match cmd_type {
-                CmdType::Put => {
-                    let put = req.get_put();
-                    let cf = name_to_cf(put.get_cf());
-                    let (key, value) = (put.get_key(), put.get_value());
-                    cmds.push(key, value, WriteCmdType::Put, cf);
-                }
-                CmdType::Delete => {
-                    let del = req.get_delete();
-                    let cf = name_to_cf(del.get_cf());
-                    let key = del.get_key();
-                    cmds.push(key, NONE_STR.as_ref(), WriteCmdType::Del, cf);
-                }
-                CmdType::IngestSst => {
-                    ssts.push(engine_traits::SstMetaInfo {
-                        total_bytes: 0,
-                        total_kvs: 0,
-                        meta: req.get_ingest_sst().get_sst().clone(),
-                    });
-                }
-                CmdType::Snap | CmdType::Get | CmdType::DeleteRange => {
-                    // engine-store will drop table, no need DeleteRange
-                    // We will filter delete range in engine_tiflash
-                    continue;
-                }
-                CmdType::Prewrite | CmdType::Invalid | CmdType::ReadIndex => {
-                    panic!("invalid cmd type, message maybe corrupted");
-                }
-            }
-        }
-
-        let persist = if !ssts.is_empty() {
-            assert_eq!(cmds.len(), 0);
-            match self.handle_ingest_sst_for_engine_store(ob_ctx, &ssts, cmd.index, cmd.term) {
-                EngineStoreApplyRes::None => {
-                    // Before, BR/Lightning may let ingest sst cmd contain only one cf,
-                    // which may cause that TiFlash can not flush all region cache into column.
-                    // so we have a optimization proxy@cee1f003.
-                    // The optimization is to introduce a `pending_delete_ssts`,
-                    // which holds ssts from being cleaned(by adding into `delete_ssts`),
-                    // when engine-store returns None.
-                    // Though this is fixed by br#1150 & tikv#10202, we still have to handle None,
-                    // since TiKV's compaction filter can also cause mismatch between default and
-                    // write. According to tiflash#1811.
-                    // Since returning None will cause no persistence of advanced apply index,
-                    // So in a recovery, we can replay ingestion in `pending_delete_ssts`,
-                    // thus leaving no un-tracked sst files.
-
-                    // We must hereby move all ssts to `pending_delete_ssts` for protection.
-                    match apply_ctx_info.pending_handle_ssts {
-                        None => (), // No ssts to handle, unlikely.
-                        Some(v) => {
-                            self.pending_delete_ssts
-                                .write()
-                                .expect("lock error")
-                                .append(v);
-                        }
-                    };
-                    info!(
-                        "skip persist for ingest sst";
-                        "region_id" => ob_ctx.region().get_id(),
-                        "peer_id" => region_state.peer_id,
-                        "term" => cmd.term,
-                        "index" => cmd.index,
-                        "ssts_to_clean" => ?ssts,
-                    );
-                    false
-                }
-                EngineStoreApplyRes::NotFound | EngineStoreApplyRes::Persist => {
-                    info!(
-                        "ingest sst success";
-                        "region_id" => ob_ctx.region().get_id(),
-                        "peer_id" => region_state.peer_id,
-                        "term" => cmd.term,
-                        "index" => cmd.index,
-                        "ssts_to_clean" => ?ssts,
-                    );
-                    match apply_ctx_info.pending_handle_ssts {
-                        None => (),
-                        Some(v) => {
-                            let mut sst_in_region: Vec<SstMetaInfo> = self
-                                .pending_delete_ssts
-                                .write()
-                                .expect("lock error")
-                                .drain_filter(|e| {
-                                    e.meta.get_region_id() == ob_ctx.region().get_id()
-                                })
-                                .collect();
-                            apply_ctx_info.delete_ssts.append(&mut sst_in_region);
-                            apply_ctx_info.delete_ssts.append(v);
-                        }
+        let mut write_cmds = vec![];
+        let cl = rlog::get_custom_log(&cmd.request).unwrap();
+        let region_id = ob_ctx.region().get_id();
+        let tp = cl.get_type();
+        match tp {
+            rlog::TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+                Self::put_lock(&mut write_cmds, k, v);
+            }),
+            rlog::TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
+                Self::put_lock(&mut write_cmds, k, v);
+            }),
+            rlog::TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
+                self.commit_lock(region_id, &mut write_cmds, cmd.index, k, commit_ts);
+            }),
+            rlog::TYPE_ONE_PC => {
+                cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+                    if is_extra {
+                        return;
                     }
-                    !region_state.pending_remove
+                    let write_key = Key::from_raw(k).append_ts(commit_ts.into()).into_encoded();
+                    let write_type = if v.len() == 0 {
+                        txn_types::WriteType::Delete
+                    } else {
+                        txn_types::WriteType::Put
+                    };
+                    let write =
+                        txn_types::Write::new(write_type, start_ts.into(), Some(v.to_vec()));
+                    let write_val = write.as_ref().to_bytes();
+                    write_cmds.push(WriteCmd::new(
+                        write_key,
+                        write_val,
+                        WriteCmdType::Put,
+                        ColumnFamilyType::Write,
+                    ));
+                    if del_lock {
+                        Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
+                    }
+                })
+            }
+            rlog::TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
+                if del_lock {
+                    Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
+                }
+            }),
+            rlog::TYPE_PESSIMISTIC_ROLLBACK => {
+                cl.iterate_del_lock(|k| {
+                    Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
+                });
+            }
+            rlog::TYPE_ENGINE_META => {
+                let cs = cl.get_change_set().unwrap();
+                if cs.has_ingest_files() {
+                    let cs_bin = cs.write_to_bytes().unwrap();
+                    let sst_views = vec![(cs_bin.as_slice(), ColumnFamilyType::Write)];
+                    let header =
+                        RaftCmdHeader::new(region_id, cmd.index, cmd.term);
+                    let _ = self
+                        .engine_store_server_helper
+                        .handle_ingest_sst(sst_views, header);
+                    return true;
                 }
             }
-        } else {
-            let flash_res = {
-                self.engine_store_server_helper.handle_write_raft_cmd(
-                    &cmds,
-                    RaftCmdHeader::new(ob_ctx.region().get_id(), cmd.index, cmd.term),
-                )
-            };
-            match flash_res {
-                EngineStoreApplyRes::None => false,
-                EngineStoreApplyRes::Persist => !region_state.pending_remove,
-                EngineStoreApplyRes::NotFound => false,
-            }
-        };
-        fail::fail_point!("on_post_exec_normal_end", |e| {
-            e.unwrap().parse::<bool>().unwrap()
-        });
-        if persist {
-            info!("should persist query"; "region_id" => ob_ctx.region().get_id(), "peer_id" => region_state.peer_id, "state" => ?apply_state);
+            rlog::TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
+                rlog::TYPE_COMMIT => {
+                    self.commit_lock(region_id, &mut write_cmds, cmd.index, k, ts)
+                }
+                rlog::TYPE_ROLLBACK => {
+                    if del_lock {
+                        Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
+                    }
+                }
+                _ => unreachable!("unexpected custom log type: {:?}", tp),
+            }),
+            rlog::TYPE_SWITCH_MEM_TABLE => {}
+            rlog::TYPE_TRIGGER_TRIM_OVER_BOUND => {}
+            _ => panic!("unknown custom log type"),
         }
-        persist
+
+        let mut cmds = WriteCmds::with_capacity(write_cmds.len());
+        for write_cmd in &write_cmds {
+            cmds.push(
+                &write_cmd.key,
+                &write_cmd.val,
+                write_cmd.cmd_type,
+                write_cmd.cf,
+            );
+        }
+        let _ = {
+            self.engine_store_server_helper.handle_write_raft_cmd(
+                &cmds,
+                RaftCmdHeader::new(ob_ctx.region().get_id(), cmd.index, cmd.term),
+            )
+        };
+        if tp == rlog::TYPE_ENGINE_META
+            && apply_state.get_truncated_state().get_index() < apply_state.applied_index
+        {
+            let mut truncated_state = RaftTruncatedState::new();
+            truncated_state.set_index(apply_state.applied_index);
+            truncated_state.set_term(cmd.term);
+            let mut request = AdminRequest::new();
+            request.set_cmd_type(AdminCmdType::CompactLog);
+            let compact_log = request.mut_compact_log();
+            compact_log.set_compact_index(truncated_state.get_index());
+            compact_log.set_compact_term(truncated_state.get_term());
+            let response = AdminResponse::new();
+            let compact_log_res = self.engine_store_server_helper.handle_admin_raft_cmd(
+                &request,
+                &response,
+                RaftCmdHeader::new(ob_ctx.region().get_id(), cmd.index, cmd.term),
+            );
+            if let EngineStoreApplyRes::Persist = compact_log_res {
+                apply_state
+                    .set_truncated_state(truncated_state.clone());
+                // let first_index = apply_state.get_truncated_state().get_index() + 1;
+                // let apply_res = ApplyResult::Res(ExecResult::CompactLog {
+                //     state: truncated_state,
+                //     first_index,
+                // });
+                return true;
+            }
+        }
+        true
     }
 }
 

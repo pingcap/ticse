@@ -467,7 +467,7 @@ impl<E: KvEngine> CoprocessorHost<E> {
         &self,
         region: &Region,
         cmd: &Cmd,
-        apply_state: &RaftApplyState,
+        apply_state: &mut RaftApplyState,
         region_state: &RegionState,
         apply_ctx: &mut ApplyCtxInfo<'_>,
     ) -> bool {
@@ -888,7 +888,7 @@ mod tests {
             &self,
             ctx: &mut ObserverContext<'_>,
             _: &Cmd,
-            _: &RaftApplyState,
+            _: &mut RaftApplyState,
             _: &RegionState,
             _: &mut ApplyCtxInfo<'_>,
         ) -> bool {

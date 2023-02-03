@@ -374,8 +374,8 @@ where
         self.peer.pending_merge_state = Some(state);
     }
 
-    pub fn schedule_applying_snapshot(&mut self) {
-        self.peer.mut_store().schedule_applying_snapshot();
+    pub fn schedule_applying_snapshot(&mut self, change_set: kvenginepb::ChangeSet) {
+        self.peer.mut_store().schedule_applying_snapshot(change_set);
     }
 
     pub fn reset_hibernate_state(&mut self, state: GroupState) {
@@ -2494,20 +2494,7 @@ where
         let is_snapshot = msg.get_message().has_snapshot();
 
         // TODO: spin off the I/O code (delete_snapshot)
-        let regions_to_destroy = match self.check_snapshot(&msg)? {
-            Either::Left(key) => {
-                if let Some(key) = key {
-                    // If the snapshot file is not used again, then it's OK to
-                    // delete them here. If the snapshot file will be reused when
-                    // receiving, then it will fail to pass the check again, so
-                    // missing snapshot files should not be noticed.
-                    let s = self.ctx.snap_mgr.get_snapshot_for_applying(&key)?;
-                    self.ctx.snap_mgr.delete_snapshot(&key, s.as_ref(), false);
-                }
-                return Ok(());
-            }
-            Either::Right(v) => v,
-        };
+        let regions_to_destroy = self.check_snapshot(&msg)?;
 
         if util::is_vote_msg(msg.get_message()) || msg_type == MessageType::MsgTimeoutNow {
             if self.fsm.hibernate_state.group_state() != GroupState::Chaos {
@@ -2968,11 +2955,15 @@ where
     fn check_snapshot(
         &mut self,
         msg: &RaftMessage,
-    ) -> Result<Either<Option<SnapKey>, Vec<(u64, bool)>>> {
+    ) -> Result<Vec<(u64, bool)>> {
         if !msg.get_message().has_snapshot() {
-            return Ok(Either::Right(vec![]));
+            return Ok(vec![]);
         }
 
+        // TODO(x)
+        return Ok(vec![]);
+
+        /*
         let region_id = msg.get_region_id();
         let snap = msg.get_message().get_snapshot();
         let mut snap_data = RaftSnapshotData::default();
@@ -3188,6 +3179,7 @@ where
         meta.pending_snapshot_regions.push(snap_region);
 
         Ok(Either::Right(regions_to_destroy))
+        */
     }
 
     fn destroy_regions_for_snapshot(&mut self, regions_to_destroy: Vec<(u64, bool)>) {
@@ -3860,12 +3852,9 @@ where
             }
         }
 
-        let total_cnt = self.fsm.peer.last_applying_idx - first_index;
-        // the size of current CompactLog command can be ignored.
-        let remain_cnt = self.fsm.peer.last_applying_idx - state.get_index() - 1;
-        self.fsm.peer.raft_log_size_hint =
-            self.fsm.peer.raft_log_size_hint * remain_cnt / total_cnt;
-        let compact_to = state.get_index() + 1;
+        // TODO: 
+        let compact_to = state.get_index();
+        // let compact_to = state.get_index() + 1;
         self.fsm.peer.schedule_raftlog_gc(self.ctx, compact_to);
         self.fsm.peer.last_compacted_idx = compact_to;
         self.fsm.peer.mut_store().on_compact_raftlog(compact_to);
@@ -4334,7 +4323,11 @@ where
         self.propose_raft_command(req, Callback::None, DiskFullOpt::AllowedOnAlmostFull);
     }
 
+    #[allow(unreachable_code)]
     fn on_check_merge(&mut self) {
+        // Return ASAP for tiflash learner
+        return;
+        
         if self.fsm.stopped
             || self.fsm.peer.pending_remove
             || self.fsm.peer.pending_merge_state.is_none()

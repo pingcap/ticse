@@ -11,7 +11,7 @@ use std::{
     fmt::{self, Debug, Formatter},
     io::BufRead,
     mem,
-    ops::{Deref, DerefMut, Range as StdRange},
+    ops::{Deref, DerefMut, Range as StdRange, Sub},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::SyncSender,
@@ -46,7 +46,7 @@ use kvproto::{
 };
 use pd_client::{new_bucket_stats, BucketMeta, BucketStat};
 use prometheus::local::LocalHistogram;
-use protobuf::{wire_format::WireType, CodedInputStream};
+use protobuf::{Message, wire_format::WireType, CodedInputStream};
 use raft::eraftpb::{
     ConfChange, ConfChangeType, ConfChangeV2, Entry, EntryType, Snapshot as RaftSnapshot,
 };
@@ -69,6 +69,7 @@ use tikv_util::{
 };
 use time::Timespec;
 use tracker::GLOBAL_TRACKERS;
+use txn_types::Key;
 use uuid::Builder as UuidBuilder;
 
 use self::memtrace::*;
@@ -89,6 +90,7 @@ use crate::{
         msg::{Callback, ErrorCallback, PeerMsg, ReadResponse, SignificantMsg},
         peer::Peer,
         peer_storage::{write_initial_apply_state, write_peer_state},
+        rlog,
         util::{
             self, admin_cmd_epoch_lookup, check_flashback_state, check_region_epoch,
             compare_region_epoch, ChangePeerI, ConfChangeKind, KeysInfoFormatter, LatencyInspector,
@@ -1448,12 +1450,13 @@ where
             delete_ssts: &mut ctx.delete_ssts,
             pending_delete_ssts: &mut ctx.pending_delete_ssts,
         };
+        let peer_id = self.id();
         let should_write = ctx.host.post_exec(
             &self.region,
             &cmd,
-            &self.apply_state,
+            &mut self.apply_state,
             &RegionState {
-                peer_id: self.id(),
+                peer_id,
                 pending_remove: self.pending_remove,
                 modified_region,
             },
@@ -1648,73 +1651,29 @@ where
         ctx: &mut ApplyContext<EK>,
         req: &RaftCmdRequest,
     ) -> Result<(RaftCmdResponse, ApplyResult<EK::Snapshot>)> {
-        fail_point!(
-            "on_apply_write_cmd",
-            cfg!(release) || self.id() == 3,
-            |_| {
-                unimplemented!();
+        let cl = rlog::get_custom_log(req).unwrap();
+        let tp = cl.get_type();
+        match tp {
+            rlog::TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+                self.metrics.written_keys += 1;
+                self.metrics.written_bytes += (k.len() + v.len()) as u64;
+            }),
+            rlog::TYPE_ONE_PC => {
+                cl.iterate_one_pc(|k, v, is_extra, _, _, _| {
+                    if is_extra {
+                        return;
+                    }
+                    self.metrics.written_keys += 1;
+                    self.metrics.written_bytes += (k.len() + v.len()) as u64;
+                })
             }
-        );
-
-        let requests = req.get_requests();
-
-        let mut ranges = vec![];
-        let mut ssts = vec![];
-        for req in requests {
-            let cmd_type = req.get_cmd_type();
-            match cmd_type {
-                CmdType::Put => self.handle_put(ctx, req),
-                CmdType::Delete => self.handle_delete(ctx, req),
-                CmdType::DeleteRange => {
-                    self.handle_delete_range(&ctx.engine, req, &mut ranges, ctx.use_delete_range)
-                }
-                CmdType::IngestSst => self.handle_ingest_sst(ctx, req, &mut ssts),
-                // Readonly commands are handled in raftstore directly.
-                // Don't panic here in case there are old entries need to be applied.
-                // It's also safe to skip them here, because a restart must have happened,
-                // hence there is no callback to be called.
-                CmdType::Snap | CmdType::Get => {
-                    warn!(
-                        "skip readonly command";
-                        "region_id" => self.region_id(),
-                        "peer_id" => self.id(),
-                        "command" => ?req,
-                    );
-                    continue;
-                }
-                CmdType::Prewrite | CmdType::Invalid | CmdType::ReadIndex => {
-                    Err(box_err!("invalid cmd type, message maybe corrupted"))
-                }
-            }?;
+            _ => {},
         }
 
-        let mut resp = RaftCmdResponse::default();
-        if !req.get_header().get_uuid().is_empty() {
-            let uuid = req.get_header().get_uuid().to_vec();
-            resp.mut_header().set_uuid(uuid);
-        }
-
-        assert!(ranges.is_empty() || ssts.is_empty());
-        let exec_res = if !ranges.is_empty() {
-            ApplyResult::Res(ExecResult::DeleteRange { ranges })
-        } else if !ssts.is_empty() {
-            #[cfg(feature = "failpoints")]
-            {
-                let mut dont_delete_ingested_sst_fp = || {
-                    fail_point!("dont_delete_ingested_sst", |_| {
-                        ssts.clear();
-                    });
-                };
-                dont_delete_ingested_sst_fp();
-            }
-            ApplyResult::Res(ExecResult::IngestSst { ssts })
-        } else {
-            ApplyResult::None
-        };
-
-        Ok((resp, exec_res))
+        Ok((RaftCmdResponse::new(), ApplyResult::None))
     }
 }
+
 
 // Write commands related.
 impl<EK> ApplyDelegate<EK>
@@ -5244,7 +5203,7 @@ mod tests {
             &self,
             _: &mut ObserverContext<'_>,
             _: &Cmd,
-            _: &RaftApplyState,
+            _: &mut RaftApplyState,
             _: &RegionState,
             apply_info: &mut ApplyCtxInfo<'_>,
         ) -> bool {
