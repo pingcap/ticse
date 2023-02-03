@@ -1961,7 +1961,7 @@ impl<'a> PeerMsgHandler<'a> {
         let new_mem_tbl_version =
             cmp::max(snap.base_version + snap.data_sequence, old_mem_tbl_version);
         snap.set_base_version(new_mem_tbl_version - write_seq);
-        snap.set_data_sequence(write_seq); // not necessary but just keep data consistency.
+        snap.set_data_sequence(write_seq); // not necessary but just keep fields consistency.
         info!("{} on_restore_shard, adjusted changeset: {:?}", tag, cs);
 
         let mut cmd = self.new_raft_cmd_request();
