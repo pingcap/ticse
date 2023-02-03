@@ -205,7 +205,7 @@ impl Worker {
             let mut cur_start_index = u64::MAX; // invalid index
             let mut last_end_index = 0;
             let mut rlog_data = vec![];
-            let mut ground_rlog_files = vec![];
+            let mut group_rlog_files = vec![];
             for file in peer_rlog_files {
                 if cur_start_index == u64::MAX {
                     cur_start_index = file.first_index;
@@ -213,28 +213,18 @@ impl Worker {
                 last_end_index = file.last_index;
                 let file_name =
                     raft_log_file_name(&self.dir, peer_id, file.first_index, file.last_index);
-                match fs::read(&file_name) {
-                    Ok(mut data) => {
-                        rlog_data.append(&mut data);
-                        if rlog_data.len() >= min_file_size {
-                            let rlog_key = raft_log_file_key(
-                                store_id,
-                                peer_id,
-                                cur_start_index,
-                                file.last_index,
-                            );
-                            objects.push((rlog_key, Bytes::from(rlog_data.clone())));
-                            let mut rlog_file = RaftLogFile::new();
-                            rlog_file.first_index = cur_start_index;
-                            rlog_file.last_index = file.last_index;
-                            ground_rlog_files.push(rlog_file);
-                            rlog_data.clear();
-                            cur_start_index = u64::MAX;
-                        }
-                    }
-                    Err(err) => {
-                        return Err(Error::Io(err));
-                    }
+                let mut data = fs::read(&file_name)?;
+                rlog_data.append(&mut data);
+                if rlog_data.len() >= min_file_size {
+                    let rlog_key =
+                        raft_log_file_key(store_id, peer_id, cur_start_index, file.last_index);
+                    objects.push((rlog_key, Bytes::from(rlog_data.clone())));
+                    let mut rlog_file = RaftLogFile::new();
+                    rlog_file.first_index = cur_start_index;
+                    rlog_file.last_index = file.last_index;
+                    group_rlog_files.push(rlog_file);
+                    rlog_data.clear();
+                    cur_start_index = u64::MAX;
                 }
             }
             if !rlog_data.is_empty() {
@@ -244,9 +234,9 @@ impl Worker {
                 let mut rlog_file = RaftLogFile::new();
                 rlog_file.first_index = cur_start_index;
                 rlog_file.last_index = last_end_index;
-                ground_rlog_files.push(rlog_file);
+                group_rlog_files.push(rlog_file);
             }
-            peer.set_files(ground_rlog_files.into());
+            peer.set_files(group_rlog_files.into());
         }
         Ok(objects)
     }
