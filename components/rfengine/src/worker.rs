@@ -16,7 +16,7 @@ use std::{
 use bytes::{Buf, BufMut, Bytes};
 use engine_traits::ObjectStorage;
 use file_system::{DirectWriter, IORateLimitMode, IOType};
-use rfenginepb::{StoreBackupMeta, WalChunk};
+use rfenginepb::{RaftLogFile, StoreBackupMeta, WalChunk};
 use slog_global::*;
 use tikv_util::{mpsc::Receiver, time::Instant};
 
@@ -124,6 +124,8 @@ impl Worker {
         Ok(())
     }
 
+    // rfenginepb::RaftLogFile format
+    // RlogHeader + [endoffset] + [RaftLogOp + checksum]
     fn write_raft_log_file(&mut self, peer_batch: PeerBatch) -> Result<rfenginepb::RaftLogFile> {
         let first = peer_batch.raft_logs.front().unwrap().index;
         let last = peer_batch.raft_logs.back().unwrap().index;
@@ -164,8 +166,8 @@ impl Worker {
                 return;
             }
         }
-        let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
-        match self.backup_raft_log_files(&manifest, MIN_RAFT_LOG_FILES) {
+        let mut manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
+        match self.backup_raft_log_files(&mut manifest, MIN_RAFT_LOG_FILES) {
             Ok(mut objs) => objects.append(&mut objs),
             Err(e) => {
                 (task.callback)(Err(format!("backup raft log failed {:?}", e)));
@@ -191,18 +193,19 @@ impl Worker {
 
     fn backup_raft_log_files(
         &self,
-        manifest: &rfenginepb::ChangeSet,
+        manifest: &mut rfenginepb::ChangeSet,
         min_file_size: usize,
     ) -> Result<Vec<(String, Bytes)>> {
         let store_id = self.manifest.get_engine_id();
         let mut objects = vec![];
-        for peer in manifest.get_peers() {
+        for peer in manifest.mut_peers().iter_mut() {
             let peer_id = peer.get_peer_id();
             let mut peer_rlog_files = peer.get_files().to_vec();
             peer_rlog_files.sort_by(|l, r| l.first_index.cmp(&r.first_index));
             let mut cur_start_index = u64::MAX; // invalid index
             let mut last_end_index = 0;
             let mut rlog_data = vec![];
+            let mut ground_rlog_files = vec![];
             for file in peer_rlog_files {
                 if cur_start_index == u64::MAX {
                     cur_start_index = file.first_index;
@@ -221,6 +224,10 @@ impl Worker {
                                 file.last_index,
                             );
                             objects.push((rlog_key, Bytes::from(rlog_data.clone())));
+                            let mut rlog_file = RaftLogFile::new();
+                            rlog_file.first_index = cur_start_index;
+                            rlog_file.last_index = file.last_index;
+                            ground_rlog_files.push(rlog_file);
                             rlog_data.clear();
                             cur_start_index = u64::MAX;
                         }
@@ -234,7 +241,12 @@ impl Worker {
                 let rlog_key =
                     raft_log_file_key(store_id, peer_id, cur_start_index, last_end_index);
                 objects.push((rlog_key, Bytes::from(rlog_data)));
+                let mut rlog_file = RaftLogFile::new();
+                rlog_file.first_index = cur_start_index;
+                rlog_file.last_index = last_end_index;
+                ground_rlog_files.push(rlog_file);
             }
+            peer.set_files(ground_rlog_files.into());
         }
         Ok(objects)
     }
@@ -466,7 +478,13 @@ mod tests {
     use rfenginepb::ChangeSet;
     use tikv_util::defer;
 
-    use crate::{manifest::Manifest, raft_log_file_name, Worker};
+    use crate::{
+        log_batch::{RaftLogOp, RaftLogs},
+        manifest::{persist_change_set, Manifest},
+        raft_log_file_name,
+        write_batch::PeerBatch,
+        RfEngine, WalWriter, Worker,
+    };
 
     fn generate_random_str() -> Vec<u8> {
         let mut rng = rand::thread_rng();
@@ -548,8 +566,8 @@ mod tests {
             peer_rlog_files.insert(peer_id, files);
             cs.mut_peers().push(meta_pb);
         }
-        let objects = worker.backup_raft_log_files(&cs, 1024).unwrap();
-        for (key, object) in objects {
+        let objects = worker.backup_raft_log_files(&mut cs, 1024).unwrap();
+        for (key, object) in &objects {
             let (store_id, peer_id, first_index, last_index) = parse_rlog_backup_key(key.clone());
             println!(
                 "rlog backup key {}, store id {}, peer id {}, first index {}, last index {}",
@@ -566,6 +584,126 @@ mod tests {
             }
             assert_eq!(tmp_data.len(), object.len(), "peer id {}", peer_id);
             assert_eq!(tmp_data, object.to_vec(), "peer id {}", peer_id);
+            // validate the grouped raft log files
+            let peer = cs
+                .get_peers()
+                .iter()
+                .find(|p| p.peer_id == peer_id)
+                .unwrap();
+            peer.get_files()
+                .iter()
+                .find(|f| f.first_index == first_index && f.last_index == last_index)
+                .unwrap();
+        }
+        let mut file_cnt = 0;
+        cs.get_peers()
+            .iter()
+            .for_each(|p| file_cnt += p.files.len());
+        assert_eq!(file_cnt, objects.len());
+    }
+
+    fn generate_rlog_files(
+        worker: &mut Worker,
+        raft_logs: &mut RaftLogs,
+        peer_id: u64,
+        region_id: u64,
+        first_index: u64,
+        last_index: u64,
+    ) -> rfenginepb::RaftLogFile {
+        let mut peer_batch = PeerBatch::new(peer_id, region_id);
+        for index in first_index..=last_index {
+            let op = RaftLogOp {
+                index,
+                term: index as u32,
+                e_type: 1,
+                context: 2,
+                data: generate_random_str().into(),
+            };
+            peer_batch.append_raft_log(op.clone());
+            raft_logs.append(op);
+        }
+        worker.write_raft_log_file(peer_batch).unwrap()
+    }
+
+    #[test]
+    fn test_backup_and_load_raft_log_files() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let engine_id = 1999;
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
+        let mut worker = Worker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+        );
+        let mut cs = ChangeSet::new();
+        let mut peer_data_map = HashMap::new();
+        for i in 100..103 {
+            // peers
+            let peer_id = i;
+            let region_id = peer_id * 2;
+            let mut meta_pb = rfenginepb::PeerMeta::new();
+            meta_pb.set_peer_id(peer_id);
+            meta_pb.set_region_id(region_id);
+            meta_pb.set_truncated_index(0);
+            let mut peer_raft_log = RaftLogs::default();
+            for j in 0..100 {
+                let first_index = j * 100 + 1;
+                let last_index = (j + 1) * 100;
+                let raft_log_file = generate_rlog_files(
+                    &mut worker,
+                    &mut peer_raft_log,
+                    peer_id,
+                    region_id,
+                    first_index,
+                    last_index,
+                );
+                meta_pb.mut_files().push(raft_log_file);
+            }
+            cs.mut_peers().push(meta_pb);
+            cs.epoch_id += 1;
+            peer_data_map.insert(peer_id, peer_raft_log);
+        }
+        // 1. backup
+        let objects = worker.backup_raft_log_files(&mut cs, 1024).unwrap();
+
+        // 2. restore to new dir
+        let tmp_dir2 = tempfile::tempdir().unwrap();
+        let tmp_path2 = tmp_dir2.path();
+        defer!(fs::remove_dir_all(tmp_path2).unwrap());
+        // restore raft log files
+        for (key, object) in objects {
+            let (_, peer_id, first_index, last_index) = parse_rlog_backup_key(key.clone());
+            let file_name = raft_log_file_name(tmp_path2, peer_id, first_index, last_index);
+            fs::write(file_name, object).unwrap();
+        }
+        // restore manifest file
+        let manifest = Manifest::open(tmp_path2, AtomicU64::new(engine_id).into()).unwrap();
+        persist_change_set(&manifest.file, 0, &cs).unwrap();
+
+        // 3. open RfEngine with restored dir.
+        let wal_size = 4 * 1024 * 1024;
+        // Hack wal file to let RfEngine::open pass.
+        let mut wal_writer = WalWriter::new(
+            tmp_path2,
+            wal_size,
+            1024,
+            AtomicU32::new(cs.epoch_id + 1).into(),
+        );
+        wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
+        // checksum inner should succeeds.
+        let engine = RfEngine::open(tmp_path2, wal_size, 1024).unwrap();
+        // 4. Check peer data, restored data should be same with previous one.
+        for peer_id in 100..103 {
+            let cache_peer_data = peer_data_map.get(&peer_id).unwrap();
+            for index in 1..=1000 {
+                let entry1 = cache_peer_data.get(index);
+                let entry2 = engine.get_raft_entry(peer_id, index);
+                assert_eq!(entry1, entry2);
+            }
         }
     }
 }

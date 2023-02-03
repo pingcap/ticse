@@ -81,31 +81,39 @@ impl RfEngineCore {
     ) -> Result<()> {
         let rlog_filename = raft_log_file_name(&self.dir, peer_id, first, last);
         let bin = fs::read(&rlog_filename)?;
-        let header = RlogHeader::decode(bin.as_slice())?;
-        let mut data = &bin[RlogHeader::len()..];
-        let mut end_offs = vec![];
-        for _ in 0..header.count {
-            end_offs.push(data.get_u32_le());
-        }
-        let peer_data_ref = self.get_or_init_peer_data(peer_id, region_id);
-        let mut peer_data = peer_data_ref.write().unwrap();
-        for i in 0..header.count as usize {
-            if first + i as u64 <= peer_data.truncated_idx {
-                continue;
+        // See format in Worker::write_raft_log_file
+        let mut data = &bin[..];
+        while !data.is_empty() {
+            let header = RlogHeader::decode(data)?;
+            data = &data[RlogHeader::len()..];
+            let mut end_offs = vec![];
+            for _ in 0..header.count {
+                end_offs.push(data.get_u32_le());
             }
-            let start_off = if i == 0 {
-                0usize
-            } else {
-                end_offs[i - 1] as usize
-            };
-            let end_off = end_offs[i] as usize;
-            let log_data = &data[start_off..end_off - 4];
-            let checksum = LittleEndian::read_u32(&data[end_off - 4..]);
-            if checksum != crc32c::crc32c(log_data) {
-                return Err(Error::Corruption("checksum mismatch".to_owned()));
+            let peer_data_ref = self.get_or_init_peer_data(peer_id, region_id);
+            let mut peer_data = peer_data_ref.write().unwrap();
+            for i in 0..header.count as usize {
+                if first + i as u64 <= peer_data.truncated_idx {
+                    continue;
+                }
+                let start_off = if i == 0 {
+                    0usize
+                } else {
+                    end_offs[i - 1] as usize
+                };
+                let end_off = end_offs[i] as usize;
+                let log_data = &data[start_off..end_off - 4];
+                let checksum = LittleEndian::read_u32(&data[end_off - 4..]);
+                if checksum != crc32c::crc32c(log_data) {
+                    return Err(Error::Corruption("checksum mismatch".to_owned()));
+                }
+                let raft_log = RaftLogOp::decode(log_data);
+                peer_data.raft_logs.append(raft_log);
             }
-            let raft_log = RaftLogOp::decode(log_data);
-            peer_data.raft_logs.append(raft_log);
+            if header.count != 0 {
+                let last_off = end_offs[header.count as usize - 1] as usize;
+                data = &data[last_off..];
+            }
         }
         Ok(())
     }
