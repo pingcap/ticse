@@ -49,20 +49,20 @@ message Compaction {
 
 message Flush {
   L0Create l0Create = 1;
-  BlobCreate BlobCreate = 2;
-  Properties properties = 3;
-  uint64 version = 4;
+  Properties properties = 2;
+  uint64 version = 3;
+  BlobCreate BlobCreate = 4;
 }
 
 message Snapshot {
   bytes start = 1;
   bytes end = 2;
   Properties properties = 3;
-  repeated L0Create l0Creates = 4;
-  repeated BlobCreate BlobCreates = 5;
+  repeated L0Create l0Creates = 5;
   repeated TableCreate tableCreates = 6;
   uint64 baseVersion = 7;
   uint64 data_sequence = 8;
+  repeated BlobCreate BlobCreates = 9;
 }
 
 message L0Create {
@@ -73,6 +73,8 @@ message L0Create {
 
 message BlobCreate {
   uint64 ID = 1;
+  bytes smallest = 2;
+  bytes biggest = 3;
 }
 
 message TableCreate {
@@ -96,9 +98,9 @@ message Split {
 
 message IngestFiles {
   repeated L0Create l0Creates = 1;
-  repeated BlobCreate BlobCreates = 2;
-  repeated TableCreate tableCreates = 3;
-  Properties properties = 4;
+  repeated TableCreate tableCreates = 2;
+  Properties properties = 3;
+  repeated BlobCreate BlobCreates = 4;
 }
 
 message Properties {

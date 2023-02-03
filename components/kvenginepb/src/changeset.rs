@@ -1421,9 +1421,9 @@ impl ::protobuf::reflect::ProtobufValue for Compaction {
 pub struct Flush {
     // message fields
     pub l0_create: ::protobuf::SingularPtrField<L0Create>,
-    pub blob_create: ::protobuf::SingularPtrField<BlobCreate>,
     pub properties: ::protobuf::SingularPtrField<Properties>,
     pub version: u64,
+    pub blob_create: ::protobuf::SingularPtrField<BlobCreate>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1473,40 +1473,7 @@ impl Flush {
         self.l0_create.take().unwrap_or_else(|| L0Create::new())
     }
 
-    // .enginepb.BlobCreate BlobCreate = 2;
-
-
-    pub fn get_blob_create(&self) -> &BlobCreate {
-        self.blob_create.as_ref().unwrap_or_else(|| BlobCreate::default_instance())
-    }
-    pub fn clear_blob_create(&mut self) {
-        self.blob_create.clear();
-    }
-
-    pub fn has_blob_create(&self) -> bool {
-        self.blob_create.is_some()
-    }
-
-    // Param is passed by value, moved
-    pub fn set_blob_create(&mut self, v: BlobCreate) {
-        self.blob_create = ::protobuf::SingularPtrField::some(v);
-    }
-
-    // Mutable pointer to the field.
-    // If field is not initialized, it is initialized with default value first.
-    pub fn mut_blob_create(&mut self) -> &mut BlobCreate {
-        if self.blob_create.is_none() {
-            self.blob_create.set_default();
-        }
-        self.blob_create.as_mut().unwrap()
-    }
-
-    // Take field
-    pub fn take_blob_create(&mut self) -> BlobCreate {
-        self.blob_create.take().unwrap_or_else(|| BlobCreate::new())
-    }
-
-    // .enginepb.Properties properties = 3;
+    // .enginepb.Properties properties = 2;
 
 
     pub fn get_properties(&self) -> &Properties {
@@ -1539,7 +1506,7 @@ impl Flush {
         self.properties.take().unwrap_or_else(|| Properties::new())
     }
 
-    // uint64 version = 4;
+    // uint64 version = 3;
 
 
     pub fn get_version(&self) -> u64 {
@@ -1553,6 +1520,39 @@ impl Flush {
     pub fn set_version(&mut self, v: u64) {
         self.version = v;
     }
+
+    // .enginepb.BlobCreate BlobCreate = 4;
+
+
+    pub fn get_blob_create(&self) -> &BlobCreate {
+        self.blob_create.as_ref().unwrap_or_else(|| BlobCreate::default_instance())
+    }
+    pub fn clear_blob_create(&mut self) {
+        self.blob_create.clear();
+    }
+
+    pub fn has_blob_create(&self) -> bool {
+        self.blob_create.is_some()
+    }
+
+    // Param is passed by value, moved
+    pub fn set_blob_create(&mut self, v: BlobCreate) {
+        self.blob_create = ::protobuf::SingularPtrField::some(v);
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_blob_create(&mut self) -> &mut BlobCreate {
+        if self.blob_create.is_none() {
+            self.blob_create.set_default();
+        }
+        self.blob_create.as_mut().unwrap()
+    }
+
+    // Take field
+    pub fn take_blob_create(&mut self) -> BlobCreate {
+        self.blob_create.take().unwrap_or_else(|| BlobCreate::new())
+    }
 }
 
 impl ::protobuf::Message for Flush {
@@ -1562,12 +1562,12 @@ impl ::protobuf::Message for Flush {
                 return false;
             }
         };
-        for v in &self.blob_create {
+        for v in &self.properties {
             if !v.is_initialized() {
                 return false;
             }
         };
-        for v in &self.properties {
+        for v in &self.blob_create {
             if !v.is_initialized() {
                 return false;
             }
@@ -1583,17 +1583,17 @@ impl ::protobuf::Message for Flush {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.l0_create)?;
                 },
                 2 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.blob_create)?;
-                },
-                3 => {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.properties)?;
                 },
-                4 => {
+                3 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
                     self.version = tmp;
+                },
+                4 => {
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.blob_create)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -1611,16 +1611,16 @@ impl ::protobuf::Message for Flush {
             let len = v.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
-        if let Some(ref v) = self.blob_create.as_ref() {
-            let len = v.compute_size();
-            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
-        }
         if let Some(ref v) = self.properties.as_ref() {
             let len = v.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
         if self.version != 0 {
-            my_size += ::protobuf::rt::value_size(4, self.version, ::protobuf::wire_format::WireTypeVarint);
+            my_size += ::protobuf::rt::value_size(3, self.version, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if let Some(ref v) = self.blob_create.as_ref() {
+            let len = v.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -1633,18 +1633,18 @@ impl ::protobuf::Message for Flush {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
-        if let Some(ref v) = self.blob_create.as_ref() {
+        if let Some(ref v) = self.properties.as_ref() {
             os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
-        if let Some(ref v) = self.properties.as_ref() {
-            os.write_tag(3, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+        if self.version != 0 {
+            os.write_uint64(3, self.version)?;
+        }
+        if let Some(ref v) = self.blob_create.as_ref() {
+            os.write_tag(4, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
-        }
-        if self.version != 0 {
-            os.write_uint64(4, self.version)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -1693,11 +1693,6 @@ impl ::protobuf::Message for Flush {
                     |m: &Flush| { &m.l0_create },
                     |m: &mut Flush| { &mut m.l0_create },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<BlobCreate>>(
-                    "BlobCreate",
-                    |m: &Flush| { &m.blob_create },
-                    |m: &mut Flush| { &mut m.blob_create },
-                ));
                 fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<Properties>>(
                     "properties",
                     |m: &Flush| { &m.properties },
@@ -1707,6 +1702,11 @@ impl ::protobuf::Message for Flush {
                     "version",
                     |m: &Flush| { &m.version },
                     |m: &mut Flush| { &mut m.version },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<BlobCreate>>(
+                    "BlobCreate",
+                    |m: &Flush| { &m.blob_create },
+                    |m: &mut Flush| { &mut m.blob_create },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<Flush>(
                     "Flush",
@@ -1731,9 +1731,9 @@ impl ::protobuf::Message for Flush {
 impl ::protobuf::Clear for Flush {
     fn clear(&mut self) {
         self.l0_create.clear();
-        self.blob_create.clear();
         self.properties.clear();
         self.version = 0;
+        self.blob_create.clear();
         self.unknown_fields.clear();
     }
 }
@@ -1744,9 +1744,9 @@ impl ::protobuf::PbPrint for Flush {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.l0_create, "l0_create", buf);
-        ::protobuf::PbPrint::fmt(&self.blob_create, "blob_create", buf);
         ::protobuf::PbPrint::fmt(&self.properties, "properties", buf);
         ::protobuf::PbPrint::fmt(&self.version, "version", buf);
+        ::protobuf::PbPrint::fmt(&self.blob_create, "blob_create", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1758,9 +1758,9 @@ impl ::std::fmt::Debug for Flush {
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
         ::protobuf::PbPrint::fmt(&self.l0_create, "l0_create", &mut s);
-        ::protobuf::PbPrint::fmt(&self.blob_create, "blob_create", &mut s);
         ::protobuf::PbPrint::fmt(&self.properties, "properties", &mut s);
         ::protobuf::PbPrint::fmt(&self.version, "version", &mut s);
+        ::protobuf::PbPrint::fmt(&self.blob_create, "blob_create", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -1778,10 +1778,10 @@ pub struct Snapshot {
     pub end: ::std::vec::Vec<u8>,
     pub properties: ::protobuf::SingularPtrField<Properties>,
     pub l0_creates: ::protobuf::RepeatedField<L0Create>,
-    pub blob_creates: ::protobuf::RepeatedField<BlobCreate>,
     pub table_creates: ::protobuf::RepeatedField<TableCreate>,
     pub base_version: u64,
     pub data_sequence: u64,
+    pub blob_creates: ::protobuf::RepeatedField<BlobCreate>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1883,7 +1883,7 @@ impl Snapshot {
         self.properties.take().unwrap_or_else(|| Properties::new())
     }
 
-    // repeated .enginepb.L0Create l0Creates = 4;
+    // repeated .enginepb.L0Create l0Creates = 5;
 
 
     pub fn get_l0_creates(&self) -> &[L0Create] {
@@ -1906,31 +1906,6 @@ impl Snapshot {
     // Take field
     pub fn take_l0_creates(&mut self) -> ::protobuf::RepeatedField<L0Create> {
         ::std::mem::replace(&mut self.l0_creates, ::protobuf::RepeatedField::new())
-    }
-
-    // repeated .enginepb.BlobCreate BlobCreates = 5;
-
-
-    pub fn get_blob_creates(&self) -> &[BlobCreate] {
-        &self.blob_creates
-    }
-    pub fn clear_blob_creates(&mut self) {
-        self.blob_creates.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_blob_creates(&mut self, v: ::protobuf::RepeatedField<BlobCreate>) {
-        self.blob_creates = v;
-    }
-
-    // Mutable pointer to the field.
-    pub fn mut_blob_creates(&mut self) -> &mut ::protobuf::RepeatedField<BlobCreate> {
-        &mut self.blob_creates
-    }
-
-    // Take field
-    pub fn take_blob_creates(&mut self) -> ::protobuf::RepeatedField<BlobCreate> {
-        ::std::mem::replace(&mut self.blob_creates, ::protobuf::RepeatedField::new())
     }
 
     // repeated .enginepb.TableCreate tableCreates = 6;
@@ -1987,6 +1962,31 @@ impl Snapshot {
     pub fn set_data_sequence(&mut self, v: u64) {
         self.data_sequence = v;
     }
+
+    // repeated .enginepb.BlobCreate BlobCreates = 9;
+
+
+    pub fn get_blob_creates(&self) -> &[BlobCreate] {
+        &self.blob_creates
+    }
+    pub fn clear_blob_creates(&mut self) {
+        self.blob_creates.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_blob_creates(&mut self, v: ::protobuf::RepeatedField<BlobCreate>) {
+        self.blob_creates = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_blob_creates(&mut self) -> &mut ::protobuf::RepeatedField<BlobCreate> {
+        &mut self.blob_creates
+    }
+
+    // Take field
+    pub fn take_blob_creates(&mut self) -> ::protobuf::RepeatedField<BlobCreate> {
+        ::std::mem::replace(&mut self.blob_creates, ::protobuf::RepeatedField::new())
+    }
 }
 
 impl ::protobuf::Message for Snapshot {
@@ -2001,12 +2001,12 @@ impl ::protobuf::Message for Snapshot {
                 return false;
             }
         };
-        for v in &self.blob_creates {
+        for v in &self.table_creates {
             if !v.is_initialized() {
                 return false;
             }
         };
-        for v in &self.table_creates {
+        for v in &self.blob_creates {
             if !v.is_initialized() {
                 return false;
             }
@@ -2027,11 +2027,8 @@ impl ::protobuf::Message for Snapshot {
                 3 => {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.properties)?;
                 },
-                4 => {
-                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.l0_creates)?;
-                },
                 5 => {
-                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.blob_creates)?;
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.l0_creates)?;
                 },
                 6 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.table_creates)?;
@@ -2049,6 +2046,9 @@ impl ::protobuf::Message for Snapshot {
                     }
                     let tmp = is.read_uint64()?;
                     self.data_sequence = tmp;
+                },
+                9 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.blob_creates)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -2076,10 +2076,6 @@ impl ::protobuf::Message for Snapshot {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
-        for value in &self.blob_creates {
-            let len = value.compute_size();
-            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
-        };
         for value in &self.table_creates {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
@@ -2090,6 +2086,10 @@ impl ::protobuf::Message for Snapshot {
         if self.data_sequence != 0 {
             my_size += ::protobuf::rt::value_size(8, self.data_sequence, ::protobuf::wire_format::WireTypeVarint);
         }
+        for value in &self.blob_creates {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -2108,11 +2108,6 @@ impl ::protobuf::Message for Snapshot {
             v.write_to_with_cached_sizes(os)?;
         }
         for v in &self.l0_creates {
-            os.write_tag(4, ::protobuf::wire_format::WireTypeLengthDelimited)?;
-            os.write_raw_varint32(v.get_cached_size())?;
-            v.write_to_with_cached_sizes(os)?;
-        };
-        for v in &self.blob_creates {
             os.write_tag(5, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
@@ -2128,6 +2123,11 @@ impl ::protobuf::Message for Snapshot {
         if self.data_sequence != 0 {
             os.write_uint64(8, self.data_sequence)?;
         }
+        for v in &self.blob_creates {
+            os.write_tag(9, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -2190,11 +2190,6 @@ impl ::protobuf::Message for Snapshot {
                     |m: &Snapshot| { &m.l0_creates },
                     |m: &mut Snapshot| { &mut m.l0_creates },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<BlobCreate>>(
-                    "BlobCreates",
-                    |m: &Snapshot| { &m.blob_creates },
-                    |m: &mut Snapshot| { &mut m.blob_creates },
-                ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TableCreate>>(
                     "tableCreates",
                     |m: &Snapshot| { &m.table_creates },
@@ -2209,6 +2204,11 @@ impl ::protobuf::Message for Snapshot {
                     "data_sequence",
                     |m: &Snapshot| { &m.data_sequence },
                     |m: &mut Snapshot| { &mut m.data_sequence },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<BlobCreate>>(
+                    "BlobCreates",
+                    |m: &Snapshot| { &m.blob_creates },
+                    |m: &mut Snapshot| { &mut m.blob_creates },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<Snapshot>(
                     "Snapshot",
@@ -2236,10 +2236,10 @@ impl ::protobuf::Clear for Snapshot {
         self.end.clear();
         self.properties.clear();
         self.l0_creates.clear();
-        self.blob_creates.clear();
         self.table_creates.clear();
         self.base_version = 0;
         self.data_sequence = 0;
+        self.blob_creates.clear();
         self.unknown_fields.clear();
     }
 }
@@ -2253,10 +2253,10 @@ impl ::protobuf::PbPrint for Snapshot {
         ::protobuf::PbPrint::fmt(&self.end, "end", buf);
         ::protobuf::PbPrint::fmt(&self.properties, "properties", buf);
         ::protobuf::PbPrint::fmt(&self.l0_creates, "l0_creates", buf);
-        ::protobuf::PbPrint::fmt(&self.blob_creates, "blob_creates", buf);
         ::protobuf::PbPrint::fmt(&self.table_creates, "table_creates", buf);
         ::protobuf::PbPrint::fmt(&self.base_version, "base_version", buf);
         ::protobuf::PbPrint::fmt(&self.data_sequence, "data_sequence", buf);
+        ::protobuf::PbPrint::fmt(&self.blob_creates, "blob_creates", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -2271,10 +2271,10 @@ impl ::std::fmt::Debug for Snapshot {
         ::protobuf::PbPrint::fmt(&self.end, "end", &mut s);
         ::protobuf::PbPrint::fmt(&self.properties, "properties", &mut s);
         ::protobuf::PbPrint::fmt(&self.l0_creates, "l0_creates", &mut s);
-        ::protobuf::PbPrint::fmt(&self.blob_creates, "blob_creates", &mut s);
         ::protobuf::PbPrint::fmt(&self.table_creates, "table_creates", &mut s);
         ::protobuf::PbPrint::fmt(&self.base_version, "base_version", &mut s);
         ::protobuf::PbPrint::fmt(&self.data_sequence, "data_sequence", &mut s);
+        ::protobuf::PbPrint::fmt(&self.blob_creates, "blob_creates", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -2554,6 +2554,8 @@ impl ::protobuf::reflect::ProtobufValue for L0Create {
 pub struct BlobCreate {
     // message fields
     pub id: u64,
+    pub smallest: ::std::vec::Vec<u8>,
+    pub biggest: ::std::vec::Vec<u8>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -2584,6 +2586,58 @@ impl BlobCreate {
     pub fn set_id(&mut self, v: u64) {
         self.id = v;
     }
+
+    // bytes smallest = 2;
+
+
+    pub fn get_smallest(&self) -> &[u8] {
+        &self.smallest
+    }
+    pub fn clear_smallest(&mut self) {
+        self.smallest.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_smallest(&mut self, v: ::std::vec::Vec<u8>) {
+        self.smallest = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_smallest(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.smallest
+    }
+
+    // Take field
+    pub fn take_smallest(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.smallest, ::std::vec::Vec::new())
+    }
+
+    // bytes biggest = 3;
+
+
+    pub fn get_biggest(&self) -> &[u8] {
+        &self.biggest
+    }
+    pub fn clear_biggest(&mut self) {
+        self.biggest.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_biggest(&mut self, v: ::std::vec::Vec<u8>) {
+        self.biggest = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_biggest(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.biggest
+    }
+
+    // Take field
+    pub fn take_biggest(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.biggest, ::std::vec::Vec::new())
+    }
 }
 
 impl ::protobuf::Message for BlobCreate {
@@ -2602,6 +2656,12 @@ impl ::protobuf::Message for BlobCreate {
                     let tmp = is.read_uint64()?;
                     self.id = tmp;
                 },
+                2 => {
+                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.smallest)?;
+                },
+                3 => {
+                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.biggest)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -2617,6 +2677,12 @@ impl ::protobuf::Message for BlobCreate {
         if self.id != 0 {
             my_size += ::protobuf::rt::value_size(1, self.id, ::protobuf::wire_format::WireTypeVarint);
         }
+        if !self.smallest.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(2, &self.smallest);
+        }
+        if !self.biggest.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(3, &self.biggest);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -2625,6 +2691,12 @@ impl ::protobuf::Message for BlobCreate {
     fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
         if self.id != 0 {
             os.write_uint64(1, self.id)?;
+        }
+        if !self.smallest.is_empty() {
+            os.write_bytes(2, &self.smallest)?;
+        }
+        if !self.biggest.is_empty() {
+            os.write_bytes(3, &self.biggest)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -2673,6 +2745,16 @@ impl ::protobuf::Message for BlobCreate {
                     |m: &BlobCreate| { &m.id },
                     |m: &mut BlobCreate| { &mut m.id },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "smallest",
+                    |m: &BlobCreate| { &m.smallest },
+                    |m: &mut BlobCreate| { &mut m.smallest },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "biggest",
+                    |m: &BlobCreate| { &m.biggest },
+                    |m: &mut BlobCreate| { &mut m.biggest },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<BlobCreate>(
                     "BlobCreate",
                     fields,
@@ -2696,6 +2778,8 @@ impl ::protobuf::Message for BlobCreate {
 impl ::protobuf::Clear for BlobCreate {
     fn clear(&mut self) {
         self.id = 0;
+        self.smallest.clear();
+        self.biggest.clear();
         self.unknown_fields.clear();
     }
 }
@@ -2706,6 +2790,8 @@ impl ::protobuf::PbPrint for BlobCreate {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.id, "id", buf);
+        ::protobuf::PbPrint::fmt(&self.smallest, "smallest", buf);
+        ::protobuf::PbPrint::fmt(&self.biggest, "biggest", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -2717,6 +2803,8 @@ impl ::std::fmt::Debug for BlobCreate {
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
         ::protobuf::PbPrint::fmt(&self.id, "id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.smallest, "smallest", &mut s);
+        ::protobuf::PbPrint::fmt(&self.biggest, "biggest", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3555,9 +3643,9 @@ impl ::protobuf::reflect::ProtobufValue for Split {
 pub struct IngestFiles {
     // message fields
     pub l0_creates: ::protobuf::RepeatedField<L0Create>,
-    pub blob_creates: ::protobuf::RepeatedField<BlobCreate>,
     pub table_creates: ::protobuf::RepeatedField<TableCreate>,
     pub properties: ::protobuf::SingularPtrField<Properties>,
+    pub blob_creates: ::protobuf::RepeatedField<BlobCreate>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -3599,32 +3687,7 @@ impl IngestFiles {
         ::std::mem::replace(&mut self.l0_creates, ::protobuf::RepeatedField::new())
     }
 
-    // repeated .enginepb.BlobCreate BlobCreates = 2;
-
-
-    pub fn get_blob_creates(&self) -> &[BlobCreate] {
-        &self.blob_creates
-    }
-    pub fn clear_blob_creates(&mut self) {
-        self.blob_creates.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_blob_creates(&mut self, v: ::protobuf::RepeatedField<BlobCreate>) {
-        self.blob_creates = v;
-    }
-
-    // Mutable pointer to the field.
-    pub fn mut_blob_creates(&mut self) -> &mut ::protobuf::RepeatedField<BlobCreate> {
-        &mut self.blob_creates
-    }
-
-    // Take field
-    pub fn take_blob_creates(&mut self) -> ::protobuf::RepeatedField<BlobCreate> {
-        ::std::mem::replace(&mut self.blob_creates, ::protobuf::RepeatedField::new())
-    }
-
-    // repeated .enginepb.TableCreate tableCreates = 3;
+    // repeated .enginepb.TableCreate tableCreates = 2;
 
 
     pub fn get_table_creates(&self) -> &[TableCreate] {
@@ -3649,7 +3712,7 @@ impl IngestFiles {
         ::std::mem::replace(&mut self.table_creates, ::protobuf::RepeatedField::new())
     }
 
-    // .enginepb.Properties properties = 4;
+    // .enginepb.Properties properties = 3;
 
 
     pub fn get_properties(&self) -> &Properties {
@@ -3681,16 +3744,36 @@ impl IngestFiles {
     pub fn take_properties(&mut self) -> Properties {
         self.properties.take().unwrap_or_else(|| Properties::new())
     }
+
+    // repeated .enginepb.BlobCreate BlobCreates = 4;
+
+
+    pub fn get_blob_creates(&self) -> &[BlobCreate] {
+        &self.blob_creates
+    }
+    pub fn clear_blob_creates(&mut self) {
+        self.blob_creates.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_blob_creates(&mut self, v: ::protobuf::RepeatedField<BlobCreate>) {
+        self.blob_creates = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_blob_creates(&mut self) -> &mut ::protobuf::RepeatedField<BlobCreate> {
+        &mut self.blob_creates
+    }
+
+    // Take field
+    pub fn take_blob_creates(&mut self) -> ::protobuf::RepeatedField<BlobCreate> {
+        ::std::mem::replace(&mut self.blob_creates, ::protobuf::RepeatedField::new())
+    }
 }
 
 impl ::protobuf::Message for IngestFiles {
     fn is_initialized(&self) -> bool {
         for v in &self.l0_creates {
-            if !v.is_initialized() {
-                return false;
-            }
-        };
-        for v in &self.blob_creates {
             if !v.is_initialized() {
                 return false;
             }
@@ -3701,6 +3784,11 @@ impl ::protobuf::Message for IngestFiles {
             }
         };
         for v in &self.properties {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        for v in &self.blob_creates {
             if !v.is_initialized() {
                 return false;
             }
@@ -3716,13 +3804,13 @@ impl ::protobuf::Message for IngestFiles {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.l0_creates)?;
                 },
                 2 => {
-                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.blob_creates)?;
-                },
-                3 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.table_creates)?;
                 },
-                4 => {
+                3 => {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.properties)?;
+                },
+                4 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.blob_creates)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -3740,10 +3828,6 @@ impl ::protobuf::Message for IngestFiles {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
-        for value in &self.blob_creates {
-            let len = value.compute_size();
-            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
-        };
         for value in &self.table_creates {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
@@ -3752,6 +3836,10 @@ impl ::protobuf::Message for IngestFiles {
             let len = v.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
+        for value in &self.blob_creates {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -3763,21 +3851,21 @@ impl ::protobuf::Message for IngestFiles {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
-        for v in &self.blob_creates {
+        for v in &self.table_creates {
             os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
-        for v in &self.table_creates {
+        if let Some(ref v) = self.properties.as_ref() {
             os.write_tag(3, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
-        };
-        if let Some(ref v) = self.properties.as_ref() {
+        }
+        for v in &self.blob_creates {
             os.write_tag(4, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
-        }
+        };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -3825,11 +3913,6 @@ impl ::protobuf::Message for IngestFiles {
                     |m: &IngestFiles| { &m.l0_creates },
                     |m: &mut IngestFiles| { &mut m.l0_creates },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<BlobCreate>>(
-                    "BlobCreates",
-                    |m: &IngestFiles| { &m.blob_creates },
-                    |m: &mut IngestFiles| { &mut m.blob_creates },
-                ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TableCreate>>(
                     "tableCreates",
                     |m: &IngestFiles| { &m.table_creates },
@@ -3839,6 +3922,11 @@ impl ::protobuf::Message for IngestFiles {
                     "properties",
                     |m: &IngestFiles| { &m.properties },
                     |m: &mut IngestFiles| { &mut m.properties },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<BlobCreate>>(
+                    "BlobCreates",
+                    |m: &IngestFiles| { &m.blob_creates },
+                    |m: &mut IngestFiles| { &mut m.blob_creates },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<IngestFiles>(
                     "IngestFiles",
@@ -3863,9 +3951,9 @@ impl ::protobuf::Message for IngestFiles {
 impl ::protobuf::Clear for IngestFiles {
     fn clear(&mut self) {
         self.l0_creates.clear();
-        self.blob_creates.clear();
         self.table_creates.clear();
         self.properties.clear();
+        self.blob_creates.clear();
         self.unknown_fields.clear();
     }
 }
@@ -3876,9 +3964,9 @@ impl ::protobuf::PbPrint for IngestFiles {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.l0_creates, "l0_creates", buf);
-        ::protobuf::PbPrint::fmt(&self.blob_creates, "blob_creates", buf);
         ::protobuf::PbPrint::fmt(&self.table_creates, "table_creates", buf);
         ::protobuf::PbPrint::fmt(&self.properties, "properties", buf);
+        ::protobuf::PbPrint::fmt(&self.blob_creates, "blob_creates", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -3890,9 +3978,9 @@ impl ::std::fmt::Debug for IngestFiles {
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
         ::protobuf::PbPrint::fmt(&self.l0_creates, "l0_creates", &mut s);
-        ::protobuf::PbPrint::fmt(&self.blob_creates, "blob_creates", &mut s);
         ::protobuf::PbPrint::fmt(&self.table_creates, "table_creates", &mut s);
         ::protobuf::PbPrint::fmt(&self.properties, "properties", &mut s);
+        ::protobuf::PbPrint::fmt(&self.blob_creates, "blob_creates", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -4430,35 +4518,36 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     etes\x18\x04\x20\x03(\x04B\0\x12\x17\n\rbottomDeletes\x18\x05\x20\x03(\
     \x04B\0\x12\x14\n\nconflicted\x18\x06\x20\x01(\x08B\0:\0\"\x9c\x01\n\x05\
     Flush\x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.enginepb.L0CreateB\0\
-    \x12*\n\nBlobCreate\x18\x02\x20\x01(\x0b2\x14.enginepb.BlobCreateB\0\x12\
-    *\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\x11\
-    \n\x07version\x18\x04\x20\x01(\x04B\0:\0\"\x8d\x02\n\x08Snapshot\x12\x0f\
+    \x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\
+    \x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12*\n\nBlobCreate\x18\x04\x20\
+    \x01(\x0b2\x14.enginepb.BlobCreateB\0:\0\"\x8d\x02\n\x08Snapshot\x12\x0f\
     \n\x05start\x18\x01\x20\x01(\x0cB\0\x12\r\n\x03end\x18\x02\x20\x01(\x0cB\
     \0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\
-    \x12'\n\tl0Creates\x18\x04\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12+\n\
-    \x0bBlobCreates\x18\x05\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\x12-\n\
+    \x12'\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\
     \x0ctableCreates\x18\x06\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\
     \x15\n\x0bbaseVersion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_sequence\
-    \x18\x08\x20\x01(\x04B\0:\0\"A\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\
+    \x18\x08\x20\x01(\x04B\0\x12+\n\x0bBlobCreates\x18\t\x20\x03(\x0b2\x14.e\
+    nginepb.BlobCreateB\0:\0\"A\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\
     \x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07\
-    biggest\x18\x03\x20\x01(\x0cB\0:\0\"\x1c\n\nBlobCreate\x12\x0c\n\x02ID\
-    \x18\x01\x20\x01(\x04B\0:\0\"c\n\x0bTableCreate\x12\x0c\n\x02ID\x18\x01\
-    \x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02C\
-    F\x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\x20\x01(\x0cB\0\
-    \x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0:\0\"<\n\x0bTableDelete\x12\
-    \x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\
-    \rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"D\n\x05Split\x12)\n\tn\
-    ewShards\x18\x01\x20\x03(\x0b2\x14.enginepb.PropertiesB\0\x12\x0e\n\x04K\
-    eys\x18\x03\x20\x03(\x0cB\0:\0\"\xc0\x01\n\x0bIngestFiles\x12'\n\tl0Crea\
-    tes\x18\x01\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12+\n\x0bBlobCreates\
-    \x18\x02\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\x12-\n\x0ctableCreates\
-    \x18\x03\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12*\n\nproperties\
-    \x18\x04\x20\x01(\x0b2\x14.enginepb.PropertiesB\0:\0\"C\n\nProperties\
-    \x12\x11\n\x07shardID\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04keys\x18\x02\
-    \x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"m\n\x0bTa\
-    bleChange\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\x15.enginepb.Tabl\
-    eDeleteB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.Tab\
-    leCreateB\0:\0B\0b\x06proto3\
+    biggest\x18\x03\x20\x01(\x0cB\0:\0\"C\n\nBlobCreate\x12\x0c\n\x02ID\x18\
+    \x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\
+    \x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"c\n\x0bTableCreate\x12\x0c\
+    \n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\
+    \0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\
+    \x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0:\0\"<\n\
+    \x0bTableDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05lev\
+    el\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"D\n\
+    \x05Split\x12)\n\tnewShards\x18\x01\x20\x03(\x0b2\x14.enginepb.Propertie\
+    sB\0\x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\0\"\xc0\x01\n\x0bIngestF\
+    iles\x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\
+    \x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\
+    \0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\
+    \x12+\n\x0bBlobCreates\x18\x04\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0:\
+    \0\"C\n\nProperties\x12\x11\n\x07shardID\x18\x01\x20\x01(\x04B\0\x12\x0e\
+    \n\x04keys\x18\x02\x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\
+    \x0cB\0:\0\"m\n\x0bTableChange\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\
+    \x0b2\x15.enginepb.TableDeleteB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03\
+    (\x0b2\x15.enginepb.TableCreateB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
