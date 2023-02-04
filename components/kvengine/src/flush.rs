@@ -92,7 +92,7 @@ macro_rules! process_persisted_tables {
                 Ok(persisted) => match persisted {
                     Persisted::L0 { table } => {
                         $l0(table);
-                    },
+                    }
                     Persisted::Blob { table } => match table {
                         Some(table) => $blob(table),
                         None => {}
@@ -146,10 +146,12 @@ impl Engine {
         let (tx, rx) = tikv_util::mpsc::bounded(2);
         self.persist_tables(l0_builder, blob_builder, tx, task.id_ver);
         let mut errs = vec![];
-        process_persisted_tables!(rx, errs,
-                | l0_create: pb::L0Create | flush.set_l0_create(l0_create),
-                | blob_create: pb::BlobCreate | flush.set_blob_create(blob_create)
-            );
+        process_persisted_tables!(
+            rx,
+            errs,
+            |l0_create: pb::L0Create| flush.set_l0_create(l0_create),
+            |blob_create: pb::BlobCreate| flush.set_blob_create(blob_create)
+        );
         assert!(errs.is_empty());
         Ok(cs)
     }
@@ -193,9 +195,11 @@ impl Engine {
         }
         let mut errs = vec![];
         for _ in 0..num_mem_tables {
-            process_persisted_tables!(rx, errs,
-                | l0_create: pb::L0Create| initial_flush.mut_l0_creates().push(l0_create),
-                | blob_create: pb::BlobCreate | initial_flush.mut_blob_creates().push(blob_create)
+            process_persisted_tables!(
+                rx,
+                errs,
+                |l0_create: pb::L0Create| initial_flush.mut_l0_creates().push(l0_create),
+                |blob_create: pb::BlobCreate| initial_flush.mut_blob_creates().push(blob_create)
             );
         }
         if errs.is_empty() {
