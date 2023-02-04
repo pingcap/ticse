@@ -85,6 +85,28 @@ impl InitialFlush {
     }
 }
 
+macro_rules! process_persisted_tables {
+    ($r:ident, $e:ident, $l0:expr, $blob:expr ) => {
+        for _ in 0..2 {
+            match $r.recv().unwrap() {
+                Ok(persisted) => match persisted {
+                    Persisted::L0 { table } => {
+                        $l0(table);
+                    },
+                    Persisted::Blob { table } => match table {
+                        Some(table) => $blob(table),
+                        None => {}
+                    },
+                },
+                Err(err) => {
+                    $e.push(err);
+                    break;
+                }
+            }
+        }
+    };
+}
+
 impl Engine {
     pub(crate) fn run_flush_worker(&self, rx: mpsc::Receiver<FlushMsg>) {
         let mut worker = FlushWorker {
@@ -123,24 +145,12 @@ impl Engine {
         }
         let (tx, rx) = tikv_util::mpsc::bounded(2);
         self.persist_tables(l0_builder, blob_builder, tx, task.id_ver);
-        for _ in 0..2 {
-            match rx.recv() {
-                Ok(persisted) => match persisted.unwrap() {
-                    Persisted::L0 { table } => {
-                        flush.set_l0_create(table);
-                    }
-                    Persisted::Blob { table } => match table {
-                        Some(table) => {
-                            flush.set_blob_create(table);
-                        }
-                        None => {}
-                    },
-                },
-                Err(err) => {
-                    panic!("{}", err);
-                }
-            }
-        }
+        let mut errs = vec![];
+        process_persisted_tables!(rx, errs,
+                | l0_create: pb::L0Create | flush.set_l0_create(l0_create),
+                | blob_create: pb::BlobCreate | flush.set_blob_create(blob_create)
+            );
+        assert!(errs.is_empty());
         Ok(cs)
     }
 
@@ -183,25 +193,10 @@ impl Engine {
         }
         let mut errs = vec![];
         for _ in 0..num_mem_tables {
-            for _ in 0..2 {
-                match rx.recv().unwrap() {
-                    Ok(persisted) => match persisted {
-                        Persisted::L0 { table } => {
-                            initial_flush.mut_l0_creates().push(table);
-                        }
-                        Persisted::Blob { table } => match table {
-                            Some(table) => {
-                                initial_flush.mut_blob_creates().push(table);
-                            }
-                            None => {}
-                        },
-                    },
-                    Err(err) => {
-                        errs.push(err);
-                        break;
-                    }
-                }
-            }
+            process_persisted_tables!(rx, errs,
+                | l0_create: pb::L0Create| initial_flush.mut_l0_creates().push(l0_create),
+                | blob_create: pb::BlobCreate | initial_flush.mut_blob_creates().push(blob_create)
+            );
         }
         if errs.is_empty() {
             return Ok(cs);
