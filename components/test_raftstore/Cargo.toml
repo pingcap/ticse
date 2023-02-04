@@ -59,6 +59,6 @@ tempfile = "3.0"
 test_util = { path = "../test_util", default-features = false }
 tikv = { path = "../../", default-features = false }
 tikv_util = { path = "../tikv_util", default-features = false }
-tokio = { version = "1.5", features = ["rt-multi-thread"] }
+tokio = { version = "1.24", features = ["rt-multi-thread"] }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
 txn_types = { path = "../txn_types", default-features = false }
