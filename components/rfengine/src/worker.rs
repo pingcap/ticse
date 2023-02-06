@@ -2,13 +2,14 @@
 
 use std::{
     cmp::min,
+    collections::{HashMap, VecDeque},
     fs,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     thread,
 };
@@ -16,7 +17,7 @@ use std::{
 use bytes::{Buf, BufMut, Bytes};
 use engine_traits::ObjectStorage;
 use file_system::{DirectWriter, IORateLimitMode, IOType};
-use rfenginepb::{RaftLogFile, StoreBackupMeta, WalChunk};
+use rfenginepb::{RaftLogFile, StoreBackupMeta, WalChunk, ChangeSet};
 use slog_global::*;
 use tikv_util::{mpsc::Receiver, time::Instant};
 
@@ -32,6 +33,7 @@ pub(crate) struct Worker {
     task_rx: Receiver<Task>,
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
+    backed_up_rlog_files: RwLock<HashMap<u64, Vec<RaftLogFile>>>,
 }
 
 impl Worker {
@@ -55,6 +57,7 @@ impl Worker {
             task_rx,
             buf: vec![],
             compacted_epoch,
+            backed_up_rlog_files: RwLock::default(),
         }
     }
 
@@ -191,13 +194,67 @@ impl Worker {
         });
     }
 
-    fn backup_raft_log_files(
+    fn adjust_backed_up_rlog_files(
+        &mut self,
+        peer_id: u64,
+        min_index: u64,
+        new_files: &[RaftLogFile],
+    ) {
+        let mut backed_up_files = self.backed_up_rlog_files.write().unwrap();
+        if let Some(fs) = backed_up_files.get_mut(&peer_id) {
+            fs.append(&mut new_files.to_owned());
+            fs.dedup_by(|l, r| l.first_index == r.first_index && l.last_index == r.last_index);
+            fs.sort_by(|l, r| l.first_index.cmp(&r.first_index));
+            fs.retain(|f| f.last_index >= min_index);
+        } else {
+            backed_up_files.insert(peer_id, new_files.to_owned());
+        }
+    }
+
+    fn maybe_reload_backed_up_rlog_files(&mut self) {
+        if !self.backed_up_rlog_files.read().unwrap().is_empty() {
+            return;
+        }
+    }
+
+    // Return the backed up files which have intersection with peer_rlog_files
+    // and the remain peer_rlog_files which are not covered
+    fn find_backed_up_rlog_files(
         &self,
+        peer_id: u64,
+        peer_rlog_files: &[RaftLogFile],
+    ) -> (Vec<RaftLogFile>, VecDeque<RaftLogFile>) {
+        let mut intersection_files = vec![];
+        let mut remain_files: VecDeque<RaftLogFile> = peer_rlog_files.iter().cloned().collect();
+        // backed_up_files is sorted.
+        if let Some(backed_up_files) = self.backed_up_rlog_files.write().unwrap().get(&peer_id) {
+            while !remain_files.is_empty() {
+                let front = remain_files.front().unwrap();
+                if let Some(f) = backed_up_files.iter().find(|f| {
+                    f.first_index <= front.first_index && f.last_index >= front.last_index
+                }) {
+                    remain_files.pop_front();
+                    // intersection_files is sorted, so only need judge the last one.
+                    if intersection_files.is_empty() || intersection_files.last().unwrap() != f {
+                        intersection_files.push(f.clone());
+                    }
+                } else {
+                    // break at the first uncovered file.
+                    break;
+                }
+            }
+        }
+        (intersection_files, remain_files)
+    }
+
+    fn backup_raft_log_files(
+        &mut self,
         manifest: &mut rfenginepb::ChangeSet,
         min_file_size: usize,
     ) -> Result<Vec<(String, Bytes)>> {
         let store_id = self.manifest.get_engine_id();
         let mut objects = vec![];
+        self.maybe_reload_backed_up_rlog_files();
         for peer in manifest.mut_peers().iter_mut() {
             let peer_id = peer.get_peer_id();
             let mut peer_rlog_files = peer.get_files().to_vec();
@@ -205,7 +262,10 @@ impl Worker {
             let mut cur_start_index = u64::MAX; // invalid index
             let mut last_end_index = 0;
             let mut rlog_data = vec![];
-            let mut group_rlog_files = vec![];
+            let min_index = peer_rlog_files.last().map_or(u64::MAX, |f| f.first_index);
+            let (mut group_rlog_files, peer_rlog_files) =
+                self.find_backed_up_rlog_files(peer_id, &peer_rlog_files);
+            let mut new_group_files = vec![];
             for file in peer_rlog_files {
                 if cur_start_index == u64::MAX {
                     cur_start_index = file.first_index;
@@ -222,7 +282,7 @@ impl Worker {
                     let mut rlog_file = RaftLogFile::new();
                     rlog_file.first_index = cur_start_index;
                     rlog_file.last_index = file.last_index;
-                    group_rlog_files.push(rlog_file);
+                    new_group_files.push(rlog_file);
                     rlog_data.clear();
                     cur_start_index = u64::MAX;
                 }
@@ -234,8 +294,10 @@ impl Worker {
                 let mut rlog_file = RaftLogFile::new();
                 rlog_file.first_index = cur_start_index;
                 rlog_file.last_index = last_end_index;
-                group_rlog_files.push(rlog_file);
+                new_group_files.push(rlog_file);
             }
+            self.adjust_backed_up_rlog_files(peer_id, min_index, &new_group_files);
+            group_rlog_files.append(&mut new_group_files);
             peer.set_files(group_rlog_files.into());
         }
         Ok(objects)
@@ -465,7 +527,7 @@ mod tests {
     };
 
     use rand::{distributions::Alphanumeric, Rng};
-    use rfenginepb::ChangeSet;
+    use rfenginepb::{ChangeSet, RaftLogFile};
     use tikv_util::defer;
 
     use crate::{
@@ -524,7 +586,7 @@ mod tests {
         let (_, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
-        let worker = Worker::new(
+        let mut worker = Worker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
@@ -695,5 +757,75 @@ mod tests {
                 assert_eq!(entry1, entry2);
             }
         }
+    }
+
+    fn gen_rlog_files(indexes: Vec<(u64, u64)>) -> Vec<RaftLogFile> {
+        let mut files = vec![];
+        for (first_index, last_index) in indexes {
+            let mut test_rlog_file = RaftLogFile::default();
+            test_rlog_file.first_index = first_index;
+            test_rlog_file.last_index = last_index;
+            files.push(test_rlog_file);
+        }
+        files
+    }
+
+    #[test]
+    fn test_find_backed_up_rlog_files() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let engine_id = 1999;
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
+        let mut worker = Worker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+        );
+        for i in 100..103 {
+            // peers
+            let peer_id = i;
+            let mut rlog_files = vec![];
+            for j in 0..3 {
+                let first_index = j * 1000 + 1;
+                let last_index = (j + 1) * 1000;
+                let mut raft_log_file = RaftLogFile::default();
+                raft_log_file.set_first_index(first_index);
+                raft_log_file.set_last_index(last_index);
+                rlog_files.push(raft_log_file);
+            }
+            worker.adjust_backed_up_rlog_files(peer_id, 0, &rlog_files);
+        }
+        // vec![rlog files to backup, backed_up_files, remain_files]
+        let cases = vec![
+            (
+                vec![(1500, 2000), (2001, 2500), (2501, 3000), (3001, 3200)],
+                vec![(1001, 2000), (2001, 3000)],
+                vec![(3001, 3200)],
+            ),
+            (vec![(2001, 3000)], vec![(2001, 3000)], vec![]),
+            (
+                vec![(3100, 3200), (3201, 3300)],
+                vec![],
+                vec![(3100, 3200), (3201, 3300)],
+            ),
+        ];
+
+        for (i, (input, output1, output2)) in cases.into_iter().enumerate() {
+            let files = gen_rlog_files(input);
+            let (backed_up_files, remain_files) = worker.find_backed_up_rlog_files(100, &files);
+            let expect_rlog_files = gen_rlog_files(output1);
+            let expect_remain_files = gen_rlog_files(output2);
+            assert_eq!(backed_up_files, expect_rlog_files, "case {}", i);
+            assert_eq!(remain_files, expect_remain_files, "case {}", i);
+        }
+
+        worker.adjust_backed_up_rlog_files(100, 2100, &vec![]);
+        let files = worker.backed_up_rlog_files.read().unwrap();
+        let files = files.get(&100).unwrap();
+        let expect_rlog_files = gen_rlog_files(vec![(2001, 3000)]);
+        assert_eq!(files, &expect_rlog_files);
     }
 }
