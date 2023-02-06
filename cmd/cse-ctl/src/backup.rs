@@ -11,7 +11,7 @@ use kvengine::dfs::{self, DFSConfig, S3FS};
 use kvproto::metapb::Store;
 use pd_client::PdClient;
 use protobuf::Message;
-use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
+use rfenginepb::{ChangeSet, ClusterBackupMeta, StoreBackupMeta};
 use security::SecurityConfig;
 use slog_global::{error, info, warn};
 
@@ -306,6 +306,7 @@ fn get_backup_config(
         incremental,
         wal_epoch: 0,
         start_offset: 0,
+        manifest: ChangeSet::new().write_to_bytes().unwrap(),
     };
     if incremental {
         let store_meta = backup_meta
@@ -316,6 +317,9 @@ fn get_backup_config(
         let last_wal = store_meta.get_wal_chunks().last().unwrap();
         config.wal_epoch = last_wal.epoch;
         config.start_offset = last_wal.get_end_off();
+        if store_meta.has_manifest() {
+            config.manifest = store_meta.get_manifest().write_to_bytes().unwrap();
+        }
     }
     config
 }
