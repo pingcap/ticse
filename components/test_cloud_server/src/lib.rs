@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod cluster;
+pub mod oss;
 pub mod scheduler;
 
 pub use cluster::*;
