@@ -80,7 +80,7 @@ impl RfEngineCore {
         last: u64,
     ) -> Result<()> {
         let rlog_filename = raft_log_file_name(&self.dir, peer_id, first, last);
-        let bin = fs::read(&rlog_filename)?;
+        let bin = fs::read(rlog_filename)?;
         // See format in Worker::write_raft_log_file
         let mut data = &bin[..];
         let peer_data_ref = self.get_or_init_peer_data(peer_id, region_id);
