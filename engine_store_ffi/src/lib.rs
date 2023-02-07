@@ -1244,17 +1244,6 @@ impl Clone for RaftStoreProxyPtr {
 
 impl Copy for RaftStoreProxyPtr {}
 
-impl From<usize> for ColumnFamilyType {
-    fn from(i: usize) -> Self {
-        match i {
-            0 => ColumnFamilyType::Lock,
-            1 => ColumnFamilyType::Write,
-            2 => ColumnFamilyType::Default,
-            _ => unreachable!(),
-        }
-    }
-}
-
 pub extern "C" fn ffi_make_timer_task(millis: u64) -> RawRustPtr {
     let task = utils::make_timer_task(millis);
     RawRustPtr {

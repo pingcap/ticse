@@ -792,7 +792,7 @@ fn retrieve_sst_files(snap: &store::Snapshot) -> Vec<(PathBuf, ColumnFamilyType)
 fn pre_handle_snapshot_impl(
     engine_store_server_helper: &'static EngineStoreServerHelper,
     peer_id: u64,
-    ssts: Vec<(PathBuf, ColumnFamilyType)>,
+    ssts: Vec<(Vec<u8>, ColumnFamilyType)>,
     region: &Region,
     snap_key: &SnapKey,
 ) -> PtrWrapper {
@@ -801,7 +801,7 @@ fn pre_handle_snapshot_impl(
     let ptr = {
         let sst_views = ssts
             .iter()
-            .map(|(b, c)| (b.to_str().unwrap().as_bytes(), c.clone()))
+            .map(|(b, c)| (b.as_slice(), c.clone()))
             .collect();
         engine_store_server_helper.pre_handle_snapshot(region, peer_id, sst_views, idx, term)
     };
@@ -815,7 +815,7 @@ impl ApplySnapshotObserver for TiFlashObserver {
         ob_ctx: &mut ObserverContext<'_>,
         peer_id: u64,
         snap_key: &store::SnapKey,
-        snap: Option<&store::Snapshot>,
+        snap: &Vec<(Vec<u8>, ColumnFamilyType)>,
     ) {
         info!("pre apply snapshot";
             "peer_id" => peer_id,
@@ -824,20 +824,6 @@ impl ApplySnapshotObserver for TiFlashObserver {
             "pending" => self.engine.pending_applies_count.load(Ordering::SeqCst),
         );
         fail::fail_point!("on_ob_pre_handle_snapshot", |_| {});
-
-        let snap = match snap {
-            None => return,
-            Some(s) => s,
-        };
-
-        fail::fail_point!("on_ob_pre_handle_snapshot_delete", |_| {
-            let ssts = retrieve_sst_files(snap);
-            for (pathbuf, _) in ssts.iter() {
-                debug!("delete snapshot file"; "path" => ?pathbuf);
-                std::fs::remove_file(pathbuf.as_path()).unwrap();
-            }
-            return;
-        });
 
         let (sender, receiver) = mpsc::channel();
         let task = Arc::new(PrehandleTask::new(receiver, peer_id));
@@ -850,12 +836,12 @@ impl ApplySnapshotObserver for TiFlashObserver {
         let engine_store_server_helper = self.engine_store_server_helper;
         let region = ob_ctx.region().clone();
         let snap_key = snap_key.clone();
-        let ssts = retrieve_sst_files(snap);
         match self.apply_snap_pool.as_ref() {
             Some(p) => {
                 self.engine
                     .pending_applies_count
                     .fetch_add(1, Ordering::SeqCst);
+                let snap = snap.clone();
                 p.spawn(async move {
                     // The original implementation is in `Snapshot`, so we don't need to care abort
                     // lifetime.
@@ -863,7 +849,7 @@ impl ApplySnapshotObserver for TiFlashObserver {
                     let res = pre_handle_snapshot_impl(
                         engine_store_server_helper,
                         task.peer_id,
-                        ssts,
+                        snap,
                         &region,
                         &snap_key,
                     );
@@ -888,7 +874,7 @@ impl ApplySnapshotObserver for TiFlashObserver {
         ob_ctx: &mut ObserverContext<'_>,
         peer_id: u64,
         snap_key: &store::SnapKey,
-        snap: Option<&store::Snapshot>,
+        snap: &Vec<(Vec<u8>, ColumnFamilyType)>,
     ) {
         fail::fail_point!("on_ob_post_apply_snapshot", |_| {
             return;
@@ -898,10 +884,7 @@ impl ApplySnapshotObserver for TiFlashObserver {
             "snap_key" => ?snap_key,
             "region" => ?ob_ctx.region(),
         );
-        let snap = match snap {
-            None => return,
-            Some(s) => s,
-        };
+
         let maybe_snapshot = {
             let mut lock = self.pre_handle_snapshot_ctx.lock().unwrap();
             let ctx = lock.deref_mut();
@@ -956,11 +939,10 @@ impl ApplySnapshotObserver for TiFlashObserver {
             }
         };
         if need_retry {
-            let ssts = retrieve_sst_files(snap);
             let ptr = pre_handle_snapshot_impl(
                 self.engine_store_server_helper,
                 peer_id,
-                ssts,
+                snap.clone(),
                 ob_ctx.region(),
                 snap_key,
             );
