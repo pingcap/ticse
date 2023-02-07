@@ -1,7 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath] called by Fsm on_ready_compute_hash
-use std::{marker::PhantomData, mem, ops::Deref};
+use std::{marker::PhantomData, mem, ops::Deref, path::PathBuf};
 
 use engine_traits::{CfName, KvEngine};
 use kvproto::{
@@ -531,7 +531,7 @@ impl<E: KvEngine> CoprocessorHost<E> {
         region: &Region,
         peer_id: u64,
         snap_key: &crate::store::SnapKey,
-        snap: Option<&crate::store::Snapshot>,
+        snap: &Vec<(Vec<u8>, ColumnFamilyType)>,
     ) {
         loop_ob!(
             region,
@@ -548,7 +548,7 @@ impl<E: KvEngine> CoprocessorHost<E> {
         region: &Region,
         peer_id: u64,
         snap_key: &crate::store::SnapKey,
-        snap: Option<&crate::store::Snapshot>,
+        snap: &Vec<(Vec<u8>, ColumnFamilyType)>,
     ) {
         let mut ctx = ObserverContext::new(region);
         for observer in &self.registry.apply_snapshot_observers {
@@ -971,7 +971,7 @@ mod tests {
             ctx: &mut ObserverContext<'_>,
             _: u64,
             _: &SnapKey,
-            _: Option<&Snapshot>,
+            _: &Vec<(Vec<u8>, ColumnFamilyType)>,
         ) {
             self.called
                 .fetch_add(ObserverIndex::PreApplySnapshot as usize, Ordering::SeqCst);
@@ -983,7 +983,7 @@ mod tests {
             ctx: &mut ObserverContext<'_>,
             _: u64,
             _: &crate::store::SnapKey,
-            _: Option<&Snapshot>,
+            _: &Vec<(Vec<u8>, ColumnFamilyType)>,
         ) {
             self.called
                 .fetch_add(ObserverIndex::PostApplySnapshot as usize, Ordering::SeqCst);
@@ -1152,11 +1152,11 @@ mod tests {
         assert_all!([&ob.called], &[index]);
 
         let key = SnapKey::new(region.get_id(), 1, 1);
-        host.pre_apply_snapshot(&region, 0, &key, None);
+        host.pre_apply_snapshot(&region, 0, &key, &vec![]);
         index += ObserverIndex::PreApplySnapshot as usize;
         assert_all!([&ob.called], &[index]);
 
-        host.post_apply_snapshot(&region, 0, &key, None);
+        host.post_apply_snapshot(&region, 0, &key, &vec![]);
         index += ObserverIndex::PostApplySnapshot as usize;
         assert_all!([&ob.called], &[index]);
 

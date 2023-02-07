@@ -2,6 +2,7 @@
 
 use std::{
     fmt::{self, Debug, Formatter},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -47,6 +48,26 @@ pub use self::{
     },
 };
 pub use crate::store::{Bucket, KeyEntry};
+
+
+#[repr(u8)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum ColumnFamilyType {
+    Lock = 0,
+    Write = 1,
+    Default = 2,
+}
+
+impl From<usize> for ColumnFamilyType {
+    fn from(i: usize) -> Self {
+        match i {
+            0 => ColumnFamilyType::Lock,
+            1 => ColumnFamilyType::Write,
+            2 => ColumnFamilyType::Default,
+            _ => unreachable!(),
+        }
+    }
+}
 
 /// Coprocessor is used to provide a convenient way to inject code to
 /// KV processing.
@@ -189,7 +210,7 @@ pub trait ApplySnapshotObserver: Coprocessor {
         _: &mut ObserverContext<'_>,
         _peer_id: u64,
         _: &crate::store::SnapKey,
-        _: Option<&crate::store::Snapshot>,
+        _: &Vec<(Vec<u8>, ColumnFamilyType)>,
     ) {
     }
 
@@ -200,7 +221,7 @@ pub trait ApplySnapshotObserver: Coprocessor {
         _: &mut ObserverContext<'_>,
         _: u64,
         _: &crate::store::SnapKey,
-        _snapshot: Option<&crate::store::Snapshot>,
+        _snapshot: &Vec<(Vec<u8>, ColumnFamilyType)>,
     ) {
     }
 
