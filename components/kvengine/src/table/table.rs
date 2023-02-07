@@ -315,6 +315,7 @@ impl Value {
         buf_slice[offset..offset + user_meta.len()].copy_from_slice(user_meta);
         offset += user_meta.len();
         buf_slice[offset..offset + val.len()].copy_from_slice(val);
+
         buf
     }
 
@@ -630,7 +631,7 @@ impl LocalAddr {
     }
 
     pub fn len(self) -> usize {
-        (self.end - self.start) as usize
+        self.end - self.start
     }
 
     pub fn is_empty(self) -> bool {
