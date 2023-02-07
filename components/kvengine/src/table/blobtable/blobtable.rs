@@ -108,7 +108,7 @@ mod tests {
     use crate::table::{sstable, ExternalLink, Value};
 
     fn get_blob_text(max_len: usize, rng: &mut ThreadRng) -> String {
-        let len = rng.gen_range(1..max_len) as usize;
+        let len = rng.gen_range(1..max_len);
         rng.sample_iter(&Alphanumeric)
             .take(len)
             .map(char::from)

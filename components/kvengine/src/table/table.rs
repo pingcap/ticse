@@ -304,9 +304,7 @@ impl Value {
         assert!(!is_external_link(meta));
         assert!(!is_external_data_loaded(meta));
         let version_len = Value::get_encoded_version_len(version);
-        let mut buf =
-            Vec::with_capacity(VALUE_VERSION_OFF + version_len + user_meta.len() + val.len());
-        buf.resize(buf.capacity(), 0);
+        let mut buf = vec![0; VALUE_VERSION_OFF + version_len + user_meta.len() + val.len()];
         let buf_slice = buf.as_mut_slice();
         buf_slice[0] = meta;
         buf_slice[1] = user_meta.len() as u8;
@@ -523,8 +521,7 @@ impl Value {
 
     pub fn get_encoded_version(version: u64) -> Vec<u8> {
         // FIXME: Get rid of this buffer allocation. Write directly into the passed in buffer.
-        let mut buf = Vec::<u8>::with_capacity(Value::get_encoded_version_len(version));
-        buf.resize(buf.capacity(), 0);
+        let mut buf = vec![0; Value::get_encoded_version_len(version)];
         Version::serialize(buf.as_mut_slice(), version);
         buf
     }
