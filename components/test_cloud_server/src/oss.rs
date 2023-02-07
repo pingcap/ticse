@@ -12,13 +12,12 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Buf, Bytes};
+use bytes::Buf;
 use futures::StreamExt;
 use hyper::{
     service::{make_service_fn, service_fn},
     Body, Method, Request, Response, Server, StatusCode,
 };
-use kvengine::dfs::{Options, DFS};
 use rand::Rng;
 use tikv_util::{debug, error, info, time::Instant, warn};
 use tokio::{fs, fs::File, io::AsyncWriteExt, runtime::Runtime, sync::oneshot, task::JoinHandle};
@@ -62,7 +61,7 @@ impl ObjectStorageService {
     }
 
     fn make_file_path(store_path: &Path, uri: &str) -> PathBuf {
-        store_path.join(uri.strip_prefix("/").unwrap())
+        store_path.join(uri.strip_prefix('/').unwrap())
     }
 
     async fn handle_put_object(
@@ -165,15 +164,15 @@ impl ObjectStorageService {
     }
 
     async fn service(ctx: Arc<ServiceContext>, req: Request<Body>) -> HttpResult {
-        let res: Result<Response<Body>> = match req.method() {
-            &Method::PUT if Self::is_copy_object_request(&req) => {
+        let res: Result<Response<Body>> = match *req.method() {
+            Method::PUT if Self::is_copy_object_request(&req) => {
                 Self::handle_copy_object(ctx, req).await
             }
-            &Method::PUT if Self::is_tagging_object_request(&req) => {
+            Method::PUT if Self::is_tagging_object_request(&req) => {
                 Self::handle_tagging_object(ctx, req).await
             }
-            &Method::PUT => Self::handle_put_object(ctx, req).await,
-            &Method::GET => Self::handle_get_object(ctx, req).await,
+            Method::PUT => Self::handle_put_object(ctx, req).await,
+            Method::GET => Self::handle_get_object(ctx, req).await,
             _ => Ok(Self::method_not_found()),
         };
         res.or_else(|e| {
@@ -252,7 +251,8 @@ impl ObjectStorageService {
 
 #[cfg(test)]
 mod tests {
-    use kvengine::dfs::S3FS;
+    use bytes::Bytes;
+    use kvengine::dfs::{Options, DFS, S3FS};
 
     use super::*;
 
