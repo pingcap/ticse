@@ -3,6 +3,7 @@
 use std::{
     cmp::min,
     collections::VecDeque,
+    fmt::{Display, Formatter},
     fs,
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -481,6 +482,17 @@ pub struct BackupConfig {
     pub start_offset: u64,
     pub manifest: Vec<u8>, // last backup manifest's serialization
 }
+
+impl Display for BackupConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cluster_id {}, store_id {}, incremental {}, wal_epoch {}, start_offset {} ",
+            self.cluster_id, self.store_id, self.incremental, self.wal_epoch, self.start_offset,
+        )
+    }
+}
+
 pub struct BackupTask {
     pub object_storage: Box<dyn ObjectStorage>,
     pub callback: Box<dyn FnOnce(std::result::Result<StoreBackupMeta, String>) + Send>,
