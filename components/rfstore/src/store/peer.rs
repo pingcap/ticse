@@ -427,6 +427,8 @@ pub(crate) struct Peer {
 
     /// True if the peer is being destroyed, but waiting for dependents empty.
     pub(crate) delay_destroy: bool,
+    /// True if the delay_destroy is caused by successful commit merge.
+    pub(crate) delay_destroy_merged: bool,
 
     /// Record the instants of peers being added into the configuration.
     /// Remove them after they are not pending any more.
@@ -537,6 +539,7 @@ impl Peer {
             down_peer_ids: vec![],
             pending_remove: false,
             delay_destroy: false,
+            delay_destroy_merged: false,
             leader_missing_time: Some(Instant::now()),
             last_applying_idx: applied_index,
             last_urgent_proposal_idx: u64::MAX,
@@ -628,10 +631,14 @@ impl Peer {
         true
     }
 
-    pub(crate) fn destroy(&mut self, raft_wb: &mut rfengine::WriteBatch) -> Result<()> {
+    pub(crate) fn destroy(
+        &mut self,
+        raft_wb: &mut rfengine::WriteBatch,
+        merged_by_target: bool,
+    ) -> Result<()> {
         let t = Instant::now();
 
-        let mut region = self.region().clone();
+        let mut region = self.get_preprocessed_region().clone();
         info!(
             "begin to destroy";
             "tag" => self.tag(),
@@ -652,7 +659,11 @@ impl Peer {
             self.peer_id(),
             &region,
             PeerState::Tombstone,
-            self.pending_merge_state.clone(),
+            if merged_by_target {
+                self.pending_merge_state.clone()
+            } else {
+                None
+            },
         );
 
         self.pending_reads.clear_all(Some(self.region_id));
@@ -1807,6 +1818,7 @@ impl Peer {
             .push(ApplyMsg::PendingPrepareMerge(parent_snap));
         let mut new_meta = parent_meta;
         new_meta.prepare_merge(entry.index);
+        new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         self.update_meta_on_version_change(ctx, &new_meta, &region, Some(merge_state.clone()));
         self.pending_merge_state = Some(merge_state);
     }
@@ -1833,6 +1845,7 @@ impl Peer {
         region.mut_region_epoch().set_version(version + 1);
         let mut new_meta = self.get_store().shard_meta.as_ref().unwrap().clone();
         new_meta.rollback_merge(entry.index);
+        new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         self.update_meta_on_version_change(ctx, &new_meta, &region, None);
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareRollbackMerge);
     }
@@ -1853,6 +1866,7 @@ impl Peer {
             .unwrap();
         let source_meta = ShardMeta::new(self.peer.store_id, &source);
         new_meta.commit_merge(&source_meta, entry.index);
+        new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         let merged_region = new_merged_region(source_region, self.get_preprocessed_region());
         self.update_meta_on_version_change(ctx, &new_meta, &merged_region, None);
 

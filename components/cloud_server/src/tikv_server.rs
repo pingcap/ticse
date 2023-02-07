@@ -381,7 +381,7 @@ impl TiKVServer {
         let cur_port = cur_addr.port();
         let lock_dir = get_lock_dir();
 
-        let search_base = env::temp_dir().join(&lock_dir);
+        let search_base = env::temp_dir().join(lock_dir);
         std::fs::create_dir_all(&search_base)
             .unwrap_or_else(|_| panic!("create {} failed", search_base.display()));
 
@@ -461,10 +461,7 @@ impl TiKVServer {
 
     fn init_engines(&mut self) {
         info!("init engines");
-        let store_meta = StoreMeta::new(
-            PENDING_MSG_CAP,
-            self.coprocessor_host.as_ref().unwrap().clone(),
-        );
+        let store_meta = StoreMeta::new(PENDING_MSG_CAP);
         let engine = RaftKv::new(
             ServerRaftStoreRouter::new(
                 self.router.clone(),

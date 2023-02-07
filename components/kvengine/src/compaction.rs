@@ -80,10 +80,13 @@ impl CompactionClient {
         allow_fallback_local: bool,
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
+        let client = hyper::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build_http();
         Self {
             dfs,
             remote_compactors: Arc::new(Mutex::new(remote_compactors)),
-            client: Some(hyper::Client::new()),
+            client: Some(client),
             compression_lvl,
             allow_fallback_local,
         }
@@ -950,7 +953,7 @@ pub(crate) fn compact_l0(
     }
 
     let channel_cap = req.file_ids.len();
-    let (tx, rx) = tikv_util::mpsc::bounded(channel_cap as usize);
+    let (tx, rx) = tikv_util::mpsc::bounded(channel_cap);
     let mut id_idx = 0;
     for cf in 0..NUM_CFS {
         let mut iter = build_compact_l0_iterator(

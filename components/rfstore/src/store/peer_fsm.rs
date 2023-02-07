@@ -194,7 +194,7 @@ impl<'a> PeerMsgHandler<'a> {
                         .raft_metrics
                         .propose
                         .request_wait_time
-                        .observe(duration_to_sec(cmd.send_time.saturating_elapsed()) as f64);
+                        .observe(duration_to_sec(cmd.send_time.saturating_elapsed()));
                     self.propose_raft_command(cmd.request, cmd.callback, None);
                 }
                 PeerMsg::Tick => self.on_tick(),
@@ -355,7 +355,9 @@ impl<'a> PeerMsgHandler<'a> {
                 for peer_id in peers {
                     if let Some(pr) = peer.raft_group.raft.mut_prs().get_mut(peer_id) {
                         // Increase these peers' next_idx manually to append entries.
-                        pr.next_idx = last_index;
+                        // pr.next_idx should never equal to pr.matched, otherwise the follower
+                        // will keep ignoring the snapshot, never be able to catch up.
+                        pr.next_idx = cmp::max(last_index, pr.matched + 1);
                     }
                 }
             }
@@ -1000,7 +1002,7 @@ impl<'a> PeerMsgHandler<'a> {
                 return self.split_by_iterate(shard);
             }
             let region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
-            let region_max_entries = region_max_size / 100;
+            let region_max_entries = self.ctx.cfg.region_split_keys * 3 / 2;
             raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM.observe(estimated_size as f64);
             raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
                 .observe(estimated_entries as f64);
@@ -1531,7 +1533,7 @@ impl<'a> PeerMsgHandler<'a> {
                 .iter()
                 .filter_map(|(peer_id, pr)| {
                     // Don't keep raft logs for down peer. It may be too long(default 10mins).
-                    (!self.peer.down_peer_ids.contains(peer_id)).then(|| pr.matched)
+                    (!self.peer.down_peer_ids.contains(peer_id)).then_some(pr.matched)
                 })
                 .min()
                 .unwrap_or(last_idx)

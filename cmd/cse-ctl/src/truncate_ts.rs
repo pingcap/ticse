@@ -5,6 +5,7 @@ use std::{
 };
 
 use clap::Args;
+use cse_ctl::common::{create_pd_client, get_all_stores_except_tiflash, send_request_to_store};
 use http::{Request, Uri};
 use hyper::Body;
 use kvengine::{EngineStats, ShardTruncateTsStats};
@@ -15,8 +16,6 @@ use slog_global::{error, info};
 use tikv_client::transaction::{Client as TiKVClient, ResolveLocksOptions};
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
-
-use crate::common::{create_pd_client, get_all_stores_except_tiflash, send_request_to_store};
 
 const DEFAULT_TRUNCATE_TS_TIMEOUT: u64 = 5 * 60; // 5 min
 const MAX_WAIT_TRUNCATE_TS_CNT: usize = 10;
@@ -164,7 +163,7 @@ async fn request_truncate_ts_store(
     let req = Request::post(uri).body(Body::from(json_string)).unwrap();
     match send_request_to_store(req, store).await {
         Ok(resp) => {
-            let resp: Vec<ShardTruncateTsStats> = serde_json::from_slice(&resp.to_vec()).unwrap();
+            let resp: Vec<ShardTruncateTsStats> = serde_json::from_slice(&resp).unwrap();
             tx.send(Ok((store_id, resp))).unwrap()
         }
         Err(e) => tx
@@ -229,7 +228,7 @@ async fn query_max_ts_store(store: Store, tx: SyncSender<Result<(u64, u64), Stri
     match client.get(uri).await {
         Ok(resp) => {
             let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-            let engine_stats: EngineStats = serde_json::from_slice(&body.to_vec()).unwrap();
+            let engine_stats: EngineStats = serde_json::from_slice(&body).unwrap();
             tx.send(Ok((store_id, engine_stats.max_ts))).unwrap()
         }
         Err(e) => tx
@@ -284,7 +283,7 @@ fn get_truncate_ts_config_from_args(args: &TruncateTsArgs) -> TruncateTsConfig {
     }
     // override from args
     if !args.pd.is_empty() {
-        config.pd.endpoints = args.pd.split(",").map(|x| x.to_owned()).collect();
+        config.pd.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
     }
     if args.cacert.exists() {
         config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
