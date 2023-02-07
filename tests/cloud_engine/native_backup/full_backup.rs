@@ -41,8 +41,11 @@ fn start_cluster_and_full_backup(
     client.verify_data_with_ref_store();
 
     // execute backup
+    // `skip_keyspace_meta: true` as there is no ETCD in CI.
+    // TODO: support testing for keyspace meta backup.
     let backup_config = backup::BackupConfig {
         dfs: dfs_config,
+        skip_keyspace_meta: true,
         ..Default::default()
     };
     let backup_meta = backup::backup_cluster(
