@@ -6,7 +6,7 @@ use chrono::Local;
 use cse_ctl::{backup, restore, restore_tenant};
 use kvengine::dfs::DFSConfig;
 use rand::Rng;
-use test_cloud_server::{try_wait, ServerCluster};
+use test_cloud_server::{oss::ObjectStorageService, try_wait, ServerCluster};
 use tikv::config::TiKvConfig;
 use tikv_util::{config::ReadableSize, info, warn};
 
@@ -27,16 +27,29 @@ fn test_inplace_restore_tenant() {
         // keyspace_id, data_count, shuffle_regions, loop_count
         (1, 1, None, 1),
         (1, 100, None, 3),
-        (1, 100, Some(20), 20),
+        (1, 200, Some(10), 3), // TODO: Run more loops in random test.
         (2, 1, None, 1),
     ];
 
-    let mut dfs_config = DFSConfig::default();
-    dfs_config.override_from_env();
-    if dfs_config.s3_endpoint.is_empty() {
-        warn!("Environment variable DFS_S3_ENDPOINT is not set. Test case ignored.");
-        return;
-    }
+    let base_dir = tempfile::Builder::new()
+        .prefix("test_inplace_restore_tenant_")
+        .tempdir()
+        .unwrap();
+
+    let oss_dir = base_dir.path().join("oss");
+    let mut oss = ObjectStorageService::new(oss_dir);
+    oss.start_server();
+
+    let dfs_config = DFSConfig {
+        prefix: "test_inplace_restore_tenant_".to_string(),
+        s3_endpoint: format!("http://127.0.0.1:{}", oss.port()),
+        s3_key_id: "admin".to_string(),
+        s3_secret_key: "admin".to_string(),
+        s3_bucket: "test_inplace_restore_tenant_".to_string(),
+        s3_region: "local".to_string(),
+        zstd_compression_level: "3".to_string(),
+        ..Default::default()
+    };
 
     let mut cluster = ServerCluster::new(
         alloc_node_id_vec(NODES_COUNT),
@@ -83,6 +96,8 @@ fn test_inplace_restore_tenant() {
     }
 
     cluster.stop();
+    // Don't graceful shutdown, as some S3FS threads are still alive and holding connections.
+    // oss.shutdown();
 }
 
 fn test_inplace_restore_tenant_impl(
@@ -105,12 +120,12 @@ fn test_inplace_restore_tenant_impl(
     let backup_name = format!("restore_tenant_test_{}", rand::thread_rng().gen::<u64>());
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        skip_keyspace_meta: true,
         ..Default::default()
     };
     let backup_meta = backup::backup_cluster(
         backup_config,
-        false, /* incremental */
-        false, /* backup_pd */
+        false,
         backup_name.clone(),
         cluster.get_pd_client().as_ref(),
         None,

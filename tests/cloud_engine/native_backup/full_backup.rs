@@ -50,8 +50,7 @@ fn start_cluster_and_full_backup(
     };
     let backup_meta = backup::backup_cluster(
         backup_config,
-        false, /* incremental */
-        false, /* backup_pd */
+        false,
         backup_name,
         cluster.get_pd_client().as_ref(),
         None,

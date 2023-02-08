@@ -3,7 +3,7 @@
 use std::{
     fmt::{Debug, Formatter},
     ops::{Deref, DerefMut},
-    sync::{atomic, atomic::AtomicU64, Arc},
+    sync::Arc,
     time::Duration,
 };
 
@@ -39,8 +39,6 @@ const READ_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct S3FS {
     core: Arc<S3FSCore>,
 }
-
-static S3_RUNTIME_INDEX: AtomicU64 = AtomicU64::new(0);
 
 impl S3FS {
     pub fn new(
@@ -140,10 +138,7 @@ impl S3FSCore {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .thread_name(format!(
-                "s3-{}",
-                S3_RUNTIME_INDEX.fetch_add(1, atomic::Ordering::Relaxed)
-            ))
+            .thread_name("s3")
             .build()
             .unwrap();
         if prefix.is_empty() {
