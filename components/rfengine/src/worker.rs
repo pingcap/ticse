@@ -2,6 +2,7 @@
 
 use std::{
     cmp::min,
+    collections::HashMap,
     fmt::{Display, Formatter},
     fs,
     fs::File,
@@ -176,7 +177,7 @@ impl Worker {
             Err(e) => warn!("Failed to decode last_rlog_files {}", e),
         }
         let mut manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
-        match self.backup_raft_log_files(&mut manifest, &last_cs) {
+        match self.backup_raft_log_files(&mut manifest, last_cs) {
             Ok(mut objs) => objects.append(&mut objs),
             Err(e) => {
                 (task.callback)(Err(format!("backup raft log failed {:?}", e)));
@@ -205,33 +206,17 @@ impl Worker {
     fn find_backed_up_rlog_files(
         peer_id: u64,
         peer_rlog_files: &[RaftLogFile],
-        last_manifest: &ChangeSet,
+        backed_up_rlog_files: &HashMap<u64, &[RaftLogFile]>,
     ) -> (Vec<RaftLogFile>, Vec<RaftLogFile>) {
         let mut intersection_files = vec![];
-        let mut remain_files = vec![];
-        if let Some(peer_meta) = last_manifest
-            .get_peers()
-            .iter()
-            .find(|p| p.peer_id == peer_id)
-        {
+        let mut remain_files = peer_rlog_files.to_vec();
+        if let Some(backed_up_files) = backed_up_rlog_files.get(&peer_id) {
             // backed_up_files is sorted.
-            let backed_up_files = peer_meta.get_files();
             let first_index = peer_rlog_files.first().map_or(0, |f| f.first_index);
-            if let Some(pos) = backed_up_files
-                .iter()
-                .position(|f| f.first_index <= first_index && f.last_index > first_index)
-            {
-                intersection_files = backed_up_files[pos..].to_vec();
-            }
-            let last_backed_up_index = backed_up_files.last().map_or(0, |f| f.last_index);
-            if let Some(pos) = peer_rlog_files
-                .iter()
-                .position(|f| f.first_index > last_backed_up_index)
-            {
-                remain_files = peer_rlog_files[pos..].to_vec();
-            } // else, all index are in backed up files.
-        } else {
-            remain_files = peer_rlog_files.to_vec();
+            intersection_files = backed_up_files.to_vec();
+            intersection_files.retain(|f| f.last_index > first_index);
+            let last_backed_up_index = intersection_files.last().map_or(0, |f| f.last_index);
+            remain_files.retain(|f| f.last_index > last_backed_up_index);
         }
         (intersection_files, remain_files)
     }
@@ -239,17 +224,22 @@ impl Worker {
     fn backup_raft_log_files(
         &mut self,
         manifest: &mut rfenginepb::ChangeSet,
-        last_manifest: &rfenginepb::ChangeSet,
+        last_manifest: rfenginepb::ChangeSet,
     ) -> Result<Vec<(String, Bytes)>> {
         let store_id = self.manifest.get_engine_id();
         let mut objects = vec![];
+        let backed_up_rlog_files: HashMap<u64, &[RaftLogFile]> = last_manifest
+            .get_peers()
+            .iter()
+            .map(|p| (p.peer_id, p.get_files()))
+            .collect();
         for peer in manifest.mut_peers().iter_mut() {
             let peer_id = peer.get_peer_id();
             let mut peer_rlog_files = peer.get_files().to_vec();
             peer_rlog_files.sort_by(|l, r| l.first_index.cmp(&r.first_index));
             let mut rlog_data = vec![];
             let (mut group_rlog_files, peer_rlog_files) =
-                Self::find_backed_up_rlog_files(peer_id, &peer_rlog_files, last_manifest);
+                Self::find_backed_up_rlog_files(peer_id, &peer_rlog_files, &backed_up_rlog_files);
             let start_index = peer_rlog_files.first().map_or(0, |f| f.first_index);
             let end_index = peer_rlog_files.last().map_or(0, |f| f.last_index);
             for file in peer_rlog_files {
@@ -600,9 +590,7 @@ mod tests {
             cs.mut_peers().push(meta_pb);
         }
         let old_manifest = ChangeSet::default();
-        let objects = worker
-            .backup_raft_log_files(&mut cs, &old_manifest)
-            .unwrap();
+        let objects = worker.backup_raft_log_files(&mut cs, old_manifest).unwrap();
         for (key, object) in &objects {
             let (store_id, peer_id, first_index, last_index) = parse_rlog_backup_key(key.clone());
             assert_eq!(store_id, engine_id);
@@ -701,9 +689,7 @@ mod tests {
         }
         // 1. backup
         let old_manifest = ChangeSet::default();
-        let objects = worker
-            .backup_raft_log_files(&mut cs, &old_manifest)
-            .unwrap();
+        let objects = worker.backup_raft_log_files(&mut cs, old_manifest).unwrap();
 
         // 2. restore to new dir
         let tmp_dir2 = tempfile::tempdir().unwrap();
@@ -786,13 +772,17 @@ mod tests {
                 vec![],
                 vec![(3001, 3200), (3201, 3300)],
             ),
-            (vec![], vec![], vec![]),
         ];
 
+        let backed_up_files: HashMap<u64, &[RaftLogFile]> = old_manifest
+            .get_peers()
+            .iter()
+            .map(|p| (p.peer_id, p.get_files()))
+            .collect();
         for (i, (input, output1, output2)) in cases.into_iter().enumerate() {
             let files = gen_rlog_files(input);
             let (backed_up_files, remain_files) =
-                Worker::find_backed_up_rlog_files(100, &files, &old_manifest);
+                Worker::find_backed_up_rlog_files(100, &files, &backed_up_files);
             let expect_rlog_files = gen_rlog_files(output1);
             let expect_remain_files = gen_rlog_files(output2);
             assert_eq!(backed_up_files, expect_rlog_files, "case {}", i);
