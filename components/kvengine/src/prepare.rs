@@ -78,7 +78,7 @@ impl EngineCore {
     }
 
     fn collect_snap_ids(&self, snap: &kvenginepb::Snapshot, ids: &mut HashMap<u64, u32>) {
-        for blob  in snap.get_blob_creates() {
+        for blob in snap.get_blob_creates() {
             ids.insert(blob.id, BIT_BLOB);
         }
         for l0 in snap.get_l0_creates() {
@@ -124,7 +124,9 @@ impl EngineCore {
             match result_rx.recv().unwrap() {
                 Ok((id, level, data)) => {
                     let data_len = data.len();
-                    if let Err(err) = self.write_local_file(id, data, use_direct_io, is_blob_file(level)) {
+                    if let Err(err) =
+                        self.write_local_file(id, data, use_direct_io, is_blob_file(level))
+                    {
                         error!("write local file failed {:?}", &err);
                         errors.push(err.into());
                     } else {
@@ -151,12 +153,17 @@ impl EngineCore {
         Ok(())
     }
 
-    fn write_local_file(&self, id: u64, data: Bytes, use_direct_io: bool, blob_file: bool) -> std::io::Result<()> {
+    fn write_local_file(
+        &self,
+        id: u64,
+        data: Bytes,
+        use_direct_io: bool,
+        blob_file: bool,
+    ) -> std::io::Result<()> {
         let local_file_name = if blob_file {
             self.local_blob_file_path(id)
         } else {
             self.local_sst_file_path(id)
-
         };
 
         let tmp_file_name = self.tmp_file_path(id);

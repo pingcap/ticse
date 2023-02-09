@@ -51,7 +51,13 @@ impl ShardMeta {
             meta.add_file(l0.id, -1, 0, l0.get_smallest(), l0.get_biggest());
         }
         for blob in snap.get_blob_creates() {
-            meta.add_file(blob.id, -1, BIT_BLOB, blob.get_smallest(), blob.get_biggest());
+            meta.add_file(
+                blob.id,
+                -1,
+                BIT_BLOB,
+                blob.get_smallest(),
+                blob.get_biggest(),
+            );
         }
         for tbl in snap.get_table_creates() {
             meta.add_file(
@@ -644,7 +650,7 @@ impl FileMeta {
     }
 
     pub(crate) fn get_level(&self) -> u32 {
-        if self.is_blob_file()  {
+        if self.is_blob_file() {
             BIT_BLOB
         } else {
             self.level as u32
