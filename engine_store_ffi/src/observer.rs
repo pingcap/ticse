@@ -507,6 +507,7 @@ impl QueryObserver for TiFlashObserver {
             e.unwrap().parse::<bool>().unwrap()
         });
         let mut write_cmds = vec![];
+        debug!("post_exec_query"; "req" => ?cmd.request, "resp" => ?cmd.response);
         let cl = rlog::get_custom_log(&cmd.request).unwrap();
         let region_id = ob_ctx.region().get_id();
         let tp = cl.get_type();
