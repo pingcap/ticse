@@ -537,7 +537,7 @@ impl EngineCore {
     }
 
     fn remove_local_file(&self, file_id: u64) {
-        let local_file_path = self.local_file_path(file_id);
+        let local_file_path = self.local_sst_file_path(file_id);
         if let Err(err) = std::fs::remove_file(local_file_path) {
             error!("failed to remove local file {:?}", err);
         }
@@ -561,8 +561,9 @@ impl EngineCore {
                 .get(&blob_table_create.get_id())
                 .unwrap()
                 .clone();
-            new_blob_tbls.insert(0, blob_table);
+            new_blob_tbls.push(blob_table);
         }
+        new_blob_tbls.sort_unstable_by(|a, b| b.version().cmp(&a.version()));
 
         let mut new_l0s = old_data.l0_tbls.clone();
         for l0_create in ingest_files.get_l0_creates() {

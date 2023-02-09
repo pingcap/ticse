@@ -122,6 +122,10 @@ impl SnapAccessCore {
             for ln in snap.get_table_creates() {
                 ids.insert(ln.id, ln.level);
             }
+            for blob in snap.get_blob_creates() {
+                warn!("from_change_set: {}", blob.id);
+                ids.insert(blob.id, BIT_BLOB);
+            }
         }
         let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(ids.len());
         let runtime = dfs.get_runtime();
@@ -141,7 +145,10 @@ impl SnapAccessCore {
             match result_rx.recv().await.unwrap() {
                 Ok((id, level, data)) => {
                     let file = InMemFile::new(id, data);
-                    if level == 0 {
+                    if is_blob_file(level) {
+                        let blob_table = BlobTable::new(Arc::new(file)).unwrap();
+                        cs.blob_tables.insert(id, blob_table);
+                    } else if level == 0 {
                         let l0_table = L0Table::new(Arc::new(file), None, true).unwrap();
                         cs.l0_tables.insert(id, l0_table);
                     } else {
@@ -419,6 +426,16 @@ impl SnapAccessCore {
             l0.set_smallest(v.smallest().to_vec());
             l0.set_biggest(v.biggest().to_vec());
             snap.mut_l0_creates().push(l0);
+        }
+        for v in &self.data.blob_tbls {
+            count += 1;
+            warn!("to_change_set: {}", v.id());
+            // FIXME: Overlap check
+            let mut blob = pb::BlobCreate::new();
+            blob.set_id(v.id());
+            blob.set_smallest(v.smallest_key().to_vec());
+            blob.set_biggest(v.biggest_key().to_vec());
+            snap.mut_blob_creates().push(blob);
         }
         self.data.for_each_level(|cf, lh| {
             if cf == LOCK_CF {

@@ -50,6 +50,9 @@ impl ShardMeta {
         for l0 in snap.get_l0_creates() {
             meta.add_file(l0.id, -1, 0, l0.get_smallest(), l0.get_biggest());
         }
+        for blob in snap.get_blob_creates() {
+            meta.add_file(blob.id, -1, BIT_BLOB, blob.get_smallest(), blob.get_biggest());
+        }
         for tbl in snap.get_table_creates() {
             meta.add_file(
                 tbl.id,
@@ -92,9 +95,9 @@ impl ShardMeta {
     fn move_down_file(&mut self, id: u64, cf: i32, level: u32) {
         let mut fm = self.files.get_mut(&id).unwrap();
         assert!(
-            fm.level + 1 == level as u8,
+            fm.get_level() + 1 == level,
             "fm.level {} level {}",
-            fm.level,
+            fm.get_level(),
             level
         );
         assert!(fm.cf == cf as i8);
@@ -111,7 +114,7 @@ impl ShardMeta {
     }
 
     fn file_level(&self, id: u64) -> Option<u32> {
-        self.files.get(&id).map(|fm| fm.level as u32)
+        self.files.get(&id).map(|fm| fm.get_level())
     }
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
@@ -512,7 +515,13 @@ impl ShardMeta {
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
         for (k, v) in self.files.iter() {
-            if v.level == 0 {
+            if v.is_blob_file() {
+                let mut blob = pb::BlobCreate::new();
+                blob.set_id(*k);
+                blob.set_smallest(v.smallest.to_vec());
+                blob.set_biggest(v.biggest.to_vec());
+                snap.mut_blob_creates().push(blob);
+            } else if v.get_level() == 0 {
                 let mut l0 = pb::L0Create::new();
                 l0.set_id(*k);
                 l0.set_smallest(v.smallest.to_vec());
@@ -522,7 +531,7 @@ impl ShardMeta {
                 let mut tbl = pb::TableCreate::new();
                 tbl.set_id(*k);
                 tbl.set_cf(v.cf as i32);
-                tbl.set_level(v.level as u32);
+                tbl.set_level(v.get_level());
                 tbl.set_smallest(v.smallest.to_vec());
                 tbl.set_biggest(v.biggest.to_vec());
                 snap.mut_table_creates().push(tbl);
@@ -557,8 +566,8 @@ impl ShardMeta {
         for file in self.files.values() {
             if biggest < file.smallest.chunk() || file.biggest.chunk() < smallest {
                 continue;
-            } else if lowest_overlap_level > file.level {
-                lowest_overlap_level = file.level;
+            } else if lowest_overlap_level > file.get_level() {
+                lowest_overlap_level = file.get_level();
             }
         }
         if lowest_overlap_level > 0 {
@@ -610,18 +619,35 @@ impl ShardMeta {
 #[derive(Clone, Debug)]
 pub(crate) struct FileMeta {
     pub(crate) cf: i8,
-    pub(crate) level: u8,
+    level: u8,
     pub(crate) smallest: Bytes,
     pub(crate) biggest: Bytes,
 }
 
 impl FileMeta {
     fn new(cf: i32, level: u32, smallest: &[u8], biggest: &[u8]) -> Self {
+        let meta_level = if is_blob_file(level) {
+            1u8 << 7
+        } else {
+            level as u8
+        };
         Self {
             cf: cf as i8,
-            level: level as u8,
+            level: meta_level,
             smallest: Bytes::copy_from_slice(smallest),
             biggest: Bytes::copy_from_slice(biggest),
+        }
+    }
+
+    fn is_blob_file(&self) -> bool {
+        (self.level & (1u8 << 7)) > 0
+    }
+
+    pub(crate) fn get_level(&self) -> u32 {
+        if self.is_blob_file()  {
+            BIT_BLOB
+        } else {
+            self.level as u32
         }
     }
 }

@@ -183,6 +183,12 @@ impl Engine {
                 initial_flush.mut_l0_creates().push(l0_create.clone());
             }
         }
+
+        for blob_create in flush.parent_snap.get_blob_creates() {
+            if task.overlap_table(blob_create.get_smallest(), blob_create.get_biggest()) {
+                initial_flush.mut_blob_creates().push(blob_create.clone());
+            }
+        }
         let mut builders = vec![];
         for m in &flush.mem_tbls {
             let (l0_builder, blob_builder) = self.build_l0_table(m, &task.start, &task.end);

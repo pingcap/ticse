@@ -607,6 +607,9 @@ impl ShardDataCore {
         for l0 in &self.l0_tbls {
             files.push(l0.id());
         }
+        for blob in &self.blob_tbls {
+            files.push(blob.id());
+        }
         self.for_each_level(|_cf, lh| {
             for tbl in lh.tables.iter() {
                 files.push(tbl.id())
