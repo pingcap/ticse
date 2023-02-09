@@ -1,6 +1,8 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{path::PathBuf, str::FromStr, sync::mpsc::SyncSender, time::Duration};
+use std::{
+    collections::HashMap, path::PathBuf, str::FromStr, sync::mpsc::SyncSender, time::Duration,
+};
 
 use bytes::Bytes;
 use clap::Args;
@@ -235,6 +237,7 @@ pub fn backup_cluster(
     cluster_backup_meta.set_safe_ts(safe_ts);
     let stores = get_all_stores_except_tiflash(pd_client)?;
     check_backup_meta_consistency(&cluster_backup_meta, &stores)?;
+    dedup_peer_meta(&mut cluster_backup_meta);
     info!(
         "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}",
         cluster_backup_meta.cluster_id,
@@ -476,6 +479,32 @@ async fn backup_pd_keyspace_meta(
     Ok(())
 }
 
+fn dedup_peer_meta(cluster_meta: &mut ClusterBackupMeta) {
+    // peer_id -> (store_id, max last_index)
+    let mut peer_map: HashMap<u64, (u64, u64)> = HashMap::default();
+    let stores = cluster_meta.mut_stores();
+    for store in stores.iter() {
+        for peer in store.get_manifest().get_peers().iter() {
+            let last_index = peer.get_files().last().unwrap_or_default().last_index;
+            peer_map
+                .entry(peer.peer_id)
+                .and_modify(|p| {
+                    if p.1 < last_index {
+                        *p = (store.store_id, last_index);
+                    }
+                })
+                .or_insert((store.store_id, last_index));
+        }
+    }
+    for store in stores.iter_mut() {
+        if store.has_manifest() {
+            let mut new_peers = store.mut_manifest().take_peers().to_vec();
+            new_peers.retain(|p| peer_map.get(&p.peer_id).unwrap().0 == store.store_id);
+            store.mut_manifest().set_peers(new_peers.into());
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -514,9 +543,11 @@ fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
 #[cfg(test)]
 mod tests {
     use kvproto::metapb::Store;
-    use rfenginepb::{ChangeSet, ClusterBackupMeta, StoreBackupMeta, WalChunk};
+    use rfenginepb::{
+        ChangeSet, ClusterBackupMeta, PeerMeta, RaftLogFile, StoreBackupMeta, WalChunk,
+    };
 
-    use super::{check_backup_meta_consistency, merge_store_backup_meta};
+    use super::{check_backup_meta_consistency, dedup_peer_meta, merge_store_backup_meta};
 
     #[test]
     fn test_merge_store_backup_meta() {
@@ -606,5 +637,92 @@ mod tests {
             });
         }
         assert!(check_backup_meta_consistency(&meta, &stores).is_ok());
+    }
+
+    #[test]
+    fn test_dedup_peer_meta() {
+        // (store_id, [(peer_id, [(first_index, last_index)])])
+        let peer_data = vec![
+            // store 0
+            (
+                0,
+                vec![
+                    (1000, vec![(100, 200), (201, 300), (301, 400)]),
+                    (2000, vec![(10, 100), (101, 150), (151, 200)]),
+                    (3000, vec![(901, 1000), (1001, 1500), (1501, 2000)]),
+                ],
+            ),
+            // store 1
+            (
+                1,
+                vec![
+                    (1000, vec![(100, 200), (201, 300), (301, 400)]),
+                    (2000, vec![(10, 100), (101, 150), (151, 200), (201, 300)]),
+                    (3000, vec![(901, 1000), (1001, 1500), (1501, 2000)]),
+                ],
+            ),
+            // store 2
+            (
+                2,
+                vec![
+                    (1000, vec![(100, 200), (201, 300), (301, 400)]),
+                    (2000, vec![(10, 100), (101, 150), (151, 200)]),
+                    (
+                        3000,
+                        vec![(901, 1000), (1001, 1500), (1501, 2000), (2001, 2100)],
+                    ),
+                ],
+            ),
+        ];
+        let generate_store_meta = |id: u64, meta: Vec<(u64, Vec<(u64, u64)>)>| {
+            let mut store_meta = StoreBackupMeta::default();
+            store_meta.store_id = id;
+            for (peer_id, files) in meta {
+                let mut peer = PeerMeta::default();
+                peer.peer_id = peer_id;
+                for (start, last) in files {
+                    let mut file = RaftLogFile::default();
+                    file.first_index = start;
+                    file.last_index = last;
+                    peer.mut_files().push(file);
+                }
+                store_meta.mut_manifest().mut_peers().push(peer);
+            }
+            store_meta
+        };
+        let mut cluster_meta = ClusterBackupMeta::default();
+        for (_, (store_id, peer_meta)) in peer_data.into_iter().enumerate() {
+            let store_meta = generate_store_meta(store_id, peer_meta);
+            cluster_meta.mut_stores().push(store_meta);
+        }
+        dedup_peer_meta(&mut cluster_meta);
+        let expect_store_meta = vec![
+            // store 0
+            (0, vec![(1000, vec![(100, 200), (201, 300), (301, 400)])]),
+            // store 1
+            (
+                1,
+                vec![(2000, vec![(10, 100), (101, 150), (151, 200), (201, 300)])],
+            ),
+            // store 2
+            (
+                2,
+                vec![(
+                    3000,
+                    vec![(901, 1000), (1001, 1500), (1501, 2000), (2001, 2100)],
+                )],
+            ),
+        ];
+        for (_, (store_id, peer_meta)) in expect_store_meta.into_iter().enumerate() {
+            let meta = generate_store_meta(store_id, peer_meta);
+            assert_eq!(
+                &meta,
+                cluster_meta
+                    .get_stores()
+                    .iter()
+                    .find(|s| s.store_id == store_id)
+                    .unwrap()
+            );
+        }
     }
 }
