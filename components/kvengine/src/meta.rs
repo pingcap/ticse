@@ -577,7 +577,7 @@ impl ShardMeta {
             }
         }
         if lowest_overlap_level > 0 {
-            lowest_overlap_level as u32 - 1
+            lowest_overlap_level - 1
         } else {
             0
         }
