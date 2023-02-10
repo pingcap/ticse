@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn test_basic() {
         let mut rng = rand::thread_rng();
-        let mut builder = super::BlobTableBuilder::new(0);
+        let mut builder = super::BlobTableBuilder::new(0, sstable::builder::NO_COMPRESSION, 0);
         let mut test_data = Vec::new();
         let meta: u8 = 0;
 

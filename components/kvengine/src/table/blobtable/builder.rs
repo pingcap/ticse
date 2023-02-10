@@ -4,7 +4,10 @@ use std::{mem, slice};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::table::Value;
+use crate::table::{
+    sstable::builder::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
+    Value,
+};
 
 pub type ValueLength = u32; // Max value length is 4GB
 type BlobOffset = u32; // Max blob file size is 4GB
@@ -91,13 +94,17 @@ pub struct BlobTableBuilder {
     blob_addrs: Vec<u32>, // for self-contained blob file.
     checksum_tp: u8,
     compression_tp: u8,
+    compression_lvl: i32,
+    compression_buf: Vec<u8>,
     total_blob_size: u32,
 }
 
 impl BlobTableBuilder {
-    pub fn new(blob_fid: u64) -> Self {
+    pub fn new(blob_fid: u64, compression_tp: u8, compression_lvl: i32) -> Self {
         let mut builder: Self = Default::default();
         builder.blob_fid = blob_fid;
+        builder.compression_tp = compression_tp;
+        builder.compression_lvl = compression_lvl;
         builder
     }
 
@@ -122,9 +129,41 @@ impl BlobTableBuilder {
         begin_off as u32
     }
 
-    pub fn compress_lz4(&mut self) {}
+    fn compress_lz4(&mut self) {
+        unsafe {
+            self.buf.put_u32_le(self.compression_buf.len() as u32);
+            let buf_len = self.buf.len();
+            let compress_bound = lz4::liblz4::LZ4_compressBound(self.compression_buf.len() as i32);
+            self.buf.reserve(compress_bound as usize);
+            let src = &self.compression_buf;
+            let dst = &mut self.buf[buf_len..];
+            let size = lz4::liblz4::LZ4_compress_default(
+                src.as_ptr() as *const libc::c_char,
+                dst.as_mut_ptr() as *mut libc::c_char,
+                src.len() as i32,
+                compress_bound,
+            ) as usize;
+            self.buf.set_len(buf_len + size);
+        }
+    }
 
-    pub fn compress_zstd(&mut self) {}
+    fn compress_zstd(&mut self) {
+        unsafe {
+            let buf_len = self.buf.len();
+            let compress_bound = zstd_sys::ZSTD_compressBound(self.compression_buf.len());
+            self.buf.reserve(compress_bound);
+            let src = &self.compression_buf;
+            let dst = &mut self.buf[buf_len..];
+            let size = zstd_sys::ZSTD_compress(
+                dst.as_mut_ptr() as *mut libc::c_void,
+                compress_bound,
+                src.as_ptr() as *const libc::c_void,
+                src.len(),
+                self.compression_lvl as libc::c_int,
+            );
+            self.buf.set_len(buf_len + size);
+        }
+    }
 
     fn add_property(buf: &mut BytesMut, key: &[u8], val: &[u8]) {
         buf.put_u16_le(key.len() as u16);
@@ -134,11 +173,18 @@ impl BlobTableBuilder {
     }
 
     // Smallest and biggest key are used to indicate the key range of the blob file.
-    pub fn finish(&self, smallest_key: &[u8], biggest_key: &[u8]) -> Bytes {
+    pub fn finish(&mut self, smallest_key: &[u8], biggest_key: &[u8]) -> Bytes {
         let mut buf = BytesMut::from(&self.buf[..]);
         let blob_addrs_offset = self.buf.len();
         for blob_addr in &self.blob_addrs {
             buf.put_u32_le(*blob_addr);
+        }
+
+        match self.compression_tp {
+            NO_COMPRESSION => (),
+            LZ4_COMPRESSION => self.compress_lz4(),
+            ZSTD_COMPRESSION => self.compress_zstd(),
+            _ => panic!("unexpected compression type {}", self.compression_tp),
         }
 
         let properties_offset = buf.len();

@@ -183,7 +183,6 @@ impl Engine {
                 initial_flush.mut_l0_creates().push(l0_create.clone());
             }
         }
-
         for blob_create in flush.parent_snap.get_blob_creates() {
             if task.overlap_table(blob_create.get_smallest(), blob_create.get_biggest()) {
                 initial_flush.mut_blob_creates().push(blob_create.clone());
@@ -228,7 +227,7 @@ impl Engine {
         );
         let mut external_link: table::ExternalLink = Default::default();
         external_link.fid = self.id_allocator.alloc_id(1).pop().unwrap();
-        let mut blob_builder = BlobTableBuilder::new(external_link.fid);
+        let mut blob_builder = BlobTableBuilder::new(external_link.fid, sstable::NO_COMPRESSION, 0);
         for cf in 0..NUM_CFS {
             let skl = m.get_cf(cf);
             if skl.is_empty() {
@@ -280,20 +279,18 @@ impl Engine {
         let l0_data = l0_builder.finish();
         let (smallest_key, biggest_key) = l0_builder.smallest_biggest();
 
-        let (blob_data, blob_smallest_key, blob_biggest_key) = if blob_builder.is_some() {
-            (
-                Some(
-                    blob_builder
-                        .as_ref()
-                        .unwrap()
-                        .finish(&smallest_key, &biggest_key),
-                ),
-                Some(smallest_key.to_vec()),
-                Some(biggest_key.to_vec()),
-            )
-        } else {
-            (None, None, None)
-        };
+        let (blob_data, blob_smallest_key, blob_biggest_key, blob_builder) =
+            if blob_builder.is_some() {
+                let mut blob_builder = blob_builder.unwrap();
+                (
+                    Some(blob_builder.finish(&smallest_key, &biggest_key)),
+                    Some(smallest_key.to_vec()),
+                    Some(biggest_key.to_vec()),
+                    Some(blob_builder),
+                )
+            } else {
+                (None, None, None, None)
+            };
 
         let fs = self.fs.clone();
         let runtime = self.fs.get_runtime();

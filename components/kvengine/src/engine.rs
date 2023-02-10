@@ -431,7 +431,9 @@ impl EngineCore {
                     let mut buf = BytesMut::with_capacity(builder.estimated_size());
                     let res = builder.finish(0, &mut buf);
                     let level = meta.get_ingest_level(&res.smallest, &res.biggest);
-                    if level == 0 {
+                    if is_blob_file(level) {
+                        // FIXME: What do we do here?
+                    } else if level == 0 {
                         let mut offsets = vec![buf.len() as u32; NUM_CFS];
                         offsets[0] = 0;
                         for offset in offsets {

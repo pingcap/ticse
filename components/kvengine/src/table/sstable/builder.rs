@@ -309,6 +309,14 @@ impl Builder {
     pub fn get_biggest(&self) -> &[u8] {
         self.biggest.as_slice()
     }
+
+    pub fn get_compression_type(&self) -> u8 {
+        self.block_builder.compression_tp
+    }
+
+    pub fn get_compression_level(&self) -> i32 {
+        self.block_builder.compression_lvl
+    }
 }
 
 pub const FOOTER_SIZE: usize = mem::size_of::<Footer>();
