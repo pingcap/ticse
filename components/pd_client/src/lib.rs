@@ -484,6 +484,10 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
+    fn split_and_scatter_regions(&self, _keys: Vec<Vec<u8>>) -> PdFuture<()> {
+        unimplemented!();
+    }
+
     fn scan_regions(
         &self,
         _key: Vec<u8>,

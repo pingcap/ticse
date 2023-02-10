@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fs,
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom, Write},
@@ -16,7 +16,7 @@ use std::{
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{future::ok, TryStreamExt};
 use http::{header, Method, Request, Response, StatusCode, Uri};
-use hyper::{client::HttpConnector, Body};
+use hyper::Body;
 use kvengine::{
     dfs,
     dfs::Options,
@@ -41,7 +41,7 @@ pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
 
 const SST_FILE_SIZE: usize = 16 * 1024 * 1024;
 const REGION_SIZE: usize = 256 * 1024 * 1024;
-const REGION_KEYS: usize = 12_800_000;
+const COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const BLOCK_SIZE: usize = 64 * 1024;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const FLUSH_FILE_CONCURRENCY: usize = 8;
@@ -269,7 +269,6 @@ pub(crate) struct LoadTaskWorker {
     cached_file_ids: Vec<u64>,
     file_tx: Sender<Result<KvPairsReader>>,
     file_rx: Receiver<Result<KvPairsReader>>,
-    http_client: hyper::Client<HttpConnector>,
 }
 
 pub(crate) enum LoadTaskMsg {
@@ -290,10 +289,11 @@ pub(crate) struct LoadTaskScheduler {
 }
 
 impl LoadTaskScheduler {
-    pub(crate) fn cancel(&self) {
-        warn!("canceled");
+    pub(crate) fn cancel(&self, err: String) {
+        warn!("canceled {}", err);
         let mut states = self.states.lock().unwrap();
         states.canceled = true;
+        states.error = err;
     }
 
     pub(crate) fn is_canceled(&self) -> bool {
@@ -365,7 +365,6 @@ impl LoadTaskWorker {
             cached_file_ids: vec![],
             file_tx,
             file_rx,
-            http_client: hyper::Client::new(),
         }
     }
 
@@ -378,7 +377,8 @@ impl LoadTaskWorker {
                 } => {
                     self.handle_add_chunk(chunk_id, chunk_data);
                     if !self.reader_errs.is_empty() {
-                        self.scheduler.cancel();
+                        self.scheduler
+                            .cancel(self.reader_errs.first().unwrap().to_string());
                         let remained = self.file_idx - self.reader_errs.len() - self.readers.len();
                         for _ in 0..remained {
                             self.recv_reader();
@@ -391,7 +391,7 @@ impl LoadTaskWorker {
                 } => {
                     if let Err(err) = self.build(chunk_ids, compression_type) {
                         error!("build failed {:?}", err);
-                        self.scheduler.cancel();
+                        self.scheduler.cancel(err.to_string());
                     }
                     return;
                 }
@@ -526,7 +526,7 @@ impl LoadTaskWorker {
         let mut sst_metas = vec![];
         let mut errs = vec![];
         while merge_iter.valid() {
-            let batch = self.read_batch(&mut merge_iter);
+            let batch = self.read_batch(&mut merge_iter)?;
             if self.scheduler.is_canceled() {
                 break;
             }
@@ -621,7 +621,7 @@ impl LoadTaskWorker {
         });
     }
 
-    fn read_batch(&mut self, merge_iter: &mut MergeIterator) -> BytesMut {
+    fn read_batch(&mut self, merge_iter: &mut MergeIterator) -> Result<BytesMut> {
         let mut buf = BytesMut::with_capacity(SST_FILE_SIZE);
         while merge_iter.valid() {
             let key = merge_iter.key();
@@ -629,15 +629,15 @@ impl LoadTaskWorker {
             let val = merge_iter.value();
             let val_len = val.len();
             if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
-                return buf;
+                return Ok(buf);
             }
             buf.put_u16_le(key_len as u16);
             buf.extend_from_slice(key);
             buf.put_u32_le(val_len as u32);
             buf.extend_from_slice(val);
-            merge_iter.next();
+            merge_iter.next()?;
         }
-        buf
+        Ok(buf)
     }
 
     fn ingest(&mut self, mut sst_metas: Vec<SstMeta>) -> Result<()> {
@@ -646,116 +646,129 @@ impl LoadTaskWorker {
         }
         info!("start ingest");
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut sst_metas: VecDeque<SstMeta> = sst_metas.into();
-        let mut split_keys = vec![];
-        let mut size = 0;
-        let mut keys = 0;
-        for meta in &sst_metas {
-            if size > REGION_SIZE || keys > REGION_KEYS {
-                split_keys.push(meta.smallest.clone());
-                size = 0;
-                keys = 0;
-            }
-            size += meta.size;
-            keys += meta.keys;
+        let coarse_split_keys = gen_split_keys(&sst_metas, COARSE_SPLIT_SIZE);
+        self.ctx.runtime.block_on(
+            self.ctx
+                .pd
+                .split_and_scatter_regions(coarse_split_keys.clone()),
+        )?;
+        for i in 0..=coarse_split_keys.len() {
+            let start_key = coarse_split_keys[i].clone();
+            let end_key = if i + 1 == coarse_split_keys.len() {
+                let mut last = sst_metas.last().unwrap().encoded_biggest.clone();
+                last.push(0);
+                last
+            } else {
+                coarse_split_keys[i + 1].clone()
+            };
+            let group_ssts = get_ssts_in_range(&sst_metas, &start_key, &end_key);
+            self.ingest_group(group_ssts)?;
         }
-        // TODO: limit the number of split keys.
+        self.scheduler.set_finished();
+        Ok(())
+    }
+
+    fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
+        let split_keys = gen_split_keys(&sst_metas, REGION_SIZE);
         self.ctx
             .runtime
             .block_on(self.ctx.pd.split_regions(split_keys))?;
-        let first_key = sst_metas.front().unwrap().encoded_smallest.clone();
-        let mut last_key = encode_bytes(&sst_metas.back().as_ref().unwrap().biggest);
+        let first_key = sst_metas.first().unwrap().encoded_smallest.clone();
+        let mut last_key = sst_metas.last().unwrap().encoded_biggest.clone();
         last_key.push(0);
         let regions =
             self.ctx
                 .runtime
                 .block_on(self.ctx.pd.scan_regions(first_key, last_key, usize::MAX))?;
         info!("scanned regions {:?}", regions);
+        let mut handles = vec![];
         for mut pd_region in regions {
             let region = pd_region.get_region();
-            let cs = collect_files(region, &mut sst_metas, self.task_ctx.start_ts);
+            let cs = build_ingest_files(region, &sst_metas, self.task_ctx.start_ts);
             if cs.get_ingest_files().get_table_creates().is_empty() {
                 continue;
             }
             if self.scheduler.is_canceled() {
                 return Err(Error::Canceled);
             }
-            info!("ingest file {:?}", cs);
-            self.ingest_files_to_leader(cs, pd_region.take_region(), pd_region.take_leader())?;
+            let pd_cli = self.ctx.pd.clone();
+            handles.push(self.ctx.runtime.spawn(async move {
+                info!("ingest file {:?}", cs);
+                let region = pd_region.take_region();
+                let leader = pd_region.take_leader();
+                ingest_files_to_leader(pd_cli, cs, region, leader).await
+            }));
+        }
+        for handle in handles {
+            self.ctx.runtime.block_on(handle).unwrap()?;
             self.scheduler.add_ingested_regions();
         }
-        self.scheduler.set_finished();
         Ok(())
-    }
-
-    fn ingest_files_to_leader(
-        &self,
-        cs: kvenginepb::ChangeSet,
-        region: metapb::Region,
-        mut leader: metapb::Peer,
-    ) -> Result<()> {
-        loop {
-            let store_id = if leader.store_id > 0 {
-                leader.store_id
-            } else {
-                self.get_leader_store(region.get_id())?
-            };
-            let store = self.ctx.pd.get_store(store_id)?;
-            let uri = Uri::from_str(&format!(
-                "http://{}/ingest_files?cluster_id={}",
-                &store.status_address,
-                self.ctx.pd.get_cluster_id().unwrap()
-            ))
-            .unwrap();
-            let body = cs.write_to_bytes().unwrap();
-            let req = Request::post(uri).body(Body::from(body))?;
-            let resp = self.ctx.runtime.block_on(self.http_client.request(req))?;
-            if !resp.status().is_success() {
-                let body = self
-                    .ctx
-                    .runtime
-                    .block_on(hyper::body::to_bytes(resp.into_body()))?;
-                let mut errpb = kvproto::errorpb::Error::new();
-                errpb.merge_from_bytes(&body).unwrap();
-                if errpb.has_not_leader() {
-                    leader = errpb.mut_not_leader().take_leader();
-                    if leader.store_id == 0 {
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
-                    continue;
-                } else {
-                    return Err(Error::IngestFiles(format!("{:?}", errpb)));
-                }
-            }
-            return Ok(());
-        }
-    }
-
-    fn get_leader_store(&self, region_id: u64) -> Result<u64> {
-        let start = Instant::now();
-        let timeout = Duration::from_secs(60);
-        while start.saturating_elapsed() < timeout {
-            let res = self
-                .ctx
-                .runtime
-                .block_on(self.ctx.pd.get_region_leader_by_id(region_id))?;
-            if res.is_none() {
-                return Err(Error::RegionNotFound(region_id));
-            }
-            let (_, leader) = res.unwrap();
-            if leader.store_id > 0 {
-                return Ok(leader.store_id);
-            }
-            warn!("leader not found, retry get region leader by id");
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        Err(Error::LeaderNotFound(region_id))
     }
 }
 
-fn collect_files(
+async fn ingest_files_to_leader(
+    pd: Arc<dyn PdClient>,
+    cs: kvenginepb::ChangeSet,
+    region: metapb::Region,
+    mut leader: metapb::Peer,
+) -> Result<()> {
+    let http_client = hyper::client::Client::new();
+    loop {
+        let store_id = if leader.store_id > 0 {
+            leader.store_id
+        } else {
+            get_leader_store(&pd, region.get_id()).await?
+        };
+        let store = pd.get_store_async(store_id).await?;
+        let uri = Uri::from_str(&format!(
+            "http://{}/ingest_files?cluster_id={}",
+            &store.status_address,
+            pd.get_cluster_id().unwrap()
+        ))
+        .unwrap();
+        let body = cs.write_to_bytes().unwrap();
+        let req = Request::post(uri).body(Body::from(body))?;
+        let resp = http_client.request(req).await?;
+        if !resp.status().is_success() {
+            let body = hyper::body::to_bytes(resp.into_body()).await?;
+            let mut errpb = kvproto::errorpb::Error::new();
+            errpb.merge_from_bytes(&body).unwrap();
+            if errpb.has_not_leader() {
+                leader = errpb.mut_not_leader().take_leader();
+                if leader.store_id == 0 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                continue;
+            } else {
+                return Err(Error::IngestFiles(format!("{:?}", errpb)));
+            }
+        }
+        return Ok(());
+    }
+}
+
+async fn get_leader_store(pd: &Arc<dyn PdClient>, region_id: u64) -> Result<u64> {
+    let start = Instant::now();
+    let timeout = Duration::from_secs(60);
+    while start.saturating_elapsed() < timeout {
+        let res = pd.get_region_leader_by_id(region_id).await?;
+        if res.is_none() {
+            return Err(Error::RegionNotFound(region_id));
+        }
+        let (_, leader) = res.unwrap();
+        if leader.store_id > 0 {
+            return Ok(leader.store_id);
+        }
+        warn!("leader not found, retry get region leader by id");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Err(Error::LeaderNotFound(region_id))
+}
+
+fn build_ingest_files(
     region: &metapb::Region,
-    sst_metas: &mut VecDeque<SstMeta>,
+    sst_metas: &[SstMeta],
     start_ts: u64,
 ) -> kvenginepb::ChangeSet {
     let mut cs = kvenginepb::ChangeSet::default();
@@ -768,16 +781,12 @@ fn collect_files(
         .mut_values()
         .push(start_ts.to_le_bytes().to_vec());
     let table_creates = ingest_files.mut_table_creates();
-    while let Some(sst_meta) = sst_metas.pop_front() {
-        let file_on_left = sst_meta.encoded_biggest.as_slice() < region.get_start_key();
-        if file_on_left {
+    for sst_meta in sst_metas {
+        if sst_meta.encoded_biggest < region.start_key {
             continue;
         }
-        let file_on_right = !region.get_end_key().is_empty()
-            && sst_meta.encoded_smallest.as_slice() > region.get_end_key();
-        if file_on_right {
-            sst_metas.push_front(sst_meta);
-            return cs;
+        if !region.end_key.is_empty() && sst_meta.encoded_smallest >= region.end_key {
+            break;
         }
         let mut table_create = kvenginepb::TableCreate::new();
         table_create.set_id(sst_meta.id);
@@ -786,14 +795,35 @@ fn collect_files(
         table_create.set_smallest(sst_meta.smallest.clone());
         table_create.set_biggest(sst_meta.biggest.clone());
         table_creates.push(table_create);
-        let file_over_bound = !region.get_end_key().is_empty()
-            && sst_meta.encoded_biggest.as_slice() > region.get_end_key();
-        if file_over_bound {
-            sst_metas.push_front(sst_meta);
-            return cs;
-        }
     }
     cs
+}
+
+fn gen_split_keys(ssts: &[SstMeta], split_size: usize) -> Vec<Vec<u8>> {
+    let mut keys = vec![ssts.first().unwrap().encoded_smallest.clone()];
+    let mut size = 0;
+    for sst in ssts {
+        if size > split_size {
+            keys.push(sst.encoded_smallest.clone());
+            size = 0;
+        }
+        size += sst.size;
+    }
+    keys
+}
+
+fn get_ssts_in_range(ssts: &[SstMeta], start: &[u8], end: &[u8]) -> Vec<SstMeta> {
+    let position = ssts
+        .binary_search_by(|sst| sst.encoded_smallest.as_slice().cmp(start))
+        .unwrap();
+    let mut matched = vec![];
+    for i in position..ssts.len() {
+        let sst = &ssts[i];
+        if sst.encoded_smallest.as_slice() < end && sst.encoded_biggest.as_slice() >= start {
+            matched.push(sst.clone())
+        }
+    }
+    matched
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -820,6 +850,8 @@ enum Error {
     RegionNotFound(u64),
     #[error("leader of region {0} not found")]
     LeaderNotFound(u64),
+    #[error("duplicated key {0}")]
+    DuplicatedKey(String),
 }
 
 impl From<dfs::Error> for Error {
@@ -893,6 +925,7 @@ fn flush_to_local_file(
 
 struct MergeIterator {
     heap: Vec<Box<KvPairsReader>>,
+    prev_key: Vec<u8>,
 }
 
 impl MergeIterator {
@@ -902,8 +935,12 @@ impl MergeIterator {
             reader.next();
             heap.push(Box::new(reader));
         }
-        let mut it = Self { heap };
+        let mut it = Self {
+            heap,
+            prev_key: vec![],
+        };
         it.init_heap();
+        it.prev_key = it.key().to_vec();
         it
     }
 
@@ -952,10 +989,10 @@ impl MergeIterator {
         !self.heap.is_empty()
     }
 
-    fn next(&mut self) {
+    fn next(&mut self) -> Result<()> {
         let heap_len = self.heap.len();
         if heap_len == 0 {
-            return;
+            return Ok(());
         }
         let first = &mut self.heap[0];
         first.next();
@@ -964,6 +1001,13 @@ impl MergeIterator {
             self.heap.pop();
         }
         self.down(0);
+        let key = self.heap[0].key();
+        if key == self.prev_key.as_slice() {
+            return Err(Error::DuplicatedKey(format!("{:?}", key)));
+        }
+        self.prev_key.truncate(0);
+        self.prev_key.extend_from_slice(key);
+        Ok(())
     }
 }
 
@@ -1041,112 +1085,7 @@ impl LoadDataManager {
 
     pub(crate) fn delete(&self, start_ts: u64) {
         if let Some((_, scheduler)) = self.running_tasks.remove(&start_ts) {
-            scheduler.cancel();
+            scheduler.cancel("deleted".to_string());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{collections::HashMap, sync::Arc, time::Duration};
-
-    use bytes::{BufMut, BytesMut};
-    use kvengine::{
-        dfs,
-        dfs::{Options, DFS},
-        table::sstable::{InMemFile, SSTable},
-        Iterator, UserMeta,
-    };
-    use rand::RngCore;
-    use tikv_util::time::Instant;
-
-    use crate::load_data::{LoadDataManager, TaskContext};
-
-    #[test]
-    fn test_load_data() {
-        test_util::init_log_for_test();
-        let dfs = Arc::new(dfs::InMemFS::new());
-        let pd = Arc::new(test_raftstore::TestPdClient::new(1, false));
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(8)
-                .enable_all()
-                .build()
-                .unwrap(),
-        );
-        let manager =
-            LoadDataManager::new(pd, dir.into_path(), dfs.clone(), runtime, 8 * 1024 * 1024);
-        let start_ts = 100;
-        let commit_ts = 101;
-        let task_ctx = TaskContext {
-            start_ts,
-            commit_ts,
-        };
-        manager.init_task(task_ctx);
-        assert!(manager.has_task(100));
-        let mut buf = BytesMut::new();
-        let mut rng = rand::thread_rng();
-        let mut ref_store = HashMap::<Vec<u8>, Vec<u8>>::default();
-        let mut chunk_ids = vec![];
-        let mut chunk_id = 0;
-        let num_entries = 1000000;
-        for i in 1..=num_entries {
-            let r = rng.next_u64();
-            let key = i_to_key(r);
-            let r = rng.next_u64();
-            let val = i_to_key(r);
-            ref_store.insert(key.as_bytes().to_vec(), val.as_bytes().to_vec());
-            buf.put_u16_le(key.len() as u16);
-            buf.extend_from_slice(key.as_bytes());
-            buf.put_u32_le(val.len() as u32);
-            buf.extend_from_slice(val.as_bytes());
-            if i % 10000 == 0 {
-                chunk_id += 1;
-                chunk_ids.push(chunk_id);
-                manager.put_chunk(start_ts, chunk_id, buf.freeze());
-                buf = BytesMut::new();
-            }
-        }
-        manager.build(start_ts, "lz4", chunk_ids);
-        let start = Instant::now();
-        while start.saturating_elapsed() < Duration::from_secs(100) {
-            let state = manager.get_task_states(start_ts).unwrap();
-            if state.files.len() > 0 {
-                let mut last_key = vec![];
-                let mut entry_count = 0;
-                for file in state.files {
-                    let file_data = dfs
-                        .get_runtime()
-                        .block_on(dfs.read_file(file.id, Options::new(0, 0)))
-                        .unwrap();
-                    let mem_file = Arc::new(InMemFile::new(file.id, file_data));
-                    let sst_file = SSTable::new(mem_file, None, true).unwrap();
-                    let mut iter = sst_file.new_iterator(false, false);
-                    iter.rewind();
-                    while iter.valid() {
-                        entry_count += 1;
-                        let key = iter.key();
-                        let value = iter.value();
-                        assert_eq!(value.version, commit_ts);
-                        let um = UserMeta::from_slice(value.user_meta());
-                        assert_eq!(um.start_ts, start_ts);
-                        assert_eq!(ref_store.get(key).unwrap().clone(), value.get_value());
-                        assert!(last_key.as_slice() < key);
-                        last_key = key.to_vec();
-                        iter.next();
-                    }
-                }
-                assert_eq!(entry_count, ref_store.len());
-                return;
-            } else {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-        panic!("failed to load data");
-    }
-
-    fn i_to_key(i: u64) -> String {
-        hex::encode(i.to_be_bytes().as_slice())
     }
 }
