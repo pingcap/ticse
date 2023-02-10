@@ -472,7 +472,7 @@ impl<E: KvEngine> CoprocessorHost<E> {
         apply_ctx: &mut ApplyCtxInfo<'_>,
     ) -> bool {
         let mut ctx = ObserverContext::new(region);
-        if !cmd.response.has_admin_response() {
+        if !cmd.request.has_admin_request() {
             for observer in &self.registry.query_observers {
                 let observer = observer.observer.inner();
                 if observer.post_exec_query(&mut ctx, cmd, apply_state, region_state, apply_ctx) {
@@ -1144,10 +1144,10 @@ mod tests {
             pending_delete_ssts: &mut pending_delete_ssts,
             delete_ssts: &mut delete_ssts,
         };
-        let apply_state = RaftApplyState::default();
+        let mut apply_state = RaftApplyState::default();
         let region_state = RegionState::default();
         let cmd = Cmd::default();
-        host.post_exec(&region, &cmd, &apply_state, &region_state, &mut info);
+        host.post_exec(&region, &cmd, &mut apply_state, &region_state, &mut info);
         index += ObserverIndex::PostExecQuery as usize;
         assert_all!([&ob.called], &[index]);
 
