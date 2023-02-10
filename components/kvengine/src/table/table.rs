@@ -3,6 +3,7 @@
 #[cfg(not(all(version_encoding = "varint", external_link_encoding = "varint")))]
 use std::mem::size_of;
 use std::{convert::TryInto, io, ptr, result, slice};
+
 #[cfg(any(version_encoding = "varint", external_link_encoding = "varint"))]
 use bincode::{DefaultOptions, Options};
 #[cfg(not(all(version_encoding = "varint", external_link_encoding = "varint")))]
