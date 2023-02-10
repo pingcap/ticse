@@ -7,7 +7,6 @@ use std::{
         HashMap, VecDeque,
     },
     fmt::{self, Display, Formatter},
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::SyncSender,

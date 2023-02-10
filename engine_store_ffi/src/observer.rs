@@ -1,13 +1,11 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    ops::{DerefMut, Sub},
+    ops::DerefMut,
     path::PathBuf,
     str::FromStr,
     sync::{atomic::Ordering, mpsc, Arc, Mutex, RwLock},
 };
-
-use crate::time::{Instant, Duration};
 
 use collections::HashMap;
 use engine_tiflash::FsStatsExt;
@@ -28,7 +26,7 @@ use raftstore::{
         StoreSizeInfo, UpdateSafeTsObserver,
     },
     store,
-    store::{check_sst_for_ingestion, fsm::{apply::ApplyResult, ExecResult}, rlog, snap::plain_file_used, SnapKey},
+    store::{check_sst_for_ingestion, rlog, snap::plain_file_used, SnapKey},
 };
 use sst_importer::SstImporter;
 use tikv_util::{debug, error, info, warn};
@@ -105,11 +103,6 @@ pub struct TiFlashObserver {
     pub snap_handle_pool_size: usize,
     pub apply_snap_pool: Option<Arc<ThreadPool<TaskCell>>>,
     pub pending_delete_ssts: Arc<RwLock<Vec<SstMetaInfo>>>,
-
-    commited_locks: Arc<Mutex<HashMap<(Vec<u8>, u64), Vec<u8>>>>,
-    last_commited_locks: Arc<Mutex<HashMap<(Vec<u8>, u64), Vec<u8>>>>,
-    last_switch_time: Arc<Mutex<Instant>>,
-
 }
 
 impl Clone for TiFlashObserver {
@@ -123,9 +116,6 @@ impl Clone for TiFlashObserver {
             snap_handle_pool_size: self.snap_handle_pool_size,
             apply_snap_pool: self.apply_snap_pool.clone(),
             pending_delete_ssts: self.pending_delete_ssts.clone(),
-            commited_locks: self.commited_locks.clone(),
-            last_commited_locks: self.last_commited_locks.clone(),
-            last_switch_time: self.last_switch_time.clone(),
         }
     }
 }
@@ -156,9 +146,6 @@ impl TiFlashObserver {
             snap_handle_pool_size,
             apply_snap_pool: Some(Arc::new(snap_pool)),
             pending_delete_ssts: Arc::new(RwLock::new(vec![])),
-            commited_locks: Arc::new(Mutex::new(Default::default())),
-            last_commited_locks: Arc::new(Mutex::new(Default::default())),
-            last_switch_time: Arc::new(Mutex::new(Instant::now())),
         }
     }
 
@@ -273,27 +260,6 @@ impl TiFlashObserver {
         let lock_bin = self
             .engine_store_server_helper
             .get_lock_by_key(region_id, &lock_key);
-        let commit_key = (lock_key.clone(), commit_ts.into());
-
-        let mut commited_locks = self.commited_locks.lock().unwrap();
-        let mut last_commited_locks = self.last_commited_locks.lock().unwrap();
-        let mut last_switch_time = self.last_switch_time.lock().unwrap();
-
-        if commited_locks.contains_key(&commit_key)
-            || last_commited_locks.contains_key(&commit_key) {
-            warn!(
-                "duplicated commit for key {:?}, region id {}, commit ts {}, log index {}",
-                k, region_id, commit_ts, log_index,
-            );
-        } else {
-            commited_locks.insert(commit_key, lock_bin.to_vec());
-        }
-        let now = Instant::now();
-        if now.sub(*last_switch_time) > Duration::from_secs(60) {
-            *last_switch_time = now;
-            *last_commited_locks = commited_locks.clone();
-            commited_locks.clear();
-        }
         if lock_bin.is_empty() {
             warn!(
                 "get empty lock, region id {} key {:?}, commit ts {}, log index {}",

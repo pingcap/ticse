@@ -2,7 +2,6 @@
 
 use std::{
     fmt::{self, Debug, Formatter},
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
