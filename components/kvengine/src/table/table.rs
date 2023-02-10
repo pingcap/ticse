@@ -1,7 +1,8 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{convert::TryInto, io, mem::size_of, ptr, result, slice};
-
+#[cfg(not(all(version_encoding = "varint", external_link_encoding = "varint")))]
+use std::mem::size_of;
+use std::{convert::TryInto, io, ptr, result, slice};
 #[cfg(any(version_encoding = "varint", external_link_encoding = "varint"))]
 use bincode::{DefaultOptions, Options};
 #[cfg(not(all(version_encoding = "varint", external_link_encoding = "varint")))]
@@ -112,7 +113,7 @@ pub struct Version(pub u64);
 impl Version {
     #[cfg(version_encoding = "varint")]
     pub fn serialize(buf: &mut [u8], version: u64) -> usize {
-        serialize(&mut buf[offset..], self.version)
+        serialize(buf, version)
     }
 
     #[cfg(not(version_encoding = "varint"))]
@@ -139,7 +140,7 @@ impl Version {
     }
 
     #[inline(always)]
-    #[cfg(not(varint_encoding = "varint"))]
+    #[cfg(not(version_encoding = "varint"))]
     fn serialized_size(_version: u64) -> usize {
         size_of::<u64>()
     }
