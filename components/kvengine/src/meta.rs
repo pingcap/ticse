@@ -110,12 +110,13 @@ impl ShardMeta {
         if self.has_file_at_level(id, level) {
             self.files.remove(&id);
         } else {
-            warn!(
-                "ShardMeta.delete_file {} not match, request level {}, current level {:?}",
-                id,
-                level,
-                self.file_level(id)
-            );
+            match self.file_level(id) {
+                Some(current_level) => warn!(
+                    "ShardMeta.delete_file {}: level not match, request {}, current {}",
+                    id, level, current_level,
+                ),
+                None => warn!("ShardMeta.delete_file {}: already deleted", id),
+            }
         }
     }
 
@@ -652,8 +653,6 @@ trait MetaReader {
 mod tests {
     use std::iter::{FromIterator, Iterator};
 
-    use kvenginepb::TableDelete;
-
     use super::*;
 
     #[test]
@@ -716,29 +715,29 @@ mod tests {
             (202, FileMeta::new(0, 2, b"", b"")),
         ];
 
-        // compaction_level, top_deletes, bottom_deletes, result_files (None: is_duplicated_compaction)
-        struct Case(u32, &'static [u64], &'static [u64], Option<&'static [u64]>);
+        // comp_level, top_deletes, bottom_deletes, is_duplicated, result_files
+        struct Case(u32, &'static [u64], &'static [u64], bool, &'static [u64]);
         let cases: Vec<Case> = vec![
             // delete top
-            Case(0, &[1], &[], Some(&[101, 102, 201, 202])),
-            Case(1, &[101], &[], Some(&[1, 102, 201, 202])),
+            Case(0, &[1], &[], false, &[101, 102, 201, 202]),
+            Case(1, &[101], &[], false, &[1, 102, 201, 202]),
             // delete bottom
-            Case(0, &[], &[102], Some(&[1, 101, 201, 202])),
-            Case(1, &[], &[201, 202], Some(&[1, 101, 102])),
+            Case(0, &[], &[102], false, &[1, 101, 201, 202]),
+            Case(1, &[], &[201, 202], false, &[1, 101, 102]),
             // delete both top & bottom
-            Case(1, &[102], &[202], Some(&[1, 101, 201])),
+            Case(1, &[102], &[202], false, &[1, 101, 201]),
             // top deleted
-            Case(0, &[888], &[], None),
-            Case(1, &[888], &[], None),
+            Case(0, &[888], &[], true, &[1, 101, 102, 201, 202]),
+            Case(1, &[888], &[], true, &[1, 101, 102, 201, 202]),
             // bottom deleted
-            Case(1, &[], &[888], None),
+            Case(1, &[], &[888], true, &[1, 101, 102, 201, 202]),
             // bottom level not match
-            Case(1, &[], &[101], None),
+            Case(1, &[], &[101], true, &[1, 101, 102, 201, 202]),
             // top level not match
-            Case(1, &[201], &[], None),
+            Case(1, &[201], &[202], true, &[1, 101, 102, 201]),
         ];
 
-        for (idx, Case(comp_level, top_deletes, bottom_deletes, result_files)) in
+        for (idx, Case(comp_level, top_deletes, bottom_deletes, is_duplicated, result_files)) in
             cases.into_iter().enumerate()
         {
             let meta = ShardMeta {
@@ -761,18 +760,15 @@ mod tests {
 
                 assert_eq!(
                     meta.is_duplicated_compaction(&mut comp),
-                    result_files.is_none(),
+                    is_duplicated,
                     "case {}",
                     idx
                 );
 
-                if let Some(result_files) = result_files {
-                    meta.apply_compaction(&comp);
-
-                    assert_eq!(result_files.len() + 1, meta.files.len());
-                    for id in result_files {
-                        assert!(meta.files.contains_key(id), "case {} file id {}", idx, id);
-                    }
+                meta.apply_compaction(&comp);
+                assert_eq!(result_files.len() + 1, meta.files.len());
+                for id in result_files {
+                    assert!(meta.files.contains_key(id), "case {} file id {}", idx, id);
                 }
             }
 
@@ -781,7 +777,7 @@ mod tests {
                 let mut table_change = pb::TableChange::default();
                 let table_deletes = table_change.mut_table_deletes();
                 for &id in top_deletes {
-                    let deleted = TableDelete {
+                    let deleted = pb::TableDelete {
                         id,
                         level: comp_level,
                         ..Default::default()
@@ -789,7 +785,7 @@ mod tests {
                     table_deletes.push(deleted);
                 }
                 for &id in bottom_deletes {
-                    let deleted = TableDelete {
+                    let deleted = pb::TableDelete {
                         id,
                         level: comp_level + 1,
                         ..Default::default()
@@ -824,24 +820,22 @@ mod tests {
                     let mut meta = meta.clone();
                     assert_eq!(
                         meta.is_duplicated_change_set(&mut cs),
-                        result_files.is_none(),
+                        is_duplicated,
                         "case {} cs {:?}",
                         idx,
                         cs,
                     );
 
-                    if let Some(result_files) = result_files {
-                        meta.apply_change_set(&cs);
-                        assert_eq!(result_files.len(), meta.files.len());
-                        for id in result_files {
-                            assert!(
-                                meta.files.contains_key(id),
-                                "case {} cs {:?} file id {}",
-                                idx,
-                                cs,
-                                id
-                            );
-                        }
+                    meta.apply_change_set(&cs);
+                    assert_eq!(result_files.len(), meta.files.len());
+                    for id in result_files {
+                        assert!(
+                            meta.files.contains_key(id),
+                            "case {} cs {:?} file id {}",
+                            idx,
+                            cs,
+                            id
+                        );
                     }
                 }
             }
