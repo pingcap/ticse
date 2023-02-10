@@ -472,7 +472,7 @@ impl<E: KvEngine> CoprocessorHost<E> {
         apply_ctx: &mut ApplyCtxInfo<'_>,
     ) -> bool {
         let mut ctx = ObserverContext::new(region);
-        if !cmd.response.has_admin_response() && !cmd.request.has_admin_request() {
+        if !cmd.request.has_admin_request() {
             for observer in &self.registry.query_observers {
                 let observer = observer.observer.inner();
                 if observer.post_exec_query(&mut ctx, cmd, apply_state, region_state, apply_ctx) {
