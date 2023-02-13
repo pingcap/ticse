@@ -110,13 +110,13 @@ impl ShardMeta {
         if self.has_file_at_level(id, level) {
             self.files.remove(&id);
         } else {
-            match self.file_level(id) {
-                Some(current_level) => warn!(
-                    "ShardMeta.delete_file {}: level not match, request {}, current {}",
-                    id, level, current_level,
-                ),
-                None => warn!("ShardMeta.delete_file {}: already deleted", id),
-            }
+            warn!(
+                "{} ShardMeta.delete_file: already deleted or level not match, request {}(L{}), current {:?}",
+                self.tag(),
+                id,
+                level,
+                self.file_level(id),
+            );
         }
     }
 
