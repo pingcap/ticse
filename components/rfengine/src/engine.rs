@@ -33,6 +33,8 @@ use crate::{
 };
 
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
+// TODO: move to same place with other peer states in components/rfstore/src/store/util.rs
+pub const REGION_KEY_SPACE_ID_KEY: &[u8] = &[64];
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and persists them to disk.

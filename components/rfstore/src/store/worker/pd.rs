@@ -10,7 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::{ApiV2, KeyMode, KvFormat};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CFNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
@@ -50,6 +49,7 @@ use yatp::Remote;
 use crate::{
     store::{
         Callback, CasualMessage, PeerMsg, PeerTag, RegionIDVer, RegionMap, StoreInfo, StoreMsg,
+        util::get_region_keyspace_id_str,
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -553,26 +553,8 @@ impl PdRunner {
         self.remote.spawn(f);
     }
 
-    pub fn get_region_keyspace_id(region: &metapb::Region) -> Option<String> {
-        // If the api-version of region range is api v2,
-        // it will collect region store size by keyspace id label.
-        let startkey = region.start_key.as_slice();
-        let endkey = region.end_key.as_slice();
-
-        let start_key_mode = ApiV2::parse_key_mode(startkey);
-        let end_key_mode = ApiV2::parse_key_mode(endkey);
-
-        if (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
-            && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
-        {
-            let keyspace_id_str = ApiV2::get_keyspace_id_str(startkey);
-            return Some(keyspace_id_str);
-        }
-        None
-    }
-
     pub fn set_storage_size_metric(region: &metapb::Region, kv_size: Option<u64>) {
-        let keyspace_id = PdRunner::get_region_keyspace_id(region);
+        let keyspace_id = get_region_keyspace_id_str(region);
         let region_id = region.get_id();
         let region_id_string = region_id.to_string();
         let region_id_str = region_id_string.as_str();

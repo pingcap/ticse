@@ -5,6 +5,7 @@ use std::{
     fmt::{Debug, Display, Formatter},
 };
 
+use api_version::{ApiV2, KeyMode, KvFormat, api_v2::KEYSPACE_ID_LEN};
 use bytes::{BufMut, Bytes, BytesMut};
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest};
 use protobuf::Message;
@@ -297,4 +298,32 @@ pub(crate) fn raw_end_key(region: &metapb::Region) -> Vec<u8> {
 
 pub fn region_has_peer(region: &metapb::Region, peer_id: u64) -> bool {
     region.get_peers().iter().any(|p| p.id == peer_id)
+}
+
+
+fn is_api_v2_region(region: &metapb::Region) -> bool {
+    let startkey = region.start_key.as_slice();
+    let endkey = region.end_key.as_slice();
+
+    let start_key_mode = ApiV2::parse_key_mode(startkey);
+    let end_key_mode = ApiV2::parse_key_mode(endkey);
+
+    (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
+        && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
+}
+
+pub(crate) fn get_region_keyspace_id_str(region: &metapb::Region) -> Option<String> {
+    if is_api_v2_region(region) {
+        let keyspace_id_str = ApiV2::get_keyspace_id_str(region.start_key.as_slice());
+        return Some(keyspace_id_str);
+    }
+    None
+}
+
+pub(crate) fn get_region_keyspace_id(region: &metapb::Region) -> Option<[u8; KEYSPACE_ID_LEN]> {
+    if is_api_v2_region(region) {
+        let keyspace_id = ApiV2::get_keyspace_id(region.start_key.as_slice());
+        return Some(keyspace_id);
+    }
+    None
 }

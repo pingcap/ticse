@@ -234,6 +234,11 @@ impl Worker {
             .map(|p| (p.peer_id, p.get_files()))
             .collect();
         for peer in manifest.mut_peers().iter_mut() {
+            if let Some(keyspace_id) = peer.get_states().iter().find(|s|s.get_key() == REGION_KEY_SPACE_ID_KEY) {
+                let value = keyspace_id.get_value();
+                let id = api_version::ApiV2::get_u32_keyspace_id(api_version::ApiV2::get_keyspace_id(value));
+                info!("key space id of peer {} is {}", peer.peer_id, id);
+            }
             let peer_id = peer.get_peer_id();
             let mut peer_rlog_files = peer.get_files().to_vec();
             peer_rlog_files.sort_by(|l, r| l.first_index.cmp(&r.first_index));
