@@ -3058,7 +3058,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=keyspace_support#9d64a5cf486f22543349842d808dfe27da593e9b"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-6.6-keyspace#65b26afea318be73cda3f251552ca7705a898536"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
