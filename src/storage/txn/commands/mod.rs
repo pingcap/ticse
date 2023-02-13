@@ -159,19 +159,10 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
                 req.take_context(),
             )
         } else {
-            let pessimistic_actions = req.take_pessimistic_actions();
-            // TODO: pick https://github.com/tikv/tikv/pull/13121 to introduce "deferred constraint check".
-            if pessimistic_actions
-                .iter()
-                .any(|&action| action == PrewriteRequestPessimisticAction::DoConstraintCheck)
-            {
-                warn!("prewrite pessimistic action \"DoConstraintCheck\" is not supported and ignored";
-                    "primary_lock" => &log_wrappers::Value::key(req.get_primary_lock()),
-                    "start_version" => req.get_start_version());
-            }
-            let is_pessimistic_lock = pessimistic_actions
+            let is_pessimistic_lock = req
+                .take_pessimistic_actions()
                 .into_iter()
-                .map(|action| action == PrewriteRequestPessimisticAction::DoPessimisticCheck);
+                .map(|action| action != PrewriteRequestPessimisticAction::SkipPessimisticCheck);
             let mutations = req
                 .take_mutations()
                 .into_iter()
