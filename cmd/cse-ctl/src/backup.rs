@@ -312,7 +312,6 @@ fn get_backup_config(
         incremental,
         wal_epoch: 0,
         start_offset: 0,
-        last_rlog_files: String::new(),
     };
     if incremental {
         let store_meta = backup_meta
@@ -323,14 +322,6 @@ fn get_backup_config(
         let last_wal = store_meta.get_wal_chunks().last().unwrap();
         config.wal_epoch = last_wal.epoch;
         config.start_offset = last_wal.get_end_off();
-        if store_meta.has_manifest() {
-            // Only raft log files are useful to avoid re-upload duplicated files.
-            let mut manifest = store_meta.get_manifest().clone();
-            for peer_meta in manifest.mut_peers().iter_mut() {
-                peer_meta.clear_states();
-            }
-            config.last_rlog_files = base64::encode(manifest.write_to_bytes().unwrap());
-        }
     }
     config
 }
