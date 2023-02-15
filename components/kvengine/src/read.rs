@@ -60,7 +60,7 @@ pub struct SnapAccess {
 
 impl SnapAccess {
     pub fn new(shard: &Shard) -> Self {
-        let core = Arc::new(SnapAccessCore::new(shard, false));
+        let core = Arc::new(SnapAccessCore::new(shard));
         Self { core }
     }
 
@@ -96,11 +96,12 @@ pub struct SnapAccessCore {
 }
 
 impl SnapAccessCore {
-    pub fn new(shard: &Shard, compaction: bool) -> Self {
+    pub fn new(shard: &Shard) -> Self {
         let base_version = shard.base_version;
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
+        let compaction = shard.ready_to_compact();
         if compaction {
             warn!("compaction: {}", compaction);
         }
@@ -185,7 +186,7 @@ impl SnapAccessCore {
         );
         shard.id = cs.shard_id;
         shard.set_data(data);
-        Self::new(&shard, cs.has_compaction())
+        Self::new(&shard)
     }
 
     pub fn new_iterator(
@@ -205,7 +206,7 @@ impl SnapAccessCore {
         };
         let blob_table_map = if !self.compaction {
             Some(self.data.blob_table_map.clone())
-        }  else {
+        } else {
             None
         };
         if self.compaction {

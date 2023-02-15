@@ -248,7 +248,6 @@ impl EngineCore {
     }
 
     fn apply_compaction(&self, shard: &Shard, cs: &ChangeSet) {
-        // FIXME: Reify Blobtables from persistent data
         let comp = cs.get_compaction();
         let mut del_files = HashMap::new();
         if comp.conflicted {
@@ -267,6 +266,7 @@ impl EngineCore {
         let mut new_blobs = data.blob_tbls.clone();
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();
+        assert!(!is_blob_file(comp.level));
         if comp.level == 0 {
             new_l0s.retain(|x| {
                 let is_deleted = comp.get_top_deletes().contains(&x.id());

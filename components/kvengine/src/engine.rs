@@ -431,13 +431,8 @@ impl EngineCore {
                     let mut buf = BytesMut::with_capacity(builder.estimated_size());
                     let res = builder.finish(0, &mut buf);
                     let level = meta.get_ingest_level(&res.smallest, &res.biggest);
-                    if is_blob_file(level) {
-                        let mut blob_create = kvenginepb::BlobCreate::new();
-                        blob_create.set_id(id);
-                        blob_create.set_smallest(res.smallest);
-                        blob_create.set_biggest(res.biggest);
-                        ingest_files.mut_blob_creates().push(blob_create);
-                    } else if level == 0 {
+                    assert!(!is_blob_file(level));
+                    if level == 0 {
                         let mut offsets = vec![buf.len() as u32; NUM_CFS];
                         offsets[0] = 0;
                         for offset in offsets {
