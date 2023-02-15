@@ -2,18 +2,19 @@
 
 use std::{
     cmp,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt, mem,
     path::{Path, PathBuf},
-    sync::{atomic, atomic::AtomicU64, Arc, RwLock},
+    sync::{Arc, RwLock},
     thread,
     time::Duration,
 };
 
+use bytes::Bytes;
 use cloud_server::TiKVServer;
 use file_system::{IORateLimitMode, IORateLimiter};
 use itertools::Itertools;
-use kvengine::{dfs::S3FS, IDVer, ShardMeta, ShardStats, ShardTag};
+use kvengine::{dfs::S3FS, FileMeta, IDVer, ShardMeta, ShardStats, ShardTag};
 use kvenginepb as pb;
 use pd_client::PdClient;
 use rfengine::RfEngine;
@@ -96,18 +97,27 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     let flush_cnt = cluster.flush_mem_table()?;
     println!("Flush mem-table for {} shards", flush_cnt);
 
-    // get backup shards ready
+    // trim over bound shards
+    // TODO: trim over bound in `distribute_tables_to_target_regions` to avoid unnecessary trimming.
+    let trimmed_shards_cnt = cluster.trim_over_bound_shards()?;
+    println!("Trim {} over bound shards", trimmed_shards_cnt);
+
+    // gather tables
+    let backup_tables = cluster.gather_tables();
+    let tables_cnt = backup_tables.len();
+    println!("Gather {} SSTables", tables_cnt,);
+
+    // distribute tables to target regions
     let target_regions = runtime.block_on(get_target_regions(
         &pd_client,
         &keyspace_start,
         &keyspace_end,
     ))?;
-    let (aligned_regions, trimmed_shards_cnt) = cluster.rearrange_shards(target_regions)?;
+    let target_shards = distribute_tables_to_target_regions(backup_tables, target_regions);
     println!(
-        "Rearrange shards finished, trim {} over bound shards, merge {} backup shards to {} target regions",
-        trimmed_shards_cnt,
-        cluster.shards_count(),
-        aligned_regions.len()
+        "Distribute {} SSTables to {} target regions",
+        tables_cnt,
+        target_shards.len(),
     );
 
     // restore shards
@@ -119,7 +129,7 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct BackupShard {
     pub region_id: u64,
     pub store_id: u64,
@@ -181,11 +191,76 @@ impl BackupShard {
     }
 }
 
-#[derive(Debug, PartialEq)]
-struct AlignedRegion {
-    target_region: RawRegion,
-    backup_shards_id: Vec<u64>,
+struct BackupTableMeta {
+    pub id: u64,
+    pub version: u64,
+
+    // NOTE: `file_meta.biggest` is EXCLUSIVE, to access uniformly with `shard.end()` by `end` method.
+    file_meta: FileMeta,
+    // `Some` when over bound, otherwise `None`.
+    start: Option<Bytes>,
+    end: Option<Bytes>,
 }
+
+impl BackupTableMeta {
+    pub fn new(shard: &BackupShard, file_id: u64, original_meta: &FileMeta) -> Self {
+        let version = shard.meta.base_version + shard.meta.seq;
+
+        let mut exclusive_biggest = original_meta.biggest.to_vec();
+        exclusive_biggest.push(0u8);
+        let file_meta = FileMeta {
+            cf: original_meta.cf,
+            level: original_meta.level,
+            smallest: original_meta.smallest.clone(),
+            biggest: exclusive_biggest.into(),
+        };
+
+        let start = if file_meta.smallest < shard.start() {
+            Some(shard.start().to_vec().into())
+        } else {
+            None
+        };
+        let end = if file_meta.biggest > shard.end() {
+            Some(shard.end().to_vec().into())
+        } else {
+            None
+        };
+
+        BackupTableMeta {
+            id: file_id,
+            file_meta,
+            version,
+            start,
+            end,
+        }
+    }
+
+    pub fn start(&self) -> &[u8] {
+        self.start
+            .as_ref()
+            .unwrap_or(&self.file_meta.smallest)
+            .as_ref()
+    }
+
+    // NOTE: `end` is exclusive.
+    pub fn end(&self) -> &[u8] {
+        self.end
+            .as_ref()
+            .unwrap_or(&self.file_meta.biggest)
+            .as_ref()
+    }
+
+    pub fn smallest(&self) -> &[u8] {
+        self.file_meta.smallest.as_ref()
+    }
+
+    pub fn inclusive_biggest(&self) -> &[u8] {
+        let len = self.file_meta.biggest.len();
+        &self.file_meta.biggest[..len - 1]
+    }
+}
+
+type BackupTableMetaMap = BTreeMap<Vec<u8>, Vec<BackupTableMeta>>;
 
 struct BackupCluster {
     path: PathBuf,
@@ -209,9 +284,6 @@ struct BackupCluster {
     shards_need_flush: HashMap<u64, Vec<u64>>,
 
     meta_applier: Option<Arc<MetaApplier>>,
-
-    // To generate shard id for local merge.
-    next_shard_id: AtomicU64,
 }
 
 impl BackupCluster {
@@ -236,7 +308,6 @@ impl BackupCluster {
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             meta_applier: None,
-            next_shard_id: Default::default(),
         };
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
@@ -259,10 +330,6 @@ impl BackupCluster {
             cluster.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
         }
         Ok(cluster)
-    }
-
-    fn next_shard_id(&self) -> u64 {
-        self.next_shard_id.fetch_add(1, atomic::Ordering::Release)
     }
 
     fn setup_raft_engine(
@@ -416,10 +483,6 @@ impl BackupCluster {
             self.shards_need_flush.insert(store_id, shards_need_flush);
         }
 
-        let max_shard_id = self.shards.keys().max().unwrap();
-        self.next_shard_id
-            .store(max_shard_id + 1, atomic::Ordering::Relaxed);
-
         self.verify_shards()
     }
 
@@ -502,19 +565,6 @@ impl BackupCluster {
         }
 
         Ok((leader_shards, sorted_shards))
-    }
-
-    fn insert_merged_shard(&mut self, shard: BackupShard) {
-        assert!(self.get_shard(shard.region_id).is_none());
-
-        let region_id = shard.region_id;
-        self.store_shards
-            .entry(shard.store_id)
-            .and_modify(|ids| ids.push(region_id))
-            .or_insert_with(|| vec![region_id]);
-        self.shards.insert(region_id, shard);
-
-        // Do NOT insert `sorted_shards` as the new merged shard overlap with existing shards.
     }
 
     fn verify_shards(&self) -> RestoreResult<()> {
@@ -641,69 +691,28 @@ impl BackupCluster {
         Err(box_err!("wait_for_mem_table_flush timeout"))
     }
 
-    // NOTE: `sorted_backup_shards_id` & `sorted_target_regions` must be sorted by start_key.
-    fn align_regions_impl(
-        sorted_backup_shards_id: &[u64],
-        backup_shards: &HashMap<u64, BackupShard>,
-        sorted_target_regions: Vec<RawRegion>,
-    ) -> Vec<AlignedRegion> {
-        let mut aligned_regions = Vec::with_capacity(sorted_target_regions.len());
-        let mut idx = 0;
-
-        let key_in_shard =
-            |key: &[u8], shard: &BackupShard| key >= shard.start() && key < shard.end();
-
-        let get_backup_shard =
-            |idx: usize| backup_shards.get(&sorted_backup_shards_id[idx]).unwrap();
-
-        for target_region in sorted_target_regions {
-            // Check overlapping with previous backup_region.
-            if idx > 0 && key_in_shard(target_region.get_start_key(), get_backup_shard(idx - 1)) {
-                idx -= 1;
-            }
-
-            let mut aligned_shards_id = vec![];
-            while idx < sorted_backup_shards_id.len()
-                && get_backup_shard(idx).start() < target_region.get_end_key()
-            {
-                aligned_shards_id.push(sorted_backup_shards_id[idx]);
-                idx += 1;
-            }
-
-            aligned_regions.push(AlignedRegion {
-                target_region,
-                backup_shards_id: aligned_shards_id,
-            });
-        }
-
-        aligned_regions
+    pub fn gather_tables(&self) -> BackupTableMetaMap {
+        Self::gather_tables_impl(&self.shards)
     }
 
-    fn get_aligned_regions(&self, target_regions: Vec<RawRegion>) -> Vec<AlignedRegion> {
-        let target_regions_count = target_regions.len();
-        let start_key = target_regions.first().unwrap().get_start_key().to_vec();
-        let end_key = target_regions.last().unwrap().get_end_key().to_vec();
+    fn gather_tables_impl(shards: &HashMap<u64, BackupShard>) -> BackupTableMetaMap {
+        let mut backup_tables = BackupTableMetaMap::new();
+        for shard in shards.values() {
+            for (&file_id, original_meta) in shard.meta.all_files() {
+                let table = BackupTableMeta::new(shard, file_id, original_meta);
+                if backup_tables.contains_key(table.start()) {
+                    backup_tables.get_mut(table.start()).unwrap().push(table);
+                } else {
+                    backup_tables.insert(table.start().to_vec(), vec![table]);
+                }
+            }
+        }
 
-        let aligned_regions =
-            Self::align_regions_impl(&self.sorted_shards, &self.shards, target_regions);
+        for tables in backup_tables.values_mut() {
+            tables.sort_by(|a, b| Ord::cmp(a.end(), b.end()))
+        }
 
-        assert_eq!(target_regions_count, aligned_regions.len());
-        let first_shard_id = *aligned_regions
-            .first()
-            .unwrap()
-            .backup_shards_id
-            .first()
-            .unwrap();
-        assert_eq!(self.get_shard(first_shard_id).unwrap().start(), start_key);
-        let last_shard_id = *aligned_regions
-            .last()
-            .unwrap()
-            .backup_shards_id
-            .last()
-            .unwrap();
-        assert_eq!(self.get_shard(last_shard_id).unwrap().end(), end_key);
-
-        aligned_regions
+        backup_tables
     }
 
     fn trim_over_bound(&mut self, shard_id: u64) -> RestoreResult<()> {
@@ -725,84 +734,24 @@ impl BackupCluster {
         Ok(())
     }
 
-    fn trim_over_bound_shards(
+    pub fn trim_over_bound_shards(
         &mut self,
-        aligned_regions: &mut [AlignedRegion],
     ) -> RestoreResult<usize /* number of trimmed shards */> {
         let mut trim_shards_cnt = 0_usize;
         let mut unique_shards = HashSet::new();
-        for region in aligned_regions
-            .iter()
-            .filter(|x| x.backup_shards_id.len() > 1)
-        {
-            for shard_id in &region.backup_shards_id {
-                if unique_shards.contains(shard_id) {
-                    continue;
-                }
-                unique_shards.insert(*shard_id);
-
-                // TODO: Run in parallel.
-                self.trim_over_bound(*shard_id)?;
-                trim_shards_cnt += 1;
+        let shards_id: Vec<_> = self.shards.keys().copied().collect();
+        for shard_id in shards_id {
+            if unique_shards.contains(&shard_id) {
+                continue;
             }
+            unique_shards.insert(shard_id);
+
+            // TODO: Run in parallel.
+            self.trim_over_bound(shard_id)?;
+            trim_shards_cnt += 1;
         }
 
         Ok(trim_shards_cnt)
-    }
-
-    fn local_merge_shards(&mut self, shards_id: &[u64]) -> RestoreResult<BackupShard> {
-        // Merge other shards to shards_id[0].
-        let first_shard = self.get_shard(*shards_id.first().unwrap()).unwrap();
-        let region_id = self.next_shard_id();
-        let mut new_shard = BackupShard {
-            region_id,
-            store_id: first_shard.store_id,
-            peer_id: first_shard.peer_id,
-            need_flush_mem_table: false,
-            meta: first_shard.meta.clone(),
-            raw_meta: None,
-        };
-
-        let sequence = cmp::max(new_shard.meta.seq, new_shard.meta.data_sequence) + 1;
-        let mut do_merge = |source: &BackupShard| {
-            new_shard.meta.merge_for_restore(&source.meta, sequence);
-        };
-        shards_id
-            .iter()
-            .skip(1)
-            .for_each(|shard_id| do_merge(self.get_shard(*shard_id).unwrap()));
-
-        Ok(new_shard)
-    }
-
-    pub fn rearrange_shards(
-        &mut self,
-        target_regions: Vec<RawRegion>,
-    ) -> RestoreResult<(
-        Vec<AlignedRegion>,
-        usize, /* number of trimmed shards */
-    )> {
-        let mut aligned_regions = self.get_aligned_regions(target_regions);
-        debug!("aligned_regions: {:?}", aligned_regions);
-
-        let trimmed_shards_cnt = self.trim_over_bound_shards(&mut aligned_regions)?;
-
-        for aligned_region in aligned_regions
-            .iter_mut()
-            .filter(|x| x.backup_shards_id.len() > 1)
-        {
-            let merged_shard = self.local_merge_shards(&aligned_region.backup_shards_id)?;
-
-            debug!(
-                "local_merge_shards: {:?} merge into {:?}",
-                aligned_region.backup_shards_id, merged_shard
-            );
-            aligned_region.backup_shards_id = vec![merged_shard.region_id];
-            self.insert_merged_shard(merged_shard);
-        }
-
-        debug!("aligned_regions: {:?}", aligned_regions);
-        Ok((aligned_regions, trimmed_shards_cnt))
     }
 }
 
@@ -970,6 +919,60 @@ fn verify_regions_boundary(
     Ok(())
 }
 
+// `start`: inclusive, `end`: exclusive.
+fn gather_tables_in_range<'a>(
+    backup_tables: &'a BackupTableMetaMap,
+    start: &[u8],
+    end: &[u8],
+) -> Vec<&'a BackupTableMeta> {
+    let mut result = vec![];
+    // Search table.start() < end.
+    for (_start, tables) in backup_tables.range(..end.to_vec()) {
+        for table in tables.iter().rev() {
+            // Search table.end() > start.
+            if table.end() > start {
+                result.push(table);
+            } else {
+                break;
+            }
+        }
+    }
+    result
+}
+
+fn distribute_tables_to_target_regions(
+    backup_tables: BackupTableMetaMap,
+    regions: Vec<RawRegion>,
+) -> Vec<ShardMeta> {
+    let mut result = Vec::with_capacity(regions.len());
+    for mut region in regions {
+        let mut meta = ShardMeta::default();
+        meta.id = region.id;
+        meta.ver = region.epoch.version;
+        meta.start = region.take_start_key();
+        meta.end = region.take_end_key();
+
+        let region_tables = gather_tables_in_range(&backup_tables, &meta.start, &meta.end);
+        for table in region_tables {
+            // TODO: check & trim over bound here, and run in parallel.
+            meta.add_file(
+                table.id,
+                table.file_meta.cf as i32,
+                table.file_meta.level as u32,
+                table.smallest(),
+                table.inclusive_biggest(),
+            );
+
+            if meta.base_version < table.version {
+                meta.base_version = table.version;
+            }
+        }
+
+        result.push(meta);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{hash_map::Entry, BTreeMap};
@@ -1095,81 +1098,120 @@ mod tests {
     }
 
     #[test]
-    fn test_align_regions() {
-        let cases = vec![
-            // backup_regions, target_regions, align_regions_id
-            (vec![0, 10], vec![0, 10], vec![vec![0]]),
-            (vec![0, 5, 10], vec![0, 5, 10], vec![vec![0], vec![5]]),
-            (
-                vec![0, 3, 6, 10],
-                vec![0, 5, 10],
-                vec![vec![0, 3], vec![3, 6]],
-            ),
-            (
-                vec![0, 5, 10],
-                vec![0, 3, 6, 10],
-                vec![vec![0], vec![0, 5], vec![5]],
-            ),
-            #[cfg_attr(rustfmt, rustfmt_skip)]
-            (
-                vec![   0,       2,                4,       6, 7, 8, 9, 10],
-                vec![   0,       2,       3,       4,       6,          10],
-                vec![vec![0], vec![2], vec![2], vec![4], vec![6,7,8,9]],
-            ),
-        ];
+    fn test_gather_and_distribute_tables() {
+        let mut shard1 = make_shard(1, b"000", b"001");
+        let file101 = make_and_add_file(&mut shard1, 101, 0, 1, b"000", b"000");
 
-        let make_regions = |keys: Vec<u64>| -> Vec<RawRegion> {
-            let mut regions = Vec::with_capacity(keys.len() - 1);
-            for w in keys.as_slice().windows(2) {
-                regions.push(RawRegion {
-                    id: w[0],
-                    raw_start: w[0].to_be_bytes().to_vec(),
-                    raw_end: w[1].to_be_bytes().to_vec(),
-                    ..Default::default()
-                });
-            }
+        let mut shard2 = make_shard(2, b"001", b"003");
+        let file201 = make_and_add_file(&mut shard2, 201, 0, 0, b"000", b"001");
+        let file202 = make_and_add_file(&mut shard2, 202, 0, 1, b"001", b"003");
+        let _file203 = make_and_add_file(&mut shard2, 203, 1, 1, b"002", b"003");
 
-            regions
-        };
+        let exclusive006 = [b'0', b'0', b'6', 0u8];
+        let mut shard3 = make_shard(3, b"003", &exclusive006);
+        let _file301 = make_and_add_file(&mut shard3, 301, 0, 1, b"003", b"006");
 
-        let make_backup_shards = |regions: Vec<RawRegion>| {
-            let mut shards = HashMap::with_capacity(regions.len());
-            let mut shards_id = Vec::with_capacity(regions.len());
-            for mut r in regions {
-                let mut shard = BackupShard::default();
-                shard.region_id = r.id;
-                shard.meta.start = r.take_start_key();
-                shard.meta.end = r.take_end_key();
+        let shards =
+            HashMap::from_iter(vec![(1, shard1.clone()), (2, shard2.clone()), (3, shard3)]);
+        let all_tables = BackupCluster::gather_tables_impl(&shards);
+        assert_eq!(all_tables.len(), 4);
 
-                shards_id.push(shard.region_id);
-                shards.insert(shard.region_id, shard);
-            }
-
-            (shards, shards_id)
-        };
-
-        for (case_idx, (backup_shards_key, target_regions_key, expected_regions_id)) in
-            cases.into_iter().enumerate()
         {
-            let backup_regions = make_regions(backup_shards_key);
-            let (backup_shards, backup_shards_id) = make_backup_shards(backup_regions);
-
-            let target_regions = make_regions(target_regions_key);
-
-            let mut expected = Vec::with_capacity(target_regions.len());
-            for (i, target_region) in target_regions.clone().into_iter().enumerate() {
-                expected.push(AlignedRegion {
-                    target_region,
-                    backup_shards_id: expected_regions_id[i].clone(),
-                });
-            }
-
-            let aligned_regions = BackupCluster::align_regions_impl(
-                &backup_shards_id,
-                &backup_shards,
-                target_regions,
-            );
-            assert_eq!(aligned_regions, expected, "case: {}", case_idx);
+            let tables = all_tables.get(b"000".as_slice()).unwrap();
+            assert_eq!(tables.len(), 1);
+            verify_table(&tables[0], &shard1, &file101, false, false);
         }
+        {
+            let tables = all_tables.get(b"001".as_slice()).unwrap();
+            assert_eq!(tables.len(), 2);
+            verify_table(&tables[0], &shard2, &file201, true, false);
+            verify_table(&tables[1], &shard2, &file202, false, true);
+        }
+
+        verify_tables(&gather_tables_in_range(&all_tables, b"000", b"001"), &[101]);
+        verify_tables(
+            &gather_tables_in_range(&all_tables, b"000", b"002"),
+            &[101, 201, 202],
+        );
+        verify_tables(
+            &gather_tables_in_range(&all_tables, b"000", b"003"),
+            &[101, 201, 202, 203],
+        );
+        verify_tables(
+            &gather_tables_in_range(&all_tables, b"001", b"002"),
+            &[201, 202],
+        );
+        verify_tables(
+            &gather_tables_in_range(&all_tables, b"001", &exclusive006),
+            &[201, 202, 203, 301],
+        );
+    }
+
+    fn make_shard(shard_id: u64, start: &[u8], end: &[u8]) -> BackupShard {
+        let mut meta = ShardMeta::default();
+        meta.start = start.to_vec();
+        meta.end = end.to_vec();
+
+        let mut shard = BackupShard::default();
+        shard.region_id = shard_id;
+        shard.meta = meta;
+        shard
+    }
+
+    fn make_and_add_file(
+        shard: &mut BackupShard,
+        file_id: u64,
+        cf: i8,
+        level: u8,
+        smallest: &[u8],
+        biggest: &[u8],
+    ) -> FileMeta {
+        let file = FileMeta {
+            cf,
+            level,
+            smallest: smallest.to_vec().into(),
+            biggest: biggest.to_vec().into(),
+        };
+        shard.meta.add_file(
+            file_id,
+            file.cf as i32,
+            file.level as u32,
+            &file.smallest,
+            &file.biggest,
+        );
+        file
+    }
+
+    fn verify_table(
+        table: &BackupTableMeta,
+        shard: &BackupShard,
+        file: &FileMeta,
+        smallest_over_bound: bool,
+        biggest_over_bound: bool,
+    ) {
+        assert_eq!(table.file_meta.smallest, file.smallest);
+        assert_eq!(table.start.is_some(), smallest_over_bound);
+        if smallest_over_bound {
+            assert_eq!(table.start(), shard.start());
+        } else {
+            assert_eq!(table.start(), file.smallest);
+        }
+
+        let mut exclusive_biggest = file.biggest.to_vec();
+        exclusive_biggest.push(0u8);
+        assert_eq!(table.file_meta.biggest, exclusive_biggest);
+        assert_eq!(table.inclusive_biggest(), file.biggest);
+        assert_eq!(table.end.is_some(), biggest_over_bound);
+        if biggest_over_bound {
+            assert_eq!(table.end(), shard.end());
+        } else {
+            assert_eq!(table.end(), exclusive_biggest);
+        }
+    }
+
+    fn verify_tables(tables: &[&BackupTableMeta], expect_file_ids: &[u64]) {
+        let mut file_ids: Vec<_> = tables.iter().map(|t| t.id).collect();
+        file_ids.sort();
+        assert_eq!(file_ids, expect_file_ids);
     }
 }

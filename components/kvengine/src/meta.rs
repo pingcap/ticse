@@ -101,7 +101,7 @@ impl ShardMeta {
         fm.level = level as u8;
     }
 
-    fn add_file(&mut self, id: u64, cf: i32, level: u32, smallest: &[u8], biggest: &[u8]) {
+    pub fn add_file(&mut self, id: u64, cf: i32, level: u32, smallest: &[u8], biggest: &[u8]) {
         self.files
             .insert(id, FileMeta::new(cf, level, smallest, biggest));
     }
@@ -503,6 +503,10 @@ impl ShardMeta {
     }
 
     pub fn to_change_set(&self) -> pb::ChangeSet {
+        self.to_change_set_opt(true)
+    }
+
+    pub fn to_change_set_opt(&self, with_files: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let mut snap = pb::Snapshot::new();
@@ -511,23 +515,27 @@ impl ShardMeta {
         snap.set_properties(self.properties.to_pb(self.id));
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
-        for (k, v) in self.files.iter() {
-            if v.level == 0 {
-                let mut l0 = pb::L0Create::new();
-                l0.set_id(*k);
-                l0.set_smallest(v.smallest.to_vec());
-                l0.set_biggest(v.biggest.to_vec());
-                snap.mut_l0_creates().push(l0);
-            } else {
-                let mut tbl = pb::TableCreate::new();
-                tbl.set_id(*k);
-                tbl.set_cf(v.cf as i32);
-                tbl.set_level(v.level as u32);
-                tbl.set_smallest(v.smallest.to_vec());
-                tbl.set_biggest(v.biggest.to_vec());
-                snap.mut_table_creates().push(tbl);
+
+        if with_files {
+            for (k, v) in self.files.iter() {
+                if v.level == 0 {
+                    let mut l0 = pb::L0Create::new();
+                    l0.set_id(*k);
+                    l0.set_smallest(v.smallest.to_vec());
+                    l0.set_biggest(v.biggest.to_vec());
+                    snap.mut_l0_creates().push(l0);
+                } else {
+                    let mut tbl = pb::TableCreate::new();
+                    tbl.set_id(*k);
+                    tbl.set_cf(v.cf as i32);
+                    tbl.set_level(v.level as u32);
+                    tbl.set_smallest(v.smallest.to_vec());
+                    tbl.set_biggest(v.biggest.to_vec());
+                    snap.mut_table_creates().push(tbl);
+                }
             }
         }
+
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
             cs.set_parent(parent.to_change_set());
@@ -540,12 +548,16 @@ impl ShardMeta {
         cs.write_to_bytes().unwrap()
     }
 
-    pub fn all_files(&self) -> Vec<u64> {
+    pub fn all_file_keys(&self) -> Vec<u64> {
         let mut ids = Vec::with_capacity(self.files.len());
         for k in self.files.keys() {
             ids.push(*k);
         }
         ids
+    }
+
+    pub fn all_files(&self) -> &HashMap<u64, FileMeta> {
+        &self.files
     }
 
     pub fn overlap_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
@@ -623,31 +635,14 @@ impl ShardMeta {
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
     }
-
-    pub fn merge_for_restore(&mut self, source: &ShardMeta, sequence: u64) {
-        for (&id, source_file) in &source.files {
-            self.files.insert(id, source_file.clone());
-        }
-        if self.end == source.start {
-            self.end = source.end.clone();
-        } else {
-            self.start = source.start.clone();
-        }
-        self.ver = max(self.ver, source.ver) + 1;
-        let source_mem_tbl_version = source.base_version + source.seq;
-        let target_mem_tbl_version = self.base_version + sequence;
-        self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
-        self.parent = None;
-        self.seq = sequence;
-    }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct FileMeta {
-    pub(crate) cf: i8,
-    pub(crate) level: u8,
-    pub(crate) smallest: Bytes,
-    pub(crate) biggest: Bytes,
+pub struct FileMeta {
+    pub cf: i8,
+    pub level: u8,
+    pub smallest: Bytes,
+    pub biggest: Bytes,
 }
 
 impl FileMeta {

@@ -900,7 +900,11 @@ impl Engine {
             }
             cs
         } else {
-            let shard_for_request = Shard::from_meta(self.get_engine_id(), meta, self.opts.clone());
+            let shard_for_request = Shard::from_change_set(
+                self.get_engine_id(),
+                &meta.to_change_set_opt(false),
+                self.opts.clone(),
+            );
             let mut req = self.new_compact_request(&shard_for_request, 0, 0);
             req.trim_over_bound = true;
             req.in_place_compact_files = overlaps;
