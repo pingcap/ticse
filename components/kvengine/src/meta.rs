@@ -503,10 +503,6 @@ impl ShardMeta {
     }
 
     pub fn to_change_set(&self) -> pb::ChangeSet {
-        self.to_change_set_opt(true)
-    }
-
-    pub fn to_change_set_opt(&self, with_files: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let mut snap = pb::Snapshot::new();
@@ -515,27 +511,23 @@ impl ShardMeta {
         snap.set_properties(self.properties.to_pb(self.id));
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
-
-        if with_files {
-            for (k, v) in self.files.iter() {
-                if v.level == 0 {
-                    let mut l0 = pb::L0Create::new();
-                    l0.set_id(*k);
-                    l0.set_smallest(v.smallest.to_vec());
-                    l0.set_biggest(v.biggest.to_vec());
-                    snap.mut_l0_creates().push(l0);
-                } else {
-                    let mut tbl = pb::TableCreate::new();
-                    tbl.set_id(*k);
-                    tbl.set_cf(v.cf as i32);
-                    tbl.set_level(v.level as u32);
-                    tbl.set_smallest(v.smallest.to_vec());
-                    tbl.set_biggest(v.biggest.to_vec());
-                    snap.mut_table_creates().push(tbl);
-                }
+        for (k, v) in self.files.iter() {
+            if v.level == 0 {
+                let mut l0 = pb::L0Create::new();
+                l0.set_id(*k);
+                l0.set_smallest(v.smallest.to_vec());
+                l0.set_biggest(v.biggest.to_vec());
+                snap.mut_l0_creates().push(l0);
+            } else {
+                let mut tbl = pb::TableCreate::new();
+                tbl.set_id(*k);
+                tbl.set_cf(v.cf as i32);
+                tbl.set_level(v.level as u32);
+                tbl.set_smallest(v.smallest.to_vec());
+                tbl.set_biggest(v.biggest.to_vec());
+                snap.mut_table_creates().push(tbl);
             }
         }
-
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
             cs.set_parent(parent.to_change_set());

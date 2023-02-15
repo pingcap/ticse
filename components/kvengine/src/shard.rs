@@ -122,7 +122,7 @@ impl Shard {
         shard
     }
 
-    pub fn from_change_set(engine_id: u64, cs: &pb::ChangeSet, opt: Arc<Options>) -> Self {
+    pub fn new_for_ingest(engine_id: u64, cs: &pb::ChangeSet, opt: Arc<Options>) -> Self {
         let snap = cs.get_snapshot();
         let mut shard = Self::new(
             engine_id,
@@ -143,7 +143,7 @@ impl Shard {
         shard.meta_seq.store(cs.sequence, Release);
         shard.write_sequence.store(snap.data_sequence, Release);
         info!(
-            "shard {} from_change_set, mem_table_version {}, change {:?}",
+            "ingest shard {} mem_table_version {}, change {:?}",
             shard.tag(),
             shard.load_mem_table_version(),
             &cs,
