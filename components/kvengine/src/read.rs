@@ -621,11 +621,20 @@ impl Iterator {
             let blob_table_map = self.blob_table_map.as_ref().unwrap();
             // FIXME: This should be done in one place.
             let external_link = self.val.get_external_link();
-            let blobtable = blob_table_map.get(&external_link.fid).unwrap();
-            let bytes = blobtable
-                .get(external_link.offset, external_link.len)
-                .unwrap();
-            self.val.set_value(&bytes);
+
+            match blob_table_map.get(&external_link.fid) {
+                Some(blobtable) => {
+                    let bytes = blobtable
+                        .get(external_link.offset, external_link.len)
+                        .unwrap();
+                    self.val.set_value(&bytes);
+                }
+                None => warn!(
+                    "update_item: {:?}, {:?}",
+                    external_link,
+                    blob_table_map.keys().collect::<Vec<&u64>>()
+                ),
+            }
         }
     }
 
