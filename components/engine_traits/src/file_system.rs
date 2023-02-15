@@ -63,10 +63,8 @@ impl GetObjectOptions {
     pub fn is_full_range(&self) -> bool {
         self.start_off == 0 && self.end_off.is_none()
     }
-}
 
-impl ToString for GetObjectOptions {
-    fn to_string(&self) -> String {
+    pub fn range_string(&self) -> String {
         format!(
             "{}-{}",
             self.start_off,

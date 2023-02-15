@@ -369,7 +369,7 @@ impl S3FSCore {
         loop {
             let mut req = self.new_request("GET", &key);
             if !opts.is_full_range() {
-                req.add_header("Range", &opts.to_string());
+                req.add_header("Range", &format!("bytes={}", opts.range_string()));
             }
             let mut result = self.dispatch(req, GetObjectError::from_response).await;
 
@@ -536,8 +536,12 @@ impl ObjectStorage for S3FS {
 #[async_trait]
 impl DFS for S3FS {
     async fn read_file(&self, file_id: u64, _opts: Options) -> crate::dfs::Result<Bytes> {
-        self.get_object(self.file_key(file_id), file_id.to_string(), GetObjectOptions::default())
-            .await
+        self.get_object(
+            self.file_key(file_id),
+            file_id.to_string(),
+            GetObjectOptions::default(),
+        )
+        .await
     }
 
     async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> crate::dfs::Result<()> {

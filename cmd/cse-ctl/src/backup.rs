@@ -366,7 +366,11 @@ async fn get_latest_backup_meta(s3fs: &S3FS, cluster_id: u64) -> Result<ClusterB
     // The last should be the latest one in most cases.
     let last_file = files.last().unwrap();
     let object = s3fs
-        .get_object(last_file.clone(), last_file.clone(), engine_traits::GetObjectOptions::default())
+        .get_object(
+            last_file.clone(),
+            last_file.clone(),
+            engine_traits::GetObjectOptions::default(),
+        )
         .await?;
     let mut meta = ClusterBackupMeta::new();
     meta.merge_from_bytes(&object).unwrap();

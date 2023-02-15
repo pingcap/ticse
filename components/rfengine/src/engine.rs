@@ -21,7 +21,7 @@ use engine_traits::{GetObjectOptions, ObjectStorage};
 use file_system::open_direct_file;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
-use rfenginepb::{ClusterBackupMeta, StoreRaftLogBackupMeta};
+use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{info, mpsc::Sender, time::Instant, warn};
 
 use crate::{
@@ -510,11 +510,90 @@ impl RfEngineCore {
     }
 }
 
+fn restore_all_raft_logs(
+    object_storage: &Arc<dyn ObjectStorage>,
+    store_meta: &StoreBackupMeta,
+    dir: &Path,
+) {
+    let store_id = store_meta.store_id;
+    let raft_file_key = store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id);
+    let raft_file = object_storage
+        .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
+        .unwrap();
+    let (_, rlog_data) = raft_file.first().unwrap();
+    let mut raft_meta = StoreRaftLogBackupMeta::default();
+    let size = rlog_data.len();
+    debug_assert!(size as u64 > store_meta.raft_meta_start_off);
+    raft_meta
+        .merge_from_bytes(&rlog_data.chunk()[store_meta.raft_meta_start_off as usize..size])
+        .unwrap();
+    for (_, keyspace_meta) in raft_meta.raft_logs {
+        for peer in keyspace_meta.get_peers() {
+            let path = raft_log_file_name(dir, peer.peer_id, peer.first_index, peer.last_index);
+            fs::write(
+                path,
+                &rlog_data.chunk()[peer.start_off as usize..peer.end_off as usize],
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn restore_keyspace_raft_logs(
+    object_storage: &Arc<dyn ObjectStorage>,
+    store_meta: &StoreBackupMeta,
+    dir: &Path,
+    keyspace_id: u32,
+) {
+    let store_id = store_meta.store_id;
+    let raft_file_key = store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id);
+    let option = GetObjectOptions {
+        start_off: store_meta.raft_meta_start_off,
+        end_off: None,
+    };
+    let raft_meta_data = object_storage
+        .get_objects(vec![(raft_file_key.clone(), option)])
+        .unwrap();
+    let (_, rlog_meta_data) = raft_meta_data.first().unwrap();
+    let mut raft_meta = StoreRaftLogBackupMeta::default();
+    raft_meta.merge_from_bytes(&rlog_meta_data.chunk()).unwrap();
+    let keyspace_meta = raft_meta
+        .raft_logs
+        .get(&keyspace_id)
+        .expect("keyspace is not found in backup files");
+    info!("get keyspace meta {:?}", keyspace_meta);
+    let peers_backup_meta = keyspace_meta.get_peers();
+    if peers_backup_meta.is_empty() {
+        return;
+    }
+    let option = GetObjectOptions {
+        start_off: peers_backup_meta.first().unwrap().start_off,
+        end_off: Some(peers_backup_meta.last().unwrap().end_off),
+    };
+    let peer_raft_data = object_storage
+        .get_objects(vec![(raft_file_key, option)])
+        .unwrap();
+    let (_, peer_raft_data) = peer_raft_data.first().unwrap();
+    let mut cur_offset = 0;
+    for peer in peers_backup_meta {
+        let path = raft_log_file_name(dir, peer.peer_id, peer.first_index, peer.last_index);
+        let data_len = (peer.end_off - peer.start_off) as usize;
+        fs::write(
+            path,
+            &peer_raft_data.chunk()[cur_offset..cur_offset + data_len],
+        )
+        .unwrap();
+        cur_offset += data_len;
+    }
+}
+
+// If keyspace is none, restore all keyspaces, else, only restore given one.
 pub fn restore(
-    object_storage: Box<dyn ObjectStorage>,
+    object_storage: Arc<dyn ObjectStorage>,
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
     dir: &Path,
+    keyspace: Option<u32>,
 ) {
     let store_meta = cluster_backup
         .get_stores()
@@ -546,26 +625,11 @@ pub fn restore(
         file.write_at(&eof, end_off).unwrap();
         file.sync_data().unwrap();
     }
-    let raft_file_key = store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id);
-    let raft_file = object_storage
-        .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
-        .unwrap();
-    let (_, rlog_data) = raft_file.first().unwrap();
-    let mut raft_meta = StoreRaftLogBackupMeta::default();
-    let size = rlog_data.len();
-    debug_assert!(size as u64 > store_meta.raft_meta_start_off);
-    raft_meta
-        .merge_from_bytes(&rlog_data.chunk()[store_meta.raft_meta_start_off as usize..size])
-        .unwrap();
-    for (_, keyspace_meta) in raft_meta.raft_logs {
-        for peer in keyspace_meta.get_peers() {
-            let path = raft_log_file_name(dir, peer.peer_id, peer.first_index, peer.last_index);
-            fs::write(
-                path,
-                &rlog_data.chunk()[peer.start_off as usize..peer.end_off as usize],
-            )
-            .unwrap();
+    match keyspace {
+        Some(keyspace_id) => {
+            restore_keyspace_raft_logs(&object_storage, store_meta, dir, keyspace_id)
         }
+        None => restore_all_raft_logs(&object_storage, store_meta, dir),
     }
     let manifest_file = OpenOptions::new()
         .create(true)
