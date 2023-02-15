@@ -15,12 +15,15 @@ use std::{
     thread,
 };
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+use api_version::{api_v2, ApiV2};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use file_system::{DirectWriter, IORateLimitMode, IOType};
 use protobuf::Message;
-use rfenginepb::{ChangeSet, RaftLogFile, StoreBackupMeta, WalChunk, StoreRaftLogBackupMeta, KeySpaceBackupMeta, PeerBackupMeta};
+use rfenginepb::{
+    KeySpaceBackupMeta, PeerBackupMeta, RaftLogFile, StoreBackupMeta, StoreRaftLogBackupMeta,
+    WalChunk,
+};
 use slog_global::*;
 use tikv_util::{mpsc::Receiver, time::Instant};
 
@@ -193,6 +196,24 @@ impl Worker {
         });
     }
 
+    fn get_keyspace_id_from_peer(peer_meta: &rfenginepb::PeerMeta) -> u32 {
+        match peer_meta
+            .get_states()
+            .iter()
+            .find(|s| s.get_key() == REGION_KEY_SPACE_ID_KEY)
+        {
+            Some(state) => {
+                let mut value = state.get_value().to_vec();
+                value.insert(0, b'x');
+                ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&value))
+            }
+            None => {
+                debug_assert!(peer_meta.peer_id == 0 && peer_meta.region_id == 0);
+                ApiV2::get_u32_keyspace_id(api_v2::UNKOWN_KEY_SPACE_ID)
+            }
+        }
+    }
+
     // Aggregate all raft logs into one file by keyspace id.
     fn backup_raft_log_files(
         &mut self,
@@ -205,15 +226,11 @@ impl Worker {
         let mut rlog_data_map: HashMap<u64, (RaftLogFile, Vec<u8>)> = HashMap::default(); // peer_id -> (RaftLogFile, raft log data)
         for peer in manifest.mut_peers().iter_mut() {
             let peer_id = peer.get_peer_id();
-            if let Some(keyspace_id) = peer.get_states().iter().find(|s|s.get_key() == REGION_KEY_SPACE_ID_KEY) {
-                let mut value = keyspace_id.get_value().to_vec();
-                value.insert(0, b'x');
-                let id = api_version::ApiV2::get_u32_keyspace_id(api_version::ApiV2::get_keyspace_id(&value));
-                info!("key space id of region {} peer {} is {}", peer.region_id, peer.peer_id, id);
-                keyspace_map.entry(id).and_modify(|k|k.push(peer_id)).or_insert(vec![peer_id]);
-            } else {
-                info!("key space id of region {} peer {} is not found", peer.region_id, peer.peer_id);
-            }
+            let keyspace_id = Self::get_keyspace_id_from_peer(peer);
+            keyspace_map
+                .entry(keyspace_id)
+                .and_modify(|k| k.push(peer_id))
+                .or_insert(vec![peer_id]);
             let mut peer_rlog_files = peer.get_files().to_vec();
             peer_rlog_files.sort_by(|l, r| l.first_index.cmp(&r.first_index));
             let mut peer_rlog_data = vec![];
@@ -372,10 +389,7 @@ pub(crate) fn raft_log_file_key(store_id: u64, peer_id: u64, first: u64, last: u
 }
 
 pub(crate) fn store_raft_log_file_key(store_id: u64, epoch: u32) -> String {
-    format!(
-        "{:016x}/r{:016x}.rlog",
-        store_id, epoch,
-    )
+    format!("{:016x}/r{:016x}.rlog", store_id, epoch,)
 }
 
 pub(crate) fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
@@ -506,15 +520,16 @@ mod tests {
     use bytes::Buf;
     use protobuf::Message;
     use rand::{distributions::Alphanumeric, Rng};
-    use rfenginepb::{ChangeSet, PeerMeta, RaftLogFile, StoreBackupMeta, PeerState, StoreRaftLogBackupMeta};
+    use rfenginepb::{ChangeSet, PeerState, StoreBackupMeta, StoreRaftLogBackupMeta};
+    use slog_global::info;
     use tikv_util::defer;
 
     use crate::{
         log_batch::{RaftLogOp, RaftLogs},
         manifest::{persist_change_set, Manifest},
-        raft_log_file_name,
+        raft_log_file_name, store_raft_log_file_key,
         write_batch::PeerBatch,
-        RfEngine, WalWriter, Worker, REGION_KEY_SPACE_ID_KEY, store_raft_log_file_key,
+        RfEngine, WalWriter, Worker, REGION_KEY_SPACE_ID_KEY,
     };
 
     fn generate_random_str() -> Vec<u8> {
@@ -574,7 +589,9 @@ mod tests {
             cs.mut_peers().push(meta_pb);
         }
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker.backup_raft_log_files(&mut cs, &mut store_meta).unwrap();
+        let (key, object) = worker
+            .backup_raft_log_files(&mut cs, &mut store_meta)
+            .unwrap();
         let raft_file_key = store_raft_log_file_key(engine_id, epoch);
         assert_eq!(raft_file_key, key);
         let mut raft_meta = StoreRaftLogBackupMeta::default();
@@ -604,7 +621,8 @@ mod tests {
                     .find(|p| p.peer_id == peer_id)
                     .unwrap();
                 assert_eq!(peer_meta.get_files().len(), 1);
-                peer_meta.get_files()
+                peer_meta
+                    .get_files()
                     .iter()
                     .find(|f| f.first_index == peer.first_index && f.last_index == peer.last_index)
                     .unwrap();
@@ -651,16 +669,21 @@ mod tests {
         );
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
-        for i in 100..103 {
-            // peers
+        let peers_range = 100..150;
+        for i in peers_range.clone() {
             let peer_id = i;
             let region_id = peer_id * 2;
             let mut meta_pb = rfenginepb::PeerMeta::new();
             meta_pb.set_peer_id(peer_id);
             meta_pb.set_region_id(region_id);
             meta_pb.set_truncated_index(0);
+            let mut state = PeerState::default();
+            state.key = REGION_KEY_SPACE_ID_KEY.to_vec();
+            let keyspace_id = (i as u32 / 5).to_be_bytes();
+            state.value = api_version::ApiV2::get_keyspace_id(&keyspace_id).to_vec();
+            meta_pb.mut_states().push(state);
             let mut peer_raft_log = RaftLogs::default();
-            for j in 0..100 {
+            for j in 0..10 {
                 let first_index = j * 100 + 1;
                 let last_index = (j + 1) * 100;
                 let raft_log_file = generate_rlog_files(
@@ -679,40 +702,61 @@ mod tests {
         }
         // 1. backup
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker.backup_raft_log_files(&mut cs, &mut store_meta).unwrap();
+        let (key, object) = worker
+            .backup_raft_log_files(&mut cs, &mut store_meta)
+            .unwrap();
+        let raft_file_key = store_raft_log_file_key(engine_id, cs.epoch_id);
+        assert_eq!(raft_file_key, key);
 
-        // // 2. restore to new dir
-        // let tmp_dir2 = tempfile::tempdir().unwrap();
-        // let tmp_path2 = tmp_dir2.path();
-        // defer!(fs::remove_dir_all(tmp_path2).unwrap());
-        // // restore raft log files
-        // let (_, peer_id, first_index, last_index) = parse_rlog_backup_key(key.clone());
-        // let file_name = raft_log_file_name(tmp_path2, peer_id, first_index, last_index);
-        // fs::write(file_name, object).unwrap();
-        // // restore manifest file
-        // let manifest = Manifest::open(tmp_path2, AtomicU64::new(engine_id).into()).unwrap();
-        // persist_change_set(&manifest.file, 0, &cs).unwrap();
+        let mut raft_meta = StoreRaftLogBackupMeta::default();
+        let size = object.len();
+        let meta_bytes = &object.chunk()[size - store_meta.raft_meta_size as usize..size];
+        raft_meta.merge_from_bytes(meta_bytes).unwrap();
+        assert_eq!(raft_meta.get_header().version, 1);
 
-        // // 3. open RfEngine with restored dir.
-        // let wal_size = 4 * 1024 * 1024;
-        // // Hack wal file to let RfEngine::open pass.
-        // let mut wal_writer = WalWriter::new(
-        //     tmp_path2,
-        //     wal_size,
-        //     1024,
-        //     AtomicU32::new(cs.epoch_id + 1).into(),
-        // );
-        // wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
-        // // checksum inner should succeeds.
-        // let engine = RfEngine::open(tmp_path2, wal_size, 1024).unwrap();
-        // // 4. Check peer data, restored data should be same with previous one.
-        // for peer_id in 100..103 {
-        //     let cache_peer_data = peer_data_map.get(&peer_id).unwrap();
-        //     for index in 1..=1000 {
-        //         let entry1 = cache_peer_data.get(index);
-        //         let entry2 = engine.get_raft_entry(peer_id, index);
-        //         assert_eq!(entry1, entry2);
-        //     }
-        // }
+        // 2. restore to new dir
+        let tmp_dir2 = tempfile::tempdir().unwrap();
+        let tmp_path2 = tmp_dir2.path();
+        defer!(fs::remove_dir_all(tmp_path2).unwrap());
+        // restore raft log files by keyspace
+        for (keyspace_id, keyspace_data) in raft_meta.get_raft_logs() {
+            assert_eq!(keyspace_id, &keyspace_data.get_keyspace_id());
+            for peer in keyspace_data.get_peers() {
+                let peer_id = peer.peer_id;
+                let data = &object.chunk()[peer.start_off as usize..peer.end_off as usize];
+                info!(
+                    "restore raft log data, peer_id {}, first {}, last {}",
+                    peer_id, peer.first_index, peer.last_index
+                );
+                let file_name =
+                    raft_log_file_name(tmp_path2, peer_id, peer.first_index, peer.last_index);
+                fs::write(file_name, data).unwrap();
+            }
+        }
+        // restore manifest file
+        let manifest = Manifest::open(tmp_path2, AtomicU64::new(engine_id).into()).unwrap();
+        persist_change_set(&manifest.file, 0, &cs).unwrap();
+
+        // 3. open RfEngine with restored dir.
+        let wal_size = 4 * 1024 * 1024;
+        // Hack wal file to let RfEngine::open pass.
+        let mut wal_writer = WalWriter::new(
+            tmp_path2,
+            wal_size,
+            1024,
+            AtomicU32::new(cs.epoch_id + 1).into(),
+        );
+        wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
+        // checksum inner should succeeds.
+        let engine = RfEngine::open(tmp_path2, wal_size, 1024).unwrap();
+        // 4. Check peer data, restored data should be same with previous one.
+        for peer_id in peers_range {
+            let cache_peer_data = peer_data_map.get(&peer_id).unwrap();
+            for index in 1..=1000 {
+                let entry1 = cache_peer_data.get(index);
+                let entry2 = engine.get_raft_entry(peer_id, index);
+                assert_eq!(entry1, entry2);
+            }
+        }
     }
 }

@@ -25,9 +25,9 @@ use super::{util::raft_state_key, RAFT_TRUNCATED_STATE_KEY};
 use crate::{
     errors::*,
     store::{
-        region_state_key, Engines, PeerTag, RaftApplyState, RaftContext, RaftState,
-        RaftTruncatedState, RegionIDVer, StoreMsg, KV_ENGINE_META_KEY, REGION_META_KEY_PREFIX,
-        TERM_KEY, get_region_keyspace_id,
+        get_region_keyspace_id, region_state_key, Engines, PeerTag, RaftApplyState, RaftContext,
+        RaftState, RaftTruncatedState, RegionIDVer, StoreMsg, KV_ENGINE_META_KEY,
+        REGION_META_KEY_PREFIX, TERM_KEY,
     },
 };
 
@@ -689,10 +689,16 @@ pub fn write_peer_state(
     raft_wb.set_state(peer_id, region.get_id(), &key, &state_bin);
     if peer_state == PeerState::Normal {
         let key = rfengine::REGION_KEY_SPACE_ID_KEY;
-        let keyspace_id = get_region_keyspace_id(region).unwrap_or(api_version::api_v2::UNKOWN_KEY_SPACE_ID);
+        let keyspace_id =
+            get_region_keyspace_id(region).unwrap_or(api_version::api_v2::UNKOWN_KEY_SPACE_ID);
         let id = api_version::ApiV2::get_u32_keyspace_id(keyspace_id.clone());
         raft_wb.set_state(peer_id, region.get_id(), &key, &keyspace_id);
-        info!("write region {} peer {} state key space id: {}", region.get_id(), peer_id, id);
+        info!(
+            "write region {} peer {} state key space id: {}",
+            region.get_id(),
+            peer_id,
+            id
+        );
         if keyspace_id == api_version::api_v2::UNKOWN_KEY_SPACE_ID {
             info!("Unknown keyspace region {:?}", region);
         }

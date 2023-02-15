@@ -48,8 +48,8 @@ use yatp::Remote;
 
 use crate::{
     store::{
-        Callback, CasualMessage, PeerMsg, PeerTag, RegionIDVer, RegionMap, StoreInfo, StoreMsg,
-        util::get_region_keyspace_id_str,
+        util::get_region_keyspace_id_str, Callback, CasualMessage, PeerMsg, PeerTag, RegionIDVer,
+        RegionMap, StoreInfo, StoreMsg,
     },
     RaftRouter, RaftStoreRouter,
 };

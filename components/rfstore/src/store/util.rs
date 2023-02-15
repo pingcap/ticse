@@ -5,7 +5,7 @@ use std::{
     fmt::{Debug, Display, Formatter},
 };
 
-use api_version::{ApiV2, KeyMode, KvFormat, api_v2::KEYSPACE_ID_LEN};
+use api_version::{api_v2::KEYSPACE_ID_LEN, ApiV2, KeyMode, KvFormat};
 use bytes::{BufMut, Bytes, BytesMut};
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest};
 use protobuf::Message;
@@ -299,7 +299,6 @@ pub(crate) fn raw_end_key(region: &metapb::Region) -> Vec<u8> {
 pub fn region_has_peer(region: &metapb::Region, peer_id: u64) -> bool {
     region.get_peers().iter().any(|p| p.id == peer_id)
 }
-
 
 fn is_api_v2_region(region: &metapb::Region) -> bool {
     let startkey = region.start_key.as_slice();
