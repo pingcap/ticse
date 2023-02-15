@@ -60,7 +60,7 @@ pub struct SnapAccess {
 
 impl SnapAccess {
     pub fn new(shard: &Shard) -> Self {
-        let core = Arc::new(SnapAccessCore::new(shard));
+        let core = Arc::new(SnapAccessCore::new(shard, false));
         Self { core }
     }
 
@@ -92,14 +92,18 @@ pub struct SnapAccessCore {
     write_sequence: u64,
     data: ShardData,
     get_hint: Mutex<Hint>,
+    compaction: bool,
 }
 
 impl SnapAccessCore {
-    pub fn new(shard: &Shard) -> Self {
+    pub fn new(shard: &Shard, compaction: bool) -> Self {
         let base_version = shard.base_version;
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
+        if compaction {
+            warn!("compaction: {}", compaction);
+        }
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -108,6 +112,7 @@ impl SnapAccessCore {
             managed_ts: 0,
             data,
             get_hint: Mutex::new(Hint::new()),
+            compaction,
         }
     }
 
@@ -123,7 +128,6 @@ impl SnapAccessCore {
                 ids.insert(ln.id, ln.level);
             }
             for blob in snap.get_blob_creates() {
-                warn!("from_change_set: {}", blob.id);
                 ids.insert(blob.id, BIT_BLOB);
             }
         }
@@ -181,7 +185,7 @@ impl SnapAccessCore {
         );
         shard.id = cs.shard_id;
         shard.set_data(data);
-        Self::new(&shard)
+        Self::new(&shard, cs.has_compaction())
     }
 
     pub fn new_iterator(
@@ -199,6 +203,14 @@ impl SnapAccessCore {
         } else {
             u64::MAX
         };
+        let blob_table_map = if !self.compaction {
+            Some(self.data.blob_table_map.clone())
+        }  else {
+            None
+        };
+        if self.compaction {
+            warn!("new_iterator: {}", self.compaction);
+        }
         Iterator {
             all_versions,
             reversed,
@@ -210,7 +222,7 @@ impl SnapAccessCore {
             end: self.clone_end_key(),
             bound: None,
             bound_include: false,
-            blob_table_map: self.data.blob_table_map.clone(),
+            blob_table_map,
         }
     }
 
@@ -227,6 +239,7 @@ impl SnapAccessCore {
     }
 
     fn fetch_value_data(&self, v: table::Value) -> Bytes {
+        assert!(!self.compaction);
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
         let blobtable = self.data.blob_table_map.get(&external_link.fid).unwrap();
@@ -262,7 +275,7 @@ impl SnapAccessCore {
             if let Some(tbl) = &l0.get_cf(cf) {
                 let mut v = tbl.get(key, version, key_hash);
                 path.l0 = path.l0.saturating_add(1);
-                if v.is_valid() {
+                if !self.compaction && v.is_valid() {
                     if v.is_external_link() {
                         v.set_value(&self.fetch_value_data(v.clone()));
                     }
@@ -275,7 +288,7 @@ impl SnapAccessCore {
             let mut v = lh.get(key, version, key_hash);
             path.ln += 1;
             if v.is_valid() {
-                if v.is_external_link() {
+                if !self.compaction && v.is_external_link() {
                     v.set_value(&self.fetch_value_data(v.clone()));
                 }
                 return v;
@@ -429,7 +442,6 @@ impl SnapAccessCore {
         }
         for v in &self.data.blob_tbls {
             count += 1;
-            warn!("to_change_set: {}", v.id());
             // FIXME: Overlap check
             let mut blob = pb::BlobCreate::new();
             blob.set_id(v.id());
@@ -531,7 +543,7 @@ impl SnapAccessCore {
         for lh in &scf.levels {
             let mut v = lh.get_newer(key, version, key_hash);
             if v.is_valid() {
-                if v.is_external_link() {
+                if !self.compaction && v.is_external_link() {
                     v.set_value(&self.fetch_value_data(v.clone()));
                 }
                 return v;
@@ -564,7 +576,7 @@ pub struct Iterator {
     end: Bytes,
     pub bound: Option<Bytes>,
     pub bound_include: bool,
-    blob_table_map: HashMap<u64, BlobTable>,
+    blob_table_map: Option<HashMap<u64, BlobTable>>,
 }
 
 impl Iterator {
@@ -601,10 +613,11 @@ impl Iterator {
         self.key.truncate(0);
         self.key.extend_from_slice(self.inner.key());
         self.val = self.inner.value();
-        if self.val.is_external_link() && !self.val.is_external_data_loaded() {
+        if self.blob_table_map.is_some() && self.val.is_external_link() && !self.val.is_external_data_loaded() {
+            let blob_table_map = self.blob_table_map.as_ref().unwrap();
             // FIXME: This should be done in one place.
             let external_link = self.val.get_external_link();
-            let blobtable = self.blob_table_map.get(&external_link.fid).unwrap();
+            let blobtable = blob_table_map.get(&external_link.fid).unwrap();
             let bytes = blobtable
                 .get(external_link.offset, external_link.len)
                 .unwrap();
