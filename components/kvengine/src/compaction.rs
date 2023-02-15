@@ -938,7 +938,7 @@ impl Engine {
             }
             cs
         } else {
-            let mut req = self.new_compact_request_with_meta(&meta, 0, 0);
+            let mut req = self.new_compact_request_with_meta(meta, 0, 0);
             req.trim_over_bound = true;
             req.in_place_compact_files = overlaps;
             req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());

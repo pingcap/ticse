@@ -4,13 +4,13 @@ use std::{
     cmp,
     collections::{BTreeMap, HashMap, HashSet},
     fmt, mem,
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     thread,
     time::Duration,
 };
 
-use bytes::Bytes;
 use cloud_server::TiKVServer;
 use file_system::{IORateLimitMode, IORateLimiter};
 use itertools::Itertools;
@@ -98,14 +98,13 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     println!("Flush mem-table for {} shards", flush_cnt);
 
     // trim over bound shards
-    // TODO: trim over bound in `distribute_tables_to_target_regions` to avoid unnecessary trimming.
     let trimmed_shards_cnt = cluster.trim_over_bound_shards()?;
     println!("Trim {} over bound shards", trimmed_shards_cnt);
 
-    // gather tables
-    let backup_tables = cluster.gather_tables();
-    let tables_cnt = backup_tables.len();
-    println!("Gather {} SSTables", tables_cnt,);
+    // gather sstables
+    let sstables = cluster.gather_sstables();
+    let sstables_cnt = sstables.len();
+    println!("Gather {} SSTables", sstables_cnt);
 
     // distribute tables to target regions
     let target_regions = runtime.block_on(get_target_regions(
@@ -113,10 +112,10 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
         &keyspace_start,
         &keyspace_end,
     ))?;
-    let target_shards = distribute_tables_to_target_regions(backup_tables, target_regions);
+    let target_shards = distribute_sstables_to_target_regions(sstables, target_regions);
     println!(
         "Distribute {} SSTables to {} target regions",
-        tables_cnt,
+        sstables_cnt,
         target_shards.len(),
     );
 
@@ -191,76 +190,33 @@ impl BackupShard {
     }
 }
 
-struct BackupTableMeta {
+struct BackupSSTableMeta {
     pub id: u64,
     pub version: u64,
-
-    // NOTE: `file_meta.biggest` is EXCLUSIVE, to access uniformly with `shard.end()` by `end` method.
-    file_meta: FileMeta,
-    // `Some` when over bound, otherwise `None`.
-    start: Option<Bytes>,
-    end: Option<Bytes>,
+    pub file_meta: FileMeta,
 }
 
-impl BackupTableMeta {
-    pub fn new(shard: &BackupShard, file_id: u64, original_meta: &FileMeta) -> Self {
-        let version = shard.meta.base_version + shard.meta.seq;
+impl Deref for BackupSSTableMeta {
+    type Target = FileMeta;
+    fn deref(&self) -> &Self::Target {
+        &self.file_meta
+    }
+}
 
-        let mut exclusive_biggest = original_meta.biggest.to_vec();
-        exclusive_biggest.push(0u8);
-        let file_meta = FileMeta {
-            cf: original_meta.cf,
-            level: original_meta.level,
-            smallest: original_meta.smallest.clone(),
-            biggest: exclusive_biggest.into(),
-        };
-
-        let start = if file_meta.smallest < shard.start() {
-            Some(shard.start().to_vec().into())
-        } else {
-            None
-        };
-        let end = if file_meta.biggest > shard.end() {
-            Some(shard.end().to_vec().into())
-        } else {
-            None
-        };
-
-        BackupTableMeta {
+impl BackupSSTableMeta {
+    pub fn new(shard: &BackupShard, file_id: u64, file_meta: &FileMeta) -> Self {
+        Self {
             id: file_id,
-            file_meta,
-            version,
-            start,
-            end,
+            version: shard.meta.base_version + shard.meta.seq,
+            file_meta: file_meta.clone(),
         }
     }
-
-    pub fn start(&self) -> &[u8] {
-        self.start
-            .as_ref()
-            .unwrap_or(&self.file_meta.smallest)
-            .as_ref()
-    }
-
-    // NOTE: `end` is exclusive.
-    pub fn end(&self) -> &[u8] {
-        self.end
-            .as_ref()
-            .unwrap_or(&self.file_meta.biggest)
-            .as_ref()
-    }
-
-    pub fn smallest(&self) -> &[u8] {
-        self.file_meta.smallest.as_ref()
-    }
-
-    pub fn inclusive_biggest(&self) -> &[u8] {
-        let len = self.file_meta.biggest.len();
-        &self.file_meta.biggest[..len - 1]
-    }
 }
 
-type BackupTableMetaMap = BTreeMap<Vec<u8>, Vec<BackupTableMeta>>;
+type BackupSSTableMetaMap = BTreeMap<
+    Vec<u8>,                /* BackupSSTableMeta.smallest */
+    Vec<BackupSSTableMeta>, /* order by BackupSSTableMeta.biggest */
+>;
 
 struct BackupCluster {
     path: PathBuf,
@@ -691,33 +647,36 @@ impl BackupCluster {
         Err(box_err!("wait_for_mem_table_flush timeout"))
     }
 
-    pub fn gather_tables(&self) -> BackupTableMetaMap {
-        Self::gather_tables_impl(&self.shards)
+    pub fn gather_sstables(&self) -> BackupSSTableMetaMap {
+        Self::gather_sstables_impl(&self.shards)
     }
 
-    fn gather_tables_impl(shards: &HashMap<u64, BackupShard>) -> BackupTableMetaMap {
-        let mut backup_tables = BackupTableMetaMap::new();
+    fn gather_sstables_impl(shards: &HashMap<u64, BackupShard>) -> BackupSSTableMetaMap {
+        let mut sstables = BackupSSTableMetaMap::new();
         for shard in shards.values() {
-            for (&file_id, original_meta) in shard.meta.all_files() {
-                let table = BackupTableMeta::new(shard, file_id, original_meta);
-                if backup_tables.contains_key(table.start()) {
-                    backup_tables.get_mut(table.start()).unwrap().push(table);
+            for (&file_id, file_meta) in shard.meta.all_files() {
+                let table = BackupSSTableMeta::new(shard, file_id, file_meta);
+                if sstables.contains_key(table.smallest.as_ref()) {
+                    sstables
+                        .get_mut(table.smallest.as_ref())
+                        .unwrap()
+                        .push(table);
                 } else {
-                    backup_tables.insert(table.start().to_vec(), vec![table]);
+                    sstables.insert(table.smallest.to_vec(), vec![table]);
                 }
             }
         }
 
-        for tables in backup_tables.values_mut() {
-            tables.sort_by(|a, b| Ord::cmp(a.end(), b.end()))
+        for tables in sstables.values_mut() {
+            tables.sort_by(|a, b| Ord::cmp(&a.biggest, &b.biggest))
         }
 
-        backup_tables
+        sstables
     }
 
-    fn trim_over_bound(&mut self, shard_id: u64) -> RestoreResult<()> {
+    fn trim_over_bound(&mut self, shard_id: u64) -> RestoreResult<bool /* has_trim_over_bound */> {
         let shard = self.get_shard(shard_id).unwrap();
-        let kvengine = &self.kv_engines.get(&shard.store_id).unwrap();
+        let kvengine = self.kv_engines.get(&shard.store_id).unwrap();
 
         let res_cs = kvengine.trim_over_bound_by_meta(&shard.meta)?;
         if res_cs.has_trim_over_bound() {
@@ -729,9 +688,10 @@ impl BackupCluster {
             );
             shard.meta.apply_change_set(&res_cs);
             debug!("after apply_trim_over_bound: {:?}", shard);
+            Ok(true)
+        } else {
+            Ok(false)
         }
-
-        Ok(())
     }
 
     pub fn trim_over_bound_shards(
@@ -747,8 +707,9 @@ impl BackupCluster {
             unique_shards.insert(shard_id);
 
             // TODO: Run in parallel.
-            self.trim_over_bound(shard_id)?;
-            trim_shards_cnt += 1;
+            if self.trim_over_bound(shard_id)? {
+                trim_shards_cnt += 1;
+            }
         }
 
         Ok(trim_shards_cnt)
@@ -919,18 +880,19 @@ fn verify_regions_boundary(
     Ok(())
 }
 
-// `start`: inclusive, `end`: exclusive.
-fn gather_tables_in_range<'a>(
-    backup_tables: &'a BackupTableMetaMap,
+// range: [start, end)
+fn gather_sstables_in_range<'a>(
+    sstables: &'a BackupSSTableMetaMap,
     start: &[u8],
     end: &[u8],
-) -> Vec<&'a BackupTableMeta> {
+) -> Vec<&'a BackupSSTableMeta> {
     let mut result = vec![];
-    // Search table.start() < end.
-    for (_start, tables) in backup_tables.range(..end.to_vec()) {
+    // Search table.smallest < end.
+    for (_smallest, tables) in sstables.range(..end.to_vec()) {
+        // Search table.biggest >= start.
+        // Iterate reversely as tables are ordered by biggest.
         for table in tables.iter().rev() {
-            // Search table.end() > start.
-            if table.end() > start {
+            if table.biggest >= start {
                 result.push(table);
             } else {
                 break;
@@ -940,8 +902,8 @@ fn gather_tables_in_range<'a>(
     result
 }
 
-fn distribute_tables_to_target_regions(
-    backup_tables: BackupTableMetaMap,
+fn distribute_sstables_to_target_regions(
+    sstables: BackupSSTableMetaMap,
     regions: Vec<RawRegion>,
 ) -> Vec<ShardMeta> {
     let mut result = Vec::with_capacity(regions.len());
@@ -952,15 +914,14 @@ fn distribute_tables_to_target_regions(
         meta.start = region.take_start_key();
         meta.end = region.take_end_key();
 
-        let region_tables = gather_tables_in_range(&backup_tables, &meta.start, &meta.end);
+        let region_tables = gather_sstables_in_range(&sstables, &meta.start, &meta.end);
         for table in region_tables {
-            // TODO: check & trim over bound here, and run in parallel.
             meta.add_file(
                 table.id,
                 table.file_meta.cf as i32,
                 table.file_meta.level as u32,
-                table.smallest(),
-                table.inclusive_biggest(),
+                &table.smallest,
+                &table.biggest,
             );
 
             if meta.base_version < table.version {
@@ -1098,52 +1059,41 @@ mod tests {
     }
 
     #[test]
-    fn test_gather_and_distribute_tables() {
+    fn test_gather_sstables() {
         let mut shard1 = make_shard(1, b"000", b"001");
-        let file101 = make_and_add_file(&mut shard1, 101, 0, 1, b"000", b"000");
+        make_and_add_file(&mut shard1, 101, 0, 1, b"000", b"000");
 
         let mut shard2 = make_shard(2, b"001", b"003");
-        let file201 = make_and_add_file(&mut shard2, 201, 0, 0, b"000", b"001");
-        let file202 = make_and_add_file(&mut shard2, 202, 0, 1, b"001", b"003");
-        let _file203 = make_and_add_file(&mut shard2, 203, 1, 1, b"002", b"003");
+        make_and_add_file(&mut shard2, 201, 0, 0, b"001", b"001");
+        make_and_add_file(&mut shard2, 202, 0, 1, b"001", b"002");
+        make_and_add_file(&mut shard2, 203, 1, 1, b"002", b"002");
 
-        let exclusive006 = [b'0', b'0', b'6', 0u8];
-        let mut shard3 = make_shard(3, b"003", &exclusive006);
-        let _file301 = make_and_add_file(&mut shard3, 301, 0, 1, b"003", b"006");
+        let mut shard3 = make_shard(3, b"003", b"008");
+        make_and_add_file(&mut shard3, 301, 0, 1, b"003", b"006");
+        make_and_add_file(&mut shard3, 302, 0, 1, b"006", b"007");
+        make_and_add_file(&mut shard3, 303, 1, 1, b"006", b"006");
 
         let shards =
             HashMap::from_iter(vec![(1, shard1.clone()), (2, shard2.clone()), (3, shard3)]);
-        let all_tables = BackupCluster::gather_tables_impl(&shards);
-        assert_eq!(all_tables.len(), 4);
+        let sstables = BackupCluster::gather_sstables_impl(&shards);
+        assert_eq!(sstables.len(), 5);
 
-        {
-            let tables = all_tables.get(b"000".as_slice()).unwrap();
-            assert_eq!(tables.len(), 1);
-            verify_table(&tables[0], &shard1, &file101, false, false);
-        }
-        {
-            let tables = all_tables.get(b"001".as_slice()).unwrap();
-            assert_eq!(tables.len(), 2);
-            verify_table(&tables[0], &shard2, &file201, true, false);
-            verify_table(&tables[1], &shard2, &file202, false, true);
-        }
-
-        verify_tables(&gather_tables_in_range(&all_tables, b"000", b"001"), &[101]);
-        verify_tables(
-            &gather_tables_in_range(&all_tables, b"000", b"002"),
+        verify_sstables(&gather_sstables_in_range(&sstables, b"000", b"001"), &[101]);
+        verify_sstables(
+            &gather_sstables_in_range(&sstables, b"000", b"002"),
             &[101, 201, 202],
         );
-        verify_tables(
-            &gather_tables_in_range(&all_tables, b"000", b"003"),
+        verify_sstables(
+            &gather_sstables_in_range(&sstables, b"000", b"003"),
             &[101, 201, 202, 203],
         );
-        verify_tables(
-            &gather_tables_in_range(&all_tables, b"001", b"002"),
+        verify_sstables(
+            &gather_sstables_in_range(&sstables, b"001", b"002"),
             &[201, 202],
         );
-        verify_tables(
-            &gather_tables_in_range(&all_tables, b"001", &exclusive006),
-            &[201, 202, 203, 301],
+        verify_sstables(
+            &gather_sstables_in_range(&sstables, &append_zero(b"001"), &append_zero(b"006")),
+            &[202, 203, 301, 302, 303],
         );
     }
 
@@ -1182,36 +1132,15 @@ mod tests {
         file
     }
 
-    fn verify_table(
-        table: &BackupTableMeta,
-        shard: &BackupShard,
-        file: &FileMeta,
-        smallest_over_bound: bool,
-        biggest_over_bound: bool,
-    ) {
-        assert_eq!(table.file_meta.smallest, file.smallest);
-        assert_eq!(table.start.is_some(), smallest_over_bound);
-        if smallest_over_bound {
-            assert_eq!(table.start(), shard.start());
-        } else {
-            assert_eq!(table.start(), file.smallest);
-        }
-
-        let mut exclusive_biggest = file.biggest.to_vec();
-        exclusive_biggest.push(0u8);
-        assert_eq!(table.file_meta.biggest, exclusive_biggest);
-        assert_eq!(table.inclusive_biggest(), file.biggest);
-        assert_eq!(table.end.is_some(), biggest_over_bound);
-        if biggest_over_bound {
-            assert_eq!(table.end(), shard.end());
-        } else {
-            assert_eq!(table.end(), exclusive_biggest);
-        }
+    fn verify_sstables(sstables: &[&BackupSSTableMeta], expected_file_ids: &[u64]) {
+        let mut file_ids: Vec<_> = sstables.iter().map(|t| t.id).collect();
+        file_ids.sort();
+        assert_eq!(file_ids, expected_file_ids);
     }
 
-    fn verify_tables(tables: &[&BackupTableMeta], expect_file_ids: &[u64]) {
-        let mut file_ids: Vec<_> = tables.iter().map(|t| t.id).collect();
-        file_ids.sort();
-        assert_eq!(file_ids, expect_file_ids);
+    fn append_zero(key: &[u8]) -> Vec<u8> {
+        let mut res = key.to_vec();
+        res.push(0);
+        res
     }
 }
