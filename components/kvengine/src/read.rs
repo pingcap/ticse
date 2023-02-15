@@ -614,7 +614,10 @@ impl Iterator {
         self.key.truncate(0);
         self.key.extend_from_slice(self.inner.key());
         self.val = self.inner.value();
-        if self.blob_table_map.is_some() && self.val.is_external_link() && !self.val.is_external_data_loaded() {
+        if self.blob_table_map.is_some()
+            && self.val.is_external_link()
+            && !self.val.is_external_data_loaded()
+        {
             let blob_table_map = self.blob_table_map.as_ref().unwrap();
             // FIXME: This should be done in one place.
             let external_link = self.val.get_external_link();
