@@ -51,7 +51,7 @@ fn test_delete_range_recover() {
     let region = cluster.get_pd_client().get_region_info(&[]).unwrap();
     let leader_store_id = region.leader.unwrap().store_id;
     let &stop_node_id = node_ids
-        .into_iter()
+        .iter()
         .find(|&&node_id| cluster.get_store_id(node_id) != leader_store_id)
         .unwrap();
     cluster.set_dfs_delay(Duration::from_millis(10));

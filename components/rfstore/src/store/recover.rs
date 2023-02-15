@@ -190,7 +190,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
 // apply the async change sets directly.
 // And we must exclude property change set, because it has side effect of switch mem-table, if we
 // skip it, later apply flush mem-table would panic.
-fn get_async_change_set(custom: &CustomRaftLog) -> Option<ChangeSet> {
+fn get_async_change_set(custom: &CustomRaftLog<'_>) -> Option<ChangeSet> {
     if rlog::is_engine_meta_log(custom.data.chunk()) {
         let cs = custom.get_change_set().unwrap();
         if !is_property_change_set(&cs) {
