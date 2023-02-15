@@ -43,7 +43,7 @@ message StoreBackupMeta {
     uint64 store_id = 1;
     ChangeSet manifest = 2;
     repeated WalChunk wal_chunks = 3;
-    uint64 raft_meta_size = 4;
+    uint64 raft_meta_start_off = 4;
 }
 
 message WalChunk {

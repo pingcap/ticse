@@ -1055,7 +1055,7 @@ pub struct StoreBackupMeta {
     pub store_id: u64,
     pub manifest: ::protobuf::SingularPtrField<ChangeSet>,
     pub wal_chunks: ::protobuf::RepeatedField<WalChunk>,
-    pub raft_meta_size: u64,
+    pub raft_meta_start_off: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1145,19 +1145,19 @@ impl StoreBackupMeta {
         ::std::mem::replace(&mut self.wal_chunks, ::protobuf::RepeatedField::new())
     }
 
-    // uint64 raft_meta_size = 4;
+    // uint64 raft_meta_start_off = 4;
 
 
-    pub fn get_raft_meta_size(&self) -> u64 {
-        self.raft_meta_size
+    pub fn get_raft_meta_start_off(&self) -> u64 {
+        self.raft_meta_start_off
     }
-    pub fn clear_raft_meta_size(&mut self) {
-        self.raft_meta_size = 0;
+    pub fn clear_raft_meta_start_off(&mut self) {
+        self.raft_meta_start_off = 0;
     }
 
     // Param is passed by value, moved
-    pub fn set_raft_meta_size(&mut self, v: u64) {
-        self.raft_meta_size = v;
+    pub fn set_raft_meta_start_off(&mut self, v: u64) {
+        self.raft_meta_start_off = v;
     }
 }
 
@@ -1198,7 +1198,7 @@ impl ::protobuf::Message for StoreBackupMeta {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
-                    self.raft_meta_size = tmp;
+                    self.raft_meta_start_off = tmp;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -1223,8 +1223,8 @@ impl ::protobuf::Message for StoreBackupMeta {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
-        if self.raft_meta_size != 0 {
-            my_size += ::protobuf::rt::value_size(4, self.raft_meta_size, ::protobuf::wire_format::WireTypeVarint);
+        if self.raft_meta_start_off != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.raft_meta_start_off, ::protobuf::wire_format::WireTypeVarint);
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -1245,8 +1245,8 @@ impl ::protobuf::Message for StoreBackupMeta {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
-        if self.raft_meta_size != 0 {
-            os.write_uint64(4, self.raft_meta_size)?;
+        if self.raft_meta_start_off != 0 {
+            os.write_uint64(4, self.raft_meta_start_off)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -1306,9 +1306,9 @@ impl ::protobuf::Message for StoreBackupMeta {
                     |m: &mut StoreBackupMeta| { &mut m.wal_chunks },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "raft_meta_size",
-                    |m: &StoreBackupMeta| { &m.raft_meta_size },
-                    |m: &mut StoreBackupMeta| { &mut m.raft_meta_size },
+                    "raft_meta_start_off",
+                    |m: &StoreBackupMeta| { &m.raft_meta_start_off },
+                    |m: &mut StoreBackupMeta| { &mut m.raft_meta_start_off },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<StoreBackupMeta>(
                     "StoreBackupMeta",
@@ -1335,7 +1335,7 @@ impl ::protobuf::Clear for StoreBackupMeta {
         self.store_id = 0;
         self.manifest.clear();
         self.wal_chunks.clear();
-        self.raft_meta_size = 0;
+        self.raft_meta_start_off = 0;
         self.unknown_fields.clear();
     }
 }
@@ -1348,7 +1348,7 @@ impl ::protobuf::PbPrint for StoreBackupMeta {
         ::protobuf::PbPrint::fmt(&self.store_id, "store_id", buf);
         ::protobuf::PbPrint::fmt(&self.manifest, "manifest", buf);
         ::protobuf::PbPrint::fmt(&self.wal_chunks, "wal_chunks", buf);
-        ::protobuf::PbPrint::fmt(&self.raft_meta_size, "raft_meta_size", buf);
+        ::protobuf::PbPrint::fmt(&self.raft_meta_start_off, "raft_meta_start_off", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1362,7 +1362,7 @@ impl ::std::fmt::Debug for StoreBackupMeta {
         ::protobuf::PbPrint::fmt(&self.store_id, "store_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.manifest, "manifest", &mut s);
         ::protobuf::PbPrint::fmt(&self.wal_chunks, "wal_chunks", &mut s);
-        ::protobuf::PbPrint::fmt(&self.raft_meta_size, "raft_meta_size", &mut s);
+        ::protobuf::PbPrint::fmt(&self.raft_meta_start_off, "raft_meta_start_off", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3017,31 +3017,31 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     fpb.RaftLogFileB\0:\0\"-\n\tPeerState\x12\r\n\x03key\x18\x01\x20\x01(\
     \x0cB\0\x12\x0f\n\x05value\x18\x02\x20\x01(\x0cB\0:\0\"<\n\x0bRaftLogFil\
     e\x12\x15\n\x0bfirst_index\x18\x01\x20\x01(\x04B\0\x12\x14\n\nlast_index\
-    \x18\x02\x20\x01(\x04B\0:\0\"\x8c\x01\n\x0fStoreBackupMeta\x12\x12\n\x08\
+    \x18\x02\x20\x01(\x04B\0:\0\"\x91\x01\n\x0fStoreBackupMeta\x12\x12\n\x08\
     store_id\x18\x01\x20\x01(\x04B\0\x12#\n\x08manifest\x18\x02\x20\x01(\x0b\
     2\x0f.rfpb.ChangeSetB\0\x12$\n\nwal_chunks\x18\x03\x20\x03(\x0b2\x0e.rfp\
-    b.WalChunkB\0\x12\x18\n\x0eraft_meta_size\x18\x04\x20\x01(\x04B\0:\0\"E\
-    \n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\x20\x01(\rB\0\x12\x13\n\tstart\
-    _off\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x03\x20\x01(\x04B\
-    \0:\0\"\xa8\x02\n\x11ClusterBackupMeta\x12'\n\x06stores\x18\x01\x20\x03(\
-    \x0b2\x15.rfpb.StoreBackupMetaB\0\x12\x14\n\ncluster_id\x18\x02\x20\x01(\
-    \x04B\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x12\n\x08alloc_\
-    id\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07safe_ts\x18\x05\x20\x01(\x04B\0\
-    \x12G\n\rkeyspace_meta\x18\x06\x20\x03(\x0b2..rfpb.ClusterBackupMeta.key\
-    space_meta_MapEntryB\0\x12\x17\n\rmeta_revision\x18\x07\x20\x01(\x03B\0\
-    \x1a4\n\x16keyspace_meta_MapEntry\x12\t\n\x03key\x18\x01(\x0c\x12\x0b\n\
-    \x05value\x18\x02(\x0c:\x028\x01:\0\"z\n\x0ePeerBackupMeta\x12\x11\n\x07\
-    peer_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x02\x20\x01\
-    (\x04B\0\x12\x14\n\nlast_index\x18\x03\x20\x01(\x04B\0\x12\x13\n\tstart_\
-    off\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\x20\x01(\x04B\0\
-    :\0\"T\n\x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\
-    \rB\0\x12%\n\x05peers\x18\x02\x20\x03(\x0b2\x14.rfpb.PeerBackupMetaB\0:\
-    \0\"(\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\x01\x20\x01(\x04B\
-    \0:\0\"\xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\n\x06header\x18\x01\x20\
-    \x01(\x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\traft_logs\x18\x02\x20\
-    \x03(\x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs_MapEntryB\0\x1aJ\n\x12\
-    raft_logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\
-    \x0b2\x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0B\0b\x06proto3\
+    b.WalChunkB\0\x12\x1d\n\x13raft_meta_start_off\x18\x04\x20\x01(\x04B\0:\
+    \0\"E\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\x20\x01(\rB\0\x12\x13\n\t\
+    start_off\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x03\x20\x01(\
+    \x04B\0:\0\"\xa8\x02\n\x11ClusterBackupMeta\x12'\n\x06stores\x18\x01\x20\
+    \x03(\x0b2\x15.rfpb.StoreBackupMetaB\0\x12\x14\n\ncluster_id\x18\x02\x20\
+    \x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x12\n\x08a\
+    lloc_id\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07safe_ts\x18\x05\x20\x01(\
+    \x04B\0\x12G\n\rkeyspace_meta\x18\x06\x20\x03(\x0b2..rfpb.ClusterBackupM\
+    eta.keyspace_meta_MapEntryB\0\x12\x17\n\rmeta_revision\x18\x07\x20\x01(\
+    \x03B\0\x1a4\n\x16keyspace_meta_MapEntry\x12\t\n\x03key\x18\x01(\x0c\x12\
+    \x0b\n\x05value\x18\x02(\x0c:\x028\x01:\0\"z\n\x0ePeerBackupMeta\x12\x11\
+    \n\x07peer_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x02\
+    \x20\x01(\x04B\0\x12\x14\n\nlast_index\x18\x03\x20\x01(\x04B\0\x12\x13\n\
+    \tstart_off\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\x20\x01\
+    (\x04B\0:\0\"T\n\x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\x18\x01\
+    \x20\x01(\rB\0\x12%\n\x05peers\x18\x02\x20\x03(\x0b2\x14.rfpb.PeerBackup\
+    MetaB\0:\0\"(\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\x01\x20\
+    \x01(\x04B\0:\0\"\xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\n\x06header\
+    \x18\x01\x20\x01(\x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\traft_logs\
+    \x18\x02\x20\x03(\x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs_MapEntryB\
+    \0\x1aJ\n\x12raft_logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05valu\
+    e\x18\x02(\x0b2\x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

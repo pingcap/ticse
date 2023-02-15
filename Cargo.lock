@@ -1462,6 +1462,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap 3.2.22",
+ "engine_traits",
  "etcd-client 0.10.2",
  "futures 0.3.15",
  "grpcio",

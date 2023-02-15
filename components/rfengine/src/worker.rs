@@ -261,20 +261,22 @@ impl Worker {
             let mut keyspace_meta = KeySpaceBackupMeta::default();
             keyspace_meta.keyspace_id = keyspace_id;
             for peer_id in peers {
-                let (file, data) = rlog_data_map.remove(&peer_id).unwrap();
-                let mut peer_backup_meta = PeerBackupMeta::default();
-                peer_backup_meta.peer_id = peer_id;
-                peer_backup_meta.start_off = object.len() as u64;
-                object.put_slice(&data);
-                peer_backup_meta.end_off = object.len() as u64;
-                peer_backup_meta.first_index = file.first_index;
-                peer_backup_meta.last_index = file.last_index;
-                keyspace_meta.mut_peers().push(peer_backup_meta);
+                // Peer may has no raft logs, skip the empty peer.
+                if let Some((file, data)) = rlog_data_map.remove(&peer_id) {
+                    let mut peer_backup_meta = PeerBackupMeta::default();
+                    peer_backup_meta.peer_id = peer_id;
+                    peer_backup_meta.start_off = object.len() as u64;
+                    object.put_slice(&data);
+                    peer_backup_meta.end_off = object.len() as u64;
+                    peer_backup_meta.first_index = file.first_index;
+                    peer_backup_meta.last_index = file.last_index;
+                    keyspace_meta.mut_peers().push(peer_backup_meta);
+                }
             }
             rlog_meta.mut_raft_logs().insert(keyspace_id, keyspace_meta);
         }
+        store_meta.raft_meta_start_off = object.len() as u64;
         let meta = rlog_meta.write_to_bytes().unwrap();
-        store_meta.raft_meta_size = meta.len() as u64;
         object.put_slice(&meta);
         Ok((object_key, object.freeze()))
     }
@@ -381,15 +383,8 @@ pub(crate) fn raft_log_file_name(dir: &Path, peer_id: u64, first: u64, last: u64
     ))
 }
 
-pub(crate) fn raft_log_file_key(store_id: u64, peer_id: u64, first: u64, last: u64) -> String {
-    format!(
-        "{:016x}/p{:016x}/{:016x}_{:016x}.rlog",
-        store_id, peer_id, first, last
-    )
-}
-
 pub(crate) fn store_raft_log_file_key(store_id: u64, epoch: u32) -> String {
-    format!("{:016x}/r{:016x}.rlog", store_id, epoch,)
+    format!("{:016x}/r{:016x}.rlog", store_id, epoch)
 }
 
 pub(crate) fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
@@ -596,7 +591,7 @@ mod tests {
         assert_eq!(raft_file_key, key);
         let mut raft_meta = StoreRaftLogBackupMeta::default();
         let size = object.len();
-        let meta_bytes = &object.chunk()[size - store_meta.raft_meta_size as usize..size];
+        let meta_bytes = &object.chunk()[store_meta.raft_meta_start_off as usize..size];
         raft_meta.merge_from_bytes(meta_bytes).unwrap();
         assert_eq!(raft_meta.get_header().version, 1);
         for (keyspace_id, keyspace_data) in raft_meta.get_raft_logs() {
@@ -710,7 +705,7 @@ mod tests {
 
         let mut raft_meta = StoreRaftLogBackupMeta::default();
         let size = object.len();
-        let meta_bytes = &object.chunk()[size - store_meta.raft_meta_size as usize..size];
+        let meta_bytes = &object.chunk()[store_meta.raft_meta_start_off as usize..size];
         raft_meta.merge_from_bytes(meta_bytes).unwrap();
         assert_eq!(raft_meta.get_header().version, 1);
 
@@ -724,10 +719,6 @@ mod tests {
             for peer in keyspace_data.get_peers() {
                 let peer_id = peer.peer_id;
                 let data = &object.chunk()[peer.start_off as usize..peer.end_off as usize];
-                info!(
-                    "restore raft log data, peer_id {}, first {}, last {}",
-                    peer_id, peer.first_index, peer.last_index
-                );
                 let file_name =
                     raft_log_file_name(tmp_path2, peer_id, peer.first_index, peer.last_index);
                 fs::write(file_name, data).unwrap();

@@ -17,11 +17,11 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use dashmap::mapref::one::Ref;
-use engine_traits::ObjectStorage;
+use engine_traits::{GetObjectOptions, ObjectStorage};
 use file_system::open_direct_file;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
-use rfenginepb::ClusterBackupMeta;
+use rfenginepb::{ClusterBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{info, mpsc::Sender, time::Instant, warn};
 
 use crate::{
@@ -524,9 +524,14 @@ pub fn restore(
     maybe_create_wal_files(dir).unwrap();
     let wal_chunks = store_meta.get_wal_chunks();
     if !wal_chunks.is_empty() {
-        let keys: Vec<String> = wal_chunks
+        let keys: Vec<(String, GetObjectOptions)> = wal_chunks
             .iter()
-            .map(|chunk| wal_file_key(store_id, chunk.epoch, chunk.start_off, chunk.end_off))
+            .map(|chunk| {
+                (
+                    wal_file_key(store_id, chunk.epoch, chunk.start_off, chunk.end_off),
+                    GetObjectOptions::default(),
+                )
+            })
             .collect();
         let mut objects = object_storage.get_objects(keys).unwrap();
         objects.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -541,24 +546,26 @@ pub fn restore(
         file.write_at(&eof, end_off).unwrap();
         file.sync_data().unwrap();
     }
-    let mut key_path_map = HashMap::new();
-    for peer in store_meta.get_manifest().get_peers() {
-        for file in peer.get_files() {
-            let rlog_key = raft_log_file_key(
-                store_id,
-                peer.get_peer_id(),
-                file.get_first_index(),
-                file.get_last_index(),
-            );
-            let path = raft_log_file_name(dir, peer.peer_id, file.first_index, file.last_index);
-            key_path_map.insert(rlog_key, path);
+    let raft_file_key = store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id);
+    let raft_file = object_storage
+        .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
+        .unwrap();
+    let (_, rlog_data) = raft_file.first().unwrap();
+    let mut raft_meta = StoreRaftLogBackupMeta::default();
+    let size = rlog_data.len();
+    debug_assert!(size as u64 > store_meta.raft_meta_start_off);
+    raft_meta
+        .merge_from_bytes(&rlog_data.chunk()[store_meta.raft_meta_start_off as usize..size])
+        .unwrap();
+    for (_, keyspace_meta) in raft_meta.raft_logs {
+        for peer in keyspace_meta.get_peers() {
+            let path = raft_log_file_name(dir, peer.peer_id, peer.first_index, peer.last_index);
+            fs::write(
+                path,
+                &rlog_data.chunk()[peer.start_off as usize..peer.end_off as usize],
+            )
+            .unwrap();
         }
-    }
-    let keys: Vec<String> = key_path_map.keys().cloned().collect();
-    let objects = object_storage.get_objects(keys).unwrap();
-    for (key, data) in objects {
-        let path = key_path_map.get(&key).unwrap();
-        fs::write(path, &data).unwrap();
     }
     let manifest_file = OpenOptions::new()
         .create(true)
