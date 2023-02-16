@@ -241,7 +241,7 @@ impl EngineCore {
 
     pub fn ingest(&self, cs: ChangeSet, active: bool) -> Result<()> {
         let engine_id = self.engine_id.load(Ordering::Acquire);
-        let shard = Shard::from_change_set(engine_id, &cs, self.opts.clone());
+        let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone());
         shard.set_active(active);
         let (l0s, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs);
         let old_data = shard.get_data();

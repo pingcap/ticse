@@ -175,6 +175,7 @@ fn test_inplace_restore_tenant_impl(
 
     // Put another data.
     client.put_kv(0..data_count, &i_to_key, i_to_val_142);
+    println!("[{}] another writes done", Local::now().to_rfc3339());
     client.verify_data_with_ref_store();
     assert!(
         client
@@ -183,7 +184,7 @@ fn test_inplace_restore_tenant_impl(
         "case: {}",
         case_name,
     );
-    println!("[{}] another writes done", Local::now().to_rfc3339());
+    println!("[{}] verify ok", Local::now().to_rfc3339());
 
     // Restore tenant.
     let config = restore::RestoreConfig {

@@ -105,7 +105,7 @@ impl ShardMeta {
         fm.level = level as u8;
     }
 
-    fn add_file(&mut self, id: u64, cf: i32, level: u32, smallest: &[u8], biggest: &[u8]) {
+    pub fn add_file(&mut self, id: u64, cf: i32, level: u32, smallest: &[u8], biggest: &[u8]) {
         self.files
             .insert(id, FileMeta::new(cf, level, smallest, biggest));
     }
@@ -577,12 +577,16 @@ impl ShardMeta {
         cs.write_to_bytes().unwrap()
     }
 
-    pub fn all_files(&self) -> Vec<u64> {
+    pub fn all_file_keys(&self) -> Vec<u64> {
         let mut ids = Vec::with_capacity(self.files.len());
         for k in self.files.keys() {
             ids.push(*k);
         }
         ids
+    }
+
+    pub fn all_files(&self) -> &HashMap<u64, FileMeta> {
+        &self.files
     }
 
     pub fn overlap_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
@@ -660,31 +664,14 @@ impl ShardMeta {
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
     }
-
-    pub fn merge_for_restore(&mut self, source: &ShardMeta, sequence: u64) {
-        for (&id, source_file) in &source.files {
-            self.files.insert(id, source_file.clone());
-        }
-        if self.end == source.start {
-            self.end = source.end.clone();
-        } else {
-            self.start = source.start.clone();
-        }
-        self.ver = max(self.ver, source.ver) + 1;
-        let source_mem_tbl_version = source.base_version + source.seq;
-        let target_mem_tbl_version = self.base_version + sequence;
-        self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
-        self.parent = None;
-        self.seq = sequence;
-    }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct FileMeta {
-    pub(crate) cf: i8,
-    pub(crate) level: u8,
-    pub(crate) smallest: Bytes,
-    pub(crate) biggest: Bytes,
+pub struct FileMeta {
+    pub cf: i8,
+    pub level: u8,
+    pub smallest: Bytes,
+    pub biggest: Bytes,
 }
 
 impl FileMeta {

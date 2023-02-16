@@ -122,7 +122,7 @@ impl Shard {
         shard
     }
 
-    pub fn from_change_set(engine_id: u64, cs: &pb::ChangeSet, opt: Arc<Options>) -> Self {
+    pub fn new_for_ingest(engine_id: u64, cs: &pb::ChangeSet, opt: Arc<Options>) -> Self {
         let snap = cs.get_snapshot();
         let mut shard = Self::new(
             engine_id,
@@ -143,37 +143,10 @@ impl Shard {
         shard.meta_seq.store(cs.sequence, Release);
         shard.write_sequence.store(snap.data_sequence, Release);
         info!(
-            "shard {} from_change_set, mem_table_version {}, change {:?}",
+            "ingest shard {} mem_table_version {}, change {:?}",
             shard.tag(),
             shard.load_mem_table_version(),
             &cs,
-        );
-        shard
-    }
-
-    pub fn from_meta(engine_id: u64, meta: &ShardMeta, opt: Arc<Options>) -> Self {
-        let mut shard = Self::new(
-            engine_id,
-            &meta.properties.to_pb(meta.id),
-            meta.ver,
-            &meta.start,
-            &meta.end,
-            opt,
-        );
-        if let Some(parent) = meta.parent.as_ref() {
-            shard.parent_id = parent.id;
-            let mut guard = shard.parent_snap.write().unwrap();
-            *guard = Some(parent.to_change_set().take_snapshot());
-        } else {
-            store_bool(&shard.initial_flushed, true);
-        }
-        shard.base_version.store(meta.base_version, Release);
-        shard.meta_seq.store(meta.seq, Release);
-        shard.write_sequence.store(meta.data_sequence, Release);
-        debug!(
-            "shard {} from_meta, mem_table_version {}",
-            shard.tag(),
-            shard.load_mem_table_version(),
         );
         shard
     }
