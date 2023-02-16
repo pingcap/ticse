@@ -209,7 +209,7 @@ impl Worker {
             }
             None => {
                 debug_assert!(peer_meta.peer_id == 0 && peer_meta.region_id == 0);
-                ApiV2::get_u32_keyspace_id(api_v2::UNKOWN_KEY_SPACE_ID)
+                ApiV2::get_u32_keyspace_id(api_v2::UNKOWN_KEYSPACE_ID)
             }
         }
     }
@@ -230,7 +230,7 @@ impl Worker {
             keyspace_map
                 .entry(keyspace_id)
                 .and_modify(|k| k.push(peer_id))
-                .or_insert(vec![peer_id]);
+                .or_insert_with(|| vec![peer_id]);
             let mut peer_rlog_files = peer.get_files().to_vec();
             peer_rlog_files.sort_by(|l, r| l.first_index.cmp(&r.first_index));
             let mut peer_rlog_data = vec![];
@@ -516,7 +516,6 @@ mod tests {
     use protobuf::Message;
     use rand::{distributions::Alphanumeric, Rng};
     use rfenginepb::{ChangeSet, PeerState, StoreBackupMeta, StoreRaftLogBackupMeta};
-    use slog_global::info;
     use tikv_util::defer;
 
     use crate::{

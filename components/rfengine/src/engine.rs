@@ -556,7 +556,7 @@ fn restore_keyspace_raft_logs(
         .unwrap();
     let (_, rlog_meta_data) = raft_meta_data.first().unwrap();
     let mut raft_meta = StoreRaftLogBackupMeta::default();
-    raft_meta.merge_from_bytes(&rlog_meta_data.chunk()).unwrap();
+    raft_meta.merge_from_bytes(rlog_meta_data.chunk()).unwrap();
     let keyspace_meta = raft_meta
         .raft_logs
         .get(&keyspace_id)

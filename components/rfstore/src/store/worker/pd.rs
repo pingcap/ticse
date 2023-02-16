@@ -1500,8 +1500,6 @@ pub mod tests {
     use byteorder::{BigEndian, ByteOrder};
     use kvproto::metapb::Region;
 
-    use crate::store::PdRunner;
-
     #[test]
     fn test_get_region_keyspace_id() {
         let keyspace_id = 1;
@@ -1515,7 +1513,7 @@ pub mod tests {
             ..Default::default()
         };
 
-        let ks = PdRunner::get_region_keyspace_id(&region);
+        let ks = crate::store::util::get_region_keyspace_id_str(&region);
         match ks {
             None => {
                 unreachable!()
