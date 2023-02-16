@@ -46,7 +46,6 @@ pub const PROP_KEY_SMALLEST: &str = "smallest_key";
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct BlobFooter {
-    pub blob_addrs_offset: u32,
     pub properties_offset: u32,
     pub version: u64,
     pub total_blob_size: u32,
@@ -60,11 +59,7 @@ pub const BLOB_FOOTER_SIZE: usize = mem::size_of::<BlobFooter>();
 
 impl BlobFooter {
     pub fn data_len(&self) -> usize {
-        self.blob_addrs_offset as usize
-    }
-
-    pub fn blob_addrs_len(&self) -> usize {
-        self.properties_offset as usize - self.blob_addrs_offset as usize
+        self.properties_offset as usize
     }
 
     pub fn properties_len(&self, table_size: usize) -> usize {
@@ -86,7 +81,6 @@ impl BlobFooter {
 pub struct BlobTableBuilder {
     version: u64,
     buf: Vec<u8>,
-    blob_addrs: Vec<u32>, // for self-contained blob file.
     checksum_tp: u8,
     compression_tp: u8,
     total_blob_size: u32,
@@ -97,7 +91,6 @@ impl BlobTableBuilder {
         Self {
             version,
             buf: vec![],
-            blob_addrs: vec![],
             checksum_tp,
             compression_tp,
             total_blob_size: 0,
@@ -120,7 +113,6 @@ impl BlobTableBuilder {
         }
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[begin_off..], checksum); // put checksum at the reserved place.
-        self.blob_addrs.push(begin_off as BlobOffset);
         begin_off as u32
     }
 
@@ -138,17 +130,12 @@ impl BlobTableBuilder {
     // Smallest and biggest key are used to indicate the key range of the blob file.
     pub fn finish(&self, smallest_key: &[u8], biggest_key: &[u8]) -> Bytes {
         let mut buf = BytesMut::from(&self.buf[..]);
-        let blob_addrs_offset = self.buf.len();
-        for blob_addr in &self.blob_addrs {
-            buf.put_u32_le(*blob_addr);
-        }
 
         let properties_offset = buf.len();
         BlobTableBuilder::add_property(&mut buf, PROP_KEY_SMALLEST.as_bytes(), smallest_key);
         BlobTableBuilder::add_property(&mut buf, PROP_KEY_BIGGEST.as_bytes(), biggest_key);
 
         let mut footer = BlobFooter::default();
-        footer.blob_addrs_offset = blob_addrs_offset as u32;
         footer.properties_offset = properties_offset as u32;
         footer.version = self.version;
         footer.total_blob_size = self.total_blob_size;
