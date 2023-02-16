@@ -6,10 +6,11 @@ use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::Request;
 use hyper::Body;
-use kvproto::metapb::Store;
+use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
 use security::{SecurityConfig, SecurityManager};
+use tikv_util::codec::bytes::decode_bytes;
 
 pub const KV_ENGINE_META_KEY: &[u8] = &[5];
 
@@ -78,4 +79,55 @@ pub fn load_rf_engine_meta(rf: &rfengine::RfEngine, peer_id: u64) -> Option<kven
             cs.merge_from_bytes(&engine_meta_val).unwrap();
             cs
         })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RawRegion {
+    pub id: u64,
+    pub raw_start: Vec<u8>,
+    pub raw_end: Vec<u8>,
+    pub epoch: metapb::RegionEpoch,
+    pub peers: Vec<metapb::Peer>,
+}
+
+impl RawRegion {
+    pub fn get_start_key(&self) -> &[u8] {
+        self.raw_start.as_slice()
+    }
+
+    pub fn get_end_key(&self) -> &[u8] {
+        self.raw_end.as_slice()
+    }
+
+    pub fn take_start_key(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.raw_start)
+    }
+
+    pub fn take_end_key(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.raw_end)
+    }
+}
+
+impl From<metapb::Region> for RawRegion {
+    fn from(mut region: metapb::Region) -> Self {
+        let raw_start = if region.start_key.is_empty() {
+            vec![]
+        } else {
+            let mut slice = region.start_key.as_slice();
+            decode_bytes(&mut slice, false).unwrap()
+        };
+        let raw_end = if region.end_key.is_empty() {
+            vec![255; 8]
+        } else {
+            let mut slice = region.end_key.as_slice();
+            decode_bytes(&mut slice, false).unwrap()
+        };
+        RawRegion {
+            id: region.id,
+            raw_start,
+            raw_end,
+            epoch: region.take_region_epoch(),
+            peers: region.take_peers().into_vec(),
+        }
+    }
 }

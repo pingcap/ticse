@@ -101,7 +101,7 @@ impl ShardMeta {
         fm.level = level as u8;
     }
 
-    fn add_file(&mut self, id: u64, cf: i32, level: u32, smallest: &[u8], biggest: &[u8]) {
+    pub fn add_file(&mut self, id: u64, cf: i32, level: u32, smallest: &[u8], biggest: &[u8]) {
         self.files
             .insert(id, FileMeta::new(cf, level, smallest, biggest));
     }
@@ -540,7 +540,7 @@ impl ShardMeta {
         cs.write_to_bytes().unwrap()
     }
 
-    pub fn all_files(&self) -> Vec<u64> {
+    pub fn all_file_keys(&self) -> Vec<u64> {
         let mut ids = Vec::with_capacity(self.files.len());
         for k in self.files.keys() {
             ids.push(*k);
@@ -548,8 +548,30 @@ impl ShardMeta {
         ids
     }
 
+    pub fn all_files(&self) -> &HashMap<u64, FileMeta> {
+        &self.files
+    }
+
     pub fn overlap_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
+        // [start-----smallest-----biggest-----end)
+        // smallest-----[start-----biggest-----end)
+        // [start-----smallest-----end)-----biggest
+        // smallest-----[start-----end)-----biggest
         self.start.as_slice() <= biggest && smallest < self.end.as_slice()
+    }
+
+    pub fn entirely_over_bound_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
+        // smallest-----biggest-----[start----------end)
+        // [start----------end)-----smallest-----biggest
+        !self.overlap_table(smallest, biggest)
+    }
+
+    pub fn partially_over_bound_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
+        // smallest-----[start-----end)-----biggest
+        // smallest-----[start-----biggest-----end)
+        // [start-----smallest-----end)-----biggest
+        self.overlap_table(smallest, biggest)
+            && (smallest < self.start.as_slice() || self.end.as_slice() <= biggest)
     }
 
     pub(crate) fn get_ingest_level(&self, smallest: &[u8], biggest: &[u8]) -> u32 {
@@ -608,11 +630,11 @@ impl ShardMeta {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct FileMeta {
-    pub(crate) cf: i8,
-    pub(crate) level: u8,
-    pub(crate) smallest: Bytes,
-    pub(crate) biggest: Bytes,
+pub struct FileMeta {
+    pub cf: i8,
+    pub level: u8,
+    pub smallest: Bytes,
+    pub biggest: Bytes,
 }
 
 impl FileMeta {
@@ -646,47 +668,106 @@ trait MetaReader {
         F: Fn(&pb::ChangeSet) -> Result<()>;
 }
 
-#[test]
-fn test_ingest_level() {
-    let mut cs = new_change_set(1, 1);
-    let snap = cs.mut_snapshot();
-    snap.set_end(GLOBAL_SHARD_END_KEY.to_vec());
-    let mut id = 0;
-    let mut make_table = |level: u32, smallest: &str, biggest: &str| {
-        id += 1;
-        let mut tbl = pb::TableCreate::new();
-        tbl.id = id;
-        tbl.level = level;
-        tbl.smallest = smallest.as_bytes().to_vec();
-        tbl.biggest = biggest.as_bytes().to_vec();
-        tbl
-    };
-    let tables = snap.mut_table_creates();
-    tables.push(make_table(3, "1000", "2000"));
-    tables.push(make_table(2, "1500", "2500"));
-    tables.push(make_table(1, "2100", "3100"));
+#[cfg(test)]
+mod tests {
+    use std::iter::Iterator;
 
-    let mut tbl4 = pb::L0Create::new();
-    tbl4.id = 4;
-    tbl4.smallest = "3000".as_bytes().to_vec();
-    tbl4.biggest = "4000".as_bytes().to_vec();
-    snap.mut_l0_creates().push(tbl4);
+    use super::*;
 
-    let meta = ShardMeta::new(1, &cs);
-    let assert_get_ingest_level = |smallest: &str, biggest: &str, level| {
-        assert_eq!(
-            meta.get_ingest_level(smallest.as_bytes(), biggest.as_bytes()),
-            level
-        );
-    };
-    //                       [3000, 4000]
-    //              [2100, 3100]
-    //      [1500, 2500]
-    // [1000, 2000]
-    assert_get_ingest_level("0000", "0999", 3);
-    assert_get_ingest_level("4001", "5000", 3);
-    assert_get_ingest_level("1000", "1499", 2);
-    assert_get_ingest_level("2000", "2099", 1);
-    assert_get_ingest_level("2500", "3500", 0);
-    assert_get_ingest_level("4000", "5000", 0);
+    #[test]
+    fn test_ingest_level() {
+        let mut cs = new_change_set(1, 1);
+        let snap = cs.mut_snapshot();
+        snap.set_end(GLOBAL_SHARD_END_KEY.to_vec());
+        let mut id = 0;
+        let mut make_table = |level: u32, smallest: &str, biggest: &str| {
+            id += 1;
+            let mut tbl = pb::TableCreate::new();
+            tbl.id = id;
+            tbl.level = level;
+            tbl.smallest = smallest.as_bytes().to_vec();
+            tbl.biggest = biggest.as_bytes().to_vec();
+            tbl
+        };
+        let tables = snap.mut_table_creates();
+        tables.push(make_table(3, "1000", "2000"));
+        tables.push(make_table(2, "1500", "2500"));
+        tables.push(make_table(1, "2100", "3100"));
+
+        let mut tbl4 = pb::L0Create::new();
+        tbl4.id = 4;
+        tbl4.smallest = "3000".as_bytes().to_vec();
+        tbl4.biggest = "4000".as_bytes().to_vec();
+        snap.mut_l0_creates().push(tbl4);
+
+        let meta = ShardMeta::new(1, &cs);
+        let assert_get_ingest_level = |smallest: &str, biggest: &str, level| {
+            assert_eq!(
+                meta.get_ingest_level(smallest.as_bytes(), biggest.as_bytes()),
+                level
+            );
+        };
+        //                       [3000, 4000]
+        //              [2100, 3100]
+        //      [1500, 2500]
+        // [1000, 2000]
+        assert_get_ingest_level("0000", "0999", 3);
+        assert_get_ingest_level("4001", "5000", 3);
+        assert_get_ingest_level("1000", "1499", 2);
+        assert_get_ingest_level("2000", "2099", 1);
+        assert_get_ingest_level("2500", "3500", 0);
+        assert_get_ingest_level("4000", "5000", 0);
+    }
+
+    #[test]
+    fn test_table_overlap() {
+        let meta = ShardMeta {
+            start: vec![10],
+            end: vec![20],
+            ..Default::default()
+        };
+
+        let cases: Vec<(u8, u8, bool, bool, bool)> = vec![
+            // smallest, biggest, overlap, entirely_over_bound, partially_over_bound
+            (3, 5, false, true, false),
+            (3, 10, true, false, true),
+            (3, 15, true, false, true),
+            (3, 20, true, false, true),
+            (3, 25, true, false, true),
+            (10, 15, true, false, false),
+            (10, 20, true, false, true),
+            (10, 25, true, false, true),
+            (13, 15, true, false, false),
+            (13, 20, true, false, true),
+            (13, 25, true, false, true),
+            (20, 25, false, true, false),
+            (23, 25, false, true, false),
+        ];
+
+        for (idx, (smallest, biggest, overlap, entirely_over_bound, partially_over_bound)) in
+            cases.into_iter().enumerate()
+        {
+            let smallest = [smallest];
+            let biggest = [biggest];
+
+            assert_eq!(
+                meta.overlap_table(&smallest, &biggest),
+                overlap,
+                "case {}",
+                idx
+            );
+            assert_eq!(
+                meta.entirely_over_bound_table(&smallest, &biggest),
+                entirely_over_bound,
+                "case {}",
+                idx
+            );
+            assert_eq!(
+                meta.partially_over_bound_table(&smallest, &biggest),
+                partially_over_bound,
+                "case {}",
+                idx
+            );
+        }
+    }
 }

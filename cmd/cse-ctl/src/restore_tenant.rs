@@ -2,9 +2,9 @@
 
 use std::{
     cmp,
-    cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt, mem,
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     thread,
@@ -14,7 +14,7 @@ use std::{
 use cloud_server::TiKVServer;
 use file_system::{IORateLimitMode, IORateLimiter};
 use itertools::Itertools;
-use kvengine::{dfs::S3FS, IDVer, ShardMeta, ShardStats, ShardTag};
+use kvengine::{dfs::S3FS, FileMeta, IDVer, ShardMeta, ShardStats, ShardTag};
 use kvenginepb as pb;
 use pd_client::PdClient;
 use rfengine::RfEngine;
@@ -22,12 +22,11 @@ use rfenginepb::ClusterBackupMeta;
 use rfstore::store::StoreMsg;
 use slog_global::{debug, error, warn};
 use tempdir::TempDir;
-use tikv::config::TiKvConfig;
+use tikv::{config::TiKvConfig, storage::mvcc::Key};
 use tikv_util::{box_err, mpsc, time::Instant, HandyRwLock};
 
 use crate::{
-    common,
-    common::create_pd_client,
+    common::{create_pd_client, load_rf_engine_meta, RawRegion},
     pd_control::{get_keyspace_range, PdControl},
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
 };
@@ -63,7 +62,7 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     .unwrap();
     let working_path = working_dir.into_path();
 
-    let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
+    let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
     let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -84,8 +83,13 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
 
     let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
     let dfs = Arc::new(s3fs);
-    let mut cluster =
-        BackupCluster::new(&cluster_backup, working_path, pd_client, dfs, keyspace_id)?;
+    let mut cluster = BackupCluster::new(
+        &cluster_backup,
+        working_path,
+        pd_client.clone(),
+        dfs,
+        keyspace_id,
+    )?;
     println!("Restore {} shards from backup", cluster.shards_count());
 
     // flush mem-table to S3
@@ -93,7 +97,27 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     let flush_cnt = cluster.flush_mem_table()?;
     println!("Flush mem-table for {} shards", flush_cnt);
 
-    // remove replicas on TiFlash
+    // trim over bound shards
+    let trimmed_shards_cnt = cluster.trim_over_bound_shards()?;
+    println!("Trim {} over bound shards", trimmed_shards_cnt);
+
+    // gather sstables
+    let sstables = cluster.gather_sstables();
+    let sstables_cnt = sstables.len();
+    println!("Gather {} SSTables", sstables_cnt);
+
+    // distribute tables to target regions
+    let target_regions = runtime.block_on(get_target_regions(
+        &pd_client,
+        &keyspace_start,
+        &keyspace_end,
+    ))?;
+    let target_shards = distribute_sstables_to_target_regions(sstables, target_regions);
+    println!(
+        "Distribute {} SSTables to {} target regions",
+        sstables_cnt,
+        target_shards.len(),
+    );
 
     // restore shards
 
@@ -104,11 +128,11 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct BackupShard {
     pub region_id: u64,
     pub store_id: u64,
-    pub _peer_id: u64,
+    pub peer_id: u64,
     pub need_flush_mem_table: bool,
     pub meta: ShardMeta,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
@@ -119,7 +143,7 @@ impl fmt::Debug for BackupShard {
         f.debug_struct("BackupShard")
             .field("region_id", &self.region_id)
             .field("store_id", &self.store_id)
-            .field("peer_id", &self._peer_id)
+            .field("peer_id", &self.peer_id)
             .field("need_flush_mem_table", &self.need_flush_mem_table)
             .field("meta", &self.meta.to_change_set())
             .field("raw_meta", &self.raw_meta)
@@ -132,7 +156,7 @@ impl PartialEq for BackupShard {
     fn eq(&self, other: &Self) -> bool {
         self.region_id == other.region_id
             && self.store_id == other.store_id
-            && self._peer_id == other._peer_id
+            && self.peer_id == other.peer_id
             && self.need_flush_mem_table == other.need_flush_mem_table
             && self.meta.to_change_set() == other.meta.to_change_set()
             && self.raw_meta == other.raw_meta
@@ -160,11 +184,39 @@ impl BackupShard {
         self.compare_data_version(rhs).is_gt()
     }
 
-    pub fn compare_data_version(&self, rhs: &Self) -> Ordering {
+    pub fn compare_data_version(&self, rhs: &Self) -> cmp::Ordering {
         Ord::cmp(&self.ver(), &rhs.ver())
             .then_with(|| Ord::cmp(&self.data_sequence(), &rhs.data_sequence()))
     }
 }
+
+struct BackupSSTableMeta {
+    pub id: u64,
+    pub version: u64,
+    pub file_meta: FileMeta,
+}
+
+impl Deref for BackupSSTableMeta {
+    type Target = FileMeta;
+    fn deref(&self) -> &Self::Target {
+        &self.file_meta
+    }
+}
+
+impl BackupSSTableMeta {
+    pub fn new(shard: &BackupShard, file_id: u64, file_meta: &FileMeta) -> Self {
+        Self {
+            id: file_id,
+            version: shard.meta.base_version + shard.meta.seq,
+            file_meta: file_meta.clone(),
+        }
+    }
+}
+
+type BackupSSTableMetaMap = BTreeMap<
+    Vec<u8>,                /* BackupSSTableMeta.smallest */
+    Vec<BackupSSTableMeta>, /* order by BackupSSTableMeta.biggest */
+>;
 
 struct BackupCluster {
     path: PathBuf,
@@ -324,7 +376,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
-            let meta = match common::load_rf_engine_meta(rf, peer_id) {
+            let meta = match load_rf_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
                     warn!(
@@ -345,7 +397,7 @@ impl BackupCluster {
                 let shard = BackupShard {
                     region_id,
                     store_id,
-                    _peer_id: peer_id,
+                    peer_id,
                     need_flush_mem_table,
                     meta: ShardMeta::new(rf.get_engine_id(), &meta),
                     raw_meta: Some(meta),
@@ -441,18 +493,18 @@ impl BackupCluster {
                     }
 
                     match Ord::cmp(&left.ver(), &right.ver()) {
-                        Ordering::Equal => {
+                        cmp::Ordering::Equal => {
                             return Err(box_err!(
                                 "overlapping shards should not have same version, left:{:?}, right:{:?}",
                                 left,
                                 right
                             ));
                         }
-                        Ordering::Less => {
+                        cmp::Ordering::Less => {
                             shards_to_remove.insert(left.region_id);
                             continue 'outer;
                         }
-                        Ordering::Greater => {
+                        cmp::Ordering::Greater => {
                             shards_to_remove.insert(right.region_id);
                             continue 'inner;
                         }
@@ -528,8 +580,7 @@ impl BackupCluster {
         self.store_shards.keys().copied()
     }
 
-    // Return number of flushed shards.
-    pub fn flush_mem_table(&mut self) -> RestoreResult<usize> {
+    pub fn flush_mem_table(&mut self) -> RestoreResult<usize /* number of flushed shards */> {
         let mut flush_cnt = 0_usize;
         for store_id in self.get_all_stores_id() {
             let shards_id = self.shards_need_flush.get(&store_id).unwrap();
@@ -556,7 +607,11 @@ impl BackupCluster {
         Ok(flush_cnt)
     }
 
-    fn flush_store_mem_table(&self, store_id: u64, shards_id: &[u64]) -> RestoreResult<usize> {
+    fn flush_store_mem_table(
+        &self,
+        store_id: u64,
+        shards_id: &[u64],
+    ) -> RestoreResult<usize /* number of flushed shards */> {
         let kv_engine = self.kv_engines.get(&store_id).unwrap();
         for shard_id in shards_id {
             let engine_shard = kv_engine.get_shard(*shard_id).unwrap();
@@ -580,7 +635,7 @@ impl BackupCluster {
             if done {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(500));
         }
 
         let stats: Vec<_> = kv_engine
@@ -590,6 +645,74 @@ impl BackupCluster {
             .collect();
         error!("wait_for_mem_table_flush timeout, stats: {:?}", stats);
         Err(box_err!("wait_for_mem_table_flush timeout"))
+    }
+
+    pub fn gather_sstables(&self) -> BackupSSTableMetaMap {
+        Self::gather_sstables_impl(&self.shards)
+    }
+
+    fn gather_sstables_impl(shards: &HashMap<u64, BackupShard>) -> BackupSSTableMetaMap {
+        let mut sstables = BackupSSTableMetaMap::new();
+        for shard in shards.values() {
+            for (&file_id, file_meta) in shard.meta.all_files() {
+                let table = BackupSSTableMeta::new(shard, file_id, file_meta);
+                if sstables.contains_key(table.smallest.as_ref()) {
+                    sstables
+                        .get_mut(table.smallest.as_ref())
+                        .unwrap()
+                        .push(table);
+                } else {
+                    sstables.insert(table.smallest.to_vec(), vec![table]);
+                }
+            }
+        }
+
+        for tables in sstables.values_mut() {
+            tables.sort_by(|a, b| Ord::cmp(&a.biggest, &b.biggest))
+        }
+
+        sstables
+    }
+
+    fn trim_over_bound(&mut self, shard_id: u64) -> RestoreResult<bool /* has_trim_over_bound */> {
+        let shard = self.get_shard(shard_id).unwrap();
+        let kvengine = self.kv_engines.get(&shard.store_id).unwrap();
+
+        let res_cs = kvengine.trim_over_bound_by_meta(&shard.meta)?;
+        if res_cs.has_trim_over_bound() {
+            let shard = self.get_shard_mut(shard_id).unwrap();
+            debug!(
+                "before trim_over_bound: {:?}, table change: {:?}",
+                shard,
+                res_cs.get_trim_over_bound()
+            );
+            shard.meta.apply_change_set(&res_cs);
+            debug!("after apply_trim_over_bound: {:?}", shard);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn trim_over_bound_shards(
+        &mut self,
+    ) -> RestoreResult<usize /* number of trimmed shards */> {
+        let mut trim_shards_cnt = 0_usize;
+        let mut unique_shards = HashSet::new();
+        let shards_id: Vec<_> = self.shards.keys().copied().collect();
+        for shard_id in shards_id {
+            if unique_shards.contains(&shard_id) {
+                continue;
+            }
+            unique_shards.insert(shard_id);
+
+            // TODO: Run in parallel.
+            if self.trim_over_bound(shard_id)? {
+                trim_shards_cnt += 1;
+            }
+        }
+
+        Ok(trim_shards_cnt)
     }
 }
 
@@ -698,6 +821,117 @@ impl kvengine::MetaIterator for MetaIterator {
     fn engine_id(&self) -> u64 {
         self.store_id
     }
+}
+
+async fn get_target_regions(
+    pd_client: &Arc<dyn PdClient>,
+    start_key: &[u8],
+    end_key: &[u8],
+) -> RestoreResult<Vec<RawRegion>> {
+    let encoded_start_key = Key::from_raw(start_key).into_encoded();
+    let encoded_end_key = Key::from_raw(end_key).into_encoded();
+
+    let mut regions = vec![];
+    let mut next_key = encoded_start_key.clone();
+    while next_key < encoded_end_key {
+        let region = pd_client.get_region_async(&next_key).await?;
+        next_key = region.get_end_key().to_vec();
+        regions.push(region.into());
+    }
+    debug!("target_regions: {:?}", regions);
+
+    verify_regions_boundary(start_key, end_key, &regions)?;
+    Ok(regions)
+}
+
+fn verify_regions_boundary(
+    start_key: &[u8],
+    end_key: &[u8],
+    regions: &[RawRegion],
+) -> RestoreResult<()> {
+    if regions.is_empty() {
+        return Err(box_err!("no region"));
+    }
+
+    let first_region = regions.first().unwrap();
+    let last_region = regions.last().unwrap();
+    if first_region.get_start_key() != start_key {
+        return Err(box_err!(
+            "unexpected start key of first region: {:?}",
+            first_region
+        ));
+    } else if last_region.get_end_key() != end_key {
+        return Err(box_err!(
+            "unexpected end key of last region: {:?}",
+            last_region
+        ));
+    }
+
+    for region in regions.windows(2) {
+        if region[0].get_end_key() != region[1].get_start_key() {
+            return Err(box_err!(
+                "region boundary not match: {:?}, {:?}",
+                region[0],
+                region[1]
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+// range: [start, end)
+fn gather_sstables_in_range<'a>(
+    sstables: &'a BackupSSTableMetaMap,
+    start: &[u8],
+    end: &[u8],
+) -> Vec<&'a BackupSSTableMeta> {
+    let mut result = vec![];
+    // Search table.smallest < end.
+    for (_smallest, tables) in sstables.range(..end.to_vec()) {
+        // Search table.biggest >= start.
+        // Iterate reversely as tables are ordered by biggest.
+        for table in tables.iter().rev() {
+            if table.biggest >= start {
+                result.push(table);
+            } else {
+                break;
+            }
+        }
+    }
+    result
+}
+
+fn distribute_sstables_to_target_regions(
+    sstables: BackupSSTableMetaMap,
+    regions: Vec<RawRegion>,
+) -> Vec<ShardMeta> {
+    let mut result = Vec::with_capacity(regions.len());
+    for mut region in regions {
+        let mut meta = ShardMeta::default();
+        meta.id = region.id;
+        meta.ver = region.epoch.version;
+        meta.start = region.take_start_key();
+        meta.end = region.take_end_key();
+
+        let region_tables = gather_sstables_in_range(&sstables, &meta.start, &meta.end);
+        for table in region_tables {
+            meta.add_file(
+                table.id,
+                table.file_meta.cf as i32,
+                table.file_meta.level as u32,
+                &table.smallest,
+                &table.biggest,
+            );
+
+            if meta.base_version < table.version {
+                meta.base_version = table.version;
+            }
+        }
+
+        result.push(meta);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -822,5 +1056,91 @@ mod tests {
                 assert!(res.is_err(), "case: {}", case_idx);
             }
         }
+    }
+
+    #[test]
+    fn test_gather_sstables() {
+        let mut shard1 = make_shard(1, b"000", b"001");
+        make_and_add_file(&mut shard1, 101, 0, 1, b"000", b"000");
+
+        let mut shard2 = make_shard(2, b"001", b"003");
+        make_and_add_file(&mut shard2, 201, 0, 0, b"001", b"001");
+        make_and_add_file(&mut shard2, 202, 0, 1, b"001", b"002");
+        make_and_add_file(&mut shard2, 203, 1, 1, b"002", b"002");
+
+        let mut shard3 = make_shard(3, b"003", b"008");
+        make_and_add_file(&mut shard3, 301, 0, 1, b"003", b"006");
+        make_and_add_file(&mut shard3, 302, 0, 1, b"006", b"007");
+        make_and_add_file(&mut shard3, 303, 1, 1, b"006", b"006");
+
+        let shards =
+            HashMap::from_iter(vec![(1, shard1.clone()), (2, shard2.clone()), (3, shard3)]);
+        let sstables = BackupCluster::gather_sstables_impl(&shards);
+        assert_eq!(sstables.len(), 5);
+
+        verify_sstables(&gather_sstables_in_range(&sstables, b"000", b"001"), &[101]);
+        verify_sstables(
+            &gather_sstables_in_range(&sstables, b"000", b"002"),
+            &[101, 201, 202],
+        );
+        verify_sstables(
+            &gather_sstables_in_range(&sstables, b"000", b"003"),
+            &[101, 201, 202, 203],
+        );
+        verify_sstables(
+            &gather_sstables_in_range(&sstables, b"001", b"002"),
+            &[201, 202],
+        );
+        verify_sstables(
+            &gather_sstables_in_range(&sstables, &append_zero(b"001"), &append_zero(b"006")),
+            &[202, 203, 301, 302, 303],
+        );
+    }
+
+    fn make_shard(shard_id: u64, start: &[u8], end: &[u8]) -> BackupShard {
+        let mut meta = ShardMeta::default();
+        meta.start = start.to_vec();
+        meta.end = end.to_vec();
+
+        let mut shard = BackupShard::default();
+        shard.region_id = shard_id;
+        shard.meta = meta;
+        shard
+    }
+
+    fn make_and_add_file(
+        shard: &mut BackupShard,
+        file_id: u64,
+        cf: i8,
+        level: u8,
+        smallest: &[u8],
+        biggest: &[u8],
+    ) -> FileMeta {
+        let file = FileMeta {
+            cf,
+            level,
+            smallest: smallest.to_vec().into(),
+            biggest: biggest.to_vec().into(),
+        };
+        shard.meta.add_file(
+            file_id,
+            file.cf as i32,
+            file.level as u32,
+            &file.smallest,
+            &file.biggest,
+        );
+        file
+    }
+
+    fn verify_sstables(sstables: &[&BackupSSTableMeta], expected_file_ids: &[u64]) {
+        let mut file_ids: Vec<_> = sstables.iter().map(|t| t.id).collect();
+        file_ids.sort();
+        assert_eq!(file_ids, expected_file_ids);
+    }
+
+    fn append_zero(key: &[u8]) -> Vec<u8> {
+        let mut res = key.to_vec();
+        res.push(0);
+        res
     }
 }
