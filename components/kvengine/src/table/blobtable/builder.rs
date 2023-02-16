@@ -218,4 +218,8 @@ impl BlobTableBuilder {
     pub fn get_fid(&self) -> u64 {
         self.fid
     }
+
+    pub fn total_blob_size(&self) -> u32 {
+        self.total_blob_size
+    }
 }

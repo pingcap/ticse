@@ -13,6 +13,7 @@ use std::{
 use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
 use kvenginepb as pb;
+use pb::TableCreate;
 use protobuf::Message;
 use slog::Level;
 use slog_global::error;
@@ -22,7 +23,7 @@ use tokio::try_join;
 use crate::{
     dfs,
     table::{
-        blobtable::{self, blobtable::BlobTable},
+        blobtable::{self, blobtable::BlobTable, builder},
         search,
         sstable::{self, InMemFile, L0Builder, SSTable},
     },
@@ -351,9 +352,13 @@ pub struct L1PlusMerge {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RebuildBlobTablesCompaction {
-    // sstables of all cfs, map from cf id to sstables that are organized by level.
-    pub(crate) sstables: HashMap<usize, HashMap<usize, Vec<u64>>>,
+    pub(crate) l0_tables: Vec<u64>,
+    // L1 plus sstables of all cfs, map from cf id to sstables that are organized by level.
+    pub(crate) ln_tables: HashMap<usize, HashMap<usize, Vec<u64>>>,
     pub(crate) blob_tables: Vec<u64>,
+    pub(crate) max_sst_size: usize,
+    pub(crate) max_blob_table_size: usize,
+    pub(crate) blob_threshold: usize,
 }
 
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
@@ -1869,152 +1874,229 @@ fn compact_trim_over_bound(
     Ok(table_change)
 }
 
+fn finish_up_sst(
+    id: u64,
+    cf: usize,
+    builder: &mut sstable::Builder,
+    tx: Sender<Result<FilePersistResult>>,
+    fs: Arc<dyn dfs::DFS>,
+    opts: dfs::Options,
+) {
+    let mut buf = BytesMut::with_capacity(builder.estimated_size());
+    let res = builder.finish(0, &mut buf);
+    let mut tbl_create = pb::TableCreate::new();
+    tbl_create.set_id(id);
+    tbl_create.set_cf(cf as i32);
+    tbl_create.set_level(CF_LEVELS[cf] as u32);
+    tbl_create.set_smallest(res.smallest);
+    tbl_create.set_biggest(res.biggest);
+
+    fs_clone = fs.clone();
+    fs.get_runtime().spawn(async move {
+        match fs_clone.create(id, buf.freeze(), opts).await {
+            Ok(_) => {
+                tx.send(Ok(FilePersistResult::SSTableCreate(tbl_create)))
+                    .unwrap();
+            }
+            Err(err) => {
+                tx.send(Err(err)).unwrap();
+            }
+        }
+    });
+}
+
+fn finish_up_blob_table(
+    id: u64,
+    builder: blobtable::Builder,
+    tx: Sender<Result<FilePersistResult>>,
+    fs: Arc<dyn dfs::DFS>,
+    opts: dfs::Options,
+) {
+    let buf = builder.finish();
+    fs_clone = fs.clone();
+    fs.get_runtime().spawn(async move {
+        match fs_clone.create(id, buf, opts).await {
+            Ok(_) => {
+                tx.send(Ok(FilePersistResult::BlobTableCreate(id))).unwrap();
+            }
+            Err(err) => {
+                tx.send(Err(err)).unwrap();
+            }
+        }
+    });
+}
+
+enum FilePersistResult {
+    SSTableCreate(pb::TableCreate),
+    BlobTableCreate(u64),
+}
+
 fn rebuild_blob_tables_for_cf(
     req: &CompactionRequest,
+    rebuild_blob_tables_compaction: &RebuildBlobTablesCompaction,
     fs: Arc<dyn dfs::DFS>,
     compression_lvl: i32,
     opts: dfs::Options,
     cf: usize,
-    sstables: &HashMap<u64, Vec<u64>>,
+    iter: &mut Box<dyn Iterator>,
     blob_tables: &HashMap<u64, BlobTable>,
-    mut id_idx: usize,
+    id_idx: usize,
     rebuild_blob_tables: &mut pb::RebuildBlobTables,
 ) -> Result<usize> {
-    let mut level_iters: Vec<Box<dyn Iterator>> = vec![];
-    for (_, table_ids) in sstables {
-        let files = load_table_files(table_ids, fs.clone(), opts.clone())?;
-        let mut tables = in_mem_files_to_tables(files);
-        tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
-        let level_concat_iter = Box::new(ConcatIterator::new_with_tables(tables, false, false));
-        level_iters.push(level_concat_iter);
-    }
-    let mut iter = table::new_merge_iterator(level_iters, false);
     iter.seek(&req.start);
     let mut last_key = BytesMut::new();
     let mut skip_key = BytesMut::new();
-    let mut builder = sstable::Builder::new(0, req.block_size, req.compression_tp, compression_lvl);
-    let mut blob_builder = blobtable::builder::BlobTableBuilder::new(0);
-    let old_id_idx = id_idx;
+    if id_idx + 2 >= req.file_ids.len() {
+        panic!(
+            "require at least 2 file ids: the len is {} but the index is {}, req {:?}",
+            req.file_ids.len(),
+            id_idx,
+            req
+        );
+    }
+    let mut cur_sst_id = req.file_ids[id_idx];
+    let mut cur_blob_table_id = req.file_ids[id_idx + 1];
+    let next_availabl_id_idx = id_idx + 2;
+
+    let mut builder =
+        sstable::Builder::new(sst_id, req.block_size, req.compression_tp, compression_lvl);
+    let mut blob_builder = blobtable::builder::BlobTableBuilder::new(blob_table_id);
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut reach_end = false;
-    while iter.valid() && !reach_end {
-        if id_idx >= req.file_ids.len() {
-            panic!(
-                "index out of bounds: the len is {} but the index is {}, req {:?}",
-                req.file_ids.len(),
-                id_idx,
-                req
-            );
-        }
-        let id = req.file_ids[id__idx];
-        builder.reset(id);
-        blob_builder.reset();
-        let blob_table_id = req.file_ids[id_idx + 1];
-
-        last_key.clear();
-        while iter.valid() {
-            let mut val = iter.value();
-            let key = iter.key();
-            let kv_size = val.encoded_size() + key.len();
-            // See if we need to skip this key.
-            if !skip_key.is_empty() {
-                if key == skip_key {
-                    iter.next_all_version();
-                    continue;
-                } else {
-                    skip_key.clear();
-                }
-            }
-            if key != last_key {
-                if !last_key.is_empty() && builder.estimated_size() + kv_size > req.max_table_size {
-                    break;
-                }
-                if key >= req.end.as_slice() {
-                    reach_end = true;
-                    break;
-                }
-                last_key.clear();
-                last_key.extend_from_slice(key);
-            }
-
-            // Only consider the versions which are below the minReadTs, otherwise, we might end up discarding the
-            // only valid version for a running transaction.
-            if cf == LOCK_CF || val.version <= req.safe_ts {
-                // key is the latest readable version of this key, so we simply discard all the rest of the versions.
+    let mut cnt = 0;
+    while iter.valid() && iter.key() < &req.end {
+        let mut val = iter.value();
+        let key = iter.key();
+        let kv_size = val.encoded_size() + key.len();
+        // See if we need to skip this key.
+        if !skip_key.is_empty() {
+            if key == skip_key {
+                iter.next_all_version();
+                continue;
+            } else {
                 skip_key.clear();
-                skip_key.extend_from_slice(key);
+            }
+        }
+        if key != last_key {
+            if !last_key.is_empty() {
+                // This is a new key but not the first key.
+                if builder.estimated_size() + kv_size > req.max_table_size {
+                    cnt += 1;
+                    finish_up_sst(
+                        cur_sst_id,
+                        cf,
+                        builder,
+                        tx.clone(),
+                        fs.clone(),
+                        opts.clone(),
+                    );
 
-                if val.is_deleted() {
-                    iter.next_all_version();
-                    continue;
-                } else {
-                    match filter(req.safe_ts, cf, val) {
-                        Decision::Keep => {}
-                        Decision::Drop | Decision::MarkTombStone => {
-                            iter.next_all_version();
-                            continue;
-                        }
+                    if next_availabl_id_idx >= req.file_ids.len() {
+                        panic!(
+                            "index out of bounds: the len is {} but the index is {}, req {:?}",
+                            req.file_ids.len(),
+                            id_idx,
+                            req
+                        );
+                    }
+                    let cur_sst_id = req.file_ids[next_availabl_id_idx];
+                    builder.reset(cur_sst_id);
+                    next_availabl_id_idx += 1;
+                }
+                if blob_builder.total_blob_size() + kv_size > req.max_blob_table_size {
+                    cnt += 1;
+                    finish_up_blob_table(
+                        cur_blob_table_id,
+                        blob_builder,
+                        tx.clone(),
+                        fs.clone(),
+                        opts.clone(),
+                    );
+                    if next_availabl_id_idx >= req.file_ids.len() {
+                        panic!(
+                            "index out of bounds: the len is {} but the index is {}, req {:?}",
+                            req.file_ids.len(),
+                            id_idx,
+                            req
+                        );
+                    }
+                    let cur_blob_table_id = req.file_ids[next_availabl_id_idx];
+                    blob_builder.reset();
+                    next_availabl_id_idx += 1;
+                }
+            }
+            last_key.clear();
+            last_key.extend_from_slice(key);
+        }
+
+        // Only consider the versions which are below the minReadTs, otherwise, we might end up discarding the
+        // only valid version for a running transaction.
+        if cf == LOCK_CF || val.version <= req.safe_ts {
+            // key is the latest readable version of this key, so we simply discard all the rest of the versions.
+            skip_key.clear();
+            skip_key.extend_from_slice(key);
+
+            if val.is_deleted() {
+                iter.next_all_version();
+                continue;
+            } else {
+                match filter(req.safe_ts, cf, val) {
+                    Decision::Keep => {}
+                    Decision::Drop | Decision::MarkTombStone => {
+                        iter.next_all_version();
+                        continue;
                     }
                 }
             }
-            // FIXME: support tunnable blob size limit.
+        }
 
-            if val.value_len() > 1 * 1000 * 1000 {
-                let offset = blob_builder.add(&val);
-                let external_link = table::ExternalLink {
-                    offset,
-                    len: val.blob_size() as u32,
-                    fid: blob_table_id,
-                };
-                val.set_external_link(&external_link);
-                builder.add(key, &val);
-            } else {
-                builder.add(key, &val);
-            }
+        if val.value_len() > rebuild_blob_tables_compaction.blob_threshold {
+            let offset = blob_builder.add(&val);
+            let external_link = table::ExternalLink {
+                offset,
+                len: val.blob_size() as u32,
+                fid: blob_table_id,
+            };
+            val.set_external_link(&external_link);
             builder.add(key, &val);
-            iter.next_all_version();
+        } else {
+            builder.add(key, &val);
         }
-        if builder.is_empty() {
-            continue;
-        }
-        let mut buf = BytesMut::with_capacity(builder.estimated_size());
-        let res = builder.finish(0, &mut buf);
-        let mut tbl_create = pb::TableCreate::new();
-        tbl_create.set_id(id);
-        tbl_create.set_cf(cf as i32);
-        tbl_create.set_level(CF_LEVELS[cf] as u32);
-        tbl_create.set_smallest(res.smallest);
-        tbl_create.set_biggest(res.biggest);
-
-        let blob_buf = blob_builder.finish(&res.smallest, &res.biggest);
-        let afs = fs.clone();
-        let atx = tx.clone();
-        fs.get_runtime().spawn(async move {
-            let ret = try_join!(
-                afs.create(blob_table_id, blob_buf, opts.clone()),
-                afs.create(id, buf.freeze(), opts),
-            );
-            match ret {
-                Ok(_) => {
-                    atx.send(Ok((tbl_create, blob_table_id))).unwrap();
-                }
-                Err(err) => {
-                    atx.send(Err(err)).unwrap();
-                }
-            }
-        });
-        id_idx += 2;
+        builder.add(key, &val);
+        iter.next_all_version();
     }
-    let cnt = id_idx - old_id_idx;
+    if !builder.is_empty() {
+        cnt += 1;
+        finish_up_sst(
+            cur_sst_id,
+            cf,
+            builder,
+            tx.clone(),
+            fs.clone(),
+            opts.clone(),
+        );
+    }
+    if !blob_builder.is_empty() {
+        cnt += 1;
+        finish_up_blob_table(
+            cur_blob_table_id,
+            blob_builder,
+            tx.clone(),
+            fs.clone(),
+            opts.clone(),
+        );
+    }
     let mut errors = vec![];
     for _ in 0..cnt {
         match rx.recv().unwrap() {
             Err(err) => errors.push(err),
-            Ok((tbl_create, blob_table_id)) => {
+            Ok(FilePersistResult::SSTableCreate(tbl_create)) => {
                 rebuild_blob_tables
                     .mut_sstable_change()
                     .mut_table_creates()
                     .push(tbl_create);
+            }
+            Ok(FilePersistResult::BlobTableCreate(blob_table_id)) => {
                 rebuild_blob_tables
                     .mut_new_blob_tables()
                     .push(blob_table_id);
@@ -2024,14 +2106,20 @@ fn rebuild_blob_tables_for_cf(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
-    Ok(id_idx)
+    Ok(next_availabl_id_idx)
 }
 
 fn load_blob_tables(
     fs: Arc<dyn dfs::DFS>,
     blob_table_ids: &[u64],
+    opts: dfs::Options,
 ) -> Result<HashMap<u64, BlobTable>> {
-    unimplemented!()
+    let blob_table_files = load_table_files(blob_table_ids, fs.clone(), opts)?;
+    let mut blob_tables = HashMap::new();
+    for file in blob_table_files {
+        blob_tables.insert(file.id(), BlobTable::new(file)?);
+    }
+    blob_tables
 }
 
 fn compact_rebuild_blob_tables(
@@ -2046,27 +2134,60 @@ fn compact_rebuild_blob_tables(
         .mut_old_blob_tables()
         .extend_from_slice(&rebuild_blob_tables_compaction.blob_tables);
     let mut id_idx = 0;
-    let blob_tables = load_blob_tables(fs.clone(), &rebuild_blob_tables_compaction.blob_tables)?;
-    for (cf, sstables) in &rebuild_blob_tables_compaction.sstables {
-        sstables.iter().for_each(|(level, tables)| {
-            tables.iter().for_each(|t| {
-                let mut tbl_delete = pb::TableDelete::new();
-                tbl_delete.set_cf(*cf as i32);
-                tbl_delete.set_level(*level as u32);
-                tbl_delete.set_id(*t);
-                rebuild_blob_tables
-                    .mut_sstable_change()
-                    .mut_table_deletes()
-                    .push(tbl_delete);
+    let blob_tables = load_blob_tables(
+        fs.clone(),
+        &rebuild_blob_tables_compaction.blob_tables,
+        opts.clone(),
+    )?;
+    let l0_files = load_table_files(
+        &rebuild_blob_tables_compaction.l0_tables,
+        fs.clone(),
+        opts.clone(),
+    )?;
+    let mut l0_tbls = in_mem_files_to_l0_tables(l0_files);
+    l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
+    for cf in 0..NUM_CFS {
+        let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
+        for l0_tbl in l0_tbls {
+            if let Some(tbl) = l0_tbl.get_cf(cf) {
+                let iter = tbl.new_iterator(false, false);
+                iters.push(iter);
+            }
+        }
+        if let Some(sstables) = rebuild_blob_tables_compaction.ln_tables.get(&cf) {
+            sstables.iter().for_each(|(level, tables)| {
+                tables.iter().for_each(|t| {
+                    let mut tbl_delete = pb::TableDelete::new();
+                    tbl_delete.set_cf(*cf as i32);
+                    tbl_delete.set_level(*level as u32);
+                    tbl_delete.set_id(*t);
+                    rebuild_blob_tables
+                        .mut_sstable_change()
+                        .mut_table_deletes()
+                        .push(tbl_delete);
+                });
             });
-        });
+            for (_, table_ids) in sstables {
+                let files = load_table_files(table_ids, fs.clone(), opts.clone())?;
+                let mut tables = in_mem_files_to_tables(files);
+                tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
+                let level_concat_iter =
+                    Box::new(ConcatIterator::new_with_tables(tables, false, false));
+                iters.push(level_concat_iter);
+            }
+        }
+        if iters.is_empty() {
+            continue;
+        }
+        let mut iter = table::new_merge_iterator(iters, false);
         id_idx = rebuild_blob_tables_for_cf(
             req,
+            rebuild_blob_tables_compaction,
             fs.clone(),
             compression_lvl,
             opts.clone(),
             *cf,
-            sstables,
+            &iters,
             &blob_tables,
             id_idx,
             &mut rebuild_blob_tables,
