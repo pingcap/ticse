@@ -13,17 +13,14 @@ use std::{
 use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
 use kvenginepb as pb;
-use pb::TableCreate;
 use protobuf::Message;
-use slog::Level;
 use slog_global::error;
 use tikv_util::mpsc;
-use tokio::try_join;
 
 use crate::{
     dfs,
     table::{
-        blobtable::{self, blobtable::BlobTable, builder},
+        blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
         search,
         sstable::{self, InMemFile, L0Builder, SSTable},
     },
@@ -319,7 +316,7 @@ pub enum CompactionType {
     Unkonwn,
     L0(L0Compaction),
     L1PlusMerge(L1PlusMerge),
-    RebuildBlobTables(RebuildBlobTablesCompaction),
+    MajorCompaction(MajorCompaction),
     TruncateTs(u64),
     DestroyRange(Vec<u8>),
     TrimOverBound,
@@ -351,7 +348,7 @@ pub struct L1PlusMerge {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-pub struct RebuildBlobTablesCompaction {
+pub struct MajorCompaction {
     pub(crate) l0_tables: Vec<u64>,
     // L1 plus sstables of all cfs, map from cf id to sstables that are organized by level.
     pub(crate) ln_tables: HashMap<usize, HashMap<usize, Vec<u64>>>,
@@ -551,49 +548,6 @@ impl Engine {
             upper_size + lower_size,
         );
         Some(self.comp_client.compact(req))
-    }
-}
-
-impl Engine {
-    pub fn update_managed_safe_ts(&self, ts: u64) {
-        loop {
-            let old = load_u64(&self.managed_safe_ts);
-            if old < ts
-                && self
-                    .managed_safe_ts
-                    .compare_exchange(old, ts, Ordering::Release, Ordering::Relaxed)
-                    .is_err()
-            {
-                continue;
-            }
-            break;
-        }
-    }
-
-    pub(crate) fn run_compaction(&self, compact_rx: mpsc::Receiver<CompactMsg>) {
-        let mut runner = CompactRunner::new(self.clone(), compact_rx);
-        runner.run();
-    }
-
-    fn build_compact_request(
-        &self,
-        shard: &Shard,
-        pri: CompactionPriority,
-    ) -> Option<(CompactionRequest, Option<CompactDef>)> {
-        if pri.cf == -1 {
-            return self.build_compact_l0_request(shard).map(|req| (req, None));
-        }
-        let data = shard.get_data();
-        let scf = data.get_cf(pri.cf as usize);
-        let this_level = &scf.levels[pri.level - 1];
-        let next_level = &scf.levels[pri.level];
-        let mut cd = CompactDef::new(pri.cf as usize, pri.level);
-        let filled = cd.fill_table(shard, this_level, next_level);
-        if !filled {
-            return None;
-        }
-        scf.set_has_overlapping(&mut cd);
-        Some((self.build_compact_ln_request(shard, &cd), Some(cd)))
     }
 
     /*
@@ -1501,13 +1455,8 @@ fn local_compact(
     }
 
     if CURRENT_COMPACTOR_VERSION == 2 {
-        if let CompactionType::RebuildBlobTables(r) = &req.compaction_type {
-            cs.set_rebuild_blob_tables(compact_rebuild_blob_tables(
-                req,
-                r,
-                dfs.clone(),
-                compression_lvl,
-            )?);
+        if let CompactionType::MajorCompaction(r) = &req.compaction_type {
+            cs.set_major_compaction(major_compact(req, r, dfs.clone(), compression_lvl)?);
             return Ok(cs);
         }
     }
@@ -1878,7 +1827,7 @@ fn finish_up_sst(
     id: u64,
     cf: usize,
     builder: &mut sstable::Builder,
-    tx: Sender<Result<FilePersistResult>>,
+    tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::DFS>,
     opts: dfs::Options,
 ) {
@@ -1891,38 +1840,35 @@ fn finish_up_sst(
     tbl_create.set_smallest(res.smallest);
     tbl_create.set_biggest(res.biggest);
 
-    fs_clone = fs.clone();
+    let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
-        match fs_clone.create(id, buf.freeze(), opts).await {
-            Ok(_) => {
-                tx.send(Ok(FilePersistResult::SSTableCreate(tbl_create)))
-                    .unwrap();
-            }
-            Err(err) => {
-                tx.send(Err(err)).unwrap();
-            }
-        }
+        tx.send(
+            fs_clone
+                .create(id, buf.freeze(), opts)
+                .await
+                .map(|_| FilePersistResult::SSTableCreate(tbl_create)),
+        )
+        .unwrap();
     });
 }
 
 fn finish_up_blob_table(
     id: u64,
-    builder: blobtable::Builder,
-    tx: Sender<Result<FilePersistResult>>,
+    builder: &mut BlobTableBuilder,
+    tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::DFS>,
     opts: dfs::Options,
 ) {
     let buf = builder.finish();
-    fs_clone = fs.clone();
+    let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
-        match fs_clone.create(id, buf, opts).await {
-            Ok(_) => {
-                tx.send(Ok(FilePersistResult::BlobTableCreate(id))).unwrap();
-            }
-            Err(err) => {
-                tx.send(Err(err)).unwrap();
-            }
-        }
+        tx.send(
+            fs_clone
+                .create(id, buf, opts)
+                .await
+                .map(|_| FilePersistResult::BlobTableCreate(id)),
+        )
+        .unwrap();
     });
 }
 
@@ -1931,9 +1877,9 @@ enum FilePersistResult {
     BlobTableCreate(u64),
 }
 
-fn rebuild_blob_tables_for_cf(
+fn major_compact_for_cf(
     req: &CompactionRequest,
-    rebuild_blob_tables_compaction: &RebuildBlobTablesCompaction,
+    major_compaction: &MajorCompaction,
     fs: Arc<dyn dfs::DFS>,
     compression_lvl: i32,
     opts: dfs::Options,
@@ -1941,7 +1887,7 @@ fn rebuild_blob_tables_for_cf(
     iter: &mut Box<dyn Iterator>,
     blob_tables: &HashMap<u64, BlobTable>,
     id_idx: usize,
-    rebuild_blob_tables: &mut pb::RebuildBlobTables,
+    ret: &mut pb::MajorCompaction,
 ) -> Result<usize> {
     iter.seek(&req.start);
     let mut last_key = BytesMut::new();
@@ -1956,15 +1902,19 @@ fn rebuild_blob_tables_for_cf(
     }
     let mut cur_sst_id = req.file_ids[id_idx];
     let mut cur_blob_table_id = req.file_ids[id_idx + 1];
-    let next_availabl_id_idx = id_idx + 2;
+    let mut next_availabl_id_idx = id_idx + 2;
 
-    let mut builder =
-        sstable::Builder::new(sst_id, req.block_size, req.compression_tp, compression_lvl);
-    let mut blob_builder = blobtable::builder::BlobTableBuilder::new(blob_table_id);
+    let mut builder = sstable::Builder::new(
+        cur_sst_id,
+        req.block_size,
+        req.compression_tp,
+        compression_lvl,
+    );
+    let mut blob_builder =
+        BlobTableBuilder::new(cur_blob_table_id, req.compression_tp, compression_lvl);
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
-    let mut reach_end = false;
     let mut cnt = 0;
-    while iter.valid() && iter.key() < &req.end {
+    while iter.valid() && iter.key() < req.end.as_slice() {
         let mut val = iter.value();
         let key = iter.key();
         let kv_size = val.encoded_size() + key.len();
@@ -1985,7 +1935,7 @@ fn rebuild_blob_tables_for_cf(
                     finish_up_sst(
                         cur_sst_id,
                         cf,
-                        builder,
+                        &mut builder,
                         tx.clone(),
                         fs.clone(),
                         opts.clone(),
@@ -1999,15 +1949,15 @@ fn rebuild_blob_tables_for_cf(
                             req
                         );
                     }
-                    let cur_sst_id = req.file_ids[next_availabl_id_idx];
+                    cur_sst_id = req.file_ids[next_availabl_id_idx];
                     builder.reset(cur_sst_id);
                     next_availabl_id_idx += 1;
                 }
-                if blob_builder.total_blob_size() + kv_size > req.max_blob_table_size {
+                if blob_builder.total_blob_size() + kv_size > major_compaction.max_blob_table_size {
                     cnt += 1;
                     finish_up_blob_table(
                         cur_blob_table_id,
-                        blob_builder,
+                        &mut blob_builder,
                         tx.clone(),
                         fs.clone(),
                         opts.clone(),
@@ -2020,7 +1970,7 @@ fn rebuild_blob_tables_for_cf(
                             req
                         );
                     }
-                    let cur_blob_table_id = req.file_ids[next_availabl_id_idx];
+                    cur_blob_table_id = req.file_ids[next_availabl_id_idx];
                     blob_builder.reset();
                     next_availabl_id_idx += 1;
                 }
@@ -2040,7 +1990,7 @@ fn rebuild_blob_tables_for_cf(
                 iter.next_all_version();
                 continue;
             } else {
-                match filter(req.safe_ts, cf, val) {
+                match filter(req.safe_ts, cf, val.clone()) {
                     Decision::Keep => {}
                     Decision::Drop | Decision::MarkTombStone => {
                         iter.next_all_version();
@@ -2050,12 +2000,18 @@ fn rebuild_blob_tables_for_cf(
             }
         }
 
-        if val.value_len() > rebuild_blob_tables_compaction.blob_threshold {
-            let offset = blob_builder.add(&val);
+        if val.is_external_link() {
+            let link = val.get_external_link();
+            let blob_table = blob_tables.get(&link.fid).unwrap();
+            let blob = blob_table.get(link.offset, link.len)?;
+            val.set_value(&blob);
+        }
+        if val.value_len() > major_compaction.blob_threshold {
+            let offset = blob_builder.add(&key, &val);
             let external_link = table::ExternalLink {
                 offset,
                 len: val.blob_size() as u32,
-                fid: blob_table_id,
+                fid: cur_blob_table_id,
             };
             val.set_external_link(&external_link);
             builder.add(key, &val);
@@ -2070,7 +2026,7 @@ fn rebuild_blob_tables_for_cf(
         finish_up_sst(
             cur_sst_id,
             cf,
-            builder,
+            &mut builder,
             tx.clone(),
             fs.clone(),
             opts.clone(),
@@ -2080,7 +2036,7 @@ fn rebuild_blob_tables_for_cf(
         cnt += 1;
         finish_up_blob_table(
             cur_blob_table_id,
-            blob_builder,
+            &mut blob_builder,
             tx.clone(),
             fs.clone(),
             opts.clone(),
@@ -2091,15 +2047,12 @@ fn rebuild_blob_tables_for_cf(
         match rx.recv().unwrap() {
             Err(err) => errors.push(err),
             Ok(FilePersistResult::SSTableCreate(tbl_create)) => {
-                rebuild_blob_tables
-                    .mut_sstable_change()
+                ret.mut_sstable_change()
                     .mut_table_creates()
                     .push(tbl_create);
             }
             Ok(FilePersistResult::BlobTableCreate(blob_table_id)) => {
-                rebuild_blob_tables
-                    .mut_new_blob_tables()
-                    .push(blob_table_id);
+                ret.mut_new_blob_tables().push(blob_table_id);
             }
         }
     }
@@ -2117,52 +2070,42 @@ fn load_blob_tables(
     let blob_table_files = load_table_files(blob_table_ids, fs.clone(), opts)?;
     let mut blob_tables = HashMap::new();
     for file in blob_table_files {
-        blob_tables.insert(file.id(), BlobTable::new(file)?);
+        blob_tables.insert(file.id, BlobTable::new(Arc::new(file))?);
     }
-    blob_tables
+    Ok(blob_tables)
 }
 
-fn compact_rebuild_blob_tables(
+fn major_compact(
     req: &CompactionRequest,
-    rebuild_blob_tables_compaction: &RebuildBlobTablesCompaction,
+    major_compaction: &MajorCompaction,
     fs: Arc<dyn dfs::DFS>,
     compression_lvl: i32,
-) -> Result<pb::RebuildBlobTables> {
+) -> Result<pb::MajorCompaction> {
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
-    let mut rebuild_blob_tables = pb::RebuildBlobTables::new();
-    rebuild_blob_tables
-        .mut_old_blob_tables()
-        .extend_from_slice(&rebuild_blob_tables_compaction.blob_tables);
+    let mut ret = pb::MajorCompaction::new();
+    ret.mut_old_blob_tables()
+        .extend_from_slice(&major_compaction.blob_tables);
     let mut id_idx = 0;
-    let blob_tables = load_blob_tables(
-        fs.clone(),
-        &rebuild_blob_tables_compaction.blob_tables,
-        opts.clone(),
-    )?;
-    let l0_files = load_table_files(
-        &rebuild_blob_tables_compaction.l0_tables,
-        fs.clone(),
-        opts.clone(),
-    )?;
+    let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts.clone())?;
+    let l0_files = load_table_files(&major_compaction.l0_tables, fs.clone(), opts.clone())?;
     let mut l0_tbls = in_mem_files_to_l0_tables(l0_files);
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     for cf in 0..NUM_CFS {
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
-        for l0_tbl in l0_tbls {
+        for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(cf) {
                 let iter = tbl.new_iterator(false, false);
                 iters.push(iter);
             }
         }
-        if let Some(sstables) = rebuild_blob_tables_compaction.ln_tables.get(&cf) {
+        if let Some(sstables) = major_compaction.ln_tables.get(&cf) {
             sstables.iter().for_each(|(level, tables)| {
                 tables.iter().for_each(|t| {
                     let mut tbl_delete = pb::TableDelete::new();
-                    tbl_delete.set_cf(*cf as i32);
+                    tbl_delete.set_cf(cf as i32);
                     tbl_delete.set_level(*level as u32);
                     tbl_delete.set_id(*t);
-                    rebuild_blob_tables
-                        .mut_sstable_change()
+                    ret.mut_sstable_change()
                         .mut_table_deletes()
                         .push(tbl_delete);
                 });
@@ -2180,20 +2123,20 @@ fn compact_rebuild_blob_tables(
             continue;
         }
         let mut iter = table::new_merge_iterator(iters, false);
-        id_idx = rebuild_blob_tables_for_cf(
+        id_idx = major_compact_for_cf(
             req,
-            rebuild_blob_tables_compaction,
+            major_compaction,
             fs.clone(),
             compression_lvl,
             opts.clone(),
-            *cf,
-            &iters,
+            cf,
+            &mut iter,
             &blob_tables,
             id_idx,
-            &mut rebuild_blob_tables,
+            &mut ret,
         )?;
     }
-    Ok(rebuild_blob_tables)
+    Ok(ret)
 }
 
 pub(crate) enum CompactMsg {

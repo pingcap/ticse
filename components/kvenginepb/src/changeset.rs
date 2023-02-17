@@ -46,7 +46,7 @@ pub struct ChangeSet {
     pub destroy_range: ::protobuf::SingularPtrField<TableChange>,
     pub truncate_ts: ::protobuf::SingularPtrField<TableChange>,
     pub trim_over_bound: ::protobuf::SingularPtrField<TableChange>,
-    pub rebuild_blob_tables: ::protobuf::SingularPtrField<RebuildBlobTables>,
+    pub major_compaction: ::protobuf::SingularPtrField<MajorCompaction>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -520,37 +520,37 @@ impl ChangeSet {
         self.trim_over_bound.take().unwrap_or_else(|| TableChange::new())
     }
 
-    // .enginepb.RebuildBlobTables rebuildBlobTables = 21;
+    // .enginepb.MajorCompaction major_compaction = 21;
 
 
-    pub fn get_rebuild_blob_tables(&self) -> &RebuildBlobTables {
-        self.rebuild_blob_tables.as_ref().unwrap_or_else(|| RebuildBlobTables::default_instance())
+    pub fn get_major_compaction(&self) -> &MajorCompaction {
+        self.major_compaction.as_ref().unwrap_or_else(|| MajorCompaction::default_instance())
     }
-    pub fn clear_rebuild_blob_tables(&mut self) {
-        self.rebuild_blob_tables.clear();
+    pub fn clear_major_compaction(&mut self) {
+        self.major_compaction.clear();
     }
 
-    pub fn has_rebuild_blob_tables(&self) -> bool {
-        self.rebuild_blob_tables.is_some()
+    pub fn has_major_compaction(&self) -> bool {
+        self.major_compaction.is_some()
     }
 
     // Param is passed by value, moved
-    pub fn set_rebuild_blob_tables(&mut self, v: RebuildBlobTables) {
-        self.rebuild_blob_tables = ::protobuf::SingularPtrField::some(v);
+    pub fn set_major_compaction(&mut self, v: MajorCompaction) {
+        self.major_compaction = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_rebuild_blob_tables(&mut self) -> &mut RebuildBlobTables {
-        if self.rebuild_blob_tables.is_none() {
-            self.rebuild_blob_tables.set_default();
+    pub fn mut_major_compaction(&mut self) -> &mut MajorCompaction {
+        if self.major_compaction.is_none() {
+            self.major_compaction.set_default();
         }
-        self.rebuild_blob_tables.as_mut().unwrap()
+        self.major_compaction.as_mut().unwrap()
     }
 
     // Take field
-    pub fn take_rebuild_blob_tables(&mut self) -> RebuildBlobTables {
-        self.rebuild_blob_tables.take().unwrap_or_else(|| RebuildBlobTables::new())
+    pub fn take_major_compaction(&mut self) -> MajorCompaction {
+        self.major_compaction.take().unwrap_or_else(|| MajorCompaction::new())
     }
 }
 
@@ -606,7 +606,7 @@ impl ::protobuf::Message for ChangeSet {
                 return false;
             }
         };
-        for v in &self.rebuild_blob_tables {
+        for v in &self.major_compaction {
             if !v.is_initialized() {
                 return false;
             }
@@ -690,7 +690,7 @@ impl ::protobuf::Message for ChangeSet {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.trim_over_bound)?;
                 },
                 21 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.rebuild_blob_tables)?;
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.major_compaction)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -765,7 +765,7 @@ impl ::protobuf::Message for ChangeSet {
             let len = v.compute_size();
             my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
-        if let Some(ref v) = self.rebuild_blob_tables.as_ref() {
+        if let Some(ref v) = self.major_compaction.as_ref() {
             let len = v.compute_size();
             my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
@@ -846,7 +846,7 @@ impl ::protobuf::Message for ChangeSet {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
-        if let Some(ref v) = self.rebuild_blob_tables.as_ref() {
+        if let Some(ref v) = self.major_compaction.as_ref() {
             os.write_tag(21, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
@@ -978,10 +978,10 @@ impl ::protobuf::Message for ChangeSet {
                     |m: &ChangeSet| { &m.trim_over_bound },
                     |m: &mut ChangeSet| { &mut m.trim_over_bound },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RebuildBlobTables>>(
-                    "rebuildBlobTables",
-                    |m: &ChangeSet| { &m.rebuild_blob_tables },
-                    |m: &mut ChangeSet| { &mut m.rebuild_blob_tables },
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<MajorCompaction>>(
+                    "major_compaction",
+                    |m: &ChangeSet| { &m.major_compaction },
+                    |m: &mut ChangeSet| { &mut m.major_compaction },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<ChangeSet>(
                     "ChangeSet",
@@ -1022,7 +1022,7 @@ impl ::protobuf::Clear for ChangeSet {
         self.destroy_range.clear();
         self.truncate_ts.clear();
         self.trim_over_bound.clear();
-        self.rebuild_blob_tables.clear();
+        self.major_compaction.clear();
         self.unknown_fields.clear();
     }
 }
@@ -1049,7 +1049,7 @@ impl ::protobuf::PbPrint for ChangeSet {
         ::protobuf::PbPrint::fmt(&self.destroy_range, "destroy_range", buf);
         ::protobuf::PbPrint::fmt(&self.truncate_ts, "truncate_ts", buf);
         ::protobuf::PbPrint::fmt(&self.trim_over_bound, "trim_over_bound", buf);
-        ::protobuf::PbPrint::fmt(&self.rebuild_blob_tables, "rebuild_blob_tables", buf);
+        ::protobuf::PbPrint::fmt(&self.major_compaction, "major_compaction", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1077,7 +1077,7 @@ impl ::std::fmt::Debug for ChangeSet {
         ::protobuf::PbPrint::fmt(&self.destroy_range, "destroy_range", &mut s);
         ::protobuf::PbPrint::fmt(&self.truncate_ts, "truncate_ts", &mut s);
         ::protobuf::PbPrint::fmt(&self.trim_over_bound, "trim_over_bound", &mut s);
-        ::protobuf::PbPrint::fmt(&self.rebuild_blob_tables, "rebuild_blob_tables", &mut s);
+        ::protobuf::PbPrint::fmt(&self.major_compaction, "major_compaction", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -1477,7 +1477,7 @@ impl ::protobuf::reflect::ProtobufValue for Compaction {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct RebuildBlobTables {
+pub struct MajorCompaction {
     // message fields
     pub sstable_change: ::protobuf::SingularPtrField<TableChange>,
     pub new_blob_tables: ::std::vec::Vec<u64>,
@@ -1487,14 +1487,14 @@ pub struct RebuildBlobTables {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a RebuildBlobTables {
-    fn default() -> &'a RebuildBlobTables {
-        <RebuildBlobTables as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a MajorCompaction {
+    fn default() -> &'a MajorCompaction {
+        <MajorCompaction as ::protobuf::Message>::default_instance()
     }
 }
 
-impl RebuildBlobTables {
-    pub fn new() -> RebuildBlobTables {
+impl MajorCompaction {
+    pub fn new() -> MajorCompaction {
         ::std::default::Default::default()
     }
 
@@ -1582,7 +1582,7 @@ impl RebuildBlobTables {
     }
 }
 
-impl ::protobuf::Message for RebuildBlobTables {
+impl ::protobuf::Message for MajorCompaction {
     fn is_initialized(&self) -> bool {
         for v in &self.sstable_change {
             if !v.is_initialized() {
@@ -1674,8 +1674,8 @@ impl ::protobuf::Message for RebuildBlobTables {
         Self::descriptor_static()
     }
 
-    fn new() -> RebuildBlobTables {
-        RebuildBlobTables::new()
+    fn new() -> MajorCompaction {
+        MajorCompaction::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -1688,21 +1688,21 @@ impl ::protobuf::Message for RebuildBlobTables {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TableChange>>(
                     "sstableChange",
-                    |m: &RebuildBlobTables| { &m.sstable_change },
-                    |m: &mut RebuildBlobTables| { &mut m.sstable_change },
+                    |m: &MajorCompaction| { &m.sstable_change },
+                    |m: &mut MajorCompaction| { &mut m.sstable_change },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "newBlobTables",
-                    |m: &RebuildBlobTables| { &m.new_blob_tables },
-                    |m: &mut RebuildBlobTables| { &mut m.new_blob_tables },
+                    |m: &MajorCompaction| { &m.new_blob_tables },
+                    |m: &mut MajorCompaction| { &mut m.new_blob_tables },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "oldBlobTables",
-                    |m: &RebuildBlobTables| { &m.old_blob_tables },
-                    |m: &mut RebuildBlobTables| { &mut m.old_blob_tables },
+                    |m: &MajorCompaction| { &m.old_blob_tables },
+                    |m: &mut MajorCompaction| { &mut m.old_blob_tables },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<RebuildBlobTables>(
-                    "RebuildBlobTables",
+                ::protobuf::reflect::MessageDescriptor::new::<MajorCompaction>(
+                    "MajorCompaction",
                     fields,
                     file_descriptor_proto()
                 )
@@ -1710,18 +1710,18 @@ impl ::protobuf::Message for RebuildBlobTables {
         }
     }
 
-    fn default_instance() -> &'static RebuildBlobTables {
-        static mut instance: ::protobuf::lazy::Lazy<RebuildBlobTables> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static MajorCompaction {
+        static mut instance: ::protobuf::lazy::Lazy<MajorCompaction> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const RebuildBlobTables,
+            ptr: 0 as *const MajorCompaction,
         };
         unsafe {
-            instance.get(RebuildBlobTables::new)
+            instance.get(MajorCompaction::new)
         }
     }
 }
 
-impl ::protobuf::Clear for RebuildBlobTables {
+impl ::protobuf::Clear for MajorCompaction {
     fn clear(&mut self) {
         self.sstable_change.clear();
         self.new_blob_tables.clear();
@@ -1730,7 +1730,7 @@ impl ::protobuf::Clear for RebuildBlobTables {
     }
 }
 
-impl ::protobuf::PbPrint for RebuildBlobTables {
+impl ::protobuf::PbPrint for MajorCompaction {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut String) {
         ::protobuf::push_message_start(name, buf);
@@ -1744,7 +1744,7 @@ impl ::protobuf::PbPrint for RebuildBlobTables {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for RebuildBlobTables {
+impl ::std::fmt::Debug for MajorCompaction {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
@@ -1755,7 +1755,7 @@ impl ::std::fmt::Debug for RebuildBlobTables {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for RebuildBlobTables {
+impl ::protobuf::reflect::ProtobufValue for MajorCompaction {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -4841,7 +4841,7 @@ impl ::protobuf::reflect::ProtobufValue for TableChange {
 }
 
 static file_descriptor_proto_data: &'static [u8] = b"\
-    \n\x0fchangeset.proto\x12\x08enginepb\"\x90\x05\n\tChangeSet\x12\x11\n\
+    \n\x0fchangeset.proto\x12\x08enginepb\"\x8d\x05\n\tChangeSet\x12\x11\n\
     \x07shardID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08shardVer\x18\x02\x20\
     \x01(\x04B\0\x12*\n\ncompaction\x18\x04\x20\x01(\x0b2\x14.enginepb.Compa\
     ctionB\0\x12\x20\n\x05flush\x18\x05\x20\x01(\x0b2\x0f.enginepb.FlushB\0\
@@ -4856,16 +4856,16 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x01(\x08B\0\x12.\n\rdestroy_range\x18\x12\x20\x01(\x0b2\x15.enginepb.Ta\
     bleChangeB\0\x12,\n\x0btruncate_ts\x18\x13\x20\x01(\x0b2\x15.enginepb.Ta\
     bleChangeB\0\x120\n\x0ftrim_over_bound\x18\x14\x20\x01(\x0b2\x15.enginep\
-    b.TableChangeB\0\x128\n\x11rebuildBlobTables\x18\x15\x20\x01(\x0b2\x1b.e\
-    nginepb.RebuildBlobTablesB\0:\0\"\xa1\x01\n\nCompaction\x12\x0c\n\x02cf\
-    \x18\x01\x20\x01(\x05B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12-\n\
-    \x0ctableCreates\x18\x03\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\
-    \x14\n\ntopDeletes\x18\x04\x20\x03(\x04B\0\x12\x17\n\rbottomDeletes\x18\
-    \x05\x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x06\x20\x01(\x08B\0:\0\"w\
-    \n\x11RebuildBlobTables\x12.\n\rsstableChange\x18\x01\x20\x01(\x0b2\x15.\
-    enginepb.TableChangeB\0\x12\x17\n\rnewBlobTables\x18\x02\x20\x03(\x04B\0\
-    \x12\x17\n\roldBlobTables\x18\x03\x20\x03(\x04B\0:\0\"\x9c\x01\n\x05Flus\
-    h\x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.enginepb.L0CreateB\0\x12*\
+    b.TableChangeB\0\x125\n\x10major_compaction\x18\x15\x20\x01(\x0b2\x19.en\
+    ginepb.MajorCompactionB\0:\0\"\xa1\x01\n\nCompaction\x12\x0c\n\x02cf\x18\
+    \x01\x20\x01(\x05B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12-\n\x0c\
+    tableCreates\x18\x03\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x14\n\
+    \ntopDeletes\x18\x04\x20\x03(\x04B\0\x12\x17\n\rbottomDeletes\x18\x05\
+    \x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x06\x20\x01(\x08B\0:\0\"u\n\
+    \x0fMajorCompaction\x12.\n\rsstableChange\x18\x01\x20\x01(\x0b2\x15.engi\
+    nepb.TableChangeB\0\x12\x17\n\rnewBlobTables\x18\x02\x20\x03(\x04B\0\x12\
+    \x17\n\roldBlobTables\x18\x03\x20\x03(\x04B\0:\0\"\x9c\x01\n\x05Flush\
+    \x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.enginepb.L0CreateB\0\x12*\
     \n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\x11\
     \n\x07version\x18\x03\x20\x01(\x04B\0\x12*\n\nBlobCreate\x18\x04\x20\x01\
     (\x0b2\x14.enginepb.BlobCreateB\0:\0\"\x8d\x02\n\x08Snapshot\x12\x0f\n\

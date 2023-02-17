@@ -175,6 +175,7 @@ impl Builder {
 
             if val.is_external_link() {
                 self.kv_size += (key.len() + val.link_len()) as u64;
+                self.in_use_total_blob_size += val.get_external_link().len as u64;
             } else {
                 self.kv_size += (key.len() + val.value_len()) as u64;
             }
