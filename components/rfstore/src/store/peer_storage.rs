@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 
-use api_version::api_v2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::HashSet;
@@ -19,16 +18,17 @@ use raft_proto::{
 };
 use raft_serverpb::RegionLocalState;
 use raftstore::store::{util, util::conf_state_from_region};
-use rfengine;
+use rfengine::{
+    self, raft_state_key, region_state_key, KV_ENGINE_META_KEY, RAFT_TRUNCATED_STATE_KEY,
+    REGION_META_KEY_PREFIX,
+};
 use tikv_util::{box_err, debug, info};
 
-use super::{util::raft_state_key, RAFT_TRUNCATED_STATE_KEY};
 use crate::{
     errors::*,
     store::{
-        get_region_keyspace_id, region_state_key, Engines, PeerTag, RaftApplyState, RaftContext,
-        RaftState, RaftTruncatedState, RegionIDVer, StoreMsg, KV_ENGINE_META_KEY,
-        REGION_META_KEY_PREFIX, TERM_KEY,
+        Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIDVer,
+        StoreMsg, TERM_KEY,
     },
 };
 
@@ -688,11 +688,6 @@ pub fn write_peer_state(
     let epoch = region.get_region_epoch();
     let key = region_state_key(epoch.get_version());
     raft_wb.set_state(peer_id, region.get_id(), &key, &state_bin);
-    if peer_state == PeerState::Normal {
-        let key = rfengine::REGION_KEY_SPACE_ID_KEY;
-        let keyspace_id = get_region_keyspace_id(region).unwrap_or(api_v2::UNKOWN_KEYSPACE_ID);
-        raft_wb.set_state(peer_id, region.get_id(), key, &keyspace_id);
-    }
 }
 
 pub fn write_engine_meta(raft_wb: &mut rfengine::WriteBatch, peer_id: u64, meta: &ShardMeta) {

@@ -48,8 +48,7 @@ use yatp::Remote;
 
 use crate::{
     store::{
-        util::get_region_keyspace_id_str, Callback, CasualMessage, PeerMsg, PeerTag, RegionIDVer,
-        RegionMap, StoreInfo, StoreMsg,
+        Callback, CasualMessage, PeerMsg, PeerTag, RegionIDVer, RegionMap, StoreInfo, StoreMsg,
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -554,7 +553,7 @@ impl PdRunner {
     }
 
     pub fn set_storage_size_metric(region: &metapb::Region, kv_size: Option<u64>) {
-        let keyspace_id = get_region_keyspace_id_str(region);
+        let keyspace_id = rfengine::get_region_keyspace_id_str(region);
         let region_id = region.get_id();
         let region_id_string = region_id.to_string();
         let region_id_str = region_id_string.as_str();
@@ -1492,48 +1491,4 @@ fn collect_report_read_peer_stats(
 
 fn get_read_query_num(stat: &pdpb::QueryStats) -> u64 {
     stat.get_get() + stat.get_coprocessor() + stat.get_scan()
-}
-
-#[cfg(test)]
-pub mod tests {
-    use api_version::api_v2::TXN_KEY_PREFIX;
-    use byteorder::{BigEndian, ByteOrder};
-    use kvproto::metapb::Region;
-
-    #[test]
-    fn test_get_region_keyspace_id() {
-        let keyspace_id = 1;
-        let startkey = get_txn_startkey_prefix(keyspace_id);
-        let endkey = get_txn_endkey_prefix(keyspace_id);
-
-        let region = Region {
-            id: keyspace_id as u64,
-            start_key: startkey.to_vec(),
-            end_key: endkey.to_vec(),
-            ..Default::default()
-        };
-
-        let ks = crate::store::util::get_region_keyspace_id_str(&region);
-        match ks {
-            None => {
-                unreachable!()
-            }
-            Some(keyspace_id_str) => {
-                assert_eq!(keyspace_id_str, keyspace_id.to_string())
-            }
-        }
-    }
-
-    fn get_txn_startkey_prefix(keyspace_id: u32) -> [u8; 4] {
-        let mut keyspace_id_buf = [0u8; 4];
-        BigEndian::write_u32(&mut keyspace_id_buf, keyspace_id);
-        keyspace_id_buf[0] = TXN_KEY_PREFIX;
-        keyspace_id_buf
-    }
-
-    fn get_txn_endkey_prefix(keyspace_id: u32) -> [u8; 4] {
-        let mut keyspace_id_buf = get_txn_startkey_prefix(keyspace_id);
-        keyspace_id_buf[3] += 1;
-        keyspace_id_buf
-    }
 }

@@ -33,8 +33,6 @@ use crate::{
 };
 
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
-// TODO: move to same place with other peer states in components/rfstore/src/store/util.rs
-pub const REGION_KEY_SPACE_ID_KEY: &[u8] = &[64];
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and persists them to disk.
@@ -528,11 +526,11 @@ fn restore_all_raft_logs(
         .merge_from_bytes(&rlog_data.chunk()[store_meta.raft_meta_start_off as usize..size])
         .unwrap();
     for (_, keyspace_meta) in raft_meta.raft_logs {
-        for peer in keyspace_meta.get_peers() {
-            let path = raft_log_file_name(dir, peer.peer_id, peer.first_index, peer.last_index);
+        for file in keyspace_meta.get_files() {
+            let path = raft_log_file_name(dir, file.peer_id, file.first_index, file.last_index);
             fs::write(
                 path,
-                &rlog_data.chunk()[peer.start_off as usize..peer.end_off as usize],
+                &rlog_data.chunk()[file.start_off as usize..file.end_off as usize],
             )
             .unwrap();
         }
@@ -562,25 +560,25 @@ fn restore_keyspace_raft_logs(
         .get(&keyspace_id)
         .expect("keyspace is not found in backup files");
     info!("get keyspace meta {:?}", keyspace_meta);
-    let peers_backup_meta = keyspace_meta.get_peers();
-    if peers_backup_meta.is_empty() {
+    let raft_files = keyspace_meta.get_files();
+    if raft_files.is_empty() {
         return;
     }
     let option = GetObjectOptions {
-        start_off: peers_backup_meta.first().unwrap().start_off,
-        end_off: Some(peers_backup_meta.last().unwrap().end_off),
+        start_off: raft_files.first().unwrap().start_off,
+        end_off: Some(raft_files.last().unwrap().end_off),
     };
-    let peer_raft_data = object_storage
+    let keyspace_raft_data = object_storage
         .get_objects(vec![(raft_file_key, option)])
         .unwrap();
-    let (_, peer_raft_data) = peer_raft_data.first().unwrap();
+    let (_, keyspace_raft_data) = keyspace_raft_data.first().unwrap();
     let mut cur_offset = 0;
-    for peer in peers_backup_meta {
-        let path = raft_log_file_name(dir, peer.peer_id, peer.first_index, peer.last_index);
-        let data_len = (peer.end_off - peer.start_off) as usize;
+    for file in raft_files {
+        let path = raft_log_file_name(dir, file.peer_id, file.first_index, file.last_index);
+        let data_len = (file.end_off - file.start_off) as usize;
         fs::write(
             path,
-            &peer_raft_data.chunk()[cur_offset..cur_offset + data_len],
+            &keyspace_raft_data.chunk()[cur_offset..cur_offset + data_len],
         )
         .unwrap();
         cur_offset += data_len;

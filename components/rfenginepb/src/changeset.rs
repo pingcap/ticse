@@ -2040,7 +2040,7 @@ impl ::protobuf::reflect::ProtobufValue for ClusterBackupMeta {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct PeerBackupMeta {
+pub struct RaftLogBackupFile {
     // message fields
     pub peer_id: u64,
     pub first_index: u64,
@@ -2052,14 +2052,14 @@ pub struct PeerBackupMeta {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a PeerBackupMeta {
-    fn default() -> &'a PeerBackupMeta {
-        <PeerBackupMeta as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a RaftLogBackupFile {
+    fn default() -> &'a RaftLogBackupFile {
+        <RaftLogBackupFile as ::protobuf::Message>::default_instance()
     }
 }
 
-impl PeerBackupMeta {
-    pub fn new() -> PeerBackupMeta {
+impl RaftLogBackupFile {
+    pub fn new() -> RaftLogBackupFile {
         ::std::default::Default::default()
     }
 
@@ -2139,7 +2139,7 @@ impl PeerBackupMeta {
     }
 }
 
-impl ::protobuf::Message for PeerBackupMeta {
+impl ::protobuf::Message for RaftLogBackupFile {
     fn is_initialized(&self) -> bool {
         true
     }
@@ -2261,8 +2261,8 @@ impl ::protobuf::Message for PeerBackupMeta {
         Self::descriptor_static()
     }
 
-    fn new() -> PeerBackupMeta {
-        PeerBackupMeta::new()
+    fn new() -> RaftLogBackupFile {
+        RaftLogBackupFile::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -2275,31 +2275,31 @@ impl ::protobuf::Message for PeerBackupMeta {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "peer_id",
-                    |m: &PeerBackupMeta| { &m.peer_id },
-                    |m: &mut PeerBackupMeta| { &mut m.peer_id },
+                    |m: &RaftLogBackupFile| { &m.peer_id },
+                    |m: &mut RaftLogBackupFile| { &mut m.peer_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "first_index",
-                    |m: &PeerBackupMeta| { &m.first_index },
-                    |m: &mut PeerBackupMeta| { &mut m.first_index },
+                    |m: &RaftLogBackupFile| { &m.first_index },
+                    |m: &mut RaftLogBackupFile| { &mut m.first_index },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "last_index",
-                    |m: &PeerBackupMeta| { &m.last_index },
-                    |m: &mut PeerBackupMeta| { &mut m.last_index },
+                    |m: &RaftLogBackupFile| { &m.last_index },
+                    |m: &mut RaftLogBackupFile| { &mut m.last_index },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "start_off",
-                    |m: &PeerBackupMeta| { &m.start_off },
-                    |m: &mut PeerBackupMeta| { &mut m.start_off },
+                    |m: &RaftLogBackupFile| { &m.start_off },
+                    |m: &mut RaftLogBackupFile| { &mut m.start_off },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "end_off",
-                    |m: &PeerBackupMeta| { &m.end_off },
-                    |m: &mut PeerBackupMeta| { &mut m.end_off },
+                    |m: &RaftLogBackupFile| { &m.end_off },
+                    |m: &mut RaftLogBackupFile| { &mut m.end_off },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<PeerBackupMeta>(
-                    "PeerBackupMeta",
+                ::protobuf::reflect::MessageDescriptor::new::<RaftLogBackupFile>(
+                    "RaftLogBackupFile",
                     fields,
                     file_descriptor_proto()
                 )
@@ -2307,18 +2307,18 @@ impl ::protobuf::Message for PeerBackupMeta {
         }
     }
 
-    fn default_instance() -> &'static PeerBackupMeta {
-        static mut instance: ::protobuf::lazy::Lazy<PeerBackupMeta> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static RaftLogBackupFile {
+        static mut instance: ::protobuf::lazy::Lazy<RaftLogBackupFile> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const PeerBackupMeta,
+            ptr: 0 as *const RaftLogBackupFile,
         };
         unsafe {
-            instance.get(PeerBackupMeta::new)
+            instance.get(RaftLogBackupFile::new)
         }
     }
 }
 
-impl ::protobuf::Clear for PeerBackupMeta {
+impl ::protobuf::Clear for RaftLogBackupFile {
     fn clear(&mut self) {
         self.peer_id = 0;
         self.first_index = 0;
@@ -2329,7 +2329,7 @@ impl ::protobuf::Clear for PeerBackupMeta {
     }
 }
 
-impl ::protobuf::PbPrint for PeerBackupMeta {
+impl ::protobuf::PbPrint for RaftLogBackupFile {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut String) {
         ::protobuf::push_message_start(name, buf);
@@ -2345,7 +2345,7 @@ impl ::protobuf::PbPrint for PeerBackupMeta {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for PeerBackupMeta {
+impl ::std::fmt::Debug for RaftLogBackupFile {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
@@ -2358,7 +2358,7 @@ impl ::std::fmt::Debug for PeerBackupMeta {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for PeerBackupMeta {
+impl ::protobuf::reflect::ProtobufValue for RaftLogBackupFile {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -2368,7 +2368,7 @@ impl ::protobuf::reflect::ProtobufValue for PeerBackupMeta {
 pub struct KeySpaceBackupMeta {
     // message fields
     pub keyspace_id: u32,
-    pub peers: ::protobuf::RepeatedField<PeerBackupMeta>,
+    pub files: ::protobuf::RepeatedField<RaftLogBackupFile>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -2400,35 +2400,35 @@ impl KeySpaceBackupMeta {
         self.keyspace_id = v;
     }
 
-    // repeated .rfpb.PeerBackupMeta peers = 2;
+    // repeated .rfpb.RaftLogBackupFile files = 2;
 
 
-    pub fn get_peers(&self) -> &[PeerBackupMeta] {
-        &self.peers
+    pub fn get_files(&self) -> &[RaftLogBackupFile] {
+        &self.files
     }
-    pub fn clear_peers(&mut self) {
-        self.peers.clear();
+    pub fn clear_files(&mut self) {
+        self.files.clear();
     }
 
     // Param is passed by value, moved
-    pub fn set_peers(&mut self, v: ::protobuf::RepeatedField<PeerBackupMeta>) {
-        self.peers = v;
+    pub fn set_files(&mut self, v: ::protobuf::RepeatedField<RaftLogBackupFile>) {
+        self.files = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_peers(&mut self) -> &mut ::protobuf::RepeatedField<PeerBackupMeta> {
-        &mut self.peers
+    pub fn mut_files(&mut self) -> &mut ::protobuf::RepeatedField<RaftLogBackupFile> {
+        &mut self.files
     }
 
     // Take field
-    pub fn take_peers(&mut self) -> ::protobuf::RepeatedField<PeerBackupMeta> {
-        ::std::mem::replace(&mut self.peers, ::protobuf::RepeatedField::new())
+    pub fn take_files(&mut self) -> ::protobuf::RepeatedField<RaftLogBackupFile> {
+        ::std::mem::replace(&mut self.files, ::protobuf::RepeatedField::new())
     }
 }
 
 impl ::protobuf::Message for KeySpaceBackupMeta {
     fn is_initialized(&self) -> bool {
-        for v in &self.peers {
+        for v in &self.files {
             if !v.is_initialized() {
                 return false;
             }
@@ -2448,7 +2448,7 @@ impl ::protobuf::Message for KeySpaceBackupMeta {
                     self.keyspace_id = tmp;
                 },
                 2 => {
-                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.peers)?;
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.files)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -2465,7 +2465,7 @@ impl ::protobuf::Message for KeySpaceBackupMeta {
         if self.keyspace_id != 0 {
             my_size += ::protobuf::rt::value_size(1, self.keyspace_id, ::protobuf::wire_format::WireTypeVarint);
         }
-        for value in &self.peers {
+        for value in &self.files {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
@@ -2478,7 +2478,7 @@ impl ::protobuf::Message for KeySpaceBackupMeta {
         if self.keyspace_id != 0 {
             os.write_uint32(1, self.keyspace_id)?;
         }
-        for v in &self.peers {
+        for v in &self.files {
             os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
@@ -2530,10 +2530,10 @@ impl ::protobuf::Message for KeySpaceBackupMeta {
                     |m: &KeySpaceBackupMeta| { &m.keyspace_id },
                     |m: &mut KeySpaceBackupMeta| { &mut m.keyspace_id },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<PeerBackupMeta>>(
-                    "peers",
-                    |m: &KeySpaceBackupMeta| { &m.peers },
-                    |m: &mut KeySpaceBackupMeta| { &mut m.peers },
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RaftLogBackupFile>>(
+                    "files",
+                    |m: &KeySpaceBackupMeta| { &m.files },
+                    |m: &mut KeySpaceBackupMeta| { &mut m.files },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<KeySpaceBackupMeta>(
                     "KeySpaceBackupMeta",
@@ -2558,7 +2558,7 @@ impl ::protobuf::Message for KeySpaceBackupMeta {
 impl ::protobuf::Clear for KeySpaceBackupMeta {
     fn clear(&mut self) {
         self.keyspace_id = 0;
-        self.peers.clear();
+        self.files.clear();
         self.unknown_fields.clear();
     }
 }
@@ -2569,7 +2569,7 @@ impl ::protobuf::PbPrint for KeySpaceBackupMeta {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", buf);
-        ::protobuf::PbPrint::fmt(&self.peers, "peers", buf);
+        ::protobuf::PbPrint::fmt(&self.files, "files", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -2581,7 +2581,7 @@ impl ::std::fmt::Debug for KeySpaceBackupMeta {
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
         ::protobuf::PbPrint::fmt(&self.keyspace_id, "keyspace_id", &mut s);
-        ::protobuf::PbPrint::fmt(&self.peers, "peers", &mut s);
+        ::protobuf::PbPrint::fmt(&self.files, "files", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3030,18 +3030,19 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x04B\0\x12G\n\rkeyspace_meta\x18\x06\x20\x03(\x0b2..rfpb.ClusterBackupM\
     eta.keyspace_meta_MapEntryB\0\x12\x17\n\rmeta_revision\x18\x07\x20\x01(\
     \x03B\0\x1a4\n\x16keyspace_meta_MapEntry\x12\t\n\x03key\x18\x01(\x0c\x12\
-    \x0b\n\x05value\x18\x02(\x0c:\x028\x01:\0\"z\n\x0ePeerBackupMeta\x12\x11\
-    \n\x07peer_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x02\
-    \x20\x01(\x04B\0\x12\x14\n\nlast_index\x18\x03\x20\x01(\x04B\0\x12\x13\n\
-    \tstart_off\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\x20\x01\
-    (\x04B\0:\0\"T\n\x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\x18\x01\
-    \x20\x01(\rB\0\x12%\n\x05peers\x18\x02\x20\x03(\x0b2\x14.rfpb.PeerBackup\
-    MetaB\0:\0\"(\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\x01\x20\
-    \x01(\x04B\0:\0\"\xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\n\x06header\
-    \x18\x01\x20\x01(\x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\traft_logs\
-    \x18\x02\x20\x03(\x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs_MapEntryB\
-    \0\x1aJ\n\x12raft_logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05valu\
-    e\x18\x02(\x0b2\x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0B\0b\x06proto3\
+    \x0b\n\x05value\x18\x02(\x0c:\x028\x01:\0\"}\n\x11RaftLogBackupFile\x12\
+    \x11\n\x07peer_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\
+    \x02\x20\x01(\x04B\0\x12\x14\n\nlast_index\x18\x03\x20\x01(\x04B\0\x12\
+    \x13\n\tstart_off\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\
+    \x20\x01(\x04B\0:\0\"W\n\x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\
+    \x18\x01\x20\x01(\rB\0\x12(\n\x05files\x18\x02\x20\x03(\x0b2\x17.rfpb.Ra\
+    ftLogBackupFileB\0:\0\"(\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\
+    \x01\x20\x01(\x04B\0:\0\"\xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\n\x06\
+    header\x18\x01\x20\x01(\x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\traft_\
+    logs\x18\x02\x20\x03(\x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs_MapEnt\
+    ryB\0\x1aJ\n\x12raft_logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05v\
+    alue\x18\x02(\x0b2\x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0B\0b\x06proto\
+    3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
