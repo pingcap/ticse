@@ -79,7 +79,6 @@ impl BlobFooter {
 
 #[derive(Default)]
 pub struct BlobTableBuilder {
-    version: u64,
     buf: Vec<u8>,
     checksum_tp: u8,
     compression_tp: u8,
@@ -87,9 +86,8 @@ pub struct BlobTableBuilder {
 }
 
 impl BlobTableBuilder {
-    pub fn new(version: u64, checksum_tp: u8, compression_tp: u8) -> Self {
+    pub fn new(checksum_tp: u8, compression_tp: u8) -> Self {
         Self {
-            version,
             buf: vec![],
             checksum_tp,
             compression_tp,
@@ -137,7 +135,6 @@ impl BlobTableBuilder {
 
         let mut footer = BlobFooter::default();
         footer.properties_offset = properties_offset as u32;
-        footer.version = self.version;
         footer.total_blob_size = self.total_blob_size;
         footer.compression_type = self.compression_tp;
         footer.checksum_type = self.checksum_tp;
