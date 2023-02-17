@@ -64,6 +64,14 @@ impl BlobTable {
         }
         Ok(Bytes::copy_from_slice(val))
     }
+
+    pub fn smallest_biggest_key(&self) -> (&[u8], &[u8]) {
+        (self.smallest_key.chunk(), self.biggest_key.chunk())
+    }
+
+    pub fn total_blob_size(&self) -> u32 {
+        self.footer.total_blob_size
+    }
 }
 
 fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
@@ -86,7 +94,7 @@ mod tests {
 
     #[test]
     fn test_basic() {
-        let mut builder = super::BlobTableBuilder::new(0, 0, 0);
+        let mut builder = super::BlobTableBuilder::new(0, 0);
         let mut offsets = Vec::new();
         for i in 0..100 {
             let val_str = format!("test{}", i);
