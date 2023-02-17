@@ -1457,7 +1457,6 @@ dependencies = [
 name = "cse-ctl"
 version = "0.1.0"
 dependencies = [
- "base64",
  "byteorder",
  "bytes",
  "chrono",
@@ -5182,7 +5181,6 @@ name = "rfengine"
 version = "0.0.1"
 dependencies = [
  "api_version",
- "base64",
  "byteorder",
  "bytes",
  "crc32c",

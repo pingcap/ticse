@@ -31,7 +31,6 @@ use tikv_util::{mpsc::Receiver, time::Instant};
 use crate::{log_batch::RaftLogBlock, manifest::Manifest, write_batch::PeerBatch, *};
 
 const MAX_WAL_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
-const REGION_META_KEY_PREFIX: &[u8] = &[2];
 pub(crate) struct Worker {
     dir: PathBuf,
     manifest: Manifest,
@@ -202,7 +201,7 @@ impl Worker {
         let keyspace_id = match peer_meta
             .get_states()
             .iter()
-            .rev() // the state get from BTreeMap iter, so the last one is latest one.
+            .rev() // the states are got from BTreeMap iter, so the last one is latest.
             .find(|s| s.get_key().starts_with(REGION_META_KEY_PREFIX))
         {
             Some(state) => {
