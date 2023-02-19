@@ -525,8 +525,9 @@ impl ObjectStorage for S3FS {
 #[async_trait]
 impl DFS for S3FS {
     async fn read_file(&self, file_id: u64, _opts: Options) -> crate::dfs::Result<Bytes> {
-        self.get_object(self.file_key(file_id), file_id.to_string())
-            .await
+        let key = self.file_key(file_id);
+        println!("S3FS.readfile, file_id {}, key {}", file_id, key);
+        self.get_object(key, file_id.to_string()).await
     }
 
     async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> crate::dfs::Result<()> {

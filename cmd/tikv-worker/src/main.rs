@@ -17,7 +17,7 @@ use hyper::{
 use kvengine::{
     dfs,
     dfs::{DFSConfig, DFS, S3FS},
-    SnapAccess,
+    CompactionRequest, Shard, SnapAccess,
 };
 use kvproto::metapb::Store;
 use pd_client::{PdClient, RpcClient};
@@ -126,6 +126,17 @@ fn main() {
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.to_string();
     }
 
+    config.dfs = DFSConfig {
+        prefix: "perfixa-cse-basic-daily".to_string(),
+        s3_endpoint: "http://10.2.8.101:18100".to_string(),
+        s3_key_id: "minioadmin".to_string(),
+        s3_secret_key: "minioadmin".to_string(),
+        s3_bucket: "cse-keyspace".to_string(),
+        s3_region: "local".to_string(),
+        zstd_compression_level: "3".to_string(),
+        ..Default::default()
+    };
+
     info!("config is {:?}", &config);
     let dfs = Arc::new(kvengine::dfs::S3FS::new(
         config.dfs.prefix,
@@ -142,7 +153,7 @@ fn main() {
         .thread_name("worker-server")
         .build()
         .unwrap();
-    let addr = config.addr.parse().expect("Unable to parse socket address");
+    // let addr = config.addr.parse().expect("Unable to parse socket address");
 
     let compression_lvl: i32 = config
         .dfs
@@ -150,68 +161,260 @@ fn main() {
         .parse()
         .expect("Unable to parse zstd compression level");
 
-    let incoming = {
-        let _enter = thread_pool.enter();
-        hyper::server::conn::AddrIncoming::bind(&addr)
-    }
-    .unwrap();
-    let server_builder = hyper::Server::builder(incoming);
-    let server = server_builder.serve(make_service_fn(move |_| {
-        let dfs = dfs.clone();
-        async move {
-            // Create a status service.
-            Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
-                let dfs = dfs.clone();
-                async move {
-                    match req.uri().path() {
-                        "/healthz" => Ok(hyper::Response::builder()
-                            .status(200)
-                            .body(hyper::Body::from("ok"))
-                            .unwrap()),
-                        "/compact" => {
-                            kvengine::handle_remote_compaction(dfs, req, compression_lvl).await
-                        }
-                        "/analyze" => handle_remote_analysis(dfs, req).await,
-                        _ => Ok(hyper::Response::builder()
-                            .status(404)
-                            .body(hyper::Body::from("Not Found"))
-                            .unwrap()),
-                    }
-                }
-            }))
-        }
-    }));
+    let props = kvenginepb::Properties::default();
+    let opt = Arc::new(kvengine::Options::default());
+    let start: &[u8] = &[
+        120, 0, 0, 1, 116, 128, 0, 0, 0, 0, 0, 0, 88, 95, 105, 128, 0, 0, 0, 0, 0, 0, 1, 251,
+    ];
+    let end: &[u8] = &[
+        120, 0, 0, 1, 116, 128, 0, 0, 0, 0, 0, 0, 88, 95, 114, 255, 255, 255, 255, 255, 255, 255,
+        255, 0,
+    ];
+    let mut shard = Shard::new(1, &props, 77, start, end, opt);
+    shard.id = 327;
+    let compact_req = CompactionRequest {
+        cf: 0,
+        level: 1,
+        tops: vec![439500871634518047, 439500871634518048],
+        engine_id: 1,
+        shard_id: 327,
+        shard_ver: 77,
+        start: vec![
+            120, 0, 0, 1, 116, 128, 0, 0, 0, 0, 0, 0, 88, 95, 105, 128, 0, 0, 0, 0, 0, 0, 1, 251,
+        ],
+        end: vec![
+            120, 0, 0, 1, 116, 128, 0, 0, 0, 0, 0, 0, 88, 95, 114, 255, 255, 255, 255, 255, 255,
+            255, 255, 0,
+        ],
+        destroy_range: false,
+        del_prefixes: vec![],
+        in_place_compact_files: vec![],
+        truncate_ts: None,
+        trim_over_bound: false,
+        bottoms: vec![
+            439500449386070031,
+            439500449386070032,
+            439500449386070033,
+            439500449386070034,
+            439500449386070035,
+            439500449386070036,
+            439500449386070037,
+            439500449386070038,
+            439500449386070039,
+            439500449386070040,
+            439500449386070041,
+            439500449386070042,
+            439500449386070043,
+            439500449386070044,
+            439500449386070045,
+            439500449386070046,
+            439500449386070047,
+            439500449386070048,
+            439500449386070049,
+            439500449386070050,
+            439500449386070051,
+            439500449386070052,
+            439500449386070053,
+            439500449386070054,
+            439500449386070055,
+            439500449386070056,
+            439500449386070057,
+            439500449386070058,
+            439500449386070059,
+            439500449386070060,
+            439500449386070061,
+            439500449386070062,
+            439500449386070063,
+            439500449386070064,
+            439500449386070065,
+            439500449386070066,
+            439500449386070067,
+            439500449386070068,
+            439500449386070069,
+            439500449386070070,
+            439500449386070071,
+            439500449386070072,
+            439500449386070073,
+            439500449386070074,
+            439500449386070075,
+            439500449386070076,
+            439500449386070077,
+            439500449386070078,
+            439500449386070079,
+            439500449386070080,
+            439500449386070081,
+            439500449386070082,
+        ],
+        multi_cf_bottoms: vec![],
+        overlap: true,
+        safe_ts: 0,
+        block_size: 65536,
+        max_table_size: 8388608,
+        compression_tp: 2,
+        file_ids: vec![
+            439504949966012452,
+            439504949966012453,
+            439504949966012454,
+            439504949966012455,
+            439504949966012456,
+            439504949966012457,
+            439504949966012458,
+            439504949966012459,
+            439504949966012460,
+            439504949966012461,
+            439504949966012462,
+            439504949966012463,
+            439504949966012464,
+            439504949966012465,
+            439504949966012466,
+            439504949966012467,
+            439504949966012468,
+            439504949966012469,
+            439504949966012470,
+            439504949966012471,
+            439504949966012472,
+            439504949966012473,
+            439504949966012474,
+            439504949966012475,
+            439504949966012476,
+            439504949966012477,
+            439504949966012478,
+            439504949966012479,
+            439504949966012480,
+            439504949966012481,
+            439504949966012482,
+            439504949966012483,
+            439504949966012484,
+            439504949966012485,
+            439504949966012486,
+            439504949966012487,
+            439504949966012488,
+            439504949966012489,
+            439504949966012490,
+            439504949966012491,
+            439504949966012492,
+            439504949966012493,
+            439504949966012494,
+            439504949966012495,
+            439504949966012496,
+            439504949966012497,
+            439504949966012498,
+            439504949966012499,
+            439504949966012500,
+            439504949966012501,
+            439504949966012502,
+            439504949966012503,
+            439504949966012504,
+            439504949966012505,
+            439504949966012506,
+            439504949966012507,
+            439504949966012508,
+            439504949966012509,
+            439504949966012510,
+            439504949966012511,
+            439504949966012512,
+            439504949966012513,
+            439504949966012514,
+            439504949966012515,
+            439504949966012516,
+            439504949966012517,
+            439504949966012518,
+            439504949966012519,
+            439504949966012520,
+            439504949966012521,
+            439504949966012522,
+            439504949966012523,
+            439504949966012524,
+            439504949966012525,
+            439504949966012526,
+            439504949966012527,
+            439504949966012528,
+            439504949966012529,
+            439504949966012530,
+            439504949966012531,
+            439504949966012532,
+            439504949966012533,
+            439504949966012534,
+            439504949966012535,
+            439504949966012536,
+            439504949966012537,
+            439504949966012538,
+            439504949966012539,
+            439504949966012540,
+            439504949966012541,
+            439504949966012542,
+            439504949966012543,
+        ],
+        compactor_version: 1,
+    };
 
-    if !config.pd.endpoints.is_empty() {
-        let security_mgr = Arc::new(
-            SecurityManager::new(&config.security)
-                .unwrap_or_else(|e| panic!("failed to create security manager: {:?}", e)),
-        );
-        let env = Arc::new(EnvBuilder::new().cq_count(1).build());
-        let pd_client = Arc::new(
-            RpcClient::new(&config.pd, Some(env), security_mgr)
-                .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e)),
-        );
-        let remote_compact_url = format!("http://{}/compact", config.addr);
-        let duration = config.update_interval.0;
-        std::thread::spawn(move || {
-            loop {
-                register_compactor_to_all_stores(
-                    pd_client.clone(),
-                    dfs_clone.clone(),
-                    remote_compact_url.clone(),
-                );
-                std::thread::sleep(duration);
-            }
-        });
-    }
+    println!("req: {:?}", compact_req);
 
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    thread_pool.spawn(async move {
-        let res = server.await;
-        tx.send(res).unwrap();
-    });
-    rx.recv().unwrap().unwrap();
+    let res = kvengine::local_compact(dfs, &compact_req, compression_lvl);
+    println!("res: {:?}", res);
+
+    // let incoming = {
+    //     let _enter = thread_pool.enter();
+    //     hyper::server::conn::AddrIncoming::bind(&addr)
+    // }
+    // .unwrap();
+    // let server_builder = hyper::Server::builder(incoming);
+    // let server = server_builder.serve(make_service_fn(move |_| {
+    //     let dfs = dfs.clone();
+    //     async move {
+    //         // Create a status service.
+    //         Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
+    //             let dfs = dfs.clone();
+    //             async move {
+    //                 match req.uri().path() {
+    //                     "/healthz" => Ok(hyper::Response::builder()
+    //                         .status(200)
+    //                         .body(hyper::Body::from("ok"))
+    //                         .unwrap()),
+    //                     "/compact" => {
+    //                         kvengine::handle_remote_compaction(dfs, req, compression_lvl).await
+    //                     }
+    //                     "/analyze" => handle_remote_analysis(dfs, req).await,
+    //                     _ => Ok(hyper::Response::builder()
+    //                         .status(404)
+    //                         .body(hyper::Body::from("Not Found"))
+    //                         .unwrap()),
+    //                 }
+    //             }
+    //         }))
+    //     }
+    // }));
+    //
+    // if !config.pd.endpoints.is_empty() {
+    //     let security_mgr = Arc::new(
+    //         SecurityManager::new(&config.security)
+    //             .unwrap_or_else(|e| panic!("failed to create security manager: {:?}", e)),
+    //     );
+    //     let env = Arc::new(EnvBuilder::new().cq_count(1).build());
+    //     let pd_client = Arc::new(
+    //         RpcClient::new(&config.pd, Some(env), security_mgr)
+    //             .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e)),
+    //     );
+    //     let remote_compact_url = format!("http://{}/compact", config.addr);
+    //     let duration = config.update_interval.0;
+    //     std::thread::spawn(move || {
+    //         loop {
+    //             register_compactor_to_all_stores(
+    //                 pd_client.clone(),
+    //                 dfs_clone.clone(),
+    //                 remote_compact_url.clone(),
+    //             );
+    //             std::thread::sleep(duration);
+    //         }
+    //     });
+    // }
+    //
+    // let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    // thread_pool.spawn(async move {
+    //     let res = server.await;
+    //     tx.send(res).unwrap();
+    // });
+    // rx.recv().unwrap().unwrap();
 }
 
 fn init_logger<W: 'static + io::Write + Send>(writer: W) {

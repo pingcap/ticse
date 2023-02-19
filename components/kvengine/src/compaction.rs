@@ -256,7 +256,7 @@ impl CompactionClient {
 
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of remote compactor.
 /// NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add new feature to remote compactor.
-const CURRENT_COMPACTOR_VERSION: u32 = 1;
+pub const CURRENT_COMPACTOR_VERSION: u32 = 1;
 
 const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 
@@ -633,12 +633,7 @@ impl Engine {
         req.file_ids = ids;
     }
 
-    pub(crate) fn new_compact_request(
-        &self,
-        shard: &Shard,
-        cf: isize,
-        level: usize,
-    ) -> CompactionRequest {
+    pub fn new_compact_request(&self, shard: &Shard, cf: isize, level: usize) -> CompactionRequest {
         CompactionRequest {
             engine_id: shard.engine_id,
             shard_id: shard.id,
@@ -1185,12 +1180,14 @@ pub(crate) fn compact_tables(
         tag, &req.tops, &req.bottoms
     );
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
-    let top_files = load_table_files(&req.tops, fs.clone(), opts)?;
-    let mut top_tables = in_mem_files_to_tables(top_files);
-    top_tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
+
     let bot_files = load_table_files(&req.bottoms, fs.clone(), opts)?;
     let mut bot_tables = in_mem_files_to_tables(bot_files);
     bot_tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
+
+    let top_files = load_table_files(&req.tops, fs.clone(), opts)?;
+    let mut top_tables = in_mem_files_to_tables(top_files);
+    top_tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
     let top_iter = Box::new(ConcatIterator::new_with_tables(top_tables, false, false));
     let bot_iter = Box::new(ConcatIterator::new_with_tables(bot_tables, false, false));
     let mut iter = table::new_merge_iterator(vec![top_iter, bot_iter], false);
@@ -1276,6 +1273,7 @@ pub(crate) fn compact_tables(
             iter.next_all_version();
         }
         if builder.is_empty() {
+            println!("builder empty, id_idx: {}", id_idx);
             continue;
         }
         let mut buf = BytesMut::with_capacity(builder.estimated_size());
@@ -1396,7 +1394,7 @@ pub async fn handle_remote_compaction(
     }
 }
 
-fn local_compact(
+pub fn local_compact(
     dfs: Arc<dyn dfs::DFS>,
     req: &CompactionRequest,
     compression_lvl: i32,
