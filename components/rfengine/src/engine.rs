@@ -559,8 +559,12 @@ fn restore_keyspace_raft_logs(
         .raft_logs
         .get(&keyspace_id)
         .expect("keyspace is not found in backup files");
-    info!("get keyspace meta {:?}", keyspace_meta);
     let raft_files = keyspace_meta.get_files();
+    info!(
+        "Restore {} raft files for keyspace {}",
+        raft_files.len(),
+        keyspace_id
+    );
     if raft_files.is_empty() {
         return;
     }
