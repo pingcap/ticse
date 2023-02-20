@@ -115,6 +115,7 @@ pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &
             &cluster_backup,
             store_id,
             &PathBuf::from(path),
+            None,
         );
     }
 }
@@ -145,7 +146,9 @@ pub(crate) fn get_cluster_backup_meta(
         dfs_conf.s3_bucket,
     );
     let runtime = s3fs.get_runtime();
-    let data = runtime.block_on(s3fs.get_object(backup_key, name)).unwrap();
+    let data = runtime
+        .block_on(s3fs.get_object(backup_key, name, engine_traits::GetObjectOptions::default()))
+        .unwrap();
     let mut cluster_backup = ClusterBackupMeta::new();
     cluster_backup.merge_from_bytes(&data).unwrap();
     println!(
