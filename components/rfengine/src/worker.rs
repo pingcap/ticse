@@ -183,9 +183,10 @@ impl Worker {
         backup_meta.set_manifest(manifest);
         let total_size: usize = objects.iter().map(|(_, data)| data.len()).sum();
         info!(
-            "backup read file count: {}, size: {}",
+            "backup write file count: {}, size: {}, raft meta offset {}",
             objects.len(),
-            total_size
+            total_size,
+            backup_meta.raft_meta_start_off,
         );
         // Starts a background task in case the object storage is slow and blocking WAL compaction.
         thread::spawn(move || {
@@ -224,20 +225,28 @@ impl Worker {
         store_meta: &mut StoreBackupMeta,
     ) -> Result<(String, Bytes)> {
         let store_id = self.manifest.get_engine_id();
-        let mut rlog_meta = StoreRaftLogBackupMeta::default();
         // keyspace_id -> Vec<(peer_id, RaftLogFile)>
         let mut keyspace_map: HashMap<u32, Vec<(u64, &RaftLogFile)>> = HashMap::default();
-        for peer in manifest.get_peers().iter() {
+        let mut raft_log_size = 0;
+        for peer in manifest.get_peers() {
             let peer_id = peer.get_peer_id();
             let keyspace_id = Self::get_keyspace_id_from_peer(peer);
-            let mut files = peer.get_files().iter().map(|f| (peer_id, f)).collect();
+            let peer_files = peer.get_files();
+            let mut files = Vec::with_capacity(peer_files.len());
+            for f in peer_files {
+                files.push((peer_id, f));
+                let file_name = raft_log_file_name(&self.dir, peer_id, f.first_index, f.last_index);
+                raft_log_size += fs::metadata(file_name)?.len();
+            }
             keyspace_map
                 .entry(keyspace_id)
                 .and_modify(|k| k.append(&mut files))
                 .or_insert_with(|| files);
         }
         let object_key = store_raft_log_file_key(store_id, manifest.get_epoch_id());
-        let mut object = BytesMut::new();
+        // Reserve 10MB for `rlog_meta`, which should be enough in most scenarios.
+        let mut object = BytesMut::with_capacity(raft_log_size as usize + 10 * 1024 * 1024);
+        let mut rlog_meta = StoreRaftLogBackupMeta::default();
         rlog_meta.mut_header().version = 1;
         // Aggregate the raft log data with keyspace id.
         for (keyspace_id, files) in keyspace_map {
