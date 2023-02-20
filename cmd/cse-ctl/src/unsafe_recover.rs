@@ -2,15 +2,9 @@
 
 use std::{collections::HashSet, path::PathBuf, str::FromStr};
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use clap::Args;
-use cse_ctl::{
-    common,
-    common::{
-        raft_state_key, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, REGION_META_KEY_BYTE,
-        STORE_IDENT_KEY, TERM_KEY,
-    },
-};
+use cse_ctl::common;
 use kvproto::{
     metapb,
     metapb::PeerRole,
@@ -18,6 +12,10 @@ use kvproto::{
 };
 use protobuf::Message;
 use rfengine::{RfEngine, WriteBatch};
+use rfstore::store::{
+    raft_state_key, region_state_key, KV_ENGINE_META_KEY, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM,
+    REGION_META_KEY_BYTE, STORE_IDENT_KEY, TERM_KEY,
+};
 use tikv_util::{
     codec::{bytes::decode_bytes, number::NumberEncoder},
     info,
@@ -73,7 +71,7 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
         let region_to_peers = rf.get_region_peer_map();
         let &peer_id = region_to_peers.get(&region_id).unwrap();
         let v = rf
-            .get_state(peer_id, common::KV_ENGINE_META_KEY)
+            .get_state(peer_id, KV_ENGINE_META_KEY)
             .expect("region not found");
         let mut cs = kvenginepb::ChangeSet::new();
         cs.merge_from_bytes(&v).unwrap();
@@ -176,13 +174,6 @@ fn load_region_state(rf: &RfEngine, peer_id: u64, key: &[u8]) -> RegionLocalStat
     region_local_state
 }
 
-fn region_state_key(version: u64) -> Bytes {
-    let mut key = BytesMut::with_capacity(5);
-    key.put_u8(REGION_META_KEY_BYTE);
-    key.put_u32(version as u32);
-    key.freeze()
-}
-
 fn create_empty_regions(rf: &RfEngine, empty_region_file: String, commit: bool) {
     let mut store_ident = StoreIdent::new();
     let data = rf.get_state(0, STORE_IDENT_KEY).unwrap_or_default();
@@ -232,12 +223,7 @@ fn create_empty_regions(rf: &RfEngine, empty_region_file: String, commit: bool) 
         let engine_meta = empty_region.to_engine_meta();
         info!("create engine meta {:?}", &engine_meta);
         let engine_meta_data = engine_meta.write_to_bytes().unwrap();
-        wb.set_state(
-            peer_id,
-            region_id,
-            common::KV_ENGINE_META_KEY,
-            &engine_meta_data,
-        );
+        wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &engine_meta_data);
     }
     if commit {
         rf.write(wb).unwrap();
