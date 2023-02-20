@@ -1654,7 +1654,7 @@ impl Peer {
             return;
         }
         if cs.has_restore_shard() {
-            Self::preprocess_restore_shard(shard_meta, &mut cs);
+            Self::preprocess_restore_shard(entry, &mut cs);
         }
         shard_meta.apply_change_set(&cs);
         info!(
@@ -1686,18 +1686,14 @@ impl Peer {
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet(cs));
     }
 
-    fn preprocess_restore_shard(meta: &ShardMeta, cs: &mut kvenginepb::ChangeSet) {
+    fn preprocess_restore_shard(entry: &Entry, cs: &mut kvenginepb::ChangeSet) {
         assert!(cs.has_restore_shard());
 
+        // NOTE: `cse-ctl` do NOT set TERM_KEY in changeset. Set it here.
         let snap = cs.mut_restore_shard();
         let props = snap.mut_properties();
-        let term_val = meta.get_property(TERM_KEY).unwrap();
-        for (i, key) in props.mut_keys().iter().enumerate() {
-            if key == TERM_KEY {
-                *props.mut_values().get_mut(i).unwrap() = term_val.into();
-                break;
-            }
-        }
+        props.mut_keys().push(TERM_KEY.to_string());
+        props.mut_values().push(entry.term.to_le_bytes().to_vec());
     }
 
     pub(crate) fn preprocess_pending_splits(
