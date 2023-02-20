@@ -72,7 +72,7 @@ pub fn generate_etcd_connect_opt(
 }
 
 pub fn load_rf_engine_meta(rf: &rfengine::RfEngine, peer_id: u64) -> Option<kvenginepb::ChangeSet> {
-    rf.get_state(peer_id, rfstore::store::KV_ENGINE_META_KEY)
+    rf.get_state(peer_id, rfengine::KV_ENGINE_META_KEY)
         .map(|engine_meta_val| {
             let mut cs = kvenginepb::ChangeSet::new();
             cs.merge_from_bytes(&engine_meta_val).unwrap();
@@ -85,7 +85,7 @@ pub fn load_peer_raft_state(
     peer_id: u64,
     region_version: u64,
 ) -> Option<RaftState> {
-    let raft_state_key = rfstore::store::raft_state_key(region_version);
+    let raft_state_key = rfengine::raft_state_key(region_version);
     let raft_state_val = rf.get_state(peer_id, &raft_state_key)?;
     let mut raft_state = RaftState::default();
     raft_state.unmarshal(raft_state_val.as_ref());

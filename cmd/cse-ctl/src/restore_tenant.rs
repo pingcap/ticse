@@ -316,6 +316,7 @@ impl BackupCluster {
             cluster_backup,
             store_id,
             Path::new(&conf.raft_store.raftdb_path),
+            None, // TODO: pass `Some(keyspace_id)` in.
         );
 
         let rf_engine = TiKVServer::init_raft_engine(conf)?;

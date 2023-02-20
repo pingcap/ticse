@@ -11,11 +11,11 @@ use kvproto::{
     raft_serverpb::{PeerState, RegionLocalState, StoreIdent},
 };
 use protobuf::Message;
-use rfengine::{RfEngine, WriteBatch};
-use rfstore::store::{
-    raft_state_key, region_state_key, KV_ENGINE_META_KEY, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM,
-    REGION_META_KEY_BYTE, STORE_IDENT_KEY, TERM_KEY,
+use rfengine::{
+    raft_state_key, region_state_key, RfEngine, WriteBatch, KV_ENGINE_META_KEY,
+    REGION_META_KEY_BYTE, STORE_IDENT_KEY,
 };
+use rfstore::store::{RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY};
 use tikv_util::{
     codec::{bytes::decode_bytes, number::NumberEncoder},
     info,
