@@ -101,9 +101,9 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     )?;
     println!("Restore {} shards from backup", cluster.shards_count());
 
-    // flush mem-table to S3
-    // NOTE: `cluster.shards` is NOT available before `flush_mem_table` finished.
-    let flush_cnt = cluster.flush_mem_table()?;
+    // trigger initial flush & flush mem-table to S3
+    // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
+    let flush_cnt = cluster.flush_shards()?;
     println!("Flush mem-table for {} shards", flush_cnt);
 
     // trim over bound shards
@@ -147,7 +147,7 @@ struct BackupShard {
     pub region_id: u64,
     pub store_id: u64,
     pub peer_id: u64,
-    pub need_flush_mem_table: bool,
+    pub need_flush: bool,
     pub meta: ShardMeta,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
 }
@@ -158,7 +158,7 @@ impl fmt::Debug for BackupShard {
             .field("region_id", &self.region_id)
             .field("store_id", &self.store_id)
             .field("peer_id", &self.peer_id)
-            .field("need_flush_mem_table", &self.need_flush_mem_table)
+            .field("need_flush", &self.need_flush)
             .field("meta", &self.meta.to_change_set())
             .field("raw_meta", &self.raw_meta)
             .finish()
@@ -171,7 +171,7 @@ impl PartialEq for BackupShard {
         self.region_id == other.region_id
             && self.store_id == other.store_id
             && self.peer_id == other.peer_id
-            && self.need_flush_mem_table == other.need_flush_mem_table
+            && self.need_flush == other.need_flush
             && self.meta.to_change_set() == other.meta.to_change_set()
             && self.raw_meta == other.raw_meta
     }
@@ -250,7 +250,7 @@ struct BackupCluster {
     store_shards: HashMap<u64, Vec<u64>>,
     // shard_id sorted by start_key.
     sorted_shards: Vec<u64>,
-    // store_id -> Vec<shard_id> if shard_id need `flush_mem_table`.
+    // store_id -> Vec<shard_id>.
     shards_need_flush: HashMap<u64, Vec<u64>>,
 
     meta_applier: Option<Arc<MetaApplier>>,
@@ -403,19 +403,23 @@ impl BackupCluster {
             assert_eq!(region_id, meta.shard_id);
 
             let snap = meta.get_snapshot();
-            let need_flush_mem_table = rf.get_last_index(peer_id).map_or(false, |last_idx| {
-                assert!(last_idx >= snap.get_data_sequence());
-                last_idx > snap.get_data_sequence()
-            });
             if snap.get_start().starts_with(prefix) {
+                let raft_last_index = rf.get_last_index(peer_id);
+                let need_flush_mem_table = raft_last_index.map_or(false, |last_idx| {
+                    assert!(last_idx >= snap.get_data_sequence());
+                    last_idx > snap.get_data_sequence()
+                });
+                let need_initial_flush = meta.has_parent();
+
                 let shard = BackupShard {
                     region_id,
                     store_id,
                     peer_id,
-                    need_flush_mem_table,
+                    need_flush: need_flush_mem_table || need_initial_flush,
                     meta: ShardMeta::new(rf.get_engine_id(), &meta),
                     raw_meta: Some(meta),
                 };
+                debug!("collect_prefix_shard: {:?}", shard);
                 prefix_shards.push(shard);
             }
         }
@@ -447,7 +451,7 @@ impl BackupCluster {
         for (&store_id, shards) in &self.store_shards {
             let shards_need_flush = shards
                 .iter()
-                .filter(|&&shard_id| self.get_shard(shard_id).unwrap().need_flush_mem_table)
+                .filter(|&&shard_id| self.get_shard(shard_id).unwrap().need_flush)
                 .copied()
                 .collect();
             self.shards_need_flush.insert(store_id, shards_need_flush);
@@ -594,16 +598,16 @@ impl BackupCluster {
         self.store_shards.keys().copied()
     }
 
-    pub fn flush_mem_table(&mut self) -> RestoreResult<usize /* number of flushed shards */> {
+    pub fn flush_shards(&mut self) -> RestoreResult<usize /* number of flushed shards */> {
         let mut flush_cnt = 0_usize;
         for store_id in self.get_all_stores_id() {
             let shards_id = self.shards_need_flush.get(&store_id).unwrap();
             // TODO: run in parallel.
-            flush_cnt += self.flush_store_mem_table(store_id, shards_id)?;
+            flush_cnt += self.flush_shards_for_store(store_id, shards_id)?;
         }
 
         for store_id in self.get_all_stores_id() {
-            self.check_mem_table_flushed(store_id, Duration::from_secs(30))?;
+            self.check_flushed(store_id, Duration::from_secs(30))?;
         }
 
         // Take back from meta_applier.
@@ -613,7 +617,7 @@ impl BackupCluster {
         // TODO: remove after integration tests are added.
         for &shard_id in self.shards_need_flush.values().flatten() {
             debug!(
-                "after flush_mem_table: {:?}",
+                "after flush_shards: {:?}",
                 self.get_shard(shard_id).unwrap()
             );
         }
@@ -621,7 +625,7 @@ impl BackupCluster {
         Ok(flush_cnt)
     }
 
-    fn flush_store_mem_table(
+    fn flush_shards_for_store(
         &self,
         store_id: u64,
         shards_id: &[u64],
@@ -629,15 +633,16 @@ impl BackupCluster {
         let kv_engine = self.kv_engines.get(&store_id).unwrap();
         for shard_id in shards_id {
             let engine_shard = kv_engine.get_shard(*shard_id).unwrap();
-            kv_engine.flush_mem_table_for_restore(&engine_shard);
+            kv_engine.flush_shard_for_restore(&engine_shard);
         }
 
         Ok(shards_id.len())
     }
 
-    fn check_mem_table_flushed(&self, store_id: u64, timeout: Duration) -> RestoreResult<()> {
-        let is_flushed =
-            |stats: &ShardStats| stats.mem_table_size == 0 && stats.mem_table_count == 1;
+    fn check_flushed(&self, store_id: u64, timeout: Duration) -> RestoreResult<()> {
+        let is_flushed = |stats: &ShardStats| {
+            stats.flushed && stats.mem_table_size == 0 && stats.mem_table_count == 1
+        };
 
         let kv_engine = self.kv_engines.get(&store_id).unwrap();
         let begin = Instant::now_coarse();
