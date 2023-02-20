@@ -161,7 +161,7 @@ impl Engine {
             }
         }
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
-            .unwrap_or(std::cmp::min(num_cpus::get() * 8, 64));
+            .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 8, 64));
         info!("recovery concurrency {}", concurrency);
         let (token_tx, token_rx) = tikv_util::mpsc::bounded(concurrency);
         for _ in 0..concurrency {
