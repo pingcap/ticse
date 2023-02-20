@@ -197,7 +197,6 @@ pub fn restore_keyspace(
 
     // untag deleted S3 files
 
-    cluster.stop_engines();
     Ok(())
 }
 
@@ -348,6 +347,12 @@ struct BackupCluster {
     meta_applier: Option<Arc<MetaApplier>>,
 
     shutdown_mark: Arc<ShutdownMark>,
+}
+
+impl Drop for BackupCluster {
+    fn drop(&mut self) {
+        self.stop_engines();
+    }
 }
 
 impl BackupCluster {
@@ -516,7 +521,7 @@ impl BackupCluster {
         Ok(())
     }
 
-    pub fn stop_engines(&mut self) {
+    fn stop_engines(&mut self) {
         let raft_engines = mem::take(&mut self.raft_engines);
         for rf in raft_engines.into_values() {
             rf.stop_worker();
