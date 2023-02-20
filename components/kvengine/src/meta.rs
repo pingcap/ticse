@@ -29,11 +29,15 @@ pub struct ShardMeta {
 
 impl ShardMeta {
     pub fn new(engine_id: u64, cs: &pb::ChangeSet) -> Self {
-        assert!(cs.has_snapshot() || cs.has_initial_flush());
+        assert!(cs.has_snapshot() || cs.has_initial_flush() || cs.has_restore_shard());
         let snap = if cs.has_snapshot() {
             cs.get_snapshot()
-        } else {
+        } else if cs.has_initial_flush() {
             cs.get_initial_flush()
+        } else if cs.has_restore_shard() {
+            cs.get_restore_shard()
+        } else {
+            unreachable!();
         };
         let mut meta = Self {
             engine_id,
@@ -168,6 +172,10 @@ impl ShardMeta {
             self.apply_ingest_files(cs.get_ingest_files());
             return;
         }
+        if cs.has_restore_shard() {
+            self.apply_restore_shard(cs);
+            return;
+        }
         if !cs.get_property_key().is_empty() {
             if cs.get_property_merge() {
                 // Now only DEL_PREFIXES_KEY is mergeable.
@@ -294,6 +302,9 @@ impl ShardMeta {
                     return true;
                 }
             }
+        }
+        if cs.has_restore_shard() {
+            // TODO: skip duplicated
         }
         false
     }
@@ -452,6 +463,32 @@ impl ShardMeta {
             let val = &props.get_values()[i];
             self.properties.set(key, val.as_slice());
         }
+    }
+
+    fn apply_restore_shard(&mut self, cs: &pb::ChangeSet) {
+        assert!(cs.has_restore_shard());
+        assert_eq!(self.start, cs.get_restore_shard().start);
+        assert_eq!(self.end, cs.get_restore_shard().end);
+        info!(
+            "{} apply_restore_shard in meta: current ver:{}, seq:{}, base_ver:{}, data_seq:{}",
+            self.tag(),
+            self.ver,
+            self.seq,
+            self.base_version,
+            self.data_sequence
+        );
+
+        let mut new_meta = Self::new(self.engine_id, cs);
+        new_meta.data_sequence = cs.sequence;
+        *self = new_meta;
+        info!(
+            "{} apply_restore_shard in meta: new ver:{}, seq:{}, base_ver:{}, data_seq:{}",
+            self.tag(),
+            self.ver,
+            self.seq,
+            self.base_version,
+            self.data_sequence
+        );
     }
 
     pub fn apply_split(

@@ -1,11 +1,14 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    borrow::Cow,
     cmp,
     collections::{BTreeMap, HashMap, HashSet},
+    default::Default,
     fmt, mem,
     ops::Deref,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::{Arc, RwLock},
     thread,
     time::Duration,
@@ -13,10 +16,13 @@ use std::{
 
 use cloud_server::TiKVServer;
 use file_system::{IORateLimitMode, IORateLimiter};
+use http::{Request, Uri};
+use hyper::Body;
 use itertools::Itertools;
 use kvengine::{dfs::S3FS, FileMeta, IDVer, ShardMeta, ShardStats, ShardTag};
 use kvenginepb as pb;
 use pd_client::PdClient;
+use protobuf::Message;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::StoreMsg;
@@ -24,15 +30,18 @@ use slog_global::{debug, error, warn};
 use tempdir::TempDir;
 use tikv::{config::TiKvConfig, storage::mvcc::Key};
 use tikv_util::{box_err, mpsc, time::Instant, HandyRwLock};
+use tokio::runtime::Runtime;
 
 use crate::{
-    common::{create_pd_client, load_rf_engine_meta, RawRegion},
+    common::{create_pd_client, load_rf_engine_meta, send_request_to_store, RawRegion},
     pd_control::{get_keyspace_range, PdControl},
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
 };
 
 const WORKING_PATH_PREFIX: &str = "tenant-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
+
+const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 10;
 
 type RestoreResult<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
@@ -119,7 +128,12 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
         target_shards.len(),
     );
 
-    // restore shards
+    // TODO: remove replicas on TiFlash
+    // TODO: retry on EpochNotMatch from `get_target_regions`.
+    let snapshots = cluster.generate_snapshots(target_shards);
+    let snapshots_count = snapshots.len();
+    restore_snapshots(&runtime, pd_client, snapshots)?;
+    println!("Restore {snapshots_count} regions");
 
     // truncate ts
 
@@ -714,6 +728,18 @@ impl BackupCluster {
 
         Ok(trim_shards_cnt)
     }
+
+    pub fn generate_snapshots(&mut self, target_shards: Vec<ShardMeta>) -> Vec<pb::ChangeSet> {
+        target_shards
+            .into_iter()
+            .map(|meta| {
+                let mut cs = meta.to_change_set();
+                let snap = cs.take_snapshot();
+                cs.set_restore_shard(snap);
+                cs
+            })
+            .collect()
+    }
 }
 
 struct MetaApplier {
@@ -932,6 +958,83 @@ fn distribute_sstables_to_target_regions(
         result.push(meta);
     }
     result
+}
+
+fn restore_snapshots(
+    runtime: &Runtime,
+    pd_client: Arc<dyn PdClient>,
+    snapshots: Vec<pb::ChangeSet>,
+) -> RestoreResult<()> {
+    let mut handles = Vec::with_capacity(snapshots.len());
+    for snap in snapshots {
+        let pd_client = pd_client.clone();
+        let task = async move { request_restore_snapshot(pd_client, &snap).await };
+        handles.push(runtime.spawn(task));
+    }
+
+    let errors: Vec<_> = runtime
+        .block_on(futures::future::join_all(handles))
+        .into_iter()
+        .filter_map(|x| x.unwrap().err())
+        .collect();
+    if !errors.is_empty() {
+        Err(box_err!("{:?}", errors))
+    } else {
+        Ok(())
+    }
+}
+
+async fn request_restore_snapshot(
+    pd_client: Arc<dyn PdClient>,
+    cs: &pb::ChangeSet,
+) -> RestoreResult<()> {
+    let post_data = Cow::from(cs.write_to_bytes().unwrap());
+    let mut err = None;
+    'retry: for i in 0..REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT {
+        let (region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
+            Some((region, leader)) => (region, leader),
+            None => {
+                let err_msg = format!("no leader of region {}", cs.shard_id);
+                warn!("{}", err_msg);
+                err = box_err!(err_msg);
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                continue 'retry;
+            }
+        };
+
+        let region_ver = region.get_region_epoch().get_version();
+        let shard_ver = cs.get_shard_ver();
+        if region_ver != shard_ver {
+            return Err(box_err!(
+                "region version not match (region.ver {}, cs.ver {}), try again",
+                region_ver,
+                shard_ver
+            ));
+        }
+
+        let store = pd_client.get_store_async(leader.get_store_id()).await?;
+        let tag = ShardTag::new(store.get_id(), IDVer::new(cs.shard_id, cs.shard_ver));
+
+        let uri =
+            Uri::from_str(&format!("http://{}/restore-shard", &store.status_address)).unwrap();
+        let req = Request::post(uri)
+            .body(Body::from(post_data.clone()))
+            .unwrap();
+        match send_request_to_store(req, &store).await {
+            Ok(_resp) => {
+                debug!("{} request_restore_snapshot succeed", tag);
+                return Ok(());
+            }
+            Err(e) => {
+                let err_msg = format!("{} request_restore_snapshot #{i} error: {:?}", tag, e);
+                warn!("{}", err_msg);
+                err = box_err!(err_msg);
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                continue 'retry;
+            }
+        }
+    }
+    Err(err.expect("there must be error"))
 }
 
 #[cfg(test)]
