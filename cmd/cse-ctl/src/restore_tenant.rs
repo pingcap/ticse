@@ -9,12 +9,13 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::{atomic, atomic::AtomicBool, Arc, RwLock},
     thread,
     time::Duration,
 };
 
 use cloud_server::TiKVServer;
+use crossbeam::channel::RecvTimeoutError;
 use file_system::{IORateLimitMode, IORateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
@@ -26,7 +27,7 @@ use protobuf::Message;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::StoreMsg;
-use slog_global::{debug, error, warn};
+use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TiKvConfig, storage::mvcc::Key};
 use tikv_util::{box_err, mpsc, time::Instant, HandyRwLock};
@@ -74,8 +75,11 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
     let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
 
+    let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name.clone());
+
+    let thread_cnt = 8 + cluster_backup.get_stores().len(); // each store need one thread for meta listener.
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
+        .worker_threads(thread_cnt)
         .enable_all()
         .build()
         .unwrap();
@@ -90,7 +94,6 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
         args.keyspace_name, args.name, keyspace_id, keyspace_start, keyspace_end
     );
 
-    let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
     let dfs = Arc::new(s3fs);
     let mut cluster = BackupCluster::new(
         &cluster_backup,
@@ -98,11 +101,12 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
         pd_client.clone(),
         dfs,
         keyspace_id,
+        &runtime,
     )?;
     println!("Restore {} shards from backup", cluster.shards_count());
 
     // trigger initial flush & flush mem-table to S3
-    // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
+    // NOTE: `cluster.shards.meta` is NOT available before `flush_shards` finished.
     let flush_cnt = cluster.flush_shards()?;
     println!("Flush mem-table for {} shards", flush_cnt);
 
@@ -148,18 +152,19 @@ struct BackupShard {
     pub store_id: u64,
     pub peer_id: u64,
     pub need_flush: bool,
-    pub meta: ShardMeta,
+    pub meta: Option<ShardMeta>,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
 }
 
 impl fmt::Debug for BackupShard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BackupShard")
+            .field("tag", &format!("{}", self.tag()))
             .field("region_id", &self.region_id)
             .field("store_id", &self.store_id)
             .field("peer_id", &self.peer_id)
             .field("need_flush", &self.need_flush)
-            .field("meta", &self.meta.to_change_set())
+            .field("meta", &self.to_change_set())
             .field("raw_meta", &self.raw_meta)
             .finish()
     }
@@ -172,26 +177,45 @@ impl PartialEq for BackupShard {
             && self.store_id == other.store_id
             && self.peer_id == other.peer_id
             && self.need_flush == other.need_flush
-            && self.meta.to_change_set() == other.meta.to_change_set()
+            && self.to_change_set() == other.to_change_set()
             && self.raw_meta == other.raw_meta
     }
 }
 
 impl BackupShard {
+    pub fn tag(&self) -> ShardTag {
+        ShardTag::new(
+            self.store_id,
+            IDVer::new(self.region_id, self.meta.as_ref().map_or(0, |m| m.ver)),
+        )
+    }
+
     pub fn ver(&self) -> u64 {
-        self.meta.ver
+        self.meta().ver
     }
 
     pub fn start(&self) -> &[u8] {
-        &self.meta.start
+        &self.meta().start
     }
 
     pub fn end(&self) -> &[u8] {
-        &self.meta.end
+        &self.meta().end
     }
 
     pub fn data_sequence(&self) -> u64 {
-        self.meta.data_sequence
+        self.meta().data_sequence
+    }
+
+    pub fn meta(&self) -> &ShardMeta {
+        self.meta.as_ref().unwrap()
+    }
+
+    pub fn mut_meta(&mut self) -> &mut ShardMeta {
+        self.meta.as_mut().unwrap()
+    }
+
+    pub fn to_change_set(&self) -> Option<pb::ChangeSet> {
+        self.meta.as_ref().map(|m| m.to_change_set())
     }
 
     pub fn is_data_newer(&self, rhs: &Self) -> bool {
@@ -221,7 +245,7 @@ impl BackupSSTableMeta {
     pub fn new(shard: &BackupShard, file_id: u64, file_meta: &FileMeta) -> Self {
         Self {
             id: file_id,
-            version: shard.meta.base_version + shard.meta.seq,
+            version: shard.meta().base_version + shard.meta().seq,
             file_meta: file_meta.clone(),
         }
     }
@@ -231,6 +255,19 @@ type BackupSSTableMetaMap = BTreeMap<
     Vec<u8>,                /* BackupSSTableMeta.smallest */
     Vec<BackupSSTableMeta>, /* order by BackupSSTableMeta.biggest */
 >;
+
+#[derive(Default)]
+struct ShutdownMark(AtomicBool);
+
+impl ShutdownMark {
+    pub fn shutdown(&self) {
+        self.0.store(true, atomic::Ordering::Release);
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.0.load(atomic::Ordering::Acquire)
+    }
+}
 
 struct BackupCluster {
     path: PathBuf,
@@ -248,12 +285,20 @@ struct BackupCluster {
     shards: HashMap<u64, BackupShard>,
     // store_id -> Vec<shard_id>.
     store_shards: HashMap<u64, Vec<u64>>,
-    // shard_id sorted by start_key.
+    // Vec<shard_id> sorted by start_key.
     sorted_shards: Vec<u64>,
     // store_id -> Vec<shard_id>.
     shards_need_flush: HashMap<u64, Vec<u64>>,
 
     meta_applier: Option<Arc<MetaApplier>>,
+
+    shutdown_mark: Arc<ShutdownMark>,
+}
+
+impl Drop for BackupCluster {
+    fn drop(&mut self) {
+        self.stop_engines();
+    }
 }
 
 impl BackupCluster {
@@ -263,6 +308,7 @@ impl BackupCluster {
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<S3FS>,
         keyspace_id: u32,
+        runtime: &Runtime,
     ) -> RestoreResult<BackupCluster> {
         let (keyspace_prefix, _) = get_keyspace_range(keyspace_id);
         let mut cluster = Self {
@@ -278,6 +324,7 @@ impl BackupCluster {
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             meta_applier: None,
+            shutdown_mark: Arc::new(ShutdownMark::default()),
         };
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
@@ -295,9 +342,16 @@ impl BackupCluster {
         }
         cluster.load_shards()?;
 
+        let meta_applier = Arc::new(MetaApplier::default());
+        cluster.meta_applier = Some(meta_applier.clone());
+        let shutdown_mark = cluster.shutdown_mark.clone();
+        runtime.spawn_blocking(move || {
+            meta_applier.run(shutdown_mark);
+        });
+
         let stores_id: Vec<_> = cluster.get_all_stores_id().collect();
         for store_id in stores_id {
-            cluster.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
+            cluster.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap(), runtime)?;
         }
         Ok(cluster)
     }
@@ -321,6 +375,7 @@ impl BackupCluster {
         Ok(())
     }
 
+    // Take all raw metas to release memory.
     fn take_raw_metas(&mut self, store_id: u64) -> HashMap<u64, pb::ChangeSet> {
         let shards = self.store_shards.get(&store_id).unwrap().to_owned();
         let mut raw_metas = HashMap::with_capacity(shards.len());
@@ -337,7 +392,32 @@ impl BackupCluster {
         raw_metas
     }
 
-    fn setup_kv_engine(&mut self, store_id: u64, conf: &TiKvConfig) -> RestoreResult<()> {
+    fn take_metas_need_flush(&mut self, store_id: u64) -> Vec<(u64 /* shard_id */, ShardMeta)> {
+        let shards = self.shards_need_flush.get(&store_id).unwrap().to_owned();
+        let mut metas = Vec::with_capacity(shards.len());
+        for shard_id in shards {
+            metas.push((
+                shard_id,
+                self.get_shard_mut(shard_id).unwrap().meta.take().unwrap(),
+            ));
+        }
+        metas
+    }
+
+    fn put_metas_back(&mut self, metas: HashMap<u64 /* shard_id */, ShardMeta>) {
+        for (shard_id, meta) in metas {
+            let shard = self.get_shard_mut(shard_id).unwrap();
+            let old = shard.meta.replace(meta);
+            assert!(old.is_none());
+        }
+    }
+
+    fn setup_kv_engine(
+        &mut self,
+        store_id: u64,
+        conf: &TiKvConfig,
+        runtime: &Runtime,
+    ) -> RestoreResult<()> {
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
 
@@ -357,17 +437,41 @@ impl BackupCluster {
             recoverer,
         )?;
 
-        // Move shards to meta_applier to apply meta change in `flush_mem_table`.
-        // Move back after flush finished.
-        let shards = mem::take(&mut self.shards);
-        let meta_applier = Arc::new(MetaApplier::new(kv_engine.clone(), shards, receiver));
-        self.meta_applier = Some(meta_applier.clone());
-        thread::spawn(move || {
-            meta_applier.run();
+        // Move metas to meta_applier for `flush_shards`.
+        // And move back after flush finished, to detect unexpected meta change.
+        let metas = self.take_metas_need_flush(store_id);
+        let meta_applier = self.meta_applier.clone().unwrap();
+        meta_applier.insert_kv_engine(store_id, kv_engine.clone());
+        meta_applier.insert_metas(metas);
+        let mark = self.shutdown_mark.clone();
+        runtime.spawn_blocking(move || {
+            while !mark.is_shutdown() {
+                match receiver.recv_timeout(Duration::from_secs(1)) {
+                    Ok(msg) => meta_applier.send(store_id, msg),
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        info!("kvengine meta listener channel disconnected");
+                        return;
+                    }
+                }
+            }
         });
 
         self.kv_engines.insert(store_id, kv_engine);
         Ok(())
+    }
+
+    fn stop_engines(&mut self) {
+        let raft_engines = mem::take(&mut self.raft_engines);
+        for rf in raft_engines.into_values() {
+            rf.stop_worker();
+            drop(rf);
+        }
+        let kv_engines = mem::take(&mut self.kv_engines);
+        for kv in kv_engines.into_values() {
+            drop(kv);
+        }
+        self.shutdown_mark.shutdown();
     }
 
     fn generate_store_config(&self, store_id: u64) -> TiKvConfig {
@@ -417,7 +521,7 @@ impl BackupCluster {
                     store_id,
                     peer_id,
                     need_flush: need_flush_mem_table || need_initial_flush,
-                    meta: ShardMeta::new(rf.get_engine_id(), &meta),
+                    meta: Some(ShardMeta::new(rf.get_engine_id(), &meta)),
                     raw_meta: Some(meta),
                 };
                 debug!("collect_prefix_shard: {:?}", shard);
@@ -612,8 +716,8 @@ impl BackupCluster {
         }
 
         // Take back from meta_applier.
-        let mut shards = self.meta_applier.as_ref().unwrap().take_shards().unwrap();
-        self.shards = mem::take(&mut shards);
+        let metas = self.meta_applier.as_ref().unwrap().take_metas();
+        self.put_metas_back(metas);
 
         // TODO: remove after integration tests are added.
         for &shard_id in self.shards_need_flush.values().flatten() {
@@ -674,7 +778,7 @@ impl BackupCluster {
     fn gather_sstables_impl(shards: &HashMap<u64, BackupShard>) -> BackupSSTableMetaMap {
         let mut sstables = BackupSSTableMetaMap::new();
         for shard in shards.values() {
-            for (&file_id, file_meta) in shard.meta.all_files() {
+            for (&file_id, file_meta) in shard.meta().all_files() {
                 let table = BackupSSTableMeta::new(shard, file_id, file_meta);
                 if sstables.contains_key(table.smallest.as_ref()) {
                     sstables
@@ -698,7 +802,7 @@ impl BackupCluster {
         let shard = self.get_shard(shard_id).unwrap();
         let kvengine = self.kv_engines.get(&shard.store_id).unwrap();
 
-        let res_cs = kvengine.trim_over_bound_by_meta(&shard.meta)?;
+        let res_cs = kvengine.trim_over_bound_by_meta(shard.meta())?;
         if res_cs.has_trim_over_bound() {
             let shard = self.get_shard_mut(shard_id).unwrap();
             debug!(
@@ -706,7 +810,7 @@ impl BackupCluster {
                 shard,
                 res_cs.get_trim_over_bound()
             );
-            shard.meta.apply_change_set(&res_cs);
+            shard.mut_meta().apply_change_set(&res_cs);
             debug!("after apply_trim_over_bound: {:?}", shard);
             Ok(true)
         } else {
@@ -749,42 +853,61 @@ impl BackupCluster {
 }
 
 struct MetaApplier {
-    engine: kvengine::Engine,
-    shards: RwLock<Option<HashMap<u64, BackupShard>>>,
-    store_rx: mpsc::Receiver<StoreMsg>,
+    engines: RwLock<HashMap<u64 /* store_id */, kvengine::Engine>>,
+    metas: RwLock<Option<HashMap<u64 /* shard_id */, ShardMeta>>>,
+    store_rx: mpsc::Receiver<(u64 /* store_id */, StoreMsg)>,
+    store_tx: mpsc::Sender<(u64 /* store_id */, StoreMsg)>,
+}
+
+impl Default for MetaApplier {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MetaApplier {
-    fn new(
-        engine: kvengine::Engine,
-        shards: HashMap<u64, BackupShard>,
-        store_rx: mpsc::Receiver<StoreMsg>,
-    ) -> Self {
+    fn new() -> Self {
+        let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
         Self {
-            engine,
-            shards: RwLock::new(Some(shards)),
+            engines: RwLock::new(HashMap::default()),
+            metas: RwLock::new(Some(HashMap::default())),
             store_rx,
+            store_tx,
         }
     }
 
-    pub fn take_shards(&self) -> Option<HashMap<u64, BackupShard>> {
-        self.shards.wl().take()
+    pub fn insert_kv_engine(&self, store_id: u64, engine: kvengine::Engine) {
+        self.engines.wl().insert(store_id, engine);
     }
 
-    fn run(&self) {
-        loop {
-            let msg = match self.store_rx.recv() {
-                Ok(msg) => msg,
-                Err(err) => {
-                    error!("applier recv task error: {:?}", err);
+    pub fn insert_metas(&self, metas: Vec<(u64 /*shard_id*/, ShardMeta)>) {
+        self.metas.wl().as_mut().unwrap().extend(metas.into_iter());
+    }
+
+    pub fn send(&self, store_id: u64, msg: StoreMsg) {
+        self.store_tx.send((store_id, msg)).unwrap()
+    }
+
+    pub fn take_metas(&self) -> HashMap<u64, ShardMeta> {
+        self.metas.wl().take().unwrap()
+    }
+
+    fn run(&self, mark: Arc<ShutdownMark>) {
+        'outer: while !mark.is_shutdown() {
+            let (store_id, msg) = match self.store_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    info!("MetaApplier: store_rx disconnected");
                     return;
                 }
             };
+            let guard = self.engines.rl();
+            let engine = guard.get(&store_id).unwrap();
             match msg {
                 StoreMsg::GenerateEngineChangeSet(mut cs) => {
-                    let tag =
-                        ShardTag::new(self.engine.get_engine_id(), IDVer::from_change_set(&cs));
-                    let engine_shard = self.engine.get_shard(cs.shard_id).unwrap();
+                    let tag = ShardTag::new(engine.get_engine_id(), IDVer::from_change_set(&cs));
+                    let engine_shard = engine.get_shard(cs.shard_id).unwrap();
                     let seq = cmp::max(
                         engine_shard.get_write_sequence(),
                         engine_shard.get_meta_sequence(),
@@ -793,26 +916,32 @@ impl MetaApplier {
                     debug!("{} apply change set: {:?}", tag, cs);
 
                     {
-                        let mut shards = self.shards.wl();
-                        if let Some(shards) = shards.as_mut() {
-                            let shard = shards.get_mut(&cs.shard_id).unwrap();
-                            shard.meta.apply_change_set(&cs);
+                        let mut metas = self.metas.wl();
+                        if let Some(metas) = metas.as_mut() {
+                            let meta = metas.get_mut(&cs.shard_id).unwrap();
+                            meta.apply_change_set(&cs);
                         } else {
+                            if cs.has_compaction() {
+                                debug!("MetaApplier: ignore changeset: {:?}", cs);
+                                engine.meta_committed(&cs, true);
+                                continue 'outer;
+                            }
                             panic!(
-                                "MetaApplier: changeset is lost due to shards map had be taken: {:?}",
+                                "MetaApplier: changeset is lost due to meta map had be taken: {:?}",
                                 cs
                             );
                         }
                     }
 
-                    self.engine.meta_committed(&cs, false);
-                    match self
-                        .engine
+                    engine.meta_committed(&cs, false);
+                    match engine
                         .prepare_change_set(cs, false)
-                        .and_then(|cs| self.engine.apply_change_set(cs))
+                        .and_then(|cs| engine.apply_change_set(cs))
                     {
-                        Ok(()) => debug!("{} apply change set succeed", tag),
-                        Err(err) => error!("{} apply change set failed: {:?}", tag, err),
+                        Ok(()) => debug!("MetaApplier apply change set for {} succeed", tag),
+                        Err(err) => {
+                            error!("MetaApplier apply change set for {} failed: {:?}", tag, err)
+                        }
                     }
                 }
                 _ => {
@@ -1060,9 +1189,10 @@ mod tests {
          -> BackupShard {
             let mut shard = BackupShard::default();
             shard.region_id = tuple.0;
-            shard.meta.ver = tuple.1;
-            shard.meta.start = tuple.2.as_bytes().to_vec();
-            shard.meta.end = tuple.3.as_bytes().to_vec();
+            shard.meta = Some(ShardMeta::default());
+            shard.mut_meta().ver = tuple.1;
+            shard.mut_meta().start = tuple.2.as_bytes().to_vec();
+            shard.mut_meta().end = tuple.3.as_bytes().to_vec();
             shard
         };
 
@@ -1213,7 +1343,7 @@ mod tests {
 
         let mut shard = BackupShard::default();
         shard.region_id = shard_id;
-        shard.meta = meta;
+        shard.meta = Some(meta);
         shard
     }
 
@@ -1231,7 +1361,7 @@ mod tests {
             smallest: smallest.to_vec().into(),
             biggest: biggest.to_vec().into(),
         };
-        shard.meta.add_file(
+        shard.mut_meta().add_file(
             file_id,
             file.cf as i32,
             file.level as u32,
