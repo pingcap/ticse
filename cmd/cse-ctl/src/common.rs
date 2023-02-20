@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{error::Error, result::Result, sync::Arc};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::Request;
@@ -9,10 +9,9 @@ use hyper::Body;
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
+use rfstore::store::state::RaftState;
 use security::{SecurityConfig, SecurityManager};
 use tikv_util::codec::bytes::decode_bytes;
-
-pub const KV_ENGINE_META_KEY: &[u8] = &[5];
 
 pub fn create_pd_client(security_conf: &SecurityConfig, pd_conf: &pd_client::Config) -> RpcClient {
     let security_mgr = Arc::new(
@@ -72,6 +71,15 @@ pub fn generate_etcd_connect_opt(
     Ok(option)
 }
 
+// Raft constants.
+pub const RAFT_STATE_KEY_BYTE: u8 = 1;
+pub const REGION_META_KEY_BYTE: u8 = 2;
+pub const STORE_IDENT_KEY: &[u8] = &[3];
+pub const KV_ENGINE_META_KEY: &[u8] = &[5];
+pub const RAFT_INIT_LOG_TERM: u64 = 5;
+pub const RAFT_INIT_LOG_INDEX: u64 = 5;
+pub const TERM_KEY: &str = "term";
+
 pub fn load_rf_engine_meta(rf: &rfengine::RfEngine, peer_id: u64) -> Option<kvenginepb::ChangeSet> {
     rf.get_state(peer_id, KV_ENGINE_META_KEY)
         .map(|engine_meta_val| {
@@ -79,6 +87,25 @@ pub fn load_rf_engine_meta(rf: &rfengine::RfEngine, peer_id: u64) -> Option<kven
             cs.merge_from_bytes(&engine_meta_val).unwrap();
             cs
         })
+}
+
+pub fn raft_state_key(version: u64) -> Bytes {
+    let mut key = bytes::BytesMut::with_capacity(5);
+    key.put_u8(RAFT_STATE_KEY_BYTE);
+    key.put_u32(version as u32);
+    key.freeze()
+}
+
+pub fn load_peer_raft_state(
+    rf: &rfengine::RfEngine,
+    peer_id: u64,
+    region_version: u64,
+) -> Option<RaftState> {
+    let raft_state_key = raft_state_key(region_version);
+    let raft_state_val = rf.get_state(peer_id, &raft_state_key)?;
+    let mut raft_state = RaftState::default();
+    raft_state.unmarshal(raft_state_val.as_ref());
+    Some(raft_state)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

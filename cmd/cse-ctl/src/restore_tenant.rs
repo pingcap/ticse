@@ -33,7 +33,10 @@ use tikv_util::{box_err, mpsc, time::Instant, HandyRwLock};
 use tokio::runtime::Runtime;
 
 use crate::{
-    common::{create_pd_client, load_rf_engine_meta, send_request_to_store, RawRegion},
+    common::{
+        create_pd_client, load_peer_raft_state, load_rf_engine_meta, send_request_to_store,
+        RawRegion,
+    },
     pd_control::{get_keyspace_range, PdControl},
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
 };
@@ -150,6 +153,7 @@ struct BackupShard {
     pub need_flush_mem_table: bool,
     pub meta: ShardMeta,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
+    raft_state: (u64, u64),                     // (raft term, raft committed index)
 }
 
 impl fmt::Debug for BackupShard {
@@ -161,6 +165,7 @@ impl fmt::Debug for BackupShard {
             .field("need_flush_mem_table", &self.need_flush_mem_table)
             .field("meta", &self.meta.to_change_set())
             .field("raw_meta", &self.raw_meta)
+            .field("raft_state", &self.raft_state)
             .finish()
     }
 }
@@ -174,6 +179,7 @@ impl PartialEq for BackupShard {
             && self.need_flush_mem_table == other.need_flush_mem_table
             && self.meta.to_change_set() == other.meta.to_change_set()
             && self.raw_meta == other.raw_meta
+            && self.raft_state == other.raft_state
     }
 }
 
@@ -194,12 +200,9 @@ impl BackupShard {
         self.meta.data_sequence
     }
 
-    pub fn is_data_newer(&self, rhs: &Self) -> bool {
-        self.compare_data_version(rhs).is_gt()
-    }
-
-    pub fn compare_data_version(&self, rhs: &Self) -> cmp::Ordering {
-        Ord::cmp(&self.ver(), &rhs.ver())
+    pub fn compare_raft_progress(&self, rhs: &Self) -> cmp::Ordering {
+        // Compare (term, committed index, applied index) here.
+        Ord::cmp(&self.raft_state, &rhs.raft_state)
             .then_with(|| Ord::cmp(&self.data_sequence(), &rhs.data_sequence()))
     }
 }
@@ -408,6 +411,9 @@ impl BackupCluster {
                 last_idx > snap.get_data_sequence()
             });
             if snap.get_start().starts_with(prefix) {
+                let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
+                let hs = raft_state.get_hard_state();
+
                 let shard = BackupShard {
                     region_id,
                     store_id,
@@ -415,6 +421,7 @@ impl BackupCluster {
                     need_flush_mem_table,
                     meta: ShardMeta::new(rf.get_engine_id(), &meta),
                     raw_meta: Some(meta),
+                    raft_state: (hs.term, hs.commit),
                 };
                 prefix_shards.push(shard);
             }
@@ -471,7 +478,7 @@ impl BackupCluster {
             leader_shards
                 .entry(shard.region_id)
                 .and_modify(|old| {
-                    if shard.is_data_newer(old) {
+                    if shard.compare_raft_progress(old).is_gt() {
                         std::mem::swap(old, &mut shard);
                     }
                 })
@@ -481,7 +488,7 @@ impl BackupCluster {
         let mut sorted_shards: Vec<u64> = leader_shards
             .values()
             .sorted_by(|a, b| {
-                Ord::cmp(a.start(), b.start()).then_with(|| a.compare_data_version(b).reverse())
+                Ord::cmp(a.start(), b.start()).then_with(|| a.compare_raft_progress(b).reverse())
             })
             .map(|x| x.region_id)
             .collect();
@@ -1057,6 +1064,8 @@ mod tests {
             shard.meta.ver = tuple.1;
             shard.meta.start = tuple.2.as_bytes().to_vec();
             shard.meta.end = tuple.3.as_bytes().to_vec();
+            // Use `ver` as raft log index, assume that the newer ver, the faster raft progress.
+            shard.raft_state = (10, shard.ver());
             shard
         };
 
