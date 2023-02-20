@@ -196,12 +196,12 @@ impl Engine {
         }
     }
 
-    pub fn flush_mem_table_for_restore(&self, shard: &Shard) {
+    pub fn flush_shard_for_restore(&self, shard: &Shard) {
         let ver = shard.get_base_version()
             + cmp::max(shard.get_write_sequence(), shard.get_meta_sequence())
             + 1;
         debug!(
-            "{} flush_mem_table_for_restore, ver: {}, base_ver: {}, write_seq: {}, meta_seq: {}",
+            "{} flush_shard_for_restore, ver: {}, base_ver: {}, write_seq: {}, meta_seq: {}",
             shard.tag(),
             ver,
             shard.get_base_version(),
