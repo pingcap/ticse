@@ -225,19 +225,12 @@ impl Worker {
     ) -> Result<(String, Bytes)> {
         let store_id = self.manifest.get_engine_id();
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
-        // keyspace_id -> Vec<(peer_id, RaftLogFile, data)>
-        let mut keyspace_map: HashMap<u32, Vec<(u64, RaftLogFile, Vec<u8>)>> = HashMap::default();
+        // keyspace_id -> Vec<(peer_id, RaftLogFile)>
+        let mut keyspace_map: HashMap<u32, Vec<(u64, &RaftLogFile)>> = HashMap::default();
         for peer in manifest.get_peers().iter() {
             let peer_id = peer.get_peer_id();
             let keyspace_id = Self::get_keyspace_id_from_peer(peer);
-            let peer_files = peer.get_files();
-            let mut files = Vec::with_capacity(peer_files.len());
-            for file in peer_files {
-                let file_name =
-                    raft_log_file_name(&self.dir, peer_id, file.first_index, file.last_index);
-                let data = fs::read(file_name)?;
-                files.push((peer_id, file.clone(), data));
-            }
+            let mut files = peer.get_files().iter().map(|f| (peer_id, f)).collect();
             keyspace_map
                 .entry(keyspace_id)
                 .and_modify(|k| k.append(&mut files))
@@ -250,7 +243,10 @@ impl Worker {
         for (keyspace_id, files) in keyspace_map {
             let mut keyspace_meta = KeySpaceBackupMeta::default();
             keyspace_meta.keyspace_id = keyspace_id;
-            for (peer_id, file, data) in files {
+            for (peer_id, file) in files {
+                let file_name =
+                    raft_log_file_name(&self.dir, peer_id, file.first_index, file.last_index);
+                let data = fs::read(file_name)?;
                 let mut backup_file = RaftLogBackupFile::default();
                 backup_file.peer_id = peer_id;
                 backup_file.start_off = object.len() as u64;
