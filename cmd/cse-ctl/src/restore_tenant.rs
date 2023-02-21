@@ -34,7 +34,7 @@ use tokio::runtime::Runtime;
 
 use crate::{
     common::{create_pd_client, load_rf_engine_meta, send_request_to_store, RawRegion},
-    pd_control::{get_keyspace_range, PdControl},
+    pd_control::{get_keyspace_range, PdControl, RestfulPdControl},
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
 };
 
@@ -72,7 +72,7 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     let working_path = working_dir.into_path();
 
     let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
-    let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
+    let pd_control = RestfulPdControl::new(config.pd.clone(), config.security.clone());
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
@@ -81,7 +81,10 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
         .unwrap();
 
     let keyspace_id = {
-        let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?;
+        // PD return 500 when keyspace not found.
+        let keyspace = runtime
+            .block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?
+            .unwrap();
         keyspace.id
     };
     let (keyspace_start, keyspace_end) = get_keyspace_range(keyspace_id);

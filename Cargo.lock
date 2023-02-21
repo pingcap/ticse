@@ -1437,6 +1437,7 @@ dependencies = [
 name = "cse-ctl"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bstr",
  "byteorder",
  "bytes",
