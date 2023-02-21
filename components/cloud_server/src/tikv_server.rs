@@ -959,7 +959,7 @@ struct BlackListConfig {
 
 fn load_black_list(black_list_path: &str) -> Option<BlackList> {
     if black_list_path.is_empty() {
-        return None
+        return None;
     }
     if let Ok(data) = fs::read(black_list_path) {
         match serde_json::from_slice::<BlackListConfig>(&data) {
