@@ -922,7 +922,7 @@ impl TiKVServer {
         let opts = Arc::new(kv_opts);
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
         let mut meta_iter = recoverer.clone();
-        if let Some(black_list) = load_black_list(&conf.storage.data_dir) {
+        if let Some(black_list) = load_black_list(&conf.black_list_path) {
             meta_iter.set_black_list(black_list);
         }
         let id_allocator = Arc::new(PdIDAllocator { pd });
@@ -950,18 +950,17 @@ impl TiKVServer {
     }
 }
 
-pub const BLACK_LIST_FILE: &str = "black_list_file";
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 struct BlackListConfig {
     keyspace_ids: Vec<u32>,
     region_ids: Vec<u64>,
 }
 
-fn load_black_list<P: AsRef<Path>>(data_dir: P) -> Option<BlackList> {
-    let black_list_path = data_dir.as_ref().join(BLACK_LIST_FILE);
+fn load_black_list(black_list_path: &str) -> Option<BlackList> {
+    if black_list_path.is_empty() {
+        return None
+    }
     if let Ok(data) = fs::read(black_list_path) {
         match serde_json::from_slice::<BlackListConfig>(&data) {
             Ok(config) => return Some(BlackList::new(config.keyspace_ids, config.region_ids)),
