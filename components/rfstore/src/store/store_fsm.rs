@@ -248,7 +248,10 @@ impl RaftBatchSystem {
         let mut local_states = vec![];
         let mut last_peer_id: u64 = 0;
         let rfengine = &ctx.engines.raft;
-        let regions_to_peers = rfengine.get_region_peer_map();
+        let mut regions_to_peers = rfengine.get_region_peer_map();
+        if let Some(black_list) = store_meta.black_list.as_ref() {
+            regions_to_peers.retain(|&region_id, _| !black_list.block_region(region_id));
+        }
         let mut tomb_stone_peers = vec![];
         for (_, peer_id) in regions_to_peers {
             rfengine.iterate_peer_states(peer_id, true, |key, val| {
@@ -926,6 +929,18 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_raft_message(&mut self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
+        if let Some(black_list) = self.ctx.store_meta.black_list.as_ref() {
+            if black_list.block_region(region_id) {
+                debug!("region {} blocked by black list", region_id);
+                return;
+            }
+            if let Some(keyspace_id) = get_keyspace_id(msg.get_start_key(), msg.get_end_key()) {
+                if black_list.block_keyspace(keyspace_id) {
+                    debug!("keyspace {} blocked by black list", keyspace_id);
+                    return;
+                }
+            }
+        }
         let region_epoch = msg.get_region_epoch();
         let tag = PeerTag::new(
             self.store.id,
@@ -1057,18 +1072,6 @@ impl<'a> StoreMsgHandler<'a> {
     ) -> Result<bool> {
         if self.ctx.store_meta.region_map.get(region_id).is_some() {
             return Ok(true);
-        }
-        if let Some(bl) = self.ctx.store_meta.black_list.as_ref() {
-            if bl.block_region(region_id) {
-                debug!("region {} blocked", region_id);
-                return Ok(true);
-            }
-            if let Some(keyspace_id) = get_keyspace_id(msg.get_start_key(), msg.get_end_key()) {
-                if bl.block_keyspace(keyspace_id) {
-                    debug!("keyspace {} blocked", keyspace_id);
-                    return Ok(true);
-                }
-            }
         }
         let target = msg.get_to_peer();
         // New created peers should know it's learner or not.
