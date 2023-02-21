@@ -416,6 +416,16 @@ impl EngineCore {
         let mut builder =
             table::sstable::Builder::new(0, block_size, ZSTD_COMPRESSION, zstd_compression_lvl);
         let mut fids = vec![];
+
+        for (id, smallest, biggest) in meta.get_blob_files() {
+            let mut blob_create = kvenginepb::BlobCreate::new();
+            warn!("ingest blob file: {}, {:?}, {:?}", id, smallest, biggest);
+            blob_create.set_id(id);
+            blob_create.set_smallest(smallest);
+            blob_create.set_biggest(biggest);
+            ingest_files.mut_blob_creates().push(blob_create);
+        }
+
         iter.rewind();
         while iter.valid() {
             if fids.is_empty() {
