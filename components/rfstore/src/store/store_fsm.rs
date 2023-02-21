@@ -329,6 +329,8 @@ pub struct StoreMeta {
     /// dropped if there is no such Region in this store now. So the messages are recorded temporarily and
     /// will be handled later.
     pub pending_msgs: RingQueue<RaftMessage>,
+
+    pub black_list: Option<BlackList>,
 }
 
 impl StoreMeta {
@@ -339,6 +341,7 @@ impl StoreMeta {
             cop_host: None,
             readers: Arc::new(dashmap::DashMap::new()),
             pending_msgs: RingQueue::with_capacity(vote_capacity),
+            black_list: None,
         }
     }
 
@@ -1054,6 +1057,18 @@ impl<'a> StoreMsgHandler<'a> {
     ) -> Result<bool> {
         if self.ctx.store_meta.region_map.get(region_id).is_some() {
             return Ok(true);
+        }
+        if let Some(bl) = self.ctx.store_meta.black_list.as_ref() {
+            if bl.block_region(region_id) {
+                debug!("region {} blocked", region_id);
+                return Ok(true);
+            }
+            if let Some(keyspace_id) = get_keyspace_id(msg.get_start_key(), msg.get_end_key()) {
+                if bl.block_keyspace(keyspace_id) {
+                    debug!("keyspace {} blocked", keyspace_id);
+                    return Ok(true);
+                }
+            }
         }
         let target = msg.get_to_peer();
         // New created peers should know it's learner or not.

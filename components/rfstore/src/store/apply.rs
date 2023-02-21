@@ -891,10 +891,7 @@ impl Applier {
     ) -> Result<(AdminResponse, ApplyResult)> {
         if self.skip_rollback_merge {
             self.skip_rollback_merge = false;
-            return Ok((
-                AdminResponse::default(),
-                ApplyResult::None,
-            ))
+            return Ok((AdminResponse::default(), ApplyResult::None));
         }
         ctx.engine.rollback_merge(
             self.region_id(),
