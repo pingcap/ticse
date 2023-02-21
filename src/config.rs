@@ -2664,6 +2664,9 @@ pub struct TiKvConfig {
     pub memory_usage_high_water: f64,
 
     #[online_config(skip)]
+    pub black_list_path: String,
+
+    #[online_config(skip)]
     pub log: LogConfig,
 
     #[online_config(submodule)]
@@ -2705,9 +2708,6 @@ pub struct TiKvConfig {
 
     #[online_config(skip)]
     pub rfengine: RfEngineConfig,
-
-    #[online_config(skip)]
-    pub black_list_path: String,
 
     #[online_config(skip)]
     pub security: SecurityConfig,
