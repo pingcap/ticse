@@ -201,14 +201,10 @@ where
             router.send_command(cmd, Callback::write(cb));
             let mut res = future.await.map_err(Error::from)?;
             let mut header = res.response.take_header();
-            let mut clean_file = true;
             if header.has_error() {
                 pb_error_inc(label, header.get_error());
-                // If not leader, br will download in leader node again.
-                clean_file = header.get_error().has_not_leader();
                 resp.set_error(header.take_error());
-            }
-            if clean_file {
+            } else {
                 for sst in ssts.iter() {
                     if let Err(e) = importer.delete(sst) {
                         warn!("Fail to clean ingested sst file {:?}, err {:?}", sst, e);
