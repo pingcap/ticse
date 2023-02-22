@@ -195,11 +195,6 @@ impl BackupShard {
     pub fn end(&self) -> &[u8] {
         &self.meta.end
     }
-
-    #[inline]
-    pub fn compare_raft_progress(&self, rhs: &Self) -> cmp::Ordering {
-        self.raft_commit_index.cmp(&rhs.raft_commit_index)
-    }
 }
 
 struct BackupSSTableMeta {
@@ -477,8 +472,8 @@ impl BackupCluster {
         for mut shard in all_shards.into_values().flatten() {
             leader_shards
                 .entry(shard.region_id)
-                .and_modify(|old| {
-                    if shard.compare_raft_progress(old).is_gt() {
+                .and_modify(|old: &mut BackupShard| {
+                    if shard.raft_commit_index > old.raft_commit_index {
                         std::mem::swap(old, &mut shard);
                     }
                 })
@@ -488,7 +483,9 @@ impl BackupCluster {
         let mut sorted_shards: Vec<u64> = leader_shards
             .values()
             .sorted_by(|a, b| {
-                Ord::cmp(a.start(), b.start()).then_with(|| a.compare_raft_progress(b).reverse())
+                a.start()
+                    .cmp(b.start())
+                    .then_with(|| b.raft_commit_index.cmp(&a.raft_commit_index))
             })
             .map(|x| x.region_id)
             .collect();
