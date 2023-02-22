@@ -270,20 +270,6 @@ fn get_restore_tikv_config_from_args(args: &RestoreTiKVArgs) -> RestoreConfig {
     config
 }
 
-fn execute_retain_file(args: RestoreTiKVArgs) {
-    let config = get_restore_tikv_config_from_args(&args);
-    let dfs_conf = config.dfs.clone();
-    let s3fs = S3FS::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    );
-    retain_files(vec![args.store_id], &s3fs).unwrap();
-}
-
 fn retain_files(file_ids: Vec<u64>, s3fs: &S3FS) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
@@ -302,13 +288,13 @@ fn retain_files(file_ids: Vec<u64>, s3fs: &S3FS) -> Result<(), String> {
             Err(e) => error!("{}", e),
         }
     }
-    info!("Retain {} files successfully", succeed_cnt);
     if succeed_cnt != file_cnt {
         Err(format!(
             "Error occurs, succeed {}, totally {}",
             succeed_cnt, file_cnt
         ))
     } else {
+        info!("Retain {} files successfully", succeed_cnt);
         Ok(())
     }
 }
