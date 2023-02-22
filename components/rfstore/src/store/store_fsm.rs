@@ -250,7 +250,7 @@ impl RaftBatchSystem {
         let rfengine = &ctx.engines.raft;
         let mut regions_to_peers = rfengine.get_region_peer_map();
         if let Some(black_list) = store_meta.black_list.as_ref() {
-            regions_to_peers.retain(|&region_id, _| !black_list.block_region(region_id));
+            regions_to_peers.retain(|&region_id, _| !black_list.is_region_blocked(region_id));
         }
         let mut tomb_stone_peers = vec![];
         for (_, peer_id) in regions_to_peers {
@@ -930,12 +930,12 @@ impl<'a> StoreMsgHandler<'a> {
     fn on_raft_message(&mut self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
         if let Some(black_list) = self.ctx.store_meta.black_list.as_ref() {
-            if black_list.block_region(region_id) {
+            if black_list.is_region_blocked(region_id) {
                 debug!("region {} blocked by black list", region_id);
                 return;
             }
             if let Some(keyspace_id) = get_keyspace_id(msg.get_start_key(), msg.get_end_key()) {
-                if black_list.block_keyspace(keyspace_id) {
+                if black_list.is_keyspace_blocked(keyspace_id) {
                     debug!("keyspace {} blocked by black list", keyspace_id);
                     return;
                 }

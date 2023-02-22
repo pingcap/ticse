@@ -52,11 +52,11 @@ impl BlackList {
         self.region_ids.contains(&region_id)
     }
 
-    pub(crate) fn block_region(&self, region_id: u64) -> bool {
+    pub(crate) fn is_region_blocked(&self, region_id: u64) -> bool {
         self.region_ids.contains(&region_id)
     }
 
-    pub(crate) fn block_keyspace(&self, keyspace_id: u32) -> bool {
+    pub(crate) fn is_keyspace_blocked(&self, keyspace_id: u32) -> bool {
         self.keyspace_ids.contains(&keyspace_id)
     }
 }
