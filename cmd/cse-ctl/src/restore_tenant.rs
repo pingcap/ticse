@@ -239,6 +239,8 @@ struct BackupCluster {
 
     // region_id -> shard.
     shards: HashMap<u64, BackupShard>,
+    // region_id -> raw_meta, used for kv_engine recover.
+    raw_metas: HashMap<u64, pb::ChangeSet>,
     // store_id -> Vec<shard_id>.
     store_shards: HashMap<u64, Vec<u64>>,
     // shard_id sorted by start_key.
@@ -265,6 +267,7 @@ impl BackupCluster {
             keyspace_id,
             keyspace_prefix,
             shards: Default::default(),
+            raw_metas: Default::default(),
             raft_engines: Default::default(),
             kv_engine: Default::default(),
             store_shards: Default::default(),
@@ -314,18 +317,12 @@ impl BackupCluster {
         Ok(())
     }
 
+    // Take all raw metas to release memory.
     fn take_raw_metas(&mut self, store_id: u64) -> HashMap<u64, pb::ChangeSet> {
         let shards = self.store_shards.get(&store_id).unwrap().to_owned();
         let mut raw_metas = HashMap::with_capacity(shards.len());
         for shard_id in shards {
-            raw_metas.insert(
-                shard_id,
-                self.get_shard_mut(shard_id)
-                    .unwrap()
-                    .raw_meta
-                    .take()
-                    .unwrap(),
-            );
+            raw_metas.insert(shard_id, self.raw_metas.remove(&shard_id).unwrap());
         }
         raw_metas
     }
@@ -338,12 +335,15 @@ impl BackupCluster {
         let raw_metas = self.take_raw_metas(store_id);
 
         if let Some(kv_engine) = self.kv_engine.as_mut() {
-            let meta_iter =
-                MetaIterator::new(kv_engine.get_engine_id(), shards_need_flush, raw_metas);
-            let metas = kv_engine.read_meta(meta_iter)?;
-            info!("kv_engine load {} shards in restore tenant", metas.len());
-            kv_engine.load_shards(metas, recoverer)?;
+            if !shards_need_flush.is_empty() {
+                let meta_iter =
+                    MetaIterator::new(kv_engine.get_engine_id(), shards_need_flush, raw_metas);
+                let metas = kv_engine.read_meta(meta_iter)?;
+                info!("kv_engine load {} shards in restore tenant", metas.len());
+                kv_engine.load_shards(metas, recoverer)?;
+            }
         } else {
+            // Even if `shards_need_flush.is_empty()`, `self.kv_engine` should be constructed for later use.
             let io_rate_limiter =
                 Arc::new(IORateLimiter::new(IORateLimitMode::WriteOnly, true, true));
             io_rate_limiter
@@ -449,11 +449,15 @@ impl BackupCluster {
         debug!("BackupCluster.load_shards: {:?}", self.shards);
         debug!("BackupCluster.sorted_shards: {:?}", self.sorted_shards);
 
-        for (shard_id, shard) in &self.shards {
+        for (&shard_id, shard) in self.shards.iter_mut() {
             self.store_shards
                 .entry(shard.store_id)
-                .and_modify(|ids| ids.push(*shard_id))
-                .or_insert_with(|| vec![*shard_id]);
+                .and_modify(|ids| ids.push(shard_id))
+                .or_insert_with(|| vec![shard_id]);
+
+            // Take `raw_meta`s out from `shards`, as `shards` will be moved into `MetaApplier` for flush shards.
+            self.raw_metas
+                .insert(shard_id, shard.raw_meta.take().unwrap());
         }
 
         for (&store_id, shards) in &self.store_shards {
@@ -778,7 +782,7 @@ impl MetaApplier {
     }
 
     fn run(&self) {
-        loop {
+        'outer: loop {
             let msg = match self.store_rx.recv() {
                 Ok(msg) => msg,
                 Err(err) => {
@@ -804,6 +808,11 @@ impl MetaApplier {
                             let shard = shards.get_mut(&cs.shard_id).unwrap();
                             shard.meta.apply_change_set(&cs);
                         } else {
+                            if cs.has_compaction() {
+                                debug!("MetaApplier: ignore changeset: {:?}", cs);
+                                self.engine.meta_committed(&cs, true);
+                                continue 'outer;
+                            }
                             panic!(
                                 "MetaApplier: changeset is lost due to shards map had be taken: {:?}",
                                 cs
@@ -817,8 +826,10 @@ impl MetaApplier {
                         .prepare_change_set(cs, false)
                         .and_then(|cs| self.engine.apply_change_set(cs))
                     {
-                        Ok(()) => debug!("{} apply change set succeed", tag),
-                        Err(err) => error!("{} apply change set failed: {:?}", tag, err),
+                        Ok(()) => debug!("{} MetaApplier apply change set successfully", tag),
+                        Err(err) => {
+                            error!("{} MetaApplier apply change set failed: {:?}", tag, err)
+                        }
                     }
                 }
                 _ => {
