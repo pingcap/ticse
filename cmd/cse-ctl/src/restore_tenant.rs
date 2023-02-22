@@ -196,8 +196,9 @@ impl BackupShard {
         &self.meta.end
     }
 
+    #[inline]
     pub fn compare_raft_progress(&self, rhs: &Self) -> cmp::Ordering {
-        Ord::cmp(&self.raft_commit_index, &rhs.raft_commit_index)
+        self.raft_commit_index.cmp(&rhs.raft_commit_index)
     }
 }
 
