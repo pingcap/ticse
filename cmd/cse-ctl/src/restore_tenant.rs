@@ -153,7 +153,7 @@ struct BackupShard {
     pub need_flush: bool,
     pub meta: ShardMeta,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
-    raft_state: (u64, u64),                     // (raft term, raft committed index)
+    raft_commit_index: u64,
 }
 
 impl fmt::Debug for BackupShard {
@@ -165,7 +165,7 @@ impl fmt::Debug for BackupShard {
             .field("need_flush", &self.need_flush)
             .field("meta", &self.meta.to_change_set())
             .field("raw_meta", &self.raw_meta)
-            .field("raft_state", &self.raft_state)
+            .field("raft_commit_index", &self.raft_commit_index)
             .finish()
     }
 }
@@ -179,7 +179,7 @@ impl PartialEq for BackupShard {
             && self.need_flush == other.need_flush
             && self.meta.to_change_set() == other.meta.to_change_set()
             && self.raw_meta == other.raw_meta
-            && self.raft_state == other.raft_state
+            && self.raft_commit_index == other.raft_commit_index
     }
 }
 
@@ -196,14 +196,8 @@ impl BackupShard {
         &self.meta.end
     }
 
-    pub fn data_sequence(&self) -> u64 {
-        self.meta.data_sequence
-    }
-
     pub fn compare_raft_progress(&self, rhs: &Self) -> cmp::Ordering {
-        // Compare (term, committed index, applied index) here.
-        Ord::cmp(&self.raft_state, &rhs.raft_state)
-            .then_with(|| Ord::cmp(&self.data_sequence(), &rhs.data_sequence()))
+        Ord::cmp(&self.raft_commit_index, &rhs.raft_commit_index)
     }
 }
 
@@ -416,7 +410,7 @@ impl BackupCluster {
                 let need_initial_flush = meta.has_parent();
 
                 let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
-                let hs = raft_state.get_hard_state();
+                let raft_commit_index = raft_state.get_hard_state().commit;
 
                 let shard = BackupShard {
                     region_id,
@@ -425,7 +419,7 @@ impl BackupCluster {
                     need_flush: need_flush_mem_table || need_initial_flush,
                     meta: ShardMeta::new(rf.get_engine_id(), &meta),
                     raw_meta: Some(meta),
-                    raft_state: (hs.term, hs.commit),
+                    raft_commit_index,
                 };
                 debug!("collect_prefix_shard: {:?}", shard);
                 prefix_shards.push(shard);
@@ -1071,7 +1065,7 @@ mod tests {
             shard.meta.start = tuple.2.as_bytes().to_vec();
             shard.meta.end = tuple.3.as_bytes().to_vec();
             // Use `ver` as raft log index, assume that the newer ver, the faster raft progress.
-            shard.raft_state = (10, shard.ver());
+            shard.raft_commit_index = shard.ver();
             shard
         };
 
