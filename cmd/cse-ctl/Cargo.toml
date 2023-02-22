@@ -50,6 +50,9 @@ tikv_util = { path = "../../components/tikv_util", default-features = false }
 tokio = { version = "1.12", features = ["full"] }
 toml = "0.5"
 
+[dev-dependencies]
+test_util = { path = "../../components/test_util", default-features = false }
+
 [[bin]]
 name = "cse-ctl"
 path = "src/main.rs"

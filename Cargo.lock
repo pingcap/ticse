@@ -1470,6 +1470,7 @@ dependencies = [
  "slog-global",
  "slog-term",
  "tempdir",
+ "test_util",
  "thiserror",
  "tikv",
  "tikv-client",

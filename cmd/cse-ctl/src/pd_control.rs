@@ -9,10 +9,11 @@ use http::{Request, StatusCode, Uri};
 use hyper::Body;
 use serde::Deserialize;
 use slog_global::{debug, error, warn};
-use tikv_util::box_err;
+use tikv_util::{box_err, codec::bytes::encode_bytes};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
+const TIFLASH_RULE_GROUP_NAME: &str = "tiflash";
 const TIFLASH_MASKING_RULE_GROUP_NAME: &str = "cse-ctl";
 const TIFLASH_MASKING_RULE_INDEX: i64 = 1000;
 const TIFLASH_MASKING_RULE_ID_PREFIX: &str = "masking-keyspace-id-";
@@ -34,6 +35,8 @@ pub trait PdControl {
     ) -> Result<Option<Rule>>;
 
     async fn set_placement_rules(&self, rule_ops: &[RuleOp]) -> Result<()>;
+
+    async fn remove_placement_rule_by_id(&self, group_name: &str, rule_id: &str) -> Result<()>;
 }
 
 #[derive(Clone)]
@@ -47,7 +50,10 @@ impl TiFlashReplicasControl {
     }
 
     pub async fn mask_tiflash_replicas_for_keyspace(&self, keyspace_id: u32) -> Result<()> {
-        let tiflash_group = self.pd_control.get_placement_rule_group("tiflash").await?;
+        let tiflash_group = self
+            .pd_control
+            .get_placement_rule_group(TIFLASH_RULE_GROUP_NAME)
+            .await?;
         if tiflash_group.is_some()
             && tiflash_group.as_ref().unwrap().index >= TIFLASH_MASKING_RULE_INDEX
         {
@@ -93,8 +99,8 @@ impl TiFlashReplicasControl {
             id: masking_rule_id,
             index: TIFLASH_MASKING_RULE_INDEX,
             is_override: false,
-            start_key: hex::encode_upper(start_key),
-            end_key: hex::encode_upper(end_key),
+            start_key: hex::encode(encode_bytes(&start_key)),
+            end_key: hex::encode(encode_bytes(&end_key)),
             role: "learner".to_string(),
             count: 0,
             label_constraints: vec![new_tiflash_label_constraint()],
@@ -113,7 +119,6 @@ impl TiFlashReplicasControl {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct KeyspaceMeta {
     pub id: u32,
     pub name: String,
@@ -124,7 +129,6 @@ pub struct KeyspaceMeta {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct RuleGroup {
     pub id: String,
     pub index: i64,
@@ -134,7 +138,6 @@ pub struct RuleGroup {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct Rule {
     pub group_id: String,
     pub id: String,
@@ -155,7 +158,6 @@ pub struct Rule {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct RuleLabelConstraint {
     pub key: String,
     pub op: String,
@@ -172,7 +174,6 @@ pub fn new_tiflash_label_constraint() -> RuleLabelConstraint {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct RuleOp {
     #[serde(flatten)]
     pub rule: Rule,
@@ -182,8 +183,8 @@ pub struct RuleOp {
 
 const PD_KEYSPACE_PATH: &str = "/pd/api/v2/keyspaces";
 const PD_PLACEMENT_RULE_GROUP_PATH: &str = "/pd/api/v1/config/rule_group";
-const PD_PLACEMENT_RULE_PATH: &str = "pd/api/v1/config/rule";
-const PD_PLACEMENT_RULES_BATCH_PATH: &str = "pd/api/v1/config/rules/batch";
+const PD_PLACEMENT_RULE_PATH: &str = "/pd/api/v1/config/rule";
+const PD_PLACEMENT_RULES_BATCH_PATH: &str = "/pd/api/v1/config/rules/batch";
 
 #[derive(Clone)]
 pub struct RestfulPdControl {
@@ -276,6 +277,11 @@ impl RestfulPdControl {
         Req: ?Sized + serde::Serialize + fmt::Debug,
     {
         let post_data = serde_json::to_vec(post_obj)?;
+        debug!(
+            "RestfulPdControl::before_post: path: {}, post_data: {}",
+            path,
+            post_data.to_str_lossy()
+        );
         match self
             .http_request(path, RestfulRequest::Post(post_data))
             .await
@@ -348,6 +354,11 @@ impl PdControl for RestfulPdControl {
     async fn set_placement_rules(&self, rule_ops: &[RuleOp]) -> Result<()> {
         self.post(PD_PLACEMENT_RULES_BATCH_PATH, rule_ops).await
     }
+
+    async fn remove_placement_rule_by_id(&self, group_name: &str, rule_id: &str) -> Result<()> {
+        let path = format!("{PD_PLACEMENT_RULE_PATH}/{}/{}", group_name, rule_id);
+        self.delete(&path).await
+    }
 }
 
 pub fn get_keyspace_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
@@ -358,4 +369,30 @@ pub fn get_keyspace_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
     end_key[0] = b'x';
 
     (start_key.to_vec(), end_key.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_tiflash_replicas_control() {
+        test_util::init_log_for_test();
+
+        let config = pd_client::Config {
+            endpoints: vec!["172.16.5.32:44379".to_string()],
+            ..Default::default()
+        };
+        let pd_ctl = Arc::new(RestfulPdControl::new(
+            config,
+            security::SecurityConfig::default(),
+        ));
+        let keyspace = pd_ctl.get_keyspace_by_name("test1").await.unwrap().unwrap();
+
+        let tiflash_ctl = TiFlashReplicasControl::new(pd_ctl);
+        tiflash_ctl
+            .mask_tiflash_replicas_for_keyspace(keyspace.id)
+            .await
+            .unwrap();
+    }
 }
