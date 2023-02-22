@@ -495,14 +495,14 @@ fn get_raft_state(peer_meta: &PeerMeta) -> RaftState {
 }
 
 fn dedup_peer_meta(cluster_meta: &mut ClusterBackupMeta) {
-    // peer_id -> (store_id, latest commit index)
+    // region_id -> (store_id, latest commit index)
     let mut peer_map: HashMap<u64, (u64, u64)> = HashMap::default();
     let stores = cluster_meta.mut_stores();
     for store in stores.iter() {
         for peer in store.get_manifest().get_peers().iter() {
             let commit_index = get_raft_state(peer).commit;
             peer_map
-                .entry(peer.peer_id)
+                .entry(peer.region_id)
                 .and_modify(|item| {
                     if item.1 < commit_index {
                         *item = (store.store_id, commit_index);
@@ -514,7 +514,7 @@ fn dedup_peer_meta(cluster_meta: &mut ClusterBackupMeta) {
     for store in stores.iter_mut() {
         if store.has_manifest() {
             let mut new_peers = store.mut_manifest().take_peers().to_vec();
-            new_peers.retain(|p| peer_map.get(&p.peer_id).unwrap().0 == store.store_id);
+            new_peers.retain(|p| peer_map.get(&p.region_id).unwrap().0 == store.store_id);
             store.mut_manifest().set_peers(new_peers.into());
         }
     }
@@ -658,7 +658,7 @@ mod tests {
 
     #[test]
     fn test_dedup_peer_meta() {
-        // (store_id, [(peer_id, [(meta_ver, commit_index)])])
+        // (store_id, [(region_id, [(meta_ver, commit_index)])])
         let peer_data = vec![
             // store 0
             (
@@ -691,9 +691,9 @@ mod tests {
         let generate_store_meta = |id: u64, meta: Vec<(u64, Vec<(u64, u64)>)>| {
             let mut store_meta = StoreBackupMeta::default();
             store_meta.store_id = id;
-            for (peer_id, index) in meta {
+            for (region_id, index) in meta {
                 let mut peer = PeerMeta::default();
-                peer.peer_id = peer_id;
+                peer.region_id = region_id;
                 for (meta_ver, commit_index) in index {
                     let raft_state = RaftState {
                         commit: commit_index,
