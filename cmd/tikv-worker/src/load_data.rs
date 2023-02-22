@@ -69,8 +69,8 @@ pub(crate) async fn handle_load_data(
             "start_ts is missing",
         ));
     }
-    match req.method() {
-        &Method::GET => {
+    match *req.method() {
+        Method::GET => {
             if let Some(states) = manager.get_task_states(start_ts) {
                 let json = serde_json::to_string(&states).unwrap();
                 Ok(Response::builder()
@@ -81,7 +81,7 @@ pub(crate) async fn handle_load_data(
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             }
         }
-        &Method::POST => {
+        Method::POST => {
             if query_pairs.get("build").map(|x| x.as_ref()) == Some("true") {
                 if !manager.has_task(start_ts) {
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
@@ -101,22 +101,20 @@ pub(crate) async fn handle_load_data(
                         }
                     }
                 }
+            } else if manager.has_task(start_ts) {
+                Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
             } else {
-                if manager.has_task(start_ts) {
-                    Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
-                } else {
-                    let commit_ts = get_u64_param(&query_pairs, "commit_ts").unwrap_or_default();
-                    let task_ctx = TaskContext {
-                        start_ts,
-                        commit_ts,
-                    };
-                    // step 1: on start, client call init task
-                    manager.init_task(task_ctx);
-                    Ok(make_response(StatusCode::OK, ""))
-                }
+                let commit_ts = get_u64_param(&query_pairs, "commit_ts").unwrap_or_default();
+                let task_ctx = TaskContext {
+                    start_ts,
+                    commit_ts,
+                };
+                // step 1: on start, client call init task
+                manager.init_task(task_ctx);
+                Ok(make_response(StatusCode::OK, ""))
             }
         }
-        &Method::PUT => {
+        Method::PUT => {
             let chunk_id = get_u64_param(&query_pairs, "chunk_id").unwrap_or_default();
             if chunk_id == 0 {
                 return Ok(make_response(
@@ -128,7 +126,7 @@ pub(crate) async fn handle_load_data(
             manager.put_chunk(start_ts, chunk_id, body.into());
             Ok(make_response(StatusCode::OK, ""))
         }
-        &Method::DELETE => {
+        Method::DELETE => {
             if !manager.has_task(start_ts) {
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             } else {
@@ -141,7 +139,7 @@ pub(crate) async fn handle_load_data(
     }
 }
 
-fn get_u64_param(query_pairs: &HashMap<Cow<str>, Cow<str>>, name: &str) -> Option<u64> {
+fn get_u64_param(query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>, name: &str) -> Option<u64> {
     if let Some(x) = query_pairs.get(name) {
         u64::from_str(x).map_or(None, |x| Some(x))
     } else {
@@ -538,13 +536,15 @@ impl LoadTaskWorker {
             sent_count += 1;
             if sent_count > CREATE_FILE_CONCURRENCY {
                 recv_count += 1;
-                let sst_meta_result = rx.recv().unwrap();
-                if sst_meta_result.is_err() {
-                    errs.push(sst_meta_result.unwrap_err());
-                    break;
-                } else {
-                    sst_metas.push(sst_meta_result.unwrap());
-                    self.scheduler.add_created_files_count();
+                match rx.recv().unwrap() {
+                    Err(err) => {
+                        errs.push(err);
+                        break;
+                    }
+                    Ok(sst_meta) => {
+                        sst_metas.push(sst_meta);
+                        self.scheduler.add_created_files_count();
+                    }
                 }
             }
         }
@@ -617,7 +617,7 @@ impl LoadTaskWorker {
                 .await
                 .map(|_| sst_meta)
                 .map_err(|e| Error::from(e));
-            sender.send(res.into()).unwrap();
+            sender.send(res).unwrap();
         });
     }
 
@@ -899,7 +899,7 @@ fn flush_to_local_file(
         .create(true)
         .write(true)
         .read(true)
-        .open(&path)?;
+        .open(path)?;
     let mut buf: Vec<u8> = Vec::with_capacity(in_mem_size);
     for pair in &kv_pairs {
         buf.put_u16_le(pair.key.len() as u16);
@@ -907,12 +907,12 @@ fn flush_to_local_file(
         buf.put_u32_le(pair.val.len() as u32);
         buf.extend_from_slice(pair.val.chunk());
         if buf.len() >= 128 * 1024 {
-            file.write(&buf).unwrap();
+            let _ = file.write(&buf)?;
             buf.clear();
         }
     }
-    if buf.len() > 0 {
-        file.write(&buf)?;
+    if !buf.is_empty() {
+        let _ = file.write(&buf)?;
     }
     Ok(KvPairsReader::new(
         file_idx,
@@ -924,6 +924,7 @@ fn flush_to_local_file(
 }
 
 struct MergeIterator {
+    #[allow(clippy::vec_box)]
     heap: Vec<Box<KvPairsReader>>,
     prev_key: Vec<u8>,
 }
