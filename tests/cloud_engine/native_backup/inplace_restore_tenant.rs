@@ -27,7 +27,7 @@ fn test_inplace_restore_tenant() {
         // keyspace_id, data_count, shuffle_regions, loop_count
         (1, 1, None, 1),
         (1, 100, None, 3),
-        (1, 200, Some(10), 3), // TODO: Run more loops in random test.
+        (1, 200, Some(10), 30), // TODO: Run more loops in random test.
         (2, 1, None, 1),
     ];
 
