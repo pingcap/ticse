@@ -13,7 +13,8 @@ use kvengine::dfs::{self, DFSConfig, S3FS};
 use kvproto::metapb::Store;
 use pd_client::PdClient;
 use protobuf::Message;
-use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
+use rfenginepb::{ClusterBackupMeta, PeerMeta, StoreBackupMeta};
+use rfstore::store::RaftState;
 use security::SecurityConfig;
 use slog_global::{error, info, warn};
 
@@ -479,21 +480,35 @@ async fn backup_pd_keyspace_meta(
     Ok(())
 }
 
+fn get_raft_state(peer_meta: &PeerMeta) -> RaftState {
+    let mut raft_state = RaftState::default();
+    let key_prefix = vec![rfengine::RAFT_STATE_KEY_BYTE];
+    // state is got from BTree iter, the last one is latest.
+    let state = peer_meta
+        .get_states()
+        .iter()
+        .rev()
+        .find(|s| s.key.starts_with(&key_prefix))
+        .unwrap();
+    raft_state.unmarshal(state.get_value());
+    raft_state
+}
+
 fn dedup_peer_meta(cluster_meta: &mut ClusterBackupMeta) {
-    // peer_id -> (store_id, max last_index)
+    // peer_id -> (store_id, latest commit index)
     let mut peer_map: HashMap<u64, (u64, u64)> = HashMap::default();
     let stores = cluster_meta.mut_stores();
     for store in stores.iter() {
         for peer in store.get_manifest().get_peers().iter() {
-            let last_index = peer.get_files().last().unwrap_or_default().last_index;
+            let commit_index = get_raft_state(peer).commit;
             peer_map
                 .entry(peer.peer_id)
-                .and_modify(|p| {
-                    if p.1 < last_index {
-                        *p = (store.store_id, last_index);
+                .and_modify(|item| {
+                    if item.1 < commit_index {
+                        *item = (store.store_id, commit_index);
                     }
                 })
-                .or_insert((store.store_id, last_index));
+                .or_insert((store.store_id, commit_index));
         }
     }
     for store in stores.iter_mut() {
@@ -542,10 +557,12 @@ fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Buf;
     use kvproto::metapb::Store;
     use rfenginepb::{
-        ChangeSet, ClusterBackupMeta, PeerMeta, RaftLogFile, StoreBackupMeta, WalChunk,
+        ChangeSet, ClusterBackupMeta, PeerMeta, PeerState, StoreBackupMeta, WalChunk,
     };
+    use rfstore::store::RaftState;
 
     use super::{check_backup_meta_consistency, dedup_peer_meta, merge_store_backup_meta};
 
@@ -641,50 +658,51 @@ mod tests {
 
     #[test]
     fn test_dedup_peer_meta() {
-        // (store_id, [(peer_id, [(first_index, last_index)])])
+        // (store_id, [(peer_id, [(meta_ver, commit_index)])])
         let peer_data = vec![
             // store 0
             (
                 0,
                 vec![
-                    (1000, vec![(100, 200), (201, 300), (301, 400)]),
-                    (2000, vec![(10, 100), (101, 150), (151, 200)]),
-                    (3000, vec![(901, 1000), (1001, 1500), (1501, 2000)]),
+                    (1000, vec![(10, 200), (15, 300), (20, 400)]),
+                    (2000, vec![(10, 200), (15, 300), (20, 400)]),
+                    (3000, vec![(10, 200), (15, 300), (20, 400)]),
                 ],
             ),
             // store 1
             (
                 1,
                 vec![
-                    (1000, vec![(100, 200), (201, 300), (301, 400)]),
-                    (2000, vec![(10, 100), (101, 150), (151, 200), (201, 300)]),
-                    (3000, vec![(901, 1000), (1001, 1500), (1501, 2000)]),
+                    (1000, vec![(10, 200), (15, 300), (20, 400)]),
+                    (2000, vec![(10, 200), (15, 300), (20, 400), (30, 500)]),
+                    (3000, vec![(10, 200), (15, 300), (20, 400)]),
                 ],
             ),
             // store 2
             (
                 2,
                 vec![
-                    (1000, vec![(100, 200), (201, 300), (301, 400)]),
-                    (2000, vec![(10, 100), (101, 150), (151, 200)]),
-                    (
-                        3000,
-                        vec![(901, 1000), (1001, 1500), (1501, 2000), (2001, 2100)],
-                    ),
+                    (1000, vec![(10, 200), (15, 300), (20, 400)]),
+                    (2000, vec![(10, 100), (15, 300), (20, 400)]),
+                    (3000, vec![(10, 200), (15, 300), (20, 400), (30, 500)]),
                 ],
             ),
         ];
         let generate_store_meta = |id: u64, meta: Vec<(u64, Vec<(u64, u64)>)>| {
             let mut store_meta = StoreBackupMeta::default();
             store_meta.store_id = id;
-            for (peer_id, files) in meta {
+            for (peer_id, index) in meta {
                 let mut peer = PeerMeta::default();
                 peer.peer_id = peer_id;
-                for (start, last) in files {
-                    let mut file = RaftLogFile::default();
-                    file.first_index = start;
-                    file.last_index = last;
-                    peer.mut_files().push(file);
+                for (meta_ver, commit_index) in index {
+                    let raft_state = RaftState {
+                        commit: commit_index,
+                        ..Default::default()
+                    };
+                    let mut state = PeerState::default();
+                    state.key = rfengine::raft_state_key(meta_ver).chunk().to_vec();
+                    state.value = raft_state.marshal().chunk().to_vec();
+                    peer.mut_states().push(state);
                 }
                 store_meta.mut_manifest().mut_peers().push(peer);
             }
@@ -698,19 +716,16 @@ mod tests {
         dedup_peer_meta(&mut cluster_meta);
         let expect_store_meta = vec![
             // store 0
-            (0, vec![(1000, vec![(100, 200), (201, 300), (301, 400)])]),
+            (0, vec![(1000, vec![(10, 200), (15, 300), (20, 400)])]),
             // store 1
             (
                 1,
-                vec![(2000, vec![(10, 100), (101, 150), (151, 200), (201, 300)])],
+                vec![(2000, vec![(10, 200), (15, 300), (20, 400), (30, 500)])],
             ),
             // store 2
             (
                 2,
-                vec![(
-                    3000,
-                    vec![(901, 1000), (1001, 1500), (1501, 2000), (2001, 2100)],
-                )],
+                vec![(3000, vec![(10, 200), (15, 300), (20, 400), (30, 500)])],
             ),
         ];
         for (_, (store_id, peer_meta)) in expect_store_meta.into_iter().enumerate() {
