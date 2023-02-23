@@ -251,8 +251,8 @@ impl BackupSSTableMeta {
 }
 
 type BackupSSTableMetaMap = BTreeMap<
-    Vec<u8>,                /* BackupSSTableMeta.smallest */
-    Vec<BackupSSTableMeta>, /* order by BackupSSTableMeta.biggest */
+    Vec<u8>,                /* BackupSSTableMeta.biggest */
+    Vec<BackupSSTableMeta>, /* order by BackupSSTableMeta.smallest */
 >;
 
 struct BackupCluster {
@@ -720,19 +720,19 @@ impl BackupCluster {
         for shard in shards.values() {
             for (&file_id, file_meta) in shard.meta.all_files() {
                 let table = BackupSSTableMeta::new(shard, file_id, file_meta);
-                if sstables.contains_key(table.smallest.as_ref()) {
+                if sstables.contains_key(table.biggest.as_ref()) {
                     sstables
-                        .get_mut(table.smallest.as_ref())
+                        .get_mut(table.biggest.as_ref())
                         .unwrap()
                         .push(table);
                 } else {
-                    sstables.insert(table.smallest.to_vec(), vec![table]);
+                    sstables.insert(table.biggest.to_vec(), vec![table]);
                 }
             }
         }
 
         for tables in sstables.values_mut() {
-            tables.sort_by(|a, b| Ord::cmp(&a.biggest, &b.biggest))
+            tables.sort_by(|a, b| Ord::cmp(&a.smallest, &b.smallest))
         }
 
         sstables
@@ -970,12 +970,12 @@ fn gather_sstables_in_range<'a>(
     end: &[u8],
 ) -> Vec<&'a BackupSSTableMeta> {
     let mut result = vec![];
-    // Search table.smallest < end.
-    for (_smallest, tables) in sstables.range(..end.to_vec()) {
-        // Search table.biggest >= start.
-        // Iterate reversely as tables are ordered by biggest.
-        for table in tables.iter().rev() {
-            if table.biggest >= start {
+    // Search table.biggest >= start.
+    for (_biggest, tables) in sstables.range(start.to_vec()..) {
+        // Search table.smallest < end.
+        // Break on first "table.smallest >= end" as tables are ordered by smallest.
+        for table in tables.iter() {
+            if table.smallest < end {
                 result.push(table);
             } else {
                 break;
