@@ -6,18 +6,6 @@ pub mod oss;
 pub mod scheduler;
 
 pub use cluster::*;
-use tikv_util::codec::bytes::decode_bytes;
-
-pub(crate) const RAW_INITIAL_END_KEY: &[u8] = &[255, 255, 255, 255, 255, 255, 255, 255];
-
-// Get the `end_key` of current region in raw form.
-pub(crate) fn raw_end_key(region: &kvproto::metapb::Region) -> Vec<u8> {
-    if region.end_key.is_empty() {
-        return RAW_INITIAL_END_KEY.to_vec();
-    }
-    let mut slice = region.end_key.as_slice();
-    decode_bytes(&mut slice, false).unwrap()
-}
 
 #[cfg(test)]
 mod tests {

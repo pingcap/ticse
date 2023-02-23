@@ -33,7 +33,7 @@ use tikv_util::{
     time::Instant,
 };
 
-use crate::{raw_end_key, try_wait};
+use crate::try_wait;
 
 pub type RefStore = HashMap<Vec<u8>, Vec<u8>>;
 
@@ -539,7 +539,7 @@ impl ClusterClient {
         timeout: Duration,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let source_region = self.pd_client.get_region(source_key)?;
-        let raw_end_key = raw_end_key(&source_region);
+        let raw_end_key = rfstore::store::raw_end_key(&source_region);
         if let Some(prefix) = boundary_prefix {
             if !raw_end_key.starts_with(prefix) {
                 return Err(format!(

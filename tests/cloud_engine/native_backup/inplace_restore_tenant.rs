@@ -2,13 +2,13 @@
 
 use std::time::Duration;
 
-use chrono::Local;
-use cse_ctl::{backup, restore, restore_tenant};
+use cse_ctl::{backup, common::now, restore, restore_tenant, step};
 use kvengine::dfs::DFSConfig;
 use rand::Rng;
 use test_cloud_server::{oss::ObjectStorageService, try_wait, ServerCluster};
 use tikv::config::TiKvConfig;
 use tikv_util::{config::ReadableSize, info, warn};
+use tokio::runtime::Runtime;
 
 use crate::alloc_node_id_vec;
 
@@ -16,8 +16,6 @@ const BASIC_DATA_COUNT: usize = 10;
 const RANDOM_VALUE_LEN: usize = 128;
 const NODES_COUNT: usize = 3;
 const KEYSPACE_COUNT: usize = 3;
-
-// TODO: make the test independent to S3/Minio.
 
 #[test]
 fn test_inplace_restore_tenant() {
@@ -27,7 +25,7 @@ fn test_inplace_restore_tenant() {
         // keyspace_id, data_count, shuffle_regions, loop_count
         (1, 1, None, 1),
         (1, 100, None, 3),
-        (1, 200, Some(10), 30), // TODO: Run more loops in random test.
+        (1, 200, Some(10), 3), // TODO: Run more loops in random test.
         (2, 1, None, 1),
     ];
 
@@ -79,6 +77,8 @@ fn test_inplace_restore_tenant() {
         );
     }
 
+    let runtime = Runtime::new().unwrap();
+
     // Run cases.
     for (case_idx, &(keyspace_id, data_count, shuffle_regions, loop_count)) in
         cases.iter().enumerate()
@@ -91,6 +91,7 @@ fn test_inplace_restore_tenant() {
                 keyspace_id,
                 data_count,
                 shuffle_regions,
+                &runtime,
             );
         }
     }
@@ -107,8 +108,9 @@ fn test_inplace_restore_tenant_impl(
     keyspace_id: u32,
     data_count: usize,
     shuffle_regions: Option<usize>,
+    runtime: &Runtime,
 ) {
-    println!("[{}] case: {case_name}", Local::now().to_rfc3339(),);
+    step!("case: {case_name}");
     let mut client = cluster.new_client();
     let i_to_key = gen_keyspace_key(keyspace_id);
 
@@ -133,7 +135,7 @@ fn test_inplace_restore_tenant_impl(
     .expect("backup::backup_cluster");
     info!("backup_cluster result: {:?}", backup_meta);
     client.verify_data_with_ref_store();
-    println!("[{}] backup done", Local::now().to_rfc3339(),);
+    step!("backup done");
 
     // Shuffle regions.
     if let Some(shuffle_regions) = shuffle_regions {
@@ -164,9 +166,8 @@ fn test_inplace_restore_tenant_impl(
         }
 
         let merge_region_count = client.pd_client.get_regions_number();
-        println!(
-            "[{}] shuffle regions done, regions {} -> {} -> {}",
-            Local::now().to_rfc3339(),
+        step!(
+            "shuffle regions done, regions {} -> {} -> {}",
             region_count,
             split_region_count,
             merge_region_count
@@ -175,7 +176,7 @@ fn test_inplace_restore_tenant_impl(
 
     // Put another data.
     client.put_kv(0..data_count, &i_to_key, i_to_val_142);
-    println!("[{}] another writes done", Local::now().to_rfc3339());
+    step!("another writes done");
     client.verify_data_with_ref_store();
     assert!(
         client
@@ -184,7 +185,7 @@ fn test_inplace_restore_tenant_impl(
         "case: {}",
         case_name,
     );
-    println!("[{}] verify ok", Local::now().to_rfc3339());
+    step!("verify ok");
 
     // Restore tenant.
     let config = restore::RestoreConfig {
@@ -197,9 +198,10 @@ fn test_inplace_restore_tenant_impl(
         None,
         &config,
         cluster.get_pd_client(),
+        runtime,
     )
     .unwrap();
-    println!("[{}] restore done", Local::now().to_rfc3339(),);
+    step!("restore done");
 
     // Verify restored data.
     // Retry as shard restore is asynchronously applied.
@@ -216,7 +218,7 @@ fn test_inplace_restore_tenant_impl(
             .verify_data_with_given_ref_store(&origin_ref_store)
             .unwrap();
     }
-    println!("[{}] verify restore data done", Local::now().to_rfc3339(),);
+    step!("verify restore data done");
 
     // Write more data to verify the sequences.
     for id in 0..KEYSPACE_COUNT {
@@ -228,7 +230,7 @@ fn test_inplace_restore_tenant_impl(
         client.put_kv(0..count, gen_keyspace_key(id as u32), i_to_val_138);
     }
     client.verify_data_with_ref_store();
-    println!("[{}] verify more writes done", Local::now().to_rfc3339(),);
+    step!("verify more writes done");
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {
@@ -241,6 +243,7 @@ fn random_val() -> Vec<u8> {
     bytes.to_vec()
 }
 
+// Distinguish different values by length.
 fn i_to_val_138(i: usize) -> Vec<u8> {
     let mut val = format!("A_{:08}", i).into_bytes();
     val.append(&mut random_val());

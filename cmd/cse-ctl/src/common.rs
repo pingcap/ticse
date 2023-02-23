@@ -142,3 +142,22 @@ impl From<metapb::Region> for RawRegion {
         }
     }
 }
+
+#[inline]
+pub fn now() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+}
+
+#[macro_export]
+macro_rules! step( ($($args:tt)+) => {
+    let msg = format!($($args)+);
+    info!("{}", msg);
+    println!("[{}] {}", now(), msg);
+};);
+
+#[macro_export]
+macro_rules! step_error( ($($args:tt)+) => {
+    let msg = format!($($args)+);
+    error!("{}", msg);
+    eprintln!("[{}] {}", now(), msg);
+};);

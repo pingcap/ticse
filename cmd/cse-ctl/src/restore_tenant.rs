@@ -9,14 +9,12 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{atomic, atomic::AtomicBool, Arc, RwLock},
+    sync::{Arc, RwLock},
     thread,
     time::Duration,
 };
 
-use chrono::Local;
 use cloud_server::TiKVServer;
-use crossbeam::channel::RecvTimeoutError;
 use file_system::{IORateLimitMode, IORateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
@@ -36,11 +34,12 @@ use tokio::runtime::Runtime;
 
 use crate::{
     common::{
-        create_pd_client, load_peer_raft_state, load_rf_engine_meta, send_request_to_store,
+        create_pd_client, load_peer_raft_state, load_rf_engine_meta, now, send_request_to_store,
         RawRegion,
     },
     pd_control::{get_keyspace_range, PdControl},
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
+    step, step_error,
 };
 
 const WORKING_PATH_PREFIX: &str = "tenant-restore";
@@ -53,19 +52,10 @@ type RestoreResult<T> = std::result::Result<T, Box<dyn std::error::Error + Sync 
 pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
     match execute_restore_keyspace_impl(&args) {
         Ok(()) => {
-            println!(
-                "[{}] Restore tenant {} succeed",
-                Local::now().to_rfc3339(),
-                args.keyspace_name
-            );
+            step!("Restore tenant {} succeed", args.keyspace_name);
         }
         Err(err) => {
-            eprintln!(
-                "[{}] Restore tenant {} error: {:?}",
-                Local::now().to_rfc3339(),
-                args.keyspace_name,
-                err
-            );
+            step_error!("Restore tenant {} error: {:?}", args.keyspace_name, err);
         }
     }
 }
@@ -79,22 +69,27 @@ fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> RestoreResult<()
     };
 
     let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
-    let keyspace = {
-        let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?
+    let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let keyspace_id = {
+        let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?;
+        assert_eq!(args.keyspace_name, keyspace.name);
+        keyspace.id
     };
-    assert_eq!(args.keyspace_name, keyspace.name);
 
     restore_keyspace(
-        keyspace.id,
+        keyspace_id,
         &args.name,
         args.working_path.as_deref(),
         &config,
         pd_client,
+        &runtime,
     )
 }
 
@@ -104,6 +99,7 @@ pub fn restore_keyspace(
     working_path: Option<&str>,
     config: &RestoreConfig,
     pd_client: Arc<dyn PdClient>,
+    runtime: &Runtime,
 ) -> RestoreResult<()> {
     let working_dir = match working_path {
         Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
@@ -113,9 +109,8 @@ pub fn restore_keyspace(
     let working_path = working_dir.into_path();
 
     let (keyspace_start, keyspace_end) = get_keyspace_range(keyspace_id);
-    println!(
-        "[{}] Start restore tenant {} from backup <{}>, tenant id:{} range:[{:?},{:?})",
-        Local::now().to_rfc3339(),
+    step!(
+        "Start restore tenant {} from backup <{}>, tenant id:{} range:[{:?},{:?})",
         keyspace_id,
         backup_name,
         keyspace_id,
@@ -124,14 +119,6 @@ pub fn restore_keyspace(
     );
 
     let (cluster_backup, s3fs) = get_cluster_backup_meta(config, backup_name.to_owned());
-
-    let thread_cnt = 8 + cluster_backup.get_stores().len(); // each store need one thread for meta listener.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(thread_cnt)
-        .enable_all()
-        .build()
-        .unwrap();
-
     let dfs = Arc::new(s3fs);
     let mut cluster = BackupCluster::new(
         &cluster_backup,
@@ -139,35 +126,22 @@ pub fn restore_keyspace(
         pd_client.clone(),
         dfs,
         keyspace_id,
-        &runtime,
     )?;
-    println!(
-        "[{}] Restore {} shards from backup",
-        Local::now().to_rfc3339(),
-        cluster.shards_count()
-    );
+    step!("Restore {} shards from backup", cluster.shards_count());
 
     // trigger initial flush & flush mem-table to S3
-    // NOTE: `cluster.shards.meta` is NOT available before `flush_shards` finished.
+    // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
     let flush_cnt = cluster.flush_shards()?;
-    println!("[{}] Flush {} shards", Local::now().to_rfc3339(), flush_cnt);
+    step!("Flush {} shards", flush_cnt);
 
     // trim over bound shards
     let trimmed_shards_cnt = cluster.trim_over_bound_shards()?;
-    println!(
-        "[{}] Trim {} over bound shards",
-        Local::now().to_rfc3339(),
-        trimmed_shards_cnt
-    );
+    step!("Trim {} over bound shards", trimmed_shards_cnt);
 
     // gather sstables
     let sstables = cluster.gather_sstables();
     let sstables_cnt = sstables.len();
-    println!(
-        "[{}] Gather {} SSTables",
-        Local::now().to_rfc3339(),
-        sstables_cnt
-    );
+    step!("Gather {} SSTables", sstables_cnt);
 
     // distribute tables to target regions
     let target_regions = runtime.block_on(get_target_regions(
@@ -176,9 +150,8 @@ pub fn restore_keyspace(
         &keyspace_end,
     ))?;
     let target_shards = distribute_sstables_to_target_regions(sstables, target_regions);
-    println!(
-        "[{}] Distribute {} SSTables to {} target regions",
-        Local::now().to_rfc3339(),
+    step!(
+        "Distribute {} SSTables to {} target regions",
         sstables_cnt,
         target_shards.len(),
     );
@@ -187,11 +160,8 @@ pub fn restore_keyspace(
     // TODO: retry on EpochNotMatch from `get_target_regions`.
     let snapshots = cluster.generate_snapshots(target_shards);
     let snapshots_count = snapshots.len();
-    restore_snapshots(&runtime, pd_client, snapshots)?;
-    println!(
-        "[{}] Restore {snapshots_count} regions",
-        Local::now().to_rfc3339()
-    );
+    restore_snapshots(runtime, pd_client, snapshots)?;
+    step!("Restore {snapshots_count} regions");
 
     // truncate ts
 
@@ -285,19 +255,6 @@ type BackupSSTableMetaMap = BTreeMap<
     Vec<BackupSSTableMeta>, /* order by BackupSSTableMeta.biggest */
 >;
 
-#[derive(Default)]
-struct ShutdownMark(AtomicBool);
-
-impl ShutdownMark {
-    pub fn shutdown(&self) {
-        self.0.store(true, atomic::Ordering::Release);
-    }
-
-    pub fn is_shutdown(&self) -> bool {
-        self.0.load(atomic::Ordering::Acquire)
-    }
-}
-
 struct BackupCluster {
     path: PathBuf,
     pd_client: Arc<dyn PdClient>,
@@ -316,14 +273,12 @@ struct BackupCluster {
     raw_metas: HashMap<u64, pb::ChangeSet>,
     // store_id -> Vec<shard_id>.
     store_shards: HashMap<u64, Vec<u64>>,
-    // Vec<shard_id> sorted by start_key.
+    // shard_id sorted by start_key.
     sorted_shards: Vec<u64>,
     // store_id -> Vec<shard_id>.
     shards_need_flush: HashMap<u64, Vec<u64>>,
 
     meta_applier: Option<Arc<MetaApplier>>,
-
-    shutdown_mark: Arc<ShutdownMark>,
 }
 
 impl Drop for BackupCluster {
@@ -339,7 +294,6 @@ impl BackupCluster {
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<S3FS>,
         keyspace_id: u32,
-        runtime: &Runtime,
     ) -> RestoreResult<BackupCluster> {
         let (keyspace_prefix, _) = get_keyspace_range(keyspace_id);
         let mut cluster = Self {
@@ -356,7 +310,6 @@ impl BackupCluster {
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             meta_applier: None,
-            shutdown_mark: Arc::new(ShutdownMark::default()),
         };
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
@@ -376,7 +329,7 @@ impl BackupCluster {
 
         let stores_id: Vec<_> = cluster.get_all_stores_id().collect();
         for store_id in stores_id {
-            cluster.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap(), runtime)?;
+            cluster.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
         }
         Ok(cluster)
     }
@@ -410,12 +363,7 @@ impl BackupCluster {
         raw_metas
     }
 
-    fn setup_kv_engine(
-        &mut self,
-        store_id: u64,
-        conf: &TiKvConfig,
-        runtime: &Runtime,
-    ) -> RestoreResult<()> {
+    fn setup_kv_engine(&mut self, store_id: u64, conf: &TiKvConfig) -> RestoreResult<()> {
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
 
@@ -431,6 +379,7 @@ impl BackupCluster {
                 kv_engine.load_shards(metas, recoverer)?;
             }
         } else {
+            // Even if `shards_need_flush.is_empty()`, `self.kv_engine` should be constructed for later use.
             let io_rate_limiter =
                 Arc::new(IORateLimiter::new(IORateLimitMode::WriteOnly, true, true));
             io_rate_limiter
@@ -451,9 +400,8 @@ impl BackupCluster {
             let shards = mem::take(&mut self.shards);
             let meta_applier = Arc::new(MetaApplier::new(kv_engine.clone(), shards, receiver));
             self.meta_applier = Some(meta_applier.clone());
-            let shutdown_mark = self.shutdown_mark.clone();
-            runtime.spawn_blocking(move || {
-                meta_applier.run(shutdown_mark);
+            thread::spawn(move || {
+                meta_applier.run();
             });
 
             self.kv_engine = Some(kv_engine);
@@ -469,7 +417,6 @@ impl BackupCluster {
         }
         let kv_engine = self.kv_engine.take().unwrap();
         drop(kv_engine);
-        self.shutdown_mark.shutdown();
     }
 
     fn generate_store_config(&self, store_id: u64) -> TiKvConfig {
@@ -880,13 +827,12 @@ impl MetaApplier {
         self.shards.wl().take()
     }
 
-    fn run(&self, mark: Arc<ShutdownMark>) {
-        'outer: while !mark.is_shutdown() {
-            let msg = match self.store_rx.recv_timeout(Duration::from_secs(1)) {
+    fn run(&self) {
+        'outer: loop {
+            let msg = match self.store_rx.recv() {
                 Ok(msg) => msg,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    info!("MetaApplier: store_rx disconnected");
+                Err(err) => {
+                    error!("applier recv task error: {:?}", err);
                     return;
                 }
             };
@@ -926,7 +872,7 @@ impl MetaApplier {
                         .prepare_change_set(cs, false)
                         .and_then(|cs| self.engine.apply_change_set(cs))
                     {
-                        Ok(()) => debug!("{} MetaApplier apply change set succeed", tag),
+                        Ok(()) => debug!("{} MetaApplier apply change set successfully", tag),
                         Err(err) => {
                             error!("{} MetaApplier apply change set failed: {:?}", tag, err)
                         }
