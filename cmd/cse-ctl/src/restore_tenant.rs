@@ -372,9 +372,9 @@ impl BackupCluster {
 
         if let Some(kv_engine) = self.kv_engine.as_mut() {
             if !shards_need_flush.is_empty() {
-                let meta_iter =
+                let mut meta_iter =
                     MetaIterator::new(kv_engine.get_engine_id(), shards_need_flush, raw_metas);
-                let metas = kv_engine.read_meta(meta_iter)?;
+                let metas = kv_engine.read_meta(&mut meta_iter)?;
                 info!("kv_engine load {} shards in restore tenant", metas.len());
                 kv_engine.load_shards(metas, recoverer)?;
             }
@@ -385,13 +385,13 @@ impl BackupCluster {
             io_rate_limiter
                 .set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
 
-            let meta_iter = MetaIterator::new(store_id, shards_need_flush, raw_metas);
+            let mut meta_iter = MetaIterator::new(store_id, shards_need_flush, raw_metas);
             let (kv_engine, _, receiver) = TiKVServer::init_kv_engine(
                 self.pd_client.clone(),
                 conf,
                 self.dfs.clone(),
                 io_rate_limiter,
-                meta_iter,
+                &mut meta_iter,
                 recoverer,
             )?;
 
@@ -903,7 +903,7 @@ impl MetaIterator {
 }
 
 impl kvengine::MetaIterator for MetaIterator {
-    fn iterate<F>(&self, mut f: F) -> kvengine::Result<()>
+    fn iterate<F>(&mut self, mut f: F) -> kvengine::Result<()>
     where
         F: FnMut(kvenginepb::ChangeSet),
     {

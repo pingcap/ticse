@@ -46,7 +46,7 @@ use raftstore::{
 use rfengine::RfEngine;
 use rfstore::{
     store::{
-        Engines, LocalReader, MetaChangeListener, RaftBatchSystem, StoreMeta, StoreMsg,
+        BlackList, Engines, LocalReader, MetaChangeListener, RaftBatchSystem, StoreMeta, StoreMsg,
         PENDING_MSG_CAP,
     },
     RaftRouter, ServerRaftStoreRouter,
@@ -890,7 +890,7 @@ impl TiKVServer {
         conf: &TiKvConfig,
         dfs: Arc<dyn DFS>,
         rate_limiter: Arc<IORateLimiter>,
-        meta_iter: impl kvengine::MetaIterator,
+        meta_iter: &mut impl kvengine::MetaIterator,
         recoverer: impl kvengine::RecoverHandler + 'static,
     ) -> kvengine::Result<(
         kvengine::Engine,
@@ -957,13 +957,43 @@ impl TiKVServer {
 
         let rf_engine = Self::init_raft_engine(conf).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
-        let meta_iter = recoverer.clone();
+        let mut meta_iter = recoverer.clone();
+        if let Some(black_list) = load_black_list(&conf.black_list_path) {
+            meta_iter.set_black_list(black_list);
+        }
         let (kv_engine, sender, receiver) =
-            Self::init_kv_engine(pd, conf, dfs, rate_limiter, meta_iter, recoverer).unwrap();
+            Self::init_kv_engine(pd, conf, dfs, rate_limiter, &mut meta_iter, recoverer).unwrap();
 
         unset_panic_mark();
-        Engines::new(kv_engine, rf_engine, (sender, receiver))
+        Engines::new(
+            kv_engine,
+            rf_engine,
+            (sender, receiver),
+            meta_iter.take_black_list(),
+        )
     }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+#[serde(default)]
+struct BlackListConfig {
+    keyspace_ids: Vec<u32>,
+    region_ids: Vec<u64>,
+}
+
+fn load_black_list(black_list_path: &str) -> Option<BlackList> {
+    if black_list_path.is_empty() {
+        return None;
+    }
+    if let Ok(data) = fs::read(black_list_path) {
+        match serde_json::from_slice::<BlackListConfig>(&data) {
+            Ok(config) => return Some(BlackList::new(config.keyspace_ids, config.region_ids)),
+            Err(err) => {
+                error!("failed to load black list file {:?}", err);
+            }
+        }
+    }
+    None
 }
 
 struct PdIDAllocator {
