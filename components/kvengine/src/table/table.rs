@@ -66,8 +66,9 @@ pub fn is_deleted(meta: u8) -> bool {
     meta & BIT_DELETE > 0
 }
 
-pub fn is_external_link(meta: u8) -> bool {
-    meta & BIT_EXTERNAL_LINK > 0
+pub fn is_external_link(_meta: u8) -> bool {
+    false
+    //meta & BIT_EXTERNAL_LINK > 0
 }
 
 pub fn is_external_data_loaded(meta: u8) -> bool {
