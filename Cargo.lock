@@ -1443,7 +1443,6 @@ dependencies = [
  "chrono",
  "clap 3.2.22",
  "cloud_server",
- "crossbeam",
  "engine_traits",
  "etcd-client 0.10.2",
  "file_system",

@@ -16,7 +16,6 @@ bytes = "1.0"
 chrono = "0.4"
 clap = { version = "3.2", features = ["derive"] }
 cloud_server = { path = "../../components/cloud_server" }
-crossbeam = "0.8"
 engine_traits = { path = "../../components/engine_traits", default-features = false }
 etcd-client = { git = "https://github.com/pingcap/etcd-client", rev = "14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e", features = ["pub-response-field", "tls-openssl-vendored"] }
 file_system = { path = "../../components/file_system", default-features = false }
