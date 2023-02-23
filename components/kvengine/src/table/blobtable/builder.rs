@@ -1,4 +1,3 @@
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{mem, slice};
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -50,7 +49,6 @@ pub const PROP_KEY_SMALLEST: &str = "smallest_key";
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct BlobFooter {
-    pub blob_addrs_offset: u32,
     pub properties_offset: u32,
     pub version: u64,
     pub total_blob_size: u32,
@@ -64,11 +62,7 @@ pub const BLOB_FOOTER_SIZE: usize = mem::size_of::<BlobFooter>();
 
 impl BlobFooter {
     pub fn data_len(&self) -> usize {
-        self.blob_addrs_offset as usize
-    }
-
-    pub fn blob_addrs_len(&self) -> usize {
-        self.properties_offset as usize - self.blob_addrs_offset as usize
+        self.properties_offset as usize
     }
 
     pub fn properties_len(&self, table_size: usize) -> usize {
@@ -88,34 +82,52 @@ impl BlobFooter {
 
 #[derive(Default)]
 pub struct BlobTableBuilder {
-    blob_fid: u64,
-    version: u64,
     buf: Vec<u8>,
-    blob_addrs: Vec<u32>, // for self-contained blob file.
     checksum_tp: u8,
     compression_tp: u8,
     compression_lvl: i32,
     compression_buf: Vec<u8>,
     total_blob_size: u32,
+    smallest_key: Vec<u8>,
+    last_key: Vec<u8>,
 }
 
 impl BlobTableBuilder {
-    pub fn new(blob_fid: u64, compression_tp: u8, compression_lvl: i32) -> Self {
-        let mut builder: Self = Default::default();
-        builder.blob_fid = blob_fid;
-        builder.compression_tp = compression_tp;
-        builder.compression_lvl = compression_lvl;
-        builder
+    pub fn new(checksum_tp: u8, compression_tp: u8, compression_lvl: i32) -> Self {
+        Self {
+            buf: vec![],
+            checksum_tp,
+            compression_tp,
+            compression_lvl,
+            compression_buf: vec![],
+            total_blob_size: 0,
+            smallest_key: vec![],
+            last_key: vec![],
+        }
     }
 
-    pub fn add(&mut self, value: &Value) -> u32 {
-        assert!(!value.is_external_link());
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.total_blob_size = 0;
+        self.smallest_key.clear();
+        self.last_key.clear();
+        self.smallest_key.clear();
+    }
+
+    pub fn add(&mut self, key: &[u8], value: Value) -> u32 {
+        if self.smallest_key.is_empty() {
+            self.smallest_key = key.to_vec();
+        }
+        if !key.eq(&self.last_key) {
+            // TODO: move old versions to a different section.
+            self.last_key = key.to_vec();
+        }
         let begin_off = self.buf.len();
         self.buf
             .resize(self.buf.len() + mem::size_of::<Checksum>(), 0);
-        self.buf.put_u32_le(value.blob_size() as ValueLength);
-        self.total_blob_size += value.blob_size() as BlobOffset;
-        self.buf.extend_from_slice(value.get_blob());
+        self.buf.put_u32_le(value.value_len() as ValueLength);
+        self.total_blob_size += value.value_len() as BlobOffset;
+        self.buf.extend_from_slice(value.get_value());
         let mut checksum = 0u32;
         if self.checksum_tp == CRC32C {
             checksum = crc32c::crc32c(
@@ -125,7 +137,6 @@ impl BlobTableBuilder {
         }
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[begin_off..], checksum); // put checksum at the reserved place.
-        self.blob_addrs.push(begin_off as BlobOffset);
         begin_off as u32
     }
 
@@ -173,12 +184,8 @@ impl BlobTableBuilder {
     }
 
     // Smallest and biggest key are used to indicate the key range of the blob file.
-    pub fn finish(&mut self, smallest_key: &[u8], biggest_key: &[u8]) -> Bytes {
+    pub fn finish(&self) -> Bytes {
         let mut buf = BytesMut::from(&self.buf[..]);
-        let blob_addrs_offset = self.buf.len();
-        for blob_addr in &self.blob_addrs {
-            buf.put_u32_le(*blob_addr);
-        }
 
         match self.compression_tp {
             NO_COMPRESSION => (),
@@ -188,13 +195,11 @@ impl BlobTableBuilder {
         }
 
         let properties_offset = buf.len();
-        BlobTableBuilder::add_property(&mut buf, PROP_KEY_SMALLEST.as_bytes(), smallest_key);
-        BlobTableBuilder::add_property(&mut buf, PROP_KEY_BIGGEST.as_bytes(), biggest_key);
+        BlobTableBuilder::add_property(&mut buf, PROP_KEY_SMALLEST.as_bytes(), &self.smallest_key);
+        BlobTableBuilder::add_property(&mut buf, PROP_KEY_BIGGEST.as_bytes(), &self.last_key);
 
         let mut footer = BlobFooter::default();
-        footer.blob_addrs_offset = blob_addrs_offset as u32;
         footer.properties_offset = properties_offset as u32;
-        footer.version = self.version;
         footer.total_blob_size = self.total_blob_size;
         footer.compression_type = self.compression_tp;
         footer.checksum_type = self.checksum_tp;
@@ -204,11 +209,7 @@ impl BlobTableBuilder {
         buf.freeze()
     }
 
-    pub fn get_fid(&self) -> u64 {
-        self.blob_fid
-    }
-
     pub fn is_empty(&self) -> bool {
-        self.total_blob_size == 0
+        self.buf.is_empty()
     }
 }

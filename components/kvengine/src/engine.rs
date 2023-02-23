@@ -2,10 +2,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    env,
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
     ops::Deref,
     path::PathBuf,
+    str::FromStr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -59,7 +61,7 @@ impl Engine {
     pub fn open(
         fs: Arc<dyn dfs::DFS>,
         opts: Arc<Options>,
-        meta_iter: impl MetaIterator,
+        meta_iter: &mut impl MetaIterator,
         recoverer: impl RecoverHandler + 'static,
         id_allocator: Arc<dyn IDAllocator>,
         meta_change_listener: Box<dyn MetaChangeListener>,
@@ -158,7 +160,9 @@ impl Engine {
                 }
             }
         }
-        let concurrency = num_cpus::get();
+        let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
+            .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 8, 64));
+        info!("recovery concurrency {}", concurrency);
         let (token_tx, token_rx) = tikv_util::mpsc::bounded(concurrency);
         for _ in 0..concurrency {
             token_tx.send(true).unwrap();
@@ -216,7 +220,7 @@ pub struct EngineCore {
 }
 
 impl EngineCore {
-    fn read_meta(&self, meta_iter: impl MetaIterator) -> Result<HashMap<u64, ShardMeta>> {
+    fn read_meta(&self, meta_iter: &mut impl MetaIterator) -> Result<HashMap<u64, ShardMeta>> {
         let mut metas = HashMap::new();
         let engine_id = meta_iter.engine_id();
         meta_iter.iterate(|cs| {
