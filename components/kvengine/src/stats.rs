@@ -2,7 +2,7 @@
 
 use std::cmp;
 
-use bytes::Buf;
+use bytes::Bytes;
 
 use crate::{load_bool, EXTRA_CF, NUM_CFS, WRITE_CF};
 
@@ -114,8 +114,8 @@ impl super::Engine {
 pub struct ShardStats {
     pub id: u64,
     pub ver: u64,
-    pub start: String,
-    pub end: String,
+    pub start: Bytes,
+    pub end: Bytes,
     pub active: bool,
     pub compacting: bool,
     pub flushed: bool,
@@ -142,7 +142,7 @@ pub struct ShardStats {
     pub compaction_level: usize,
     pub compaction_score: f64,
     pub has_over_bound_data: bool,
-    pub delete_prefixes: String,
+    pub delete_prefixes: Vec<Vec<u8>>,
     pub truncate_ts: Option<u64>,
     pub trim_over_bound: bool,
 }
@@ -212,6 +212,7 @@ impl super::Shard {
             }
             for cf in 0..NUM_CFS {
                 if let Some(cf_tbl) = l0_tbl.get_cf(cf) {
+                    cf_tbl.expire_index();
                     tbl_index_size += cf_tbl.index_size();
                     tbl_filter_size += cf_tbl.filter_size();
                     in_mem_tbl_filter_size += cf_tbl.filter_size();
@@ -236,6 +237,7 @@ impl super::Shard {
                 level_stats.level = l.level;
                 level_stats.num_tables = l.tables.len();
                 for t in l.tables.as_slice() {
+                    t.expire_index();
                     if data.cover_full_table(t.smallest(), t.biggest()) {
                         level_stats.data_size += t.size();
                         level_stats.index_size += t.index_size();
@@ -283,8 +285,8 @@ impl super::Shard {
         ShardStats {
             id: self.id,
             ver: self.ver,
-            start: format!("{:?}", self.start.chunk()),
-            end: format!("{:?}", self.end.chunk()),
+            start: self.start.clone(),
+            end: self.end.clone(),
             active: self.is_active(),
             compacting: load_bool(&self.compacting),
             flushed: self.get_initial_flushed(),
@@ -311,7 +313,7 @@ impl super::Shard {
             compaction_level,
             compaction_score,
             has_over_bound_data: data.has_over_bound_data(),
-            delete_prefixes: format!("{:?}", data.del_prefixes),
+            delete_prefixes: data.del_prefixes.prefixes.clone(),
             truncate_ts: data.truncate_ts.map(|x| x.inner()),
             trim_over_bound: data.trim_over_bound,
         }
