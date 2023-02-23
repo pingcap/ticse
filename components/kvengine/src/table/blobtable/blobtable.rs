@@ -57,10 +57,8 @@ impl BlobTable {
         data.advance(4);
         assert!(val_len == size);
         let val = data.chunk();
-        if self.footer.checksum_type == CRC32C {
-            if checksum != crc32c::crc32c(val) {
-                return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
-            }
+        if self.footer.checksum_type == CRC32C && checksum != crc32c::crc32c(val) {
+            return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
         }
         Ok(Bytes::copy_from_slice(val))
     }
