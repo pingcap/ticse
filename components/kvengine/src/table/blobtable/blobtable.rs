@@ -94,22 +94,23 @@ mod tests {
 
     #[test]
     fn test_basic() {
-        let mut builder = super::BlobTableBuilder::new(0, 0);
+        let mut builder = super::BlobTableBuilder::new(0, 0, 0);
         let mut offsets = Vec::new();
         for i in 0..100 {
-            let val_str = format!("test{}", i);
+            let key_str = format!("key_{}", i);
+            let val_str = format!("val_{}", i);
             let val_buf = Value::encode_buf(b'A', &[0], 0, val_str.as_bytes());
-            let offset = builder.add(Value::decode(val_buf.as_slice()));
+            let offset = builder.add(key_str.as_bytes(), Value::decode(val_buf.as_slice()));
             offsets.push(offset);
         }
-        let file = sstable::InMemFile::new(1, builder.finish(b"smallest_key", b"biggest_key"));
+        let file = sstable::InMemFile::new(1, builder.finish());
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
         for i in 0..100 {
-            let expected_val = format!("test{}", i);
+            let expected_val = format!("val_{}", i);
             let val = table.get(offsets[i], expected_val.len() as u32).unwrap();
             assert_eq!(val, expected_val.as_bytes());
         }
-        assert_eq!(table.smallest_key, "smallest_key".as_bytes());
-        assert_eq!(table.biggest_key, "biggest_key".as_bytes());
+        assert_eq!(table.smallest_key, format!("key_{}", 0).as_bytes());
+        assert_eq!(table.biggest_key, format!("key_{}", 99).as_bytes());
     }
 }
