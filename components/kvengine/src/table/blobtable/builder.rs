@@ -82,20 +82,41 @@ pub struct BlobTableBuilder {
     buf: Vec<u8>,
     checksum_tp: u8,
     compression_tp: u8,
+    compression_lvl: i32,
     total_blob_size: u32,
+    smallest_key: Vec<u8>,
+    last_key: Vec<u8>,
 }
 
 impl BlobTableBuilder {
-    pub fn new(checksum_tp: u8, compression_tp: u8) -> Self {
+    pub fn new(checksum_tp: u8, compression_tp: u8, compression_lvl: i32) -> Self {
         Self {
             buf: vec![],
             checksum_tp,
             compression_tp,
+            compression_lvl,
             total_blob_size: 0,
+            smallest_key: vec![],
+            last_key: vec![],
         }
     }
 
-    pub fn add(&mut self, value: Value) -> u32 {
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.total_blob_size = 0;
+        self.smallest_key.clear();
+        self.last_key.clear();
+        self.smallest_key.clear();
+    }
+
+    pub fn add(&mut self, key: &[u8], value: Value) -> u32 {
+        if self.smallest_key.is_empty() {
+            self.smallest_key = key.to_vec();
+        }
+        if !key.eq(&self.last_key) {
+            // TODO: move old versions to a different section.
+            self.last_key = key.to_vec();
+        }
         let begin_off = self.buf.len();
         self.buf
             .resize(self.buf.len() + mem::size_of::<Checksum>(), 0);
@@ -126,12 +147,12 @@ impl BlobTableBuilder {
     }
 
     // Smallest and biggest key are used to indicate the key range of the blob file.
-    pub fn finish(&self, smallest_key: &[u8], biggest_key: &[u8]) -> Bytes {
+    pub fn finish(&self) -> Bytes {
         let mut buf = BytesMut::from(&self.buf[..]);
 
         let properties_offset = buf.len();
-        BlobTableBuilder::add_property(&mut buf, PROP_KEY_SMALLEST.as_bytes(), smallest_key);
-        BlobTableBuilder::add_property(&mut buf, PROP_KEY_BIGGEST.as_bytes(), biggest_key);
+        BlobTableBuilder::add_property(&mut buf, PROP_KEY_SMALLEST.as_bytes(), &self.smallest_key);
+        BlobTableBuilder::add_property(&mut buf, PROP_KEY_BIGGEST.as_bytes(), &self.last_key);
 
         let mut footer = BlobFooter::default();
         footer.properties_offset = properties_offset as u32;
@@ -142,5 +163,9 @@ impl BlobTableBuilder {
         footer.magic = BLOB_MAGIC_NUMBER;
         buf.extend_from_slice(footer.marshal());
         buf.freeze()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
     }
 }
