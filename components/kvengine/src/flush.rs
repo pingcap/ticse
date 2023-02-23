@@ -251,11 +251,7 @@ impl Engine {
                         && v.value_len() >= self.opts.min_blob_size as usize
                     {
                         external_link.len = v.blob_size() as u32;
-<<<<<<< HEAD
                         external_link.offset = blob_builder.add(&it.key(), &v);
-=======
-                        external_link.offset = blob_builder.add(it.key(), &v);
->>>>>>> 0ed251ec1 (Rename rebuild blob tables to major compaction)
                         v.set_external_link(&external_link);
                     }
                     l0_builder.add(cf, it.key(), &v);

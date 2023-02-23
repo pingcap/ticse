@@ -1911,7 +1911,7 @@ fn major_compact_for_cf(
         compression_lvl,
     );
     let mut blob_builder =
-        BlobTableBuilder::new(cur_blob_table_id, req.compression_tp, compression_lvl);
+        BlobTableBuilder::new(cur_blob_table_id, 0, req.compression_tp, compression_lvl);
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut cnt = 0;
     while iter.valid() && iter.key() < req.end.as_slice() {
@@ -1971,7 +1971,7 @@ fn major_compact_for_cf(
                         );
                     }
                     cur_blob_table_id = req.file_ids[next_availabl_id_idx];
-                    blob_builder.reset();
+                    blob_builder.reset(cur_blob_table_id);
                     next_availabl_id_idx += 1;
                 }
             }
