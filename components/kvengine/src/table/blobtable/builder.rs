@@ -82,19 +82,17 @@ pub struct BlobTableBuilder {
     buf: Vec<u8>,
     checksum_tp: u8,
     compression_tp: u8,
-    compression_lvl: i32,
     total_blob_size: u32,
     smallest_key: Vec<u8>,
     last_key: Vec<u8>,
 }
 
 impl BlobTableBuilder {
-    pub fn new(checksum_tp: u8, compression_tp: u8, compression_lvl: i32) -> Self {
+    pub fn new(checksum_tp: u8, compression_tp: u8) -> Self {
         Self {
             buf: vec![],
             checksum_tp,
             compression_tp,
-            compression_lvl,
             total_blob_size: 0,
             smallest_key: vec![],
             last_key: vec![],
