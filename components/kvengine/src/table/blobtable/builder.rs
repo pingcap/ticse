@@ -219,4 +219,8 @@ impl BlobTableBuilder {
     pub fn get_fid(&self) -> u64 {
         self.fid
     }
+
+    pub fn smallest_biggest_key(&self) -> (&[u8], &[u8]) {
+        (&self.smallest_key, &self.last_key)
+    }
 }

@@ -277,22 +277,6 @@ impl Engine {
         tx: tikv_util::mpsc::Sender<Result<Persisted>>,
         id_ver: IDVer,
     ) {
-        let l0_data = l0_builder.finish();
-        let (smallest_key, biggest_key) = l0_builder.smallest_biggest();
-
-        let (blob_data, blob_smallest_key, blob_biggest_key, blob_builder) =
-            if blob_builder.is_some() {
-                let mut blob_builder = blob_builder.unwrap();
-                (
-                    Some(blob_builder.finish()),
-                    Some(smallest_key.to_vec()),
-                    Some(biggest_key.to_vec()),
-                    Some(blob_builder),
-                )
-            } else {
-                (None, None, None, None)
-            };
-
         let fs = self.fs.clone();
         let runtime = self.fs.get_runtime();
         let tx_blob_create = tx.clone();
@@ -301,7 +285,7 @@ impl Engine {
             let res = fs
                 .create(
                     l0_builder.get_fid(),
-                    l0_data,
+                    l0_builder.finish(),
                     dfs::Options::new(id_ver.id, id_ver.ver),
                 )
                 .await;
@@ -310,6 +294,7 @@ impl Engine {
                 return;
             }
             let mut l0_create = pb::L0Create::new();
+            let (smallest_key, biggest_key) = l0_builder.smallest_biggest();
             l0_create.set_id(l0_builder.get_fid());
             l0_create.set_smallest(smallest_key.to_vec());
             l0_create.set_biggest(biggest_key.to_vec());
@@ -318,7 +303,7 @@ impl Engine {
 
         runtime.spawn(l0_persist);
 
-        if blob_data.is_none() {
+        if blob_builder.is_none() {
             tx_blob_create
                 .send(Ok(Persisted::Blob { table: None }))
                 .unwrap();
@@ -328,11 +313,11 @@ impl Engine {
         let fs = self.fs.clone();
 
         let blob_persist = async move {
-            let blob_builder = blob_builder.unwrap();
+            let mut blob_builder = blob_builder.unwrap();
             let res = fs
                 .create(
                     blob_builder.get_fid(),
-                    blob_data.unwrap(),
+                    blob_builder.finish(),
                     dfs::Options::new(id_ver.id, id_ver.ver),
                 )
                 .await;
@@ -341,9 +326,10 @@ impl Engine {
                 return;
             }
             let mut blob_create = pb::BlobCreate::new();
+            let (smallest_key, biggest_key) = blob_builder.smallest_biggest_key();
             blob_create.set_id(blob_builder.get_fid());
-            blob_create.set_smallest(blob_smallest_key.unwrap());
-            blob_create.set_biggest(blob_biggest_key.unwrap());
+            blob_create.set_smallest(smallest_key.to_vec());
+            blob_create.set_biggest(biggest_key.to_vec());
             tx_blob_create
                 .send(Ok(Persisted::Blob {
                     table: Some(blob_create),

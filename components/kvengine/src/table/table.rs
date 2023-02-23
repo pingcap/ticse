@@ -1,6 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use core::panic;
 #[cfg(not(all(version_encoding = "varint", external_link_encoding = "varint")))]
 use std::mem::size_of;
 use std::{convert::TryInto, io, ptr, result, slice};
