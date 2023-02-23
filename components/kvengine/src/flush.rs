@@ -227,7 +227,8 @@ impl Engine {
         );
         let mut external_link: table::ExternalLink = Default::default();
         external_link.fid = self.id_allocator.alloc_id(1).pop().unwrap();
-        let mut blob_builder = BlobTableBuilder::new(external_link.fid, sstable::NO_COMPRESSION, 0);
+        let mut blob_builder =
+            BlobTableBuilder::new(external_link.fid, 0, sstable::NO_COMPRESSION, 0);
         for cf in 0..NUM_CFS {
             let skl = m.get_cf(cf);
             if skl.is_empty() {
@@ -250,7 +251,7 @@ impl Engine {
                         && v.value_len() >= self.opts.min_blob_size as usize
                     {
                         external_link.len = v.blob_size() as u32;
-                        external_link.offset = blob_builder.add(&v);
+                        external_link.offset = blob_builder.add(&it.key(), &v);
                         v.set_external_link(&external_link);
                     }
                     l0_builder.add(cf, it.key(), &v);
@@ -283,7 +284,7 @@ impl Engine {
             if blob_builder.is_some() {
                 let mut blob_builder = blob_builder.unwrap();
                 (
-                    Some(blob_builder.finish(&smallest_key, &biggest_key)),
+                    Some(blob_builder.finish()),
                     Some(smallest_key.to_vec()),
                     Some(biggest_key.to_vec()),
                     Some(blob_builder),

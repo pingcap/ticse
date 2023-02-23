@@ -605,12 +605,14 @@ impl ClusterClient {
             let region_id = ctx.region_id;
             let region_ver = ctx.get_region_epoch().get_version();
             panic!(
-                "val not equal for key {:?} on region {}:{}, db_len:{}, ref_store_len:{}",
+                "val not equal for key {:?} on region {}:{}, db_len:{}, ref_store_len:{}, expect_val:{:?}, val:{:?}",
                 key,
                 region_id,
                 region_ver,
                 val.len(),
-                expect_val.len()
+                expect_val.len(),
+                expect_val,
+                val,
             );
         }
     }

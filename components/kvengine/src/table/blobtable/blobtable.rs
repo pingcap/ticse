@@ -129,18 +129,19 @@ mod tests {
     #[test]
     fn test_basic() {
         let mut rng = rand::thread_rng();
-        let mut builder = super::BlobTableBuilder::new(0, sstable::builder::NO_COMPRESSION, 0);
+        let mut builder = super::BlobTableBuilder::new(0, 0, sstable::builder::NO_COMPRESSION, 0);
         let mut test_data = Vec::new();
         let meta: u8 = 0;
 
-        for _ in 0..128 {
+        for i in 0..128 {
+            let key = format!("key_{}", i);
             let blob = get_blob_text(8192, &mut rng);
             let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
             let mut value = Value::decode(encoded.as_slice());
             // In this test assume that all values are converted to external links.
             let mut external_link = ExternalLink::new();
             external_link.len = value.blob_size() as u32;
-            external_link.offset = builder.add(&value);
+            external_link.offset = builder.add(key.as_bytes(), &value);
             value.set_external_link(&external_link);
             assert!(value.is_external_link());
             assert!(!value.is_external_data_loaded());
@@ -150,10 +151,7 @@ mod tests {
             test_data.push(TestData { value, blob });
         }
 
-        let file = sstable::InMemFile::new(
-            1,
-            builder.finish("smallest_key".as_bytes(), "biggest_key".as_bytes()),
-        );
+        let file = sstable::InMemFile::new(1, builder.finish());
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
 
         for td in &mut test_data {
@@ -164,7 +162,7 @@ mod tests {
             assert_eq!(td.blob.as_bytes(), td.value.get_value());
         }
 
-        assert_eq!(table.biggest_key, "biggest_key".as_bytes());
-        assert_eq!(table.smallest_key, "smallest_key".as_bytes());
+        assert_eq!(table.smallest_key, format!("key_{}", 0));
+        assert_eq!(table.biggest_key, format!("key_{}", 127));
     }
 }

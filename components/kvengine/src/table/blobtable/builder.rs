@@ -82,6 +82,7 @@ impl BlobFooter {
 
 #[derive(Default)]
 pub struct BlobTableBuilder {
+    fid: u64,
     buf: Vec<u8>,
     checksum_tp: u8,
     compression_tp: u8,
@@ -93,8 +94,9 @@ pub struct BlobTableBuilder {
 }
 
 impl BlobTableBuilder {
-    pub fn new(checksum_tp: u8, compression_tp: u8, compression_lvl: i32) -> Self {
+    pub fn new(fid: u64, checksum_tp: u8, compression_tp: u8, compression_lvl: i32) -> Self {
         Self {
+            fid,
             buf: vec![],
             checksum_tp,
             compression_tp,
@@ -106,7 +108,8 @@ impl BlobTableBuilder {
         }
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, fid: u64) {
+        self.fid = fid;
         self.buf.clear();
         self.total_blob_size = 0;
         self.smallest_key.clear();
@@ -114,7 +117,7 @@ impl BlobTableBuilder {
         self.smallest_key.clear();
     }
 
-    pub fn add(&mut self, key: &[u8], value: Value) -> u32 {
+    pub fn add(&mut self, key: &[u8], value: &Value) -> u32 {
         if self.smallest_key.is_empty() {
             self.smallest_key = key.to_vec();
         }
@@ -125,9 +128,9 @@ impl BlobTableBuilder {
         let begin_off = self.buf.len();
         self.buf
             .resize(self.buf.len() + mem::size_of::<Checksum>(), 0);
-        self.buf.put_u32_le(value.value_len() as ValueLength);
-        self.total_blob_size += value.value_len() as BlobOffset;
-        self.buf.extend_from_slice(value.get_value());
+        self.buf.put_u32_le(value.blob_size() as ValueLength);
+        self.total_blob_size += value.blob_size() as BlobOffset;
+        self.buf.extend_from_slice(value.get_blob());
         let mut checksum = 0u32;
         if self.checksum_tp == CRC32C {
             checksum = crc32c::crc32c(
@@ -184,7 +187,7 @@ impl BlobTableBuilder {
     }
 
     // Smallest and biggest key are used to indicate the key range of the blob file.
-    pub fn finish(&self) -> Bytes {
+    pub fn finish(&mut self) -> Bytes {
         let mut buf = BytesMut::from(&self.buf[..]);
 
         match self.compression_tp {
@@ -211,5 +214,9 @@ impl BlobTableBuilder {
 
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
+    }
+
+    pub fn get_fid(&self) -> u64 {
+        self.fid
     }
 }

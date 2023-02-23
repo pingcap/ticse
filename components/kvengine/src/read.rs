@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use core::panic;
 use std::{
     collections::HashMap,
     fmt::{Debug, Formatter},
@@ -92,7 +93,6 @@ pub struct SnapAccessCore {
     write_sequence: u64,
     data: ShardData,
     get_hint: Mutex<Hint>,
-    compaction: bool,
 }
 
 impl SnapAccessCore {
@@ -101,10 +101,6 @@ impl SnapAccessCore {
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
-        let compaction = shard.ready_to_compact();
-        if compaction {
-            warn!("compaction: {}", compaction);
-        }
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -113,7 +109,6 @@ impl SnapAccessCore {
             managed_ts: 0,
             data,
             get_hint: Mutex::new(Hint::new()),
-            compaction,
         }
     }
 
@@ -204,14 +199,6 @@ impl SnapAccessCore {
         } else {
             u64::MAX
         };
-        let blob_table_map = if !self.compaction {
-            Some(self.data.blob_table_map.clone())
-        } else {
-            None
-        };
-        if self.compaction {
-            warn!("new_iterator: {}", self.compaction);
-        }
         Iterator {
             all_versions,
             reversed,
@@ -223,7 +210,7 @@ impl SnapAccessCore {
             end: self.clone_end_key(),
             bound: None,
             bound_include: false,
-            blob_table_map,
+            blob_table_map: Some(self.data.blob_table_map.clone()),
         }
     }
 
@@ -240,7 +227,6 @@ impl SnapAccessCore {
     }
 
     fn fetch_value_data(&self, v: table::Value) -> Bytes {
-        assert!(!self.compaction);
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
         let blobtable = self.data.blob_table_map.get(&external_link.fid).unwrap();
@@ -276,7 +262,7 @@ impl SnapAccessCore {
             if let Some(tbl) = &l0.get_cf(cf) {
                 let mut v = tbl.get(key, version, key_hash);
                 path.l0 = path.l0.saturating_add(1);
-                if !self.compaction && v.is_valid() {
+                if v.is_valid() {
                     if v.is_external_link() {
                         v.set_value(&self.fetch_value_data(v.clone()));
                     }
@@ -289,7 +275,7 @@ impl SnapAccessCore {
             let mut v = lh.get(key, version, key_hash);
             path.ln += 1;
             if v.is_valid() {
-                if !self.compaction && v.is_external_link() {
+                if v.is_external_link() {
                     v.set_value(&self.fetch_value_data(v.clone()));
                 }
                 return v;
@@ -544,7 +530,7 @@ impl SnapAccessCore {
         for lh in &scf.levels {
             let mut v = lh.get_newer(key, version, key_hash);
             if v.is_valid() {
-                if !self.compaction && v.is_external_link() {
+                if v.is_external_link() {
                     v.set_value(&self.fetch_value_data(v.clone()));
                 }
                 return v;

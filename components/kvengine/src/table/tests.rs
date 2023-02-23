@@ -434,12 +434,17 @@ mod tests {
     }
 
     #[cfg(test)]
-    fn test_store_value_in_blob_table(blob_builder: &mut BlobTableBuilder, v: &mut Value) {
+    fn test_store_value_in_blob_table(
+        blob_builder: &mut BlobTableBuilder,
+        blob_fid: u64,
+        k: &String,
+        v: &mut Value,
+    ) {
         assert!(v.value_len() > size_of::<ExternalLink>() + v.user_meta_len());
         let mut external_link = ExternalLink::new();
-        external_link.fid = blob_builder.get_fid();
+        external_link.fid = blob_fid;
         external_link.len = v.blob_size() as u32;
-        external_link.offset = blob_builder.add(v);
+        external_link.offset = blob_builder.add(k.as_bytes(), v);
         v.set_external_link(&external_link);
     }
 
@@ -453,14 +458,14 @@ mod tests {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let blob_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
-        let mut blob_builder = BlobTableBuilder::new(blob_fid, NO_COMPRESSION, 0);
+        let mut blob_builder = BlobTableBuilder::new(0, 0, NO_COMPRESSION, 0);
         let meta = 0u8;
 
         for (k, v) in kvs {
             let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
             let v = &mut Value::decode(value_buf.as_slice());
 
-            test_store_value_in_blob_table(&mut blob_builder, v);
+            test_store_value_in_blob_table(&mut blob_builder, blob_fid, k, v);
             sst_builder.add(k.as_bytes(), v);
         }
 
@@ -468,7 +473,7 @@ mod tests {
 
         sst_builder.finish(0, &mut buf);
 
-        let bytes = blob_builder.finish(sst_builder.get_smallest(), sst_builder.get_biggest());
+        let bytes = blob_builder.finish();
 
         let sst_file = InMemFile::new(sst_fid, buf.freeze());
         let blob_file = InMemFile::new(blob_fid, bytes);
