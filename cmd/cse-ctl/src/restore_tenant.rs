@@ -34,11 +34,12 @@ use tokio::runtime::Runtime;
 
 use crate::{
     common::{
-        create_pd_client, load_peer_raft_state, load_rf_engine_meta, send_request_to_store,
+        create_pd_client, load_peer_raft_state, load_rf_engine_meta, now, send_request_to_store,
         RawRegion,
     },
     pd_control::{get_keyspace_range, PdControl},
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
+    step, step_error,
 };
 
 const WORKING_PATH_PREFIX: &str = "tenant-restore";
@@ -49,30 +50,23 @@ const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 10;
 type RestoreResult<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
 pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
-    let keyspace = args.keyspace_name.clone();
-    match execute_restore_keyspace_impl(args) {
+    match execute_restore_keyspace_impl(&args) {
         Ok(()) => {
-            println!("Restore tenant {} succeed", keyspace);
+            step!("Restore tenant {} succeed", args.keyspace_name);
         }
         Err(err) => {
-            eprintln!("Restore tenant {} error: {:?}", keyspace, err);
+            step_error!("Restore tenant {} error: {:?}", args.keyspace_name, err);
         }
     }
 }
 
-fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()> {
-    let config: RestoreConfig = match std::fs::read(args.config) {
+fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> RestoreResult<()> {
+    let config: RestoreConfig = match std::fs::read(&args.config) {
         Ok(data) => toml::from_slice(&data).unwrap(),
         Err(err) => {
             return Err(box_err!("failed to read config file {:?}", err));
         }
     };
-    let working_dir = match args.working_path {
-        Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
-        None => TempDir::new(WORKING_PATH_PREFIX),
-    }
-    .unwrap();
-    let working_path = working_dir.into_path();
 
     let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
     let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
@@ -85,15 +79,46 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
 
     let keyspace_id = {
         let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?;
+        assert_eq!(args.keyspace_name, keyspace.name);
         keyspace.id
     };
+
+    restore_keyspace(
+        keyspace_id,
+        &args.name,
+        args.working_path.as_deref(),
+        &config,
+        pd_client,
+        &runtime,
+    )
+}
+
+pub fn restore_keyspace(
+    keyspace_id: u32,
+    backup_name: &str,
+    working_path: Option<&str>,
+    config: &RestoreConfig,
+    pd_client: Arc<dyn PdClient>,
+    runtime: &Runtime,
+) -> RestoreResult<()> {
+    let working_dir = match working_path {
+        Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
+        None => TempDir::new(WORKING_PATH_PREFIX),
+    }
+    .unwrap();
+    let working_path = working_dir.into_path();
+
     let (keyspace_start, keyspace_end) = get_keyspace_range(keyspace_id);
-    println!(
+    step!(
         "Start restore tenant {} from backup <{}>, tenant id:{} range:[{:?},{:?})",
-        args.keyspace_name, args.name, keyspace_id, keyspace_start, keyspace_end
+        keyspace_id,
+        backup_name,
+        keyspace_id,
+        keyspace_start,
+        keyspace_end
     );
 
-    let (cluster_backup, s3fs) = get_cluster_backup_meta(&config, args.name);
+    let (cluster_backup, s3fs) = get_cluster_backup_meta(config, backup_name.to_owned());
     let dfs = Arc::new(s3fs);
     let mut cluster = BackupCluster::new(
         &cluster_backup,
@@ -102,21 +127,21 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
         dfs,
         keyspace_id,
     )?;
-    println!("Restore {} shards from backup", cluster.shards_count());
+    step!("Restore {} shards from backup", cluster.shards_count());
 
     // trigger initial flush & flush mem-table to S3
     // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
     let flush_cnt = cluster.flush_shards()?;
-    println!("Flush mem-table for {} shards", flush_cnt);
+    step!("Flush {} shards", flush_cnt);
 
     // trim over bound shards
     let trimmed_shards_cnt = cluster.trim_over_bound_shards()?;
-    println!("Trim {} over bound shards", trimmed_shards_cnt);
+    step!("Trim {} over bound shards", trimmed_shards_cnt);
 
     // gather sstables
     let sstables = cluster.gather_sstables();
     let sstables_cnt = sstables.len();
-    println!("Gather {} SSTables", sstables_cnt);
+    step!("Gather {} SSTables", sstables_cnt);
 
     // distribute tables to target regions
     let target_regions = runtime.block_on(get_target_regions(
@@ -125,7 +150,7 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
         &keyspace_end,
     ))?;
     let target_shards = distribute_sstables_to_target_regions(sstables, target_regions);
-    println!(
+    step!(
         "Distribute {} SSTables to {} target regions",
         sstables_cnt,
         target_shards.len(),
@@ -135,8 +160,8 @@ fn execute_restore_keyspace_impl(args: RestoreKeyspaceArgs) -> RestoreResult<()>
     // TODO: retry on EpochNotMatch from `get_target_regions`.
     let snapshots = cluster.generate_snapshots(target_shards);
     let snapshots_count = snapshots.len();
-    restore_snapshots(&runtime, pd_client, snapshots)?;
-    println!("Restore {snapshots_count} regions");
+    restore_snapshots(runtime, pd_client, snapshots)?;
+    step!("Restore {snapshots_count} regions");
 
     // truncate ts
 
@@ -159,6 +184,7 @@ struct BackupShard {
 impl fmt::Debug for BackupShard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BackupShard")
+            .field("tag", &format!("{}", self.tag()))
             .field("region_id", &self.region_id)
             .field("store_id", &self.store_id)
             .field("peer_id", &self.peer_id)
@@ -184,6 +210,10 @@ impl PartialEq for BackupShard {
 }
 
 impl BackupShard {
+    pub fn tag(&self) -> ShardTag {
+        ShardTag::new(self.store_id, IDVer::new(self.region_id, self.ver()))
+    }
+
     pub fn ver(&self) -> u64 {
         self.meta.ver
     }
@@ -249,6 +279,12 @@ struct BackupCluster {
     shards_need_flush: HashMap<u64, Vec<u64>>,
 
     meta_applier: Option<Arc<MetaApplier>>,
+}
+
+impl Drop for BackupCluster {
+    fn drop(&mut self) {
+        self.stop_engines();
+    }
 }
 
 impl BackupCluster {
@@ -371,6 +407,16 @@ impl BackupCluster {
             self.kv_engine = Some(kv_engine);
         }
         Ok(())
+    }
+
+    fn stop_engines(&mut self) {
+        let raft_engines = mem::take(&mut self.raft_engines);
+        for rf in raft_engines.into_values() {
+            rf.stop_worker();
+            drop(rf);
+        }
+        let kv_engine = self.kv_engine.take().unwrap();
+        drop(kv_engine);
     }
 
     fn generate_store_config(&self, store_id: u64) -> TiKvConfig {

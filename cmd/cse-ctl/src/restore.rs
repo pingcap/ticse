@@ -79,7 +79,7 @@ struct RestorePDArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct RestoreKeyspaceArgs {
+pub struct RestoreKeyspaceArgs {
     /// The path of the config file.
     #[clap(long)]
     pub config: PathBuf,
@@ -151,7 +151,7 @@ pub(crate) fn get_cluster_backup_meta(
         .unwrap();
     let mut cluster_backup = ClusterBackupMeta::new();
     cluster_backup.merge_from_bytes(&data).unwrap();
-    println!(
+    info!(
         "Restore cluster_id {}, alloc_id {}, backup_ts {}, safe_ts {}, store cnt {}",
         cluster_backup.cluster_id,
         cluster_backup.alloc_id,
