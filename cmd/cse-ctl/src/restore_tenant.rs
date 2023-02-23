@@ -264,7 +264,7 @@ struct BackupCluster {
 
     // store_id -> rf_engine.
     raft_engines: HashMap<u64, RfEngine>,
-    // store_id -> kv_engine
+    // must be `Some` after `new()`.
     kv_engine: Option<kvengine::Engine>,
 
     // region_id -> shard.
@@ -542,11 +542,7 @@ impl BackupCluster {
 
         let mut sorted_shards: Vec<u64> = leader_shards
             .values()
-            .sorted_by(|a, b| {
-                a.start()
-                    .cmp(b.start())
-                    .then_with(|| b.raft_commit_index.cmp(&a.raft_commit_index))
-            })
+            .sorted_by(|a, b| a.start().cmp(b.start()))
             .map(|x| x.region_id)
             .collect();
 
@@ -671,14 +667,6 @@ impl BackupCluster {
         // Take back from meta_applier.
         let mut shards = self.meta_applier.as_ref().unwrap().take_shards().unwrap();
         self.shards = mem::take(&mut shards);
-
-        // TODO: remove after integration tests are added.
-        for &shard_id in self.shards_need_flush.values().flatten() {
-            debug!(
-                "after flush_shards: {:?}",
-                self.get_shard(shard_id).unwrap()
-            );
-        }
 
         Ok(flush_cnt)
     }
