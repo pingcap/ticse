@@ -140,7 +140,8 @@ impl Engine {
         Ok(en)
     }
 
-    fn load_shards(
+    // This method is also used by cse-ctl for cluster restore.
+    pub fn load_shards(
         &self,
         metas: HashMap<u64, ShardMeta>,
         recoverer: impl RecoverHandler + 'static,
@@ -220,7 +221,8 @@ impl EngineCore {
         self.engine_id.load(Ordering::Acquire)
     }
 
-    fn read_meta(&self, meta_iter: impl MetaIterator) -> Result<HashMap<u64, ShardMeta>> {
+    // This method is also used by cse-ctl for cluster restore.
+    pub fn read_meta(&self, meta_iter: impl MetaIterator) -> Result<HashMap<u64, ShardMeta>> {
         let mut metas = HashMap::new();
         let engine_id = meta_iter.engine_id();
         meta_iter.iterate(|cs| {
