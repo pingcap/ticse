@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn test_basic() {
-        let mut builder = super::BlobTableBuilder::new(0, 0, 0);
+        let mut builder = super::BlobTableBuilder::new(0, 0);
         let mut offsets = Vec::new();
         for i in 0..100 {
             let key_str = format!("key_{}", i);
