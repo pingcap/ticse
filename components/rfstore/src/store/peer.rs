@@ -48,6 +48,7 @@ use raftstore::{
         QueryStats, TxnExt,
     },
 };
+use rfengine::KV_ENGINE_META_KEY;
 use tikv_util::{
     box_err, debug, error, info,
     time::{duration_to_sec, monotonic_raw_now, InstantExt},
@@ -1653,6 +1654,9 @@ impl Peer {
         if rejected {
             return;
         }
+        if cs.has_restore_shard() {
+            Self::preprocess_restore_shard(entry, &mut cs);
+        }
         shard_meta.apply_change_set(&cs);
         info!(
             "shard meta apply change set {:?}", &cs;
@@ -1664,7 +1668,7 @@ impl Peer {
             KV_ENGINE_META_KEY,
             &shard_meta.marshal(),
         );
-        if cs.has_initial_flush() || cs.has_snapshot() {
+        if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
             if let Some(parent_id) = opt_parent_id {
                 if ctx
                     .global
@@ -1681,6 +1685,16 @@ impl Peer {
             }
         }
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet(cs));
+    }
+
+    fn preprocess_restore_shard(entry: &Entry, cs: &mut kvenginepb::ChangeSet) {
+        assert!(cs.has_restore_shard());
+
+        // NOTE: `cse-ctl` do NOT set TERM_KEY in changeset. Set it here.
+        let snap = cs.mut_restore_shard();
+        let props = snap.mut_properties();
+        props.mut_keys().push(TERM_KEY.to_string());
+        props.mut_values().push(entry.term.to_le_bytes().to_vec());
     }
 
     pub(crate) fn preprocess_pending_splits(
@@ -1830,6 +1844,9 @@ impl Peer {
         req: &RaftCmdRequest,
     ) {
         let commit = req.get_admin_request().get_rollback_merge().get_commit();
+        if self.pending_merge_state.is_none() {
+            panic!("{} pending merge state is none", self.tag());
+        }
         let pending_commit = self.pending_merge_state.as_ref().unwrap().get_commit();
         if commit != 0 && pending_commit != commit {
             panic!(
@@ -3012,6 +3029,9 @@ impl Peer {
         ctx: &mut RaftContext,
         req: &RaftCmdRequest,
     ) -> Result<Either<u64, u64>> {
+        if self.pending_merge_state.is_some() {
+            return Err(Error::ProposalInMergingMode(self.region_id));
+        }
         if self.raft_group.raft.pending_conf_index > self.get_store().applied_index() {
             info!(
                 "there is a pending conf change, try later";
