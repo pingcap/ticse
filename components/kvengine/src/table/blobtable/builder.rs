@@ -219,7 +219,11 @@ impl BlobTableBuilder {
         self.fid
     }
 
-    pub fn total_blob_size(&self) -> u32 {
-        self.total_blob_size
+    pub fn total_blob_size(&self) -> u64 {
+        self.total_blob_size as u64
+    }
+
+    pub fn smallest_biggest(&self) -> (&[u8], &[u8]) {
+        (&self.smallest_key, &self.last_key)
     }
 }

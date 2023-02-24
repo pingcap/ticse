@@ -117,6 +117,12 @@ impl ShardMeta {
 
     fn delete_file(&mut self, id: u64, level: u32) {
         if self.has_file_at_level(id, level) {
+            info!(
+                "{} blob ShardMeta.delete_file: {}(L{})",
+                self.tag(),
+                id,
+                level,
+            );
             self.files.remove(&id);
         } else {
             warn!(
@@ -175,6 +181,10 @@ impl ShardMeta {
         }
         if cs.has_ingest_files() {
             self.apply_ingest_files(cs.get_ingest_files());
+            return;
+        }
+        if cs.has_major_compaction() {
+            self.apply_major_compaction(cs.get_major_compaction());
             return;
         }
         if !cs.get_property_key().is_empty() {
@@ -384,6 +394,34 @@ impl ShardMeta {
                 tbl.get_smallest(),
                 tbl.get_biggest(),
             )
+        }
+    }
+
+    fn apply_major_compaction(&mut self, comp: &pb::MajorCompaction) {
+        for delete in comp.get_sstable_change().get_table_deletes() {
+            self.delete_file(delete.get_id(), delete.get_level());
+        }
+        for create in comp.get_sstable_change().get_table_creates() {
+            self.add_file(
+                create.id,
+                create.cf,
+                create.level,
+                create.get_smallest(),
+                create.get_biggest(),
+            );
+        }
+        for delete in comp.get_old_blob_tables() {
+            self.delete_file(*delete, BIT_BLOB);
+        }
+        for create in comp.get_new_blob_tables() {
+            warn!("apply_flush: blob {:?}", create);
+            self.add_file(
+                create.get_id(),
+                -1,
+                BIT_BLOB,
+                create.get_smallest(),
+                create.get_biggest(),
+            );
         }
     }
 

@@ -229,10 +229,25 @@ impl SnapAccessCore {
     fn fetch_value_data(&self, v: table::Value) -> Bytes {
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
-        let blobtable = self.data.blob_table_map.get(&external_link.fid).unwrap();
-        blobtable
-            .get(external_link.offset, external_link.len)
-            .unwrap()
+
+        let blobtable = match self.data.blob_table_map.get(&external_link.fid) {
+            Some(blobtable) => blobtable,
+            None => {
+                panic!(
+                    "blob table not found, fid: {}, shard id {}",
+                    external_link.fid, self.tag.id_ver.id
+                );
+            }
+        };
+        return match blobtable.get(external_link.offset, external_link.len) {
+            Ok(data) => data,
+            Err(err) => {
+                panic!(
+                    "blob table get failed, fid: {}, shard id {}",
+                    external_link.fid, self.tag.id_ver.id
+                );
+            }
+        };
     }
 
     fn get_value(

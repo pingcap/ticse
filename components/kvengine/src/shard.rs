@@ -164,6 +164,11 @@ impl Shard {
     pub(crate) fn refresh_states(&self) {
         self.refresh_estimated_size_and_entries();
         self.refresh_compaction_priority();
+        info!(
+            "refresh shard {} states, compaction_priority {:?}",
+            self.tag(),
+            self.get_compaction_priority(),
+        );
     }
 
     fn refresh_estimated_size_and_entries(&self) {
@@ -413,23 +418,63 @@ impl Shard {
     }
 
     fn refresh_compaction_priority(&self) {
-        let mut max_pri = CompactionPriority::default();
-        max_pri.shard_id = self.id;
-        max_pri.shard_ver = self.ver;
-        max_pri.cf = -1;
+        let blob_table_utilization = {
+            let data = self.get_data();
+            let mut in_use_blob_size = 0;
+            let mut total_blob_size = 0;
+            for l0 in &data.l0_tbls {
+                info!("blob util l0 {:?}", l0.total_blob_size());
+                in_use_blob_size += l0.total_blob_size();
+            }
+            for cf in &data.cfs {
+                for lh in &cf.levels {
+                    for sst in &(*lh.tables) {
+                        info!("blob util ln {}, {:?}", lh.level, sst.total_blob_size());
+                        in_use_blob_size += sst.total_blob_size();
+                    }
+                }
+            }
+            for blob_table in &data.blob_tbls {
+                info!(
+                    "blob util blob {}, size {:?}",
+                    blob_table.id(),
+                    blob_table.total_blob_size()
+                );
+                total_blob_size += blob_table.total_blob_size();
+            }
+            if total_blob_size == 0 {
+                if in_use_blob_size != 0 {
+                    info!(
+                        "in_use_blob_size is not 0 but total_blob_size is 0, shard {:?}",
+                        self.id
+                    );
+                    panic!("in_use_blob_size is not 0 but total_blob_size is 0");
+                }
+                0.0
+            } else {
+                in_use_blob_size as f64 / total_blob_size as f64
+            }
+        };
+        if blob_table_utilization < self.opt.blob_table_gc_ratio {
+            let mut lock = self.compaction_priority.write().unwrap();
+            *lock = Some(CompactionPriority::Major);
+            return;
+        }
+        let mut score = 0.0;
+        let mut cf_with_highest_score = -1;
+        let mut level_with_highest_score = 0;
         let data = self.get_data();
         if data.l0_tbls.len() > 2 {
             let size_score = data.get_l0_total_size() as f64 / self.opt.base_size as f64;
             let num_tbl_score = data.l0_tbls.len() as f64 / 4.0;
-            max_pri.score = size_score * 0.6 + num_tbl_score * 0.4;
+            score = size_score * 0.6 + num_tbl_score * 0.4;
         }
-        // FIXME: Does this apply to blob tables too?
         for l0 in &data.l0_tbls {
             if !data.cover_full_table(l0.smallest(), l0.biggest()) {
                 // set highest priority for newly split L0.
-                max_pri.score += 2.0;
+                score += 2.0;
                 let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(max_pri);
+                *lock = Some(CompactionPriority::L0 { score });
                 return;
             }
         }
@@ -437,17 +482,31 @@ impl Shard {
             let scf = data.get_cf(cf);
             for lh in &scf.levels[..scf.levels.len() - 1] {
                 let level_total_size = data.get_level_total_size(lh);
-                let score = level_total_size as f64
+                let lvl_score = level_total_size as f64
                     / ((self.opt.base_size as f64) * 10f64.powf((lh.level - 1) as f64));
-                if max_pri.score < score {
-                    max_pri.score = score;
-                    max_pri.level = lh.level;
-                    max_pri.cf = cf as isize;
+                if score < lvl_score {
+                    score = lvl_score;
+                    level_with_highest_score = lh.level;
+                    cf_with_highest_score = cf as isize;
                 }
             }
         }
+        let priority = if score > 1.0 {
+            let max_pri = if level_with_highest_score <= 0 {
+                CompactionPriority::L0 { score }
+            } else {
+                CompactionPriority::L1Plus {
+                    cf: cf_with_highest_score,
+                    level: level_with_highest_score,
+                    score,
+                }
+            };
+            Some(max_pri)
+        } else {
+            None
+        };
         let mut lock = self.compaction_priority.write().unwrap();
-        *lock = (max_pri.score > 1.0).then_some(max_pri);
+        *lock = priority;
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {

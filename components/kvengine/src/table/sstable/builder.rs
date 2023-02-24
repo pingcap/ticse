@@ -160,6 +160,9 @@ impl Builder {
         if self.block_builder.same_last_key(key) {
             self.block_builder
                 .set_last_entry_old_ver_if_zero(val.version);
+            if val.is_external_link() {
+                self.in_use_total_blob_size += val.blob_size() as u64;
+            }
             self.old_builder.add_entry(key, (*val).clone());
             self.old_entries += 1;
         } else {
@@ -174,11 +177,9 @@ impl Builder {
             }
 
             if val.is_external_link() {
-                self.kv_size += (key.len() + val.link_len()) as u64;
-                self.in_use_total_blob_size += val.get_external_link().len as u64;
-            } else {
-                self.kv_size += (key.len() + val.value_len()) as u64;
+                self.in_use_total_blob_size += val.blob_size() as u64;
             }
+            self.kv_size += (key.len() + val.value_len()) as u64;
 
             self.block_builder.add_entry(key, (*val).clone());
             self.key_hashes.push(farmhash::fingerprint64(key));
@@ -317,6 +318,10 @@ impl Builder {
 
     pub fn get_compression_level(&self) -> i32 {
         self.block_builder.compression_lvl
+    }
+
+    pub fn total_blob_size(&self) -> u64 {
+        self.in_use_total_blob_size
     }
 }
 

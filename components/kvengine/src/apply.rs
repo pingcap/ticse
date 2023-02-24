@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::{Debug, Formatter},
     ops::Deref,
     sync::Arc,
@@ -141,6 +141,7 @@ impl EngineCore {
             || cs.has_destroy_range()
             || cs.has_truncate_ts()
             || cs.has_trim_over_bound()
+            || cs.has_major_compaction()
         {
             if cs.has_compaction() {
                 self.apply_compaction(&shard, &cs);
@@ -150,6 +151,8 @@ impl EngineCore {
                 self.apply_truncate_ts(&shard, &cs);
             } else if cs.has_trim_over_bound() {
                 self.apply_trim_over_bound(&shard, &cs);
+            } else if cs.has_major_compaction() {
+                self.apply_major_compaction(&shard, &cs);
             }
             store_bool(&shard.compacting, false);
             self.compact_tx
@@ -169,8 +172,20 @@ impl EngineCore {
         if flush.has_l0_create() {
             let l0_id = flush.get_l0_create().get_id();
             let l0_tbl = cs.l0_tables.get(&l0_id).unwrap().clone();
-            let blob_id = flush.get_blob_create().get_id();
-            let blob_tbl = cs.blob_tables.get(&blob_id);
+            let mut new_blob_tbls = shard.get_data().blob_tbls.clone();
+            if flush.has_blob_create() {
+                let blob_id = flush.get_blob_create().get_id();
+                let blob_tbl = cs.blob_tables.get(&blob_id);
+                if blob_tbl.is_none() {
+                    panic!(
+                        "{} flush L0 table {} with blob table {} not found",
+                        shard.tag(),
+                        l0_id,
+                        blob_id
+                    );
+                }
+                new_blob_tbls.push(blob_tbl.unwrap().clone());
+            }
             let old_data = shard.get_data();
             let mut new_mem_tbls = old_data.mem_tbls.clone();
             let last = new_mem_tbls.pop().unwrap();
@@ -185,13 +200,6 @@ impl EngineCore {
                     shard.get_meta_sequence(),
                     cs.sequence,
                 );
-            }
-
-            let mut new_blob_tbls: Vec<BlobTable> =
-                Vec::with_capacity(old_data.blob_tbls.len() + 1);
-            if let Some(blob_tbl) = blob_tbl {
-                new_blob_tbls.push((*blob_tbl).clone());
-                new_blob_tbls.extend_from_slice(old_data.blob_tbls.as_slice());
             }
 
             let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + 1);
@@ -313,6 +321,88 @@ impl EngineCore {
         );
         shard.set_data(new_data);
         self.remove_dfs_files(shard, del_files);
+    }
+
+    fn apply_major_compaction(&self, shard: &Shard, cs: &ChangeSet) {
+        let comp = cs.get_major_compaction();
+        let mut to_be_deleted = HashSet::new();
+        let data = shard.get_data();
+
+        for del in comp.get_sstable_change().get_table_deletes() {
+            to_be_deleted.insert(del.get_id());
+        }
+        for del in comp.get_old_blob_tables() {
+            to_be_deleted.insert(*del);
+        }
+        let mut del_file_is_subrange = HashMap::new();
+        let mut new_blobs = data.blob_tbls.clone();
+        let mut new_l0s = data.l0_tbls.clone();
+        let mut new_cfs = data.cfs.clone();
+        new_l0s.retain(|x| {
+            let del = to_be_deleted.contains(&x.id());
+            if del {
+                del_file_is_subrange
+                    .insert(x.id(), shard.cover_full_table(x.smallest(), x.biggest()));
+            }
+            !del
+        });
+        new_blobs.retain(|x| {
+            let del = to_be_deleted.contains(&x.id());
+            if del {
+                del_file_is_subrange.insert(
+                    x.id(),
+                    shard.cover_full_table(x.smallest_key(), x.biggest_key()),
+                );
+            }
+            !del
+        });
+
+        for new_blob_table in comp.get_new_blob_tables() {
+            new_blobs.push(
+                cs.blob_tables
+                    .get(&new_blob_table.get_id())
+                    .unwrap()
+                    .clone(),
+            );
+        }
+        for cf in 0..NUM_CFS {
+            for level in 1..=CF_LEVELS[cf] {
+                let mut tables = new_cfs[cf].get_level(level).tables.as_ref().clone();
+                tables.retain(|x| {
+                    let del = to_be_deleted.contains(&x.id());
+                    if del {
+                        del_file_is_subrange
+                            .insert(x.id(), shard.cover_full_table(x.smallest(), x.biggest()));
+                    }
+                    !del
+                });
+                if level == CF_LEVELS[cf] {
+                    for new_sstable in comp.get_sstable_change().get_table_creates() {
+                        if new_sstable.get_cf() as usize == cf {
+                            assert_eq!(new_sstable.get_level() as usize, CF_LEVELS[cf]);
+                            tables.push(cs.ln_tables.get(&new_sstable.get_id()).unwrap().clone());
+                        }
+                    }
+                }
+                tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
+                let lh = LevelHandler::new(level, tables);
+                new_cfs[cf].set_level(lh);
+            }
+        }
+
+        let new_data = ShardData::new(
+            shard.start.clone(),
+            shard.end.clone(),
+            data.del_prefixes.clone(),
+            data.truncate_ts,
+            data.trim_over_bound,
+            data.mem_tbls.clone(),
+            new_l0s,
+            new_blobs,
+            new_cfs,
+        );
+        shard.set_data(new_data);
+        self.remove_dfs_files(shard, del_file_is_subrange);
     }
 
     fn get_sstables_from_table_change(

@@ -84,6 +84,10 @@ impl BlobTable {
     pub fn size(&self) -> u64 {
         self.file.size()
     }
+
+    pub fn total_blob_size(&self) -> u64 {
+        self.footer.total_blob_size as u64
+    }
 }
 
 fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {

@@ -283,6 +283,7 @@ impl Engine {
         let (blob_data, blob_smallest_key, blob_biggest_key, blob_builder) =
             if blob_builder.is_some() {
                 let mut blob_builder = blob_builder.unwrap();
+                assert_eq!(blob_builder.total_blob_size(), l0_builder.total_blob_size());
                 (
                     Some(blob_builder.finish()),
                     Some(smallest_key.to_vec()),

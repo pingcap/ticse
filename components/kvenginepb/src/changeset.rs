@@ -1480,7 +1480,7 @@ impl ::protobuf::reflect::ProtobufValue for Compaction {
 pub struct MajorCompaction {
     // message fields
     pub sstable_change: ::protobuf::SingularPtrField<TableChange>,
-    pub new_blob_tables: ::std::vec::Vec<u64>,
+    pub new_blob_tables: ::protobuf::RepeatedField<BlobCreate>,
     pub old_blob_tables: ::std::vec::Vec<u64>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -1531,10 +1531,10 @@ impl MajorCompaction {
         self.sstable_change.take().unwrap_or_else(|| TableChange::new())
     }
 
-    // repeated uint64 newBlobTables = 2;
+    // repeated .enginepb.BlobCreate newBlobTables = 2;
 
 
-    pub fn get_new_blob_tables(&self) -> &[u64] {
+    pub fn get_new_blob_tables(&self) -> &[BlobCreate] {
         &self.new_blob_tables
     }
     pub fn clear_new_blob_tables(&mut self) {
@@ -1542,18 +1542,18 @@ impl MajorCompaction {
     }
 
     // Param is passed by value, moved
-    pub fn set_new_blob_tables(&mut self, v: ::std::vec::Vec<u64>) {
+    pub fn set_new_blob_tables(&mut self, v: ::protobuf::RepeatedField<BlobCreate>) {
         self.new_blob_tables = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_new_blob_tables(&mut self) -> &mut ::std::vec::Vec<u64> {
+    pub fn mut_new_blob_tables(&mut self) -> &mut ::protobuf::RepeatedField<BlobCreate> {
         &mut self.new_blob_tables
     }
 
     // Take field
-    pub fn take_new_blob_tables(&mut self) -> ::std::vec::Vec<u64> {
-        ::std::mem::replace(&mut self.new_blob_tables, ::std::vec::Vec::new())
+    pub fn take_new_blob_tables(&mut self) -> ::protobuf::RepeatedField<BlobCreate> {
+        ::std::mem::replace(&mut self.new_blob_tables, ::protobuf::RepeatedField::new())
     }
 
     // repeated uint64 oldBlobTables = 3;
@@ -1589,6 +1589,11 @@ impl ::protobuf::Message for MajorCompaction {
                 return false;
             }
         };
+        for v in &self.new_blob_tables {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
         true
     }
 
@@ -1600,7 +1605,7 @@ impl ::protobuf::Message for MajorCompaction {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.sstable_change)?;
                 },
                 2 => {
-                    ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.new_blob_tables)?;
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.new_blob_tables)?;
                 },
                 3 => {
                     ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.old_blob_tables)?;
@@ -1622,7 +1627,8 @@ impl ::protobuf::Message for MajorCompaction {
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
         for value in &self.new_blob_tables {
-            my_size += ::protobuf::rt::value_size(2, *value, ::protobuf::wire_format::WireTypeVarint);
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
         for value in &self.old_blob_tables {
             my_size += ::protobuf::rt::value_size(3, *value, ::protobuf::wire_format::WireTypeVarint);
@@ -1639,7 +1645,9 @@ impl ::protobuf::Message for MajorCompaction {
             v.write_to_with_cached_sizes(os)?;
         }
         for v in &self.new_blob_tables {
-            os.write_uint64(2, *v)?;
+            os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
         };
         for v in &self.old_blob_tables {
             os.write_uint64(3, *v)?;
@@ -1691,7 +1699,7 @@ impl ::protobuf::Message for MajorCompaction {
                     |m: &MajorCompaction| { &m.sstable_change },
                     |m: &mut MajorCompaction| { &mut m.sstable_change },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<BlobCreate>>(
                     "newBlobTables",
                     |m: &MajorCompaction| { &m.new_blob_tables },
                     |m: &mut MajorCompaction| { &mut m.new_blob_tables },
@@ -4861,41 +4869,42 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x01\x20\x01(\x05B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12-\n\x0c\
     tableCreates\x18\x03\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x14\n\
     \ntopDeletes\x18\x04\x20\x03(\x04B\0\x12\x17\n\rbottomDeletes\x18\x05\
-    \x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x06\x20\x01(\x08B\0:\0\"u\n\
-    \x0fMajorCompaction\x12.\n\rsstableChange\x18\x01\x20\x01(\x0b2\x15.engi\
-    nepb.TableChangeB\0\x12\x17\n\rnewBlobTables\x18\x02\x20\x03(\x04B\0\x12\
-    \x17\n\roldBlobTables\x18\x03\x20\x03(\x04B\0:\0\"\x9c\x01\n\x05Flush\
-    \x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.enginepb.L0CreateB\0\x12*\
-    \n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\x11\
-    \n\x07version\x18\x03\x20\x01(\x04B\0\x12*\n\nBlobCreate\x18\x04\x20\x01\
-    (\x0b2\x14.enginepb.BlobCreateB\0:\0\"\x8d\x02\n\x08Snapshot\x12\x0f\n\
-    \x05start\x18\x01\x20\x01(\x0cB\0\x12\r\n\x03end\x18\x02\x20\x01(\x0cB\0\
-    \x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\
-    '\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0c\
-    tableCreates\x18\x06\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x15\n\
-    \x0bbaseVersion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_sequence\x18\x08\
-    \x20\x01(\x04B\0\x12+\n\x0bBlobCreates\x18\t\x20\x03(\x0b2\x14.enginepb.\
-    BlobCreateB\0:\0\"A\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\
-    \0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\
-    \x18\x03\x20\x01(\x0cB\0:\0\"C\n\nBlobCreate\x12\x0c\n\x02ID\x18\x01\x20\
-    \x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07\
-    biggest\x18\x03\x20\x01(\x0cB\0:\0\"c\n\x0bTableCreate\x12\x0c\n\x02ID\
-    \x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\
-    \x0c\n\x02CF\x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\x20\
-    \x01(\x0cB\0\x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0:\0\"<\n\x0bTab\
-    leDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\
-    \x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"D\n\x05Sp\
-    lit\x12)\n\tnewShards\x18\x01\x20\x03(\x0b2\x14.enginepb.PropertiesB\0\
-    \x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\0\"\xc0\x01\n\x0bIngestFiles\
-    \x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\
-    \x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12*\
-    \n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12+\n\
-    \x0bBlobCreates\x18\x04\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0:\0\"C\n\
-    \nProperties\x12\x11\n\x07shardID\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04k\
-    eys\x18\x02\x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\
-    \"m\n\x0bTableChange\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\x15.en\
-    ginepb.TableDeleteB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.e\
-    nginepb.TableCreateB\0:\0B\0b\x06proto3\
+    \x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x06\x20\x01(\x08B\0:\0\"\x8b\
+    \x01\n\x0fMajorCompaction\x12.\n\rsstableChange\x18\x01\x20\x01(\x0b2\
+    \x15.enginepb.TableChangeB\0\x12-\n\rnewBlobTables\x18\x02\x20\x03(\x0b2\
+    \x14.enginepb.BlobCreateB\0\x12\x17\n\roldBlobTables\x18\x03\x20\x03(\
+    \x04B\0:\0\"\x9c\x01\n\x05Flush\x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\
+    \x12.enginepb.L0CreateB\0\x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.e\
+    nginepb.PropertiesB\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12*\
+    \n\nBlobCreate\x18\x04\x20\x01(\x0b2\x14.enginepb.BlobCreateB\0:\0\"\x8d\
+    \x02\n\x08Snapshot\x12\x0f\n\x05start\x18\x01\x20\x01(\x0cB\0\x12\r\n\
+    \x03end\x18\x02\x20\x01(\x0cB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\
+    \x14.enginepb.PropertiesB\0\x12'\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.\
+    enginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\x06\x20\x03(\x0b2\x15.en\
+    ginepb.TableCreateB\0\x12\x15\n\x0bbaseVersion\x18\x07\x20\x01(\x04B\0\
+    \x12\x17\n\rdata_sequence\x18\x08\x20\x01(\x04B\0\x12+\n\x0bBlobCreates\
+    \x18\t\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0:\0\"A\n\x08L0Create\x12\
+    \x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\
+    \x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"C\n\nBlobC\
+    reate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\
+    \x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"c\
+    \n\x0bTableCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05l\
+    evel\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0\x12\
+    \x12\n\x08smallest\x18\x04\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x05\
+    \x20\x01(\x0cB\0:\0\"<\n\x0bTableDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\
+    \x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\
+    \x20\x01(\x05B\0:\0\"D\n\x05Split\x12)\n\tnewShards\x18\x01\x20\x03(\x0b\
+    2\x14.enginepb.PropertiesB\0\x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\
+    \0\"\xc0\x01\n\x0bIngestFiles\x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\
+    \x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\
+    \x15.enginepb.TableCreateB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\
+    \x14.enginepb.PropertiesB\0\x12+\n\x0bBlobCreates\x18\x04\x20\x03(\x0b2\
+    \x14.enginepb.BlobCreateB\0:\0\"C\n\nProperties\x12\x11\n\x07shardID\x18\
+    \x01\x20\x01(\x04B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\tB\0\x12\x10\n\
+    \x06values\x18\x03\x20\x03(\x0cB\0:\0\"m\n\x0bTableChange\x12-\n\x0ctabl\
+    eDeletes\x18\x01\x20\x03(\x0b2\x15.enginepb.TableDeleteB\0\x12-\n\x0ctab\
+    leCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0:\0B\0b\x06pr\
+    oto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

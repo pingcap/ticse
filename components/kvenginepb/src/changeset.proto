@@ -50,7 +50,7 @@ message Compaction {
 
 message MajorCompaction {
   TableChange sstableChange = 1;
-  repeated uint64 newBlobTables = 2;
+  repeated BlobCreate newBlobTables = 2;
   repeated uint64 oldBlobTables = 3;
 }
 

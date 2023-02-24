@@ -148,7 +148,7 @@ pub struct ShardStats {
     pub partial_blobs: usize,
     pub partial_tbls: usize,
     pub compaction_cf: isize,
-    pub compaction_level: usize,
+    pub compaction_level: isize,
     pub compaction_score: f64,
     pub has_over_bound_data: bool,
     pub delete_prefixes: String,
@@ -299,9 +299,9 @@ impl super::Shard {
             cfs.push(cf_stat);
         }
         let priority = self.compaction_priority.read().unwrap().clone();
-        let compaction_cf = priority.as_ref().map_or(0, |x| x.cf);
-        let compaction_level = priority.as_ref().map_or(0, |x| x.level);
-        let compaction_score = priority.as_ref().map_or(0f64, |x| x.score);
+        let compaction_cf = priority.as_ref().map_or(0, |x| x.cf());
+        let compaction_level = priority.as_ref().map_or(0, |x| x.level());
+        let compaction_score = priority.as_ref().map_or(0f64, |x| x.score());
         ShardStats {
             id: self.id,
             ver: self.ver,
