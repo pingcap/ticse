@@ -16,16 +16,22 @@ const BASIC_DATA_COUNT: usize = 10;
 const RANDOM_VALUE_LEN: usize = 128;
 const NODES_COUNT: usize = 3;
 const KEYSPACE_COUNT: usize = 3;
+const DEFAULT_LOOP_COUNT: usize = 3;
 
 #[test]
 fn test_inplace_restore_tenant() {
     test_util::init_log_for_test();
 
+    let loop_count = std::env::var("LOOP")
+        .unwrap_or_default()
+        .parse::<usize>()
+        .unwrap_or(DEFAULT_LOOP_COUNT);
+
     let cases = vec![
         // keyspace_id, data_count, shuffle_regions, loop_count
         (1, 1, None, 1),
         (1, 100, None, 3),
-        (1, 200, Some(10), 3), // TODO: Run more loops in random test.
+        (1, 200, Some(10), loop_count),
         (2, 1, None, 1),
     ];
 
