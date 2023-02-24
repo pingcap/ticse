@@ -1632,7 +1632,8 @@ impl Peer {
         let region_id = self.region_id;
         let tag = self.tag();
         let opt_parent_id = self.mut_store().parent_id();
-        let shard_meta = self.mut_store().mut_engine_meta();
+        let peer_storage = self.mut_store();
+        let shard_meta = peer_storage.mut_engine_meta();
         let mut rejected = false;
         if shard_meta.ver != cs.get_shard_ver() {
             rejected = true;
@@ -1656,7 +1657,13 @@ impl Peer {
         }
         if cs.has_restore_shard() {
             Self::preprocess_restore_shard(entry, &mut cs);
+            peer_storage.truncate_raft_log(&mut ctx.raft_wb, entry.index, entry.term);
+            info!(
+                "{} truncate raft log for restore_shard, term {} index {}",
+                tag, entry.term, entry.index
+            );
         }
+        let shard_meta = peer_storage.mut_engine_meta();
         shard_meta.apply_change_set(&cs);
         info!(
             "shard meta apply change set {:?}", &cs;
@@ -1692,6 +1699,7 @@ impl Peer {
 
         // NOTE: `cse-ctl` do NOT set TERM_KEY in changeset. Set it here.
         let snap = cs.mut_restore_shard();
+        snap.set_data_sequence(entry.index);
         let props = snap.mut_properties();
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(entry.term.to_le_bytes().to_vec());
