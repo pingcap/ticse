@@ -241,7 +241,7 @@ impl SnapAccessCore {
         };
         return match blobtable.get(external_link.offset, external_link.len) {
             Ok(data) => data,
-            Err(err) => {
+            Err(_) => {
                 panic!(
                     "blob table get failed, fid: {}, shard id {}",
                     external_link.fid, self.tag.id_ver.id

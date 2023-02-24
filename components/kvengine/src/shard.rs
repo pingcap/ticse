@@ -164,11 +164,6 @@ impl Shard {
     pub(crate) fn refresh_states(&self) {
         self.refresh_estimated_size_and_entries();
         self.refresh_compaction_priority();
-        info!(
-            "refresh shard {} states, compaction_priority {:?}",
-            self.tag(),
-            self.get_compaction_priority(),
-        );
     }
 
     fn refresh_estimated_size_and_entries(&self) {
@@ -423,34 +418,23 @@ impl Shard {
             let mut in_use_blob_size = 0;
             let mut total_blob_size = 0;
             for l0 in &data.l0_tbls {
-                info!("blob util l0 {:?}", l0.total_blob_size());
                 in_use_blob_size += l0.total_blob_size();
             }
             for cf in &data.cfs {
                 for lh in &cf.levels {
                     for sst in &(*lh.tables) {
-                        info!("blob util ln {}, {:?}", lh.level, sst.total_blob_size());
                         in_use_blob_size += sst.total_blob_size();
                     }
                 }
             }
             for blob_table in &data.blob_tbls {
-                info!(
-                    "blob util blob {}, size {:?}",
-                    blob_table.id(),
-                    blob_table.total_blob_size()
-                );
                 total_blob_size += blob_table.total_blob_size();
             }
             if total_blob_size == 0 {
                 if in_use_blob_size != 0 {
-                    info!(
-                        "in_use_blob_size is not 0 but total_blob_size is 0, shard {:?}",
-                        self.id
-                    );
                     panic!("in_use_blob_size is not 0 but total_blob_size is 0");
                 }
-                0.0
+                1.0
             } else {
                 in_use_blob_size as f64 / total_blob_size as f64
             }

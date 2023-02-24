@@ -117,12 +117,6 @@ impl ShardMeta {
 
     fn delete_file(&mut self, id: u64, level: u32) {
         if self.has_file_at_level(id, level) {
-            info!(
-                "{} blob ShardMeta.delete_file: {}(L{})",
-                self.tag(),
-                id,
-                level,
-            );
             self.files.remove(&id);
         } else {
             warn!(

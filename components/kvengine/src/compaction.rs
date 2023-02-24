@@ -2058,7 +2058,7 @@ fn major_compact_for_cf(
             let blob = blob_table.get(link.offset, link.len)?;
             val.set_value(&blob);
         }
-        if val.value_len() > major_compaction.min_blob_size {
+        if val.value_len() >= major_compaction.min_blob_size {
             let offset = blob_builder.add(&key, &val);
             let external_link = table::ExternalLink {
                 offset,
