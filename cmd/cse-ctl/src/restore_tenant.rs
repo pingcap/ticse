@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use cloud_server::TiKVServer;
 use file_system::{IORateLimitMode, IORateLimiter};
 use http::{Request, Uri};
@@ -36,7 +37,7 @@ use crate::{
         create_pd_client, load_peer_raft_state, load_rf_engine_meta, now, send_request_to_store,
         RawRegion,
     },
-    pd_control::{get_keyspace_range, PdControl},
+    pd_control::PdControl,
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
     step, step_error,
 };
@@ -107,7 +108,7 @@ pub fn restore_keyspace(
     .unwrap();
     let working_path = working_dir.into_path();
 
-    let (keyspace_start, keyspace_end) = get_keyspace_range(keyspace_id);
+    let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
     step!(
         "Start restore tenant {} from backup <{}>, tenant id:{} range:[{:?},{:?})",
         keyspace_id,
@@ -276,7 +277,7 @@ impl BackupCluster {
         dfs: Arc<S3FS>,
         keyspace_id: u32,
     ) -> RestoreResult<BackupCluster> {
-        let (keyspace_prefix, _) = get_keyspace_range(keyspace_id);
+        let (keyspace_prefix, _) = ApiV2::get_txn_keyspace_range(keyspace_id);
         let mut cluster = Self {
             path,
             pd_client,
@@ -579,7 +580,7 @@ impl BackupCluster {
     }
 
     fn verify_shards(&self) -> RestoreResult<()> {
-        let (start, end) = get_keyspace_range(self.keyspace_id);
+        let (start, end) = ApiV2::get_txn_keyspace_range(self.keyspace_id);
         if self.sorted_shards.is_empty() {
             return Err(box_err!("no shard"));
         }
