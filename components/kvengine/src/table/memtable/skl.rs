@@ -16,7 +16,7 @@ use super::arena::*;
 use crate::{
     table::{
         is_deleted,
-        table::{Iterator, Value, VALUE_VERSION_OFF},
+        table::{Iterator, Value, VALUE_VERSION_LEN, VALUE_VERSION_OFF},
     },
     SnapAccess,
 };
@@ -118,16 +118,13 @@ impl WriteBatchEntry {
     }
 
     pub fn encoded_val_size(self) -> usize {
-        VALUE_VERSION_OFF
-            + Value::get_encoded_version_len(self.version)
-            + self.user_meta_len as usize
-            + self.val_len as usize
+        VALUE_VERSION_OFF + VALUE_VERSION_LEN + self.user_meta_len as usize + self.val_len as usize
     }
 
     pub fn encoded_full_size(self) -> usize {
         2 + self.key_len as usize
             + VALUE_VERSION_OFF
-            + Value::get_encoded_version_len(self.version)
+            + VALUE_VERSION_LEN
             + self.user_meta_len as usize
             + self.val_len as usize
     }
@@ -1281,10 +1278,6 @@ mod tests {
             }
         }
         assert!(l.size() > l.arena.size() as u64);
-        if crate::table::is_version_varint_encoding() {
-            assert!(l.size() * 8 / 10 < l.arena.size() as u64);
-        } else {
-            assert!(l.size() * 9 / 10 < l.arena.size() as u64);
-        }
+        assert!(l.size() * 9 / 10 < l.arena.size() as u64);
     }
 }

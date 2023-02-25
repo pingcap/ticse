@@ -9,7 +9,7 @@ use super::SSTable;
 use crate::table::{
     is_old_version, search,
     sstable::BLOCK_FORMAT_V1,
-    table::{self, Value},
+    table::{self, Value, VALUE_VERSION_LEN},
     LocalAddr,
 };
 
@@ -145,14 +145,14 @@ impl BlockIterator {
         self.meta = entry_data[field_off];
         field_off += 1;
         {
-            let (version, len) = Value::get_version(&entry_data[field_off..]);
+            let version = Value::get_version(&entry_data[field_off..]);
             self.ver = version;
-            field_off += len;
+            field_off += VALUE_VERSION_LEN;
         }
         if is_old_version(self.meta) {
-            let (version, len) = Value::get_version(&entry_data[field_off..]);
+            let version = Value::get_version(&entry_data[field_off..]);
             self.old_ver = version;
-            field_off += len;
+            field_off += VALUE_VERSION_LEN;
         } else {
             self.old_ver = 0;
         }

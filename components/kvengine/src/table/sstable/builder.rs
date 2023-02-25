@@ -8,7 +8,7 @@ use farmhash;
 use xorf::BinaryFuse8;
 
 use super::super::table::Value;
-use crate::table::BIT_HAS_OLD_VERSION;
+use crate::table::{BIT_HAS_OLD_VERSION, VALUE_VERSION_LEN};
 
 pub const CRC32C: u8 = 1;
 pub const PROP_KEY_SMALLEST: &str = "smallest";
@@ -438,8 +438,7 @@ impl BlockBuilder {
         if self.block.old_vers[last_old_ver_idx] == 0 {
             self.block.old_vers[last_old_ver_idx] = ver;
             let last_entry_size_idx = self.block.entry_sizes.len() - 1;
-            self.block.entry_sizes[last_entry_size_idx] +=
-                Value::get_encoded_version_len(ver) as u32;
+            self.block.entry_sizes[last_entry_size_idx] += VALUE_VERSION_LEN as u32;
         }
     }
 

@@ -68,15 +68,8 @@ pub fn is_old_version(meta: u8) -> bool {
 /// [ meta: u8, user_meta_len: u8]
 pub const VALUE_VERSION_OFF: usize = 2;
 
-#[inline(always)]
-pub fn is_version_varint_encoding() -> bool {
-    cfg!(version_encoding = "varint")
-}
-
-#[inline(always)]
-pub fn is_external_link_varint_encoding() -> bool {
-    cfg!(external_link_encoding = "varint")
-}
+// Size in bytes of the version field.
+pub const VALUE_VERSION_LEN: usize = std::mem::size_of::<u64>();
 
 /// Disk format is: [VAR_PTR_OFF + version: u64 + [user_meta_len + data]]
 /// Where data is:
@@ -104,13 +97,8 @@ impl Version {
         size_of::<u64>()
     }
 
-    pub fn deserialize(buf: &[u8]) -> (u64, usize) {
-        (LittleEndian::read_u64(buf), size_of::<u64>())
-    }
-
-    #[inline(always)]
-    fn serialized_size(_version: u64) -> usize {
-        size_of::<u64>()
+    pub fn deserialize(buf: &[u8]) -> u64 {
+        LittleEndian::read_u64(buf)
     }
 }
 
@@ -199,8 +187,7 @@ impl Value {
 
     pub fn encode_buf(meta: u8, user_meta: &[u8], version: u64, val: &[u8]) -> Vec<u8> {
         assert!(!is_external_link(meta));
-        let version_len = Self::get_encoded_version_len(version);
-        let mut buf = vec![0; VALUE_VERSION_OFF + version_len + user_meta.len() + val.len()];
+        let mut buf = vec![0; VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len() + val.len()];
         let buf_slice = buf.as_mut_slice();
         buf_slice[0] = meta;
         buf_slice[1] = user_meta.len() as u8;
@@ -216,8 +203,8 @@ impl Value {
         let meta = buf[0];
         let user_meta_len = buf[1];
         let mut offset = VALUE_VERSION_OFF;
-        let (version, len) = Version::deserialize(&buf[offset..]);
-        offset += len;
+        let version = Version::deserialize(&buf[offset..]);
+        offset += VALUE_VERSION_LEN;
         Self {
             ptr: buf[offset..].as_ptr(),
             meta,
@@ -310,11 +297,6 @@ impl Value {
         self.len as usize
     }
 
-    #[inline(always)]
-    pub fn get_encoded_version_len(version: u64) -> usize {
-        Version::serialized_size(version)
-    }
-
     pub fn user_meta_len(&self) -> usize {
         self.user_meta_len as usize
     }
@@ -359,13 +341,13 @@ impl Value {
 
     pub fn get_encoded_version(version: u64) -> Vec<u8> {
         // FIXME: Get rid of this buffer allocation. Write directly into the passed in buffer.
-        let mut buf = vec![0; Self::get_encoded_version_len(version)];
+        let mut buf = vec![0; VALUE_VERSION_LEN];
         Version::serialize(buf.as_mut_slice(), version);
         buf
     }
 
     #[inline(always)]
-    pub fn get_version(buf: &[u8]) -> (u64, usize) {
+    pub fn get_version(buf: &[u8]) -> u64 {
         Version::deserialize(buf)
     }
 }
