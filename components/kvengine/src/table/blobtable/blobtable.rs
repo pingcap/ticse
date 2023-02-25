@@ -103,7 +103,6 @@ fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
 mod tests {
     use std::sync::Arc;
 
-    use bytes::Bytes;
     use rand::{distributions::Alphanumeric, rngs::ThreadRng, Rng};
 
     use crate::table::{sstable, ExternalLink, Value};
@@ -121,12 +120,6 @@ mod tests {
         blob: String,
     }
 
-    impl TestData {
-        fn set_value(&mut self, blob: &Bytes) {
-            self.value.set_value(blob);
-        }
-    }
-
     #[test]
     fn test_basic() {
         let mut rng = rand::thread_rng();
@@ -136,18 +129,17 @@ mod tests {
 
         for i in 0..128 {
             let key = format!("key_{}", i);
-            let blob = get_blob_text(8192, &mut rng);
+            let blob = get_blob_text(32, &mut rng);
             let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
             let mut value = Value::decode(encoded.as_slice());
             // In this test assume that all values are converted to external links.
             let mut external_link = ExternalLink::new();
             external_link.len = value.blob_size() as u32;
             external_link.offset = builder.add(key.as_bytes(), &value);
-            value.set_external_link(&external_link);
+            value = value.new_with_external_link(&external_link);
             assert!(value.is_external_link());
-            assert!(!value.is_external_data_loaded());
-            assert!(value.link_len() > 0);
-            assert!(value.get_external_link() == external_link);
+            assert_eq!(value.value_len(), value.blob_size() - value.user_meta_len());
+            assert_eq!(value.get_external_link(), external_link);
 
             test_data.push(TestData { value, blob });
         }
@@ -158,9 +150,8 @@ mod tests {
         for td in &mut test_data {
             let external_link = td.value.get_external_link();
             let blob = table.get(external_link.offset, external_link.len).unwrap();
-            td.set_value(&blob);
-            assert!(td.value.is_external_data_loaded());
-            assert_eq!(td.blob.as_bytes(), td.value.get_value());
+            let v = td.value.new_with_value(blob);
+            assert_eq!(td.blob.as_bytes(), v.get_value());
         }
 
         assert_eq!(table.smallest_key, format!("key_{}", 0));

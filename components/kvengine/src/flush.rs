@@ -15,7 +15,7 @@ use tikv_util::{
 use crate::{
     table::{
         blobtable::builder::BlobTableBuilder, memtable, memtable::CFTable, sstable,
-        sstable::L0Builder,
+        sstable::L0Builder, table::ExternalLink,
     },
     *,
 };
@@ -225,7 +225,7 @@ impl Engine {
             self.opts.table_builder_options.block_size,
             m.get_version(),
         );
-        let mut external_link: table::ExternalLink = Default::default();
+        let mut external_link = ExternalLink::new();
         external_link.fid = self.id_allocator.alloc_id(1).pop().unwrap();
         let mut blob_builder =
             BlobTableBuilder::new(external_link.fid, 0, sstable::NO_COMPRESSION, 0);
@@ -246,14 +246,16 @@ impl Engine {
                 if rc && prev_key == it.key() {
                     // For read committed CF, we can discard all the old versions.
                 } else {
-                    let mut v = it.value();
-                    if self.opts.min_blob_size > 0
+                    let v = it.value();
+                    let v = if self.opts.min_blob_size > 0
                         && v.value_len() >= self.opts.min_blob_size as usize
                     {
-                        external_link.len = v.blob_size() as u32;
+                        external_link.len = v.value_len() as u32;
                         external_link.offset = blob_builder.add(&it.key(), &v);
-                        v.set_external_link(&external_link);
-                    }
+                        v.new_with_external_link(&external_link)
+                    } else {
+                        v
+                    };
                     l0_builder.add(cf, it.key(), &v);
                     if rc {
                         prev_key.truncate(0);

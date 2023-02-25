@@ -172,13 +172,7 @@ impl Builder {
                 self.old_builder
                     .finish_block(self.sst_fid, self.checksum_tp);
             }
-
-            if val.is_external_link() {
-                self.kv_size += (key.len() + val.link_len()) as u64;
-            } else {
-                self.kv_size += (key.len() + val.value_len()) as u64;
-            }
-
+            self.kv_size += (key.len() + val.value_len()) as u64;
             self.block_builder.add_entry(key, (*val).clone());
             self.key_hashes.push(farmhash::fingerprint64(key));
             if self.smallest.is_empty() {

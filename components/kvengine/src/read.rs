@@ -226,13 +226,15 @@ impl SnapAccessCore {
         item
     }
 
-    fn fetch_value_data(&self, v: table::Value) -> Bytes {
+    fn fetch_value_data(&self, v: table::Value) -> table::Value {
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
-        let blobtable = self.data.blob_table_map.get(&external_link.fid).unwrap();
-        blobtable
-            .get(external_link.offset, external_link.len)
-            .unwrap()
+        let blob_table = self.data.blob_table_map.get(&external_link.fid).unwrap();
+        v.new_with_value(
+            blob_table
+                .get(external_link.offset, external_link.len)
+                .unwrap(),
+        )
     }
 
     fn get_value(
@@ -260,11 +262,11 @@ impl SnapAccessCore {
         let key_hash = farmhash::fingerprint64(key);
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let mut v = tbl.get(key, version, key_hash);
+                let v = tbl.get(key, version, key_hash);
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
                     if v.is_external_link() {
-                        v.set_value(&self.fetch_value_data(v.clone()));
+                        return self.fetch_value_data(v);
                     }
                     return v;
                 }
@@ -272,11 +274,11 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let mut v = lh.get(key, version, key_hash);
+            let v = lh.get(key, version, key_hash);
             path.ln += 1;
             if v.is_valid() {
                 if v.is_external_link() {
-                    v.set_value(&self.fetch_value_data(v.clone()));
+                    return self.fetch_value_data(v);
                 }
                 return v;
             }
@@ -517,10 +519,10 @@ impl SnapAccessCore {
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let mut v = tbl.get_newer(key, version, key_hash);
+                let v = tbl.get_newer(key, version, key_hash);
                 if v.is_valid() {
                     if v.is_external_link() {
-                        v.set_value(&self.fetch_value_data(v.clone()));
+                        return self.fetch_value_data(v);
                     }
                     return v;
                 }
@@ -528,10 +530,10 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let mut v = lh.get_newer(key, version, key_hash);
+            let v = lh.get_newer(key, version, key_hash);
             if v.is_valid() {
                 if v.is_external_link() {
-                    v.set_value(&self.fetch_value_data(v.clone()));
+                    return self.fetch_value_data(v);
                 }
                 return v;
             }
@@ -600,10 +602,7 @@ impl Iterator {
         self.key.truncate(0);
         self.key.extend_from_slice(self.inner.key());
         self.val = self.inner.value();
-        if self.blob_table_map.is_some()
-            && self.val.is_external_link()
-            && !self.val.is_external_data_loaded()
-        {
+        if self.blob_table_map.is_some() && self.val.is_external_link() {
             let blob_table_map = self.blob_table_map.as_ref().unwrap();
             // FIXME: This should be done in one place.
             let external_link = self.val.get_external_link();
@@ -613,7 +612,7 @@ impl Iterator {
                     let bytes = blobtable
                         .get(external_link.offset, external_link.len)
                         .unwrap();
-                    self.val.set_value(&bytes);
+                    self.val = self.val.new_with_value(bytes);
                 }
                 None => warn!(
                     "update_item: {:?}, {:?}",

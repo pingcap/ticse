@@ -1,12 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-#[cfg(not(all(version_encoding = "varint", external_link_encoding = "varint")))]
-use std::mem::size_of;
-use std::{convert::TryInto, io, ptr, result, slice};
+use std::{convert::TryInto, io, mem::size_of, ptr, result, slice};
 
-#[cfg(any(version_encoding = "varint", external_link_encoding = "varint"))]
-use bincode::{DefaultOptions, Options};
-#[cfg(not(all(version_encoding = "varint", external_link_encoding = "varint")))]
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -58,19 +53,12 @@ pub const BIT_DELETE: u8 = 1;
 pub const BIT_HAS_OLD_VERSION: u8 = 2;
 pub const BIT_EXTERNAL_LINK: u8 = 4;
 
-/// This is an in-memory flag only, should not be persisted.
-pub const BIT_EXTERNAL_DATA_LOADED: u8 = 8;
-
 pub fn is_deleted(meta: u8) -> bool {
     meta & BIT_DELETE > 0
 }
 
 pub fn is_external_link(meta: u8) -> bool {
     meta & BIT_EXTERNAL_LINK > 0
-}
-
-pub fn is_external_data_loaded(meta: u8) -> bool {
-    meta & BIT_EXTERNAL_DATA_LOADED > 0
 }
 
 pub fn is_old_version(meta: u8) -> bool {
@@ -90,13 +78,12 @@ pub fn is_external_link_varint_encoding() -> bool {
     cfg!(external_link_encoding = "varint")
 }
 
-/// Disk format is: [VAR_PTR_OFF + version: (varint) u64 + [user_meta_len + data]]
+/// Disk format is: [VAR_PTR_OFF + version: u64 + [user_meta_len + data]]
 /// Where data is:
 /// If extrernal link is set in meta:
-///     [serialized ExternalLink in (varint) little endian format]
+///     [serialized ExternalLink in little endian format]
 /// else
 ///     [data as is]
-
 /// Link to data when the value is stored externally.
 #[derive(Default, Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ExternalLink {
@@ -112,69 +99,19 @@ pub struct ExternalLink {
 pub struct Version(pub u64);
 
 impl Version {
-    #[cfg(version_encoding = "varint")]
-    pub fn serialize(buf: &mut [u8], version: u64) -> usize {
-        serialize(buf, version)
-    }
-
-    #[cfg(not(version_encoding = "varint"))]
     pub fn serialize(buf: &mut [u8], version: u64) -> usize {
         LittleEndian::write_u64(buf, version);
         size_of::<u64>()
     }
 
-    #[cfg(version_encoding = "varint")]
-    pub fn deserialize(buf: &[u8]) -> (u64, usize) {
-        let (version, len) = deserialize::<Version>(buf);
-        (version.0, len)
-    }
-
-    #[cfg(not(version_encoding = "varint"))]
     pub fn deserialize(buf: &[u8]) -> (u64, usize) {
         (LittleEndian::read_u64(buf), size_of::<u64>())
     }
 
-    /// Storage size reqiured to serialize the data.
-    #[cfg(version_encoding = "varint")]
-    fn serialized_size(version: u64) -> usize {
-        serialized_size(version)
-    }
-
     #[inline(always)]
-    #[cfg(not(version_encoding = "varint"))]
     fn serialized_size(_version: u64) -> usize {
         size_of::<u64>()
     }
-}
-
-#[cfg(any(version_encoding = "varint", external_link_encoding = "varint"))]
-fn bincode_config() -> DefaultOptions {
-    let options = DefaultOptions::new();
-    options.with_little_endian().with_varint_encoding();
-    options
-}
-
-#[cfg(any(version_encoding = "varint", external_link_encoding = "varint"))]
-pub fn deserialize<T>(buf: &[u8]) -> (T, usize)
-where
-    T: serde::de::DeserializeOwned,
-{
-    let mut cursor = buf;
-    let v = bincode_config().deserialize_from(&mut cursor).unwrap();
-    (v, buf.to_owned().len() - cursor.to_owned().len())
-}
-
-#[cfg(any(version_encoding = "varint", external_link_encoding = "varint"))]
-pub fn serialize<T: Serialize>(buf: &mut [u8], v: T) -> usize {
-    let len = buf.len();
-    let mut cursor: &mut [u8] = buf.as_mut();
-    bincode_config().serialize_into(&mut cursor, &v).unwrap();
-    len - cursor.to_owned().len()
-}
-
-#[cfg(any(version_encoding = "varint", external_link_encoding = "varint"))]
-pub fn serialized_size<T: Serialize>(v: T) -> usize {
-    bincode_config().serialized_size(&v).unwrap() as usize
 }
 
 impl ExternalLink {
@@ -182,15 +119,6 @@ impl ExternalLink {
         Default::default()
     }
 
-    /// Return the number of bytes deserialized.
-    #[cfg(external_link_encoding = "varint")]
-    pub(crate) fn deserialize(&mut self, buf: &[u8]) -> u8 {
-        let len;
-        (*self, len) = deserialize(buf);
-        len.try_into().unwrap()
-    }
-
-    #[cfg(not(external_link_encoding = "varint"))]
     pub(crate) fn deserialize(&mut self, buf: &[u8]) -> u8 {
         let mut offset: usize = 0;
         self.fid = LittleEndian::read_u64(&buf[offset..]);
@@ -201,13 +129,6 @@ impl ExternalLink {
         size_of::<Self>().try_into().unwrap()
     }
 
-    /// Return the number of bytes serialized
-    #[cfg(external_link_encoding = "varint")]
-    pub(crate) fn serialize(&self, buf: &mut [u8]) -> u8 {
-        serialize(buf, self).try_into().unwrap()
-    }
-
-    #[cfg(not(external_link_encoding = "varint"))]
     pub(crate) fn serialize(&self, buf: &mut [u8]) -> u8 {
         let mut offset: usize = 0;
         LittleEndian::write_u64(&mut buf[offset..], self.fid);
@@ -216,18 +137,6 @@ impl ExternalLink {
         offset += size_of::<u32>();
         LittleEndian::write_u32(&mut buf[offset..], self.len);
         size_of::<Self>().try_into().unwrap()
-    }
-
-    /// Storage size reqiured to serialize the data.
-    #[cfg(external_link_encoding = "varint")]
-    fn serialized_size(&self) -> usize {
-        serialized_size(self)
-    }
-
-    #[inline(always)]
-    #[cfg(not(external_link_encoding = "varint"))]
-    fn serialized_size(&self) -> usize {
-        size_of::<Self>()
     }
 }
 
@@ -244,17 +153,13 @@ pub struct Value {
     pub meta: u8,
     /// User defined opaque meta data,
     user_meta_len: u8,
-    /// External link encoded len.
-    #[cfg(external_link_encoding = "varint")]
-    external_link_len: u8,
-    /// Stores the length of the data and its exterrnal location when
-    /// is_external_link(meta) is true.
-    external_link: ExternalLink,
-    /// Data fetched using external_link.
-    /// FIXME: Avoid this copy
-    bytes: Bytes,
-    // The row version
+    /// Length of the data, doesn't include the user_meta_len
+    len: u32,
+    /// The row version
     pub version: u64,
+    /// The lifetime of the buffer should be the same as the value.
+    /// Used when reading in the blob and when wtiting by ExternalLink.
+    bytes: Bytes,
 }
 
 impl Value {
@@ -263,21 +168,15 @@ impl Value {
             ptr: ptr::null(),
             meta: Default::default(),
             user_meta_len: Default::default(),
-            #[cfg(external_link_encoding = "varint")]
-            external_link_len: Default::default(),
-            external_link: Default::default(),
-            bytes: Default::default(),
+            len: Default::default(),
             version: Default::default(),
+            bytes: Default::default(),
         }
     }
 
-    /// Encode the contents of Value in buf. If value is an external link
-    /// then we encode the contents of the external data link otherwise we
-    /// encode the value data.
+    /// Encode the contents in buf.
     pub(crate) fn encode(&self, buf: &mut [u8]) {
-        // We should never write this bit flag to persistent store.
-        let meta = self.meta & !BIT_EXTERNAL_DATA_LOADED;
-        buf[0] = meta;
+        buf[0] = self.meta;
         buf[1] = self.user_meta_len;
         let mut offset = VALUE_VERSION_OFF;
         offset += Version::serialize(&mut buf[offset..], self.version);
@@ -290,22 +189,17 @@ impl Value {
                 )
             }
             offset += self.user_meta_len();
-            if self.is_external_link() {
-                self.external_link.serialize(&mut buf[offset..]);
-            } else {
-                ptr::copy(
-                    self.ptr.add(self.user_meta_len()),
-                    buf[offset..].as_mut_ptr(),
-                    self.value_len(),
-                );
-            }
+            ptr::copy(
+                self.ptr.add(self.user_meta_len()),
+                buf[offset..].as_mut_ptr(),
+                self.value_len(),
+            );
         }
     }
 
     pub fn encode_buf(meta: u8, user_meta: &[u8], version: u64, val: &[u8]) -> Vec<u8> {
         assert!(!is_external_link(meta));
-        assert!(!is_external_data_loaded(meta));
-        let version_len = Value::get_encoded_version_len(version);
+        let version_len = Self::get_encoded_version_len(version);
         let mut buf = vec![0; VALUE_VERSION_OFF + version_len + user_meta.len() + val.len()];
         let buf_slice = buf.as_mut_slice();
         buf_slice[0] = meta;
@@ -315,43 +209,22 @@ impl Value {
         buf_slice[offset..offset + user_meta.len()].copy_from_slice(user_meta);
         offset += user_meta.len();
         buf_slice[offset..offset + val.len()].copy_from_slice(val);
-
         buf
     }
 
     pub fn decode(buf: &[u8]) -> Self {
         let meta = buf[0];
-        assert!(!is_external_data_loaded(meta));
         let user_meta_len = buf[1];
         let mut offset = VALUE_VERSION_OFF;
         let (version, len) = Version::deserialize(&buf[offset..]);
         offset += len;
-        let mut external_link = ExternalLink::new();
-        let _external_link_len = if is_external_link(meta) {
-            external_link.deserialize(&buf[offset + user_meta_len as usize..])
-        } else {
-            external_link.len = (buf.len() - offset) as u32;
-            0
-        };
         Self {
             ptr: buf[offset..].as_ptr(),
             meta,
             user_meta_len,
-            #[cfg(external_link_encoding = "varint")]
-            external_link_len: _external_link_len as u8,
-            external_link,
-            bytes: Default::default(),
+            len: (buf.len() - offset - user_meta_len as usize) as u32,
             version,
-        }
-    }
-
-    pub fn set_value(&mut self, blob: &Bytes) {
-        assert!(self.is_external_link());
-        if !self.is_external_data_loaded() {
-            assert!(blob.len() == self.external_link.len as usize);
-            self.bytes = blob.clone();
-            self.ptr = blob.as_ptr();
-            self.meta |= BIT_EXTERNAL_DATA_LOADED;
+            bytes: Default::default(),
         }
     }
 
@@ -361,36 +234,57 @@ impl Value {
         user_meta_len: u8,
         buf: &[u8],
     ) -> Self {
-        assert!(!is_external_data_loaded(meta));
-        let mut external_link: ExternalLink = Default::default();
-        let _external_link_len = if is_external_link(meta) {
-            external_link.deserialize(&buf[user_meta_len as usize..])
-        } else {
-            external_link.len = buf.len() as u32;
-            0u8
-        };
         Self {
             ptr: buf.as_ptr(),
             meta,
             user_meta_len,
-            #[cfg(external_link_encoding = "varint")]
-            external_link_len: _external_link_len,
-            external_link,
-            bytes: Default::default(),
+            len: buf.len() as u32 - user_meta_len as u32,
             version,
+            bytes: Default::default(),
         }
+    }
+
+    /// Encode the contents of external link.
+    pub(crate) fn new_with_external_link(&self, external_link: &ExternalLink) -> Self {
+        let mut buf = Vec::<u8>::with_capacity(self.user_meta_len() + size_of::<ExternalLink>());
+        buf.resize(buf.capacity(), 0);
+        if self.user_meta_len > 0 {
+            buf[0..self.user_meta_len()].copy_from_slice(self.user_meta());
+        }
+        external_link.serialize(&mut buf[self.user_meta_len()..]);
+        let bytes = Bytes::copy_from_slice(buf.as_slice());
+        let buf = unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) };
+        let mut v = Self::new_with_meta_version(
+            self.meta | BIT_EXTERNAL_LINK,
+            self.version,
+            self.user_meta_len,
+            buf,
+        );
+        v.bytes = bytes;
+        v
+    }
+
+    pub fn new_with_value(&self, blob: Bytes) -> Self {
+        assert!(self.is_external_link());
+        let buf = unsafe { slice::from_raw_parts::<u8>(blob.as_ptr(), blob.len()) };
+        let mut v = Self::new_with_meta_version(
+            self.meta & !BIT_EXTERNAL_LINK,
+            self.version,
+            self.user_meta_len,
+            buf,
+        );
+        v.bytes = blob;
+        v
     }
 
     pub(crate) fn new_tombstone(version: u64) -> Self {
         Self {
             ptr: ptr::null(),
             meta: BIT_DELETE,
-            #[cfg(external_link_encoding = "varint")]
-            external_link_len: 0,
             user_meta_len: 0,
-            external_link: Default::default(),
-            bytes: Default::default(),
+            len: 0,
             version,
+            bytes: Default::default(),
         }
     }
 
@@ -412,39 +306,13 @@ impl Value {
         is_external_link(self.meta)
     }
 
-    #[inline(always)]
-    pub(crate) fn is_external_data_loaded(&self) -> bool {
-        is_external_data_loaded(self.meta)
-    }
-
-    /// This will always return the data length, even if the data
-    /// has not been loaded from blob storage.
     pub fn value_len(&self) -> usize {
-        if self.external_link.len as usize >= self.user_meta_len() {
-            self.external_link.len as usize - self.user_meta_len()
-        } else {
-            assert!(self.external_link.len == 0);
-            0usize
-        }
+        self.len as usize
     }
 
     #[inline(always)]
     pub fn get_encoded_version_len(version: u64) -> usize {
         Version::serialized_size(version)
-    }
-
-    /// If the data is stored externally then this will return the serialized
-    /// external link len.
-    #[cfg(not(external_link_encoding = "varint"))]
-    pub fn link_len(&self) -> usize {
-        assert!(self.is_external_link());
-        size_of::<ExternalLink>()
-    }
-
-    #[cfg(external_link_encoding = "varint")]
-    pub fn link_len(&self) -> usize {
-        assert!(self.is_external_link());
-        self.external_link_len as usize
     }
 
     pub fn user_meta_len(&self) -> usize {
@@ -461,18 +329,9 @@ impl Value {
         self.value_len() == 0
     }
 
-    /// Return the value corresponding to the state
-    ///  1. No external link then return value data.
-    ///  2. External link but external data not loaded then return external link data.
-    ///  3. External link and external data loaded then return value data.
     #[inline(always)]
     pub fn get_value(&self) -> &[u8] {
-        let len = if self.is_external_link() && !self.is_external_data_loaded() {
-            self.link_len()
-        } else {
-            self.value_len()
-        };
-        unsafe { slice::from_raw_parts::<u8>(self.ptr.add(self.user_meta_len()), len) }
+        unsafe { slice::from_raw_parts::<u8>(self.ptr.add(self.user_meta_len()), self.value_len()) }
     }
 
     /// The data that is stored in blob storage.
@@ -483,47 +342,24 @@ impl Value {
 
     /// Length of the blob data that is stored in blob storage.
     pub fn blob_size(&self) -> usize {
-        assert!(self.external_link.len as usize == self.user_meta_len() + self.value_len());
-        self.external_link.len as usize
+        (self.user_meta_len() + self.value_len()) as usize
     }
 
     /// Serialised length of the instance.
     pub fn encoded_size(&self) -> usize {
-        let version_len = Value::get_encoded_version_len(self.version);
-        let len = VALUE_VERSION_OFF + version_len + self.user_meta_len();
-        if self.is_external_link() {
-            len + self.link_len()
-        } else {
-            len + self.value_len()
-        }
-    }
-
-    #[inline(always)]
-    #[cfg(not(external_link_encoding = "varint"))]
-    fn set_external_link_len(&mut self, _len: usize) {}
-
-    #[inline(always)]
-    #[cfg(external_link_encoding = "varint")]
-    fn set_external_link_len(&mut self, len: usize) {
-        self.external_link_len = len as u8;
-    }
-
-    pub fn set_external_link(&mut self, external_link: &ExternalLink) {
-        assert!(!self.is_external_link());
-        self.meta |= BIT_EXTERNAL_LINK;
-        self.meta &= !BIT_EXTERNAL_DATA_LOADED;
-        self.external_link = *external_link;
-        self.set_external_link_len(self.external_link.serialized_size());
+        VALUE_VERSION_OFF + size_of::<u64>() + self.blob_size()
     }
 
     pub fn get_external_link(&self) -> ExternalLink {
         assert!(self.is_external_link());
-        self.external_link
+        let mut external_link: ExternalLink = Default::default();
+        external_link.deserialize(self.get_value());
+        external_link
     }
 
     pub fn get_encoded_version(version: u64) -> Vec<u8> {
         // FIXME: Get rid of this buffer allocation. Write directly into the passed in buffer.
-        let mut buf = vec![0; Value::get_encoded_version_len(version)];
+        let mut buf = vec![0; Self::get_encoded_version_len(version)];
         Version::serialize(buf.as_mut_slice(), version);
         buf
     }

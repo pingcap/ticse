@@ -426,11 +426,11 @@ mod tests {
     }
 
     #[cfg(test)]
-    fn test_fetch_value_from_blob_table(bt: &BlobTable, v: &mut Value) {
+    fn test_fetch_value_from_blob_table(bt: &BlobTable, v: Value) -> Value {
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
         assert_eq!(bt.id(), external_link.fid);
-        v.set_value(&bt.get(external_link.offset, external_link.len).unwrap());
+        v.new_with_value(bt.get(external_link.offset, external_link.len).unwrap())
     }
 
     #[cfg(test)]
@@ -438,14 +438,14 @@ mod tests {
         blob_builder: &mut BlobTableBuilder,
         blob_fid: u64,
         k: &String,
-        v: &mut Value,
-    ) {
+        v: Value,
+    ) -> Value {
         assert!(v.value_len() > size_of::<ExternalLink>() + v.user_meta_len());
         let mut external_link = ExternalLink::new();
         external_link.fid = blob_fid;
         external_link.len = v.blob_size() as u32;
-        external_link.offset = blob_builder.add(k.as_bytes(), v);
-        v.set_external_link(&external_link);
+        external_link.offset = blob_builder.add(k.as_bytes(), &v);
+        v.new_with_external_link(&external_link)
     }
 
     #[cfg(test)]
@@ -463,10 +463,10 @@ mod tests {
 
         for (k, v) in kvs {
             let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
-            let v = &mut Value::decode(value_buf.as_slice());
+            let mut v = Value::decode(value_buf.as_slice());
 
-            test_store_value_in_blob_table(&mut blob_builder, blob_fid, k, v);
-            sst_builder.add(k.as_bytes(), v);
+            v = test_store_value_in_blob_table(&mut blob_builder, blob_fid, k, v);
+            sst_builder.add(k.as_bytes(), &v);
         }
 
         let mut buf = BytesMut::with_capacity(sst_builder.estimated_size());
@@ -504,7 +504,7 @@ mod tests {
             let k = it.key();
             assert_eq!(k, get_test_key("key", count).as_bytes());
             let mut v = it.value();
-            test_fetch_value_from_blob_table(&bt, &mut v);
+            v = test_fetch_value_from_blob_table(&bt, v);
             assert_eq!(v.get_value(), get_blob_test_value(count).as_bytes());
             count += 1;
             it.next()
