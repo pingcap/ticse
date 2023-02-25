@@ -280,15 +280,16 @@ async fn query_max_ts_store(
             match keyspace_id {
                 Some(_) => {
                     let shard_stats: Vec<ShardStats> = serde_json::from_slice(&body).unwrap();
-                    let mut max_ts = 0;
-                    for state in shard_stats {
-                        max_ts = std::cmp::max(max_ts, state.max_ts);
-                    }
-                    tx.send(Ok((store_id, max_ts))).unwrap()
+                    let max_ts = shard_stats
+                        .iter()
+                        .map(|s| s.max_ts)
+                        .max_by(|l, r| l.cmp(r))
+                        .unwrap_or(0);
+                    tx.send(Ok((store_id, max_ts))).unwrap();
                 }
                 None => {
                     let engine_stats: EngineStats = serde_json::from_slice(&body).unwrap();
-                    tx.send(Ok((store_id, engine_stats.max_ts))).unwrap()
+                    tx.send(Ok((store_id, engine_stats.max_ts))).unwrap();
                 }
             }
         }
