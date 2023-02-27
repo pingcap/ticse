@@ -220,6 +220,7 @@ impl EngineCore {
     pub fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
     }
+
     // This method is also used by cse-ctl for cluster restore.
     pub fn read_meta(&self, meta_iter: &mut impl MetaIterator) -> Result<HashMap<u64, ShardMeta>> {
         let mut metas = HashMap::new();

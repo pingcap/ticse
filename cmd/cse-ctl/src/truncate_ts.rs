@@ -280,11 +280,7 @@ async fn query_max_ts_store(
             match keyspace_id {
                 Some(_) => {
                     let shard_stats: Vec<ShardStats> = serde_json::from_slice(&body).unwrap();
-                    let max_ts = shard_stats
-                        .iter()
-                        .map(|s| s.max_ts)
-                        .max_by(|l, r| l.cmp(r))
-                        .unwrap_or(0);
+                    let max_ts = shard_stats.iter().map(|s| s.max_ts).max().unwrap_or(0);
                     tx.send(Ok((store_id, max_ts))).unwrap();
                 }
                 None => {

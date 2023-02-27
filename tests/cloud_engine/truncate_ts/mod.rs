@@ -144,21 +144,35 @@ fn truncate_ts_and_verification(context: Arc<Mutex<TruncateTsContext>>) {
         // wait a while to let update thread to write some data.
         std::thread::sleep(Duration::from_secs(rng.gen_range(0..max_sleep_time)));
         {
+            let mut ctx = context.lock().unwrap();
+            let mut values_before = vec![];
+            if ctx.keyspace_id.is_some() {
+                values_before = Vec::with_capacity(ctx.max_key_idx);
+                let now = Instant::now();
+                for i in 0..ctx.max_key_idx {
+                    let key = i_to_key(i);
+                    let (value, _) = ctx.client.must_get_key(&key, now);
+                    values_before.push(value);
+                }
+            }
             info!("Begin truncate ts with {}", saved_tso);
             let truncate_ts = saved_tso.into_inner();
-            let mut ctx = context.lock().unwrap();
             execute_truncate_ts(&ctx.client, truncate_ts, ctx.keyspace_id);
 
             // do verification, compare the value with latest version with truncate_ts version.
             let now = Instant::now();
             for i in 0..ctx.max_key_idx {
                 let key = i_to_key(i);
-                if ctx.keyspace_id.is_some() && ctx.keyspace_id.unwrap() != i_to_keyspace(i) {
-                    continue;
+                let (value, _) = ctx.client.must_get_key_version(&key, truncate_ts, now);
+                let (cur_value, _) = ctx.client.must_get_key(&key, now);
+                if ctx.keyspace_id.is_none()
+                    || (ctx.keyspace_id.is_some() && ctx.keyspace_id.unwrap() == i_to_keyspace(i))
+                {
+                    assert_eq!(cur_value, value);
+                } else {
+                    // Verify the data out of keyspace is not truncated.
+                    assert_eq!(&values_before[i], &cur_value);
                 }
-                let value = ctx.client.must_get_key_version(&key, truncate_ts, now);
-                let cur_value = ctx.client.must_get_key(&key, now);
-                assert_eq!(value, cur_value);
             }
             truncate_number += 1;
         }

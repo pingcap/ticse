@@ -576,10 +576,6 @@ impl StatusServer {
                 if range.is_none() {
                     return true;
                 }
-                // The first and last region is not covered by any range.
-                if s.start.is_empty() || s.end.is_empty() {
-                    return false;
-                }
                 let range = range.as_ref().unwrap();
                 let full_cover = s.start >= range.0 && s.end <= range.1;
                 if !full_cover && s.start < range.1 && s.end > range.0 {
