@@ -60,7 +60,7 @@ libc = "0.2"
 log = { version = "0.4", features = ["max_level_trace", "release_max_level_debug"] }
 log_wrappers = { path = "../log_wrappers" }
 mime = "0.3.13"
-nix = "0.11"
+nix = "0.24"
 online_config = { path = "../online_config" }
 openssl = "0.10"
 paste = "1.0"

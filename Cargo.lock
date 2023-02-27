@@ -1105,7 +1105,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "mime",
- "nix 0.11.1",
+ "nix 0.24.1",
  "online_config",
  "openssl",
  "paste",
@@ -2006,7 +2006,7 @@ dependencies = [
  "libc 0.2.125",
  "libloading",
  "matches",
- "nix 0.23.0",
+ "nix 0.24.1",
  "once_cell",
  "protobuf",
  "rust-ini",
@@ -2081,7 +2081,7 @@ dependencies = [
  "lazy_static",
  "libc 0.2.125",
  "maligned",
- "nix 0.23.0",
+ "nix 0.24.1",
  "online_config",
  "openssl",
  "parking_lot 0.12.0",
@@ -3619,19 +3619,6 @@ dependencies = [
  "cc",
  "cfg-if 0.1.10",
  "libc 0.2.125",
-]
-
-[[package]]
-name = "nix"
-version = "0.23.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f305c2c2e4c39a82f7bf0bf65fb557f9070ce06781d4f2454295cc34b1c43188"
-dependencies = [
- "bitflags",
- "cc",
- "cfg-if 1.0.0",
- "libc 0.2.125",
- "memoffset 0.6.4",
 ]
 
 [[package]]
@@ -5792,7 +5779,7 @@ dependencies = [
  "libc 0.2.125",
  "log",
  "log_wrappers",
- "nix 0.23.0",
+ "nix 0.24.1",
  "pd_client",
  "prometheus",
  "protobuf",
@@ -7019,7 +7006,7 @@ dependencies = [
  "libc 0.2.125",
  "log",
  "log_wrappers",
- "nix 0.23.0",
+ "nix 0.24.1",
  "pd_client",
  "prometheus",
  "protobuf",
@@ -7196,7 +7183,7 @@ dependencies = [
  "libc 0.2.125",
  "log",
  "log_wrappers",
- "nix 0.23.0",
+ "nix 0.24.1",
  "num-traits",
  "num_cpus",
  "online_config",

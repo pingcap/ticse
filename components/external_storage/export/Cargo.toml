@@ -89,7 +89,7 @@ name = "scli"
 path = "examples/scli.rs"
 
 [target.'cfg(unix)'.dependencies]
-nix = { optional = true, version = "0.23" }
+nix = { optional = true, version = "0.24" }
 signal = { optional = true, version = "0.6" }
 libc = { optional = true, version = "0.2" }
 slog = { optional = true, version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
