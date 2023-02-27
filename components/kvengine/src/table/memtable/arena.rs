@@ -14,7 +14,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use rand::Rng;
 
 use super::{
-    super::table::{Value, VALUE_VERSION_OFF},
+    super::table::{Value, VALUE_VERSION_OFF, VALUE_VERSION_LEN},
     skl::{deref, Node, MAX_HEIGHT},
     WriteBatchEntry,
 };
@@ -126,12 +126,11 @@ impl Arena {
         let size = entry.encoded_val_size();
         let addr = self.values.alloc(size as u32);
         let m_buf = self.values.get_mut_bytes(addr);
-        let version = Value::get_encoded_version(entry.version);
         m_buf[0] = entry.meta;
         m_buf[1] = entry.user_meta_len;
         let mut offset = VALUE_VERSION_OFF;
-        m_buf[offset..offset + version.len()].copy_from_slice(&version);
-        offset += version.len();
+        LittleEndian::write_u64(&mut m_buf[offset..], entry.version);
+        offset += VALUE_VERSION_LEN;
         m_buf[offset..offset + entry.user_meta_len as usize].copy_from_slice(entry.user_meta(buf));
         offset += entry.user_meta_len as usize;
         m_buf[offset..offset + entry.val_len as usize].copy_from_slice(entry.value(buf));

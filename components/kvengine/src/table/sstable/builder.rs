@@ -401,11 +401,9 @@ impl BlockBuffer {
             meta &= !BIT_HAS_OLD_VERSION;
         }
         buf.push(meta);
-        {
-            buf.extend_from_slice(&Value::get_encoded_version(v.version));
-        }
+        buf.put_u64_le(v.version);
         if old_ver != 0 {
-            buf.extend_from_slice(&Value::get_encoded_version(old_ver));
+            buf.put_u64_le(old_ver);
         }
         buf.push(v.user_meta().len() as u8);
         buf.extend_from_slice(v.user_meta());

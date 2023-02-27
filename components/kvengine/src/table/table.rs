@@ -339,13 +339,6 @@ impl Value {
         external_link
     }
 
-    pub fn get_encoded_version(version: u64) -> Vec<u8> {
-        // FIXME: Get rid of this buffer allocation. Write directly into the passed in buffer.
-        let mut buf = vec![0; VALUE_VERSION_LEN];
-        Version::serialize(buf.as_mut_slice(), version);
-        buf
-    }
-
     #[inline(always)]
     pub fn get_version(buf: &[u8]) -> u64 {
         Version::deserialize(buf)
