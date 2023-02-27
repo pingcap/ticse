@@ -336,6 +336,7 @@ impl Value {
         assert!(self.is_external_link());
         let mut external_link: ExternalLink = Default::default();
         external_link.deserialize(self.get_value());
+        external_link.len += self.user_meta_len() as u32;
         external_link
     }
 
