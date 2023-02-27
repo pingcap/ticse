@@ -1311,7 +1311,7 @@ mod tests {
                 let key = &bin;
                 let um = &bin;
                 let val = &bin;
-                wb.put(key, 1, um, i as u64, val);
+                wb.put(key, 1, um, i, val);
                 let entry = wb.get(0);
                 let buf = wb.buf.chunk();
                 l.put_with_hint(buf, &entry, &mut hint);
