@@ -40,6 +40,7 @@ use crate::{
     pd_control::PdControl,
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
     step, step_error,
+    truncate_ts::{truncate_ts_with_cfg, TruncateTsConfig},
 };
 
 const WORKING_PATH_PREFIX: &str = "tenant-restore";
@@ -164,6 +165,23 @@ pub fn restore_keyspace(
     step!("Restore {snapshots_count} regions");
 
     // truncate ts
+    let truncate_ts_cfg = TruncateTsConfig {
+        pd: config.pd.clone(),
+        security: config.security.clone(),
+    };
+    if let Err(e) = truncate_ts_with_cfg(
+        truncate_ts_cfg,
+        cluster_backup.backup_ts,
+        Duration::from_secs(30),
+        Some(keyspace_id),
+    ) {
+        return Err(box_err!(
+            "Fail to truncate ts {} for keyspace {}, err {:?}",
+            cluster_backup.backup_ts,
+            keyspace_id,
+            e
+        ));
+    }
 
     // untag deleted S3 files
 

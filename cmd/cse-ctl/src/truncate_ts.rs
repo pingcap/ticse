@@ -64,7 +64,7 @@ pub fn execute_truncate_ts(args: TruncateTsArgs) {
     .unwrap();
 }
 
-pub(crate) fn truncate_ts_with_cfg(
+pub fn truncate_ts_with_cfg(
     config: TruncateTsConfig,
     truncate_ts: u64,
     timeout: Duration,
