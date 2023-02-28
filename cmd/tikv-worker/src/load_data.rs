@@ -49,6 +49,23 @@ const CREATE_FILE_CONCURRENCY: usize = 32;
 
 const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
+/*
+    Remote load data worker API:
+    1. init task:
+        POST /load_data?cluster_id=%d&start_ts=%d&commit_ts=%d
+    2. put chunk:
+        PUT /load_data?cluster_id=%d&start_ts=%d&chunk_id=%d
+        key_len(2) + key(key_len) + val_len(4) + value(val_len)
+        key_len(2) + key(key_len) + val_len(4) + value(val_len)
+        ...
+    3. build task:
+        POST /load_data?cluster_id=%d&start_ts=%d&build=true&compression=zstd&split_size=%d&split_keys=%d
+    4. get task states:
+        GET /load_data?cluster_id=%d&start_ts=%d
+        {"canceled": false, "finished": false, "error": "", "created-files": 10, "ingested-regions": 3}
+    5. clean up task:
+        DELETE /load_data?cluster_id=%d&start_ts=%d
+*/
 pub(crate) async fn handle_load_data(
     manager: Arc<LoadDataManager>,
     req: hyper::Request<hyper::Body>,
@@ -311,6 +328,11 @@ impl LoadTaskScheduler {
         let mut states = self.states.lock().unwrap();
         states.finished = true;
     }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        let mut states = self.states.lock().unwrap();
+        states.finished
+    }
 }
 
 #[derive(Clone)]
@@ -385,6 +407,20 @@ impl LoadTaskWorker {
                     chunk_ids,
                     compression_type,
                 } => {
+                    if self.scheduler.is_canceled() {
+                        warn!(
+                            "task {} is canceled, do not build",
+                            self.task_ctx.start_ts, chunk_id
+                        );
+                        return;
+                    }
+                    if self.scheduler.is_finished() {
+                        warn!(
+                            "task {} is finished, skip build",
+                            self.task_ctx.start_ts, chunk_id
+                        );
+                        return;
+                    }
                     if let Err(err) = self.build(chunk_ids, compression_type) {
                         error!("build failed {:?}", err);
                         self.scheduler.cancel(err.to_string());
@@ -409,6 +445,17 @@ impl LoadTaskWorker {
             return;
         }
         if self.scheduler.is_canceled() {
+            warn!(
+                "task {} is canceled, skip add chunk {}",
+                self.task_ctx.start_ts, chunk_id
+            );
+            return;
+        }
+        if self.scheduler.is_finished() {
+            warn!(
+                "task {} is finished, skip add chunk {}",
+                self.task_ctx.start_ts, chunk_id
+            );
             return;
         }
         self.handled_chunks.insert(chunk_id);
