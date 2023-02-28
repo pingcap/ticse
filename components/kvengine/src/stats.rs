@@ -24,10 +24,10 @@ pub struct EngineStats {
     pub cf_total_sizes: Vec<u64>,
     pub level_num_files: Vec<usize>,
     pub level_total_sizes: Vec<u64>,
-    pub tbl_index_size: u64,
-    pub in_mem_tbl_index_size: u64,
-    pub tbl_filter_size: u64,
-    pub in_mem_tbl_filter_size: u64,
+    pub index_size: u64,
+    pub in_mem_index_size: u64,
+    pub filter_size: u64,
+    pub in_mem_filter_size: u64,
     pub max_ts: u64, // Use to check whether PiTR has completed.
     pub entries: usize,
     pub old_entries: usize,
@@ -80,10 +80,10 @@ impl super::Engine {
             engine_stats.l0_tables_size += shard.l0_table_size;
             engine_stats.partial_l0_count += shard.partial_l0s;
             engine_stats.partial_ln_count += shard.partial_tbls;
-            engine_stats.tbl_index_size += shard.tbl_index_size;
-            engine_stats.in_mem_tbl_index_size += shard.in_mem_tbl_index_size;
-            engine_stats.tbl_filter_size += shard.tbl_filter_size;
-            engine_stats.in_mem_tbl_filter_size += shard.in_mem_tbl_filter_size;
+            engine_stats.index_size += shard.index_size;
+            engine_stats.in_mem_index_size += shard.in_mem_index_size;
+            engine_stats.filter_size += shard.filter_size;
+            engine_stats.in_mem_filter_size += shard.in_mem_filter_size;
             engine_stats.max_ts = cmp::max(engine_stats.max_ts, shard.max_ts);
             engine_stats.entries += shard.entries;
             engine_stats.old_entries += shard.old_entries;
@@ -126,10 +126,10 @@ pub struct ShardStats {
     pub l0_table_count: usize,
     pub l0_table_size: u64,
     pub cfs: Vec<CFStats>,
-    pub tbl_index_size: u64,
-    pub in_mem_tbl_index_size: u64,
-    pub tbl_filter_size: u64,
-    pub in_mem_tbl_filter_size: u64,
+    pub index_size: u64,
+    pub in_mem_index_size: u64,
+    pub filter_size: u64,
+    pub in_mem_filter_size: u64,
     pub max_ts: u64,
     pub entries: usize,
     pub old_entries: usize,
@@ -306,10 +306,10 @@ impl super::Shard {
             meta_sequence: self.get_meta_sequence(),
             write_sequence: self.get_write_sequence(),
             total_size,
-            tbl_index_size,
-            in_mem_tbl_index_size,
-            tbl_filter_size,
-            in_mem_tbl_filter_size,
+            index_size: tbl_index_size,
+            in_mem_index_size: in_mem_tbl_index_size,
+            filter_size: tbl_filter_size,
+            in_mem_filter_size: in_mem_tbl_filter_size,
             max_ts,
             entries,
             old_entries,
