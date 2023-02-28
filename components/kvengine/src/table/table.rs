@@ -132,7 +132,6 @@ impl ExternalLink {
     fn size_of() -> usize {
         std::mem::size_of::<Self>()
     }
-    
 }
 
 unsafe impl Send for Value {}
@@ -201,7 +200,7 @@ impl Value {
         }
     }
 
-    pub fn encode_with_external_link(&self,  buf: &mut [u8], external_link: ExternalLink) {
+    pub fn encode_with_external_link(&self, buf: &mut [u8], external_link: ExternalLink) {
         assert!(self.is_external_link());
         let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
         external_link.serialize(&mut buf[offset..offset + ExternalLink::size_of()]);

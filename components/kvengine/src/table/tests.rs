@@ -465,7 +465,8 @@ mod tests {
         for (k, v) in kvs {
             let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
             let mut v = Value::decode(value_buf.as_slice());
-            let external_link = test_store_value_in_blob_table(&mut blob_builder, blob_fid, k, &mut v);
+            let external_link =
+                test_store_value_in_blob_table(&mut blob_builder, blob_fid, k, &mut v);
             sst_builder.add(k.as_bytes(), &v, Some(external_link));
         }
 

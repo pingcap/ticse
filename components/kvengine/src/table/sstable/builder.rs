@@ -78,7 +78,9 @@ impl EntrySlice {
         self.buf.resize(new_len, 0);
         let slice = self.buf.as_mut_slice();
         match external_link {
-            Some(external_link) => val.encode_with_external_link(&mut slice[old_len..], external_link),
+            Some(external_link) => {
+                val.encode_with_external_link(&mut slice[old_len..], external_link)
+            }
             None => val.encode(&mut slice[old_len..]),
         }
         self.end_offs.push(new_len as u32);
@@ -167,7 +169,8 @@ impl Builder {
         if self.block_builder.same_last_key(key) {
             self.block_builder
                 .set_last_entry_old_ver_if_zero(val.version);
-            self.old_builder.add_entry(key, (*val).clone(), external_link);
+            self.old_builder
+                .add_entry(key, (*val).clone(), external_link);
             self.old_entries += 1;
         } else {
             // Only try to finish block when the key is different than last.
@@ -180,7 +183,8 @@ impl Builder {
                     .finish_block(self.sst_fid, self.checksum_tp);
             }
             self.kv_size += (key.len() + val.user_meta_len() + val.value_len()) as u64;
-            self.block_builder.add_entry(key, (*val).clone(), external_link);
+            self.block_builder
+                .add_entry(key, (*val).clone(), external_link);
             self.key_hashes.push(farmhash::fingerprint64(key));
             if self.smallest.is_empty() {
                 self.smallest.extend_from_slice(key);

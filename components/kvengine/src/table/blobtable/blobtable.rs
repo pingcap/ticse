@@ -137,14 +137,19 @@ mod tests {
             external_link.len = value.value_len() as u32;
             external_link.offset = builder.add(key.as_bytes(), &value);
 
-            test_data.push(TestData { blob, external_link});
+            test_data.push(TestData {
+                blob,
+                external_link,
+            });
         }
 
         let file = sstable::InMemFile::new(1, builder.finish());
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
 
         for td in &mut test_data {
-            let blob = table.get(td.external_link.offset, td.external_link.len).unwrap();
+            let blob = table
+                .get(td.external_link.offset, td.external_link.len)
+                .unwrap();
             assert_eq!(td.blob.as_bytes(), blob);
         }
 

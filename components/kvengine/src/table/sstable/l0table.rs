@@ -9,7 +9,7 @@ use moka::sync::SegmentedCache;
 use super::*;
 use crate::{
     max_ts_by_cf,
-    table::{table::Result, Value, ExternalLink},
+    table::{table::Result, ExternalLink, Value},
     LOCK_CF, NUM_CFS, WRITE_CF,
 };
 
