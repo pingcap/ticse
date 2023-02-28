@@ -9,7 +9,7 @@ use super::SSTable;
 use crate::table::{
     search,
     sstable::{Index, BLOCK_FORMAT_V1},
-    table::{self, Value, is_old_version, VALUE_VERSION_LEN},
+    table::{self, is_old_version, Value, VALUE_VERSION_LEN},
     LocalAddr,
 };
 

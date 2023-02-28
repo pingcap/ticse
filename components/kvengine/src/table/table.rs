@@ -73,7 +73,7 @@ pub const VALUE_VERSION_LEN: usize = std::mem::size_of::<u64>();
 
 /// Disk format is: [VAR_PTR_OFF + version: u64 + user_meta_len + data]
 /// Only data is stored in the blob file, eveything else goes in the SST.
-/// 
+///
 /// Where data is:
 /// If extrernal link is set in meta:
 ///     [serialized ExternalLink in little endian format]
@@ -244,7 +244,7 @@ impl Value {
         }
         external_link.serialize(&mut buf[self.user_meta_len()..]);
         let bytes = Bytes::copy_from_slice(buf.as_slice());
-        let buf = unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) }; 
+        let buf = unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) };
         let mut v = Self::new_with_meta_version(
             self.meta | BIT_EXTERNAL_LINK,
             self.version,
@@ -262,11 +262,11 @@ impl Value {
         buf.resize(buf.capacity(), 0);
         if self.user_meta_len > 0 {
             buf[0..self.user_meta_len()].copy_from_slice(self.user_meta());
-        } 
+        }
         let blob_slice = unsafe { slice::from_raw_parts::<u8>(blob.as_ptr(), blob.len()) };
         buf[self.user_meta_len()..].copy_from_slice(blob_slice);
         let bytes = Bytes::copy_from_slice(buf.as_slice());
-        let buf = unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) }; 
+        let buf = unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) };
         let mut v = Self::new_with_meta_version(
             self.meta & !BIT_EXTERNAL_LINK,
             self.version,
