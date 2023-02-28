@@ -1,15 +1,15 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::mem;
+use std::{mem, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 
 use super::SSTable;
 use crate::table::{
-    is_old_version, search,
-    sstable::BLOCK_FORMAT_V1,
-    table::{self, Value, VALUE_VERSION_LEN},
+    search,
+    sstable::{Index, BLOCK_FORMAT_V1},
+    table::{self, Value, is_old_version, VALUE_VERSION_LEN},
     LocalAddr,
 };
 
@@ -181,6 +181,8 @@ enum IterState {
 
 pub struct TableIterator {
     t: SSTable,
+    idx: Arc<Index>,
+    old_idx: Option<Arc<Index>>,
     b_pos: i32,
     bi: BlockIterator,
     old_b_pos: i32,
@@ -195,8 +197,11 @@ pub struct TableIterator {
 
 impl TableIterator {
     pub fn new(t: SSTable, reversed: bool, fill_cache: bool) -> Self {
+        let idx = t.load_index();
         Self {
             t,
+            idx,
+            old_idx: None,
             b_pos: 0,
             bi: BlockIterator::default(),
             old_b_pos: 0,
@@ -224,7 +229,12 @@ impl TableIterator {
         self.b_pos = b_pos;
         let block = self
             .t
-            .load_block(self.b_pos as usize, &mut self.block_buf, self.fill_cache)
+            .load_block(
+                &self.idx,
+                self.b_pos as usize,
+                &mut self.block_buf,
+                self.fill_cache,
+            )
             .unwrap();
         self.bi.set_block(block);
         true
@@ -232,7 +242,9 @@ impl TableIterator {
 
     fn set_old_block(&mut self, b_pos: i32) -> bool {
         self.old_b_pos = b_pos;
+        let old_block = self.get_old_idx();
         let block = match self.t.load_old_block(
+            &old_block,
             self.old_b_pos as usize,
             &mut self.block_buf,
             self.fill_cache,
@@ -249,7 +261,7 @@ impl TableIterator {
 
     fn seek_to_first(&mut self) {
         self.reset();
-        let num_blocks = self.t.idx.num_blocks();
+        let num_blocks = self.idx.num_blocks();
         if num_blocks == 0 {
             self.err = Some(table::Error::EOF);
             return;
@@ -263,7 +275,7 @@ impl TableIterator {
 
     fn seek_to_last(&mut self) {
         self.reset();
-        let num_blocks = self.t.idx.num_blocks();
+        let num_blocks = self.idx.num_blocks();
         if num_blocks == 0 {
             self.err = Some(table::Error::EOF);
             return;
@@ -298,7 +310,7 @@ impl TableIterator {
 
     fn seek_inner(&mut self, key: &[u8]) {
         self.reset();
-        let idx = self.t.idx.seek_block(key);
+        let idx = self.idx.seek_block(key);
         if idx == 0 {
             // The smallest key in our table is already strictly > key. We can return that.
             // This is like a SeekToFirst.
@@ -315,7 +327,7 @@ impl TableIterator {
         self.seek_in_block(idx - 1, key);
         if self.err.is_some() {
             // Case 1. Need to visit block[idx].
-            if idx == self.t.idx.num_blocks() {
+            if idx == self.idx.num_blocks() {
                 // If idx == len(itr.t.blockEndOffsets), then input key is greater than ANY element of table.
                 // There's nothing we can do. Valid() should return false as we seek to end of table.
                 return;
@@ -338,7 +350,7 @@ impl TableIterator {
     fn next_inner(&mut self) {
         self.err = None;
         self.iter_state = IterState::NewVersion;
-        if self.b_pos >= self.t.idx.num_blocks() as i32 {
+        if self.b_pos >= self.idx.num_blocks() as i32 {
             self.err = Some(table::Error::EOF);
             return;
         }
@@ -404,9 +416,18 @@ impl TableIterator {
             && &key[prefix_len..] == self.old_bi.get_diff_key()
     }
 
+    fn get_old_idx(&mut self) -> Arc<Index> {
+        if self.old_idx.is_none() {
+            let old_idx = self.t.load_old_index();
+            self.old_idx = Some(old_idx);
+        }
+        self.old_idx.as_ref().unwrap().clone()
+    }
+
     fn seek_old_block(&mut self) -> Option<table::Error> {
         assert!(self.iter_state == IterState::NewVersion);
-        let mut old_b_pos = self.t.old_idx.seek_block(self.key_buf.chunk()) as i32 - 1;
+        let old_idx = self.get_old_idx();
+        let mut old_b_pos = old_idx.seek_block(self.key_buf.chunk()) as i32 - 1;
         if old_b_pos == -1 {
             old_b_pos = 0;
         }
