@@ -165,9 +165,7 @@ fn truncate_ts_and_verification(context: Arc<Mutex<TruncateTsContext>>) {
                 let key = i_to_key(i);
                 let (value, _) = ctx.client.must_get_key_version(&key, truncate_ts, now);
                 let (cur_value, _) = ctx.client.must_get_key(&key, now);
-                if ctx.keyspace_id.is_none()
-                    || (ctx.keyspace_id.is_some() && ctx.keyspace_id.unwrap() == i_to_keyspace(i))
-                {
+                if ctx.keyspace_id.is_none() || ctx.keyspace_id == Some(i_to_keyspace(i)) {
                     assert_eq!(cur_value, value);
                 } else {
                     // Verify the data out of keyspace is not truncated.
