@@ -330,7 +330,7 @@ impl LoadTaskScheduler {
     }
 
     pub(crate) fn is_finished(&self) -> bool {
-        let mut states = self.states.lock().unwrap();
+        let states = self.states.lock().unwrap();
         states.finished
     }
 }
