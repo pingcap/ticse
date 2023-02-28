@@ -128,9 +128,9 @@ impl BlobTableBuilder {
         let begin_off = self.buf.len();
         self.buf
             .resize(self.buf.len() + mem::size_of::<Checksum>(), 0);
-        self.buf.put_u32_le(value.blob_size() as ValueLength);
-        self.total_blob_size += value.blob_size() as BlobOffset;
-        self.buf.extend_from_slice(value.get_blob());
+        self.buf.put_u32_le(value.value_len() as ValueLength);
+        self.total_blob_size += value.value_len() as BlobOffset;
+        self.buf.extend_from_slice(value.get_value());
         let mut checksum = 0u32;
         if self.checksum_tp == CRC32C {
             checksum = crc32c::crc32c(

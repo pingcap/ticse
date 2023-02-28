@@ -8,7 +8,7 @@ use farmhash;
 use xorf::BinaryFuse8;
 
 use super::super::table::Value;
-use crate::table::{BIT_HAS_OLD_VERSION, VALUE_VERSION_LEN, VALUE_VERSION_OFF};
+use crate::table::{ExternalLink, BIT_HAS_OLD_VERSION, VALUE_VERSION_LEN, VALUE_VERSION_OFF};
 
 pub const CRC32C: u8 = 1;
 pub const PROP_KEY_SMALLEST: &str = "smallest";
@@ -68,12 +68,19 @@ impl EntrySlice {
         self.end_offs.push(self.buf.len() as u32);
     }
 
-    fn append_value(&mut self, val: Value) {
+    fn append_value(&mut self, val: Value, external_link: Option<ExternalLink>) {
         let old_len = self.buf.len();
-        let new_len = old_len + val.encoded_size();
+        let new_len = if let Some(_) = external_link {
+            old_len + val.encoded_size_with_external_link()
+        } else {
+            old_len + val.encoded_size()
+        };
         self.buf.resize(new_len, 0);
         let slice = self.buf.as_mut_slice();
-        val.encode(&mut slice[old_len..]);
+        match external_link {
+            Some(external_link) => val.encode_with_external_link(&mut slice[old_len..], external_link),
+            None => val.encode(&mut slice[old_len..]),
+        }
         self.end_offs.push(new_len as u32);
     }
 
@@ -156,11 +163,11 @@ impl Builder {
         buf.put_slice(val);
     }
 
-    pub fn add(&mut self, key: &[u8], val: &Value) {
+    pub fn add(&mut self, key: &[u8], val: &Value, external_link: Option<ExternalLink>) {
         if self.block_builder.same_last_key(key) {
             self.block_builder
                 .set_last_entry_old_ver_if_zero(val.version);
-            self.old_builder.add_entry(key, (*val).clone());
+            self.old_builder.add_entry(key, (*val).clone(), external_link);
             self.old_entries += 1;
         } else {
             // Only try to finish block when the key is different than last.
@@ -173,7 +180,7 @@ impl Builder {
                     .finish_block(self.sst_fid, self.checksum_tp);
             }
             self.kv_size += (key.len() + val.user_meta_len() + val.value_len()) as u64;
-            self.block_builder.add_entry(key, (*val).clone());
+            self.block_builder.add_entry(key, (*val).clone(), external_link);
             self.key_hashes.push(farmhash::fingerprint64(key));
             if self.smallest.is_empty() {
                 self.smallest.extend_from_slice(key);
@@ -440,11 +447,16 @@ impl BlockBuilder {
         }
     }
 
-    fn add_entry(&mut self, key: &[u8], val: Value) {
+    fn add_entry(&mut self, key: &[u8], val: Value, external_link: Option<ExternalLink>) {
         self.block.tmp_keys.append(key);
-        self.block.tmp_vals.append_value(val.clone());
+        self.block.tmp_vals.append_value(val.clone(), external_link);
         self.block.old_vers.push(0);
-        let entry_size = VALUE_VERSION_OFF + key.len() + val.encoded_size();
+        let encoded_size = if let Some(_) = external_link {
+            val.encoded_size_with_external_link()
+        } else {
+            val.encoded_size()
+        };
+        let entry_size = VALUE_VERSION_OFF + key.len() + encoded_size;
         self.block.entry_sizes.push(entry_size as u32);
         self.block.kv_size += entry_size;
         if self.block.tmp_keys.length() % 64 == 0 {
@@ -652,7 +664,7 @@ mod tests {
         es.append("abc".as_bytes());
         let val_buf = Value::encode_buf(1, &[1], 1, "abc".as_bytes());
         let val = Value::decode(&val_buf);
-        es.append_value(val);
+        es.append_value(val, None);
         // dbg!(es.buf);
         // dbg!(es.end_offs);
     }

@@ -438,14 +438,15 @@ mod tests {
         blob_builder: &mut BlobTableBuilder,
         blob_fid: u64,
         k: &String,
-        v: Value,
-    ) -> Value {
+        v: &mut Value,
+    ) -> ExternalLink {
         assert!(v.value_len() > size_of::<ExternalLink>() + v.user_meta_len());
+        v.set_external_link();
         let mut external_link = ExternalLink::new();
         external_link.fid = blob_fid;
-        external_link.len = v.blob_size() as u32;
+        external_link.len = v.value_len() as u32;
         external_link.offset = blob_builder.add(k.as_bytes(), &v);
-        v.new_with_external_link(&external_link)
+        external_link
     }
 
     #[cfg(test)]
@@ -464,9 +465,8 @@ mod tests {
         for (k, v) in kvs {
             let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
             let mut v = Value::decode(value_buf.as_slice());
-
-            v = test_store_value_in_blob_table(&mut blob_builder, blob_fid, k, v);
-            sst_builder.add(k.as_bytes(), &v);
+            let external_link = test_store_value_in_blob_table(&mut blob_builder, blob_fid, k, &mut v);
+            sst_builder.add(k.as_bytes(), &v, Some(external_link));
         }
 
         let mut buf = BytesMut::with_capacity(sst_builder.estimated_size());

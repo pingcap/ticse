@@ -1258,14 +1258,14 @@ impl CompactL0Helper {
                         Decision::MarkTombStone => {
                             // There may have old versions for this key, so convert to delete tombstone.
                             self.builder
-                                .add(key, &table::Value::new_tombstone(val.version));
+                                .add(key, &table::Value::new_tombstone(val.version), None);
                             iter.next_all_version();
                             continue;
                         }
                     }
                 }
             }
-            self.builder.add(key, &val);
+            self.builder.add(key, &val, None);
             iter.next_all_version();
         }
         if self.builder.is_empty() {
@@ -1373,7 +1373,7 @@ pub(crate) fn compact_tables(
                         Decision::MarkTombStone => {
                             if req.overlap {
                                 // There may have old versions for this key, so convert to delete tombstone.
-                                builder.add(key, &table::Value::new_tombstone(val.version));
+                                builder.add(key, &table::Value::new_tombstone(val.version), None);
                             }
                             iter.next_all_version();
                             continue;
@@ -1381,7 +1381,7 @@ pub(crate) fn compact_tables(
                     }
                 }
             }
-            builder.add(key, &val);
+            builder.add(key, &val, None);
             iter.next_all_version();
         }
         if builder.is_empty() {
@@ -1606,7 +1606,7 @@ fn compact_destroy_range(
                     while iter.valid() {
                         let key = iter.key();
                         if !del_prefixes.cover_prefix(key) {
-                            builder.add(cf, key, &iter.value());
+                            builder.add(cf, key, &iter.value(), None);
                         }
                         iter.next_all_version();
                     }
@@ -1631,7 +1631,7 @@ fn compact_destroy_range(
             while iter.valid() {
                 let key = iter.key();
                 if !del_prefixes.cover_prefix(key) {
-                    builder.add(key, &iter.value());
+                    builder.add(key, &iter.value(), None);
                 }
                 iter.next_all_version();
             }
@@ -1722,7 +1722,7 @@ fn compact_truncate_ts(
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                         // TODO: handle async commit
                         if cf == LOCK_CF || value.version <= truncate_ts {
-                            builder.add(cf, key, &value);
+                            builder.add(cf, key, &value, None);
                         }
                         iter.next_all_version();
                     }
@@ -1750,7 +1750,7 @@ fn compact_truncate_ts(
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                 // TODO: handle async commit
                 if cf as usize == LOCK_CF || value.version <= truncate_ts {
-                    builder.add(key, &value);
+                    builder.add(key, &value, None);
                 }
                 iter.next_all_version();
             }
@@ -1839,7 +1839,7 @@ fn compact_trim_over_bound(
                         if key >= req.end.as_slice() {
                             break;
                         }
-                        builder.add(cf, key, &iter.value());
+                        builder.add(cf, key, &iter.value(), None);
                         iter.next_all_version();
                     }
                 }
@@ -1865,7 +1865,7 @@ fn compact_trim_over_bound(
                 if key >= req.end.as_slice() {
                     break;
                 }
-                builder.add(key, &iter.value());
+                builder.add(key, &iter.value(), None);
                 iter.next_all_version();
             }
             if builder.is_empty() {

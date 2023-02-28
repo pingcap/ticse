@@ -652,7 +652,7 @@ pub(crate) fn build_test_table_with_kvs(kvs: &Vec<(String, String)>, load_filter
     for (k, v) in kvs {
         let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
         let value = &mut Value::decode(value_buf.as_slice());
-        sst_builder.add(k.as_bytes(), value);
+        sst_builder.add(k.as_bytes(), value, None);
     }
 
     let mut buf = BytesMut::with_capacity(sst_builder.estimated_size());
@@ -716,13 +716,13 @@ mod tests {
         for (k, v) in &kvs {
             let val_str = format!("{}_{}", v, 9);
             let val_buf = Value::encode_buf(meta, &[0], 9, val_str.as_bytes());
-            sst_builder.add(k.as_bytes(), &Value::decode(val_buf.as_slice()));
+            sst_builder.add(k.as_bytes(), &Value::decode(val_buf.as_slice()), None);
             let mut r = rand::thread_rng();
             for i in (1..=8).rev() {
                 if r.gen_range(0..4) == 0usize {
                     let val_str = format!("{}_{}", v, i);
                     let val_buf = Value::encode_buf(meta, &[0], i, val_str.as_bytes());
-                    sst_builder.add(k.as_bytes(), &Value::decode(val_buf.as_slice()));
+                    sst_builder.add(k.as_bytes(), &Value::decode(val_buf.as_slice()), None);
                     all_cnt += 1;
                 }
             }

@@ -246,17 +246,17 @@ impl Engine {
                 if rc && prev_key == it.key() {
                     // For read committed CF, we can discard all the old versions.
                 } else {
-                    let v = it.value();
-                    let v = if self.opts.min_blob_size > 0
+                    let mut v = it.value();
+                    if self.opts.min_blob_size > 0
                         && v.value_len() >= self.opts.min_blob_size as usize
                     {
+                        v.set_external_link();
                         external_link.len = v.value_len() as u32;
                         external_link.offset = blob_builder.add(&it.key(), &v);
-                        v.new_with_external_link(&external_link)
+                        l0_builder.add(cf, it.key(), &v, Some(external_link));
                     } else {
-                        v
-                    };
-                    l0_builder.add(cf, it.key(), &v);
+                        l0_builder.add(cf, it.key(), &v, None);
+                    }
                     if rc {
                         prev_key.truncate(0);
                         prev_key.extend_from_slice(it.key());

@@ -180,6 +180,15 @@ impl Value {
         offset + user_meta.len()
     }
 
+    pub fn encode_buf(meta: u8, user_meta: &[u8], version: u64, val: &[u8]) -> Vec<u8> {
+        assert!(!is_external_link(meta));
+        let mut buf = vec![0; VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len() + val.len()];
+        let offset = Self::encode_preamble(&mut buf, meta, version, user_meta);
+        let buf_slice = buf.as_mut_slice();
+        buf_slice[offset..offset + val.len()].copy_from_slice(val);
+        buf
+    }
+
     /// Encode the contents in buf.
     pub(crate) fn encode(&self, buf: &mut [u8]) {
         let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
@@ -192,22 +201,10 @@ impl Value {
         }
     }
 
-    pub fn encode_buf(meta: u8, user_meta: &[u8], version: u64, val: &[u8]) -> Vec<u8> {
-        assert!(!is_external_link(meta));
-        let mut buf = vec![0; VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len() + val.len()];
-        let offset = Self::encode_preamble(&mut buf, meta, version, user_meta);
-        let buf_slice = buf.as_mut_slice();
-        buf_slice[offset..offset + val.len()].copy_from_slice(val);
-        buf
-    }
-
-    pub fn encode_buf_with_external_link(meta: u8, user_meta: &[u8], version: u64, external_link: ExternalLink) -> Vec<u8> {
-        assert!(is_external_link(meta));
-        let mut buf = vec![0; VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len() + ExternalLink::size_of()];
-        let offset = Self::encode_preamble(&mut buf, meta, version, user_meta); 
-        let buf_slice = buf.as_mut_slice();
-        external_link.serialize(&mut buf_slice[offset..offset + ExternalLink::size_of()]);
-        buf
+    pub fn encode_with_external_link(&self,  buf: &mut [u8], external_link: ExternalLink) {
+        assert!(self.is_external_link());
+        let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
+        external_link.serialize(&mut buf[offset..offset + ExternalLink::size_of()]);
     }
 
     pub fn decode(buf: &[u8]) -> Self {
@@ -243,27 +240,6 @@ impl Value {
         }
     }
 
-    /// FIXME: This will be removed
-    /// Encode the contents of external link.
-    pub(crate) fn new_with_external_link(&self, external_link: &ExternalLink) -> Self {
-        let mut buf = Vec::<u8>::with_capacity(self.user_meta_len() + size_of::<ExternalLink>());
-        buf.resize(buf.capacity(), 0);
-        if self.user_meta_len > 0 {
-            buf[0..self.user_meta_len()].copy_from_slice(self.user_meta());
-        }
-        external_link.serialize(&mut buf[self.user_meta_len()..]);
-        let bytes = Bytes::copy_from_slice(buf.as_slice());
-        let buf = unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) };
-        let mut v = Self::new_with_meta_version(
-            self.meta | BIT_EXTERNAL_LINK,
-            self.version,
-            self.user_meta_len,
-            buf,
-        );
-        v.bytes = bytes;
-        v
-    }
-
     // FIXME: This will be removed
     pub fn new_with_value(&self, blob: Bytes) -> Self {
         assert!(self.is_external_link());
@@ -297,10 +273,18 @@ impl Value {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn set_external_link(&mut self) {
+        assert!(!self.is_external_link());
+        self.meta |= BIT_EXTERNAL_LINK;
+    }
+
+    #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
         self.meta == 0 && self.ptr.is_null()
     }
 
+    #[inline(always)]
     pub(crate) fn is_valid(&self) -> bool {
         !self.is_empty()
     }
@@ -315,10 +299,12 @@ impl Value {
         is_external_link(self.meta)
     }
 
+    #[inline(always)]
     pub fn value_len(&self) -> usize {
         self.len as usize
     }
 
+    #[inline(always)]
     pub fn user_meta_len(&self) -> usize {
         self.user_meta_len as usize
     }
@@ -338,20 +324,19 @@ impl Value {
         unsafe { slice::from_raw_parts::<u8>(self.ptr.add(self.user_meta_len()), self.value_len()) }
     }
 
-    /// The data that is stored in blob storage.
     #[inline(always)]
-    pub fn get_blob(&self) -> &[u8] {
-        self.get_value()
+    fn encoded_size_of_preamble(&self) -> usize {
+        VALUE_VERSION_OFF + size_of::<u64>() + self.user_meta_len()
     }
 
-    /// Length of the blob data that is stored in blob storage.
-    pub fn blob_size(&self) -> usize {
-        self.value_len()
-    }
-
-    /// Serialised length of the instance.
+    #[inline(always)]
     pub fn encoded_size(&self) -> usize {
-        VALUE_VERSION_OFF + size_of::<u64>() + self.user_meta_len() + self.blob_size()
+        self.encoded_size_of_preamble() + self.value_len()
+    }
+
+    #[inline(always)]
+    pub fn encoded_size_with_external_link(&self) -> usize {
+        self.encoded_size_of_preamble() + ExternalLink::size_of()
     }
 
     pub fn get_external_link(&self) -> ExternalLink {
