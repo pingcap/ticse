@@ -408,17 +408,11 @@ impl LoadTaskWorker {
                     compression_type,
                 } => {
                     if self.scheduler.is_canceled() {
-                        warn!(
-                            "task {} is canceled, do not build",
-                            self.task_ctx.start_ts
-                        );
+                        warn!("task {} is canceled, do not build", self.task_ctx.start_ts);
                         return;
                     }
                     if self.scheduler.is_finished() {
-                        warn!(
-                            "task {} is finished, skip build",
-                            self.task_ctx.start_ts
-                        );
+                        warn!("task {} is finished, skip build", self.task_ctx.start_ts);
                         return;
                     }
                     if let Err(err) = self.build(chunk_ids, compression_type) {
