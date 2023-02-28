@@ -9,10 +9,10 @@ use crate::{
     apply::ChangeSet, metrics::KVENGINE_LEVEL_WRITE_VEC, table::sstable::LocalFile, EngineCore, *,
 };
 
-pub const BIT_BLOB: u32 = 1 << 31;
+pub const BLOB_LEVEL: u32 = 1 << 31;
 
 pub fn is_blob_file(flags: u32) -> bool {
-    flags & BIT_BLOB > 0
+    flags == BLOB_LEVEL
 }
 
 impl EngineCore {
@@ -29,7 +29,7 @@ impl EngineCore {
                 ids.insert(flush.get_l0_create().id, 0);
             }
             if flush.has_blob_create() {
-                ids.insert(flush.get_blob_create().id, BIT_BLOB);
+                ids.insert(flush.get_blob_create().id, BLOB_LEVEL);
             }
         }
         if cs.has_compaction() {
@@ -70,7 +70,7 @@ impl EngineCore {
                 ids.insert(tbl.id, tbl.level);
             }
             for blob in ingest_files.get_blob_creates() {
-                ids.insert(blob.id, BIT_BLOB);
+                ids.insert(blob.id, BLOB_LEVEL);
             }
         }
         self.load_tables_by_ids(cs.shard_id, cs.shard_ver, ids, &mut cs, use_direct_io)?;
@@ -79,7 +79,7 @@ impl EngineCore {
 
     fn collect_snap_ids(&self, snap: &kvenginepb::Snapshot, ids: &mut HashMap<u64, u32>) {
         for blob in snap.get_blob_creates() {
-            ids.insert(blob.id, BIT_BLOB);
+            ids.insert(blob.id, BLOB_LEVEL);
         }
         for l0 in snap.get_l0_creates() {
             ids.insert(l0.id, 0);

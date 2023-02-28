@@ -124,7 +124,7 @@ impl SnapAccessCore {
                 ids.insert(ln.id, ln.level);
             }
             for blob in snap.get_blob_creates() {
-                ids.insert(blob.id, BIT_BLOB);
+                ids.insert(blob.id, BLOB_LEVEL);
             }
         }
         let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(ids.len());
@@ -210,7 +210,7 @@ impl SnapAccessCore {
             end: self.clone_end_key(),
             bound: None,
             bound_include: false,
-            blob_table_map: Some(self.data.blob_table_map.clone()),
+            blob_table_map: self.data.blob_table_map.clone(),
         }
     }
 
@@ -228,13 +228,17 @@ impl SnapAccessCore {
 
     fn fetch_value_data(&self, v: table::Value) -> table::Value {
         assert!(v.is_external_link());
-        let external_link = v.get_external_link();
-        let blob_table = self.data.blob_table_map.get(&external_link.fid).unwrap();
-        v.new_with_value(
-            blob_table
-                .get(external_link.offset, external_link.len)
-                .unwrap(),
-        )
+        if let Some(blob_table_map) = &self.data.blob_table_map {
+            let external_link = v.get_external_link();
+            let blob_table = blob_table_map.get(&external_link.fid).unwrap();
+            v.new_with_value(
+                blob_table
+                    .get(external_link.offset, external_link.len)
+                    .unwrap(),
+            )
+        } else {
+            panic!("Trying to fetch a blob but the file id map is missing");
+        }
     }
 
     fn get_value(
@@ -429,14 +433,16 @@ impl SnapAccessCore {
             l0.set_biggest(v.biggest().to_vec());
             snap.mut_l0_creates().push(l0);
         }
-        for v in &self.data.blob_tbls {
-            count += 1;
-            // FIXME: Overlap check
-            let mut blob = pb::BlobCreate::new();
-            blob.set_id(v.id());
-            blob.set_smallest(v.smallest_key().to_vec());
-            blob.set_biggest(v.biggest_key().to_vec());
-            snap.mut_blob_creates().push(blob);
+        if let Some(blob_tbls) = &self.data.blob_tbls {
+            for v in blob_tbls {
+                count += 1;
+                // FIXME: Overlap check
+                let mut blob = pb::BlobCreate::new();
+                blob.set_id(v.id());
+                blob.set_smallest(v.smallest_key().to_vec());
+                blob.set_biggest(v.biggest_key().to_vec());
+                snap.mut_blob_creates().push(blob);
+            }
         }
         self.data.for_each_level(|cf, lh| {
             if cf == LOCK_CF {

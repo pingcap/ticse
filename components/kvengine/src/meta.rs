@@ -54,7 +54,7 @@ impl ShardMeta {
             meta.add_file(
                 blob.id,
                 -1,
-                BIT_BLOB,
+                BLOB_LEVEL,
                 blob.get_smallest(),
                 blob.get_biggest(),
             );
@@ -335,7 +335,7 @@ impl ShardMeta {
             self.add_file(
                 blob.id,
                 -1,
-                BIT_BLOB,
+                BLOB_LEVEL,
                 blob.get_smallest(),
                 blob.get_biggest(),
             );
@@ -469,7 +469,7 @@ impl ShardMeta {
             self.add_file(
                 blob_tbl.id,
                 -1,
-                BIT_BLOB,
+                BLOB_LEVEL,
                 blob_tbl.get_smallest(),
                 blob_tbl.get_biggest(),
             );
@@ -688,7 +688,7 @@ impl FileMeta {
 
     pub(crate) fn get_level(&self) -> u32 {
         if self.is_blob_file() {
-            BIT_BLOB
+            BLOB_LEVEL
         } else {
             self.level as u32
         }

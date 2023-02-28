@@ -212,19 +212,26 @@ impl super::Shard {
         let mut partial_l0s = 0;
         let mut partial_blobs = 0;
         let l0_table_count = data.l0_tbls.len();
-        let blob_table_count = data.blob_tbls.len();
+        let blob_table_count;
         let mut l0_table_size = 0;
-        // FIXME: Calculate the total size of blob files.
         let mut blob_table_size = 0;
-        for blob_tbl in data.blob_tbls.as_slice() {
-            if self.cover_full_table(blob_tbl.smallest_key(), blob_tbl.biggest_key()) {
-                blob_table_size += blob_tbl.size();
-            } else {
-                blob_table_size += blob_tbl.size() / 2;
-                partial_blobs += 1;
+        if let Some(blob_tbls) = &data.blob_tbls {
+            blob_table_count = blob_tbls.len();
+            // FIXME: Calculate the total size of blob files.
+            let mut blob_table_size = 0;
+            for blob_tbl in blob_tbls.as_slice() {
+                if self.cover_full_table(blob_tbl.smallest_key(), blob_tbl.biggest_key()) {
+                    blob_table_size += blob_tbl.size();
+                } else {
+                    blob_table_size += blob_tbl.size() / 2;
+                    partial_blobs += 1;
+                }
             }
+            total_size += blob_table_size;
+        } else {
+            blob_table_size = 0;
+            blob_table_count = 0;
         }
-        total_size += blob_table_size;
         for l0_tbl in data.l0_tbls.as_slice() {
             if self.cover_full_table(l0_tbl.smallest(), l0_tbl.biggest()) {
                 l0_table_size += l0_tbl.size();

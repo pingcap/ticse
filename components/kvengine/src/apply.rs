@@ -75,13 +75,19 @@ impl ChangeSet {
 pub(crate) fn create_snapshot_tables(
     snap: &kvenginepb::Snapshot,
     tables: &ChangeSet,
-) -> (Vec<L0Table>, Vec<BlobTable>, [ShardCF; 3]) {
-    let mut blob_tbls = vec![];
-    for blob_create in snap.get_blob_creates() {
-        let blob_tbl = tables.blob_tables.get(&blob_create.id).unwrap().clone();
-        blob_tbls.push(blob_tbl);
-    }
-    blob_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
+) -> (Vec<L0Table>, Option<Vec<BlobTable>>, [ShardCF; 3]) {
+    let blob_creates = snap.get_blob_creates();
+    let blob_tbls = if !blob_creates.is_empty() {
+        let mut blob_tbls = vec![];
+        for blob_create in blob_creates {
+            let blob_tbl = tables.blob_tables.get(&blob_create.id).unwrap().clone();
+            blob_tbls.push(blob_tbl);
+        }
+        blob_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
+        Some(blob_tbls)
+    } else {
+        None
+    };
 
     let mut l0_tbls = vec![];
     for l0_create in snap.get_l0_creates() {
@@ -169,8 +175,6 @@ impl EngineCore {
         if flush.has_l0_create() {
             let l0_id = flush.get_l0_create().get_id();
             let l0_tbl = cs.l0_tables.get(&l0_id).unwrap().clone();
-            let blob_id = flush.get_blob_create().get_id();
-            let blob_tbl = cs.blob_tables.get(&blob_id);
             let old_data = shard.get_data();
             let mut new_mem_tbls = old_data.mem_tbls.clone();
             let last = new_mem_tbls.pop().unwrap();
@@ -186,14 +190,27 @@ impl EngineCore {
                     cs.sequence,
                 );
             }
-
-            let mut new_blob_tbls: Vec<BlobTable> =
-                Vec::with_capacity(old_data.blob_tbls.len() + 1);
-            if let Some(blob_tbl) = blob_tbl {
-                new_blob_tbls.push((*blob_tbl).clone());
-                new_blob_tbls.extend_from_slice(old_data.blob_tbls.as_slice());
-            }
-
+            let blob_id = flush.get_blob_create().get_id();
+            let new_blob_tbls = if let Some(blob_tbl) = cs.blob_tables.get(&blob_id) {
+                let mut new_blob_tbls = Vec::with_capacity(1);
+                new_blob_tbls.push(blob_tbl.clone());
+                Some(new_blob_tbls)
+            } else {
+                None
+            };
+            let new_blob_tbls = if let Some(blob_tbls) = &old_data.blob_tbls {
+                let mut new_blob_tbls = if let Some(new_blob_tbls) = new_blob_tbls {
+                    new_blob_tbls
+                } else {
+                    Vec::with_capacity(blob_tbls.len())
+                };
+                new_blob_tbls.extend_from_slice(blob_tbls.as_slice());
+                Some(new_blob_tbls)
+            } else if let Some(new_blob_tbls) = new_blob_tbls {
+                Some(new_blob_tbls)
+            } else {
+                None
+            };
             let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + 1);
             new_l0_tbls.push(l0_tbl);
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
@@ -275,16 +292,18 @@ impl EngineCore {
                 }
                 !is_deleted
             });
-            new_blobs.retain(|x| {
-                let is_deleted = comp.get_top_deletes().contains(&x.id());
-                if is_deleted {
-                    del_files.insert(
-                        x.id(),
-                        shard.cover_full_table(x.smallest_key(), x.biggest_key()),
-                    );
-                }
-                !is_deleted
-            });
+            if let Some(new_blobs) = &mut new_blobs {
+                new_blobs.retain(|x| {
+                    let is_deleted = comp.get_top_deletes().contains(&x.id());
+                    if is_deleted {
+                        del_files.insert(
+                            x.id(),
+                            shard.cover_full_table(x.smallest_key(), x.biggest_key()),
+                        );
+                    }
+                    !is_deleted
+                });
+            }
             for cf in 0..NUM_CFS {
                 let new_l1 = self.new_level(shard, cs, &data, cf, &mut del_files, true);
                 new_cfs[cf].set_level(new_l1);
@@ -320,10 +339,10 @@ impl EngineCore {
         data: &ShardData,
         cs: &ChangeSet,
         tc: &pb::TableChange,
-    ) -> (Vec<L0Table>, Vec<BlobTable>, [ShardCF; 3]) {
+    ) -> (Vec<L0Table>, Option<Vec<BlobTable>>, [ShardCF; 3]) {
         let mut new_l0s = data.l0_tbls.clone();
-        let mut new_blobs = data.blob_tbls.clone();
         let mut new_cfs = data.cfs.clone();
+        let mut new_blobs = data.blob_tbls.clone();
         // Group files by cf and level.
         let mut grouped = HashMap::new();
         for deleted in tc.get_table_deletes() {
@@ -351,15 +370,16 @@ impl EngineCore {
                         .map(|id| cs.l0_tables.get(&id).unwrap().clone()),
                 );
                 new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
-
-                new_blobs.retain(|blob| !deletes.contains(&blob.id()));
-                new_blobs.extend(
-                    creates
-                        .into_iter()
-                        .filter(|id: &u64| cs.blob_tables.get(id).is_some())
-                        .map(|id| (*(cs.blob_tables.get(&id).unwrap())).clone()),
-                );
-                new_blobs.sort_by(|a, b| b.version().cmp(&a.version()));
+                if let Some(new_blobs) = &mut new_blobs {
+                    new_blobs.retain(|blob| !deletes.contains(&blob.id()));
+                    new_blobs.extend(
+                        creates
+                            .into_iter()
+                            .filter(|id: &u64| cs.blob_tables.get(id).is_some())
+                            .map(|id| (*(cs.blob_tables.get(&id).unwrap())).clone()),
+                    );
+                    new_blobs.sort_by(|a, b| b.version().cmp(&a.version()));
+                }
             } else {
                 let old_level = new_cfs[cf].get_level(level);
                 let mut new_level_tables = old_level.tables.as_ref().clone();
@@ -555,15 +575,17 @@ impl EngineCore {
         let old_data = shard.get_data();
 
         let mut new_blob_tbls = old_data.blob_tbls.clone();
-        for blob_table_create in ingest_files.get_blob_creates() {
-            let blob_table = cs
-                .blob_tables
-                .get(&blob_table_create.get_id())
-                .unwrap()
-                .clone();
-            new_blob_tbls.push(blob_table);
+        if let Some(new_blob_tbls) = &mut new_blob_tbls {
+            for blob_table_create in ingest_files.get_blob_creates() {
+                let blob_table = cs
+                    .blob_tables
+                    .get(&blob_table_create.get_id())
+                    .unwrap()
+                    .clone();
+                new_blob_tbls.push(blob_table);
+            }
+            new_blob_tbls.sort_unstable_by(|a, b| b.version().cmp(&a.version()));
         }
-        new_blob_tbls.sort_unstable_by(|a, b| b.version().cmp(&a.version()));
 
         let mut new_l0s = old_data.l0_tbls.clone();
         for l0_create in ingest_files.get_l0_creates() {

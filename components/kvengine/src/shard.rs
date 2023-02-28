@@ -541,7 +541,7 @@ impl ShardData {
             false,
             vec![CFTable::new()],
             vec![],
-            vec![],
+            None,
             [ShardCF::new(0), ShardCF::new(1), ShardCF::new(2)],
         )
     }
@@ -554,14 +554,19 @@ impl ShardData {
         trim_over_bound: bool,
         mem_tbls: Vec<memtable::CFTable>,
         l0_tbls: Vec<L0Table>,
-        blob_tbls: Vec<BlobTable>,
+        blob_tbls: Option<Vec<BlobTable>>,
         cfs: [ShardCF; 3],
     ) -> Self {
         assert!(!mem_tbls.is_empty());
-        let mut blob_table_map = HashMap::new();
-        for blob_table in &blob_tbls {
-            blob_table_map.insert(blob_table.id(), blob_table.clone());
-        }
+        let blob_table_map = if let Some(blob_tbls) = &blob_tbls {
+            let mut blob_table_map = HashMap::new();
+            for blob_table in blob_tbls {
+                blob_table_map.insert(blob_table.id(), blob_table.clone());
+            }
+            Some(blob_table_map)
+        } else {
+            None
+        };
 
         Self {
             core: Arc::new(ShardDataCore {
@@ -588,9 +593,9 @@ pub(crate) struct ShardDataCore {
     pub(crate) trim_over_bound: bool,
     pub(crate) mem_tbls: Vec<memtable::CFTable>,
     pub(crate) l0_tbls: Vec<L0Table>,
-    pub(crate) blob_tbls: Vec<BlobTable>,
+    pub(crate) blob_tbls: Option<Vec<BlobTable>>,
     pub(crate) cfs: [ShardCF; 3],
-    pub(crate) blob_table_map: HashMap<u64, BlobTable>,
+    pub(crate) blob_table_map: Option<HashMap<u64, BlobTable>>,
 }
 
 impl ShardDataCore {
@@ -607,8 +612,10 @@ impl ShardDataCore {
         for l0 in &self.l0_tbls {
             files.push(l0.id());
         }
-        for blob in &self.blob_tbls {
-            files.push(blob.id());
+        if let Some(blob_tbls) = &self.blob_tbls {
+            for blob in blob_tbls {
+                files.push(blob.id());
+            }
         }
         self.for_each_level(|_cf, lh| {
             for tbl in lh.tables.iter() {

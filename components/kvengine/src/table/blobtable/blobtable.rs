@@ -138,7 +138,7 @@ mod tests {
             external_link.offset = builder.add(key.as_bytes(), &value);
             value = value.new_with_external_link(&external_link);
             assert!(value.is_external_link());
-            assert_eq!(value.value_len(), value.blob_size() - value.user_meta_len());
+            assert_eq!(value.value_len(), std::mem::size_of::<ExternalLink>());
             assert_eq!(value.get_external_link(), external_link);
 
             test_data.push(TestData { value, blob });

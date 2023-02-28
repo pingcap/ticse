@@ -50,7 +50,7 @@ impl Default for Options {
             preparation_concurrency: Default::default(),
             max_mem_table_size: 96 << 20,
             allow_fallback_local: true,
-            min_blob_size: 20,
+            min_blob_size: 0,
         }
     }
 }

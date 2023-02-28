@@ -67,12 +67,22 @@ impl Engine {
                     new_l0s.push(l0.clone());
                 }
             }
-            let mut new_blobs = vec![];
-            for blob_table in &old_data.blob_tbls {
-                if new_shard.overlap_table(blob_table.smallest_key(), blob_table.biggest_key()) {
-                    new_blobs.push(blob_table.clone());
+            let new_blobs = if let Some(blob_tbls) = &old_data.blob_tbls {
+                let mut new_blobs = vec![];
+                for blob_table in blob_tbls {
+                    if new_shard.overlap_table(blob_table.smallest_key(), blob_table.biggest_key())
+                    {
+                        new_blobs.push(blob_table.clone());
+                    }
                 }
-            }
+                if new_blobs.is_empty() {
+                    None
+                } else {
+                    Some(new_blobs)
+                }
+            } else {
+                None
+            };
             let mut new_cfs = [ShardCF::new(0), ShardCF::new(1), ShardCF::new(2)];
             for cf in 0..NUM_CFS {
                 let old_scf = old_data.get_cf(cf);
@@ -218,10 +228,12 @@ impl Engine {
         let old_data = old_shard.get_data();
         let mem_tbls = old_data.mem_tbls.clone();
         let mut blob_tbls = old_data.blob_tbls.clone();
-        for blob_table in source.blob_tables.values() {
-            blob_tbls.push(blob_table.clone())
+        if let Some(blob_tbls) = &mut blob_tbls {
+            for blob_table in source.blob_tables.values() {
+                blob_tbls.push(blob_table.clone())
+            }
+            blob_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
         }
-        blob_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
         let mut l0_tbls = old_data.l0_tbls.clone();
         for l0 in source.l0_tables.values() {
             l0_tbls.push(l0.clone())

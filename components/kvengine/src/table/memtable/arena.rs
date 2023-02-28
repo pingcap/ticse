@@ -14,7 +14,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use rand::Rng;
 
 use super::{
-    super::table::{Value, VALUE_VERSION_OFF, VALUE_VERSION_LEN},
+    super::table::{Value, VALUE_VERSION_LEN, VALUE_VERSION_OFF},
     skl::{deref, Node, MAX_HEIGHT},
     WriteBatchEntry,
 };
