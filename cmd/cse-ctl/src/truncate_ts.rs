@@ -324,7 +324,6 @@ async fn resolve_async_commit_locks(
         async_commit_only: true,
         ..Default::default()
     };
-
     let result = tikv_client
         .cleanup_locks(range.unwrap_or_default(), &safepoint, options)
         .await?;
