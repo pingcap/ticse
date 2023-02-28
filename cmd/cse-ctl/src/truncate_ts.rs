@@ -298,7 +298,6 @@ async fn query_max_ts_store(
     }
 }
 
-
 async fn resolve_async_commit_locks(
     config: &TruncateTsConfig,
     range: Option<(Vec<u8>, Vec<u8>)>,

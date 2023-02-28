@@ -6348,6 +6348,7 @@ dependencies = [
  "kvengine",
  "kvproto",
  "pd_client",
+ "quick-xml 0.23.1",
  "rand 0.8.3",
  "regex",
  "rfengine",

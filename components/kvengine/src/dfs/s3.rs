@@ -671,7 +671,7 @@ struct ListObjectContent {
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
-struct Tagging {
+pub struct Tagging {
     tag_set: TagSet,
 }
 
@@ -682,6 +682,10 @@ impl Tagging {
                 tag: vec![Tag::new_deleted()],
             },
         }
+    }
+
+    pub fn add_tag(&mut self, key: String, value: String) {
+        self.tag_set.tag.push(Tag { key, value });
     }
 
     fn has_deleted_tag(&self) -> bool {

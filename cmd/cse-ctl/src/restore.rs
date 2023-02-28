@@ -2,8 +2,7 @@
 
 use std::{
     path::PathBuf,
-    sync::mpsc::SyncSender,
-    sync::Arc,
+    sync::{mpsc::SyncSender, Arc},
     time::{SystemTime, UNIX_EPOCH},
 };
 
