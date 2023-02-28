@@ -8,7 +8,7 @@ use farmhash;
 use xorf::BinaryFuse8;
 
 use super::super::table::Value;
-use crate::table::{BIT_HAS_OLD_VERSION, VALUE_VERSION_LEN};
+use crate::table::{BIT_HAS_OLD_VERSION, VALUE_VERSION_LEN, VALUE_VERSION_OFF};
 
 pub const CRC32C: u8 = 1;
 pub const PROP_KEY_SMALLEST: &str = "smallest";
@@ -172,7 +172,7 @@ impl Builder {
                 self.old_builder
                     .finish_block(self.sst_fid, self.checksum_tp);
             }
-            self.kv_size += (key.len() + val.value_len()) as u64;
+            self.kv_size += (key.len() + val.user_meta_len() + val.value_len()) as u64;
             self.block_builder.add_entry(key, (*val).clone());
             self.key_hashes.push(farmhash::fingerprint64(key));
             if self.smallest.is_empty() {
@@ -444,7 +444,7 @@ impl BlockBuilder {
         self.block.tmp_keys.append(key);
         self.block.tmp_vals.append_value(val.clone());
         self.block.old_vers.push(0);
-        let entry_size = 2 + key.len() + val.encoded_size();
+        let entry_size = VALUE_VERSION_OFF + key.len() + val.encoded_size();
         self.block.entry_sizes.push(entry_size as u32);
         self.block.kv_size += entry_size;
         if self.block.tmp_keys.length() % 64 == 0 {

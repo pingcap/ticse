@@ -129,7 +129,7 @@ mod tests {
 
         for i in 0..128 {
             let key = format!("key_{}", i);
-            let blob = get_blob_text(32, &mut rng);
+            let blob = get_blob_text(64, &mut rng);
             let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
             let mut value = Value::decode(encoded.as_slice());
             // In this test assume that all values are converted to external links.

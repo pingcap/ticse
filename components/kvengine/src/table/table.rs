@@ -71,7 +71,9 @@ pub const VALUE_VERSION_OFF: usize = 2;
 // Size in bytes of the version field.
 pub const VALUE_VERSION_LEN: usize = std::mem::size_of::<u64>();
 
-/// Disk format is: [VAR_PTR_OFF + version: u64 + [user_meta_len + data]]
+/// Disk format is: [VAR_PTR_OFF + version: u64 + user_meta_len + data]
+/// Only data is stored in the blob file, eveything else goes in the SST.
+/// 
 /// Where data is:
 /// If extrernal link is set in meta:
 ///     [serialized ExternalLink in little endian format]
@@ -84,7 +86,7 @@ pub struct ExternalLink {
     pub(crate) fid: u64,
     /// Absolute offset within the file. Apparently SST max size is <= 4GB.
     pub(crate) offset: u32,
-    /// Original value length + user_meta_len.
+    /// Original value length.
     pub(crate) len: u32,
 }
 
@@ -135,13 +137,13 @@ unsafe impl Send for Value {}
 // As long as the value is never escaped, there will be no dangling pointer.
 #[derive(Debug, Clone)]
 pub struct Value {
-    /// Points to start of user_meta_len at offset VALUE_VERSION_OFF + serialized_len(version).
+    /// Points to start of user_meta_len at offset VALUE_VERSION_OFF + serialized(version).
     ptr: *const u8,
     /// Bit flags
     pub meta: u8,
     /// User defined opaque meta data,
     user_meta_len: u8,
-    /// Length of the data, doesn't include the user_meta_len
+    /// Length of the data.
     len: u32,
     /// The row version
     pub version: u64,
@@ -221,6 +223,7 @@ impl Value {
         user_meta_len: u8,
         buf: &[u8],
     ) -> Self {
+        assert!(buf.len() >= user_meta_len as usize);
         Self {
             ptr: buf.as_ptr(),
             meta,
@@ -231,6 +234,7 @@ impl Value {
         }
     }
 
+    /// FIXME: This will be removed
     /// Encode the contents of external link.
     pub(crate) fn new_with_external_link(&self, external_link: &ExternalLink) -> Self {
         let mut buf = Vec::<u8>::with_capacity(self.user_meta_len() + size_of::<ExternalLink>());
@@ -240,7 +244,7 @@ impl Value {
         }
         external_link.serialize(&mut buf[self.user_meta_len()..]);
         let bytes = Bytes::copy_from_slice(buf.as_slice());
-        let buf = unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) };
+        let buf = unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) }; 
         let mut v = Self::new_with_meta_version(
             self.meta | BIT_EXTERNAL_LINK,
             self.version,
@@ -251,16 +255,25 @@ impl Value {
         v
     }
 
+    // FIXME: This will be removed
     pub fn new_with_value(&self, blob: Bytes) -> Self {
         assert!(self.is_external_link());
-        let buf = unsafe { slice::from_raw_parts::<u8>(blob.as_ptr(), blob.len()) };
+        let mut buf = Vec::<u8>::with_capacity(self.user_meta_len() + blob.len());
+        buf.resize(buf.capacity(), 0);
+        if self.user_meta_len > 0 {
+            buf[0..self.user_meta_len()].copy_from_slice(self.user_meta());
+        } 
+        let blob_slice = unsafe { slice::from_raw_parts::<u8>(blob.as_ptr(), blob.len()) };
+        buf[self.user_meta_len()..].copy_from_slice(blob_slice);
+        let bytes = Bytes::copy_from_slice(buf.as_slice());
+        let buf = unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) }; 
         let mut v = Self::new_with_meta_version(
             self.meta & !BIT_EXTERNAL_LINK,
             self.version,
             self.user_meta_len,
-            buf,
+            &buf,
         );
-        v.bytes = blob;
+        v.bytes = bytes;
         v
     }
 
@@ -319,17 +332,17 @@ impl Value {
     /// The data that is stored in blob storage.
     #[inline(always)]
     pub fn get_blob(&self) -> &[u8] {
-        unsafe { slice::from_raw_parts::<u8>(self.ptr, self.blob_size()) }
+        self.get_value()
     }
 
     /// Length of the blob data that is stored in blob storage.
     pub fn blob_size(&self) -> usize {
-        (self.user_meta_len() + self.value_len()) as usize
+        self.value_len()
     }
 
     /// Serialised length of the instance.
     pub fn encoded_size(&self) -> usize {
-        VALUE_VERSION_OFF + size_of::<u64>() + self.blob_size()
+        VALUE_VERSION_OFF + size_of::<u64>() + self.user_meta_len() + self.blob_size()
     }
 
     pub fn get_external_link(&self) -> ExternalLink {
