@@ -116,8 +116,8 @@ mod tests {
     }
 
     struct TestData {
-        value: Value,
         blob: String,
+        external_link: ExternalLink,
     }
 
     #[test]
@@ -131,27 +131,21 @@ mod tests {
             let key = format!("key_{}", i);
             let blob = get_blob_text(64, &mut rng);
             let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
-            let mut value = Value::decode(encoded.as_slice());
+            let value = Value::decode(encoded.as_slice());
             // In this test assume that all values are converted to external links.
             let mut external_link = ExternalLink::new();
             external_link.len = value.blob_size() as u32;
             external_link.offset = builder.add(key.as_bytes(), &value);
-            value = value.new_with_external_link(&external_link);
-            assert!(value.is_external_link());
-            assert_eq!(value.value_len(), std::mem::size_of::<ExternalLink>());
-            assert_eq!(value.get_external_link(), external_link);
 
-            test_data.push(TestData { value, blob });
+            test_data.push(TestData { blob, external_link});
         }
 
         let file = sstable::InMemFile::new(1, builder.finish());
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
 
         for td in &mut test_data {
-            let external_link = td.value.get_external_link();
-            let blob = table.get(external_link.offset, external_link.len).unwrap();
-            let v = td.value.new_with_value(blob);
-            assert_eq!(td.blob.as_bytes(), v.get_value());
+            let blob = table.get(td.external_link.offset, td.external_link.len).unwrap();
+            assert_eq!(td.blob.as_bytes(), blob);
         }
 
         assert_eq!(table.smallest_key, format!("key_{}", 0));

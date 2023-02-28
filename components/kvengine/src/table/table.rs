@@ -109,7 +109,7 @@ impl ExternalLink {
         Default::default()
     }
 
-    pub(crate) fn deserialize(&mut self, buf: &[u8]) -> u8 {
+    fn deserialize(&mut self, buf: &[u8]) -> u8 {
         let mut offset: usize = 0;
         self.fid = LittleEndian::read_u64(&buf[offset..]);
         offset += size_of::<u64>();
@@ -119,7 +119,7 @@ impl ExternalLink {
         size_of::<Self>().try_into().unwrap()
     }
 
-    pub(crate) fn serialize(&self, buf: &mut [u8]) -> u8 {
+    fn serialize(&self, buf: &mut [u8]) -> u8 {
         let mut offset: usize = 0;
         LittleEndian::write_u64(&mut buf[offset..], self.fid);
         offset += size_of::<u64>();
@@ -128,6 +128,11 @@ impl ExternalLink {
         LittleEndian::write_u32(&mut buf[offset..], self.len);
         size_of::<Self>().try_into().unwrap()
     }
+
+    fn size_of() -> usize {
+        std::mem::size_of::<Self>()
+    }
+    
 }
 
 unsafe impl Send for Value {}
@@ -164,21 +169,21 @@ impl Value {
         }
     }
 
+    fn encode_preamble(buf: &mut [u8], meta: u8, version: u64, user_meta: &[u8]) -> usize {
+        buf[0] = meta;
+        buf[1] = user_meta.len() as u8;
+        let mut offset = VALUE_VERSION_OFF;
+        offset += Version::serialize(&mut buf[offset..], version);
+        if user_meta.len() > 0 {
+            buf[offset..offset + user_meta.len()].copy_from_slice(user_meta);
+        }
+        offset + user_meta.len()
+    }
+
     /// Encode the contents in buf.
     pub(crate) fn encode(&self, buf: &mut [u8]) {
-        buf[0] = self.meta;
-        buf[1] = self.user_meta_len;
-        let mut offset = VALUE_VERSION_OFF;
-        offset += Version::serialize(&mut buf[offset..], self.version);
+        let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
         unsafe {
-            if self.user_meta_len > 0 {
-                ptr::copy(
-                    self.ptr,
-                    buf[offset..].as_mut_ptr(),
-                    self.user_meta_len as usize,
-                )
-            }
-            offset += self.user_meta_len();
             ptr::copy(
                 self.ptr.add(self.user_meta_len()),
                 buf[offset..].as_mut_ptr(),
@@ -190,14 +195,18 @@ impl Value {
     pub fn encode_buf(meta: u8, user_meta: &[u8], version: u64, val: &[u8]) -> Vec<u8> {
         assert!(!is_external_link(meta));
         let mut buf = vec![0; VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len() + val.len()];
+        let offset = Self::encode_preamble(&mut buf, meta, version, user_meta);
         let buf_slice = buf.as_mut_slice();
-        buf_slice[0] = meta;
-        buf_slice[1] = user_meta.len() as u8;
-        let mut offset = VALUE_VERSION_OFF;
-        offset += Version::serialize(&mut buf_slice[offset..], version);
-        buf_slice[offset..offset + user_meta.len()].copy_from_slice(user_meta);
-        offset += user_meta.len();
         buf_slice[offset..offset + val.len()].copy_from_slice(val);
+        buf
+    }
+
+    pub fn encode_buf_with_external_link(meta: u8, user_meta: &[u8], version: u64, external_link: ExternalLink) -> Vec<u8> {
+        assert!(is_external_link(meta));
+        let mut buf = vec![0; VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len() + ExternalLink::size_of()];
+        let offset = Self::encode_preamble(&mut buf, meta, version, user_meta); 
+        let buf_slice = buf.as_mut_slice();
+        external_link.serialize(&mut buf_slice[offset..offset + ExternalLink::size_of()]);
         buf
     }
 
