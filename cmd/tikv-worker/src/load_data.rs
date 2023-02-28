@@ -185,7 +185,6 @@ impl KvPair {
 }
 
 pub struct KvPairsReader {
-    file_idx: usize,
     key_buf: Vec<u8>,
     val_buf: Vec<u8>,
     val_base_len: usize,
@@ -195,14 +194,13 @@ pub struct KvPairsReader {
 }
 
 impl KvPairsReader {
-    fn new(file_idx: usize, start_ts: u64, commit_ts: u64, count: usize, mut file: File) -> Self {
+    fn new(start_ts: u64, commit_ts: u64, count: usize, mut file: File) -> Self {
         file.seek(SeekFrom::Start(0)).unwrap();
         let buf_reader = BufReader::with_capacity(64 * 1024, file);
         let um = UserMeta::new(start_ts, commit_ts);
         let val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
         let val_base_len = val_buf.len();
         Self {
-            file_idx,
             key_buf: vec![],
             val_buf,
             val_base_len,
@@ -915,7 +913,6 @@ fn flush_to_local_file(
         let _ = file.write(&buf)?;
     }
     Ok(KvPairsReader::new(
-        file_idx,
         task_ctx.start_ts,
         task_ctx.commit_ts,
         kv_pairs.len(),
