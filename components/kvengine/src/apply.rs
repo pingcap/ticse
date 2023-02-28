@@ -190,10 +190,10 @@ impl EngineCore {
                     cs.sequence,
                 );
             }
-            let blob_id = flush.get_blob_create().get_id();
-            let new_blob_tbls = if let Some(blob_tbl) = cs.blob_tables.get(&blob_id) {
+            let new_blob_tbls = if flush.has_blob_create() {
+                let blob_id = flush.get_blob_create().get_id();
                 let mut new_blob_tbls = Vec::with_capacity(1);
-                new_blob_tbls.push(blob_tbl.clone());
+                new_blob_tbls.push(cs.blob_tables.get(&blob_id).unwrap().clone());
                 Some(new_blob_tbls)
             } else {
                 None
