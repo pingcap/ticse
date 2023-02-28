@@ -26,7 +26,7 @@ pub struct Item<'a> {
     pub path: AccessPath,
     phantom: PhantomData<&'a i32>,
 
-    // Use to hold the value's memory when necessary, so that the life time of val can be at least
+    // Uses to hold the value's memory when necessary, so that the life time of val can be at least
     // long as the life time of Item itself. This is necessary when the caller is not responsible
     // (or impossible) to manage the life time. e.g. During point get, caller does not hold the
     // memory as in scan (held by the iterator).
