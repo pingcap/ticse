@@ -514,7 +514,6 @@ impl LoadTaskWorker {
             self.file_idx += 1;
         }
 
-        self.readers.sort_by(|a, b| a.file_idx.cmp(&b.file_idx));
         info!("{} start build", self.task_ctx.start_ts);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -819,9 +818,10 @@ fn get_ssts_in_range(ssts: &[SstMeta], start: &[u8], end: &[u8]) -> Vec<SstMeta>
     let mut matched = vec![];
     for i in position..ssts.len() {
         let sst = &ssts[i];
-        if sst.encoded_smallest.as_slice() < end && sst.encoded_biggest.as_slice() >= start {
-            matched.push(sst.clone())
+        if sst.encoded_smallest.as_slice() >= end {
+            break;
         }
+        matched.push(sst.clone())
     }
     matched
 }
