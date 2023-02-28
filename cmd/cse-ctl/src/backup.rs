@@ -57,6 +57,8 @@ pub struct BackupArgs {
     /// Path of file that contains X509 key in PEM format
     #[clap(long, default_value = "")]
     pub key: PathBuf,
+    #[clap(long, default_value_t = false)]
+    pub skip_keyspace_meta: bool,
 }
 
 fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
@@ -71,7 +73,7 @@ fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
     }
 }
 
-pub(crate) fn execute_backup(args: BackupArgs) {
+pub fn execute_backup(args: BackupArgs) {
     let config: BackupConfig = get_backup_config_from_args(&args);
     if args.incremental {
         execute_incremental_backup(config, args.name, Duration::from_secs(args.interval))
@@ -85,12 +87,14 @@ fn execute_incremental_backup(config: BackupConfig, name: String, interval: Dura
         error!("Don't support non-empty name for incremental backup.");
         return;
     }
+    let pd_client = create_pd_client(&config.security, &config.pd);
     let mut cluster_backup_meta = None;
     loop {
         match backup_cluster(
             config.clone(),
             true,
             name.clone(),
+            &pd_client,
             cluster_backup_meta.clone(),
         ) {
             Ok(meta) => {
@@ -101,7 +105,7 @@ fn execute_incremental_backup(config: BackupConfig, name: String, interval: Dura
                 if need_full_backup(&e) {
                     warn!("Incremental backup fails {:?}, fallback to full backup", e);
                     // If incremental backup fails, restart full backup automatically.
-                    match backup_cluster(config.clone(), false, name.clone(), None) {
+                    match backup_cluster(config.clone(), false, name.clone(), &pd_client, None) {
                         Ok(meta) => cluster_backup_meta = Some(meta),
                         Err(e) => {
                             error!("Full backup still fail {:?}", e);
@@ -118,19 +122,20 @@ fn execute_incremental_backup(config: BackupConfig, name: String, interval: Dura
 }
 
 fn execute_full_backup(config: BackupConfig, name: String) {
-    if let Err(e) = backup_cluster(config, false, name, None) {
+    let pd_client = create_pd_client(&config.security, &config.pd);
+    if let Err(e) = backup_cluster(config, false, name, &pd_client, None) {
         error!("Full backup fail, {:?}", e)
     }
 }
 
-fn backup_cluster(
+pub fn backup_cluster(
     config: BackupConfig,
     incremental: bool,
     name: String,
+    pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<ClusterBackupMeta> {
-    let pd_client = create_pd_client(&config.security, &config.pd);
-    let stores = get_all_stores_except_tiflash(&pd_client)?;
+    let stores = get_all_stores_except_tiflash(pd_client)?;
     let backup_ts = block_on(pd_client.get_tso())?.into_inner();
     let cluster_id = pd_client.get_cluster_id()?;
 
@@ -161,7 +166,11 @@ fn backup_cluster(
     };
     cluster_backup_meta.set_backup_ts(backup_ts);
     cluster_backup_meta.set_cluster_id(cluster_id);
-    runtime.block_on(backup_pd_keyspace_meta(&config, &mut cluster_backup_meta))?;
+
+    if !config.skip_keyspace_meta {
+        runtime.block_on(backup_pd_keyspace_meta(&config, &mut cluster_backup_meta))?;
+    }
+
     let num_stores = stores.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(num_stores);
     for store in stores {
@@ -192,7 +201,7 @@ fn backup_cluster(
     }
     cluster_backup_meta.set_alloc_id(alloc_id);
     cluster_backup_meta.set_safe_ts(safe_ts);
-    let stores = get_all_stores_except_tiflash(&pd_client)?;
+    let stores = get_all_stores_except_tiflash(pd_client)?;
     check_backup_meta_consistency(&cluster_backup_meta, &stores)?;
     info!(
         "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}",
@@ -217,10 +226,10 @@ async fn backup_store(
     tx: SyncSender<Result<StoreBackupMeta>>,
 ) {
     let uri = Uri::from_str(&format!("http://{}/rfengine/backup", &store.status_address)).unwrap();
-    info!("Start backup with config {:?}", config);
+    info!("Start backup with config {}", config);
     let json_string = serde_json::to_string(&config).unwrap();
     let req = Request::post(uri).body(Body::from(json_string)).unwrap();
-    match send_request_to_store(req, store.clone()).await {
+    match send_request_to_store(req, &store).await {
         Ok(resp) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();
@@ -325,7 +334,11 @@ async fn get_latest_backup_meta(s3fs: &S3FS, cluster_id: u64) -> Result<ClusterB
     // The last should be the latest one in most cases.
     let last_file = files.last().unwrap();
     let object = s3fs
-        .get_object(last_file.clone(), last_file.clone())
+        .get_object(
+            last_file.clone(),
+            last_file.clone(),
+            engine_traits::GetObjectOptions::default(),
+        )
         .await?;
     let mut meta = ClusterBackupMeta::new();
     meta.merge_from_bytes(&object).unwrap();
@@ -439,6 +452,7 @@ pub struct BackupConfig {
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
     pub tolerate_err: usize,
+    pub skip_keyspace_meta: bool,
 }
 
 fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
@@ -460,6 +474,7 @@ fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
     if args.key.exists() {
         config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
+    config.skip_keyspace_meta = args.skip_keyspace_meta;
     config.dfs.override_from_env();
     config
 }

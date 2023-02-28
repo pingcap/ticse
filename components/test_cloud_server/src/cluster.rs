@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::sleep,
     time::Duration,
@@ -12,7 +12,7 @@ use cloud_server::TiKVServer;
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
-use kvengine::{dfs::InMemFS, ShardStats};
+use kvengine::{dfs::DFS, ShardStats};
 use kvproto::{
     kvrpcpb::{Mutation, Op},
     raft_cmdpb::RaftCmdRequest,
@@ -39,7 +39,7 @@ pub struct ServerCluster {
     env: Arc<Environment>,
     pd_client: Arc<TestPdClient>,
     security_mgr: Arc<SecurityManager>,
-    dfs: Arc<InMemFS>,
+    dfs: Option<Arc<dyn DFS>>,
     channels: HashMap<u64, Channel>,
     ref_store: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>,
     schedule_lock: Arc<DashMap<u64, Arc<Mutex<()>>>>,
@@ -59,7 +59,7 @@ impl ServerCluster {
             env: Arc::new(EnvBuilder::new().cq_count(2).build()),
             pd_client: Arc::new(TestPdClient::new(1, false)),
             security_mgr: Arc::new(SecurityManager::new(&Default::default()).unwrap()),
-            dfs: Arc::new(InMemFS::new()),
+            dfs: None,
             channels: HashMap::new(),
             ref_store: Arc::new(Mutex::new(HashMap::new())),
             schedule_lock: Arc::new(DashMap::new()),
@@ -71,18 +71,42 @@ impl ServerCluster {
         cluster
     }
 
+    fn prepare_dfs(config: &TiKvConfig) -> Arc<dyn DFS> {
+        let dfs_conf = &config.dfs;
+        if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
+            || dfs_conf.s3_endpoint == "local"
+        {
+            let local_path = PathBuf::from(&config.storage.data_dir).join(Path::new("local"));
+            Arc::new(kvengine::dfs::LocalFS::new(&local_path))
+        } else if dfs_conf.s3_endpoint == "memory" {
+            Arc::new(kvengine::dfs::InMemFS::new())
+        } else {
+            Arc::new(kvengine::dfs::S3FS::new(
+                dfs_conf.prefix.clone(),
+                dfs_conf.s3_endpoint.clone(),
+                dfs_conf.s3_key_id.clone(),
+                dfs_conf.s3_secret_key.clone(),
+                dfs_conf.s3_region.clone(),
+                dfs_conf.s3_bucket.clone(),
+            ))
+        }
+    }
+
     pub fn start_node<F>(&mut self, node_id: u16, update_conf: F)
     where
         F: Fn(u16, &mut TiKvConfig),
     {
         let mut config = new_test_config(self.tmp_dir.path(), node_id);
         update_conf(node_id, &mut config);
+        std::fs::create_dir_all(&config.storage.data_dir).unwrap();
+
+        let dfs = self.dfs.get_or_insert_with(|| Self::prepare_dfs(&config));
         let mut server = TiKVServer::setup(
             config,
             self.security_mgr.clone(),
             self.env.clone(),
             self.pd_client.clone(),
-            self.dfs.clone(),
+            dfs.clone(),
         );
         server.run();
         let store_id = server.get_store_id();
@@ -183,6 +207,18 @@ impl ServerCluster {
         panic!("pd region count not match");
     }
 
+    pub fn wait_pd_region_min_count(&self, min_count: usize) {
+        let mut region_count = 0;
+        for _ in 0..10 {
+            region_count = self.pd_client.get_regions_number();
+            if region_count >= min_count {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("pd region count {} not match", region_count);
+    }
+
     pub fn remove_node_peers(&mut self, node_id: u16) {
         let server = self.servers.get(&node_id).unwrap();
         let store_id = server.get_store_id();
@@ -255,12 +291,15 @@ impl ServerCluster {
         }
         stats
     }
+
+    pub fn set_dfs_delay(&self, delay: Duration) {
+        self.dfs.as_ref().unwrap().set_delay(delay);
+    }
 }
 
 pub fn new_test_config(base_dir: &Path, node_id: u16) -> TiKvConfig {
     let mut config = TiKvConfig::default();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
-    std::fs::create_dir_all(&config.storage.data_dir).unwrap();
     config.server.cluster_id = 1;
     config.server.addr = node_addr(node_id);
     config.server.status_addr = node_status_addr(node_id);
@@ -330,7 +369,7 @@ where
     false
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct ClusterDataStats {
     regions: HashMap<u64, RegionShardStats>,
 }
@@ -353,6 +392,16 @@ impl ClusterDataStats {
             stats.check_healthy().map_err(map_err_fn)?;
         }
         Ok(())
+    }
+
+    pub fn iter_shard_stats(&self, mut f: impl FnMut(u64, &ShardStats) -> bool) {
+        for region in self.regions.values() {
+            for (&store_id, shard) in &region.shard_stats {
+                if f(store_id, shard) {
+                    return;
+                }
+            }
+        }
     }
 }
 

@@ -11,7 +11,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     result,
-    sync::{atomic::AtomicU64, Arc},
+    sync::{atomic::AtomicU64, Arc, Mutex},
     time::Duration,
 };
 
@@ -41,12 +41,16 @@ pub trait DFS: Sync + Send {
 
     /// get_runtime gets the tokio runtime for the DFS.
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
+
+    /// set read/write delay for test.
+    fn set_delay(&self, _delay: Duration) {}
 }
 
 pub struct InMemFS {
     files: dashmap::DashMap<u64, Bytes>,
     pending_remove: dashmap::DashMap<u64, Instant>,
     runtime: tokio::runtime::Runtime,
+    delay: Arc<Mutex<Duration>>,
 }
 
 impl Default for InMemFS {
@@ -65,13 +69,21 @@ impl InMemFS {
                 .enable_all()
                 .build()
                 .unwrap(),
+            delay: Arc::new(Mutex::new(Duration::default())),
         }
+    }
+
+    fn get_delay(&self) -> Duration {
+        let guard = self.delay.lock().unwrap();
+        *guard
     }
 }
 
 #[async_trait]
 impl DFS for InMemFS {
     async fn read_file(&self, file_id: u64, _opts: Options) -> Result<Bytes> {
+        let delay = self.get_delay();
+        tokio::time::sleep(delay).await;
         if let Some(file) = self.files.get(&file_id).as_deref() {
             return Ok(file.clone());
         }
@@ -79,6 +91,8 @@ impl DFS for InMemFS {
     }
 
     async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
+        let delay = self.get_delay();
+        tokio::time::sleep(delay).await;
         self.files.insert(file_id, data);
         Ok(())
     }
@@ -101,6 +115,11 @@ impl DFS for InMemFS {
 
     fn get_runtime(&self) -> &Runtime {
         &self.runtime
+    }
+
+    fn set_delay(&self, delay: Duration) {
+        let mut guard = self.delay.lock().unwrap();
+        *guard = delay;
     }
 }
 
@@ -191,7 +210,7 @@ impl DFS for LocalFS {
             file.sync_data()?;
             start_off = end_off;
         }
-        std::fs::rename(&tmp_file_name, &local_file_name)?;
+        std::fs::rename(&tmp_file_name, local_file_name)?;
         file_system::sync_dir(&self.dir)?;
         KVENGINE_DFS_THROUGHPUT_VEC
             .with_label_values(&["write"])
@@ -201,7 +220,7 @@ impl DFS for LocalFS {
 
     async fn remove(&self, file_id: u64, _opts: Options) {
         let local_file_path = self.local_file_path(file_id);
-        if let Err(err) = std::fs::remove_file(&local_file_path) {
+        if let Err(err) = std::fs::remove_file(local_file_path) {
             error!("failed to remove local file {:?}", err);
         }
     }

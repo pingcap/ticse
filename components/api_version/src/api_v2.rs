@@ -21,6 +21,7 @@ pub const DEFAULT_KEY_SPACE_ID: [u8; 3] = [0, 0, 0]; // reserve 3 bytes for key 
 pub const DEFAULT_KEY_SPACE_ID_END: [u8; 3] = [0, 0, 1];
 pub const KEYSPACE_ID_LEN: usize = DEFAULT_KEY_SPACE_ID.len();
 pub const KEYSPACE_PREFIX_LEN: usize = KEYSPACE_ID_LEN + 1;
+pub const UNKOWN_KEYSPACE_ID: [u8; 3] = [0xFF, 0xFF, 0xFF];
 
 pub const TIDB_RANGES: &[(&[u8], &[u8])] = &[
     (&[TIDB_META_KEY_PREFIX], &[TIDB_META_KEY_PREFIX + 1]),
@@ -492,5 +493,28 @@ mod tests {
 
         let keyspace_id_str = ApiV2::get_keyspace_id_str(user_key_prefix);
         assert_eq!(keyspace_id_pd_alloc_str, keyspace_id_str);
+    }
+
+    #[test]
+    fn test_get_txn_keyspace_range() {
+        let test_cases = vec![
+            (10u32, vec![b'x', 0, 0, 0x0A], vec![b'x', 0, 0, 0x0B]),
+            (100, vec![b'x', 0, 0, 0x64], vec![b'x', 0, 0, 0x65]),
+            (1000, vec![b'x', 0, 0x03, 0xE8], vec![b'x', 0, 0x03, 0xE9]),
+            (
+                100000,
+                vec![b'x', 0x01, 0x86, 0xA0],
+                vec![b'x', 0x01, 0x86, 0xA1],
+            ),
+        ];
+
+        for (i, (id, start, end)) in test_cases.into_iter().enumerate() {
+            assert_eq!(
+                ApiV2::get_txn_keyspace_range(id),
+                (start, end),
+                "case {}",
+                i
+            );
+        }
     }
 }

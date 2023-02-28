@@ -23,7 +23,7 @@ use kvproto::{
 };
 use pd_client::{new_bucket_write_stats, BucketMeta, BucketStat};
 use protobuf::Message;
-use raft::{self, eraftpb::MessageType, Storage};
+use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
 use raftstore::store::{util, util::is_learner};
 use rand::{thread_rng, Rng};
@@ -32,7 +32,7 @@ use txn_types::{Key, WriteBatchFlags};
 
 use crate::{
     store::{
-        cmd_resp::{bind_term, new_error},
+        cmd_resp::{bind_term, message_error, new_error},
         ingest::convert_sst,
         load_last_peer_state,
         msg::Callback,
@@ -194,7 +194,7 @@ impl<'a> PeerMsgHandler<'a> {
                         .raft_metrics
                         .propose
                         .request_wait_time
-                        .observe(duration_to_sec(cmd.send_time.saturating_elapsed()) as f64);
+                        .observe(duration_to_sec(cmd.send_time.saturating_elapsed()));
                     self.propose_raft_command(cmd.request, cmd.callback, None);
                 }
                 PeerMsg::Tick => self.on_tick(),
@@ -252,6 +252,7 @@ impl<'a> PeerMsgHandler<'a> {
                 shard_ver,
                 callback,
             } => self.on_truncate_ts(ts, shard_ver, callback),
+            CasualMessage::RestoreShard { cs, callback } => self.on_restore_shard(cs, callback),
         }
     }
 
@@ -354,7 +355,9 @@ impl<'a> PeerMsgHandler<'a> {
                 for peer_id in peers {
                     if let Some(pr) = peer.raft_group.raft.mut_prs().get_mut(peer_id) {
                         // Increase these peers' next_idx manually to append entries.
-                        pr.next_idx = last_index;
+                        // pr.next_idx should never equal to pr.matched, otherwise the follower
+                        // will keep ignoring the snapshot, never be able to catch up.
+                        pr.next_idx = cmp::max(last_index, pr.matched + 1);
                     }
                 }
             }
@@ -999,7 +1002,7 @@ impl<'a> PeerMsgHandler<'a> {
                 return self.split_by_iterate(shard);
             }
             let region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
-            let region_max_entries = region_max_size / 100;
+            let region_max_entries = self.ctx.cfg.region_split_keys * 3 / 2;
             raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM.observe(estimated_size as f64);
             raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
                 .observe(estimated_entries as f64);
@@ -1492,7 +1495,7 @@ impl<'a> PeerMsgHandler<'a> {
                 .iter()
                 .filter_map(|(peer_id, pr)| {
                     // Don't keep raft logs for down peer. It may be too long(default 10mins).
-                    (!self.peer.down_peer_ids.contains(peer_id)).then(|| pr.matched)
+                    (!self.peer.down_peer_ids.contains(peer_id)).then_some(pr.matched)
                 })
                 .min()
                 .unwrap_or(last_idx)
@@ -1795,6 +1798,18 @@ impl<'a> PeerMsgHandler<'a> {
                 .mut_commit_merge()
                 .set_source(self.fsm.peer.get_preprocessed_region().clone());
             admin.mut_commit_merge().set_commit(state.get_commit());
+            // Fetch the prepare_merge entry for learner.
+            let entries = self
+                .peer
+                .get_store()
+                .entries(
+                    state.commit,
+                    state.commit + 1,
+                    None,
+                    GetEntriesContext::empty(false),
+                )
+                .unwrap();
+            admin.mut_commit_merge().set_entries(entries.into());
             let source_meta = self
                 .fsm
                 .peer
@@ -1892,6 +1907,80 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             }
         }
+    }
+
+    fn on_restore_shard(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
+        let tag = self.peer.tag();
+        let region = self.peer.get_preprocessed_region();
+
+        // Check request.
+        if !cs.has_restore_shard() {
+            callback.invoke_with_response(message_error("invalid changeset"));
+            return;
+        }
+        let encoded_start_key = Key::from_raw(cs.get_restore_shard().get_start()).into_encoded();
+        let encoded_end_key = Key::from_raw(cs.get_restore_shard().get_end()).into_encoded();
+        if encoded_start_key != region.get_start_key() || encoded_end_key != region.get_end_key() {
+            let err_msg = format!(
+                "invalid snapshot range: [{:?},{:?}), expect: [{:?},{:?})",
+                encoded_start_key,
+                encoded_end_key,
+                region.get_start_key(),
+                region.get_end_key()
+            );
+            callback.invoke_with_response(message_error(err_msg));
+            return;
+        }
+
+        // Check peer.
+        if !self.peer.is_leader() {
+            callback.invoke_with_response(new_error(Error::NotLeader(
+                self.peer.region_id,
+                self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+            )));
+            return;
+        }
+        if cs.shard_ver != region.get_region_epoch().get_version() {
+            callback.invoke_with_response(new_error(Error::EpochNotMatch(
+                "restore_shard".to_owned(),
+                vec![region.clone()],
+            )));
+            return;
+        }
+
+        let shard = match self.ctx.global.engines.kv.get_shard(self.region_id()) {
+            // initial flushed is necessary ?
+            Some(shard) if !shard.get_initial_flushed() => {
+                let err_msg = format!("{tag} not initial flushed, try again");
+                callback.invoke_with_response(message_error(err_msg));
+                return;
+            }
+            None => {
+                let err_msg = format!("{tag} shard not found");
+                error!("{}", err_msg);
+                callback.invoke_with_response(message_error(err_msg));
+                return;
+            }
+            Some(shard) => shard,
+        };
+
+        debug!("{} on_restore_shard, original changeset: {:?}", tag, cs);
+
+        // Adjust base version.
+        let snap = cs.mut_restore_shard();
+        let write_seq = shard.get_write_sequence();
+        let old_mem_tbl_version = shard.get_base_version() + write_seq;
+        let new_mem_tbl_version =
+            cmp::max(snap.base_version + snap.data_sequence, old_mem_tbl_version);
+        snap.set_base_version(new_mem_tbl_version - write_seq);
+        snap.set_data_sequence(write_seq); // not necessary but just keep fields consistency.
+        info!("{} on_restore_shard, adjusted changeset: {:?}", tag, cs);
+
+        let mut cmd = self.new_raft_cmd_request();
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&cs);
+        cmd.set_custom_request(custom_builder.build());
+        self.propose_raft_command(cmd, callback, None);
     }
 }
 

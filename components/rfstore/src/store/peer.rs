@@ -48,6 +48,7 @@ use raftstore::{
         QueryStats, TxnExt,
     },
 };
+use rfengine::KV_ENGINE_META_KEY;
 use tikv_util::{
     box_err, debug, error, info,
     time::{duration_to_sec, monotonic_raw_now, InstantExt},
@@ -427,6 +428,8 @@ pub(crate) struct Peer {
 
     /// True if the peer is being destroyed, but waiting for dependents empty.
     pub(crate) delay_destroy: bool,
+    /// True if the delay_destroy is caused by successful commit merge.
+    pub(crate) delay_destroy_merged: bool,
 
     /// Record the instants of peers being added into the configuration.
     /// Remove them after they are not pending any more.
@@ -537,6 +540,7 @@ impl Peer {
             down_peer_ids: vec![],
             pending_remove: false,
             delay_destroy: false,
+            delay_destroy_merged: false,
             leader_missing_time: Some(Instant::now()),
             last_applying_idx: applied_index,
             last_urgent_proposal_idx: u64::MAX,
@@ -628,10 +632,14 @@ impl Peer {
         true
     }
 
-    pub(crate) fn destroy(&mut self, raft_wb: &mut rfengine::WriteBatch) -> Result<()> {
+    pub(crate) fn destroy(
+        &mut self,
+        raft_wb: &mut rfengine::WriteBatch,
+        merged_by_target: bool,
+    ) -> Result<()> {
         let t = Instant::now();
 
-        let mut region = self.region().clone();
+        let mut region = self.get_preprocessed_region().clone();
         info!(
             "begin to destroy";
             "tag" => self.tag(),
@@ -652,7 +660,11 @@ impl Peer {
             self.peer_id(),
             &region,
             PeerState::Tombstone,
-            self.pending_merge_state.clone(),
+            if merged_by_target {
+                self.pending_merge_state.clone()
+            } else {
+                None
+            },
         );
 
         self.pending_reads.clear_all(Some(self.region_id));
@@ -1642,6 +1654,9 @@ impl Peer {
         if rejected {
             return;
         }
+        if cs.has_restore_shard() {
+            Self::preprocess_restore_shard(entry, &mut cs);
+        }
         shard_meta.apply_change_set(&cs);
         info!(
             "shard meta apply change set {:?}", &cs;
@@ -1653,7 +1668,7 @@ impl Peer {
             KV_ENGINE_META_KEY,
             &shard_meta.marshal(),
         );
-        if cs.has_initial_flush() || cs.has_snapshot() {
+        if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
             if let Some(parent_id) = opt_parent_id {
                 if ctx
                     .global
@@ -1670,6 +1685,16 @@ impl Peer {
             }
         }
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet(cs));
+    }
+
+    fn preprocess_restore_shard(entry: &Entry, cs: &mut kvenginepb::ChangeSet) {
+        assert!(cs.has_restore_shard());
+
+        // NOTE: `cse-ctl` do NOT set TERM_KEY in changeset. Set it here.
+        let snap = cs.mut_restore_shard();
+        let props = snap.mut_properties();
+        props.mut_keys().push(TERM_KEY.to_string());
+        props.mut_values().push(entry.term.to_le_bytes().to_vec());
     }
 
     pub(crate) fn preprocess_pending_splits(
@@ -1807,6 +1832,7 @@ impl Peer {
             .push(ApplyMsg::PendingPrepareMerge(parent_snap));
         let mut new_meta = parent_meta;
         new_meta.prepare_merge(entry.index);
+        new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         self.update_meta_on_version_change(ctx, &new_meta, &region, Some(merge_state.clone()));
         self.pending_merge_state = Some(merge_state);
     }
@@ -1818,6 +1844,9 @@ impl Peer {
         req: &RaftCmdRequest,
     ) {
         let commit = req.get_admin_request().get_rollback_merge().get_commit();
+        if self.pending_merge_state.is_none() {
+            panic!("{} pending merge state is none", self.tag());
+        }
         let pending_commit = self.pending_merge_state.as_ref().unwrap().get_commit();
         if commit != 0 && pending_commit != commit {
             panic!(
@@ -1833,6 +1862,7 @@ impl Peer {
         region.mut_region_epoch().set_version(version + 1);
         let mut new_meta = self.get_store().shard_meta.as_ref().unwrap().clone();
         new_meta.rollback_merge(entry.index);
+        new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         self.update_meta_on_version_change(ctx, &new_meta, &region, None);
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareRollbackMerge);
     }
@@ -1853,6 +1883,7 @@ impl Peer {
             .unwrap();
         let source_meta = ShardMeta::new(self.peer.store_id, &source);
         new_meta.commit_merge(&source_meta, entry.index);
+        new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         let merged_region = new_merged_region(source_region, self.get_preprocessed_region());
         self.update_meta_on_version_change(ctx, &new_meta, &merged_region, None);
 
@@ -2998,6 +3029,9 @@ impl Peer {
         ctx: &mut RaftContext,
         req: &RaftCmdRequest,
     ) -> Result<Either<u64, u64>> {
+        if self.pending_merge_state.is_some() {
+            return Err(Error::ProposalInMergingMode(self.region_id));
+        }
         if self.raft_group.raft.pending_conf_index > self.get_store().applied_index() {
             info!(
                 "there is a pending conf change, try later";

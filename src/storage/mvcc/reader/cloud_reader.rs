@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use bytes::Bytes;
-use kvengine::{UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF};
+use kvengine::{mvcc, UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF};
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
 use crate::storage::mvcc::{Result, TxnCommitRecord};
@@ -60,6 +60,9 @@ impl CloudReader {
         while data_iter.valid() {
             let key = data_iter.key();
             if key != raw_key {
+                break;
+            }
+            if kvengine::table::is_deleted(data_iter.item().meta) {
                 break;
             }
             let user_meta = UserMeta::from_slice(data_iter.item().user_meta());
@@ -253,6 +256,10 @@ impl CloudReader {
         it.rewind();
         while it.valid() {
             let item = it.item();
+            if kvengine::table::is_deleted(item.meta) {
+                it.next();
+                continue;
+            }
             let user_meta = UserMeta::from_slice(item.user_meta());
             if user_meta.start_ts == ts.into_inner() {
                 return Ok(Some(Key::from_raw(it.key())));
@@ -289,6 +296,13 @@ impl CloudReader {
 }
 
 pub fn parse_write(item: kvengine::Item<'_>) -> (TimeStamp, Write) {
+    if item.user_meta()[0] != mvcc::USER_META_FORMAT_V1 {
+        panic!(
+            "invalid user meta {:?}, path {:?}",
+            item.user_meta(),
+            item.path
+        );
+    }
     let user_meta = UserMeta::from_slice(item.user_meta());
     let commit_ts = user_meta.commit_ts;
     let write_type: WriteType;

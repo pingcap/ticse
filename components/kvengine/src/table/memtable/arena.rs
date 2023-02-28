@@ -146,7 +146,7 @@ impl Arena {
         node.addr = node_addr;
         node.height = height;
         node.key_addr = key_addr;
-        node.value_addr.store(val_addr.0, Ordering::Relaxed);
+        node.value_addr.store(val_addr.0, Ordering::SeqCst);
         node
     }
 
@@ -201,7 +201,7 @@ impl ArenaSegment {
             block_idx: Default::default(),
             total_size,
         };
-        let new_block = Box::into_raw(Box::new(ArenaBlock::new(block_cap(0))));
+        let new_block = Box::into_raw(Box::new(ArenaBlock::new(0)));
         s.blocks[0].store(new_block, Ordering::Release);
         s
     }
@@ -319,8 +319,8 @@ impl ArenaBlock {
         if length > self.cap {
             return NULL_BLOCK_OFF;
         }
-        self.len.store(length as u32, Ordering::Release);
-        offset as u32
+        self.len.store(length, Ordering::Release);
+        offset
     }
 }
 

@@ -8,7 +8,7 @@ use api_version::ApiV2;
 use clap::Args;
 use http::{Request, Uri};
 use hyper::Body;
-use kvengine::{EngineStats, ShardTruncateTsStats};
+use kvengine::{EngineStats, ShardStats, ShardTruncateTsStats};
 use kvproto::metapb::Store;
 use pd_client::PdClient;
 use security::SecurityConfig;
@@ -53,7 +53,7 @@ pub struct TruncateTsArgs {
     pub key: PathBuf,
 }
 
-pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
+pub fn execute_truncate_ts(args: TruncateTsArgs) {
     let config = get_truncate_ts_config_from_args(&args);
     truncate_ts_with_cfg(
         config,
@@ -64,11 +64,11 @@ pub(crate) fn execute_truncate_ts(args: TruncateTsArgs) {
     .unwrap();
 }
 
-pub(crate) fn truncate_ts_with_cfg(
+pub fn truncate_ts_with_cfg(
     config: TruncateTsConfig,
     truncate_ts: u64,
     timeout: Duration,
-    keyspaces: Option<Vec<u32>>,
+    keyspace_id: Option<u32>,
 ) -> Result<()> {
     let pd_client = create_pd_client(&config.security, &config.pd);
     let cluster_id = pd_client.get_cluster_id()?;
@@ -80,7 +80,8 @@ pub(crate) fn truncate_ts_with_cfg(
         .build()
         .unwrap();
 
-    if let Err(e) = runtime.block_on(resolve_async_commit_locks(&config, keyspaces.clone())) {
+    let range = keyspace_id.map(|id| ApiV2::get_txn_keyspace_range(id));
+    if let Err(e) = runtime.block_on(resolve_async_commit_locks(&config, range.clone())) {
         error!("resolve_async_commit_locks error: {:?}", e);
         return Err(e);
     }
@@ -96,7 +97,7 @@ pub(crate) fn truncate_ts_with_cfg(
             cluster_id,
             &remain_stores,
             truncate_ts,
-            keyspaces.clone(),
+            range.clone(),
             &runtime,
         ) {
             Ok(shard_cnt) => {
@@ -121,6 +122,7 @@ pub(crate) fn truncate_ts_with_cfg(
         if let Err(e) = wait_truncate_ts_finish(
             &mut remain_stores,
             truncate_ts,
+            keyspace_id,
             &runtime,
             TRUNCATE_TS_QUERY_INTERVAL,
         ) {
@@ -136,11 +138,11 @@ pub(crate) fn truncate_ts_with_cfg(
 }
 
 // send truncate ts request and return the count of shard which execute truncate ts.
-fn request_truncate_ts_on_all_stores(
+pub fn request_truncate_ts_on_all_stores(
     cluster_id: u64,
     stores: &HashMap<u64, Store>,
     truncate_ts: u64,
-    keyspaces: Option<Vec<u32>>,
+    range: Option<(Vec<u8>, Vec<u8>)>,
     runtime: &Runtime,
 ) -> Result<usize> {
     let mut shard_cnt = 0;
@@ -151,7 +153,7 @@ fn request_truncate_ts_on_all_stores(
             cluster_id,
             store.clone(),
             truncate_ts,
-            keyspaces.clone(),
+            range.clone(),
             tx.clone(),
         ));
     }
@@ -166,6 +168,7 @@ fn request_truncate_ts_on_all_stores(
                 shard_cnt += resp.len();
             }
             Err(err) => {
+                error!("Truncate ts on store failed, {:?}", err);
                 last_err = Some(err);
             }
         }
@@ -180,21 +183,21 @@ async fn request_truncate_ts_store(
     cluster_id: u64,
     store: Store,
     truncate_ts: u64,
-    keyspaces: Option<Vec<u32>>,
+    range: Option<(Vec<u8>, Vec<u8>)>,
     tx: SyncSender<Result<(u64, Vec<ShardTruncateTsStats>)>>,
 ) {
     let uri = Uri::from_str(&format!("http://{}/truncate-ts", &store.status_address)).unwrap();
     let store_id = store.get_id();
-    let config = kvengine::TruncateTsConfig {
+    let config = cloud_server::TruncateTsConfig {
         cluster_id,
         ts: truncate_ts,
-        keyspaces,
+        range,
     };
     let json_string = serde_json::to_string(&config).unwrap();
     let req = Request::post(uri).body(Body::from(json_string)).unwrap();
-    match send_request_to_store(req, store).await {
+    match send_request_to_store(req, &store).await {
         Ok(resp) => {
-            let resp: Vec<ShardTruncateTsStats> = serde_json::from_slice(&resp.to_vec()).unwrap();
+            let resp: Vec<ShardTruncateTsStats> = serde_json::from_slice(&resp).unwrap();
             tx.send(Ok((store_id, resp))).unwrap()
         }
         Err(e) => tx
@@ -207,9 +210,10 @@ async fn request_truncate_ts_store(
 }
 
 // query max ts on all stores and remove the finished store in stores.
-fn wait_truncate_ts_finish(
+pub fn wait_truncate_ts_finish(
     stores: &mut HashMap<u64, Store>,
     truncate_ts: u64,
+    keyspace_id: Option<u32>,
     runtime: &Runtime,
     interval: Duration,
 ) -> Result<()> {
@@ -220,7 +224,7 @@ fn wait_truncate_ts_finish(
         let cnt = stores.len();
         let (tx, rx) = std::sync::mpsc::sync_channel(cnt);
         for (_, store) in stores.clone() {
-            runtime.spawn(query_max_ts_store(store, tx.clone()));
+            runtime.spawn(query_max_ts_store(store, keyspace_id, tx.clone()));
         }
         let mut last_err = None;
         for _ in 0..cnt {
@@ -255,15 +259,35 @@ fn wait_truncate_ts_finish(
     Ok(())
 }
 
-async fn query_max_ts_store(store: Store, tx: SyncSender<Result<(u64, u64)>>) {
-    let uri = Uri::from_str(&format!("http://{}/kvengine", &store.status_address)).unwrap();
+async fn query_max_ts_store(
+    store: Store,
+    keyspace_id: Option<u32>,
+    tx: SyncSender<Result<(u64, u64)>>,
+) {
+    let uri = match keyspace_id {
+        Some(id) => Uri::from_str(&format!(
+            "http://{}/kvengine/keyspace/{}",
+            &store.status_address, id
+        ))
+        .unwrap(),
+        None => Uri::from_str(&format!("http://{}/kvengine", &store.status_address)).unwrap(),
+    };
     let store_id = store.get_id();
     let client = hyper::Client::new();
     match client.get(uri).await {
         Ok(resp) => {
             let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-            let engine_stats: EngineStats = serde_json::from_slice(&body.to_vec()).unwrap();
-            tx.send(Ok((store_id, engine_stats.max_ts))).unwrap()
+            match keyspace_id {
+                Some(_) => {
+                    let shard_stats: Vec<ShardStats> = serde_json::from_slice(&body).unwrap();
+                    let max_ts = shard_stats.iter().map(|s| s.max_ts).max().unwrap_or(0);
+                    tx.send(Ok((store_id, max_ts))).unwrap();
+                }
+                None => {
+                    let engine_stats: EngineStats = serde_json::from_slice(&body).unwrap();
+                    tx.send(Ok((store_id, engine_stats.max_ts))).unwrap();
+                }
+            }
         }
         Err(e) => tx
             .send(Err(Error::ServerError(format!(
@@ -274,25 +298,10 @@ async fn query_max_ts_store(store: Store, tx: SyncSender<Result<(u64, u64)>>) {
     }
 }
 
-fn get_keyspace_ranges(keyspaces: Option<Vec<u32>>) -> Vec<(Vec<u8>, Vec<u8>)> {
-    keyspaces.map_or(vec![(vec![], vec![])], |mut ks| {
-        let mut ranges: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ks.len());
-        ks.sort_unstable();
-        for id in ks {
-            let range = ApiV2::get_txn_keyspace_range(id);
-            if !ranges.is_empty() && ranges.last().unwrap().1 == range.0 {
-                ranges.last_mut().unwrap().1 = range.1;
-            } else {
-                ranges.push(range);
-            }
-        }
-        ranges
-    })
-}
 
 async fn resolve_async_commit_locks(
     config: &TruncateTsConfig,
-    keyspaces: Option<Vec<u32>>,
+    range: Option<(Vec<u8>, Vec<u8>)>,
 ) -> Result<()> {
     let tikv_client_config = if config.security.ca_path.is_empty() {
         tikv_client::Config::default()
@@ -311,20 +320,18 @@ async fn resolve_async_commit_locks(
     .await?;
 
     let safepoint = tikv_client.current_timestamp().await?;
-    let mut options = ResolveLocksOptions {
+    let options = ResolveLocksOptions {
         async_commit_only: true,
         ..Default::default()
     };
-    let ranges = get_keyspace_ranges(keyspaces);
-    let mut locks = 0;
-    for range in ranges {
-        (options.start_key, options.end_key) = range;
-        let result = tikv_client
-            .cleanup_locks(&safepoint, options.clone())
-            .await?;
-        locks += result.meet_locks;
-    }
-    info!("resolve_async_commit_locks succeed, meet locks: {}", locks);
+
+    let result = tikv_client
+        .cleanup_locks(range.unwrap_or_default(), &safepoint, options)
+        .await?;
+    info!(
+        "resolve_async_commit_locks succeed, resolved locks: {}",
+        result.resolved_locks
+    );
     Ok(())
 }
 
@@ -356,44 +363,4 @@ fn get_truncate_ts_config_from_args(args: &TruncateTsArgs) -> TruncateTsConfig {
         config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
     config
-}
-
-#[cfg(test)]
-mod tests {
-    use api_version::ApiV2;
-
-    use super::get_keyspace_ranges;
-
-    #[test]
-    fn test_get_keyspace_ranges() {
-        let ranges = get_keyspace_ranges(None);
-        assert_eq!(ranges, vec![(vec![], vec![])]);
-
-        let mut keyspaces = vec![5, 3, 7, 1];
-        let ranges = get_keyspace_ranges(Some(keyspaces.clone()));
-        assert_eq!(ranges.len(), keyspaces.len());
-        assert_eq!(
-            ranges,
-            vec![
-                ApiV2::get_txn_keyspace_range(1),
-                ApiV2::get_txn_keyspace_range(3),
-                ApiV2::get_txn_keyspace_range(5),
-                ApiV2::get_txn_keyspace_range(7)
-            ]
-        );
-
-        keyspaces.append(&mut vec![2, 4]);
-        let ranges = get_keyspace_ranges(Some(keyspaces));
-        assert_eq!(ranges.len(), 2);
-        assert_eq!(
-            ranges,
-            vec![
-                (
-                    ApiV2::get_txn_keyspace_range(1).0,
-                    ApiV2::get_txn_keyspace_range(5).1
-                ),
-                ApiV2::get_txn_keyspace_range(7)
-            ]
-        );
-    }
 }

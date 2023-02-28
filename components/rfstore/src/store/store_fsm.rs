@@ -34,7 +34,7 @@ use raftstore::{
         util::{is_initial_msg, is_region_initialized},
     },
 };
-use rfengine::TRUNCATE_ALL_INDEX;
+use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
 use tikv_util::{
     box_err,
@@ -248,7 +248,10 @@ impl RaftBatchSystem {
         let mut local_states = vec![];
         let mut last_peer_id: u64 = 0;
         let rfengine = &ctx.engines.raft;
-        let regions_to_peers = rfengine.get_region_peer_map();
+        let mut regions_to_peers = rfengine.get_region_peer_map();
+        if let Some(black_list) = store_meta.black_list.as_ref() {
+            regions_to_peers.retain(|&region_id, _| !black_list.is_region_blocked(region_id));
+        }
         let mut tomb_stone_peers = vec![];
         for (_, peer_id) in regions_to_peers {
             rfengine.iterate_peer_states(peer_id, true, |key, val| {
@@ -322,23 +325,26 @@ pub struct StoreMeta {
 
     pub region_map: RegionMap,
 
-    pub cop_host: CoprocessorHost<kvengine::Engine>,
+    pub cop_host: Option<CoprocessorHost<kvengine::Engine>>,
     /// region_id -> reader
     pub readers: Arc<dashmap::DashMap<u64, ReadDelegate>>,
     /// `MsgRequestPreVote`, `MsgRequestVote` or `MsgAppend` messages from newly split Regions shouldn't be
     /// dropped if there is no such Region in this store now. So the messages are recorded temporarily and
     /// will be handled later.
     pub pending_msgs: RingQueue<RaftMessage>,
+
+    pub black_list: Option<BlackList>,
 }
 
 impl StoreMeta {
-    pub fn new(vote_capacity: usize, cop_host: CoprocessorHost<kvengine::Engine>) -> StoreMeta {
+    pub fn new(vote_capacity: usize) -> StoreMeta {
         StoreMeta {
             store_id: None,
             region_map: Default::default(),
-            cop_host,
+            cop_host: None,
             readers: Arc::new(dashmap::DashMap::new()),
             pending_msgs: RingQueue::with_capacity(vote_capacity),
+            black_list: None,
         }
     }
 
@@ -351,7 +357,7 @@ impl StoreMeta {
     ) {
         let region_id = region.get_id();
         self.region_map.put(region.clone());
-        peer.set_region(&self.cop_host, region, reason);
+        peer.set_region(self.cop_host.as_ref().unwrap(), region, reason);
         self.readers
             .insert(region_id, ReadDelegate::from_peer(peer));
     }
@@ -379,26 +385,14 @@ impl RegionMap {
     }
 
     fn update_region_ranges(&mut self, region: &Region) {
-        let region_id = region.get_id();
-        let prev = self.regions.get(&region_id);
-        if let Some(prev_region) = prev {
-            let prev_raw_end = raw_end_key(prev_region);
-            if let Some(&id) = self.region_ranges.get(&prev_raw_end) {
-                if id == region_id {
-                    self.region_ranges.remove(&prev_raw_end);
-                }
-            }
-        }
-        let range_change = prev.map_or(true, |prev_region| {
-            prev_region.get_region_epoch().get_version() != region.get_region_epoch().get_version()
-        });
-        if range_change && is_region_initialized(region) {
+        if is_region_initialized(region) {
             if let Some(overlap_regions) = self.get_overlap_regions(region) {
                 for (_, end_key) in overlap_regions {
                     self.region_ranges.remove(&end_key);
                 }
-                self.region_ranges.insert(raw_end_key(region), region_id);
             }
+            self.region_ranges
+                .insert(raw_end_key(region), region.get_id());
         }
     }
 
@@ -935,6 +929,18 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_raft_message(&mut self, msg: RaftMessage) {
         let region_id = msg.get_region_id();
+        if let Some(black_list) = self.ctx.store_meta.black_list.as_ref() {
+            if black_list.is_region_blocked(region_id) {
+                debug!("region {} blocked by black list", region_id);
+                return;
+            }
+            if let Some(keyspace_id) = get_keyspace_id(msg.get_start_key(), msg.get_end_key()) {
+                if black_list.is_keyspace_blocked(keyspace_id) {
+                    debug!("keyspace {} blocked by black list", keyspace_id);
+                    return;
+                }
+            }
+        }
         let region_epoch = msg.get_region_epoch();
         let tag = PeerTag::new(
             self.store.id,
@@ -1381,7 +1387,7 @@ impl<'a> StoreMsgHandler<'a> {
             .handle_raft_ready(&mut self.ctx.raft_ctx, None);
         if remove_self {
             drop(peer_fsm);
-            self.on_destroy_peer(region_id);
+            self.on_destroy_peer(region_id, false);
         }
         remove_self
     }
@@ -1411,7 +1417,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
-    fn on_destroy_peer(&mut self, region_id: u64) {
+    fn on_destroy_peer(&mut self, region_id: u64, merged_by_target: bool) {
         let peer = self.get_peer(region_id);
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         fail_point!("destroy_peer");
@@ -1454,6 +1460,7 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
             );
             peer_fsm.peer.delay_destroy = true;
+            peer_fsm.peer.delay_destroy_merged = merged_by_target;
             return;
         }
 
@@ -1475,7 +1482,10 @@ impl<'a> StoreMsgHandler<'a> {
                 "err" => %e,
             );
         }
-        if let Err(e) = peer_fsm.peer.destroy(&mut self.ctx.raft_wb) {
+        if let Err(e) = peer_fsm
+            .peer
+            .destroy(&mut self.ctx.raft_wb, merged_by_target)
+        {
             // If not panic here, the peer will be recreated in the next restart,
             // then it will be gc again. But if some overlap region is created
             // before restarting, the gc action will delete the overlap region's
@@ -1581,7 +1591,7 @@ impl<'a> StoreMsgHandler<'a> {
                         // TODO: clean user properties?
                     }
                     ExecResult::UnsafeDestroy => {
-                        self.on_destroy_peer(region_id);
+                        self.on_destroy_peer(region_id, false);
                         return None;
                     }
                     ExecResult::PrepareMerge { region } => {
@@ -1624,8 +1634,9 @@ impl<'a> StoreMsgHandler<'a> {
             "tag" => peer_fsm.peer.tag(),
             "peer_id" => peer_fsm.peer_id(),
         );
+        let merged_by_target = peer_fsm.peer.delay_destroy_merged;
         drop(peer_fsm);
-        self.on_destroy_peer(region_id);
+        self.on_destroy_peer(region_id, merged_by_target);
     }
 
     fn on_prepare_merge_request(&mut self, region_id: u64, req: RaftCmdRequest) {
@@ -1702,7 +1713,7 @@ impl<'a> StoreMsgHandler<'a> {
             let mut applier = source_peer.applier.lock().unwrap();
             applier.destroy();
             drop(applier);
-            self.on_destroy_peer(source.id);
+            self.on_destroy_peer(source.id, true);
         }
     }
 

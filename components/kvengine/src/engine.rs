@@ -2,10 +2,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    env,
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
     ops::Deref,
     path::PathBuf,
+    str::FromStr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -59,7 +61,7 @@ impl Engine {
     pub fn open(
         fs: Arc<dyn dfs::DFS>,
         opts: Arc<Options>,
-        meta_iter: impl MetaIterator,
+        meta_iter: &mut impl MetaIterator,
         recoverer: impl RecoverHandler + 'static,
         id_allocator: Arc<dyn IDAllocator>,
         meta_change_listener: Box<dyn MetaChangeListener>,
@@ -75,13 +77,14 @@ impl Engine {
         let lock_path = opts.local_dir.join("LOCK");
         let mut x = fslock::LockFile::open(&lock_path)?;
         x.lock()?;
-        let mut max_capacity =
-            opts.max_block_cache_size as usize / opts.table_builder_options.block_size;
-        if max_capacity < 512 {
-            max_capacity = 512
+        let mut max_capacity = opts.max_block_cache_size as usize;
+        if max_capacity < 512 * opts.table_builder_options.block_size {
+            max_capacity = 512 * opts.table_builder_options.block_size;
         }
-        let cache: SegmentedCache<BlockCacheKey, Bytes> =
-            SegmentedCache::new(max_capacity as u64, 256);
+        let cache: SegmentedCache<BlockCacheKey, Bytes> = SegmentedCache::builder(256)
+            .weigher(|_k: &BlockCacheKey, v: &Bytes| (12 + v.len()) as u32)
+            .max_capacity(max_capacity as u64)
+            .build();
         let (flush_tx, flush_rx) = mpsc::unbounded();
         let (compact_tx, compact_rx) = mpsc::unbounded();
         let (free_tx, free_rx) = mpsc::unbounded();
@@ -137,7 +140,8 @@ impl Engine {
         Ok(en)
     }
 
-    fn load_shards(
+    // This method is also used by cse-ctl for cluster restore.
+    pub fn load_shards(
         &self,
         metas: HashMap<u64, ShardMeta>,
         recoverer: impl RecoverHandler + 'static,
@@ -157,7 +161,9 @@ impl Engine {
                 }
             }
         }
-        let concurrency = num_cpus::get();
+        let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
+            .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 8, 64));
+        info!("recovery concurrency {}", concurrency);
         let (token_tx, token_rx) = tikv_util::mpsc::bounded(concurrency);
         for _ in 0..concurrency {
             token_tx.send(true).unwrap();
@@ -188,14 +194,6 @@ impl Engine {
         }
         Ok(())
     }
-
-    pub fn set_engine_id(&self, engine_id: u64) {
-        self.engine_id.store(engine_id, Ordering::Release);
-    }
-
-    pub fn get_engine_id(&self) -> u64 {
-        self.engine_id.load(Ordering::Acquire)
-    }
 }
 
 pub struct EngineCore {
@@ -215,7 +213,16 @@ pub struct EngineCore {
 }
 
 impl EngineCore {
-    fn read_meta(&self, meta_iter: impl MetaIterator) -> Result<HashMap<u64, ShardMeta>> {
+    pub fn set_engine_id(&self, engine_id: u64) {
+        self.engine_id.store(engine_id, Ordering::Release);
+    }
+
+    pub fn get_engine_id(&self) -> u64 {
+        self.engine_id.load(Ordering::Acquire)
+    }
+
+    // This method is also used by cse-ctl for cluster restore.
+    pub fn read_meta(&self, meta_iter: &mut impl MetaIterator) -> Result<HashMap<u64, ShardMeta>> {
         let mut metas = HashMap::new();
         let engine_id = meta_iter.engine_id();
         meta_iter.iterate(|cs| {
@@ -345,7 +352,9 @@ impl EngineCore {
             // writable mem-table's version is 0.
             if mem_tbl.get_version() != 0 {
                 self.flush_tx
-                    .send(FlushMsg::Task(FlushTask::new_normal(shard, mem_tbl)))
+                    .send(FlushMsg::Task(Box::new(FlushTask::new_normal(
+                        shard, mem_tbl,
+                    ))))
                     .unwrap();
             }
         }
@@ -367,22 +376,22 @@ impl EngineCore {
                 parent_snap.data_sequence,
             );
             if mem_tbl.get_version() > parent_snap.base_version + parent_snap.data_sequence
-                && mem_tbl.get_version() <= shard.base_version + data_sequence
+                && mem_tbl.get_version() <= shard.get_base_version() + data_sequence
                 && mem_tbl.has_data_in_range(&shard.start, &shard.end)
             {
                 mem_tbls.push(mem_tbl.clone());
             }
         }
         self.flush_tx
-            .send(FlushMsg::Task(FlushTask::new_initial(
+            .send(FlushMsg::Task(Box::new(FlushTask::new_initial(
                 shard,
                 InitialFlush {
                     parent_snap,
                     mem_tbls,
-                    base_version: shard.base_version,
+                    base_version: shard.get_base_version(),
                     data_sequence,
                 },
-            )))
+            ))))
             .unwrap();
     }
 
