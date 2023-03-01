@@ -185,7 +185,7 @@ impl BlobTableBuilder {
                 compress_bound,
             ) as usize;
             compressed_buf.set_len(original_len + size);
-            size as usize
+            size
         }
     }
 
@@ -198,7 +198,7 @@ impl BlobTableBuilder {
             let uncompressed_len = uncompressed.len();
             let compress_bound = zstd_sys::ZSTD_compressBound(uncompressed_len);
             let original_len = compressed_buf.len();
-            compressed_buf.resize(original_len + compress_bound as usize, 0);
+            compressed_buf.resize(original_len + compress_bound, 0);
             let dst = &mut compressed_buf[original_len..];
             let size = zstd_sys::ZSTD_compress(
                 dst.as_mut_ptr() as *mut libc::c_void,
