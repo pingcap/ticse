@@ -661,14 +661,14 @@ struct ListObjects {
     is_truncated: bool,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct ListObjectContent {
     key: String,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct Tagging {
@@ -693,14 +693,14 @@ impl Tagging {
     }
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct TagSet {
     tag: Vec<Tag>,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct Tag {
@@ -719,7 +719,7 @@ impl Tag {
     }
 
     fn is_deleted(&self) -> bool {
-        self == &Self::new_deleted()
+        self.key == "deleted" && self.value == "true"
     }
 }
 

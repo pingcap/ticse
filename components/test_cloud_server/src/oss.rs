@@ -58,8 +58,8 @@ impl ServiceContext {
         self.tagging.insert(file_path, tagging);
     }
 
-    fn get_tag(&self, file_path: &String) -> Option<&Tagging> {
-        self.tagging.get(file_path)
+    fn get_tag(&self, file_path: &String) -> Option<Tagging> {
+        self.tagging.get(file_path).cloned()
     }
 
     fn remove_tags(&mut self, file_path: String) {
@@ -214,14 +214,10 @@ impl ObjectStorageService {
         let path = ctx.lock().unwrap().store_path.to_owned();
         let file_path = Self::make_file_path(&path, parts.uri.path());
         let file = file_path.as_os_str().to_str().unwrap().to_owned();
-        let res = if let Some(tagging) = ctx.lock().unwrap().get_tag(&file) {
-            info!("Get object {} tag: {:?}", file, tagging);
-            let tagging_xml = quick_xml::se::to_string(tagging).unwrap();
-            Response::new(Body::from(tagging_xml))
-        } else {
-            Response::default()
-        };
-        Ok(res)
+        let tagging = ctx.lock().unwrap().get_tag(&file).unwrap_or_default();
+        info!("Get object {} tag: {:?}", file, tagging);
+        let tagging_xml = quick_xml::se::to_string(&tagging).unwrap();
+        Ok(Response::new(Body::from(tagging_xml)))
     }
 
     fn handle_delete_object_tag(

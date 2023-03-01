@@ -2,7 +2,7 @@
 
 use std::{
     path::PathBuf,
-    sync::{mpsc::SyncSender, Arc},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -12,7 +12,7 @@ use kvengine::dfs::{DFSConfig, DFS, S3FS};
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
-use slog_global::{error, info};
+use slog_global::info;
 
 use crate::{
     common::generate_etcd_connect_opt,
@@ -265,6 +265,7 @@ pub struct RestoreConfig {
     pub pd: pd_client::Config,
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
+    pub skip_truncate_ts: bool,
 }
 
 fn get_restore_pd_config_from_args(args: &RestorePDArgs) -> RestoreConfig {
@@ -298,42 +299,4 @@ fn get_restore_tikv_config_from_args(args: &RestoreTiKVArgs) -> RestoreConfig {
     }
     config.dfs.override_from_env();
     config
-}
-
-fn retain_files(file_ids: Vec<u64>, s3fs: &S3FS) -> Result<(), String> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
-        .enable_all()
-        .build()
-        .unwrap();
-    let file_cnt = file_ids.len();
-    let (tx, rx) = std::sync::mpsc::sync_channel(file_cnt);
-    for id in file_ids {
-        runtime.spawn(retain_s3_file(s3fs.clone(), id, tx.clone()));
-    }
-    let mut succeed_cnt = 0;
-    for _ in 0..file_cnt {
-        match rx.recv().unwrap() {
-            Ok(_) => succeed_cnt += 1,
-            Err(e) => error!("{}", e),
-        }
-    }
-    if succeed_cnt != file_cnt {
-        Err(format!(
-            "Error occurs, succeed {}, totally {}",
-            succeed_cnt, file_cnt
-        ))
-    } else {
-        info!("Retain {} files successfully", succeed_cnt);
-        Ok(())
-    }
-}
-
-async fn retain_s3_file(fs: S3FS, file_id: u64, tx: SyncSender<Result<u64, String>>) {
-    match fs.retain_file(file_id).await {
-        Ok(()) => tx.send(Ok(file_id)).unwrap(),
-        Err(e) => tx
-            .send(Err(format!("Retain file {:?} fail {}", file_id, e)))
-            .unwrap(),
-    }
 }
