@@ -69,7 +69,7 @@ impl BlobTable {
         Ok(Bytes::copy_from_slice(val))
     }
 
-    pub fn decode(&self, data: &[u8], size: u32) -> Result<Option<Vec<u8>>> {
+    pub fn decode(&self, data: &[u8], size: u32, decompressed_buf: &mut Vec<u8>) -> Result<bool> {
         let total_data_size =
             size as usize + mem::size_of::<Checksum>() + mem::size_of::<ValueLength>();
         assert!(data.len() >= total_data_size);
@@ -81,26 +81,33 @@ impl BlobTable {
             return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
         }
         return match self.footer.compression_type {
-            NO_COMPRESSION => Ok(None), // in place decoding
-            LZ4_COMPRESSION => {
+            NO_COMPRESSION => Ok(false), // in place decoding
+            LZ4_COMPRESSION => unsafe {
                 let decompressed = lz4::block::decompress(data, None)?;
-                Ok(Some(decompressed))
-            }
+                if decompressed_buf.capacity() < decompressed.len() {
+                    decompressed_buf.reserve(decompressed.len() - decompressed_buf.capacity());
+                }
+                decompressed_buf.copy_from_slice(&decompressed);
+                decompressed_buf.set_len(decompressed.len());
+                Ok(true)
+            },
             ZSTD_COMPRESSION => unsafe {
                 let capacity = zstd_sys::ZSTD_getFrameContentSize(
                     compressed_data.as_ptr() as *const libc::c_void,
                     compressed_data.len(),
                 ) as usize;
-                let mut decompressed = Vec::<u8>::with_capacity(capacity);
+                if decompressed_buf.capacity() < capacity {
+                    decompressed_buf.reserve(capacity - decompressed_buf.capacity());
+                }
                 let result = zstd_sys::ZSTD_decompress(
-                    decompressed.as_mut_ptr() as *mut libc::c_void,
+                    decompressed_buf.as_mut_ptr() as *mut libc::c_void,
                     capacity,
                     compressed_data.as_ptr() as *const libc::c_void,
                     compressed_data.len(),
                 );
                 assert_eq!(zstd_sys::ZSTD_isError(result), 0u32);
-                decompressed.set_len(capacity);
-                Ok(Some(decompressed))
+                decompressed_buf.set_len(capacity);
+                Ok(true)
             },
             _ => panic!("unknown compression type {}", self.footer.compression_type),
         };
@@ -163,8 +170,10 @@ impl BlobPrefetcher {
             self.offset = offset;
         }
         let data = &self.raw_buffer[(offset - self.offset) as usize..];
-        if let Some(decompressed) = self.blob_table.decode(data, size)? {
-            self.decompressed_buffer = decompressed;
+        if self
+            .blob_table
+            .decode(data, size, &mut self.decompressed_buffer)?
+        {
             return Ok(&self.decompressed_buffer);
         }
         Ok(&self.raw_buffer[(offset - self.offset) as usize + meta_size
