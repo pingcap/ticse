@@ -152,7 +152,6 @@ impl ClusterClient {
             m.set_value(gen_val(i));
             mutations.push(m)
         }
-        // tikv_util::info!("Write kv mutation {:?}", mutations);
         let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
         let put_time = Instant::now();
         self.kv_prewrite(mutations.clone(), start_key, start_ts);
