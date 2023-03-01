@@ -1,3 +1,5 @@
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+
 use std::{cmp, mem, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -127,7 +129,7 @@ fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
 
 pub struct BlobPrefetcher {
     blob_table: BlobTable,
-    raw_buffer: Vec<u8>,
+    raw_buffer: Bytes,
     offset: u32,
     prefetch_size: usize,
     decompressed_buffer: Vec<u8>,
@@ -137,7 +139,7 @@ impl BlobPrefetcher {
     pub fn new(blob_table: BlobTable, prefetch_size: usize) -> Self {
         Self {
             blob_table,
-            raw_buffer: vec![],
+            raw_buffer: Default::default(),
             offset: 0,
             prefetch_size,
             decompressed_buffer: vec![],
@@ -151,17 +153,13 @@ impl BlobPrefetcher {
             || !(offset >= self.offset
                 && offset + data_size as u32 <= self.offset + self.raw_buffer.len() as u32)
         {
-            self.raw_buffer = self
-                .blob_table
-                .file
-                .read(
-                    offset as u64,
-                    cmp::min(
-                        cmp::max(self.prefetch_size, data_size),
-                        self.blob_table.file.size() as usize - offset as usize,
-                    ),
-                )?
-                .to_vec();
+            self.raw_buffer = self.blob_table.file.read(
+                offset as u64,
+                cmp::min(
+                    cmp::max(self.prefetch_size, data_size),
+                    self.blob_table.file.size() as usize - offset as usize,
+                ),
+            )?;
             self.offset = offset;
         }
         let data = &self.raw_buffer[(offset - self.offset) as usize..];

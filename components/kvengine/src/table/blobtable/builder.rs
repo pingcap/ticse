@@ -1,3 +1,5 @@
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+
 use std::{mem, slice};
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -28,8 +30,6 @@ pub const PROP_KEY_SMALLEST: &str = "smallest_key";
 // |             ...                 |
 // +---------------------------------+
 // |          blob record n          |
-// +---------------------------------+
-// |        blob record addrs        |
 // +---------------------------------+
 // |         blob properties         |
 // +---------------------------------+
