@@ -84,7 +84,6 @@ pub(crate) fn create_snapshot_tables(
             let blob_tbl = tables.blob_tables.get(&blob_create.id).unwrap().clone();
             blob_tbls.push(blob_tbl);
         }
-        blob_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
         Some(blob_tbls)
     } else {
         None
