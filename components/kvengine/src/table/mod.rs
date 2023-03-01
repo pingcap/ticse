@@ -9,3 +9,4 @@ mod tests;
 
 pub use merge_iterator::*;
 pub use table::*;
+
