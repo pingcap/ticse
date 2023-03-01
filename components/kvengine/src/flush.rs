@@ -251,8 +251,9 @@ impl Engine {
                         && v.value_len() >= self.opts.min_blob_size as usize
                     {
                         v.set_external_link();
-                        external_link.len = v.value_len() as u32;
-                        external_link.offset = blob_builder.add(&it.key(), &v);
+                        let (offset, len) = blob_builder.add(&it.key(), &v);
+                        external_link.len = len;
+                        external_link.offset = offset;
                         l0_builder.add(cf, it.key(), &v, Some(external_link));
                     } else {
                         l0_builder.add(cf, it.key(), &v, None);
@@ -315,7 +316,7 @@ impl Engine {
         let fs = self.fs.clone();
 
         let blob_persist = async move {
-            let mut blob_builder = blob_builder.unwrap();
+            let blob_builder = blob_builder.unwrap();
             let res = fs
                 .create(
                     blob_builder.get_fid(),

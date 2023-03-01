@@ -6,7 +6,10 @@ use byteorder::{ByteOrder, LittleEndian};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::dfs;
+use crate::{
+    dfs,
+    table::blobtable::builder::{BlobOffset, ValueLength},
+};
 
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
@@ -84,9 +87,9 @@ pub struct ExternalLink {
     /// ID of file where the data is stored.
     pub(crate) fid: u64,
     /// Absolute offset within the file. Apparently SST max size is <= 4GB.
-    pub(crate) offset: u32,
+    pub(crate) offset: BlobOffset,
     /// Original value length.
-    pub(crate) len: u32,
+    pub(crate) len: ValueLength,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]

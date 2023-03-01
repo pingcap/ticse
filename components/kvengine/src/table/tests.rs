@@ -444,8 +444,9 @@ mod tests {
         v.set_external_link();
         let mut external_link = ExternalLink::new();
         external_link.fid = blob_fid;
-        external_link.len = v.value_len() as u32;
-        external_link.offset = blob_builder.add(k.as_bytes(), &v);
+        let (offset, len) = blob_builder.add(k.as_bytes(), &v);
+        external_link.len = len;
+        external_link.offset = offset;
         external_link
     }
 
