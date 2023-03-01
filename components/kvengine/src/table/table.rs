@@ -3,7 +3,6 @@
 use std::{convert::TryInto, io, mem::size_of, ptr, result, slice};
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -151,9 +150,6 @@ pub struct Value {
     len: u32,
     /// The row version
     pub version: u64,
-    /// The lifetime of the buffer should be the same as the value.
-    /// Used when reading in the blob and when wtiting by ExternalLink.
-    bytes: Bytes,
 }
 
 impl Value {
@@ -164,7 +160,6 @@ impl Value {
             user_meta_len: Default::default(),
             len: Default::default(),
             version: Default::default(),
-            bytes: Default::default(),
         }
     }
 
@@ -218,7 +213,6 @@ impl Value {
             user_meta_len,
             len: (buf.len() - offset - user_meta_len as usize) as u32,
             version,
-            bytes: Default::default(),
         }
     }
 
@@ -235,30 +229,7 @@ impl Value {
             user_meta_len,
             len: buf.len() as u32 - user_meta_len as u32,
             version,
-            bytes: Default::default(),
         }
-    }
-
-    // FIXME: This will be removed
-    pub fn new_with_value(&self, blob: Bytes) -> Self {
-        assert!(self.is_external_link());
-        let mut buf = Vec::<u8>::with_capacity(self.user_meta_len() + blob.len());
-        buf.resize(buf.capacity(), 0);
-        if self.user_meta_len > 0 {
-            buf[0..self.user_meta_len()].copy_from_slice(self.user_meta());
-        }
-        let blob_slice = unsafe { slice::from_raw_parts::<u8>(blob.as_ptr(), blob.len()) };
-        buf[self.user_meta_len()..].copy_from_slice(blob_slice);
-        let bytes = Bytes::copy_from_slice(buf.as_slice());
-        let buf = unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) };
-        let mut v = Self::new_with_meta_version(
-            self.meta & !BIT_EXTERNAL_LINK,
-            self.version,
-            self.user_meta_len,
-            &buf,
-        );
-        v.bytes = bytes;
-        v
     }
 
     pub(crate) fn new_tombstone(version: u64) -> Self {
@@ -268,7 +239,6 @@ impl Value {
             user_meta_len: 0,
             len: 0,
             version,
-            bytes: Default::default(),
         }
     }
 

@@ -7,7 +7,6 @@ use std::{
     marker::PhantomData,
     ops::Deref,
     sync::{Arc, Mutex},
-    slice,
 };
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -211,7 +210,6 @@ impl SnapAccessCore {
             end: self.clone_end_key(),
             bound: None,
             bound_include: false,
-            blob_table_map: self.data.blob_table_map.clone(),
         }
     }
 
@@ -227,27 +225,14 @@ impl SnapAccessCore {
         item
     }
 
-    pub fn fetch_from_blob_store(&self, v: &Item) -> &[u8] {
+    pub fn fetch_from_blob_store(&self, v: &Item) -> Bytes {
         assert!(v.is_external_link());
         if let Some(blob_table_map) = &self.data.blob_table_map {
             let external_link = v.get_external_link();
             let blob_table = blob_table_map.get(&external_link.fid).unwrap();
-            let bytes = blob_table.get(external_link.offset, external_link.len).unwrap();
-            unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) }
-        } else {
-            panic!("Trying to fetch a blob but the file id map is missing");
-        }
-    }
-    pub fn fetch_value_data(&self, v: table::Value) -> table::Value {
-        assert!(v.is_external_link());
-        if let Some(blob_table_map) = &self.data.blob_table_map {
-            let external_link = v.get_external_link();
-            let blob_table = blob_table_map.get(&external_link.fid).unwrap();
-            v.new_with_value(
-                blob_table
-                    .get(external_link.offset, external_link.len)
-                    .unwrap(),
-            )
+            blob_table
+                .get(external_link.offset, external_link.len)
+                .unwrap()
         } else {
             panic!("Trying to fetch a blob but the file id map is missing");
         }
@@ -281,9 +266,6 @@ impl SnapAccessCore {
                 let v = tbl.get(key, version, key_hash);
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
-                    if v.is_external_link() {
-                        return self.fetch_value_data(v);
-                    }
                     return v;
                 }
             }
@@ -293,9 +275,6 @@ impl SnapAccessCore {
             let v = lh.get(key, version, key_hash);
             path.ln += 1;
             if v.is_valid() {
-                if v.is_external_link() {
-                    return self.fetch_value_data(v);
-                }
                 return v;
             }
         }
@@ -539,9 +518,6 @@ impl SnapAccessCore {
             if let Some(tbl) = &l0.get_cf(cf) {
                 let v = tbl.get_newer(key, version, key_hash);
                 if v.is_valid() {
-                    if v.is_external_link() {
-                        return self.fetch_value_data(v);
-                    }
                     return v;
                 }
             }
@@ -550,9 +526,6 @@ impl SnapAccessCore {
         for lh in &scf.levels {
             let v = lh.get_newer(key, version, key_hash);
             if v.is_valid() {
-                if v.is_external_link() {
-                    return self.fetch_value_data(v);
-                }
                 return v;
             }
         }
@@ -583,7 +556,6 @@ pub struct Iterator {
     end: Bytes,
     pub bound: Option<Bytes>,
     pub bound_include: bool,
-    blob_table_map: Option<HashMap<u64, BlobTable>>,
 }
 
 impl Iterator {
@@ -620,25 +592,6 @@ impl Iterator {
         self.key.truncate(0);
         self.key.extend_from_slice(self.inner.key());
         self.val = self.inner.value();
-        if self.blob_table_map.is_some() && self.val.is_external_link() {
-            let blob_table_map = self.blob_table_map.as_ref().unwrap();
-            // FIXME: This should be done in one place.
-            let external_link = self.val.get_external_link();
-
-            match blob_table_map.get(&external_link.fid) {
-                Some(blobtable) => {
-                    let bytes = blobtable
-                        .get(external_link.offset, external_link.len)
-                        .unwrap();
-                    self.val = self.val.new_with_value(bytes);
-                }
-                None => warn!(
-                    "update_item: {:?}, {:?}",
-                    external_link,
-                    blob_table_map.keys().collect::<Vec<&u64>>()
-                ),
-            }
-        }
     }
 
     fn parse_item(&mut self) {
