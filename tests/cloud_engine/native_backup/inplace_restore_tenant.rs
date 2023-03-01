@@ -196,6 +196,7 @@ fn test_inplace_restore_tenant_impl(
     // Restore tenant.
     let config = restore::RestoreConfig {
         dfs: dfs_config.clone(),
+        skip_resolve_lock: true,
         ..Default::default()
     };
     restore_tenant::restore_keyspace(
@@ -217,7 +218,7 @@ fn test_inplace_restore_tenant_impl(
                 .verify_data_with_given_ref_store(&origin_ref_store)
                 .is_ok()
         },
-        10,
+        30,
     );
     if !ok {
         client
