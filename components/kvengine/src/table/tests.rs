@@ -426,11 +426,11 @@ mod tests {
     }
 
     #[cfg(test)]
-    fn test_fetch_value_from_blob_table(bt: &BlobTable, v: Value) -> Value {
+    fn test_fetch_value_from_blob_table(bt: &BlobTable, v: Value) -> Result<Bytes> {
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
         assert_eq!(bt.id(), external_link.fid);
-        v.new_with_value(bt.get(external_link.offset, external_link.len).unwrap())
+        bt.get(external_link.offset, external_link.len)
     }
 
     #[cfg(test)]
@@ -504,9 +504,8 @@ mod tests {
         while it.valid() {
             let k = it.key();
             assert_eq!(k, get_test_key("key", count).as_bytes());
-            let mut v = it.value();
-            v = test_fetch_value_from_blob_table(&bt, v);
-            assert_eq!(v.get_value(), get_blob_test_value(count).as_bytes());
+            let value = test_fetch_value_from_blob_table(&bt, it.value());
+            assert_eq!(value.unwrap(), get_blob_test_value(count).as_bytes());
             count += 1;
             it.next()
         }

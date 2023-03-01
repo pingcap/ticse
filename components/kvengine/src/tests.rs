@@ -860,7 +860,12 @@ fn check_get(
                         key, shard.id, shard.ver, cf, shard_stats,
                     );
                 }
-                assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
+                let value = if item.is_external_link() {
+                    snap.fetch_from_blob_store(&item)
+                } else {
+                    item.get_value()
+                };
+                assert_eq!(value, key.repeat(cf + 2).as_bytes());
                 if cf != 1 && check_version.is_some() {
                     assert_eq!(item.version, check_version.unwrap());
                 }
@@ -895,8 +900,12 @@ fn check_iterater(begin: usize, end: usize, en: &Engine) {
                 let key = i_to_key(i as i32, en.opts.min_blob_size);
                 assert_eq!(iter.key(), key.as_bytes());
                 let item = iter.item();
-                let v = item.get_value();
-                assert_eq!(v, key.repeat(cf + 2).as_bytes());
+                let _v = if item.is_external_link() {
+                    snap.fetch_from_blob_store(&item)
+                } else {
+                    item.get_value()
+                };
+                assert_eq!(_v, key.repeat(cf + 2).as_bytes());
                 i += 1;
                 iter.next();
             }

@@ -7,6 +7,7 @@ use std::{
     marker::PhantomData,
     ops::Deref,
     sync::{Arc, Mutex},
+    slice,
 };
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -226,7 +227,18 @@ impl SnapAccessCore {
         item
     }
 
-    fn fetch_value_data(&self, v: table::Value) -> table::Value {
+    pub fn fetch_from_blob_store(&self, v: &Item) -> &[u8] {
+        assert!(v.is_external_link());
+        if let Some(blob_table_map) = &self.data.blob_table_map {
+            let external_link = v.get_external_link();
+            let blob_table = blob_table_map.get(&external_link.fid).unwrap();
+            let bytes = blob_table.get(external_link.offset, external_link.len).unwrap();
+            unsafe { slice::from_raw_parts::<u8>(bytes.as_ptr(), bytes.len()) }
+        } else {
+            panic!("Trying to fetch a blob but the file id map is missing");
+        }
+    }
+    pub fn fetch_value_data(&self, v: table::Value) -> table::Value {
         assert!(v.is_external_link());
         if let Some(blob_table_map) = &self.data.blob_table_map {
             let external_link = v.get_external_link();
