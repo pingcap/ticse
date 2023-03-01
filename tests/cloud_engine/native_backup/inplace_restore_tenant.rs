@@ -218,7 +218,7 @@ fn test_inplace_restore_tenant_impl(
                 .verify_data_with_given_ref_store(&origin_ref_store)
                 .is_ok()
         },
-        30,
+        10,
     );
     if !ok {
         client
