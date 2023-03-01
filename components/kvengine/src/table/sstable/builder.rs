@@ -70,7 +70,7 @@ impl EntrySlice {
 
     fn append_value(&mut self, val: Value, external_link: Option<ExternalLink>) {
         let old_len = self.buf.len();
-        let new_len = if let Some(_) = external_link {
+        let new_len = if external_link.is_some() {
             old_len + val.encoded_size_with_external_link()
         } else {
             old_len + val.encoded_size()
@@ -455,7 +455,7 @@ impl BlockBuilder {
         self.block.tmp_keys.append(key);
         self.block.tmp_vals.append_value(val.clone(), external_link);
         self.block.old_vers.push(0);
-        let encoded_size = if let Some(_) = external_link {
+        let encoded_size = if external_link.is_some() {
             val.encoded_size_with_external_link()
         } else {
             val.encoded_size()

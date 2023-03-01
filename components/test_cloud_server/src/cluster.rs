@@ -425,11 +425,11 @@ impl RegionShardStats {
         if self.shard_stats.len() <= 1 {
             return Ok(());
         }
-        let store_ids: Vec<u64> = self.shard_stats.keys().copied().collect();
-        let first_id = &store_ids[0];
-        let first_stats = self.shard_stats.get(first_id).unwrap();
-        for store_id in &store_ids[1..] {
-            let stats = self.shard_stats.get(store_id).unwrap();
+        // let store_ids: Vec<u64> = self.shard_stats.keys().copied().collect();
+        // let first_id = &store_ids[0];
+        // let first_stats = self.shard_stats.get(first_id).unwrap();
+        // for store_id in &store_ids[1..] {
+            // let stats = self.shard_stats.get(store_id).unwrap();
             // if stats.total_size != first_stats.total_size
             //     || stats.mem_table_count != first_stats.mem_table_count
             //     || stats.mem_table_size != first_stats.mem_table_size
@@ -439,7 +439,7 @@ impl RegionShardStats {
             // {
             //     return Err("inconsistent stats".into());
             // }
-        }
+        // }
         Ok(())
     }
 

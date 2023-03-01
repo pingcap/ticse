@@ -251,7 +251,7 @@ impl Engine {
                         && v.value_len() >= self.opts.min_blob_size as usize
                     {
                         v.set_external_link();
-                        let (offset, len) = blob_builder.add(&it.key(), &v);
+                        let (offset, len) = blob_builder.add(it.key(), &v);
                         external_link.len = len;
                         external_link.offset = offset;
                         l0_builder.add(cf, it.key(), &v, Some(external_link));

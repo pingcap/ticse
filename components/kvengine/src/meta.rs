@@ -664,9 +664,10 @@ impl ShardMeta {
     pub(crate) fn get_ingest_level(&self, smallest: &[u8], biggest: &[u8]) -> u32 {
         let mut lowest_overlap_level = 4;
         for file in self.files.values() {
-            if file.is_blob_file() {
-                continue;
-            } else if biggest < file.smallest.chunk() || file.biggest.chunk() < smallest {
+            if file.is_blob_file()
+                || biggest < file.smallest.chunk()
+                || file.biggest.chunk() < smallest
+            {
                 continue;
             } else if lowest_overlap_level > file.get_level() {
                 lowest_overlap_level = file.get_level();

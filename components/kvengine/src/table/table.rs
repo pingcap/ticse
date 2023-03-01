@@ -171,7 +171,7 @@ impl Value {
         buf[1] = user_meta.len() as u8;
         let mut offset = VALUE_VERSION_OFF;
         offset += Version::serialize(&mut buf[offset..], version);
-        if user_meta.len() > 0 {
+        if !user_meta.is_empty() {
             buf[offset..offset + user_meta.len()].copy_from_slice(user_meta);
         }
         offset + user_meta.len()

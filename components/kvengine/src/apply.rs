@@ -194,24 +194,20 @@ impl EngineCore {
             }
             let new_blob_tbls = if flush.has_blob_create() {
                 let blob_id = flush.get_blob_create().get_id();
-                let mut new_blob_tbls = Vec::with_capacity(1);
-                new_blob_tbls.push(cs.blob_tables.get(&blob_id).unwrap().clone());
-                Some(new_blob_tbls)
+                Some(vec![cs.blob_tables.get(&blob_id).unwrap().clone()])
             } else {
                 None
             };
             let new_blob_tbls = if let Some(blob_tbls) = &old_data.blob_tbls {
-                let mut new_blob_tbls = if let Some(new_blob_tbls) = new_blob_tbls {
-                    new_blob_tbls
+                let mut new_tbls = if let Some(new_tbls) = new_blob_tbls {
+                    new_tbls
                 } else {
                     Vec::with_capacity(blob_tbls.len())
                 };
-                new_blob_tbls.extend_from_slice(blob_tbls.as_slice());
-                Some(new_blob_tbls)
-            } else if let Some(new_blob_tbls) = new_blob_tbls {
-                Some(new_blob_tbls)
+                new_tbls.extend_from_slice(blob_tbls.as_slice());
+                Some(new_tbls)
             } else {
-                None
+                new_blob_tbls
             };
             let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + 1);
             new_l0_tbls.push(l0_tbl);

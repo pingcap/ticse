@@ -239,7 +239,7 @@ impl SnapAccessCore {
         item
     }
 
-    pub fn fetch_from_blob_store(&self, v: &Item) -> Bytes {
+    pub fn fetch_from_blob_store(&self, v: &Item<'_>) -> Bytes {
         assert!(v.is_external_link());
         if let Some(blob_table_map) = &self.data.blob_table_map {
             let external_link = v.get_external_link();
