@@ -12,7 +12,7 @@ use engine_tiflash::FsStatsExt;
 use engine_traits::SstMetaInfo;
 use kvproto::{
     metapb::Region,
-    raft_cmdpb::{AdminCmdType, AdminRequest, AdminResponse, CmdType, RaftCmdRequest},
+    raft_cmdpb::{AdminCmdType, AdminRequest, AdminResponse, CmdType, RaftCmdRequest, RaftCmdResponse},
     raft_serverpb::{RaftApplyState, RaftTruncatedState},
 };
 use protobuf::Message;
@@ -324,6 +324,12 @@ impl AdminObserver for TiFlashObserver {
         index: u64,
         term: u64,
     ) -> bool {
+        debug!("pre_exec_admin";
+            "region_id" => ?ob_ctx.region().get_id(),
+            "index" => index,
+            "term" => term,
+            "cmd_type" => ?req.get_cmd_type(),
+        );
         match req.get_cmd_type() {
             AdminCmdType::CompactLog => {
                 if !self.engine_store_server_helper.try_flush_data(
@@ -378,9 +384,18 @@ impl AdminObserver for TiFlashObserver {
         let admin_reponse = response.get_admin_response();
         let cmd_type = request.get_cmd_type();
 
+        debug!(
+            "post_exec_admin";
+            "region_id" => ob_ctx.region().get_id(),
+            "peer_id" => region_state.peer_id,
+            "term" => cmd.term,
+            "index" => cmd.index,
+            "type" => ?cmd_type,
+        );
+
         if response.get_header().has_error() {
             info!(
-                "error occurs when apply_admin_cmd, {:?}",
+                "error occurs when post_exec_admin, {:?}",
                 response.get_header().get_error()
             );
             return self.handle_error_apply(ob_ctx, cmd, region_state);
@@ -507,7 +522,6 @@ impl QueryObserver for TiFlashObserver {
             e.unwrap().parse::<bool>().unwrap()
         });
         let mut write_cmds = vec![];
-        debug!("post_exec_query"; "req" => ?cmd.request, "resp" => ?cmd.response);
         let cl = rlog::get_custom_log(&cmd.request).unwrap();
         let region_id = ob_ctx.region().get_id();
         let tp = cl.get_type();
@@ -603,6 +617,7 @@ impl QueryObserver for TiFlashObserver {
         if tp == rlog::TYPE_ENGINE_META
             && apply_state.get_truncated_state().get_index() < apply_state.applied_index
         {
+            
             let mut truncated_state = RaftTruncatedState::new();
             truncated_state.set_index(apply_state.applied_index);
             truncated_state.set_term(cmd.term);
@@ -611,22 +626,18 @@ impl QueryObserver for TiFlashObserver {
             let compact_log = request.mut_compact_log();
             compact_log.set_compact_index(truncated_state.get_index());
             compact_log.set_compact_term(truncated_state.get_term());
-            let response = AdminResponse::new();
-            let compact_log_res = self.engine_store_server_helper.handle_admin_raft_cmd(
-                &request,
-                &response,
-                RaftCmdHeader::new(ob_ctx.region().get_id(), cmd.index, cmd.term),
+
+            // force flush region data
+            self.engine_store_server_helper.try_flush_data(
+                ob_ctx.region().get_id(),
+                true,
+                false,
+                cmd.index,
+                cmd.term,
             );
-            if let EngineStoreApplyRes::Persist = compact_log_res {
-                apply_state
-                    .set_truncated_state(truncated_state.clone());
-                // let first_index = apply_state.get_truncated_state().get_index() + 1;
-                // let apply_res = ApplyResult::Res(ExecResult::CompactLog {
-                //     state: truncated_state,
-                //     first_index,
-                // });
-                return true;
-            }
+            
+            // update apply_state
+            apply_state.set_truncated_state(truncated_state);
         }
         true
     }
