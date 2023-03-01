@@ -663,27 +663,15 @@ impl ClusterClient {
         if val.as_slice() != expect_val {
             let region_id = ctx.region_id;
             let region_ver = ctx.get_region_epoch().get_version();
-<<<<<<< HEAD
-            panic!(
-                "val not equal for key {:?} on region {}:{}, db_len:{}, ref_store_len:{}, expect_val:{:?}, val:{:?}",
-=======
             return Err(format!(
                 "val not equal for key {:?} on region {}:{}, db_len:{}, ref_store_len:{}",
->>>>>>> cloud-engine
                 key,
                 region_id,
                 region_ver,
                 val.len(),
-<<<<<<< HEAD
-                expect_val.len(),
-                expect_val,
-                val,
-            );
-=======
                 expect_val.len()
             )
             .into());
->>>>>>> cloud-engine
         }
         Ok(())
     }
