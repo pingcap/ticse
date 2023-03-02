@@ -4,7 +4,10 @@ use std::{
     cell::RefCell,
     cmp,
     collections::VecDeque,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -423,6 +426,8 @@ pub(crate) struct Peer {
     last_no_kv_idx: u64,
     // preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
+    // TODO: skip learner
+    pub learner_skip_idx: Arc<AtomicU64>,
 
     pub(crate) pending_remove: bool,
 
@@ -549,6 +554,7 @@ impl Peer {
             first_no_kv_idx: truncated,
             last_no_kv_idx: truncated,
             preprocessed_index: 0,
+            learner_skip_idx: Arc::new(AtomicU64::new(0)),
             leader_lease: Lease::new(
                 cfg.raft_store_max_leader_lease(),
                 cfg.renew_leader_lease_advance_duration(),
@@ -842,8 +848,24 @@ impl Peer {
                 // to suspect.
                 self.leader_lease.suspect(monotonic_raw_now());
             }
+
             let to_peer_id = msg.get_to_peer().get_id();
             let to_store_id = msg.get_to_peer().get_store_id();
+
+            // TODO: skip learner
+            let learner_skip_idx = self.learner_skip_idx.load(Ordering::Acquire);
+            if learner_skip_idx > 0 && msg.get_to_peer().get_role() == PeerRole::Learner {
+                info!(
+                    "SKIP send raft msg";
+                    "tag" => self.tag(),
+                    "peer_id" => self.peer.get_id(),
+                    "msg_type" => ?msg_type,
+                    "msg_size" => msg.get_message().compute_size(),
+                    "to" => to_peer_id,
+                    "learner_skip_idx" => learner_skip_idx,
+                );
+                continue;
+            }
 
             debug!(
                 "send raft msg";
