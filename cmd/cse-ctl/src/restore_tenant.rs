@@ -40,6 +40,7 @@ use crate::{
     pd_control::PdControl,
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
     step, step_error,
+    truncate_ts::{truncate_ts_with_cfg, TruncateTsConfig},
 };
 
 const WORKING_PATH_PREFIX: &str = "tenant-restore";
@@ -157,31 +158,31 @@ pub fn restore_keyspace(
     restore_snapshots(runtime, pd_client.clone(), snapshots)?;
     step!("Restore {snapshots_count} regions");
 
-    // // truncate ts
-    // let truncate_ts_cfg = TruncateTsConfig {
-    //     pd: config.pd.clone(),
-    //     security: config.security.clone(),
-    //     skip_resolve_lock: config.skip_resolve_lock,
-    // };
-    // if let Err(e) = truncate_ts_with_cfg(
-    //     truncate_ts_cfg,
-    //     pd_client,
-    //     cluster_backup.backup_ts,
-    //     Duration::from_secs(30),
-    //     Some(keyspace_id),
-    // ) {
-    //     return Err(box_err!(
-    //         "Fail to truncate ts {} for keyspace {}, err {:?}",
-    //         cluster_backup.backup_ts,
-    //         keyspace_id,
-    //         e
-    //     ));
-    // }
-    // step!(
-    //     "Truncate ts {} on keyspace {}",
-    //     cluster_backup.backup_ts,
-    //     keyspace_id
-    // );
+    // truncate ts
+    let truncate_ts_cfg = TruncateTsConfig {
+        pd: config.pd.clone(),
+        security: config.security.clone(),
+        skip_resolve_lock: config.skip_resolve_lock,
+    };
+    if let Err(e) = truncate_ts_with_cfg(
+        truncate_ts_cfg,
+        pd_client,
+        cluster_backup.backup_ts,
+        Duration::from_secs(30),
+        Some(keyspace_id),
+    ) {
+        return Err(box_err!(
+            "Fail to truncate ts {} for keyspace {}, err {:?}",
+            cluster_backup.backup_ts,
+            keyspace_id,
+            e
+        ));
+    }
+    step!(
+        "Truncate ts {} on keyspace {}",
+        cluster_backup.backup_ts,
+        keyspace_id
+    );
 
     // untag deleted S3 files
 

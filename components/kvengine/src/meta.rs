@@ -409,6 +409,7 @@ impl ShardMeta {
             let done = DeletePrefixes::unmarshal(cs.get_property_value());
             self.properties
                 .set(DEL_PREFIXES_KEY, &old.split(&done).marshal());
+            info!("Destroy range in meta changed from {:?} to {:?}", old, done);
         }
     }
 
@@ -431,6 +432,10 @@ impl ShardMeta {
             if need_update_truncate_ts(cur_truncate_ts, truncated_ts) {
                 self.set_property(TRUNCATE_TS_KEY, b"");
             }
+            info!(
+                "Request change truncate ts in meta {:?} from to {:?}",
+                cur_truncate_ts, truncated_ts
+            );
         }
     }
 
