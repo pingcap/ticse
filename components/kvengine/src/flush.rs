@@ -280,11 +280,12 @@ impl Engine {
         tx: tikv_util::mpsc::Sender<Result<Persisted>>,
         id_ver: IDVer,
     ) {
-        let fs = self.fs.clone();
+        let l0_fs = self.fs.clone();
+        let blob_fs = self.fs.clone();
         let tx_blob_create = tx.clone();
 
-        self.fs.get_runtime().spawn(async move {
-            let res = fs
+        let l0_persist = async move {
+            let res = l0_fs
                 .create(
                     l0_builder.get_fid(),
                     l0_builder.finish(),
@@ -301,16 +302,17 @@ impl Engine {
             l0_create.set_smallest(smallest_key.to_vec());
             l0_create.set_biggest(biggest_key.to_vec());
             tx.send(Ok(Persisted::L0 { table: l0_create })).unwrap();
+        };
 
+        let blob_persist = async move {
             if blob_builder.is_none() {
                 tx_blob_create
                     .send(Ok(Persisted::Blob { table: None }))
                     .unwrap();
                 return;
             }
-
             let blob_builder = blob_builder.unwrap();
-            let res = fs
+            let res = blob_fs
                 .create(
                     blob_builder.get_fid(),
                     blob_builder.finish(),
@@ -331,6 +333,9 @@ impl Engine {
                     table: Some(blob_create),
                 }))
                 .unwrap();
+        };
+        self.fs.get_runtime().spawn( async move {
+            futures::join!(l0_persist, blob_persist);
         });
     }
 }
