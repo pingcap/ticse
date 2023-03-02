@@ -19,7 +19,7 @@ use file_system::{IORateLimitMode, IORateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
 use itertools::Itertools;
-use kvengine::{dfs::S3FS, IDVer, ShardMeta, ShardStats, ShardTag};
+use kvengine::{dfs::S3FS, IDVer, ShardMeta, ShardStats, ShardTag, TruncateTs};
 use kvenginepb as pb;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -158,31 +158,31 @@ pub fn restore_keyspace(
     restore_snapshots(runtime, pd_client.clone(), snapshots)?;
     step!("Restore {snapshots_count} regions");
 
-    // truncate ts
-    let truncate_ts_cfg = TruncateTsConfig {
-        pd: config.pd.clone(),
-        security: config.security.clone(),
-        skip_resolve_lock: config.skip_resolve_lock,
-    };
-    if let Err(e) = truncate_ts_with_cfg(
-        truncate_ts_cfg,
-        pd_client,
-        cluster_backup.backup_ts,
-        Duration::from_secs(30),
-        Some(keyspace_id),
-    ) {
-        return Err(box_err!(
-            "Fail to truncate ts {} for keyspace {}, err {:?}",
-            cluster_backup.backup_ts,
-            keyspace_id,
-            e
-        ));
-    }
-    step!(
-        "Truncate ts {} on keyspace {}",
-        cluster_backup.backup_ts,
-        keyspace_id
-    );
+    // // truncate ts
+    // let truncate_ts_cfg = TruncateTsConfig {
+    //     pd: config.pd.clone(),
+    //     security: config.security.clone(),
+    //     skip_resolve_lock: config.skip_resolve_lock,
+    // };
+    // if let Err(e) = truncate_ts_with_cfg(
+    //     truncate_ts_cfg,
+    //     pd_client,
+    //     cluster_backup.backup_ts,
+    //     Duration::from_secs(30),
+    //     Some(keyspace_id),
+    // ) {
+    //     return Err(box_err!(
+    //         "Fail to truncate ts {} for keyspace {}, err {:?}",
+    //         cluster_backup.backup_ts,
+    //         keyspace_id,
+    //         e
+    //     ));
+    // }
+    // step!(
+    //     "Truncate ts {} on keyspace {}",
+    //     cluster_backup.backup_ts,
+    //     keyspace_id
+    // );
 
     // untag deleted S3 files
 
@@ -262,6 +262,7 @@ struct BackupCluster {
     dfs: Arc<S3FS>,
     keyspace_id: u32,
     keyspace_prefix: Vec<u8>,
+    backup_ts: u64,
 
     // store_id -> rf_engine.
     raft_engines: HashMap<u64, RfEngine>,
@@ -303,6 +304,7 @@ impl BackupCluster {
             dfs,
             keyspace_id,
             keyspace_prefix,
+            backup_ts: cluster_meta.backup_ts,
             shards: Default::default(),
             raw_metas: Default::default(),
             raft_engines: Default::default(),
@@ -368,7 +370,8 @@ impl BackupCluster {
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
 
-        let shards_need_flush = self.shards_need_flush.get(&store_id).unwrap().to_owned();
+        // let shards_need_flush = self.shards_need_flush.get(&store_id).unwrap().to_owned();
+        let shards_need_flush = self.store_shards.get(&store_id).unwrap().to_owned();
         let raw_metas = self.take_raw_metas(store_id);
 
         if let Some(kv_engine) = self.kv_engine.as_mut() {
@@ -800,10 +803,29 @@ impl BackupCluster {
         (target_shards, sstables_cnt)
     }
 
+    fn truncate_ts(&mut self, shard_id: u64) -> RestoreResult<bool /* has_truncate_ts */> {
+        let shard_meta = &self.get_shard(shard_id).unwrap().meta;
+        let kvengine = self.kv_engine.as_ref().unwrap();
+        let shard = kvengine.get_shard_with_ver(shard_meta.id, shard_meta.ver).expect("Could not find shard with meta");
+        let res_cs = kvengine.truncate_with_ts(&shard, self.backup_ts.into())?.unwrap();
+        if res_cs.has_truncate_ts() {
+            let shard = self.get_shard_mut(shard_id).unwrap();
+            info!(
+                "before truncate ts: {:?}, table change: {:?}",
+                shard,
+                res_cs.get_truncate_ts()
+            );
+            shard.meta.apply_change_set(&res_cs);
+            info!("after apply_truncate_ts: {:?}", shard);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn trim_over_bound(&mut self, shard_id: u64) -> RestoreResult<bool /* has_trim_over_bound */> {
         let shard = self.get_shard(shard_id).unwrap();
         let kvengine = self.kv_engine.as_ref().unwrap();
-
         let res_cs = kvengine.trim_over_bound_by_meta(&shard.meta)?;
         if res_cs.has_trim_over_bound() {
             let shard = self.get_shard_mut(shard_id).unwrap();
@@ -840,6 +862,8 @@ impl BackupCluster {
                 if self.trim_over_bound(shard_id)? {
                     trim_shards_cnt += 1;
                 }
+
+                self.truncate_ts(shard_id)?;
             }
         }
 

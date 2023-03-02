@@ -433,7 +433,7 @@ impl ShardMeta {
                 self.set_property(TRUNCATE_TS_KEY, b"");
             }
             info!(
-                "Request change truncate ts in meta {:?} from to {:?}",
+                "Request change truncate ts in meta from {:?} to {:?}",
                 cur_truncate_ts, truncated_ts
             );
         }
