@@ -158,32 +158,6 @@ pub fn restore_keyspace(
     restore_snapshots(runtime, pd_client.clone(), snapshots)?;
     step!("Restore {snapshots_count} regions");
 
-    // // truncate ts
-    // let truncate_ts_cfg = TruncateTsConfig {
-    //     pd: config.pd.clone(),
-    //     security: config.security.clone(),
-    //     skip_resolve_lock: config.skip_resolve_lock,
-    // };
-    // if let Err(e) = truncate_ts_with_cfg(
-    //     truncate_ts_cfg,
-    //     pd_client,
-    //     cluster_backup.backup_ts,
-    //     Duration::from_secs(30),
-    //     Some(keyspace_id),
-    // ) {
-    //     return Err(box_err!(
-    //         "Fail to truncate ts {} for keyspace {}, err {:?}",
-    //         cluster_backup.backup_ts,
-    //         keyspace_id,
-    //         e
-    //     ));
-    // }
-    // step!(
-    //     "Truncate ts {} on keyspace {}",
-    //     cluster_backup.backup_ts,
-    //     keyspace_id
-    // );
-
     // untag deleted S3 files
 
     Ok(())
@@ -371,13 +345,14 @@ impl BackupCluster {
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
 
         // let shards_need_flush = self.shards_need_flush.get(&store_id).unwrap().to_owned();
-        let shards_need_flush = self.store_shards.get(&store_id).unwrap().to_owned();
+        // need truncate ts laster and we don't know which shard need truncate, so need load all shards.
+        let all_shards = self.store_shards.get(&store_id).unwrap().to_owned();
         let raw_metas = self.take_raw_metas(store_id);
 
         if let Some(kv_engine) = self.kv_engine.as_mut() {
-            if !shards_need_flush.is_empty() {
+            if !all_shards.is_empty() {
                 let mut meta_iter =
-                    MetaIterator::new(kv_engine.get_engine_id(), shards_need_flush, raw_metas);
+                    MetaIterator::new(kv_engine.get_engine_id(), all_shards, raw_metas);
                 let metas = kv_engine.read_meta(&mut meta_iter)?;
                 info!("kv_engine load {} shards in restore tenant", metas.len());
                 kv_engine.load_shards(metas, recoverer)?;
@@ -389,7 +364,7 @@ impl BackupCluster {
             io_rate_limiter
                 .set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
 
-            let mut meta_iter = MetaIterator::new(store_id, shards_need_flush, raw_metas);
+            let mut meta_iter = MetaIterator::new(store_id, all_shards, raw_metas);
             let (kv_engine, _, receiver) = TiKVServer::init_kv_engine(
                 self.pd_client.clone(),
                 conf,
