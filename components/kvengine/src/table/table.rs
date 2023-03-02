@@ -3,7 +3,6 @@
 use std::{convert::TryInto, io, mem::size_of, ptr, result, slice};
 
 use byteorder::{ByteOrder, LittleEndian};
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
@@ -82,7 +81,7 @@ pub const VALUE_VERSION_LEN: usize = std::mem::size_of::<u64>();
 /// else
 ///     [data as is]
 /// Link to data when the value is stored externally.
-#[derive(Default, Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct ExternalLink {
     /// ID of file where the data is stored.
     pub(crate) fid: u64,
@@ -92,7 +91,6 @@ pub struct ExternalLink {
     pub(crate) len: ValueLength,
 }
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct Version(pub u64);
 
 impl Version {
