@@ -281,10 +281,9 @@ impl Engine {
         id_ver: IDVer,
     ) {
         let fs = self.fs.clone();
-        let runtime = self.fs.get_runtime();
         let tx_blob_create = tx.clone();
 
-        let l0_persist = async move {
+        self.fs.get_runtime().spawn(async move {
             let res = fs
                 .create(
                     l0_builder.get_fid(),
@@ -302,20 +301,14 @@ impl Engine {
             l0_create.set_smallest(smallest_key.to_vec());
             l0_create.set_biggest(biggest_key.to_vec());
             tx.send(Ok(Persisted::L0 { table: l0_create })).unwrap();
-        };
 
-        runtime.spawn(l0_persist);
+            if blob_builder.is_none() {
+                tx_blob_create
+                    .send(Ok(Persisted::Blob { table: None }))
+                    .unwrap();
+                return;
+            }
 
-        if blob_builder.is_none() {
-            tx_blob_create
-                .send(Ok(Persisted::Blob { table: None }))
-                .unwrap();
-            return;
-        }
-
-        let fs = self.fs.clone();
-
-        let blob_persist = async move {
             let blob_builder = blob_builder.unwrap();
             let res = fs
                 .create(
@@ -338,9 +331,7 @@ impl Engine {
                     table: Some(blob_create),
                 }))
                 .unwrap();
-        };
-
-        runtime.spawn(blob_persist);
+        });
     }
 }
 
