@@ -196,7 +196,7 @@ fn test_inplace_restore_tenant_impl(
     // Restore tenant.
     let config = restore::RestoreConfig {
         dfs: dfs_config.clone(),
-        skip_truncate_ts: true,
+        skip_resolve_lock: true,
         ..Default::default()
     };
     restore_tenant::restore_keyspace(

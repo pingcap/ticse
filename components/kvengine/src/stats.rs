@@ -178,15 +178,6 @@ pub struct LevelStats {
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct TruncateTsConfig {
-    pub cluster_id: u64,
-    pub ts: u64,
-    pub keyspaces: Option<Vec<u32>>, // None means apply to all keyspaces.
-}
-
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct ShardTruncateTsStats {
     pub id: u64,
     pub ver: u64,

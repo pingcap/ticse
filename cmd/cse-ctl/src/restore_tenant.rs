@@ -61,13 +61,7 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
 }
 
 fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> Result<()> {
-    let config: RestoreConfig = match std::fs::read(&args.config) {
-        Ok(data) => toml::from_slice(&data).unwrap(),
-        Err(err) => {
-            return Err(box_err!("failed to read config file {:?}", err));
-        }
-    };
-
+    let config: RestoreConfig = get_restore_keyspace_config_from_args(args);
     let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
     let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
 
@@ -160,27 +154,24 @@ pub fn restore_keyspace(
     // TODO: retry on EpochNotMatch from `get_target_regions`.
     let snapshots = cluster.generate_snapshots(target_shards);
     let snapshots_count = snapshots.len();
-    restore_snapshots(runtime, pd_client, snapshots)?;
+    restore_snapshots(runtime, pd_client.clone(), snapshots)?;
     step!("Restore {snapshots_count} regions");
 
-    if !config.skip_truncate_ts {
-        // truncate ts
-        let truncate_ts_cfg = TruncateTsConfig {
-            pd: config.pd.clone(),
-            security: config.security.clone(),
-        };
-        truncate_ts_with_cfg(
-            truncate_ts_cfg,
-            cluster_backup.backup_ts,
-            Duration::from_secs(30),
-            Some(keyspace_id),
-        )?;
-        step!(
-            "Truncate ts {} for keyspace {}",
-            cluster_backup.backup_ts,
-            keyspace_id
-        );
-    }
+    // truncate ts
+    let truncate_ts_cfg = TruncateTsConfig {
+        pd: config.pd.clone(),
+        security: config.security.clone(),
+        skip_resolve_lock: config.skip_resolve_lock,
+    };
+    let backup_ts = cluster_backup.backup_ts;
+    truncate_ts_with_cfg(
+        truncate_ts_cfg,
+        pd_client,
+        backup_ts,
+        Duration::from_secs(30),
+        Some(keyspace_id),
+    )?;
+    step!("Truncate ts {} on keyspace {}", backup_ts, keyspace_id);
 
     Ok(())
 }
@@ -523,7 +514,7 @@ impl BackupCluster {
     // Should be called after load_shard.
     fn get_all_shard_files(&self) -> Vec<u64> {
         let mut files = vec![];
-        for (_, shard) in self.shards {
+        for shard in self.shards.values() {
             files.append(&mut shard.meta.all_file_keys());
         }
         files
@@ -1314,4 +1305,28 @@ mod tests {
             assert_eq!(aligned_regions, expected, "case: {}", case_idx);
         }
     }
+}
+
+pub fn get_restore_keyspace_config_from_args(args: &RestoreKeyspaceArgs) -> RestoreConfig {
+    let mut config = RestoreConfig::default();
+    if args.config.exists() {
+        let data = std::fs::read(args.config.clone()).expect("failed to read config file");
+        config = toml::from_slice(&data).unwrap();
+    }
+    // override from args and ENV
+    if !args.pd.is_empty() {
+        config.pd.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
+    }
+    if args.cacert.exists() {
+        config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
+    }
+    if args.cert.exists() {
+        config.security.cert_path = args.cert.to_str().unwrap().to_owned();
+    }
+    if args.key.exists() {
+        config.security.key_path = args.key.to_str().unwrap().to_owned();
+    }
+    config.dfs.override_from_env();
+    config.skip_resolve_lock = false;
+    config
 }
