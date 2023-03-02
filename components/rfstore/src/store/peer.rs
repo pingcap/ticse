@@ -1649,9 +1649,9 @@ impl Peer {
         let tag = self.tag();
         let opt_parent_id = self.mut_store().parent_id();
         let shard_meta = self.mut_store().mut_engine_meta();
-        let mut table_change_rejected = false;
+        let mut rejected = false;
         if shard_meta.ver != cs.get_shard_ver() {
-            table_change_rejected = true;
+            rejected = true;
             warn!(
                 "shard meta not match";
                 "region" => tag,
@@ -1659,7 +1659,7 @@ impl Peer {
                 "version" => cs.get_shard_ver(),
             );
         } else if shard_meta.is_duplicated_change_set(&mut cs) {
-            table_change_rejected = true;
+            rejected = true;
             warn!(
                 "shard meta is duplicated change set";
                 "region" => tag,
@@ -1669,12 +1669,9 @@ impl Peer {
         // There are two usage of changeset. One is apply TableChange, it may be rejected above.
         // The other is to clear the property in ShardMeta and ShardData, which should be
         // applied even if TableChange is rejected.
-        ctx.global
-            .engines
-            .kv
-            .meta_committed(&cs, table_change_rejected);
-        let apply_property = Self::need_apply_property_change(&mut cs, table_change_rejected);
-        if table_change_rejected && !apply_property {
+        ctx.global.engines.kv.meta_committed(&cs, rejected);
+        let apply_property = Self::need_apply_property_change(&mut cs, rejected);
+        if rejected && !apply_property {
             return;
         }
         if cs.has_restore_shard() {
