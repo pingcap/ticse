@@ -254,7 +254,7 @@ impl Engine {
                         let (offset, len) = blob_builder.add(it.key(), &v);
                         external_link.len = len;
                         external_link.offset = offset;
-                        l0_builder.add(cf, it.key(), &v, Some(external_link));
+                        l0_builder.add(cf, it.key(), &v, Some(&external_link));
                     } else {
                         l0_builder.add(cf, it.key(), &v, None);
                     }

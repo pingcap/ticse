@@ -212,7 +212,7 @@ impl L0Builder {
         }
     }
 
-    pub fn add(&mut self, cf: usize, key: &[u8], val: &Value, external_link: Option<ExternalLink>) {
+    pub fn add(&mut self, cf: usize, key: &[u8], val: &Value, external_link: Option<&ExternalLink>) {
         self.builders[cf].add(key, val, external_link);
         self.count += 1;
     }

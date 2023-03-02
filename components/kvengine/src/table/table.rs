@@ -81,7 +81,7 @@ pub const VALUE_VERSION_LEN: usize = std::mem::size_of::<u64>();
 /// else
 ///     [data as is]
 /// Link to data when the value is stored externally.
-#[derive(Default, Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Default, Debug, PartialEq, PartialOrd)]
 pub struct ExternalLink {
     /// ID of file where the data is stored.
     pub(crate) fid: u64,
@@ -196,7 +196,7 @@ impl Value {
         }
     }
 
-    pub fn encode_with_external_link(&self, buf: &mut [u8], external_link: ExternalLink) {
+    pub fn encode_with_external_link(&self, buf: &mut [u8], external_link: &ExternalLink) {
         assert!(self.is_external_link());
         let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
         external_link.serialize(&mut buf[offset..offset + ExternalLink::size_of()]);
