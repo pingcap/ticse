@@ -626,6 +626,7 @@ impl DFS for S3FS {
             let tagging = Tagging::new_single_deleted();
             let tagging_xml = quick_xml::se::to_string(&tagging).unwrap();
             let stream = futures::stream::once(async move { Ok(Bytes::from(tagging_xml)) });
+            req.set_content_type("application/xml".to_string());
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
             if let Err(err) = self
                 .dispatch(req, PutObjectTaggingError::from_response)
