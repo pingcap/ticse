@@ -334,7 +334,7 @@ impl Engine {
                 }))
                 .unwrap();
         };
-        self.fs.get_runtime().spawn( async move {
+        self.fs.get_runtime().spawn(async move {
             futures::join!(l0_persist, blob_persist);
         });
     }
