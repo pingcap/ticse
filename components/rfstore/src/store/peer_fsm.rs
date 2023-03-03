@@ -3,11 +3,9 @@
 use std::{
     cmp,
     collections::VecDeque,
+    mem,
     ops::{Deref, DerefMut},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::{atomic::AtomicU64, Arc},
     u64,
 };
 
@@ -2034,33 +2032,20 @@ impl<'a> PeerMsgHandler<'a> {
         snap.set_data_sequence(write_seq); // not necessary but just keep fields consistency.
         info!("{} on_restore_shard, adjusted changeset: {:?}", tag, cs);
 
-        // TODO: skip learner
-        let new_idx = self.fsm.peer.preprocessed_index;
-        let peer_learner_skip_idx = self.fsm.peer.learner_skip_idx.clone();
-        let old_idx = peer_learner_skip_idx.swap(new_idx, Ordering::AcqRel);
+        // Set `learner_skip_idx` to skip "restore_shard" replicating to learner.
+        // NOTE: Next `MsgAppend` use the `last_index` other than `next_proposal_index`.
+        let new_idx = self.fsm.peer.raft_group.raft.raft_log.last_index();
+        let old_idx = mem::replace(&mut self.fsm.peer.learner_skip_idx, new_idx);
         info!(
             "{} on_restore_shard, set peer.learner_skip_idx {}, old idx {}",
             tag, new_idx, old_idx
         );
-        let new_cb = Callback::write(Box::new(move |res| {
-            let restore_res = peer_learner_skip_idx.compare_exchange_weak(
-                new_idx,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            info!(
-                "{} on_restore_shard, restore peer.learner_skip_idx from {}, restore result {:?}",
-                tag, new_idx, restore_res
-            );
-            callback.invoke_with_response(res.response);
-        }));
 
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, new_cb, None);
+        self.propose_raft_command(cmd, callback, None);
     }
 }
 
