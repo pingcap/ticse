@@ -220,15 +220,15 @@ impl super::Shard {
         let blob_table_count;
         let mut l0_table_size = 0;
         let mut blob_table_size = 0;
-        if let Some(blob_tbls) = &data.blob_tbls {
-            blob_table_count = blob_tbls.len();
+        if let Some(blob_tbl_map) = &data.blob_tbl_map {
+            blob_table_count = blob_tbl_map.len();
             // FIXME: Calculate the total size of blob files.
             let mut blob_table_size = 0;
-            for blob_tbl in blob_tbls.as_slice() {
-                if self.cover_full_table(blob_tbl.smallest_key(), blob_tbl.biggest_key()) {
-                    blob_table_size += blob_tbl.size();
+            for v in blob_tbl_map.values() {
+                if self.cover_full_table(v.smallest_key(), v.biggest_key()) {
+                    blob_table_size += v.size();
                 } else {
-                    blob_table_size += blob_tbl.size() / 2;
+                    blob_table_size += v.size() / 2;
                     partial_blobs += 1;
                 }
             }

@@ -241,7 +241,7 @@ impl SnapAccessCore {
 
     pub fn fetch_from_blob_store(&self, v: &Item<'_>) -> Bytes {
         assert!(v.is_external_link());
-        if let Some(blob_table_map) = &self.data.blob_table_map {
+        if let Some(blob_table_map) = &self.data.blob_tbl_map {
             let external_link = v.get_external_link();
             let blob_table = blob_table_map.get(&external_link.fid).unwrap();
             blob_table
@@ -443,8 +443,9 @@ impl SnapAccessCore {
             l0.set_biggest(v.biggest().to_vec());
             snap.mut_l0_creates().push(l0);
         }
-        if let Some(blob_tbls) = &self.data.blob_tbls {
-            for v in blob_tbls {
+        if let Some(blob_tbl_map) = &self.data.blob_tbl_map {
+            for (k, v) in blob_tbl_map {
+                assert_eq!(k, &v.id());
                 count += 1;
                 // FIXME: Overlap check
                 let mut blob = pb::BlobCreate::new();

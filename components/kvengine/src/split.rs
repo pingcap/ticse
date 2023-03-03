@@ -6,6 +6,7 @@ use std::{
         atomic::{Ordering, Ordering::Release},
         Arc,
     },
+    collections::HashMap,
 };
 
 use bytes::Buf;
@@ -14,6 +15,7 @@ use kvenginepb as pb;
 use slog_global::info;
 
 use crate::*;
+use crate::table::blobtable::blobtable::BlobTable;
 
 impl Engine {
     pub fn split(&self, mut cs: pb::ChangeSet, initial_seq: u64) -> Result<()> {
@@ -70,18 +72,18 @@ impl Engine {
                     new_l0s.push(l0.clone());
                 }
             }
-            let new_blobs = if let Some(blob_tbls) = &old_data.blob_tbls {
-                let mut new_blobs = vec![];
-                for blob_table in blob_tbls {
-                    if new_shard.overlap_table(blob_table.smallest_key(), blob_table.biggest_key())
-                    {
-                        new_blobs.push(blob_table.clone());
+            let new_blob_tbl_map = if let Some(blob_tbl_map) = &old_data.blob_tbl_map {
+                let mut new_blob_tbl_map = HashMap::<u64, BlobTable>::new();
+                for (k, v) in blob_tbl_map {
+                    assert_eq!(k, &v.id());
+                    if new_shard.overlap_table(v.smallest_key(), v.biggest_key()) {
+                        new_blob_tbl_map.insert(*k, v.clone());
                     }
                 }
-                if new_blobs.is_empty() {
+                if new_blob_tbl_map.is_empty() {
                     None
                 } else {
-                    Some(new_blobs)
+                    Some(new_blob_tbl_map)
                 }
             } else {
                 None
@@ -111,7 +113,7 @@ impl Engine {
                 old_data.trim_over_bound,
                 new_mem_tbls,
                 new_l0s,
-                new_blobs,
+                new_blob_tbl_map,
                 new_cfs,
             );
             new_shard.set_data(new_data);
@@ -233,12 +235,11 @@ impl Engine {
         );
         let old_data = old_shard.get_data();
         let mem_tbls = old_data.mem_tbls.clone();
-        let mut blob_tbls = old_data.blob_tbls.clone();
-        if let Some(blob_tbls) = &mut blob_tbls {
-            for blob_table in source.blob_tables.values() {
-                blob_tbls.push(blob_table.clone())
+        let mut blob_tbl_map = old_data.blob_tbl_map.clone();
+        if let Some(blob_tbl_map) = &mut blob_tbl_map {
+            for v in source.blob_tables.values() {
+                blob_tbl_map.insert(v.id(), v.clone());
             }
-            blob_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
         }
         let mut l0_tbls = old_data.l0_tbls.clone();
         for l0 in source.l0_tables.values() {
@@ -278,7 +279,7 @@ impl Engine {
             old_data.trim_over_bound,
             mem_tbls,
             l0_tbls,
-            blob_tbls,
+            blob_tbl_map,
             new_cfs,
         );
         new_shard.set_data(data);
