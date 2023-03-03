@@ -2,11 +2,11 @@
 
 use std::{
     cmp::{max, min},
+    collections::HashMap,
     sync::{
         atomic::{Ordering, Ordering::Release},
         Arc,
     },
-    collections::HashMap,
 };
 
 use bytes::Buf;
@@ -14,8 +14,7 @@ use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use slog_global::info;
 
-use crate::*;
-use crate::table::blobtable::blobtable::BlobTable;
+use crate::{table::blobtable::blobtable::BlobTable, *};
 
 impl Engine {
     pub fn split(&self, mut cs: pb::ChangeSet, initial_seq: u64) -> Result<()> {
