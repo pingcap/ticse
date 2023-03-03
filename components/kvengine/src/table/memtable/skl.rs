@@ -856,7 +856,7 @@ impl Iterator for SKIterator {
     }
 
     fn value(&self) -> Value {
-        self.v.clone()
+        self.v
     }
 
     fn valid(&self) -> bool {

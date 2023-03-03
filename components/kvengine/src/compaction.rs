@@ -1243,13 +1243,13 @@ impl CompactL0Helper {
 
             // Only consider the versions which are below the safeTS, otherwise, we might end up discarding the
             // only valid version for a running transaction.
-            let val = iter.value().clone();
+            let val = iter.value();
             if val.version <= self.safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the rest of the versions.
                 self.skip_key.clear();
                 self.skip_key.extend_from_slice(key);
                 if !val.is_deleted() {
-                    match filter(self.safe_ts, self.cf, val.clone()) {
+                    match filter(self.safe_ts, self.cf, val) {
                         Decision::Keep => {}
                         Decision::Drop => {
                             iter.next_all_version();
@@ -1364,7 +1364,7 @@ pub(crate) fn compact_tables(
                         continue;
                     }
                 } else {
-                    match filter(req.safe_ts, req.cf as usize, val.clone()) {
+                    match filter(req.safe_ts, req.cf as usize, val) {
                         Decision::Keep => {}
                         Decision::Drop => {
                             iter.next_all_version();

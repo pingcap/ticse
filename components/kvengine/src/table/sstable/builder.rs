@@ -170,7 +170,7 @@ impl Builder {
             self.block_builder
                 .set_last_entry_old_ver_if_zero(val.version);
             self.old_builder
-                .add_entry(key, (*val).clone(), external_link);
+                .add_entry(key, *val, external_link);
             self.old_entries += 1;
         } else {
             // Only try to finish block when the key is different than last.
@@ -184,7 +184,7 @@ impl Builder {
             }
             self.kv_size += (key.len() + val.user_meta_len() + val.value_len()) as u64;
             self.block_builder
-                .add_entry(key, (*val).clone(), external_link);
+                .add_entry(key, *val, external_link);
             self.key_hashes.push(farmhash::fingerprint64(key));
             if self.smallest.is_empty() {
                 self.smallest.extend_from_slice(key);
@@ -453,7 +453,7 @@ impl BlockBuilder {
 
     fn add_entry(&mut self, key: &[u8], val: Value, external_link: Option<ExternalLink>) {
         self.block.tmp_keys.append(key);
-        self.block.tmp_vals.append_value(val.clone(), external_link);
+        self.block.tmp_vals.append_value(val, external_link);
         self.block.old_vers.push(0);
         let encoded_size = if external_link.is_some() {
             val.encoded_size_with_external_link()
