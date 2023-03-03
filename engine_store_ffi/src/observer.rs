@@ -535,38 +535,39 @@ impl QueryObserver for TiFlashObserver {
         match tp {
             rlog::TYPE_ENGINE_META => {
                 let cs = cl.get_change_set().unwrap();
-                // ingest file raft log will be handled in `post_exec_query`
-                if !cs.has_ingest_files() && apply_state.get_truncated_state().get_index() < apply_state.applied_index {
+                // Ingest file raft log will be handled in `post_exec_query`
+                if !cs.has_ingest_files() {
                     let empty_cmds = WriteCmds::new();
                     self.engine_store_server_helper.handle_write_raft_cmd(
                         &empty_cmds,
                         RaftCmdHeader::new(region_id, index, term),
                     );
+                    if apply_state.get_truncated_state().get_index() < apply_state.applied_index {
+                        if !self.engine_store_server_helper.try_flush_data(
+                            ob_ctx.region().get_id(),
+                            false,
+                            false,
+                            index,
+                            term,
+                        ) {
+                            info!("can't flush data, filter CompactLog";
+                                "region_id" => ?region_id,
+                                "region_epoch" => ?ob_ctx.region().get_region_epoch(),
+                                "index" => index,
+                                "term" => term,
+                            );
+                            return true;
+                        }
 
-                    if !self.engine_store_server_helper.try_flush_data(
-                        ob_ctx.region().get_id(),
-                        false,
-                        false,
-                        index,
-                        term,
-                    ) {
-                        info!("can't flush data, filter CompactLog";
-                            "region_id" => ?region_id,
-                            "region_epoch" => ?ob_ctx.region().get_region_epoch(),
-                            "index" => index,
-                            "term" => term,
-                        );
-                        return true;
+                        truncated_state.set_index(apply_state.applied_index);
+                        // TODO use applied term
+                        truncated_state.set_term(apply_state.commit_term);
+
+                        *first_index = entry_storage::first_index(apply_state);
+                        apply_state.set_truncated_state(truncated_state.clone());
+
                     }
-
-                    truncated_state.set_index(apply_state.applied_index);
-                    // TODO use applied term
-                    truncated_state.set_term(apply_state.commit_term);
-
-                    *first_index = entry_storage::first_index(apply_state);
-                    apply_state.set_truncated_state(truncated_state.clone());
-
-                    // return true to skip the normal execution
+                    // Return true to skip the normal execution.
                     return true;
                 }
             }
@@ -692,7 +693,9 @@ impl QueryObserver for TiFlashObserver {
 
         // update apply_state
         apply_state.set_applied_index(index);
-        true
+
+        // `false` means no need to persist apply_state
+        false
     }
 }
 

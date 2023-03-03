@@ -1482,7 +1482,7 @@ where
             pending_delete_ssts: &mut ctx.pending_delete_ssts,
         };
         let peer_id = self.id();
-        let should_write = ctx.host.post_exec(
+        let mut should_write = ctx.host.post_exec(
             &self.region,
             &cmd,
             &mut self.apply_state,
@@ -1493,6 +1493,11 @@ where
             },
             &mut apply_ctx_info,
         );
+
+        // If the command is a `CompactLog` command, apply_state should be saved.
+        if truncated_state.get_term() > 0 && first_index > 0 {
+            should_write = true;
+        }
 
         match pending_handle_ssts {
             None => (),
