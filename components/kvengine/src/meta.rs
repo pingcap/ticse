@@ -24,6 +24,8 @@ pub struct ShardMeta {
     pub base_version: u64,
     // data_sequence is the raft log index of data included in the latest L0 file.
     pub data_sequence: u64,
+    // max_ts is the max ts in all sst files.
+    pub max_ts: u64,
     pub parent: Option<Box<ShardMeta>>,
 }
 
@@ -49,6 +51,7 @@ impl ShardMeta {
             properties: Properties::new().apply_pb(snap.get_properties()),
             base_version: snap.base_version,
             data_sequence: snap.data_sequence,
+            max_ts: snap.max_ts,
             ..Default::default()
         };
         for l0 in snap.get_l0_creates() {
@@ -74,6 +77,7 @@ impl ShardMeta {
         ShardTag::new(self.engine_id, IDVer::new(self.id, self.ver))
     }
 
+    // TODO: need max_ts here?
     pub fn new_split(
         id: u64,
         ver: u64,
@@ -342,6 +346,7 @@ impl ShardMeta {
             );
             self.data_sequence = new_data_seq;
         }
+        self.max_ts = std::cmp::max(self.max_ts, flush.max_ts);
     }
 
     pub fn apply_initial_flush(&mut self, cs: &pb::ChangeSet) {
@@ -556,6 +561,7 @@ impl ShardMeta {
         snap.set_properties(self.properties.to_pb(self.id));
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
+        snap.set_max_ts(self.max_ts);
         for (k, v) in self.files.iter() {
             if v.level == 0 {
                 let mut l0 = pb::L0Create::new();

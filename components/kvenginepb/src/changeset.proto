@@ -52,6 +52,7 @@ message Flush {
   L0Create l0Create = 1;
   Properties properties = 2;
   uint64 version = 3;
+  uint64 max_ts = 4;
 }
 
 message Snapshot {
@@ -62,6 +63,7 @@ message Snapshot {
   repeated TableCreate tableCreates = 6;
   uint64 baseVersion = 7;
   uint64 data_sequence = 8;
+  uint64 max_ts = 9;
 }
 
 message L0Create {

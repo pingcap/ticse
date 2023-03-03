@@ -13,7 +13,6 @@ use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::ShardMeta;
-use kvenginepb::ChangeSet;
 use kvproto::{
     disk_usage::DiskUsage,
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -1620,21 +1619,6 @@ impl Peer {
         }
     }
 
-    fn need_apply_property_change(cs: &mut ChangeSet, rejected: bool) -> bool {
-        let apply_property = cs.has_truncate_ts() || cs.has_destroy_range();
-        // Table change is rejected, but property need be cleared.
-        if apply_property && rejected {
-            if cs.has_truncate_ts() {
-                cs.mut_truncate_ts().clear_table_creates();
-                cs.mut_truncate_ts().clear_table_deletes();
-            } else if cs.has_destroy_range() {
-                cs.mut_destroy_range().clear_table_creates();
-                cs.mut_destroy_range().clear_table_deletes();
-            }
-        }
-        apply_property
-    }
-
     pub(crate) fn preprocess_change_set(
         &mut self,
         ctx: &mut RaftContext,
@@ -1666,12 +1650,8 @@ impl Peer {
                 "seq" => cs.get_sequence(),
             );
         }
-        // There are two usage of changeset. One is apply TableChange, it may be rejected above.
-        // The other is to clear the property in ShardMeta and ShardData, which should be
-        // applied even if TableChange is rejected.
         ctx.global.engines.kv.meta_committed(&cs, rejected);
-        let apply_property = Self::need_apply_property_change(&mut cs, rejected);
-        if rejected && !apply_property {
+        if rejected {
             return;
         }
         if cs.has_restore_shard() {
