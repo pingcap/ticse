@@ -14,7 +14,7 @@ use kvproto::{
     metapb::Region,
     pdpb::CheckPolicy,
     raft_cmdpb::{AdminRequest, AdminResponse, RaftCmdRequest, RaftCmdResponse, Request},
-    raft_serverpb::RaftApplyState,
+    raft_serverpb::{RaftApplyState, RaftTruncatedState},
 };
 use raft::{eraftpb, StateRole};
 
@@ -171,7 +171,16 @@ pub trait QueryObserver: Coprocessor {
 
     /// Hook before exec write request, returns whether we should skip this
     /// write.
-    fn pre_exec_query(&self, _: &mut ObserverContext<'_>, _: &[Request], _: u64, _: u64) -> bool {
+    fn pre_exec_query(
+        &self,
+        _: &mut ObserverContext<'_>,
+        _: &RaftCmdRequest,
+        _: &mut RaftApplyState,
+        _: u64,
+        _: u64,
+        _: &mut RaftTruncatedState,
+        _: &mut u64,
+    ) -> bool {
         false
     }
 

@@ -12,7 +12,7 @@ use engine_tiflash::FsStatsExt;
 use engine_traits::SstMetaInfo;
 use kvproto::{
     metapb::Region,
-    raft_cmdpb::{AdminCmdType, AdminRequest, AdminResponse, CmdType, RaftCmdRequest, RaftCmdResponse},
+    raft_cmdpb::{AdminCmdType, AdminRequest, AdminResponse, CmdType, RaftCmdRequest, RaftCmdResponse, Request},
     raft_serverpb::{RaftApplyState, RaftTruncatedState},
 };
 use protobuf::Message;
@@ -26,7 +26,7 @@ use raftstore::{
         StoreSizeInfo, UpdateSafeTsObserver,
     },
     store,
-    store::{check_sst_for_ingestion, rlog, snap::plain_file_used, SnapKey},
+    store::{check_sst_for_ingestion, entry_storage, rlog, snap::plain_file_used, SnapKey},
 };
 use sst_importer::SstImporter;
 use tikv_util::{debug, error, info, warn};
@@ -510,6 +510,71 @@ impl QueryObserver for TiFlashObserver {
         );
     }
 
+    fn pre_exec_query(
+        &self,
+        ob_ctx: &mut ObserverContext<'_>,
+        req: &RaftCmdRequest,
+        apply_state: &mut RaftApplyState,
+        index: u64,
+        term: u64,
+        truncated_state: &mut RaftTruncatedState,
+        first_index: &mut u64,
+    ) -> bool {
+        let cl = rlog::get_custom_log(req).unwrap();
+        let tp = cl.get_type();
+        let region_id = ob_ctx.region().get_id();
+
+        debug!(
+            "pre_exec_query";
+            "region_id" => region_id,
+            "index" => index,
+            "term" => term,
+            "type" => ?tp,
+        );
+
+        match tp {
+            rlog::TYPE_ENGINE_META => {
+                let cs = cl.get_change_set().unwrap();
+                // ingest file raft log will be handled in `post_exec_query`
+                if !cs.has_ingest_files() && apply_state.get_truncated_state().get_index() < apply_state.applied_index {
+                    let empty_cmds = WriteCmds::new();
+                    self.engine_store_server_helper.handle_write_raft_cmd(
+                        &empty_cmds,
+                        RaftCmdHeader::new(region_id, index, term),
+                    );
+
+                    if !self.engine_store_server_helper.try_flush_data(
+                        ob_ctx.region().get_id(),
+                        false,
+                        false,
+                        index,
+                        term,
+                    ) {
+                        info!("can't flush data, filter CompactLog";
+                            "region_id" => ?region_id,
+                            "region_epoch" => ?ob_ctx.region().get_region_epoch(),
+                            "index" => index,
+                            "term" => term,
+                        );
+                        return true;
+                    }
+
+                    truncated_state.set_index(apply_state.applied_index);
+                    // TODO use applied term
+                    truncated_state.set_term(apply_state.commit_term);
+
+                    *first_index = entry_storage::first_index(apply_state);
+                    apply_state.set_truncated_state(truncated_state.clone());
+
+                    // return true to skip the normal execution
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
     fn post_exec_query(
         &self,
         ob_ctx: &mut ObserverContext<'_>,
@@ -518,13 +583,22 @@ impl QueryObserver for TiFlashObserver {
         region_state: &RegionState,
         apply_ctx_info: &mut ApplyCtxInfo<'_>,
     ) -> bool {
-        fail::fail_point!("on_post_exec_normal", |e| {
-            e.unwrap().parse::<bool>().unwrap()
-        });
-        let mut write_cmds = vec![];
         let cl = rlog::get_custom_log(&cmd.request).unwrap();
-        let region_id = ob_ctx.region().get_id();
         let tp = cl.get_type();
+        let index = cmd.index;
+        let term = cmd.term;
+
+        debug!(
+            "post_exec_query";
+            "region_id" => ob_ctx.region().get_id(),
+            "index" => index,
+            "term" => term,
+            "type" => ?tp,
+        );
+
+        let mut write_cmds = vec![];
+        let region_id = ob_ctx.region().get_id();
+
         match tp {
             rlog::TYPE_PREWRITE => cl.iterate_lock(|k, v| {
                 Self::put_lock(&mut write_cmds, k, v);
@@ -533,7 +607,7 @@ impl QueryObserver for TiFlashObserver {
                 Self::put_lock(&mut write_cmds, k, v);
             }),
             rlog::TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
-                self.commit_lock(region_id, &mut write_cmds, cmd.index, k, commit_ts);
+                self.commit_lock(region_id, &mut write_cmds, index, k, commit_ts);
             }),
             rlog::TYPE_ONE_PC => {
                 cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
@@ -576,16 +650,19 @@ impl QueryObserver for TiFlashObserver {
                     let cs_bin = cs.write_to_bytes().unwrap();
                     let sst_views = vec![(cs_bin.as_slice(), ColumnFamilyType::Write)];
                     let header =
-                        RaftCmdHeader::new(region_id, cmd.index, cmd.term);
-                    let _ = self
+                        RaftCmdHeader::new(region_id, index, term);
+                    self
                         .engine_store_server_helper
                         .handle_ingest_sst(sst_views, header);
+
+                    // update apply_state
+                    apply_state.set_applied_index(index);
                     return true;
                 }
             }
             rlog::TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
                 rlog::TYPE_COMMIT => {
-                    self.commit_lock(region_id, &mut write_cmds, cmd.index, k, ts)
+                    self.commit_lock(region_id, &mut write_cmds, index, k, ts)
                 }
                 rlog::TYPE_ROLLBACK => {
                     if del_lock {
@@ -608,37 +685,13 @@ impl QueryObserver for TiFlashObserver {
                 write_cmd.cf,
             );
         }
-        let _ = {
-            self.engine_store_server_helper.handle_write_raft_cmd(
-                &cmds,
-                RaftCmdHeader::new(ob_ctx.region().get_id(), cmd.index, cmd.term),
-            )
-        };
-        if tp == rlog::TYPE_ENGINE_META
-            && apply_state.get_truncated_state().get_index() < apply_state.applied_index
-        {
-            
-            let mut truncated_state = RaftTruncatedState::new();
-            truncated_state.set_index(apply_state.applied_index);
-            truncated_state.set_term(cmd.term);
-            let mut request = AdminRequest::new();
-            request.set_cmd_type(AdminCmdType::CompactLog);
-            let compact_log = request.mut_compact_log();
-            compact_log.set_compact_index(truncated_state.get_index());
-            compact_log.set_compact_term(truncated_state.get_term());
+        self.engine_store_server_helper.handle_write_raft_cmd(
+            &cmds,
+            RaftCmdHeader::new(ob_ctx.region().get_id(), index, term),
+        );
 
-            // force flush region data
-            self.engine_store_server_helper.try_flush_data(
-                ob_ctx.region().get_id(),
-                true,
-                false,
-                cmd.index,
-                cmd.term,
-            );
-            
-            // update apply_state
-            apply_state.set_truncated_state(truncated_state);
-        }
+        // update apply_state
+        apply_state.set_applied_index(index);
         true
     }
 }

@@ -46,7 +46,7 @@ use kvproto::{
 };
 use pd_client::{new_bucket_stats, BucketMeta, BucketStat};
 use prometheus::local::LocalHistogram;
-use protobuf::{Message, wire_format::WireType, CodedInputStream};
+use protobuf::{wire_format::WireType, CodedInputStream, Message};
 use raft::eraftpb::{
     ConfChange, ConfChangeType, ConfChangeV2, Entry, EntryType, Snapshot as RaftSnapshot,
 };
@@ -1371,14 +1371,45 @@ where
         // E.g. `RaftApplyState` must not be changed.
 
         let mut origin_epoch = None;
-        let (resp, exec_result) = if ctx.host.pre_exec(&self.region, &req, index, term) {
+        let mut truncated_state = RaftTruncatedState::default();
+        let mut first_index = 0;
+
+        let (resp, exec_result) = if ctx.host.pre_exec(
+            &self.region,
+            &req,
+            &mut self.apply_state,
+            index,
+            term,
+            &mut truncated_state,
+            &mut first_index,
+        ) {
             // One of the observers want to filter execution of the command.
             let mut resp = RaftCmdResponse::default();
             if !req.get_header().get_uuid().is_empty() {
                 let uuid = req.get_header().get_uuid().to_vec();
                 resp.mut_header().set_uuid(uuid);
             }
-            (resp, ApplyResult::None)
+            // TYPE_ENGINE_META command executed, return the result.
+            if truncated_state.get_term() > 0 && first_index > 0 {
+                let pre_apply_res = ApplyResult::Res(ExecResult::CompactLog {
+                    state: truncated_state.clone(),
+                    first_index,
+                });
+                debug!(
+                    "compact log";
+                    "region_id" => self.region_id(),
+                    "peer_id" => self.id(),
+                    "index" => index,
+                    "term" => term,
+                    "compact_index" => truncated_state.get_index(),
+                    "compact_term" => truncated_state.get_term(),
+                    "first_index" => first_index,
+                );
+
+                (resp, pre_apply_res)
+            } else {
+                (resp, ApplyResult::None)
+            }
         } else {
             ctx.exec_log_index = index;
             ctx.exec_log_term = term;
@@ -1462,6 +1493,7 @@ where
             },
             &mut apply_ctx_info,
         );
+
         match pending_handle_ssts {
             None => (),
             Some(mut v) => {
@@ -1658,22 +1690,19 @@ where
                 self.metrics.written_keys += 1;
                 self.metrics.written_bytes += (k.len() + v.len()) as u64;
             }),
-            rlog::TYPE_ONE_PC => {
-                cl.iterate_one_pc(|k, v, is_extra, _, _, _| {
-                    if is_extra {
-                        return;
-                    }
-                    self.metrics.written_keys += 1;
-                    self.metrics.written_bytes += (k.len() + v.len()) as u64;
-                })
-            }
-            _ => {},
+            rlog::TYPE_ONE_PC => cl.iterate_one_pc(|k, v, is_extra, _, _, _| {
+                if is_extra {
+                    return;
+                }
+                self.metrics.written_keys += 1;
+                self.metrics.written_bytes += (k.len() + v.len()) as u64;
+            }),
+            _ => {}
         }
 
         Ok((RaftCmdResponse::new(), ApplyResult::None))
     }
 }
-
 
 // Write commands related.
 impl<EK> ApplyDelegate<EK>
