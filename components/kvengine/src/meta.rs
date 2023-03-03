@@ -77,7 +77,6 @@ impl ShardMeta {
         ShardTag::new(self.engine_id, IDVer::new(self.id, self.ver))
     }
 
-    // TODO: need max_ts here?
     pub fn new_split(
         id: u64,
         ver: u64,
@@ -730,6 +729,7 @@ mod tests {
         let mut cs = new_change_set(1, 1);
         let snap = cs.mut_snapshot();
         snap.set_end(GLOBAL_SHARD_END_KEY.to_vec());
+        snap.set_max_ts(100);
         let mut id = 0;
         let mut make_table = |level: u32, smallest: &str, biggest: &str| {
             id += 1;
@@ -752,6 +752,7 @@ mod tests {
         snap.mut_l0_creates().push(tbl4);
 
         let meta = ShardMeta::new(1, &cs);
+        assert_eq!(meta.max_ts, 100);
         let assert_get_ingest_level = |smallest: &str, biggest: &str, level| {
             assert_eq!(
                 meta.get_ingest_level(smallest.as_bytes(), biggest.as_bytes()),
