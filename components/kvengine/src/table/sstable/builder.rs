@@ -68,7 +68,7 @@ impl EntrySlice {
         self.end_offs.push(self.buf.len() as u32);
     }
 
-    fn append_value(&mut self, val: Value, external_link: Option<&ExternalLink>) {
+    fn append_value(&mut self, val: Value, external_link: Option<ExternalLink>) {
         let old_len = self.buf.len();
         let new_len = if external_link.is_some() {
             old_len + val.encoded_size_with_external_link()
@@ -165,7 +165,7 @@ impl Builder {
         buf.put_slice(val);
     }
 
-    pub fn add(&mut self, key: &[u8], val: &Value, external_link: Option<&ExternalLink>) {
+    pub fn add(&mut self, key: &[u8], val: &Value, external_link: Option<ExternalLink>) {
         if self.block_builder.same_last_key(key) {
             self.block_builder
                 .set_last_entry_old_ver_if_zero(val.version);
@@ -451,7 +451,7 @@ impl BlockBuilder {
         }
     }
 
-    fn add_entry(&mut self, key: &[u8], val: Value, external_link: Option<&ExternalLink>) {
+    fn add_entry(&mut self, key: &[u8], val: Value, external_link: Option<ExternalLink>) {
         self.block.tmp_keys.append(key);
         self.block.tmp_vals.append_value(val.clone(), external_link);
         self.block.old_vers.push(0);

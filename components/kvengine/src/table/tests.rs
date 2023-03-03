@@ -468,7 +468,7 @@ mod tests {
             let mut v = Value::decode(value_buf.as_slice());
             let external_link =
                 test_store_value_in_blob_table(&mut blob_builder, blob_fid, k, &mut v);
-            sst_builder.add(k.as_bytes(), &v, Some(&external_link));
+            sst_builder.add(k.as_bytes(), &v, Some(external_link));
         }
 
         let mut buf = BytesMut::with_capacity(sst_builder.estimated_size());

@@ -81,7 +81,7 @@ pub const VALUE_VERSION_LEN: usize = std::mem::size_of::<u64>();
 /// else
 ///     [data as is]
 /// Link to data when the value is stored externally.
-#[derive(Default, Debug, PartialEq, PartialOrd)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct ExternalLink {
     /// ID of file where the data is stored.
     pub(crate) fid: u64,
@@ -139,7 +139,7 @@ unsafe impl Send for Value {}
 // Value is a short life struct used to pass value across iterators.
 // It is valid until iterator call next or next_version.
 // As long as the value is never escaped, there will be no dangling pointer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Copy, Clone)]
 pub struct Value {
     /// Points to start of user_meta_len at offset VALUE_VERSION_OFF + serialized(version).
     ptr: *const u8,
@@ -196,7 +196,7 @@ impl Value {
         }
     }
 
-    pub fn encode_with_external_link(&self, buf: &mut [u8], external_link: &ExternalLink) {
+    pub fn encode_with_external_link(&self, buf: &mut [u8], external_link: ExternalLink) {
         assert!(self.is_external_link());
         let offset = Self::encode_preamble(buf, self.meta, self.version, self.user_meta());
         external_link.serialize(&mut buf[offset..offset + ExternalLink::size_of()]);
