@@ -178,6 +178,7 @@ pub trait QueryObserver: Coprocessor {
         _: &mut RaftApplyState,
         _: u64,
         _: u64,
+        _: u64,
         _: &mut RaftTruncatedState,
         _: &mut u64,
     ) -> bool {

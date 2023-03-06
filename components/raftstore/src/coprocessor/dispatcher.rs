@@ -441,6 +441,7 @@ impl<E: KvEngine> CoprocessorHost<E> {
         apply_state: &mut RaftApplyState,
         index: u64,
         term: u64,
+        applied_term: u64,
         truncated_state: &mut RaftTruncatedState,
         first_index: &mut u64,
     ) -> bool {
@@ -448,7 +449,7 @@ impl<E: KvEngine> CoprocessorHost<E> {
         if !cmd.has_admin_request() {
             for observer in &self.registry.query_observers {
                 let observer = observer.observer.inner();
-                if observer.pre_exec_query(&mut ctx, cmd, apply_state, index, term, truncated_state, first_index) {
+                if observer.pre_exec_query(&mut ctx, cmd, apply_state, index, term, applied_term, truncated_state, first_index) {
                     return true;
                 }
             }
@@ -880,6 +881,7 @@ mod tests {
             _: &mut RaftApplyState,
             _: u64,
             _: u64,
+            _: u64,
             _: &mut RaftTruncatedState,
             _: &mut u64,
         ) -> bool {
@@ -1137,13 +1139,13 @@ mod tests {
 
         let mut query_req = RaftCmdRequest::default();
         query_req.set_requests(vec![Request::default()].into());
-        host.pre_exec(&region, &query_req, &mut apply_state, 0, 0, &mut truncated_state, &mut first_index);
+        host.pre_exec(&region, &query_req, &mut apply_state, 0, 0, 0, &mut truncated_state, &mut first_index);
         index += ObserverIndex::PreExecQuery as usize;
         assert_all!([&ob.called], &[index]);
 
         let mut admin_req = RaftCmdRequest::default();
         admin_req.set_admin_request(AdminRequest::default());
-        host.pre_exec(&region, &admin_req, &mut apply_state, 0, 0, &mut truncated_state, &mut first_index);
+        host.pre_exec(&region, &admin_req, &mut apply_state, 0, 0, 0, &mut truncated_state, &mut first_index);
         index += ObserverIndex::PreExecAdmin as usize;
         assert_all!([&ob.called], &[index]);
 
