@@ -34,8 +34,8 @@ pub const TYPE_TRIGGER_TRIM_OVER_BOUND: CustomRaftlogType = 10;
 const HEADER_SIZE: usize = 2;
 
 // CustomRaftLog is the raft log format for unistore to store
-// Prewrite/Commit/PessimisticLock.  | type(1) | version(1) | entries
-//
+// Prewrite/Commit/PessimisticLock.
+// | type(1) | version(1) | entries
 // It reduces the cost of marshal/unmarshal and avoid DB lookup during apply.
 #[derive(Debug)]
 pub struct CustomRaftLog<'a> {

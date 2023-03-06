@@ -48,12 +48,9 @@ impl RaftLogOp {
         8 /* index */ + 4 /* term */ + 1 /* entry_type */ + 1 /* context */ + self.data.len()
     }
 
-    /// +-------------+-----------+-------------------+---------------+--------------+
-    /// |             |           |                   |               |
-    /// | |  index(8B)  |  term(4B) |   entry_type(1B)  |  context(1B)  |
-    /// data(n)    | |             |           |                   |
-    /// |              |
-    /// +-------------+-----------+-------------------+---------------+--------------+
+    /// +-----------+----------+----------------+-------------+---------+
+    /// | index(8B) | term(4B) | entry_type(1B) | context(1B) | data(n) |
+    /// +-----------+----------+----------------+-------------+---------+
     // It's faster than protobuf, so as `decode`. See
     // `bench_encode_and_decode_raft_log_op`.
     pub(crate) fn encode_to(&self, buf: &mut impl BufMut) {
