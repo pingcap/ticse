@@ -621,13 +621,14 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
 ///
 /// rollback
 /// modify:del cf_lock
-/// | modify::put cf_write::put overlapped + modify:del cf_lock + optional
-/// modify::del cf_write(collapse rollback) | modify::put cf_write::rollback +
-/// optional modify::del cf_write(collapse rollback) | modify::put
-/// cf_write::rollback + modify:del cf_lock + optional modify::del
-/// cf_write(collapse rollback) | modify::put cf_lock(has rollback_ts) +
-/// modify:put cf_write:rollback + optional modify::del cf_write(collapse
-/// rollback)
+/// | modify::put cf_write::put overlapped + modify:del cf_lock +
+///   optional modify::del cf_write(collapse rollback)
+/// | modify::put cf_write::rollback +
+///   optional modify::del cf_write(collapse rollback)
+/// | modify::put cf_write::rollback + modify:del cf_lock +
+///   optional modify::del cf_write(collapse rollback)
+/// | modify::put cf_lock(has rollback_ts) + modify:put cf_write:rollback +
+///   optional modify::del cf_write(collapse rollback)
 ///
 /// pessimistic_rollback
 /// modify::del cf_lock(pessimistic)

@@ -574,21 +574,24 @@ impl<'a> PeerMsgHandler<'a> {
         let from_store_id = msg.get_from_peer().get_store_id();
 
         // Let's consider following cases with three nodes [1, 2, 3] and 1 is leader:
-        // a. 1 removes 2, 2 may still send MsgAppendResponse to 1.
+        // - 1 removes 2, 2 may still send MsgAppendResponse to 1.
         //  We should ignore this stale message and let 2 remove itself after
         //  applying the ConfChange log.
-        // b. 2 is isolated, 1 removes 2. When 2 rejoins the cluster, 2 will
+        // - 2 is isolated, 1 removes 2. When 2 rejoins the cluster, 2 will
         //  send stale MsgRequestVote to 1 and 3, at this time, we should tell 2 to gc
-        // itself. c. 2 is isolated but can communicate with 3. 1 removes 3.
+        // itself.
+        // - 2 is isolated but can communicate with 3. 1 removes 3.
         //  2 will send stale MsgRequestVote to 3, 3 should ignore this message.
-        // d. 2 is isolated but can communicate with 3. 1 removes 2, then adds 4, remove
-        // 3.  2 will send stale MsgRequestVote to 3, 3 should tell 2 to gc
-        // itself. e. 2 is isolated. 1 adds 4, 5, 6, removes 3, 1. Now assume 4
-        // is leader.  After 2 rejoins the cluster, 2 may send stale
-        // MsgRequestVote to 1 and 3,  1 and 3 will ignore this message. Later 4
-        // will send messages to 2 and 2 will  rejoin the raft group again.
-        // f. 2 is isolated. 1 adds 4, 5, 6, removes 3, 1. Now assume 4 is leader, and 4
-        // removes 2.  unlike case e, 2 will be stale forever.
+        // - 2 is isolated but can communicate with 3. 1 removes 2, then adds 4, remove
+        //   3.
+        //  2 will send stale MsgRequestVote to 3, 3 should tell 2 to gc itself.
+        // - 2 is isolated. 1 adds 4, 5, 6, removes 3, 1. Now assume 4 is leader.
+        //  After 2 rejoins the cluster, 2 may send stale MsgRequestVote to 1 and 3,
+        //  1 and 3 will ignore this message. Later 4 will send messages to 2 and 2 will
+        //  rejoin the raft group again.
+        // - 2 is isolated. 1 adds 4, 5, 6, removes 3, 1. Now assume 4 is leader, and 4
+        //   removes 2.
+        //  unlike case e, 2 will be stale forever.
         // TODO: for case f, if 2 is stale for a long time, 2 will communicate with pd
         // and pd will tell 2 is stale, so 2 can remove itself.
         if util::is_epoch_stale(from_epoch, self.fsm.peer.region().get_region_epoch())
