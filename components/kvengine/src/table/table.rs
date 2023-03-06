@@ -17,8 +17,8 @@ pub trait Iterator: Send {
 
     // next_version set the current entry to an older version.
     // The iterator must be valid to call this method.
-    // It returns true if there is an older version, returns false if there is no older version.
-    // The iterator is still valid and on the same key.
+    // It returns true if there is an older version, returns false if there is no
+    // older version. The iterator is still valid and on the same key.
     fn next_version(&mut self) -> bool;
 
     fn rewind(&mut self);
@@ -141,7 +141,8 @@ unsafe impl Send for Value {}
 // As long as the value is never escaped, there will be no dangling pointer.
 #[derive(Debug, Copy, Clone)]
 pub struct Value {
-    /// Points to start of user_meta_len at offset VALUE_VERSION_OFF + serialized(version).
+    /// Points to start of user_meta_len at offset VALUE_VERSION_OFF +
+    /// serialized(version).
     ptr: *const u8,
     /// Bit flags
     pub meta: u8,
@@ -363,7 +364,7 @@ pub enum Error {
     #[error("IO error: {0}")]
     Io(String),
     #[error("EOF")]
-    EOF,
+    Eof,
     #[error("{0}")]
     Other(String),
 }

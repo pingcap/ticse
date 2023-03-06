@@ -23,25 +23,25 @@ use crate::table::{sstable::File, table::Result, *};
 const IDX_TTL: u64 = 60 * 10;
 
 #[derive(Clone)]
-pub struct SSTable {
-    core: Arc<SSTableCore>,
+pub struct SsTable {
+    core: Arc<SsTableCore>,
 }
 
-impl Deref for SSTable {
-    type Target = SSTableCore;
+impl Deref for SsTable {
+    type Target = SsTableCore;
     fn deref(&self) -> &Self::Target {
         &self.core
     }
 }
 
-impl SSTable {
+impl SsTable {
     pub fn new(
         file: Arc<dyn File>,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
         load_filter: bool,
     ) -> Result<Self> {
         let size = file.size();
-        let core = SSTableCore::new(file, 0, size, cache, load_filter)?;
+        let core = SsTableCore::new(file, 0, size, cache, load_filter)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -53,7 +53,7 @@ impl SSTable {
         end: u64,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     ) -> Result<Self> {
-        let core = SSTableCore::new(file, start, end, cache, true)?;
+        let core = SsTableCore::new(file, start, end, cache, true)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -66,7 +66,8 @@ impl SSTable {
 
     // Get the value with the given key and version.
     // It is caller's responsibility to maintain the lifetime of the returned value.
-    // Raw value is stored in val_mem_holder, while the returned value is a parsed slice of it.
+    // Raw value is stored in val_mem_holder, while the returned value is a parsed
+    // slice of it.
     pub fn get(
         &self,
         key: &[u8],
@@ -145,7 +146,7 @@ impl SSTable {
     }
 }
 
-pub struct SSTableCore {
+pub struct SsTableCore {
     file: Arc<dyn File>,
     cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     filter: Option<BinaryFuse8>,
@@ -166,7 +167,7 @@ pub struct SSTableCore {
     last_old_idx_access: AtomicU64,
 }
 
-impl SSTableCore {
+impl SsTableCore {
     pub fn new(
         file: Arc<dyn File>,
         start_off: u64,
@@ -663,7 +664,7 @@ pub(crate) fn generate_key_values(prefix: &str, n: usize) -> Vec<(String, String
 }
 
 #[cfg(test)]
-pub(crate) fn build_test_table_with_kvs(kvs: &Vec<(String, String)>, load_filter: bool) -> SSTable {
+pub(crate) fn build_test_table_with_kvs(kvs: &Vec<(String, String)>, load_filter: bool) -> SsTable {
     let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let mut sst_builder = new_table_builder_for_test(sst_fid);
     let meta = 0u8;
@@ -678,7 +679,7 @@ pub(crate) fn build_test_table_with_kvs(kvs: &Vec<(String, String)>, load_filter
     sst_builder.finish(0, &mut buf);
     let sst_file = sstable::InMemFile::new(sst_fid, buf.freeze());
 
-    SSTable::new(Arc::new(sst_file), new_test_cache(), load_filter).unwrap()
+    SsTable::new(Arc::new(sst_file), new_test_cache(), load_filter).unwrap()
 }
 
 #[cfg(test)]
@@ -691,7 +692,7 @@ pub(crate) fn build_test_table_with_prefix(
     prefix: &str,
     n: usize,
     load_filter: bool,
-) -> (SSTable, Vec<(String, String)>) {
+) -> (SsTable, Vec<(String, String)>) {
     let kvs = generate_key_values(prefix, n);
     (build_test_table_with_kvs(&kvs, load_filter), kvs)
 }
@@ -711,7 +712,7 @@ pub(crate) fn create_sst_table(
     prefix: &str,
     n: usize,
     load_filter: bool,
-) -> (SSTable, Vec<(String, String)>) {
+) -> (SsTable, Vec<(String, String)>) {
     let kvs = generate_key_values(prefix, n);
     (build_test_table_with_kvs(&kvs, load_filter), kvs)
 }
@@ -726,7 +727,7 @@ mod tests {
     use super::*;
     use crate::Iterator;
 
-    fn create_multi_version_sst(mut kvs: Vec<(String, String)>) -> (SSTable, usize) {
+    fn create_multi_version_sst(mut kvs: Vec<(String, String)>) -> (SsTable, usize) {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
         kvs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -750,7 +751,7 @@ mod tests {
         sst_builder.finish(0, &mut sst_buf);
         let sst_file = Arc::new(sstable::InMemFile::new(sst_fid, sst_buf.freeze()));
         (
-            SSTable::new(sst_file, new_test_cache(), true).unwrap(),
+            SsTable::new(sst_file, new_test_cache(), true).unwrap(),
             all_cnt,
         )
     }

@@ -3,14 +3,15 @@
 use crate::{
     table::{
         search,
-        sstable::{SSTable, TableIterator},
+        sstable::{SsTable, TableIterator},
         Iterator, Value,
     },
     LevelHandler,
 };
 
-// ConcatIterator concatenates the sequences defined by several iterators.  (It only works with
-// TableIterators, probably just because it's faster to not be so generic.)
+// ConcatIterator concatenates the sequences defined by several iterators.  (It
+// only works with TableIterators, probably just because it's faster to not be
+// so generic.)
 pub(crate) struct ConcatIterator {
     idx: i32,
     iter: Option<Box<TableIterator>>,
@@ -31,7 +32,7 @@ impl ConcatIterator {
         }
     }
 
-    pub(crate) fn new_with_tables(tables: Vec<SSTable>, reversed: bool, fill_cache: bool) -> Self {
+    pub(crate) fn new_with_tables(tables: Vec<SsTable>, reversed: bool, fill_cache: bool) -> Self {
         let level = LevelHandler::new(1, tables);
         ConcatIterator {
             idx: -1,
@@ -42,7 +43,7 @@ impl ConcatIterator {
         }
     }
 
-    fn get_table(&self, idx: usize) -> &SSTable {
+    fn get_table(&self, idx: usize) -> &SsTable {
         &self.level.tables[idx]
     }
 
@@ -170,14 +171,13 @@ mod tests {
 
     #[test]
     fn test_concat_iterator_one_table() {
-        let t = build_test_table_with_kvs(
+        let tables = vec![build_test_table_with_kvs(
             &vec![
                 ("k1".to_string(), "a1".to_string()),
                 ("k2".to_string(), "a2".to_string()),
             ],
             true,
-        );
-        let tables = vec![t];
+        )];
         let mut it = ConcatIterator::new_with_tables(tables, false, true);
         it.rewind();
         assert_eq!(it.valid(), true);
