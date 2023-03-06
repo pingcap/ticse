@@ -1380,6 +1380,7 @@ where
             &mut self.apply_state,
             index,
             term,
+            self.applied_term,
             &mut truncated_state,
             &mut first_index,
         ) {

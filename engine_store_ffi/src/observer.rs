@@ -517,6 +517,7 @@ impl QueryObserver for TiFlashObserver {
         apply_state: &mut RaftApplyState,
         index: u64,
         term: u64,
+        applied_term: u64,
         truncated_state: &mut RaftTruncatedState,
         first_index: &mut u64,
     ) -> bool {
@@ -529,6 +530,7 @@ impl QueryObserver for TiFlashObserver {
             "region_id" => region_id,
             "index" => index,
             "term" => term,
+            "applied_term" => applied_term,
             "type" => ?tp,
         );
 
@@ -547,21 +549,20 @@ impl QueryObserver for TiFlashObserver {
                             ob_ctx.region().get_id(),
                             false,
                             false,
-                            index,
-                            term,
+                            apply_state.applied_index,
+                            applied_term,
                         ) {
                             info!("can't flush data, filter CompactLog";
                                 "region_id" => ?region_id,
                                 "region_epoch" => ?ob_ctx.region().get_region_epoch(),
-                                "index" => index,
-                                "term" => term,
+                                "index" => apply_state.applied_index,
+                                "term" => applied_term,
                             );
                             return true;
                         }
 
                         truncated_state.set_index(apply_state.applied_index);
-                        // TODO use applied term
-                        truncated_state.set_term(apply_state.commit_term);
+                        truncated_state.set_term(applied_term);
 
                         *first_index = entry_storage::first_index(apply_state);
                         apply_state.set_truncated_state(truncated_state.clone());
@@ -581,8 +582,8 @@ impl QueryObserver for TiFlashObserver {
         ob_ctx: &mut ObserverContext<'_>,
         cmd: &Cmd,
         apply_state: &mut RaftApplyState,
-        region_state: &RegionState,
-        apply_ctx_info: &mut ApplyCtxInfo<'_>,
+        _region_state: &RegionState,
+        _apply_ctx_info: &mut ApplyCtxInfo<'_>,
     ) -> bool {
         let cl = rlog::get_custom_log(&cmd.request).unwrap();
         let tp = cl.get_type();
