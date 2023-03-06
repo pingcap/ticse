@@ -486,8 +486,8 @@ impl EngineCore {
     }
 
     // get_all_shard_id_vers collects all the id and vers of the engine.
-    // To prevent the shard change during the iteration, we iterate twice and make sure there is
-    // no change during the iteration.
+    // To prevent the shard change during the iteration, we iterate twice and make
+    // sure there is no change during the iteration.
     // Use this method first, then get each shard by id to reduce lock contention.
     pub fn get_all_shard_id_vers(&self) -> Vec<IDVer> {
         loop {
@@ -509,7 +509,8 @@ impl EngineCore {
             .collect()
     }
 
-    // meta_committed should be called when a change set is committed in the raft group.
+    // meta_committed should be called when a change set is committed in the raft
+    // group.
     pub fn meta_committed(&self, cs: &kvenginepb::ChangeSet, rejected: bool) {
         if cs.has_flush() || cs.has_initial_flush() {
             let table_version = change_set_table_version(cs);
@@ -528,8 +529,8 @@ impl EngineCore {
             self.compact_tx
                 .send(CompactMsg::Applied(IDVer::new(cs.shard_id, cs.shard_ver)))
                 .unwrap();
-            // This compaction may be conflicted with initial flush, so we have to trigger next
-            // compaction if needed.
+            // This compaction may be conflicted with initial flush, so we have to trigger
+            // next compaction if needed.
             let shard = self.get_shard(cs.shard_id).unwrap();
             self.refresh_shard_states(&shard);
         }

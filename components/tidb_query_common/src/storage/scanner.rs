@@ -1,12 +1,9 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::fmt::Debug;
-use std::marker::PhantomData;
-use api_version::api_v2::KeyspaceId;
-use api_version::KvFormat;
-use log_wrappers::hex;
-use std::time::Duration;
+use std::{fmt::Debug, marker::PhantomData, time::Duration};
 
+use api_version::{api_v2::KeyspaceId, KvFormat};
+use log_wrappers::hex;
 use tikv_util::time::Instant;
 use yatp::task::future::reschedule;
 

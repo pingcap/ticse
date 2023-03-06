@@ -86,7 +86,8 @@ pub struct Cli {
 pub enum Commands {
     /// Scan and mark the unused DFS files as deleted.
     DFSGC(DFSGCArgs),
-    /// Unsafely recover the cluster by directly modifying the data on the raft engine.
+    /// Unsafely recover the cluster by directly modifying the data on the raft
+    /// engine.
     UnsafeRecover(UnsafeRecoverArgs),
     /// Backup backups the cluster.
     Backup(BackupArgs),

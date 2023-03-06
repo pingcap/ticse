@@ -83,22 +83,21 @@ where
             }
             Err(e) => return Err(box_err!(e)),
         };
-        /* TODO
-        let mut group_id = None;
-        let mut state = self.state.lock().unwrap();
-        if state.status().get_mode() == ReplicationMode::DrAutoSync {
-            let state_id = state.status().get_dr_auto_sync().state_id;
-            if state.group.group_id(state_id, store_id).is_none() {
-                group_id = state.group.register_store(store_id, s.take_labels().into());
-            }
-        } else {
-            state.group.backup_store_labels(&mut s);
-        }
-        drop(state);
-        if let Some(group_id) = group_id {
-            self.router.report_resolved(store_id, group_id);
-        }
-        */
+        // TODO
+        // let mut group_id = None;
+        // let mut state = self.state.lock().unwrap();
+        // if state.status().get_mode() == ReplicationMode::DrAutoSync {
+        // let state_id = state.status().get_dr_auto_sync().state_id;
+        // if state.group.group_id(state_id, store_id).is_none() {
+        // group_id = state.group.register_store(store_id, s.take_labels().into());
+        // }
+        // } else {
+        // state.group.backup_store_labels(&mut s);
+        // }
+        // drop(state);
+        // if let Some(group_id) = group_id {
+        // self.router.report_resolved(store_id, group_id);
+        // }
         let addr = take_peer_address(&mut s);
         // In some tests, we use empty address for store first,
         // so we should ignore here.

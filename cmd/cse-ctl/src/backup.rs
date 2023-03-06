@@ -36,7 +36,8 @@ pub struct BackupArgs {
     /// The path of the config file.
     #[clap(long, default_value = "")]
     pub config: PathBuf,
-    /// The name of the backup file, if empty, a system generated name will be used.
+    /// The name of the backup file, if empty, a system generated name will be
+    /// used.
     #[clap(long, default_value_t = String::new())]
     pub name: String,
     /// Incremental backup or full backup.
@@ -405,8 +406,8 @@ async fn backup_pd_keyspace_meta(
     let mut new_meta_cnt = 0;
     // Only backup raw key-value pairs in etcd.
     // Content is not parsed as it's hard to align to the format with PD repo.
-    // User cannot set placement rule in serverless cluster except the tiflash replica.
-    // So all placement rules are created inner, backup all of them.
+    // User cannot set placement rule in serverless cluster except the tiflash
+    // replica. So all placement rules are created inner, backup all of them.
     for path in PD_KEY_SPACE_META_PATH {
         let prefix = format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned();
         let mut seek_key = prefix.clone();

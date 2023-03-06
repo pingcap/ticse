@@ -254,8 +254,9 @@ impl CompactionClient {
     }
 }
 
-/// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of remote compactor.
-/// NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add new feature to remote compactor.
+/// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
+/// remote compactor. NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add
+/// new feature to remote compactor.
 const CURRENT_COMPACTOR_VERSION: u32 = 1;
 
 const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
@@ -274,20 +275,20 @@ pub struct CompactionRequest {
     pub start: Vec<u8>,
     pub end: Vec<u8>,
 
-    /// If `destroy_range` is true, `in_place_compact_files` will be compacted in place
-    /// to filter out data that covered by `del_prefixes`.
+    /// If `destroy_range` is true, `in_place_compact_files` will be compacted
+    /// in place to filter out data that covered by `del_prefixes`.
     pub destroy_range: bool,
     pub del_prefixes: Vec<u8>,
     // Vec<(id, level, cf)>
     pub in_place_compact_files: Vec<(u64, u32, i32)>,
 
-    /// If `truncate_ts` is some, `in_place_compact_files` will be compacted in place
-    /// to filter out data with version > `truncated_ts`.
+    /// If `truncate_ts` is some, `in_place_compact_files` will be compacted in
+    /// place to filter out data with version > `truncated_ts`.
     pub truncate_ts: Option<u64>,
 
     /// Requires `compactor_version >= 1`.
-    /// If `trim_over_bound` is true, `in_place_compact_files` will be compacted in place
-    /// to filter out data out of shard bound.
+    /// If `trim_over_bound` is true, `in_place_compact_files` will be compacted
+    /// in place to filter out data out of shard bound.
     pub trim_over_bound: bool,
 
     // Used for L1+ compaction.
@@ -388,8 +389,8 @@ impl CompactDef {
         if self.top_left_idx == self.top_right_idx {
             return false;
         }
-        // Expand to left to include more tops as long as the ratio doesn't decrease and the total size
-        // do not exceed maxCompactionExpandSize.
+        // Expand to left to include more tops as long as the ratio doesn't decrease and
+        // the total size do not exceed maxCompactionExpandSize.
         for i in (0..self.top_left_idx).rev() {
             let t = &this[i];
             let (left, right) = get_tables_in_range(&next, t.smallest(), t.biggest());
@@ -409,8 +410,8 @@ impl CompactDef {
                 break;
             }
         }
-        // Expand to right to include more tops as long as the ratio doesn't decrease and the total size
-        // do not exceeds maxCompactionExpandSize.
+        // Expand to right to include more tops as long as the ratio doesn't decrease
+        // and the total size do not exceeds maxCompactionExpandSize.
         for i in self.top_right_idx..this.len() {
             let t = &this[i];
             let (left, right) = get_tables_in_range(&next, t.smallest(), t.biggest());
@@ -617,8 +618,8 @@ impl Engine {
 
     pub(crate) fn set_alloc_ids_for_request(&self, req: &mut CompactionRequest, total_size: u64) {
         let tag = ShardTag::from_comp_req(req);
-        // We must ensure there are enough ids for remote compactor to use, so we need to allocate
-        // more ids than needed.
+        // We must ensure there are enough ids for remote compactor to use, so we need
+        // to allocate more ids than needed.
         let mut old_ids_num = 0usize;
         for bot_ids in req.multi_cf_bottoms.iter() {
             old_ids_num += bot_ids.len();
@@ -1219,11 +1220,13 @@ impl CompactL0Helper {
                 self.last_key.extend_from_slice(key);
             }
 
-            // Only consider the versions which are below the safeTS, otherwise, we might end up discarding the
-            // only valid version for a running transaction.
+            // Only consider the versions which are below the safeTS, otherwise, we might
+            // end up discarding the only valid version for a running
+            // transaction.
             let val = iter.value();
             if val.version <= self.safe_ts {
-                // key is the latest readable version of this key, so we simply discard all the rest of the versions.
+                // key is the latest readable version of this key, so we simply discard all the
+                // rest of the versions.
                 self.skip_key.clear();
                 self.skip_key.extend_from_slice(key);
                 if !val.is_deleted() {
@@ -1234,7 +1237,8 @@ impl CompactL0Helper {
                             continue;
                         }
                         Decision::MarkTombStone => {
-                            // There may have old versions for this key, so convert to delete tombstone.
+                            // There may have old versions for this key, so convert to delete
+                            // tombstone.
                             self.builder
                                 .add(key, table::Value::new_tombstone(val.version));
                             iter.next_all_version();
@@ -1326,17 +1330,20 @@ pub(crate) fn compact_tables(
                 last_key.extend_from_slice(key);
             }
 
-            // Only consider the versions which are below the minReadTs, otherwise, we might end up discarding the
-            // only valid version for a running transaction.
+            // Only consider the versions which are below the minReadTs, otherwise, we might
+            // end up discarding the only valid version for a running
+            // transaction.
             if req.cf as usize == LOCK_CF || val.version <= req.safe_ts {
-                // key is the latest readable version of this key, so we simply discard all the rest of the versions.
+                // key is the latest readable version of this key, so we simply discard all the
+                // rest of the versions.
                 skip_key.clear();
                 skip_key.extend_from_slice(key);
 
                 if val.is_deleted() {
                     // If this key range has overlap with lower levels, then keep the deletion
                     // marker with the latest version, discarding the rest. We have set skipKey,
-                    // so the following key versions would be skipped. Otherwise discard the deletion marker.
+                    // so the following key versions would be skipped. Otherwise discard the
+                    // deletion marker.
                     if !req.overlap {
                         iter.next_all_version();
                         continue;
@@ -1350,7 +1357,8 @@ pub(crate) fn compact_tables(
                         }
                         Decision::MarkTombStone => {
                             if req.overlap {
-                                // There may have old versions for this key, so convert to delete tombstone.
+                                // There may have old versions for this key, so convert to delete
+                                // tombstone.
                                 builder.add(key, table::Value::new_tombstone(val.version));
                             }
                             iter.next_all_version();
@@ -1407,8 +1415,9 @@ enum Decision {
 }
 
 // filter implements the badger.CompactionFilter interface.
-// Since we use txn ts as badger version, we only need to filter Delete, Rollback and Op_Lock.
-// It is called for the first valid version before safe point, older versions are discarded automatically.
+// Since we use txn ts as badger version, we only need to filter Delete,
+// Rollback and Op_Lock. It is called for the first valid version before safe
+// point, older versions are discarded automatically.
 fn filter(safe_ts: u64, cf: usize, val: table::Value) -> Decision {
     let user_meta = val.user_meta();
     if cf == WRITE_CF {
@@ -1429,7 +1438,8 @@ fn filter(safe_ts: u64, cf: usize, val: table::Value) -> Decision {
             }
         }
     }
-    // Older version are discarded automatically, we need to keep the first valid version.
+    // Older version are discarded automatically, we need to keep the first valid
+    // version.
     Decision::Keep
 }
 
@@ -1896,12 +1906,12 @@ pub(crate) enum CompactMsg {
         result: Box<Option<Result<pb::ChangeSet>>>,
     },
 
-    /// The compaction change set is applied to the engine, so the shard is ready
-    /// for next compaction.
+    /// The compaction change set is applied to the engine, so the shard is
+    /// ready for next compaction.
     Applied(IDVer),
 
-    /// Clear message is sent when a shard changed its version or set to inactive.
-    /// Then all the previous tasks will be discarded.
+    /// Clear message is sent when a shard changed its version or set to
+    /// inactive. Then all the previous tasks will be discarded.
     /// This simplifies the logic, avoid race condition.
     Clear(IDVer),
 }
@@ -1911,15 +1921,18 @@ pub(crate) struct CompactRunner {
     rx: mpsc::Receiver<CompactMsg>,
     /// task_id is the identity of each compaction job.
     ///
-    /// When a shard is set to inactive, all the compaction jobs of this shard should be discarded, then when
-    /// it is set to active again, old result may arrive and conflict with the new tasks.
-    /// So we use task_id to detect and discard obsolete tasks.
+    /// When a shard is set to inactive, all the compaction jobs of this shard
+    /// should be discarded, then when it is set to active again, old result
+    /// may arrive and conflict with the new tasks. So we use task_id to
+    /// detect and discard obsolete tasks.
     task_id: u64,
     /// `running` contains shards' running compaction `task_id`s.
     running: HashMap<IDVer, u64 /* task_id */>,
-    /// `notified` contains shards that have finished a compaction job and been notified to apply it.
+    /// `notified` contains shards that have finished a compaction job and been
+    /// notified to apply it.
     notified: HashSet<IDVer>,
-    /// `pending` contains shards that want to do compaction but the job queue is full now.
+    /// `pending` contains shards that want to do compaction but the job queue
+    /// is full now.
     pending: HashSet<IDVer>,
 }
 
@@ -1954,7 +1967,8 @@ impl CompactRunner {
     }
 
     fn compact(&mut self, id_ver: IDVer) {
-        // The shard is compacting, and following compaction will be trigger after apply.
+        // The shard is compacting, and following compaction will be trigger after
+        // apply.
         if self.is_compacting(id_ver) {
             return;
         }
@@ -2014,8 +2028,8 @@ impl CompactRunner {
             }
             None => {
                 info!("shard {} got empty compaction result", tag);
-                // The compaction result can be none under complex situations. To avoid compaction
-                // not making progress, we trigger it actively.
+                // The compaction result can be none under complex situations. To avoid
+                // compaction not making progress, we trigger it actively.
                 if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     self.engine.refresh_shard_states(&shard);
                 }
@@ -2025,13 +2039,14 @@ impl CompactRunner {
     }
 
     fn compaction_applied(&mut self, id_ver: IDVer) {
-        // It's possible the shard is not being pending applied, because it may apply a compaction
-        // from the former leader, so we use both `running` and `notified` to detect whether
-        // it's compacting. It can avoid spawning more compaction jobs, e.g., a new leader spawns
-        // one but not yet finished, and it applies the compaction from the former leader, then the
-        // new leader spawns another one. However, it's possible the new compaction is finished and
-        // not yet applied, it can result in duplicated compaction but no exceeding compaction
-        // jobs.
+        // It's possible the shard is not being pending applied, because it may apply a
+        // compaction from the former leader, so we use both `running` and
+        // `notified` to detect whether it's compacting. It can avoid spawning
+        // more compaction jobs, e.g., a new leader spawns one but not yet
+        // finished, and it applies the compaction from the former leader, then the
+        // new leader spawns another one. However, it's possible the new compaction is
+        // finished and not yet applied, it can result in duplicated compaction
+        // but no exceeding compaction jobs.
         self.notified.remove(&id_ver);
     }
 

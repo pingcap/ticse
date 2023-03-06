@@ -2820,7 +2820,8 @@ mod tests {
 
         let db = create_sst_test_engine().unwrap();
 
-        // Download and rewrite the SST file with a new keyspace id and a new table/index id.
+        // Download and rewrite the SST file with a new keyspace id and a new
+        // table/index id.
         let range = importer
             .download::<TestEngine>(
                 DownloadRequestType::Keyspace,

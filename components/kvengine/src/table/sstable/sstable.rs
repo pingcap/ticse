@@ -66,7 +66,8 @@ impl SSTable {
 
     // Get the value with the given key and version.
     // It is caller's responsibility to maintain the lifetime of the returned value.
-    // Raw value is stored in val_mem_holder, while the returned value is a parsed slice of it.
+    // Raw value is stored in val_mem_holder, while the returned value is a parsed
+    // slice of it.
     pub fn get(
         &self,
         key: &[u8],

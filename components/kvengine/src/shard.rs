@@ -603,7 +603,7 @@ impl ShardDataCore {
 
     pub(crate) fn for_each_level<F>(&self, mut f: F)
     where
-        F: FnMut(usize /*cf*/, &LevelHandler) -> bool, /*stopped*/
+        F: FnMut(usize /* cf */, &LevelHandler) -> bool, // stopped
     {
         for cf in 0..NUM_CFS {
             let scf = self.get_cf(cf);

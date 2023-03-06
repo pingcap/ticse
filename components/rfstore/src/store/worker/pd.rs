@@ -31,19 +31,15 @@ use kvproto::{
 use pd_client::{merge_bucket_stats, metrics::*, BucketStat, PdClient, RegionStat};
 use prometheus::local::LocalHistogram;
 use raft::{eraftpb::ConfChangeType, StateRole};
-use raftstore::store::{
-    util,
-    util::ConfChangeKind,
-    ReadStats, TxnExt, WriteStats,
-};
+use raftstore::store::{util, util::ConfChangeKind, ReadStats, TxnExt, WriteStats};
 use tikv_util::{
     debug, error, info,
+    store::{find_peer, QueryStats},
     time::UnixSecs,
     timer::GLOBAL_TIMER_HANDLE,
     topn::TopN,
     warn,
     worker::{Runnable, Scheduler},
-    store::{QueryStats, find_peer},
 };
 use yatp::Remote;
 
@@ -643,7 +639,8 @@ impl PdRunner {
         stats.set_used_size(used_size);
 
         let mut available = capacity.checked_sub(used_size).unwrap_or_default();
-        // We only care about rocksdb SST file size, so we should check disk available here.
+        // We only care about rocksdb SST file size, so we should check disk available
+        // here.
         available = cmp::min(available, disk_stats.available_space());
 
         if available == 0 {
@@ -949,13 +946,11 @@ impl PdRunner {
         }
         if !read_stats.region_infos.is_empty() {
             // TODO(x) send stats
-            /*
-            if let Some(sender) = self.stats_monitor.get_sender() {
-                if sender.send(read_stats).is_err() {
-                    warn!("send read_stats failed, are we shutting down?")
-                }
-            }
-             */
+            // if let Some(sender) = self.stats_monitor.get_sender() {
+            // if sender.send(read_stats).is_err() {
+            // warn!("send read_stats failed, are we shutting down?")
+            // }
+            // }
         }
     }
 
@@ -1157,7 +1152,8 @@ impl PdRunner {
         let mut resp_buckets = Vec::with_capacity(regions.len());
         for region in regions {
             resp_regions.push(region.clone());
-            // The stats is used along with region, we need to push a default one if not found.
+            // The stats is used along with region, we need to push a default one if not
+            // found.
             let mut region_stat = pdpb::RegionStat::new();
             if let Some(stats) = self.region_peers.get(&region.id) {
                 region_stat.set_bytes_read(stats.read_bytes);

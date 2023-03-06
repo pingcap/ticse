@@ -119,10 +119,11 @@ impl GcWorker {
             stores_len,
             elapsed
         );
-        // If all peers of a region are moved during the collection, it is possible that some files
-        // are not collected, cause data lost.
-        // As it takes time to move peer, we concurrently collect the store files to make the the
-        // collection faster and assume it takes at least 30s to move all peers.
+        // If all peers of a region are moved during the collection, it is possible that
+        // some files are not collected, cause data lost.
+        // As it takes time to move peer, we concurrently collect the store files to
+        // make the the collection faster and assume it takes at least 30s to
+        // move all peers.
         assert!(elapsed < Duration::from_secs(30));
     }
 

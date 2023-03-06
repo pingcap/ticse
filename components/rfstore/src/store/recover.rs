@@ -240,11 +240,11 @@ impl kvengine::RecoverHandler for RecoverHandler {
     }
 }
 
-// change set that only set property are applied synchronously by exec_custom_log, other change set
-// are applied asynchronously. During recover, we don't have background worker, so we need to
-// apply the async change sets directly.
-// And we must exclude property change set, because it has side effect of switch mem-table, if we
-// skip it, later apply flush mem-table would panic.
+// change set that only set property are applied synchronously by
+// exec_custom_log, other change set are applied asynchronously. During recover,
+// we don't have background worker, so we need to apply the async change sets
+// directly. And we must exclude property change set, because it has side effect
+// of switch mem-table, if we skip it, later apply flush mem-table would panic.
 fn get_async_change_set(custom: &CustomRaftLog<'_>) -> Option<ChangeSet> {
     if rlog::is_engine_meta_log(custom.data.chunk()) {
         let cs = custom.get_change_set().unwrap();

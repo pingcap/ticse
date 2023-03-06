@@ -148,8 +148,8 @@ impl S3FSCore {
             .find("://")
             .map(|p| &endpoint[p + 3..])
             .unwrap_or(&endpoint);
-        // local deployed s3 service like minio does not support virtual host addressing, it always
-        // has a port defined at the end.
+        // local deployed s3 service like minio does not support virtual host
+        // addressing, it always has a port defined at the end.
         let virtual_host = !no_schema_endpoint.contains(':');
         let hostname = if virtual_host {
             format!("{}.{}", &bucket, no_schema_endpoint)
@@ -224,7 +224,8 @@ impl S3FSCore {
     }
 
     // list gets a list of file ids(full path) greater than start_after.
-    // The result contains a vector of file ids and a boolean indicate if there is more.
+    // The result contains a vector of file ids and a boolean indicate if there is
+    // more.
     pub async fn list(&self, start_after: &str) -> crate::dfs::Result<(Vec<String>, bool)> {
         let prefix = format!("{}/", self.prefix.clone());
         let start_after = format!("{}/{}", self.prefix.clone(), start_after);
@@ -580,8 +581,8 @@ impl DFS for S3FS {
             if !self.hostname.contains("ksyuncs.com") {
                 return;
             }
-            // ks3 doesn't support copy object with tagging, workaround to send another request.
-            // TODO: remove it when KS3 fixed the compatibility issue.
+            // ks3 doesn't support copy object with tagging, workaround to send another
+            // request. TODO: remove it when KS3 fixed the compatibility issue.
             let mut req = self.new_request("PUT", &key);
             let mut params = Params::new();
             params.put_key("tagging");

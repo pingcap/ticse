@@ -3,8 +3,7 @@
 use std::{marker::PhantomData, sync::atomic::*};
 
 use engine_traits::KvEngine;
-use futures::{channel::mpsc, FutureExt, SinkExt, StreamExt, TryFutureExt};
-use futures::executor::block_on;
+use futures::{channel::mpsc, executor::block_on, FutureExt, SinkExt, StreamExt, TryFutureExt};
 use grpcio::{self, *};
 use kvproto::brpb::*;
 use tikv_util::{error, info, worker::*};

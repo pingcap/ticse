@@ -33,7 +33,8 @@ pub trait DFS: Sync + Send {
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes>;
 
     /// Create creates a new File.
-    /// The shard_id and shard_ver can be used determine where to write the file.
+    /// The shard_id and shard_ver can be used determine where to write the
+    /// file.
     async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> Result<()>;
 
     /// remove removes the file from the DFS.

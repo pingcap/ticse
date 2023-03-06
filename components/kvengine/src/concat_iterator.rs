@@ -9,8 +9,9 @@ use crate::{
     LevelHandler,
 };
 
-// ConcatIterator concatenates the sequences defined by several iterators.  (It only works with
-// TableIterators, probably just because it's faster to not be so generic.)
+// ConcatIterator concatenates the sequences defined by several iterators.  (It
+// only works with TableIterators, probably just because it's faster to not be
+// so generic.)
 pub(crate) struct ConcatIterator {
     idx: i32,
     iter: Option<Box<TableIterator>>,

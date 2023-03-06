@@ -47,8 +47,8 @@ pub struct ServerCluster {
 }
 
 impl ServerCluster {
-    // The node id is statically assigned, the temp dir and server address are calculated by
-    // the node id.
+    // The node id is statically assigned, the temp dir and server address are
+    // calculated by the node id.
     pub fn new<F>(nodes: Vec<u16>, update_conf: F) -> ServerCluster
     where
         F: Fn(u16, &mut TikvConfig),

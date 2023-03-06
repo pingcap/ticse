@@ -568,7 +568,8 @@ impl Coprocessor for ReplicaReadLockChecker {}
 impl ReadIndexObserver for ReplicaReadLockChecker {
     fn on_step(&self, msg: &mut eraftpb::Message, role: StateRole) {
         // Only check and return result if the current peer is a leader.
-        // If it's not a leader, the read index request will be redirected to the leader later.
+        // If it's not a leader, the read index request will be redirected to the leader
+        // later.
         if msg.get_msg_type() != MessageType::MsgReadIndex || role != StateRole::Leader {
             return;
         }
@@ -618,50 +619,51 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
     }
 }
 
-/**
-Reconstruct transaction operations from separated modifications.
-
-pessimistic_lock
-    modify::put lock(pessimistic)
-
-prewrite
-    optional modify::put cf_default
-    | modify::put cf_lock
-
-1pc
-    optional modify::put cf_default
-    optional modify::del cf_lock
-    | modify::put cf_write:put
-    | modify::put cf_write:del
-
-commit
-    modify:put cf_write + modify::del cf_lock
-
-rollback
-    modify:del cf_lock
-    | modify::put cf_write::put overlapped + modify:del cf_lock + optional modify::del cf_write(collapse rollback)
-    | modify::put cf_write::rollback + optional modify::del cf_write(collapse rollback)
-    | modify::put cf_write::rollback + modify:del cf_lock + optional modify::del cf_write(collapse rollback)
-    | modify::put cf_lock(has rollback_ts) + modify:put cf_write:rollback + optional modify::del cf_write(collapse rollback)
-
-pessimistic_rollback
-    modify::del cf_lock(pessimistic)
-
-check_txn_status
-    | pessimistic_lock(push min_commit_ts)
-    | prewrite(push min_commit_ts)
-    | pessimistic_rollback
-    | rollback
-
-CheckSecondaryLocks
-    rollback
-
-ResolveLock
-    commit and rollback
-
-Heartbeat
-    modify::put cf_lock(optimistc or pessimistic)
-*/
+/// Reconstruct transaction operations from separated modifications.
+///
+/// pessimistic_lock
+/// modify::put lock(pessimistic)
+///
+/// prewrite
+/// optional modify::put cf_default
+/// | modify::put cf_lock
+///
+/// 1pc
+/// optional modify::put cf_default
+/// optional modify::del cf_lock
+/// | modify::put cf_write:put
+/// | modify::put cf_write:del
+///
+/// commit
+/// modify:put cf_write + modify::del cf_lock
+///
+/// rollback
+/// modify:del cf_lock
+/// | modify::put cf_write::put overlapped + modify:del cf_lock + optional
+/// modify::del cf_write(collapse rollback) | modify::put cf_write::rollback +
+/// optional modify::del cf_write(collapse rollback) | modify::put
+/// cf_write::rollback + modify:del cf_lock + optional modify::del
+/// cf_write(collapse rollback) | modify::put cf_lock(has rollback_ts) +
+/// modify:put cf_write:rollback + optional modify::del cf_write(collapse
+/// rollback)
+///
+/// pessimistic_rollback
+/// modify::del cf_lock(pessimistic)
+///
+/// check_txn_status
+/// | pessimistic_lock(push min_commit_ts)
+/// | prewrite(push min_commit_ts)
+/// | pessimistic_rollback
+/// | rollback
+///
+/// CheckSecondaryLocks
+/// rollback
+///
+/// ResolveLock
+/// commit and rollback
+///
+/// Heartbeat
+/// modify::put cf_lock(optimistc or pessimistic)
 pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomRequest {
     let builder = &mut rlog::CustomBuilder::new();
     let modifies = std::mem::take(&mut data.modifies);
@@ -838,7 +840,8 @@ fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
                 // Lock deletion is carried on putting write.
             }
             Modify::Put(CF_LOCK, ..) => {
-                // The EXTRA_CF ensures no overlapped rollback and commit record, so we ignore them.
+                // The EXTRA_CF ensures no overlapped rollback and commit
+                // record, so we ignore them.
             }
             Modify::Delete(CF_WRITE, _) => {
                 // No need to collapse rollback write due to the EXTRA_CF.
@@ -846,8 +849,9 @@ fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
             _ => unreachable!("unexpected modify: {:?}", m),
         }
     }
-    // Non-pessimistic lock in a pessimistic transaction doesn't check write and rollback record
-    // during prewrite, so rollback record and lock may both exist. In this case, we delete the lock only.
+    // Non-pessimistic lock in a pessimistic transaction doesn't check write and
+    // rollback record during prewrite, so rollback record and lock may both
+    // exist. In this case, we delete the lock only.
     for delete_only in deleted_locks {
         let raw_key = delete_only.into_raw().unwrap();
         builder.append_rollback(&raw_key, 0, true);
@@ -932,7 +936,8 @@ mod tests {
 
     use super::*;
 
-    // This test ensures `ReplicaReadLockChecker` won't change UUID context of read index.
+    // This test ensures `ReplicaReadLockChecker` won't change UUID context of read
+    // index.
     #[test]
     fn test_replica_read_lock_checker_for_single_uuid() {
         let cm = ConcurrencyManager::new(1.into());
@@ -1506,7 +1511,8 @@ mod tests {
         });
         assert_eq!(cnt, 1);
 
-        // Rollback a missing lock and there is a lock of another async-commit transaction.
+        // Rollback a missing lock and there is a lock of another async-commit
+        // transaction.
         prewrite(
             vec![Mutation::make_put(Key::from_raw(b"k1"), b"v1".to_vec())],
             b"k1",

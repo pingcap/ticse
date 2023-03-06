@@ -194,7 +194,8 @@ impl Engine {
                     break;
                 }
                 if rc && prev_key == it.key() {
-                    // For read committed CF, we can discard all the old versions.
+                    // For read committed CF, we can discard all the old
+                    // versions.
                 } else {
                     l0_builder.add(cf, it.key(), it.value());
                     if rc {
@@ -242,20 +243,22 @@ pub(crate) enum FlushMsg {
     /// Task is send when trigger_flush is called.
     Task(Box<FlushTask>),
 
-    /// Result is sent from the background flush thread when a flush task is finished.
+    /// Result is sent from the background flush thread when a flush task is
+    /// finished.
     Result(FlushResult),
 
-    /// Committed message is sent when a flush is committed to the raft group, so we
-    /// can notify the next finished task.
+    /// Committed message is sent when a flush is committed to the raft group,
+    /// so we can notify the next finished task.
     Committed((IDVer, u64)),
 
-    /// Clear message is sent when a shard changed its version or set to inactive.
-    /// Then all the previous tasks will be discarded.
+    /// Clear message is sent when a shard changed its version or set to
+    /// inactive. Then all the previous tasks will be discarded.
     /// This simplifies the logic, avoid race condition.
     Clear(u64),
 }
 
-// FlushManager manages the flush tasks, make them concurrent and ensure the order for each shard.
+// FlushManager manages the flush tasks, make them concurrent and ensure the
+// order for each shard.
 pub(crate) struct FlushWorker {
     shards: HashMap<u64, ShardTaskManager>,
     receiver: mpsc::Receiver<FlushMsg>,
@@ -333,19 +336,21 @@ impl FlushWorker {
 /// ShardTaskManager manage flush tasks for a shard.
 #[derive(Default)]
 pub(crate) struct ShardTaskManager {
-    /// When a Shard is set to inactive, all the running tasks should be discarded, then when
-    /// it is set to active again, old result may arrive and conflict with the new tasks.
-    /// So we use term to detect and discard obsolete tasks.
+    /// When a Shard is set to inactive, all the running tasks should be
+    /// discarded, then when it is set to active again, old result may
+    /// arrive and conflict with the new tasks. So we use term to detect and
+    /// discard obsolete tasks.
     term: u64,
     /// task_queue contains the running tasks.
     /// Incoming flush tasks are pushed back to the queue.
     task_queue: VecDeque<FlushTask>,
-    /// finished contains tasks that successfully flushed, but not yet notified to the meta listener.
+    /// finished contains tasks that successfully flushed, but not yet notified
+    /// to the meta listener.
     finished: HashMap<u64, kvenginepb::ChangeSet>,
     /// The flush notified the meta listener but not yet committed.
     notified: Option<kvenginepb::ChangeSet>,
-    /// committed_table_version is updated when the notified change set is committed
-    /// in the raft group.
+    /// committed_table_version is updated when the notified change set is
+    /// committed in the raft group.
     committed_table_version: u64,
 }
 

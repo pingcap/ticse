@@ -188,7 +188,8 @@ impl Worker {
             total_size,
             backup_meta.raft_meta_start_off,
         );
-        // Starts a background task in case the object storage is slow and blocking WAL compaction.
+        // Starts a background task in case the object storage is slow and blocking WAL
+        // compaction.
         thread::spawn(move || {
             if let Err(err) = task.object_storage.put_objects(objects) {
                 (task.callback)(Err(err));
@@ -358,7 +359,8 @@ impl Worker {
             objects.len(),
             total_size
         );
-        // Starts a background task in case the object storage is slow and blocking WAL compaction.
+        // Starts a background task in case the object storage is slow and blocking WAL
+        // compaction.
         thread::spawn(move || {
             if let Err(err) = task.object_storage.put_objects(objects) {
                 return (task.callback)(Err(err));
