@@ -26,7 +26,8 @@ use pd_client::{new_bucket_write_stats, BucketMeta, BucketStat};
 use protobuf::Message;
 use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
-use raftstore::store::{util, util::is_learner};
+use raftstore::store::util;
+use tikv_util::store::{is_learner, find_peer, region_on_same_stores};
 use rand::{thread_rng, Rng};
 use tikv_util::{box_err, debug, error, info, time::duration_to_sec, trace, warn};
 use txn_types::{Key, WriteBatchFlags};
@@ -75,7 +76,7 @@ impl PeerFsm {
         engines: Engines,
         region: &metapb::Region,
     ) -> Result<PeerFsm> {
-        let meta_peer = match util::find_peer(region, store_id) {
+        let meta_peer = match find_peer(region, store_id) {
             None => {
                 return Err(box_err!(
                     "find no peer for store {} in region {:?}",
@@ -193,8 +194,7 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::RaftCommand(cmd) => {
                     self.ctx
                         .raft_metrics
-                        .propose
-                        .request_wait_time
+                        .propose_wait_time
                         .observe(duration_to_sec(cmd.send_time.saturating_elapsed()));
                     self.propose_raft_command(cmd.request, cmd.callback, None);
                 }
@@ -304,7 +304,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_significant_msg(&mut self, msg: SignificantMsg) {
         match msg {
             SignificantMsg::StoreUnreachable { store_id } => {
-                if let Some(peer_id) = util::find_peer(self.region(), store_id).map(|p| p.get_id())
+                if let Some(peer_id) = find_peer(self.region(), store_id).map(|p| p.get_id())
                 {
                     if self.fsm.peer.is_leader() {
                         self.fsm.peer.raft_group.report_unreachable(peer_id);
@@ -538,7 +538,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "to_store_id" => to.get_store_id(),
                 "my_store_id" => self.store_id(),
             );
-            self.ctx.raft_metrics.message_dropped.mismatch_store_id += 1;
+            self.ctx.raft_metrics.message_dropped.mismatch_store_id.inc();
             return false;
         }
 
@@ -548,7 +548,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "tag" => self.peer.tag(),
                 "region_id" => region_id,
             );
-            self.ctx.raft_metrics.message_dropped.mismatch_region_epoch += 1;
+            self.ctx.raft_metrics.message_dropped.mismatch_region_epoch.inc();
             return false;
         }
 
@@ -582,7 +582,7 @@ impl<'a> PeerMsgHandler<'a> {
         // tell 2 is stale, so 2 can remove itself.
         if util::is_epoch_stale(from_epoch, self.fsm.peer.region().get_region_epoch())
             && self.peer.is_initialized()
-            && util::find_peer(self.fsm.peer.region(), from_store_id).is_none()
+            && find_peer(self.fsm.peer.region(), from_store_id).is_none()
         {
             self.ctx
                 .handle_stale_msg(msg, self.fsm.peer.region().get_region_epoch().clone(), None);
@@ -609,7 +609,7 @@ impl<'a> PeerMsgHandler<'a> {
                     "peer_id" => self.fsm.peer_id(),
                     "target_peer" => ?target,
                 );
-                self.ctx.raft_metrics.message_dropped.stale_msg += 1;
+                self.ctx.raft_metrics.message_dropped.stale_msg.inc();
                 true
             }
             cmp::Ordering::Greater => {
@@ -618,7 +618,7 @@ impl<'a> PeerMsgHandler<'a> {
                         region_id: self.region_id(),
                     });
                 } else {
-                    self.ctx.raft_metrics.message_dropped.applying_snap += 1;
+                    self.ctx.raft_metrics.message_dropped.applying_snap.inc();
                 }
                 true
             }
@@ -653,7 +653,7 @@ impl<'a> PeerMsgHandler<'a> {
                 region_id: self.region_id(),
             });
         } else {
-            self.ctx.raft_metrics.message_dropped.applying_snap += 1;
+            self.ctx.raft_metrics.message_dropped.applying_snap.inc();
         }
     }
 
@@ -745,7 +745,7 @@ impl<'a> PeerMsgHandler<'a> {
                     region
                 ));
             }
-            if !util::region_on_same_stores(target_region, region) {
+            if !region_on_same_stores(target_region, region) {
                 return Err(box_err!(
                     "peers doesn't match {:?} != {:?}, reject merge",
                     region.get_peers(),
@@ -792,7 +792,7 @@ impl<'a> PeerMsgHandler<'a> {
                     region
                 ));
             }
-            if !util::region_on_same_stores(source_region, region) {
+            if !region_on_same_stores(source_region, region) {
                 return Err(box_err!(
                     "peers not matched: {:?} {:?}",
                     source_region,
@@ -810,7 +810,7 @@ impl<'a> PeerMsgHandler<'a> {
     ) -> Result<Option<RaftCmdResponse>> {
         // Check store_id, make sure that the msg is dispatched to the right place.
         if let Err(e) = _util::check_store_id(msg, self.store_id()) {
-            self.ctx.raft_metrics.invalid_proposal.mismatch_store_id += 1;
+            self.ctx.raft_metrics.invalid_proposal.mismatch_store_id.inc();
             return Err(e);
         }
         if msg.has_status_request() {
@@ -842,13 +842,13 @@ impl<'a> PeerMsgHandler<'a> {
             && !allow_replica_read
             && !allow_stale_read
         {
-            self.ctx.raft_metrics.invalid_proposal.not_leader += 1;
+            self.ctx.raft_metrics.invalid_proposal.not_leader.inc();
             let leader = self.fsm.peer.get_peer_from_cache(leader_id);
             return Err(Error::NotLeader(region_id, leader));
         }
         // peer_id must be the same as peer's.
         if let Err(e) = _util::check_peer_id(msg, self.fsm.peer.peer_id()) {
-            self.ctx.raft_metrics.invalid_proposal.mismatch_peer_id += 1;
+            self.ctx.raft_metrics.invalid_proposal.mismatch_peer_id.inc();
             return Err(e);
         }
         // check whether the peer is initialized.
@@ -856,13 +856,13 @@ impl<'a> PeerMsgHandler<'a> {
             self.ctx
                 .raft_metrics
                 .invalid_proposal
-                .region_not_initialized += 1;
+                .region_not_initialized.inc();
             return Err(Error::RegionNotInitialized(region_id));
         }
         // If the peer is applying snapshot, it may drop some sending messages, that could
         // make clients wait for response until timeout.
         if self.fsm.peer.is_applying_snapshot() {
-            self.ctx.raft_metrics.invalid_proposal.is_applying_snapshot += 1;
+            self.ctx.raft_metrics.invalid_proposal.is_applying_snapshot.inc();
             // TODO: replace to a more suitable error.
             return Err(Error::Other(box_err!(
                 "{} peer is applying snapshot",
@@ -871,7 +871,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
         // Check whether the term is stale.
         if let Err(e) = _util::check_term(msg, self.fsm.peer.term()) {
-            self.ctx.raft_metrics.invalid_proposal.stale_command += 1;
+            self.ctx.raft_metrics.invalid_proposal.stale_command.inc();
             return Err(e);
         }
 
@@ -882,7 +882,7 @@ impl<'a> PeerMsgHandler<'a> {
                 // received by the TiKV driver is newer than the meta cached in the driver, the meta is
                 // updated.
                 // TODO(x) add sibling region.
-                self.ctx.raft_metrics.invalid_proposal.epoch_not_match += 1;
+                self.ctx.raft_metrics.invalid_proposal.epoch_not_match.inc();
                 Err(Error::EpochNotMatch(m, new_regions))
             }
             Err(e) => Err(e),
@@ -1702,7 +1702,7 @@ impl<'a> PeerMsgHandler<'a> {
     /// If everything is ok, the answer should always be true because PD should ensure all target peers exist.
     /// So if not, error log will be printed and return false.
     fn is_merge_target_region_stale(&self, target_region: &metapb::Region) -> Result<bool> {
-        let target_peer_id = util::find_peer(target_region, self.ctx.store_id())
+        let target_peer_id = find_peer(target_region, self.ctx.store_id())
             .unwrap()
             .get_id();
         if let Some(target_state) =
@@ -1716,7 +1716,7 @@ impl<'a> PeerMsgHandler<'a> {
             // In the case where the peer is destroyed by receiving gc msg rather than applying conf change,
             // the epoch may staler but it's legal, so check peer id to assure that.
             if let Some(local_target_peer_id) =
-                util::find_peer(target_state.get_region(), self.ctx.store_id()).map(|r| r.get_id())
+                find_peer(target_state.get_region(), self.ctx.store_id()).map(|r| r.get_id())
             {
                 match local_target_peer_id.cmp(&target_peer_id) {
                     cmp::Ordering::Equal => {
@@ -1843,7 +1843,7 @@ impl<'a> PeerMsgHandler<'a> {
             let target_id = expect_region.get_id();
             let sibling_region = expect_region;
 
-            let sibling_peer = util::find_peer(sibling_region, self.store_id()).unwrap();
+            let sibling_peer = find_peer(sibling_region, self.store_id()).unwrap();
             let mut request = new_admin_request(sibling_region.get_id(), sibling_peer.clone());
             request
                 .mut_header()

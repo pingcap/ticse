@@ -1,31 +1,32 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, ops::Deref};
+use std::{collections::BTreeMap, ops::Deref, path::Path};
 
 use engine_traits::{
-    CFNamesExt, CFOptionsExt, CompactExt, CompactedEvent, DBOptions, DBOptionsExt, DBVector,
-    DeleteStrategy, FlowControlFactorsExt, ImportExt, IngestExternalFileOptions, IterOptions,
-    Iterable, KvEngine, MiscExt, Mutable, MvccProperties, MvccPropertiesExt, Peekable, PerfContext,
-    PerfContextExt, PerfContextKind, PerfLevel, Range, RangePropertiesExt, ReadOptions, SeekKey,
-    Snapshot, SstCompressionType, SstExt, SstWriterBuilder, SyncMutable, TablePropertiesExt,
-    TitanDBOptions, TtlProperties, TtlPropertiesExt, WriteBatchExt, WriteOptions,
+    CfNamesExt, CfOptionsExt, Checkpointable, Checkpointer, CompactExt, CompactedEvent, DbOptions,
+    DbOptionsExt, DbVector, DeleteStrategy, FlowControlFactorsExt, ImportExt,
+    IngestExternalFileOptions, IterOptions, Iterable, KvEngine, MiscExt, Mutable, MvccProperties,
+    MvccPropertiesExt, Peekable, PerfContext, PerfContextExt, PerfContextKind, PerfLevel, Range,
+    RangePropertiesExt, ReadOptions, Snapshot, SstCompressionType, SstExt, SstWriterBuilder,
+    SyncMutable, TablePropertiesExt, TitanCfOptions, TtlProperties, TtlPropertiesExt,
+    WriteBatchExt, WriteOptions,
 };
 
 use crate::*;
 
 type TraitsResult<T> = std::result::Result<T, engine_traits::Error>;
 
-impl CFNamesExt for Engine {
+impl CfNamesExt for Engine {
     fn cf_names(&self) -> Vec<&str> {
         vec!["write", "lock", "extra"]
     }
 }
 
-impl CFOptionsExt for Engine {
-    type ColumnFamilyOptions = engine_rocks::RocksColumnFamilyOptions;
+impl CfOptionsExt for Engine {
+    type CfOptions = engine_rocks::RocksCfOptions;
 
-    fn get_options_cf(&self, _cf: &str) -> TraitsResult<Self::ColumnFamilyOptions> {
-        Ok(engine_rocks::RocksColumnFamilyOptions::from_raw(
+    fn get_options_cf(&self, _cf: &str) -> TraitsResult<Self::CfOptions> {
+        Ok(engine_rocks::RocksCfOptions::from_raw(
             rocksdb::ColumnFamilyOptions::default(),
         ))
     }
@@ -111,24 +112,24 @@ impl CompactedEvent for EngineCompactedEvent {
     }
 }
 
-impl DBOptionsExt for Engine {
-    type DBOptions = EngineDBOptions;
+impl DbOptionsExt for Engine {
+    type DbOptions = EngineDbOptions;
 
-    fn get_db_options(&self) -> Self::DBOptions {
-        EngineDBOptions::new()
+    fn get_db_options(&self) -> Self::DbOptions {
+        EngineDbOptions::new()
     }
     fn set_db_options(&self, _options: &[(&str, &str)]) -> TraitsResult<()> {
         Ok(())
     }
 }
 
-pub struct EngineDBOptions;
+pub struct EngineDbOptions;
 
-impl DBOptions for EngineDBOptions {
-    type TitanDBOptions = EngineTitanDBOptions;
+impl DbOptions for EngineDbOptions {
+    type TitanDbOptions = EngineTitanDbOptions;
 
     fn new() -> Self {
-        EngineDBOptions {}
+        EngineDbOptions {}
     }
 
     fn get_max_background_jobs(&self) -> i32 {
@@ -151,14 +152,14 @@ impl DBOptions for EngineDBOptions {
         Ok(())
     }
 
-    fn set_titandb_options(&mut self, _opts: &Self::TitanDBOptions) {
+    fn set_titandb_options(&mut self, _opts: &Self::TitanDbOptions) {
         panic!()
     }
 }
 
-pub struct EngineTitanDBOptions;
+pub struct EngineTitanDbOptions;
 
-impl TitanDBOptions for EngineTitanDBOptions {
+impl TitanCfOptions for EngineTitanDbOptions {
     fn new() -> Self {
         panic!()
     }
@@ -168,11 +169,11 @@ impl TitanDBOptions for EngineTitanDBOptions {
 }
 
 #[derive(Debug)]
-pub struct EngineDBVector;
+pub struct EngineDbVector;
 
-impl DBVector for EngineDBVector {}
+impl DbVector for EngineDbVector {}
 
-impl Deref for EngineDBVector {
+impl Deref for EngineDbVector {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
@@ -180,9 +181,30 @@ impl Deref for EngineDBVector {
     }
 }
 
-impl<'a> PartialEq<&'a [u8]> for EngineDBVector {
+impl<'a> PartialEq<&'a [u8]> for EngineDbVector {
     fn eq(&self, rhs: &&[u8]) -> bool {
         **rhs == **self
+    }
+}
+
+impl Checkpointable for Engine {
+    type Checkpointer = EngineCheckpointer;
+
+    fn new_checkpointer(&self) -> engine_traits::Result<Self::Checkpointer> {
+        panic!()
+    }
+}
+
+pub struct EngineCheckpointer;
+
+impl Checkpointer for EngineCheckpointer {
+    fn create_at(
+        &mut self,
+        _db_out_dir: &Path,
+        _titan_out_dir: Option<&Path>,
+        _log_size_for_flush: u64,
+    ) -> engine_traits::Result<()> {
+        panic!()
     }
 }
 
@@ -204,13 +226,13 @@ impl KvEngine for Engine {
 }
 
 impl Peekable for Engine {
-    type DBVector = EngineDBVector;
+    type DbVector = EngineDbVector;
 
     fn get_value_opt(
         &self,
         _opts: &ReadOptions,
         _key: &[u8],
-    ) -> TraitsResult<Option<Self::DBVector>> {
+    ) -> TraitsResult<Option<Self::DbVector>> {
         panic!()
     }
 
@@ -219,7 +241,7 @@ impl Peekable for Engine {
         _opts: &ReadOptions,
         _cf: &str,
         _key: &[u8],
-    ) -> TraitsResult<Option<Self::DBVector>> {
+    ) -> TraitsResult<Option<Self::DbVector>> {
         panic!()
     }
 }
@@ -249,10 +271,7 @@ impl SyncMutable for Engine {
 impl Iterable for Engine {
     type Iterator = EngineIterator;
 
-    fn iterator_opt(&self, _opts: IterOptions) -> TraitsResult<Self::Iterator> {
-        panic!()
-    }
-    fn iterator_cf_opt(&self, _cf: &str, _opts: IterOptions) -> TraitsResult<Self::Iterator> {
+    fn iterator_opt(&self, _cf: &str, _opts: IterOptions) -> engine_traits::Result<Self::Iterator> {
         panic!()
     }
 }
@@ -260,10 +279,18 @@ impl Iterable for Engine {
 pub struct EngineIterator;
 
 impl engine_traits::Iterator for EngineIterator {
-    fn seek(&mut self, _key: SeekKey<'_>) -> TraitsResult<bool> {
+    fn seek(&mut self, _key: &[u8]) -> TraitsResult<bool> {
         panic!()
     }
-    fn seek_for_prev(&mut self, _key: SeekKey<'_>) -> TraitsResult<bool> {
+    fn seek_for_prev(&mut self, _key: &[u8]) -> TraitsResult<bool> {
+        panic!()
+    }
+
+    fn seek_to_first(&mut self) -> engine_traits::Result<bool> {
+        panic!()
+    }
+
+    fn seek_to_last(&mut self) -> engine_traits::Result<bool> {
         panic!()
     }
 
@@ -335,7 +362,7 @@ impl FlowControlFactorsExt for Engine {
 }
 
 impl MiscExt for Engine {
-    fn flush(&self, _sync: bool) -> TraitsResult<()> {
+    fn flush_cfs(&self, _wait: bool) -> engine_traits::Result<()> {
         panic!()
     }
 
@@ -366,10 +393,6 @@ impl MiscExt for Engine {
 
     fn get_engine_used_size(&self) -> TraitsResult<u64> {
         Ok(self.size())
-    }
-
-    fn roughly_cleanup_ranges(&self, _ranges: &[(Vec<u8>, Vec<u8>)]) -> TraitsResult<()> {
-        panic!()
     }
 
     fn path(&self) -> &str {
@@ -430,7 +453,7 @@ impl PerfContextExt for Engine {
     type PerfContext = EnginePerfContext;
 
     fn get_perf_context(&self, _level: PerfLevel, _kind: PerfContextKind) -> Self::PerfContext {
-        panic!()
+        EnginePerfContext
     }
 }
 
@@ -438,11 +461,11 @@ pub struct EnginePerfContext;
 
 impl PerfContext for EnginePerfContext {
     fn start_observe(&mut self) {
-        panic!()
+        // noop
     }
 
-    fn report_metrics(&mut self) {
-        panic!()
+    fn report_metrics(&mut self, _trackers: &[tracker::TrackerToken]) {
+        // noop
     }
 }
 
@@ -502,20 +525,16 @@ impl RangePropertiesExt for Engine {
 #[derive(Clone, Debug)]
 pub struct EngineSnapshot {}
 
-impl Snapshot for EngineSnapshot {
-    fn cf_names(&self) -> Vec<&str> {
-        panic!()
-    }
-}
+impl Snapshot for EngineSnapshot {}
 
 impl Peekable for EngineSnapshot {
-    type DBVector = EngineDBVector;
+    type DbVector = EngineDbVector;
 
     fn get_value_opt(
         &self,
         _opts: &ReadOptions,
         _key: &[u8],
-    ) -> TraitsResult<Option<Self::DBVector>> {
+    ) -> TraitsResult<Option<Self::DbVector>> {
         panic!()
     }
     fn get_value_cf_opt(
@@ -523,7 +542,7 @@ impl Peekable for EngineSnapshot {
         _opts: &ReadOptions,
         _cf: &str,
         _key: &[u8],
-    ) -> TraitsResult<Option<Self::DBVector>> {
+    ) -> TraitsResult<Option<Self::DbVector>> {
         panic!()
     }
 }
@@ -531,10 +550,7 @@ impl Peekable for EngineSnapshot {
 impl Iterable for EngineSnapshot {
     type Iterator = PanicSnapshotIterator;
 
-    fn iterator_opt(&self, _opts: IterOptions) -> TraitsResult<Self::Iterator> {
-        panic!()
-    }
-    fn iterator_cf_opt(&self, _cf: &str, _opts: IterOptions) -> TraitsResult<Self::Iterator> {
+    fn iterator_opt(&self, _cf: &str, _opts: IterOptions) -> engine_traits::Result<Self::Iterator> {
         panic!()
     }
 }
@@ -542,10 +558,18 @@ impl Iterable for EngineSnapshot {
 pub struct PanicSnapshotIterator;
 
 impl engine_traits::Iterator for PanicSnapshotIterator {
-    fn seek(&mut self, _key: SeekKey<'_>) -> TraitsResult<bool> {
+    fn seek(&mut self, _key: &[u8]) -> TraitsResult<bool> {
         panic!()
     }
-    fn seek_for_prev(&mut self, _key: SeekKey<'_>) -> TraitsResult<bool> {
+    fn seek_for_prev(&mut self, _key: &[u8]) -> TraitsResult<bool> {
+        panic!()
+    }
+
+    fn seek_to_first(&mut self) -> engine_traits::Result<bool> {
+        panic!()
+    }
+
+    fn seek_to_last(&mut self) -> engine_traits::Result<bool> {
         panic!()
     }
 
@@ -669,7 +693,7 @@ impl WriteBatchExt for Engine {
 pub struct EngineWriteBatch;
 
 impl engine_traits::WriteBatch for EngineWriteBatch {
-    fn write_opt(&self, _: &WriteOptions) -> TraitsResult<()> {
+    fn write_opt(&mut self, _: &WriteOptions) -> TraitsResult<u64> {
         panic!()
     }
 

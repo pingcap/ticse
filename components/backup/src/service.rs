@@ -1,8 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::atomic::*;
+use std::{marker::PhantomData, sync::atomic::*};
 
+use engine_traits::KvEngine;
 use futures::{channel::mpsc, FutureExt, SinkExt, StreamExt, TryFutureExt};
+use futures::executor::block_on;
 use grpcio::{self, *};
 use kvproto::brpb::*;
 use tikv_util::{error, info, worker::*};
@@ -10,19 +12,59 @@ use tikv_util::{error, info, worker::*};
 use super::Task;
 
 /// Service handles the RPC messages for the `Backup` service.
+
 #[derive(Clone)]
-pub struct Service {
+pub struct Service<E> {
     scheduler: Scheduler<Task>,
+    _phantom: PhantomData<E>,
 }
 
-impl Service {
+impl<E> Service<E>
+where
+    E: KvEngine,
+{
     /// Create a new backup service.
-    pub fn new(scheduler: Scheduler<Task>) -> Service {
-        Service { scheduler }
+    pub fn new(scheduler: Scheduler<Task>) -> Self {
+        Service {
+            scheduler,
+            _phantom: PhantomData,
+        }
     }
 }
 
-impl Backup for Service {
+impl<E> Backup for Service<E>
+where
+    E: KvEngine,
+{
+    fn check_pending_admin_op(
+        &mut self,
+        ctx: RpcContext<'_>,
+        _req: CheckAdminRequest,
+        mut sink: ServerStreamingSink<CheckAdminResponse>,
+    ) {
+        let (mut tx, rx) = mpsc::unbounded();
+        // self.router.broadcast_normal(|| {
+        //     PeerMsg::SignificantMsg(SignificantMsg::CheckPendingAdmin(tx.clone()))
+        // });
+        block_on(tx.send(CheckAdminResponse::default())).unwrap();
+
+        let send_task = async move {
+            let mut s = rx.map(|resp| Ok((resp, WriteFlags::default())));
+            sink.send_all(&mut s).await?;
+            sink.close().await?;
+            Ok(())
+        }
+        .map(|res: Result<()>| match res {
+            Ok(_) => {
+                info!("check admin closed");
+            }
+            Err(e) => {
+                error!("check admin canceled"; "error" => ?e);
+            }
+        });
+        ctx.spawn(send_task);
+    }
+
     fn backup(
         &mut self,
         ctx: RpcContext<'_>,
@@ -81,7 +123,9 @@ impl Backup for Service {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
+    use engine_rocks::RocksEngine;
     use external_storage_export::make_local_backend;
+    use raftstore::router::RaftStoreBlackHole;
     use tikv::storage::txn::tests::{must_commit, must_prewrite_put};
     use tikv_util::worker::{dummy_scheduler, ReceiverWrapper};
     use txn_types::TimeStamp;
@@ -92,7 +136,8 @@ mod tests {
     fn new_rpc_suite() -> (Server, BackupClient, ReceiverWrapper<Task>) {
         let env = Arc::new(EnvBuilder::new().build());
         let (scheduler, rx) = dummy_scheduler();
-        let backup_service = super::Service::new(scheduler);
+        let backup_service =
+            super::Service::<RocksEngine, RaftStoreBlackHole>::new(scheduler, RaftStoreBlackHole);
         let builder =
             ServerBuilder::new(env.clone()).register_service(create_backup(backup_service));
         let mut server = builder.bind("127.0.0.1", 0).build().unwrap();
@@ -109,7 +154,7 @@ mod tests {
         let (_server, client, mut rx) = new_rpc_suite();
 
         let (tmp, endpoint) = new_endpoint();
-        let engine = endpoint.engine.clone();
+        let mut engine = endpoint.engine.clone();
         endpoint.region_info.set_regions(vec![
             (b"".to_vec(), b"2".to_vec(), 1),
             (b"2".to_vec(), b"5".to_vec(), 2),
@@ -121,14 +166,14 @@ mod tests {
             let start = alloc_ts();
             let key = format!("{}", i);
             must_prewrite_put(
-                &engine,
+                &mut engine,
                 key.as_bytes(),
                 key.as_bytes(),
                 key.as_bytes(),
                 start,
             );
             let commit = alloc_ts();
-            must_commit(&engine, key.as_bytes(), start, commit);
+            must_commit(&mut engine, key.as_bytes(), start, commit);
         }
 
         let now = alloc_ts();

@@ -29,6 +29,7 @@ nortcheck = ["engine_rocks/nortcheck"]
 api_version = { path = "../api_version" }
 async-stream = "0.2"
 backup = { path = "../backup", default-features = false }
+backtrace = "0.3"
 bytes = "1.0"
 cdc = { path = "../cdc", default-features = false }
 chrono = "0.4"
@@ -99,6 +100,7 @@ tokio = { version = "1.12", features = ["full"] }
 tokio-openssl = "0.6"
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
 toml = "0.5"
+tracker = { path = "../tracker" }
 txn_types = { path = "../txn_types", default-features = false }
 url = "2"
 uuid = { version = "0.8.1", features = ["serde", "v4"] }
