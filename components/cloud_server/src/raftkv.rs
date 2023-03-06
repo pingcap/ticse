@@ -472,7 +472,9 @@ impl Engine for RaftKv {
         }
         async move {
             let res = match res {
-                Ok(()) => f.await.map_err(|_| tikv_kv::ErrorInner::Other(box_err!("canceled")))?,
+                Ok(()) => f
+                    .await
+                    .map_err(|_| tikv_kv::ErrorInner::Other(box_err!("canceled")))?,
                 Err(e) => Err(e),
             };
             match res {
