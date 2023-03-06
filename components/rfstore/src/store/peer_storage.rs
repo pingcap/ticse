@@ -27,7 +27,7 @@ use tikv_util::{box_err, debug, info};
 use crate::{
     errors::*,
     store::{
-        Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIDVer,
+        Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
         StoreMsg, TERM_KEY,
     },
 };
@@ -263,7 +263,7 @@ impl PeerStorage {
     }
 
     pub(crate) fn tag(&self) -> PeerTag {
-        PeerTag::new(self.store_id, RegionIDVer::from_region(&self.region))
+        PeerTag::new(self.store_id, RegionIdVer::from_region(&self.region))
     }
 
     pub(crate) fn truncate_raft_log(
@@ -447,7 +447,7 @@ impl PeerStorage {
         // The meta's version is the latest region version, use it to persist raft
         // state.
         let meta = self.shard_meta.as_ref().unwrap();
-        let id_ver = RegionIDVer::new(meta.id, meta.ver);
+        let id_ver = RegionIdVer::new(meta.id, meta.ver);
         let tag = PeerTag::new(ctx.store_id(), id_ver);
         debug!("{} write raft state {:?}", tag, self.raft_state);
         let key = raft_state_key(meta.ver);
@@ -682,7 +682,7 @@ pub fn write_peer_state(
         .find(|p| p.id == peer_id)
         .map(|p| p.store_id)
         .unwrap_or(0);
-    let tag = PeerTag::new(store_id, RegionIDVer::from_region(region));
+    let tag = PeerTag::new(store_id, RegionIdVer::from_region(region));
     info!("{} write peer state", tag);
     let mut region_state = RegionLocalState::default();
     region_state.set_state(peer_state);

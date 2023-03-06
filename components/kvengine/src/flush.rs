@@ -13,27 +13,27 @@ use tikv_util::{
 };
 
 use crate::{
-    table::{memtable, memtable::CFTable, sstable, sstable::L0Builder},
+    table::{memtable, memtable::CfTable, sstable, sstable::L0Builder},
     *,
 };
 
 #[derive(Clone)]
 pub(crate) struct FlushTask {
-    pub(crate) id_ver: IDVer,
+    pub(crate) id_ver: IdVer,
     pub(crate) start: Vec<u8>,
     pub(crate) end: Vec<u8>,
-    pub(crate) normal: Option<memtable::CFTable>,
+    pub(crate) normal: Option<memtable::CfTable>,
     pub(crate) initial: Option<InitialFlush>,
 }
 
 impl FlushTask {
     fn new(
         shard: &Shard,
-        normal: Option<memtable::CFTable>,
+        normal: Option<memtable::CfTable>,
         initial: Option<InitialFlush>,
     ) -> Self {
         Self {
-            id_ver: IDVer::new(shard.id, shard.ver),
+            id_ver: IdVer::new(shard.id, shard.ver),
             start: shard.start.to_vec(),
             end: shard.end.to_vec(),
             normal,
@@ -41,7 +41,7 @@ impl FlushTask {
         }
     }
 
-    pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CFTable) -> Self {
+    pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Self {
         Self::new(shard, Some(mem_tbl), None)
     }
 
@@ -65,7 +65,7 @@ impl FlushTask {
 #[derive(Clone)]
 pub(crate) struct InitialFlush {
     pub(crate) parent_snap: pb::Snapshot,
-    pub(crate) mem_tbls: Vec<memtable::CFTable>,
+    pub(crate) mem_tbls: Vec<memtable::CfTable>,
     pub(crate) base_version: u64,
     pub(crate) data_sequence: u64,
 }
@@ -172,7 +172,7 @@ impl Engine {
         Err(errs.pop().unwrap())
     }
 
-    pub(crate) fn build_l0_table(&self, m: &CFTable, start: &[u8], end: &[u8]) -> L0Builder {
+    pub(crate) fn build_l0_table(&self, m: &CfTable, start: &[u8], end: &[u8]) -> L0Builder {
         let fid = self.id_allocator.alloc_id(1).pop().unwrap();
         let mut l0_builder = sstable::L0Builder::new(
             fid,
@@ -213,7 +213,7 @@ impl Engine {
         &self,
         mut l0_builder: L0Builder,
         tx: tikv_util::mpsc::Sender<Result<pb::L0Create>>,
-        id_ver: IDVer,
+        id_ver: IdVer,
     ) {
         let l0_data = l0_builder.finish();
         let (smallest, biggest) = l0_builder.smallest_biggest();
@@ -249,7 +249,7 @@ pub(crate) enum FlushMsg {
 
     /// Committed message is sent when a flush is committed to the raft group,
     /// so we can notify the next finished task.
-    Committed((IDVer, u64)),
+    Committed((IdVer, u64)),
 
     /// Clear message is sent when a shard changed its version or set to
     /// inactive. Then all the previous tasks will be discarded.
@@ -454,7 +454,7 @@ pub(crate) fn change_set_table_version(cs: &kvenginepb::ChangeSet) -> u64 {
 }
 
 pub(crate) struct FlushResult {
-    id_ver: IDVer,
+    id_ver: IdVer,
     table_version: u64,
     term: u64,
     res: Result<kvenginepb::ChangeSet>,

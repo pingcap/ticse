@@ -70,7 +70,7 @@ impl Engine {
                     new_l0s.push(l0.clone());
                 }
             }
-            let mut new_cfs = [ShardCF::new(0), ShardCF::new(1), ShardCF::new(2)];
+            let mut new_cfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
             for cf in 0..NUM_CFS {
                 let old_scf = old_data.get_cf(cf);
                 for lh in &old_scf.levels {
@@ -136,7 +136,7 @@ impl Engine {
         self.switch_mem_table(shard, version);
         self.flush_tx.send(FlushMsg::Clear(shard.id)).unwrap();
         self.compact_tx
-            .send(CompactMsg::Clear(IDVer::new(shard.id, shard.ver)))
+            .send(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)))
             .unwrap();
     }
 
@@ -224,9 +224,9 @@ impl Engine {
         }
         l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
         let mut new_cf_builders = [
-            ShardCFBuilder::new(0),
-            ShardCFBuilder::new(1),
-            ShardCFBuilder::new(2),
+            ShardCfBuilder::new(0),
+            ShardCfBuilder::new(1),
+            ShardCfBuilder::new(2),
         ];
         for cf in 0..NUM_CFS {
             let old_scf = old_data.get_cf(cf);

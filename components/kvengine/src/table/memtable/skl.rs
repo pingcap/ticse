@@ -184,8 +184,8 @@ impl SkipList {
         }
     }
 
-    pub fn new_iterator(&self, reversed: bool) -> SKIterator {
-        SKIterator {
+    pub fn new_iterator(&self, reversed: bool) -> SkIterator {
+        SkIterator {
             list: self.clone(),
             n: ArenaAddr::null(),
             uk: BytesMut::new(),
@@ -735,7 +735,7 @@ impl Default for Hint {
     }
 }
 
-pub struct SKIterator {
+pub struct SkIterator {
     list: SkipList,
     n: ArenaAddr,
 
@@ -746,10 +746,10 @@ pub struct SKIterator {
     reversed: bool,
 }
 
-unsafe impl Send for SKIterator {}
+unsafe impl Send for SkIterator {}
 
 #[allow(dead_code)]
-impl SKIterator {
+impl SkIterator {
     fn load_node(&mut self) {
         if self.n.is_null() {
             return;
@@ -818,7 +818,7 @@ impl SKIterator {
     }
 }
 
-impl Iterator for SKIterator {
+impl Iterator for SkIterator {
     fn next(&mut self) {
         if self.reversed {
             self.next_backward()

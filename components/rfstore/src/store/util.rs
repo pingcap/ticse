@@ -194,11 +194,11 @@ pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: PeerTag
 #[derive(Clone, Copy, Debug)]
 pub struct PeerTag {
     pub store_id: u64,
-    pub id_ver: RegionIDVer,
+    pub id_ver: RegionIdVer,
 }
 
 impl PeerTag {
-    pub fn new(store_id: u64, id_ver: RegionIDVer) -> Self {
+    pub fn new(store_id: u64, id_ver: RegionIdVer) -> Self {
         Self { store_id, id_ver }
     }
 }
@@ -225,12 +225,12 @@ impl slog::Value for PeerTag {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-pub struct RegionIDVer {
+pub struct RegionIdVer {
     id: u64,
     ver: u64,
 }
 
-impl RegionIDVer {
+impl RegionIdVer {
     pub fn new(id: u64, ver: u64) -> Self {
         Self { id, ver }
     }

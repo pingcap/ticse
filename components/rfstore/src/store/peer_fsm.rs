@@ -11,7 +11,7 @@ use std::{
 use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
-use kvengine::{IDVer, Shard, TruncateTs, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY};
+use kvengine::{IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY};
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
@@ -779,12 +779,12 @@ impl<'a> PeerMsgHandler<'a> {
             if source_over_bound || target_over_bound {
                 let parameter = TrimOverBoundParameter {
                     source_shard: if source_over_bound {
-                        Some(IDVer::new(id, version))
+                        Some(IdVer::new(id, version))
                     } else {
                         None
                     },
                     target_shard: if target_over_bound {
-                        Some(IDVer::new(target_id, target_version))
+                        Some(IdVer::new(target_id, target_version))
                     } else {
                         None
                     },

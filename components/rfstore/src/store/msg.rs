@@ -17,7 +17,7 @@ use tikv_util::time::Instant;
 
 use super::{Peer, RaftApplyState};
 use crate::store::{
-    ApplyMetrics, ExecResult, Proposal, RegionIDVer, RegionSnapshot, TrimOverBoundParameter,
+    ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
 };
 
 #[derive(Debug)]
@@ -100,7 +100,7 @@ pub enum StoreMsg {
     GetRegionsInRange {
         start: Vec<u8>,
         end: Vec<u8>,
-        callback: Box<dyn FnOnce(Vec<RegionIDVer>) + Send>,
+        callback: Box<dyn FnOnce(Vec<RegionIdVer>) + Send>,
     },
     SyncRegion {
         keyspace_id: Option<u32>,
@@ -129,7 +129,7 @@ pub struct PersistReady {
 }
 
 /// IOTask contains I/O tasks which need to be persisted to raft db.
-pub(crate) struct IOTask {
+pub(crate) struct IoTask {
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
 }

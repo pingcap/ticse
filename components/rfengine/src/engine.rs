@@ -1091,7 +1091,7 @@ mod tests {
                 states.insert(state_key.to_vec(), state_val.to_vec());
             }
         }
-        assert!(engine.write(wb).is_ok());
+        engine.write(wb).unwrap();
 
         assert_eq!(engine.get_term(1, 1), Some(1));
         assert_eq!(engine.get_term(1, 11), None);
@@ -1279,7 +1279,7 @@ mod tests {
         };
         for ep in compacted_epoch + 1..=current_epoch {
             let filename = wal_file_name(dir_path, ep);
-            let mut it = WALIterator::new(dir_path.to_owned(), ep);
+            let mut it = WalIterator::new(dir_path.to_owned(), ep);
             let fd = fs::File::open(filename.clone()).unwrap();
             let mut buf_reader = BufReader::new(fd);
             let wal_header = it.check_wal_header(&mut buf_reader).unwrap();
@@ -1287,7 +1287,7 @@ mod tests {
             loop {
                 match it.read_batch(&mut buf_reader, &wal_header) {
                     Err(err) => {
-                        if let Error::EOF = err {
+                        if let Error::Eof = err {
                             break;
                         }
                         panic!("{:?}", err);

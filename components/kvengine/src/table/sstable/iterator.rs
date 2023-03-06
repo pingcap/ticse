@@ -5,7 +5,7 @@ use std::{mem, sync::Arc};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 
-use super::{builder::META_HAS_OLD, SSTable};
+use super::{builder::META_HAS_OLD, SsTable};
 use crate::table::{
     search,
     sstable::{Index, BLOCK_FORMAT_V1},
@@ -130,7 +130,7 @@ impl BlockIterator {
     fn set_idx(&mut self, i: i32) {
         self.idx = i;
         if i >= self.num_entries() as i32 || i < 0 {
-            self.err = Some(table::Error::EOF);
+            self.err = Some(table::Error::Eof);
             return;
         }
         self.err = None;
@@ -175,7 +175,7 @@ enum IterState {
 }
 
 pub struct TableIterator {
-    t: SSTable,
+    t: SsTable,
     idx: Arc<Index>,
     old_idx: Option<Arc<Index>>,
     b_pos: i32,
@@ -191,7 +191,7 @@ pub struct TableIterator {
 }
 
 impl TableIterator {
-    pub fn new(t: SSTable, reversed: bool, fill_cache: bool) -> Self {
+    pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
         let idx = t.load_index();
         Self {
             t,
@@ -258,7 +258,7 @@ impl TableIterator {
         self.reset();
         let num_blocks = self.idx.num_blocks();
         if num_blocks == 0 {
-            self.err = Some(table::Error::EOF);
+            self.err = Some(table::Error::Eof);
             return;
         }
         if !self.set_block(0) {
@@ -272,7 +272,7 @@ impl TableIterator {
         self.reset();
         let num_blocks = self.idx.num_blocks();
         if num_blocks == 0 {
-            self.err = Some(table::Error::EOF);
+            self.err = Some(table::Error::Eof);
             return;
         }
         if !self.set_block(num_blocks as i32 - 1) {
@@ -349,7 +349,7 @@ impl TableIterator {
         self.err = None;
         self.iter_state = IterState::NewVersion;
         if self.b_pos >= self.idx.num_blocks() as i32 {
-            self.err = Some(table::Error::EOF);
+            self.err = Some(table::Error::Eof);
             return;
         }
         if self.bi.b.is_empty() {
@@ -373,7 +373,7 @@ impl TableIterator {
         self.err = None;
         self.iter_state = IterState::NewVersion;
         if self.b_pos < 0 {
-            self.err = Some(table::Error::EOF);
+            self.err = Some(table::Error::Eof);
             return;
         }
         if self.bi.b.is_empty() {

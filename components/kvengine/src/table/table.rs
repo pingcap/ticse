@@ -234,7 +234,7 @@ pub enum Error {
     #[error("IO error: {0}")]
     Io(String),
     #[error("EOF")]
-    EOF,
+    Eof,
     #[error("{0}")]
     Other(String),
 }

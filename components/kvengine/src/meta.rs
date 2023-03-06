@@ -71,7 +71,7 @@ impl ShardMeta {
     }
 
     pub fn tag(&self) -> ShardTag {
-        ShardTag::new(self.engine_id, IDVer::new(self.id, self.ver))
+        ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
     }
 
     pub fn new_split(

@@ -43,6 +43,7 @@ use tikv_util::{
     debug, error, info,
     mpsc::Receiver,
     store::{find_peer, is_learner},
+    sys::thread::StdThreadBuildWrapper,
     warn,
     worker::{LazyWorker, Scheduler},
     RingQueue,
@@ -69,7 +70,7 @@ pub struct RaftBatchSystem {
 
     // Change to none after spawn.
     peer_receiver: Option<Receiver<(u64, PeerMsg)>>,
-    store_fsm: Option<StoreFSM>,
+    store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
 }
 
@@ -83,7 +84,7 @@ impl RaftBatchSystem {
             router,
             workers: None,
             peer_receiver: Some(peer_receiver),
-            store_fsm: Some(StoreFSM::new(store_receiver, conf)),
+            store_fsm: Some(StoreFsm::new(store_receiver, conf)),
             join_handles: vec![],
         }
     }
@@ -171,7 +172,7 @@ impl RaftBatchSystem {
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
 
-        let (mut io_worker, io_sender) = IOWorker::new(
+        let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
             self.router.clone(),
             ctx.trans.clone(),
@@ -179,7 +180,7 @@ impl RaftBatchSystem {
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
             .name("raft_io".to_string())
-            .spawn(move || {
+            .spawn_wrapper(move || {
                 tikv_util::thread_group::set_properties(props);
                 io_worker.run();
             })
@@ -196,7 +197,7 @@ impl RaftBatchSystem {
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
             .name("raftstore_0".to_string())
-            .spawn(move || {
+            .spawn_wrapper(move || {
                 tikv_util::thread_group::set_properties(props);
                 rw.run();
             })
@@ -209,7 +210,7 @@ impl RaftBatchSystem {
                 ApplyWorker::new(ctx.engines.kv.clone(), ctx.router.clone(), apply_receiver);
             let handle = std::thread::Builder::new()
                 .name(format!("apply_{}", i))
-                .spawn(move || {
+                .spawn_wrapper(move || {
                     tikv_util::thread_group::set_properties(props);
                     aw.run();
                 })
@@ -561,7 +562,7 @@ impl RaftContext {
         let msg_type = msg.get_message().get_msg_type();
         let tag = PeerTag::new(
             self.store_id(),
-            RegionIDVer::new(region_id, cur_epoch.get_version()),
+            RegionIdVer::new(region_id, cur_epoch.get_version()),
         );
 
         info!(
@@ -596,7 +597,7 @@ impl RaftContext {
     }
 }
 
-pub(crate) struct StoreFSM {
+pub(crate) struct StoreFsm {
     pub(crate) id: u64,
     pub(crate) start_time: Option<Timespec>,
     pub(crate) receiver: Receiver<StoreMsg>,
@@ -607,7 +608,7 @@ pub(crate) struct StoreFSM {
     pub(crate) stopped: bool,
 }
 
-impl StoreFSM {
+impl StoreFsm {
     pub fn new(receiver: Receiver<StoreMsg>, cfg: &Config) -> Self {
         Self {
             id: 0,
@@ -635,12 +636,12 @@ enum CheckMsgStatus {
 }
 
 pub(crate) struct StoreMsgHandler<'a> {
-    store: &'a mut StoreFSM,
+    store: &'a mut StoreFsm,
     pub(crate) ctx: &'a mut StoreContext,
 }
 
 impl<'a> StoreMsgHandler<'a> {
-    pub(crate) fn new(store: &'a mut StoreFSM, ctx: &'a mut StoreContext) -> StoreMsgHandler<'a> {
+    pub(crate) fn new(store: &'a mut StoreFsm, ctx: &'a mut StoreContext) -> StoreMsgHandler<'a> {
         Self { store, ctx }
     }
 
@@ -739,7 +740,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_update_safe_ts(&mut self) {
-        if let Err(e) = self.ctx.global.pd_scheduler.schedule(PdTask::UpdateSafeTS) {
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule(PdTask::UpdateSafeTs) {
             error!("update safe ts failed";
                 "store_id" => self.store.id,
                 "err" => ?e
@@ -809,7 +810,7 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let tag = PeerTag::new(
             self.store.id,
-            RegionIDVer::new(
+            RegionIdVer::new(
                 region_id,
                 local_state.get_region().get_region_epoch().get_version(),
             ),
@@ -950,7 +951,7 @@ impl<'a> StoreMsgHandler<'a> {
         let region_epoch = msg.get_region_epoch();
         let tag = PeerTag::new(
             self.store.id,
-            RegionIDVer::new(region_id, region_epoch.version),
+            RegionIdVer::new(region_id, region_epoch.version),
         );
         info!("{} store handle raft message {}", tag, MsgDebug(&msg));
 
@@ -1048,7 +1049,7 @@ impl<'a> StoreMsgHandler<'a> {
     ) -> bool {
         let tag = PeerTag::new(
             self.store.id,
-            RegionIDVer::new(region_id, region_epoch.version),
+            RegionIdVer::new(region_id, region_epoch.version),
         );
         if !is_initial_msg(msg.get_message()) {
             info!(
@@ -1522,7 +1523,7 @@ impl<'a> StoreMsgHandler<'a> {
         &mut self,
         start: Vec<u8>,
         end: Vec<u8>,
-        callback: Box<dyn FnOnce(Vec<RegionIDVer>) + Send>,
+        callback: Box<dyn FnOnce(Vec<RegionIdVer>) + Send>,
     ) {
         let regions = self
             .ctx
@@ -1530,7 +1531,7 @@ impl<'a> StoreMsgHandler<'a> {
             .region_map
             .get_regions_in_range(start, end)
             .into_iter()
-            .map(|r| RegionIDVer::from_region(r))
+            .map(|r| RegionIdVer::from_region(r))
             .collect();
         callback(regions)
     }
@@ -1553,7 +1554,7 @@ impl<'a> StoreMsgHandler<'a> {
     fn on_apply_result(&mut self, region_id: u64, peer_id: u64) -> Option<u64> {
         let peer = self.try_get_peer(region_id);
         if peer.is_none() {
-            let peer_tag = PeerTag::new(self.store.id, RegionIDVer::new(region_id, 0));
+            let peer_tag = PeerTag::new(self.store.id, RegionIdVer::new(region_id, 0));
             warn!("{} apply result peer doesn't exist", peer_tag);
             return None;
         }

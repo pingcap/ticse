@@ -19,7 +19,7 @@ use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
 use itertools::Itertools;
-use kvengine::{dfs::S3FS, IDVer, ShardMeta, ShardStats, ShardTag};
+use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardStats, ShardTag};
 use kvenginepb as pb;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -229,7 +229,7 @@ impl PartialEq for BackupShard {
 
 impl BackupShard {
     pub fn tag(&self) -> ShardTag {
-        ShardTag::new(self.store_id, IDVer::new(self.region_id, self.ver()))
+        ShardTag::new(self.store_id, IdVer::new(self.region_id, self.ver()))
     }
 
     pub fn ver(&self) -> u64 {
@@ -258,7 +258,7 @@ struct AlignedRegion {
 struct BackupCluster {
     path: PathBuf,
     pd_client: Arc<dyn PdClient>,
-    dfs: Arc<S3FS>,
+    dfs: Arc<S3Fs>,
     keyspace_id: u32,
     keyspace_prefix: Vec<u8>,
 
@@ -292,7 +292,7 @@ impl BackupCluster {
         cluster_meta: &ClusterBackupMeta,
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
-        dfs: Arc<S3FS>,
+        dfs: Arc<S3Fs>,
         keyspace_id: u32,
     ) -> RestoreResult<BackupCluster> {
         let (keyspace_prefix, _) = ApiV2::get_txn_keyspace_range(keyspace_id);
@@ -897,7 +897,7 @@ impl MetaApplier {
             match msg {
                 StoreMsg::GenerateEngineChangeSet(mut cs) => {
                     let tag =
-                        ShardTag::new(self.engine.get_engine_id(), IDVer::from_change_set(&cs));
+                        ShardTag::new(self.engine.get_engine_id(), IdVer::from_change_set(&cs));
                     let engine_shard = self.engine.get_shard(cs.shard_id).unwrap();
                     let seq = cmp::max(
                         engine_shard.get_write_sequence(),
@@ -1086,7 +1086,7 @@ async fn request_restore_snapshot(
         }
 
         let store = pd_client.get_store_async(leader.get_store_id()).await?;
-        let tag = ShardTag::new(store.get_id(), IDVer::new(cs.shard_id, cs.shard_ver));
+        let tag = ShardTag::new(store.get_id(), IdVer::new(cs.shard_id, cs.shard_ver));
 
         let uri =
             Uri::from_str(&format!("http://{}/restore-shard", &store.status_address)).unwrap();
@@ -1159,7 +1159,7 @@ mod tests {
                 vec![(1, 100, "00", "01")], // store1
                 vec![(1, 100, "00", "01")], // store2
                 Some(vec![(1, 100, "00", "01")]), /* expected Option<Vec<(shard_id, ver, start,
-                                                   * end)>> */
+                                             * end)>> */
             ),
             (
                 vec![(1, 100, "00", "01"), (2, 200, "01", "02")],

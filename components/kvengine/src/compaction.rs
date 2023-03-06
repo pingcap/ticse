@@ -20,7 +20,7 @@ use crate::{
     dfs,
     table::{
         search,
-        sstable::{self, InMemFile, L0Builder, SSTable},
+        sstable::{self, InMemFile, L0Builder, SsTable},
     },
     Error::{FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor, RemoteCompaction},
     Iterator, EXTRA_CF, LOCK_CF, WRITE_CF, *,
@@ -65,7 +65,7 @@ impl RemoteCompactors {
 
 #[derive(Clone)]
 pub struct CompactionClient {
-    dfs: Arc<dyn dfs::DFS>,
+    dfs: Arc<dyn dfs::Dfs>,
     remote_compactors: Arc<Mutex<RemoteCompactors>>,
     client: Option<hyper::Client<hyper::client::HttpConnector>>,
     compression_lvl: i32,
@@ -74,7 +74,7 @@ pub struct CompactionClient {
 
 impl CompactionClient {
     pub(crate) fn new(
-        dfs: Arc<dyn dfs::DFS>,
+        dfs: Arc<dyn dfs::Dfs>,
         remote_url: String,
         compression_lvl: i32,
         allow_fallback_local: bool,
@@ -313,8 +313,8 @@ pub struct CompactDef {
     pub(crate) cf: usize,
     pub(crate) level: usize,
 
-    pub(crate) top: Vec<sstable::SSTable>,
-    pub(crate) bot: Vec<sstable::SSTable>,
+    pub(crate) top: Vec<sstable::SsTable>,
+    pub(crate) bot: Vec<sstable::SsTable>,
 
     pub(crate) has_overlap: bool,
 
@@ -451,7 +451,7 @@ impl CompactDef {
         true
     }
 
-    fn sume_tbl_size(tbls: &[sstable::SSTable]) -> u64 {
+    fn sume_tbl_size(tbls: &[sstable::SsTable]) -> u64 {
         tbls.iter().map(|tbl| tbl.size()).sum()
     }
 
@@ -509,7 +509,7 @@ impl Engine {
         Some((self.build_compact_ln_request(shard, &cd), Some(cd)))
     }
 
-    pub(crate) fn compact(&self, id_ver: IDVer) -> Option<Result<pb::ChangeSet>> {
+    pub(crate) fn compact(&self, id_ver: IdVer) -> Option<Result<pb::ChangeSet>> {
         let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
         let tag = shard.tag();
         if !shard.ready_to_compact() {
@@ -998,7 +998,7 @@ pub(crate) struct KeyRange {
     pub right: Bytes,
 }
 
-pub(crate) fn get_key_range(tables: &[SSTable]) -> KeyRange {
+pub(crate) fn get_key_range(tables: &[SsTable]) -> KeyRange {
     let mut smallest = tables[0].smallest();
     let mut biggest = tables[0].biggest();
     for i in 1..tables.len() {
@@ -1016,7 +1016,7 @@ pub(crate) fn get_key_range(tables: &[SSTable]) -> KeyRange {
     }
 }
 
-pub(crate) fn get_tables_in_range(tables: &[SSTable], start: &[u8], end: &[u8]) -> (usize, usize) {
+pub(crate) fn get_tables_in_range(tables: &[SsTable], start: &[u8], end: &[u8]) -> (usize, usize) {
     let left = search(tables.len(), |i| start <= tables[i].biggest());
     let right = search(tables.len(), |i| end < tables[i].smallest());
     (left, right)
@@ -1024,7 +1024,7 @@ pub(crate) fn get_tables_in_range(tables: &[SSTable], start: &[u8], end: &[u8]) 
 
 pub(crate) fn compact_l0(
     req: &CompactionRequest,
-    fs: Arc<dyn dfs::DFS>,
+    fs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
 ) -> Result<Vec<pb::TableCreate>> {
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
@@ -1095,7 +1095,7 @@ pub(crate) fn compact_l0(
 
 pub(crate) fn load_table_files(
     tbl_ids: &[u64],
-    fs: Arc<dyn dfs::DFS>,
+    fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
 ) -> Result<Vec<InMemFile>> {
     let mut files = vec![];
@@ -1109,7 +1109,7 @@ pub(crate) fn load_table_files(
                 .read_file(aid, opts)
                 .await
                 .map(|data| (aid, data))
-                .map_err(|e| Error::DFSError(e));
+                .map_err(|e| Error::DfsError(e));
             atx.send(res).unwrap();
         });
     }
@@ -1136,17 +1136,17 @@ fn in_mem_files_to_l0_tables(files: Vec<InMemFile>) -> Vec<sstable::L0Table> {
         .collect()
 }
 
-fn in_mem_files_to_tables(files: Vec<InMemFile>) -> Vec<sstable::SSTable> {
+fn in_mem_files_to_tables(files: Vec<InMemFile>) -> Vec<sstable::SsTable> {
     files
         .into_iter()
-        .map(|f| sstable::SSTable::new(Arc::new(f), None, false).unwrap())
+        .map(|f| sstable::SsTable::new(Arc::new(f), None, false).unwrap())
         .collect()
 }
 
 fn build_compact_l0_iterator(
     cf: usize,
     top_tbls: Vec<sstable::L0Table>,
-    bot_tbls: Vec<sstable::SSTable>,
+    bot_tbls: Vec<sstable::SsTable>,
     start: &[u8],
 ) -> Box<dyn table::Iterator> {
     let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
@@ -1267,7 +1267,7 @@ impl CompactL0Helper {
 
 pub(crate) fn compact_tables(
     req: &CompactionRequest,
-    fs: Arc<dyn dfs::DFS>,
+    fs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
 ) -> Result<Vec<pb::TableCreate>> {
     let tag = ShardTag::from_comp_req(req);
@@ -1444,7 +1444,7 @@ fn filter(safe_ts: u64, cf: usize, val: table::Value) -> Decision {
 }
 
 pub async fn handle_remote_compaction(
-    dfs: Arc<dyn dfs::DFS>,
+    dfs: Arc<dyn dfs::Dfs>,
     req: hyper::Request<hyper::Body>,
     compression_lvl: i32,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
@@ -1494,7 +1494,7 @@ pub async fn handle_remote_compaction(
 }
 
 fn local_compact(
-    dfs: Arc<dyn dfs::DFS>,
+    dfs: Arc<dyn dfs::Dfs>,
     req: &CompactionRequest,
     compression_lvl: i32,
 ) -> Result<pb::ChangeSet> {
@@ -1557,7 +1557,7 @@ fn local_compact(
 /// Compact files in place to remove data covered by delete prefixes.
 fn compact_destroy_range(
     req: &CompactionRequest,
-    dfs: Arc<dyn dfs::DFS>,
+    dfs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
 ) -> Result<pb::TableChange> {
     assert!(
@@ -1607,7 +1607,7 @@ fn compact_destroy_range(
             let (smallest, biggest) = builder.smallest_biggest();
             (data, smallest.to_vec(), biggest.to_vec())
         } else {
-            let t = sstable::SSTable::new(Arc::new(file), None, false).unwrap();
+            let t = sstable::SsTable::new(Arc::new(file), None, false).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 req.block_size,
@@ -1666,7 +1666,7 @@ fn compact_destroy_range(
 
 fn compact_truncate_ts(
     req: &CompactionRequest,
-    dfs: Arc<dyn dfs::DFS>,
+    dfs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
 ) -> Result<pb::TableChange> {
     let truncate_ts = req.truncate_ts.unwrap();
@@ -1723,7 +1723,7 @@ fn compact_truncate_ts(
             let (smallest, biggest) = builder.smallest_biggest();
             (data, smallest.to_vec(), biggest.to_vec())
         } else {
-            let t = sstable::SSTable::new(Arc::new(file), None, false).unwrap();
+            let t = sstable::SsTable::new(Arc::new(file), None, false).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 req.block_size,
@@ -1784,7 +1784,7 @@ fn compact_truncate_ts(
 /// Compact files in place to remove data out of shard bound.
 fn compact_trim_over_bound(
     req: &CompactionRequest,
-    dfs: Arc<dyn dfs::DFS>,
+    dfs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
 ) -> Result<pb::TableChange> {
     assert!(req.trim_over_bound && !req.in_place_compact_files.is_empty());
@@ -1839,7 +1839,7 @@ fn compact_trim_over_bound(
             let (smallest, biggest) = builder.smallest_biggest();
             (data, smallest.to_vec(), biggest.to_vec())
         } else {
-            let t = sstable::SSTable::new(Arc::new(file), None, false).unwrap();
+            let t = sstable::SsTable::new(Arc::new(file), None, false).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 req.block_size,
@@ -1896,24 +1896,24 @@ fn compact_trim_over_bound(
 
 pub(crate) enum CompactMsg {
     /// The shard is ready to be compacted / destroyed range / truncated ts.
-    Compact(IDVer),
+    Compact(IdVer),
 
     /// Compaction finished.
     Finish {
         task_id: u64,
-        id_ver: IDVer,
+        id_ver: IdVer,
         // This variant is too large(256 bytes). Box it to reduce size.
         result: Box<Option<Result<pb::ChangeSet>>>,
     },
 
     /// The compaction change set is applied to the engine, so the shard is
     /// ready for next compaction.
-    Applied(IDVer),
+    Applied(IdVer),
 
     /// Clear message is sent when a shard changed its version or set to
     /// inactive. Then all the previous tasks will be discarded.
     /// This simplifies the logic, avoid race condition.
-    Clear(IDVer),
+    Clear(IdVer),
 }
 
 pub(crate) struct CompactRunner {
@@ -1927,13 +1927,13 @@ pub(crate) struct CompactRunner {
     /// detect and discard obsolete tasks.
     task_id: u64,
     /// `running` contains shards' running compaction `task_id`s.
-    running: HashMap<IDVer, u64 /* task_id */>,
+    running: HashMap<IdVer, u64 /* task_id */>,
     /// `notified` contains shards that have finished a compaction job and been
     /// notified to apply it.
-    notified: HashSet<IDVer>,
+    notified: HashSet<IdVer>,
     /// `pending` contains shards that want to do compaction but the job queue
     /// is full now.
-    pending: HashSet<IDVer>,
+    pending: HashSet<IdVer>,
 }
 
 impl CompactRunner {
@@ -1966,7 +1966,7 @@ impl CompactRunner {
         }
     }
 
-    fn compact(&mut self, id_ver: IDVer) {
+    fn compact(&mut self, id_ver: IdVer) {
         // The shard is compacting, and following compaction will be trigger after
         // apply.
         if self.is_compacting(id_ver) {
@@ -1995,7 +1995,7 @@ impl CompactRunner {
 
     fn compaction_finished(
         &mut self,
-        id_ver: IDVer,
+        id_ver: IdVer,
         task_id: u64,
         result: Option<Result<pb::ChangeSet>>,
     ) {
@@ -2038,7 +2038,7 @@ impl CompactRunner {
         }
     }
 
-    fn compaction_applied(&mut self, id_ver: IDVer) {
+    fn compaction_applied(&mut self, id_ver: IdVer) {
         // It's possible the shard is not being pending applied, because it may apply a
         // compaction from the former leader, so we use both `running` and
         // `notified` to detect whether it's compacting. It can avoid spawning
@@ -2050,7 +2050,7 @@ impl CompactRunner {
         self.notified.remove(&id_ver);
     }
 
-    fn clear(&mut self, id_ver: IDVer) {
+    fn clear(&mut self, id_ver: IdVer) {
         self.running.remove(&id_ver);
         self.notified.remove(&id_ver);
         self.pending.remove(&id_ver);
@@ -2067,7 +2067,7 @@ impl CompactRunner {
         }
     }
 
-    fn pick_highest_pri_pending_shard(&mut self) -> Option<IDVer> {
+    fn pick_highest_pri_pending_shard(&mut self) -> Option<IdVer> {
         let engine = self.engine.clone();
         self.pending
             .retain(|id_ver| engine.get_shard_with_ver(id_ver.id, id_ver.ver).is_ok());
@@ -2102,7 +2102,7 @@ impl CompactRunner {
         self.running.len() >= self.engine.opts.num_compactors
     }
 
-    fn is_compacting(&self, id_ver: IDVer) -> bool {
+    fn is_compacting(&self, id_ver: IdVer) -> bool {
         self.running.contains_key(&id_ver) || self.notified.contains(&id_ver)
     }
 }

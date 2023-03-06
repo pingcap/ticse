@@ -59,6 +59,7 @@ use tikv_util::{
     future::paired_future_callback,
     logger::set_log_level,
     metrics::{dump, dump_to},
+    sys::thread::ThreadBuildWrapper,
     timer::GLOBAL_TIMER_HANDLE,
 };
 use tokio::{
@@ -112,8 +113,8 @@ impl StatusServer {
             .enable_all()
             .worker_threads(status_thread_pool_size)
             .thread_name("status-server")
-            .on_thread_start(|| debug!("Status server started"))
-            .on_thread_stop(|| debug!("stopping status server"))
+            .after_start_wrapper(|| debug!("Status server started"))
+            .before_stop_wrapper(|| debug!("stopping status server"))
             .build()?;
 
         let (tx, rx) = oneshot::channel::<()>();
@@ -556,7 +557,7 @@ impl StatusServer {
                 "cluster id mismatch",
             ));
         }
-        let s3fs = kvengine::dfs::S3FS::new(
+        let s3fs = kvengine::dfs::S3Fs::new(
             dfs_conf.prefix,
             dfs_conf.s3_endpoint,
             dfs_conf.s3_key_id,

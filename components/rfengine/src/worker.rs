@@ -92,7 +92,7 @@ impl Worker {
     fn compact(&mut self, epoch_id: u32) -> Result<()> {
         let timer = Instant::now_coarse();
         let mut batch = WriteBatch::default();
-        let mut it = WALIterator::new(self.dir.clone(), epoch_id);
+        let mut it = WalIterator::new(self.dir.clone(), epoch_id);
         it.iterate(|region_batch| {
             batch.merge_peer(region_batch);
         })?;

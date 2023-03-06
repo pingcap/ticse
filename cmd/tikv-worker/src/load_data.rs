@@ -336,7 +336,7 @@ impl LoadTaskScheduler {
 #[derive(Clone)]
 pub(crate) struct LoadDataContext {
     dir: PathBuf,
-    dfs: Arc<dyn dfs::DFS>,
+    dfs: Arc<dyn dfs::Dfs>,
     pd: Arc<dyn PdClient>,
     runtime: Arc<tokio::runtime::Runtime>,
     max_in_mem_size: usize,
@@ -872,11 +872,11 @@ enum Error {
     #[error("canceled")]
     Canceled,
     #[error("pd error {0}")]
-    PDError(pd_client::Error),
+    PdError(pd_client::Error),
     #[error("ingest files {0}")]
     IngestFiles(String),
     #[error("dfs error {0}")]
-    DFSError(dfs::Error),
+    DfsError(dfs::Error),
     #[error("hyper error {0}")]
     HyperError(hyper::Error),
     #[error("http error {0}")]
@@ -893,13 +893,13 @@ enum Error {
 
 impl From<dfs::Error> for Error {
     fn from(e: dfs::Error) -> Self {
-        Error::DFSError(e)
+        Error::DfsError(e)
     }
 }
 
 impl From<pd_client::Error> for Error {
     fn from(e: pd_client::Error) -> Self {
-        Error::PDError(e)
+        Error::PdError(e)
     }
 }
 
@@ -1057,7 +1057,7 @@ impl LoadDataManager {
     pub(crate) fn new(
         pd: Arc<dyn PdClient>,
         dir: PathBuf,
-        dfs: Arc<dyn dfs::DFS>,
+        dfs: Arc<dyn dfs::Dfs>,
         runtime: Arc<tokio::runtime::Runtime>,
         max_in_mem_size: usize,
     ) -> Self {

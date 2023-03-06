@@ -1352,9 +1352,9 @@ pub mod tests {
             temp,
             Endpoint::new(
                 1,
-                rocks.clone(),
+                rocks,
                 MockRegionInfoProvider::new(need_encode_key),
-                rocks.get_rocksdb(),
+                db,
                 BackupConfig {
                     num_threads: 4,
                     batch_size: 8,

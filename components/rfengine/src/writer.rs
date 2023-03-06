@@ -227,14 +227,14 @@ pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
                 Err(err) => {
                     // Haven't written the header.
                     if buf.iter().all(|v| *v == 0) {
-                        return Err(Error::EOF);
+                        return Err(Error::Eof);
                     }
                     // Header is corrupt, but the first batch header is empty which means there
                     // is no data in this WAL. Treat it like EOF and WAL writer will rewrite the
                     // header.
                     file.read_exact(&mut buf[..BATCH_HEADER_SIZE])?;
                     if buf.iter().take(BATCH_HEADER_SIZE).all(|v| *v == 0) {
-                        return Err(Error::EOF);
+                        return Err(Error::Eof);
                     }
                     // Header corruption.
                     Err(err)
@@ -242,7 +242,7 @@ pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
             };
         }
     }
-    Err(Error::EOF)
+    Err(Error::Eof)
 }
 
 pub(crate) struct WalWriter {
@@ -307,7 +307,7 @@ impl WalWriter {
                 Ok(wal_header) => {
                     self.current_version = wal_header.version;
                 }
-                Err(Error::EOF) => {
+                Err(Error::Eof) => {
                     self.file_off = 0;
                     self.current_version = self.version;
                     self.write_header()?;

@@ -53,12 +53,12 @@ impl Default for Options {
 }
 
 #[derive(Default, Clone, Copy)]
-pub struct CFConfig {
+pub struct CfConfig {
     pub managed: bool,
     pub max_levels: usize,
 }
 
-impl CFConfig {
+impl CfConfig {
     pub fn new(managed: bool, max_levels: usize) -> Self {
         Self {
             managed,
@@ -67,7 +67,7 @@ impl CFConfig {
     }
 }
 
-pub trait IDAllocator: Sync + Send {
+pub trait IdAllocator: Sync + Send {
     // alloc_id returns the last id, and last_id - count is valid.
     fn alloc_id(&self, count: usize) -> Vec<u64>;
 }
