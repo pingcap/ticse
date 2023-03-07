@@ -95,8 +95,9 @@ COPY --from=builder /tikv/target/release/tikv-ctl /tikv-ctl
 COPY --from=builder /tikv/target/release/cse-ctl /cse-ctl
 COPY --from=builder /tikv/target/release/tikv-worker /tikv-worker
 
+# FIXME: Figure out why libstdc++ is not staticly linked.
 RUN apk add --no-cache \
-    curl
+    curl libstdc++
 
 EXPOSE 20160 20180
 
