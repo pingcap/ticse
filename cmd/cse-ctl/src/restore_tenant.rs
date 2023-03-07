@@ -34,9 +34,10 @@ use tokio::runtime::Runtime;
 
 use crate::{
     common::{
-        create_pd_client, load_peer_raft_state, load_rf_engine_meta, now, send_request_to_store,
-        RawRegion,
+        create_pd_client, load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files,
+        send_request_to_store, RawRegion,
     },
+    error::{Error, Result},
     pd_control::PdControl,
     restore::{get_cluster_backup_meta, RestoreConfig, RestoreKeyspaceArgs},
     step, step_error,
@@ -46,8 +47,6 @@ const WORKING_PATH_PREFIX: &str = "tenant-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
 
 const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 10;
-
-type RestoreResult<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
 pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
     match execute_restore_keyspace_impl(&args) {
@@ -60,7 +59,7 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
     }
 }
 
-fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> RestoreResult<()> {
+fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> Result<()> {
     let config: RestoreConfig = get_restore_keyspace_config_from_args(args);
     let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
     let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
@@ -94,7 +93,7 @@ pub fn restore_keyspace(
     config: &RestoreConfig,
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
-) -> RestoreResult<()> {
+) -> Result<()> {
     let working_dir = match working_path {
         Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
         None => TempDir::new(WORKING_PATH_PREFIX),
@@ -118,7 +117,7 @@ pub fn restore_keyspace(
         &cluster_backup,
         working_path,
         pd_client.clone(),
-        dfs,
+        dfs.clone(),
         keyspace_id,
     )?;
     step!("Restore {} shards from backup", cluster.shards_count());
@@ -127,6 +126,13 @@ pub fn restore_keyspace(
     // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
     let flush_cnt = cluster.flush_shards()?;
     step!("Flush {} shards", flush_cnt);
+
+    let truncate_ts_cnt = cluster.truncate_backup_ts()?;
+    step!(
+        "Truncate {} shards to ts {}",
+        truncate_ts_cnt,
+        cluster.backup_ts
+    );
 
     // align target regions
     let target_regions = runtime.block_on(get_target_regions(
@@ -157,33 +163,10 @@ pub fn restore_keyspace(
     restore_snapshots(runtime, pd_client.clone(), snapshots)?;
     step!("Restore {snapshots_count} regions");
 
-    // // truncate ts
-    // let truncate_ts_cfg = TruncateTsConfig {
-    //     pd: config.pd.clone(),
-    //     security: config.security.clone(),
-    //     skip_resolve_lock: config.skip_resolve_lock,
-    // };
-    // if let Err(e) = truncate_ts_with_cfg(
-    //     truncate_ts_cfg,
-    //     pd_client,
-    //     cluster_backup.backup_ts,
-    //     Duration::from_secs(30),
-    //     Some(keyspace_id),
-    // ) {
-    //     return Err(box_err!(
-    //         "Fail to truncate ts {} for keyspace {}, err {:?}",
-    //         cluster_backup.backup_ts,
-    //         keyspace_id,
-    //         e
-    //     ));
-    // }
-    // step!(
-    //     "Truncate ts {} on keyspace {}",
-    //     cluster_backup.backup_ts,
-    //     keyspace_id
-    // );
-
-    // untag deleted S3 files
+    let files = cluster.get_all_shard_files();
+    if let Err(e) = retain_sst_files(files, &dfs) {
+        return Err(box_err!("Fail to retain restored sst files in s3. {:?}", e));
+    }
 
     Ok(())
 }
@@ -261,6 +244,7 @@ struct BackupCluster {
     dfs: Arc<S3Fs>,
     keyspace_id: u32,
     keyspace_prefix: Vec<u8>,
+    backup_ts: u64,
 
     // store_id -> rf_engine.
     raft_engines: HashMap<u64, RfEngine>,
@@ -277,6 +261,8 @@ struct BackupCluster {
     sorted_shards: Vec<u64>,
     // store_id -> Vec<shard_id>.
     shards_need_flush: HashMap<u64, Vec<u64>>,
+    // store_id -> Vec<shard_id>.
+    shards_need_truncate: HashMap<u64, Vec<u64>>,
 
     meta_applier: Option<Arc<MetaApplier>>,
 }
@@ -294,7 +280,7 @@ impl BackupCluster {
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<S3Fs>,
         keyspace_id: u32,
-    ) -> RestoreResult<BackupCluster> {
+    ) -> Result<BackupCluster> {
         let (keyspace_prefix, _) = ApiV2::get_txn_keyspace_range(keyspace_id);
         let mut cluster = Self {
             path,
@@ -302,6 +288,7 @@ impl BackupCluster {
             dfs,
             keyspace_id,
             keyspace_prefix,
+            backup_ts: cluster_meta.backup_ts,
             shards: Default::default(),
             raw_metas: Default::default(),
             raft_engines: Default::default(),
@@ -309,6 +296,7 @@ impl BackupCluster {
             store_shards: Default::default(),
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
+            shards_need_truncate: Default::default(),
             meta_applier: None,
         };
 
@@ -339,7 +327,7 @@ impl BackupCluster {
         store_id: u64,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
-    ) -> RestoreResult<()> {
+    ) -> Result<()> {
         rfengine::restore(
             self.dfs.clone(),
             cluster_backup,
@@ -363,30 +351,38 @@ impl BackupCluster {
         raw_metas
     }
 
-    fn setup_kv_engine(&mut self, store_id: u64, conf: &TikvConfig) -> RestoreResult<()> {
+    fn get_shards_need_flush_and_truncate(&self, store_id: u64) -> Vec<u64> {
+        let mut ret_shards = self.shards_need_flush.get(&store_id).unwrap().to_owned();
+        let mut shard_need_truncate = self.shards_need_truncate.get(&store_id).unwrap().to_owned();
+        ret_shards.append(&mut shard_need_truncate);
+        ret_shards.dedup();
+        ret_shards
+    }
+
+    fn setup_kv_engine(&mut self, store_id: u64, conf: &TikvConfig) -> Result<()> {
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
 
-        let shards_need_flush = self.shards_need_flush.get(&store_id).unwrap().to_owned();
+        let shards_need_load = self.get_shards_need_flush_and_truncate(store_id);
         let raw_metas = self.take_raw_metas(store_id);
 
         if let Some(kv_engine) = self.kv_engine.as_mut() {
-            if !shards_need_flush.is_empty() {
+            if !shards_need_load.is_empty() {
                 let mut meta_iter =
-                    MetaIterator::new(kv_engine.get_engine_id(), shards_need_flush, raw_metas);
+                    MetaIterator::new(kv_engine.get_engine_id(), shards_need_load, raw_metas);
                 let metas = kv_engine.read_meta(&mut meta_iter)?;
                 info!("kv_engine load {} shards in restore tenant", metas.len());
                 kv_engine.load_shards(metas, recoverer)?;
             }
         } else {
-            // Even if `shards_need_flush.is_empty()`, `self.kv_engine` should be
+            // Even if `shards_need_load.is_empty()`, `self.kv_engine` should be
             // constructed for later use.
             let io_rate_limiter =
                 Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
             io_rate_limiter
                 .set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
 
-            let mut meta_iter = MetaIterator::new(store_id, shards_need_flush, raw_metas);
+            let mut meta_iter = MetaIterator::new(store_id, shards_need_load, raw_metas);
             let (kv_engine, _, receiver) = TikvServer::init_kv_engine(
                 self.pd_client.clone(),
                 conf,
@@ -481,7 +477,7 @@ impl BackupCluster {
         prefix_shards
     }
 
-    fn load_shards(&mut self) -> RestoreResult<()> {
+    fn load_shards(&mut self) -> Result<()> {
         let all_shards =
             HashMap::from_iter(self.raft_engines.iter().map(|(store_id, rf_engine)| {
                 (
@@ -515,14 +511,30 @@ impl BackupCluster {
                 .copied()
                 .collect();
             self.shards_need_flush.insert(store_id, shards_need_flush);
+            let shards_need_truncate = shards
+                .iter()
+                .filter(|&&id| self.get_shard(id).unwrap().meta.max_ts >= self.backup_ts)
+                .copied()
+                .collect();
+            self.shards_need_truncate
+                .insert(store_id, shards_need_truncate);
         }
 
         self.verify_shards()
     }
 
+    // Should be called after load_shard.
+    fn get_all_shard_files(&self) -> Vec<u64> {
+        let mut files = vec![];
+        for shard in self.shards.values() {
+            files.append(&mut shard.meta.all_file_keys());
+        }
+        files
+    }
+
     fn get_leader_shards(
         all_shards: HashMap<u64, Vec<BackupShard>>,
-    ) -> RestoreResult<(
+    ) -> Result<(
         HashMap<u64, BackupShard>, // shard_id -> BackupShard
         Vec<u64>,                  // Vec<shard_id> sorted by BackupShard.start()
     )> {
@@ -600,7 +612,7 @@ impl BackupCluster {
         Ok((leader_shards, sorted_shards))
     }
 
-    fn verify_shards(&self) -> RestoreResult<()> {
+    fn verify_shards(&self) -> Result<()> {
         let (start, end) = ApiV2::get_txn_keyspace_range(self.keyspace_id);
         if self.sorted_shards.is_empty() {
             return Err(box_err!("no shard"));
@@ -657,7 +669,7 @@ impl BackupCluster {
         self.store_shards.keys().copied()
     }
 
-    pub fn flush_shards(&mut self) -> RestoreResult<usize /* number of flushed shards */> {
+    pub fn flush_shards(&mut self) -> Result<usize /* number of flushed shards */> {
         let mut flush_cnt = 0_usize;
         for store_id in self.get_all_stores_id() {
             let shards_id = self.shards_need_flush.get(&store_id).unwrap();
@@ -677,7 +689,7 @@ impl BackupCluster {
     fn flush_shards_for_store(
         &self,
         shards_id: &[u64],
-    ) -> RestoreResult<usize /* number of flushed shards */> {
+    ) -> Result<usize /* number of flushed shards */> {
         let kv_engine = self.kv_engine.as_ref().unwrap();
         for shard_id in shards_id {
             let engine_shard = kv_engine.get_shard(*shard_id).unwrap();
@@ -687,7 +699,7 @@ impl BackupCluster {
         Ok(shards_id.len())
     }
 
-    fn check_flushed(&self, timeout: Duration) -> RestoreResult<()> {
+    fn check_flushed(&self, timeout: Duration) -> Result<()> {
         let is_flushed = |stats: &ShardStats| {
             stats.flushed && stats.mem_table_size == 0 && stats.mem_table_count == 1
         };
@@ -712,6 +724,19 @@ impl BackupCluster {
             .collect();
         error!("wait_for_mem_table_flush timeout, stats: {:?}", stats);
         Err(box_err!("wait_for_mem_table_flush timeout"))
+    }
+
+    fn truncate_backup_ts(&mut self) -> Result<usize> {
+        let mut truncate_cnt = 0_usize;
+        let stores_id: Vec<u64> = self.get_all_stores_id().collect();
+        for store_id in stores_id {
+            let shards_need_truncate = self.get_shards_need_flush_and_truncate(store_id);
+            truncate_cnt += shards_need_truncate.len();
+            for id in shards_need_truncate {
+                self.truncate_ts(id)?;
+            }
+        }
+        Ok(truncate_cnt)
     }
 
     // NOTE: `sorted_backup_shards_id` & `sorted_target_regions` must be sorted by
@@ -756,7 +781,7 @@ impl BackupCluster {
     pub fn align_target_regions(
         &mut self,
         target_regions: Vec<RawRegion>,
-    ) -> RestoreResult<(
+    ) -> Result<(
         Vec<AlignedRegion>,
         usize, // number of trimmed shards
     )> {
@@ -803,7 +828,31 @@ impl BackupCluster {
         (target_shards, sstables_cnt)
     }
 
-    fn trim_over_bound(&mut self, shard_id: u64) -> RestoreResult<bool /* has_trim_over_bound */> {
+    fn truncate_ts(&mut self, shard_id: u64) -> Result<bool /* has_truncate_ts */> {
+        let shard_meta = &self.get_shard(shard_id).unwrap().meta;
+        let kvengine = self.kv_engine.as_ref().unwrap();
+        let shard = kvengine
+            .get_shard_with_ver(shard_meta.id, shard_meta.ver)
+            .expect("Could not find shard with meta");
+        let res_cs = kvengine
+            .truncate_with_ts(&shard, self.backup_ts.into())?
+            .unwrap();
+        if res_cs.has_truncate_ts() {
+            let shard = self.get_shard_mut(shard_id).unwrap();
+            info!(
+                "before truncate ts: {:?}, table change: {:?}",
+                shard,
+                res_cs.get_truncate_ts()
+            );
+            shard.meta.apply_change_set(&res_cs);
+            info!("after apply_truncate_ts: {:?}", shard);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn trim_over_bound(&mut self, shard_id: u64) -> Result<bool /* has_trim_over_bound */> {
         let shard = self.get_shard(shard_id).unwrap();
         let kvengine = self.kv_engine.as_ref().unwrap();
 
@@ -826,7 +875,7 @@ impl BackupCluster {
     fn trim_over_bound_shards(
         &mut self,
         aligned_regions: &[AlignedRegion],
-    ) -> RestoreResult<usize /* number of trimmed shards */> {
+    ) -> Result<usize /* number of trimmed shards */> {
         let mut trim_shards_cnt = 0_usize;
         let mut unique_shards = HashSet::new();
         for region in aligned_regions
@@ -980,7 +1029,7 @@ async fn get_target_regions(
     pd_client: &Arc<dyn PdClient>,
     start_key: &[u8],
     end_key: &[u8],
-) -> RestoreResult<Vec<RawRegion>> {
+) -> Result<Vec<RawRegion>> {
     let encoded_start_key = Key::from_raw(start_key).into_encoded();
     let encoded_end_key = Key::from_raw(end_key).into_encoded();
 
@@ -997,11 +1046,7 @@ async fn get_target_regions(
     Ok(regions)
 }
 
-fn verify_regions_boundary(
-    start_key: &[u8],
-    end_key: &[u8],
-    regions: &[RawRegion],
-) -> RestoreResult<()> {
+fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegion]) -> Result<()> {
     if regions.is_empty() {
         return Err(box_err!("no region"));
     }
@@ -1037,7 +1082,7 @@ fn restore_snapshots(
     runtime: &Runtime,
     pd_client: Arc<dyn PdClient>,
     snapshots: Vec<pb::ChangeSet>,
-) -> RestoreResult<()> {
+) -> Result<()> {
     let mut handles = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
         let pd_client = pd_client.clone();
@@ -1057,10 +1102,7 @@ fn restore_snapshots(
     }
 }
 
-async fn request_restore_snapshot(
-    pd_client: Arc<dyn PdClient>,
-    cs: &pb::ChangeSet,
-) -> RestoreResult<()> {
+async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeSet) -> Result<()> {
     let post_data = Cow::from(cs.write_to_bytes().unwrap());
     let mut err = None;
     'retry: for i in 0..REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT {
@@ -1107,7 +1149,7 @@ async fn request_restore_snapshot(
             }
         }
     }
-    Err(err.expect("there must be error"))
+    Err(Error::Other(err.expect("there must be error")))
 }
 
 #[cfg(test)]

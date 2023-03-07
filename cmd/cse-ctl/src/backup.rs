@@ -60,6 +60,9 @@ pub struct BackupArgs {
     pub key: PathBuf,
     #[clap(long, default_value_t = false)]
     pub skip_keyspace_meta: bool,
+    /// The tolerate num of stores' backup failure.
+    #[clap(long, default_value_t = 0)]
+    pub tolerate_err: usize,
 }
 
 fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
@@ -129,15 +132,33 @@ fn execute_full_backup(config: BackupConfig, name: String) {
     }
 }
 
-pub fn backup_cluster(
+fn backup_cluster(
     config: BackupConfig,
     incremental: bool,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<ClusterBackupMeta> {
-    let stores = get_all_stores_except_tiflash(pd_client)?;
     let backup_ts = block_on(pd_client.get_tso())?.into_inner();
+    backup_cluster_with_ts(
+        config,
+        incremental,
+        name,
+        pd_client,
+        backup_ts,
+        last_backup_meta,
+    )
+}
+
+pub fn backup_cluster_with_ts(
+    config: BackupConfig,
+    incremental: bool,
+    name: String,
+    pd_client: &dyn PdClient,
+    backup_ts: u64,
+    last_backup_meta: Option<ClusterBackupMeta>,
+) -> Result<ClusterBackupMeta> {
+    let stores = get_all_stores_except_tiflash(pd_client)?;
     let cluster_id = pd_client.get_cluster_id()?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -190,7 +211,10 @@ pub fn backup_cluster(
         }
     }
     if !errs.is_empty() {
-        error!("backup errors {:?}", errs);
+        error!(
+            "backup errors {:?}, tolerance {}",
+            errs, config.tolerate_err
+        );
         if errs.len() > config.tolerate_err {
             return Err(Error::ServerError(format!("backup errors {:?}", errs)));
         }
@@ -236,7 +260,7 @@ async fn backup_store(
             store_backup_meta.merge_from_bytes(&resp).unwrap();
             tx.send(Ok(store_backup_meta)).unwrap()
         }
-        Err(e) => tx.send(Err(Error::ServerError(e))).unwrap(),
+        Err(e) => tx.send(Err(e)).unwrap(),
     }
 }
 
@@ -476,6 +500,9 @@ fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
         config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
     config.skip_keyspace_meta = args.skip_keyspace_meta;
+    if args.tolerate_err > 0 {
+        config.tolerate_err = args.tolerate_err;
+    }
     config.dfs.override_from_env();
     config
 }
