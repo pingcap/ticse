@@ -1,8 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{
-    sync::{mpsc::SyncSender, Arc},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
@@ -171,12 +168,10 @@ macro_rules! step_error( ($($args:tt)+) => {
 pub fn retain_sst_files(file_ids: Vec<u64>, s3fs: &S3Fs) -> Result<()> {
     let mut idx = 0;
     let mut total_cnt = 0;
-    let mut first_batch = true;
     while idx < file_ids.len() {
         let end_idx = std::cmp::min(file_ids.len(), idx + MAX_S3_REQ_BATCH_SIZE);
-        total_cnt += retain_sst_files_in_batch(&file_ids[idx..end_idx], s3fs, first_batch)?;
+        total_cnt += retain_sst_files_in_batch(&file_ids[idx..end_idx], s3fs, idx == 0)?;
         idx = end_idx;
-        first_batch = false;
     }
     info!("Retain {} files successfully", total_cnt);
     Ok(())
@@ -185,7 +180,7 @@ pub fn retain_sst_files(file_ids: Vec<u64>, s3fs: &S3Fs) -> Result<()> {
 fn retain_sst_files_in_batch(file_ids: &[u64], s3fs: &S3Fs, first_batch: bool) -> Result<usize> {
     let runtime = s3fs.get_runtime();
     let file_cnt = file_ids.len();
-    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let (tx, rx) = tikv_util::mpsc::unbounded();
     for id in file_ids {
         runtime.spawn(retain_s3_file(s3fs.clone(), id.to_owned(), tx.clone()));
     }
@@ -210,7 +205,7 @@ fn retain_sst_files_in_batch(file_ids: &[u64], s3fs: &S3Fs, first_batch: bool) -
     Ok(succeed_cnt)
 }
 
-async fn retain_s3_file(fs: S3Fs, file_id: u64, tx: SyncSender<Result<u64>>) {
+async fn retain_s3_file(fs: S3Fs, file_id: u64, tx: tikv_util::mpsc::Sender<Result<u64>>) {
     match fs.retain_file(file_id).await {
         Ok(()) => tx.send(Ok(file_id)).unwrap(),
         Err(e) => tx
