@@ -171,23 +171,27 @@ macro_rules! step_error( ($($args:tt)+) => {
 pub fn retain_sst_files(file_ids: Vec<u64>, s3fs: &S3Fs) -> Result<()> {
     let mut idx = 0;
     let mut total_cnt = 0;
+    let mut first_batch = true;
     while idx < file_ids.len() {
-        let end_idx = idx + std::cmp::min(file_ids.len() - idx, MAX_S3_REQ_BATCH_SIZE);
-        total_cnt += retain_sst_files_in_batch(&file_ids[idx..end_idx], s3fs)?;
+        let end_idx = std::cmp::min(file_ids.len(), idx + MAX_S3_REQ_BATCH_SIZE);
+        total_cnt += retain_sst_files_in_batch(&file_ids[idx..end_idx], s3fs, first_batch)?;
         idx = end_idx;
-        // To avoid too much request to cause s3 SlowDown issue.
-        std::thread::sleep(Duration::from_secs(1));
+        first_batch = false;
     }
     info!("Retain {} files successfully", total_cnt);
     Ok(())
 }
 
-fn retain_sst_files_in_batch(file_ids: &[u64], s3fs: &S3Fs) -> Result<usize> {
+fn retain_sst_files_in_batch(file_ids: &[u64], s3fs: &S3Fs, first_batch: bool) -> Result<usize> {
     let runtime = s3fs.get_runtime();
     let file_cnt = file_ids.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
     for id in file_ids {
         runtime.spawn(retain_s3_file(s3fs.clone(), id.to_owned(), tx.clone()));
+    }
+    // To avoid too much request to cause s3 SlowDown issue.
+    if !first_batch {
+        std::thread::sleep(Duration::from_secs(1));
     }
     let mut succeed_cnt = 0;
     for _ in 0..file_cnt {
