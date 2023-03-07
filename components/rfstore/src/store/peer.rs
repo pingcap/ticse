@@ -866,7 +866,8 @@ impl Peer {
 
             // Skip replicating to learner. See `learner_skip_idx`.
             if self.learner_skip_idx > 0
-                && msg.get_message().get_index() == self.learner_skip_idx
+                && msg_type == MessageType::MsgAppend
+                && msg.get_message().get_index() <= self.learner_skip_idx
                 && msg.get_to_peer().get_role() == PeerRole::Learner
             {
                 info!(
