@@ -305,57 +305,21 @@ pub struct CompactionRequest {
     pub compression_tp: u8,
     pub file_ids: Vec<u64>,
 
-    pub compaction_type: CompactionType,
+    pub major_compaction: Option<MajorCompaction>,
     /// Required version of remote compactor.
     /// Must be set to `CURRENT_COMPACTOR_VERSION`.
     pub compactor_version: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub enum CompactionType {
-    Unkonwn,
-    L0(L0Compaction),
-    L1PlusMerge(L1PlusMerge),
-    MajorCompaction(MajorCompaction),
-    TruncateTs(u64),
-    DestroyRange(Vec<u8>),
-    TrimOverBound,
-}
-
-impl Default for CompactionType {
-    fn default() -> Self {
-        Self::Unkonwn
-    }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct L0Compaction {
-    pub(crate) tops: Vec<u64>,
-    pub(crate) multi_cf_bottoms: Vec<Vec<u64>>,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct L1PlusMerge {
-    pub(crate) cf: usize,
-    pub(crate) level: usize,
-
-    pub(crate) top: Vec<u64>,
-    pub(crate) bot: Vec<u64>,
-
-    pub(crate) has_overlap: bool,
-    // this_range: KeyRange,
-    // next_range: KeyRange,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub struct MajorCompaction {
-    pub(crate) l0_tables: Vec<u64>,
+    l0_tables: Vec<u64>,
     // L1 plus sstables of all cfs, map from cf id to sstables that are organized by level.
-    pub(crate) ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>>,
-    pub(crate) blob_tables: Vec<u64>,
-    pub(crate) max_sst_size: usize,
-    pub(crate) max_blob_table_size: usize,
-    pub(crate) min_blob_size: usize,
+    ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>>,
+    blob_tables: Vec<u64>,
+    max_sst_size: usize,
+    max_blob_table_size: usize,
+    min_blob_size: usize,
 }
 
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
@@ -381,7 +345,324 @@ impl Engine {
         runner.run();
     }
 
-    fn compact_l1_plus(
+    pub(crate) fn compact(&self, id_ver: IDVer) -> Option<Result<pb::ChangeSet>> {
+        let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
+        let tag = shard.tag();
+        if !shard.ready_to_compact() {
+            info!("avoid shard {} compaction", tag);
+            return None;
+        }
+        // Destroy range & truncate ts has higher priority than compaction.
+        if shard.get_data().ready_to_destroy_range() {
+            return Some(self.destroy_range(&shard));
+        }
+        if shard.get_data().ready_to_truncate_ts() {
+            return self.truncate_ts(&shard).transpose();
+        }
+        if shard.get_data().ready_to_trim_over_bound() {
+            return Some(self.trim_over_bound(&shard));
+        }
+        store_bool(&shard.compacting, true);
+        let pri = shard.get_compaction_priority()?;
+        match pri {
+            CompactionPriority::L0 { .. } => self.trigger_l0_compaction(&shard),
+            CompactionPriority::L1Plus { cf, level, .. } => {
+                self.trigger_l1_plus_compaction(&shard, cf, level, id_ver)
+            }
+            CompactionPriority::Major => self.trigger_major_compacton(&shard),
+        }
+    }
+
+    pub(crate) fn set_alloc_ids_for_request(&self, req: &mut CompactionRequest, total_size: u64) {
+        // FIXME: support blob case.
+        let tag = ShardTag::from_comp_req(req);
+        // We must ensure there are enough ids for remote compactor to use, so we need to allocate
+        // more ids than needed.
+        let mut old_ids_num = 0usize;
+        for bot_ids in req.multi_cf_bottoms.iter() {
+            old_ids_num += bot_ids.len();
+        }
+        old_ids_num += req.tops.len() + req.bottoms.len();
+        let id_cnt = (total_size as usize / req.max_table_size) * 2 + 16 + old_ids_num;
+        info!(
+            "{} alloc id count {} for total size {}",
+            tag, id_cnt, total_size
+        );
+        let ids = self.id_allocator.alloc_id(id_cnt);
+        req.file_ids = ids;
+    }
+
+    pub(crate) fn new_compact_request(
+        &self,
+        shard: &Shard,
+        cf: isize,
+        level: usize,
+    ) -> CompactionRequest {
+        CompactionRequest {
+            engine_id: shard.engine_id,
+            shard_id: shard.id,
+            shard_ver: shard.ver,
+            start: shard.start.to_vec(),
+            end: shard.end.to_vec(),
+            destroy_range: false,
+            del_prefixes: vec![],
+            in_place_compact_files: vec![],
+            truncate_ts: None,
+            trim_over_bound: false,
+            cf,
+            level,
+            safe_ts: load_u64(&self.managed_safe_ts),
+            block_size: self.opts.table_builder_options.block_size,
+            max_table_size: self.opts.table_builder_options.max_table_size,
+            compression_tp: self.opts.table_builder_options.compression_tps[level],
+            overlap: level == 0,
+            tops: vec![],
+            bottoms: vec![],
+            multi_cf_bottoms: vec![],
+            file_ids: vec![],
+            major_compaction: None,
+            compactor_version: CURRENT_COMPACTOR_VERSION,
+        }
+    }
+
+    fn destroy_range(&self, shard: &Shard) -> Result<pb::ChangeSet> {
+        let data = shard.get_data();
+        assert!(!data.del_prefixes.is_empty());
+        // Tables that full covered by delete-prefixes.
+        let mut deletes = vec![];
+        // Tables that partially covered by delete-prefixes.
+        let mut overlaps = vec![];
+        for t in &data.l0_tbls {
+            if data.del_prefixes.cover_range(t.smallest(), t.biggest()) {
+                let mut delete = pb::TableDelete::default();
+                delete.set_id(t.id());
+                delete.set_level(0);
+                delete.set_cf(-1);
+                deletes.push(delete);
+            } else if data
+                .del_prefixes
+                .delete_ranges()
+                .any(|(start, end)| t.has_data_in_range(start, end))
+            {
+                overlaps.push((t.id(), 0, -1));
+            }
+        }
+        data.for_each_level(|cf, lh| {
+            for t in lh.tables.iter() {
+                if data.del_prefixes.cover_range(t.smallest(), t.biggest()) {
+                    let mut delete = pb::TableDelete::default();
+                    delete.set_id(t.id());
+                    delete.set_level(lh.level as u32);
+                    delete.set_cf(cf as i32);
+                    deletes.push(delete);
+                } else if data
+                    .del_prefixes
+                    .delete_ranges()
+                    .any(|(start, end)| t.has_overlap(start, end, false))
+                {
+                    overlaps.push((t.id(), lh.level as u32, cf as i32));
+                }
+            }
+            false
+        });
+
+        info!(
+            "start destroying range for {}, {:?}, destroyed: {}, overlapping: {}",
+            shard.tag(),
+            data.del_prefixes,
+            deletes.len(),
+            overlaps.len()
+        );
+
+        let mut cs = if overlaps.is_empty() {
+            let mut cs = pb::ChangeSet::default();
+            cs.mut_destroy_range().set_table_deletes(deletes.into());
+            cs
+        } else {
+            let mut req = self.new_compact_request(shard, 0, 0);
+            req.destroy_range = true;
+            req.in_place_compact_files = overlaps;
+            req.del_prefixes = data.del_prefixes.marshal();
+            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            let mut cs = self.comp_client.compact(req)?;
+            let dr = cs.mut_destroy_range();
+            deletes.extend(dr.take_table_deletes().into_iter());
+            dr.set_table_deletes(deletes.into());
+            cs
+        };
+        cs.set_shard_id(shard.id);
+        cs.set_shard_ver(shard.ver);
+        cs.set_property_key(DEL_PREFIXES_KEY.to_string());
+        cs.set_property_value(data.del_prefixes.marshal());
+        Ok(cs)
+    }
+
+    pub(crate) fn truncate_ts(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+        let data = shard.get_data();
+        let truncate_ts = data.truncate_ts.unwrap();
+
+        // TODO: record min_ts to directly delete a SSTable.
+
+        let mut overlaps = vec![];
+        for t in &data.l0_tbls {
+            if truncate_ts.inner() < t.max_ts() {
+                overlaps.push((t.id(), 0, -1));
+            }
+        }
+        data.for_each_level(|cf, lh| {
+            for t in lh.tables.iter() {
+                if truncate_ts.inner() < t.max_ts {
+                    overlaps.push((t.id(), lh.level as u32, cf as i32));
+                }
+            }
+            false
+        });
+
+        info!(
+            "start truncate ts for {}, truncate_ts: {:?}, overlaps: {}",
+            shard.tag(),
+            truncate_ts,
+            overlaps.len(),
+        );
+
+        let mut cs = if overlaps.is_empty() {
+            let mut cs = pb::ChangeSet::default();
+            cs.set_truncate_ts(pb::TableChange::default());
+            cs
+        } else {
+            let mut req = self.new_compact_request(shard, 0, 0);
+            req.truncate_ts = Some(truncate_ts.inner());
+            req.in_place_compact_files = overlaps;
+            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            self.comp_client.compact(req)?
+        };
+        cs.set_shard_id(shard.id);
+        cs.set_shard_ver(shard.ver);
+        cs.set_property_key(TRUNCATE_TS_KEY.to_string());
+        cs.set_property_value(truncate_ts.marshal().to_vec());
+        Ok(Some(cs))
+    }
+
+    fn trim_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
+        let data = shard.get_data();
+        assert!(data.trim_over_bound);
+        // Tables that are entirely over bound.
+        let mut deletes = vec![];
+        // Tables that are partially over bound.
+        let mut overlaps = vec![];
+        for t in &data.l0_tbls {
+            if t.biggest() < data.start || t.smallest() >= data.end {
+                // -----smallest-----biggest-----[start----------end)
+                // [start----------end)-----smallest-----biggest-----
+                let mut delete = pb::TableDelete::default();
+                delete.set_id(t.id());
+                delete.set_level(0);
+                delete.set_cf(-1);
+                deletes.push(delete);
+            } else if t.smallest() < data.start || t.biggest() >= data.end {
+                // -----smallest-----[start----------end)-----biggest-----
+                overlaps.push((t.id(), 0, -1));
+            }
+        }
+        data.for_each_level(|cf, lh| {
+            for t in lh.tables.iter() {
+                if t.biggest() < data.start || t.smallest() >= data.end {
+                    // -----smallest-----biggest-----[start----------end)
+                    // [start----------end)-----smallest-----biggest-----
+                    let mut delete = pb::TableDelete::default();
+                    delete.set_id(t.id());
+                    delete.set_level(lh.level as u32);
+                    delete.set_cf(cf as i32);
+                    deletes.push(delete);
+                } else if t.smallest() < data.start || t.biggest() >= data.end {
+                    // -----smallest-----[start----------end)-----biggest-----
+                    overlaps.push((t.id(), lh.level as u32, cf as i32));
+                }
+            }
+            false
+        });
+
+        info!(
+            "start trim_over_bound for {}, destroyed: {}, overlapping: {}",
+            shard.tag(),
+            deletes.len(),
+            overlaps.len()
+        );
+
+        let mut cs = if overlaps.is_empty() {
+            let mut cs = pb::ChangeSet::default();
+            cs.mut_trim_over_bound().set_table_deletes(deletes.into());
+            cs
+        } else {
+            let mut req = self.new_compact_request(shard, 0, 0);
+            req.trim_over_bound = true;
+            req.in_place_compact_files = overlaps;
+            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            let mut cs = self.comp_client.compact(req)?;
+            let tc = cs.mut_trim_over_bound();
+            deletes.extend(tc.take_table_deletes().into_iter());
+            tc.set_table_deletes(deletes.into());
+            cs
+        };
+        cs.set_shard_id(shard.id);
+        cs.set_shard_ver(shard.ver);
+        cs.set_property_key(TRIM_OVER_BOUND.to_string());
+        cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
+        Ok(cs)
+    }
+
+    pub(crate) fn trigger_l0_compaction(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        let data = shard.get_data();
+        if data.l0_tbls.is_empty() {
+            info!("{} zero L0 tables", tag);
+            return None;
+        }
+        let mut req = self.new_compact_request(shard, -1, 0);
+        let mut l0_tbls = vec![];
+        let mut multi_cfs_l1_tbls = vec![];
+        let mut total_size = 0;
+        let mut smallest = data.l0_tbls[0].smallest();
+        let mut biggest = data.l0_tbls[0].biggest();
+        for l0 in &data.l0_tbls {
+            if smallest > l0.smallest() {
+                smallest = l0.smallest();
+            }
+            if biggest < l0.biggest() {
+                biggest = l0.biggest();
+            }
+            l0_tbls.push(l0.id());
+            total_size += l0.size();
+        }
+        req.tops.extend(l0_tbls);
+        for cf in 0..NUM_CFS {
+            let lh = data.get_cf(cf).get_level(1);
+            let mut l1_tbls = vec![];
+            for tbl in lh.tables.as_slice() {
+                if tbl.biggest() < smallest || tbl.smallest() > biggest {
+                    info!(
+                        "{} skip L1 table {} for L0 compaction, tbl smallest {:?}, tbl biggest {:?}, L0 smallest {:?}, L0 biggest {:?}",
+                        tag,
+                        tbl.id(),
+                        tbl.smallest(),
+                        tbl.biggest(),
+                        smallest,
+                        biggest,
+                    );
+                    continue;
+                }
+                l1_tbls.push(tbl.id());
+                total_size += tbl.size();
+            }
+            req.multi_cf_bottoms.push(l1_tbls.clone());
+            multi_cfs_l1_tbls.push(l1_tbls);
+        }
+        self.set_alloc_ids_for_request(&mut req, total_size);
+        info!("start compact L0 for {}", tag);
+        Some(self.comp_client.compact(req))
+    }
+
+    fn trigger_l1_plus_compaction(
         &self,
         shard: &Shard,
         cf: isize,
@@ -527,19 +808,11 @@ impl Engine {
                 has_overlap = true;
             }
         }
-        let l1_plus_merge = L1PlusMerge {
-            cf: cf as usize,
-            level,
-            top: upper_level_table_ids.clone(),
-            bot: lower_level_table_ids.clone(),
-            has_overlap,
-        };
         let mut req = self.new_compact_request(shard, cf as isize, level);
         req.overlap = has_overlap;
         req.tops = upper_level_table_ids;
         req.bottoms = lower_level_table_ids;
         self.set_alloc_ids_for_request(&mut req, upper_size + lower_size);
-        req.compaction_type = CompactionType::L1PlusMerge(l1_plus_merge);
         req.cf = cf;
         req.level = level;
         info!(
@@ -553,323 +826,7 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
-    pub(crate) fn compact(&self, id_ver: IDVer) -> Option<Result<pb::ChangeSet>> {
-        let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
-        let tag = shard.tag();
-        if !shard.ready_to_compact() {
-            info!("avoid shard {} compaction", tag);
-            return None;
-        }
-        // Destroy range & truncate ts has higher priority than compaction.
-        if shard.get_data().ready_to_destroy_range() {
-            return Some(self.destroy_range(&shard));
-        }
-        if shard.get_data().ready_to_truncate_ts() {
-            return self.truncate_ts(&shard).transpose();
-        }
-        if shard.get_data().ready_to_trim_over_bound() {
-            return Some(self.trim_over_bound(&shard));
-        }
-        store_bool(&shard.compacting, true);
-        let pri = shard.get_compaction_priority()?;
-        match pri {
-            CompactionPriority::L0 { .. } => self.compact_l0(&shard),
-            CompactionPriority::L1Plus { cf, level, .. } => {
-                self.compact_l1_plus(&shard, cf, level, id_ver)
-            }
-            CompactionPriority::Major => self.compact_major(&shard),
-        }
-    }
-
-    pub(crate) fn compact_l0(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
-        let tag = shard.tag();
-        let data = shard.get_data();
-        if data.l0_tbls.is_empty() {
-            info!("{} zero L0 tables", tag);
-            return None;
-        }
-        let mut req = self.new_compact_request(shard, -1, 0);
-        let mut total_size = 0;
-        let mut smallest = data.l0_tbls[0].smallest();
-        let mut biggest = data.l0_tbls[0].biggest();
-        for l0 in &data.l0_tbls {
-            if smallest > l0.smallest() {
-                smallest = l0.smallest();
-            }
-            if biggest < l0.biggest() {
-                biggest = l0.biggest();
-            }
-            req.tops.push(l0.id());
-            total_size += l0.size();
-        }
-        for cf in 0..NUM_CFS {
-            let lh = data.get_cf(cf).get_level(1);
-            let mut bottoms = vec![];
-            for tbl in lh.tables.as_slice() {
-                if tbl.biggest() < smallest || tbl.smallest() > biggest {
-                    info!(
-                        "{} skip L1 table {} for L0 compaction, tbl smallest {:?}, tbl biggest {:?}, L0 smallest {:?}, L0 biggest {:?}",
-                        tag,
-                        tbl.id(),
-                        tbl.smallest(),
-                        tbl.biggest(),
-                        smallest,
-                        biggest,
-                    );
-                    continue;
-                }
-                bottoms.push(tbl.id());
-                total_size += tbl.size();
-            }
-            req.multi_cf_bottoms.push(bottoms);
-        }
-        self.set_alloc_ids_for_request(&mut req, total_size);
-        info!("start compact L0 for {}", tag);
-        return Some(self.comp_client.compact(req));
-    }
-
-    pub(crate) fn set_alloc_ids_for_request(&self, req: &mut CompactionRequest, total_size: u64) {
-        // FIXME: support blob case.
-        let tag = ShardTag::from_comp_req(req);
-        // We must ensure there are enough ids for remote compactor to use, so we need to allocate
-        // more ids than needed.
-        let mut old_ids_num = 0usize;
-        for bot_ids in req.multi_cf_bottoms.iter() {
-            old_ids_num += bot_ids.len();
-        }
-        old_ids_num += req.tops.len() + req.bottoms.len();
-        let id_cnt = (total_size as usize / req.max_table_size) * 2 + 16 + old_ids_num;
-        info!(
-            "{} alloc id count {} for total size {}",
-            tag, id_cnt, total_size
-        );
-        let ids = self.id_allocator.alloc_id(id_cnt);
-        req.file_ids = ids;
-    }
-
-    pub(crate) fn new_compact_request(
-        &self,
-        shard: &Shard,
-        cf: isize,
-        level: usize,
-    ) -> CompactionRequest {
-        CompactionRequest {
-            engine_id: shard.engine_id,
-            shard_id: shard.id,
-            shard_ver: shard.ver,
-            start: shard.start.to_vec(),
-            end: shard.end.to_vec(),
-            destroy_range: false,
-            del_prefixes: vec![],
-            in_place_compact_files: vec![],
-            truncate_ts: None,
-            trim_over_bound: false,
-            cf,
-            level,
-            safe_ts: load_u64(&self.managed_safe_ts),
-            block_size: self.opts.table_builder_options.block_size,
-            max_table_size: self.opts.table_builder_options.max_table_size,
-            compression_tp: self.opts.table_builder_options.compression_tps[level],
-            overlap: level == 0,
-            tops: vec![],
-            bottoms: vec![],
-            multi_cf_bottoms: vec![],
-            file_ids: vec![],
-            compaction_type: CompactionType::Unkonwn,
-            compactor_version: CURRENT_COMPACTOR_VERSION,
-        }
-    }
-
-    fn destroy_range(&self, shard: &Shard) -> Result<pb::ChangeSet> {
-        let data = shard.get_data();
-        assert!(!data.del_prefixes.is_empty());
-        // Tables that full covered by delete-prefixes.
-        let mut deletes = vec![];
-        // Tables that partially covered by delete-prefixes.
-        let mut overlaps = vec![];
-        for t in &data.l0_tbls {
-            if data.del_prefixes.cover_range(t.smallest(), t.biggest()) {
-                let mut delete = pb::TableDelete::default();
-                delete.set_id(t.id());
-                delete.set_level(0);
-                delete.set_cf(-1);
-                deletes.push(delete);
-            } else if data
-                .del_prefixes
-                .delete_ranges()
-                .any(|(start, end)| t.has_data_in_range(start, end))
-            {
-                overlaps.push((t.id(), 0, -1));
-            }
-        }
-        data.for_each_level(|cf, lh| {
-            for t in lh.tables.iter() {
-                if data.del_prefixes.cover_range(t.smallest(), t.biggest()) {
-                    let mut delete = pb::TableDelete::default();
-                    delete.set_id(t.id());
-                    delete.set_level(lh.level as u32);
-                    delete.set_cf(cf as i32);
-                    deletes.push(delete);
-                } else if data
-                    .del_prefixes
-                    .delete_ranges()
-                    .any(|(start, end)| t.has_overlap(start, end, false))
-                {
-                    overlaps.push((t.id(), lh.level as u32, cf as i32));
-                }
-            }
-            false
-        });
-
-        info!(
-            "start destroying range for {}, {:?}, destroyed: {}, overlapping: {}",
-            shard.tag(),
-            data.del_prefixes,
-            deletes.len(),
-            overlaps.len()
-        );
-
-        let mut cs = if overlaps.is_empty() {
-            let mut cs = pb::ChangeSet::default();
-            cs.mut_destroy_range().set_table_deletes(deletes.into());
-            cs
-        } else {
-            let mut req = self.new_compact_request(shard, 0, 0);
-            req.destroy_range = true;
-            req.in_place_compact_files = overlaps;
-            req.del_prefixes = data.del_prefixes.marshal();
-            req.compaction_type = CompactionType::DestroyRange(req.del_prefixes.clone());
-            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
-            let mut cs = self.comp_client.compact(req)?;
-            let dr = cs.mut_destroy_range();
-            deletes.extend(dr.take_table_deletes().into_iter());
-            dr.set_table_deletes(deletes.into());
-            cs
-        };
-        cs.set_shard_id(shard.id);
-        cs.set_shard_ver(shard.ver);
-        cs.set_property_key(DEL_PREFIXES_KEY.to_string());
-        cs.set_property_value(data.del_prefixes.marshal());
-        Ok(cs)
-    }
-
-    pub(crate) fn truncate_ts(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
-        let data = shard.get_data();
-        let truncate_ts = data.truncate_ts.unwrap();
-
-        // TODO: record min_ts to directly delete a SSTable.
-
-        let mut overlaps = vec![];
-        for t in &data.l0_tbls {
-            if truncate_ts.inner() < t.max_ts() {
-                overlaps.push((t.id(), 0, -1));
-            }
-        }
-        data.for_each_level(|cf, lh| {
-            for t in lh.tables.iter() {
-                if truncate_ts.inner() < t.max_ts {
-                    overlaps.push((t.id(), lh.level as u32, cf as i32));
-                }
-            }
-            false
-        });
-
-        info!(
-            "start truncate ts for {}, truncate_ts: {:?}, overlaps: {}",
-            shard.tag(),
-            truncate_ts,
-            overlaps.len(),
-        );
-
-        let mut cs = if overlaps.is_empty() {
-            let mut cs = pb::ChangeSet::default();
-            cs.set_truncate_ts(pb::TableChange::default());
-            cs
-        } else {
-            let mut req = self.new_compact_request(shard, 0, 0);
-            req.truncate_ts = Some(truncate_ts.inner());
-            req.in_place_compact_files = overlaps;
-            req.compaction_type = CompactionType::TruncateTs(req.truncate_ts.unwrap());
-            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
-            self.comp_client.compact(req)?
-        };
-        cs.set_shard_id(shard.id);
-        cs.set_shard_ver(shard.ver);
-        cs.set_property_key(TRUNCATE_TS_KEY.to_string());
-        cs.set_property_value(truncate_ts.marshal().to_vec());
-        Ok(Some(cs))
-    }
-
-    fn trim_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
-        let data = shard.get_data();
-        assert!(data.trim_over_bound);
-        // Tables that are entirely over bound.
-        let mut deletes = vec![];
-        // Tables that are partially over bound.
-        let mut overlaps = vec![];
-        for t in &data.l0_tbls {
-            if t.biggest() < data.start || t.smallest() >= data.end {
-                // -----smallest-----biggest-----[start----------end)
-                // [start----------end)-----smallest-----biggest-----
-                let mut delete = pb::TableDelete::default();
-                delete.set_id(t.id());
-                delete.set_level(0);
-                delete.set_cf(-1);
-                deletes.push(delete);
-            } else if t.smallest() < data.start || t.biggest() >= data.end {
-                // -----smallest-----[start----------end)-----biggest-----
-                overlaps.push((t.id(), 0, -1));
-            }
-        }
-        data.for_each_level(|cf, lh| {
-            for t in lh.tables.iter() {
-                if t.biggest() < data.start || t.smallest() >= data.end {
-                    // -----smallest-----biggest-----[start----------end)
-                    // [start----------end)-----smallest-----biggest-----
-                    let mut delete = pb::TableDelete::default();
-                    delete.set_id(t.id());
-                    delete.set_level(lh.level as u32);
-                    delete.set_cf(cf as i32);
-                    deletes.push(delete);
-                } else if t.smallest() < data.start || t.biggest() >= data.end {
-                    // -----smallest-----[start----------end)-----biggest-----
-                    overlaps.push((t.id(), lh.level as u32, cf as i32));
-                }
-            }
-            false
-        });
-
-        info!(
-            "start trim_over_bound for {}, destroyed: {}, overlapping: {}",
-            shard.tag(),
-            deletes.len(),
-            overlaps.len()
-        );
-
-        let mut cs = if overlaps.is_empty() {
-            let mut cs = pb::ChangeSet::default();
-            cs.mut_trim_over_bound().set_table_deletes(deletes.into());
-            cs
-        } else {
-            let mut req = self.new_compact_request(shard, 0, 0);
-            req.trim_over_bound = true;
-            req.in_place_compact_files = overlaps;
-            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
-            req.compaction_type = CompactionType::TrimOverBound;
-            let mut cs = self.comp_client.compact(req)?;
-            let tc = cs.mut_trim_over_bound();
-            deletes.extend(tc.take_table_deletes().into_iter());
-            tc.set_table_deletes(deletes.into());
-            cs
-        };
-        cs.set_shard_id(shard.id);
-        cs.set_shard_ver(shard.ver);
-        cs.set_property_key(TRIM_OVER_BOUND.to_string());
-        cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
-        Ok(cs)
-    }
-
-    pub(crate) fn compact_major(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
+    pub(crate) fn trigger_major_compacton(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
         let mut req = self.new_compact_request(shard, 0, 0);
         let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
@@ -896,15 +853,14 @@ impl Engine {
             .iter()
             .map(|t| t.size())
             .sum::<u64>();
-        let major_copmaction = MajorCompaction {
+        req.major_compaction = Some(MajorCompaction {
             l0_tables: shard.get_data().l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
             blob_tables: shard.get_data().blob_tbls.iter().map(|t| t.id()).collect(),
             max_sst_size: self.opts.table_builder_options.max_table_size,
             max_blob_table_size: self.opts.max_blob_table_size,
             min_blob_size: self.opts.min_blob_size,
-        };
-        req.compaction_type = CompactionType::MajorCompaction(major_copmaction);
+        });
         self.set_alloc_ids_for_request(&mut req, total_size);
         Some(self.comp_client.compact(req))
     }
@@ -917,7 +873,6 @@ impl Engine {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum CompactionPriority {
     L0 { score: f64 },
-
     L1Plus { cf: isize, score: f64, level: usize },
     Major,
 }
@@ -1502,11 +1457,14 @@ fn local_compact(
         return Ok(cs);
     }
 
-    if CURRENT_COMPACTOR_VERSION == 2 {
-        if let CompactionType::MajorCompaction(r) = &req.compaction_type {
-            cs.set_major_compaction(major_compact(req, r, dfs.clone(), compression_lvl)?);
-            return Ok(cs);
-        }
+    if let Some(major_compaction) = &req.major_compaction {
+        cs.set_major_compaction(major_compact(
+            req,
+            major_compaction,
+            dfs.clone(),
+            compression_lvl,
+        )?);
+        return Ok(cs);
     }
 
     let mut comp = pb::Compaction::new();
