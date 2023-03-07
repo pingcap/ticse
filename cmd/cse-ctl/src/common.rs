@@ -1,5 +1,8 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::sync::{mpsc::SyncSender, Arc};
+use std::{
+    sync::{mpsc::SyncSender, Arc},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
@@ -16,6 +19,8 @@ use slog_global::{error, info};
 use tikv_util::{box_err, codec::bytes::decode_bytes};
 
 use crate::error::Result;
+
+const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
 
 pub fn create_pd_client(security_conf: &SecurityConfig, pd_conf: &pd_client::Config) -> RpcClient {
     let security_mgr = Arc::new(
@@ -164,11 +169,25 @@ macro_rules! step_error( ($($args:tt)+) => {
 };);
 
 pub fn retain_sst_files(file_ids: Vec<u64>, s3fs: &S3Fs) -> Result<()> {
+    let mut idx = 0;
+    let mut total_cnt = 0;
+    while idx < file_ids.len() {
+        let end_idx = std::cmp::min(file_ids.len() - idx, MAX_S3_REQ_BATCH_SIZE);
+        total_cnt += retain_sst_files_in_batch(&file_ids[idx..end_idx], s3fs)?;
+        idx = end_idx;
+        // To avoid too much request to cause s3 SlowDown issue.
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    info!("Retain {} files successfully", total_cnt);
+    Ok(())
+}
+
+fn retain_sst_files_in_batch(file_ids: &[u64], s3fs: &S3Fs) -> Result<usize> {
     let runtime = s3fs.get_runtime();
     let file_cnt = file_ids.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
     for id in file_ids {
-        runtime.spawn(retain_s3_file(s3fs.clone(), id, tx.clone()));
+        runtime.spawn(retain_s3_file(s3fs.clone(), id.to_owned(), tx.clone()));
     }
     let mut succeed_cnt = 0;
     for _ in 0..file_cnt {
@@ -178,15 +197,13 @@ pub fn retain_sst_files(file_ids: Vec<u64>, s3fs: &S3Fs) -> Result<()> {
         }
     }
     if succeed_cnt != file_cnt {
-        Err(box_err!(
+        return Err(box_err!(
             "Error occurs, succeed {}, totally {}",
             succeed_cnt,
             file_cnt
-        ))
-    } else {
-        info!("Retain {} files successfully", succeed_cnt);
-        Ok(())
+        ));
     }
+    Ok(succeed_cnt)
 }
 
 async fn retain_s3_file(fs: S3Fs, file_id: u64, tx: SyncSender<Result<u64>>) {
