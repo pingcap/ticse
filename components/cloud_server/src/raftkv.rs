@@ -2,22 +2,28 @@
 
 use std::{
     borrow::Cow,
+    cell::UnsafeCell,
     fmt::{self, Debug, Display, Formatter},
     io::Error as IoError,
     mem,
     num::NonZeroU64,
+    pin::Pin,
     result,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
+    task::Poll,
     time::Duration,
 };
 
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CfName, KvEngine, MvccProperties, CF_DEFAULT, CF_LOCK, CF_WRITE};
+use futures::{task::AtomicWaker, Future, Stream, StreamExt};
 use kvproto::{
     errorpb,
     kvrpcpb::{Context, IsolationLevel},
-    metapb,
     raft_cmdpb::{
         CmdType, CustomRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, Request,
         Response,
@@ -31,6 +37,7 @@ use raftstore::coprocessor::{
     dispatcher::BoxReadIndexObserver, Coprocessor, CoprocessorHost, ReadIndexObserver,
 };
 use rfstore::{
+    store,
     store::{
         rlog, Callback as StoreCallback, CustomBuilder, ReadIndexContext, ReadResponse,
         RegionSnapshot, WriteResponse,
@@ -43,15 +50,18 @@ use tikv::{
     storage::{
         self,
         kv::{
-            self, write_modifies, Callback, Engine, Error as KvError, ErrorInner as KvErrorInner,
-            ExtCallback, Modify, SnapContext, WriteData,
+            self, Engine, Error as KvError, ErrorInner as KvErrorInner, Modify, SnapContext,
+            WriteData,
         },
     },
 };
-use tikv_util::{codec::number::NumberEncoder, time::Instant};
+use tikv_kv::{OnAppliedCb, WriteEvent};
+use tikv_util::{
+    codec::number::NumberEncoder, future::paired_must_called_future_callback, time::Instant,
+};
 use txn_types::{
-    Key, Lock, LockType, ReqType, TimeStamp, TxnExtraScheduler, WriteBatchFlags, WriteRef,
-    WriteType,
+    Key, Lock, LockType, ReqType, TimeStamp, TxnExtra, TxnExtraScheduler, WriteBatchFlags,
+    WriteRef, WriteType,
 };
 
 #[derive(Debug, Error)]
@@ -73,19 +83,6 @@ pub enum Error {
 
     #[error("timeout after {0:?}")]
     Timeout(Duration),
-}
-
-fn get_status_kind_from_error(e: &Error) -> RequestStatusKind {
-    match *e {
-        Error::RequestFailed(ref header) => {
-            RequestStatusKind::from(storage::get_error_kind_from_header(header))
-        }
-        Error::Io(_) => RequestStatusKind::err_io,
-        Error::Server(_) => RequestStatusKind::err_server,
-        Error::InvalidResponse(_) => RequestStatusKind::err_invalid_resp,
-        Error::InvalidRequest(_) => RequestStatusKind::err_invalid_req,
-        Error::Timeout(_) => RequestStatusKind::err_timeout,
-    }
 }
 
 fn get_status_kind_from_engine_error(e: &kv::Error) -> RequestStatusKind {
@@ -111,6 +108,117 @@ impl From<Error> for kv::Error {
             Error::Server(e) => e.into(),
             e => box_err!(e),
         }
+    }
+}
+
+#[inline]
+pub fn new_request_header(ctx: &Context) -> RaftRequestHeader {
+    let mut header = RaftRequestHeader::default();
+    header.set_region_id(ctx.get_region_id());
+    header.set_peer(ctx.get_peer().clone());
+    header.set_region_epoch(ctx.get_region_epoch().clone());
+    if ctx.get_term() != 0 {
+        header.set_term(ctx.get_term());
+    }
+    header.set_sync_log(ctx.get_sync_log());
+    header.set_replica_read(ctx.get_replica_read());
+    header
+}
+
+pub fn drop_snapshot_callback<T>() -> kv::Result<T> {
+    let bt = backtrace::Backtrace::new();
+    warn!("async snapshot callback is dropped"; "backtrace" => ?bt);
+    let mut err = errorpb::Error::default();
+    err.set_message("async snapshot callback is dropped".to_string());
+    Err(kv::Error::from(kv::ErrorInner::Request(err)))
+}
+
+struct WriteResCore {
+    ev: AtomicU8,
+    result: UnsafeCell<Option<kv::Result<()>>>,
+    wake: AtomicWaker,
+}
+
+struct WriteResSub {
+    notified_ev: u8,
+    core: Arc<WriteResCore>,
+}
+
+unsafe impl Send for WriteResSub {}
+
+impl Stream for WriteResSub {
+    type Item = WriteEvent;
+
+    #[inline]
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let mut s = self.as_mut();
+        let mut cur_ev = s.core.ev.load(Ordering::Acquire);
+        if cur_ev == s.notified_ev {
+            s.core.wake.register(cx.waker());
+            cur_ev = s.core.ev.load(Ordering::Acquire);
+            if cur_ev == s.notified_ev {
+                return Poll::Pending;
+            }
+        }
+        s.notified_ev = cur_ev;
+        match cur_ev {
+            WriteEvent::EVENT_PROPOSED => Poll::Ready(Some(WriteEvent::Proposed)),
+            WriteEvent::EVENT_COMMITTED => Poll::Ready(Some(WriteEvent::Committed)),
+            u8::MAX => {
+                let result = unsafe { (*s.core.result.get()).take().unwrap() };
+                Poll::Ready(Some(WriteEvent::Finished(result)))
+            }
+            e => panic!("unexpected event {}", e),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct WriteResFeed {
+    core: Arc<WriteResCore>,
+}
+
+unsafe impl Send for WriteResFeed {}
+
+impl WriteResFeed {
+    fn pair() -> (Self, WriteResSub) {
+        let core = Arc::new(WriteResCore {
+            ev: AtomicU8::new(0),
+            result: UnsafeCell::new(None),
+            wake: AtomicWaker::new(),
+        });
+        (
+            Self { core: core.clone() },
+            WriteResSub {
+                notified_ev: 0,
+                core,
+            },
+        )
+    }
+
+    fn notify_proposed(&self) {
+        self.core
+            .ev
+            .store(WriteEvent::EVENT_PROPOSED, Ordering::Release);
+        self.core.wake.wake();
+    }
+
+    fn notify_committed(&self) {
+        self.core
+            .ev
+            .store(WriteEvent::EVENT_COMMITTED, Ordering::Release);
+        self.core.wake.wake();
+    }
+
+    fn notify(&self, result: kv::Result<()>) {
+        unsafe {
+            (*self.core.result.get()) = Some(result);
+        }
+        self.core.ev.store(u8::MAX, Ordering::Release);
+        self.core.wake.wake();
     }
 }
 
@@ -181,93 +289,6 @@ impl RaftKv {
         header.set_replica_read(ctx.get_replica_read());
         header
     }
-
-    fn exec_snapshot(
-        &self,
-        ctx: SnapContext<'_>,
-        req: Request,
-        cb: Callback<CmdRes>,
-    ) -> Result<()> {
-        let mut header = self.new_request_header(ctx.pb_ctx);
-        if ctx.pb_ctx.get_stale_read() && !ctx.start_ts.is_zero() {
-            let mut data = [0u8; 8];
-            (&mut data[..])
-                .encode_u64(ctx.start_ts.into_inner())
-                .unwrap();
-            header.set_flags(WriteBatchFlags::STALE_READ.bits());
-            header.set_flag_data(data.into());
-        }
-        let mut cmd = RaftCmdRequest::default();
-        cmd.set_header(header);
-        cmd.set_requests(vec![req].into());
-        self.router
-            .read(
-                ctx.read_id,
-                cmd,
-                StoreCallback::Read(Box::new(move |resp| {
-                    cb(on_read_result(resp).map_err(Error::into));
-                })),
-            )
-            .map_err(From::from)
-    }
-
-    fn exec_write_requests(
-        &self,
-        ctx: &Context,
-        mut batch: WriteData,
-        write_cb: Callback<CmdRes>,
-        proposed_cb: Option<ExtCallback>,
-        committed_cb: Option<ExtCallback>,
-    ) -> Result<()> {
-        #[cfg(feature = "failpoints")]
-        {
-            // If rid is some, only the specified region reports error.
-            // If rid is None, all regions report error.
-            let raftkv_early_error_report_fp = || -> Result<()> {
-                fail_point!("raftkv_early_error_report", |rid| {
-                    let region_id = ctx.get_region_id();
-                    rid.and_then(|rid| {
-                        let rid: u64 = rid.parse().unwrap();
-                        if rid == region_id { None } else { Some(()) }
-                    })
-                    .ok_or_else(|| RaftServerError::RegionNotFound(region_id, None).into())
-                });
-                Ok(())
-            };
-            raftkv_early_error_report_fp()?;
-        }
-
-        let req = modifies_to_requests(ctx, &mut batch);
-        let txn_extra = batch.extra;
-        let mut header = self.new_request_header(ctx);
-        if txn_extra.one_pc {
-            header.set_flags(WriteBatchFlags::ONE_PC.bits());
-        }
-
-        let mut cmd = RaftCmdRequest::default();
-        cmd.set_header(header);
-        cmd.set_custom_request(req);
-
-        if let Some(tx) = self.txn_extra_scheduler.as_ref() {
-            if !txn_extra.is_empty() {
-                tx.schedule(txn_extra);
-            }
-        }
-
-        let cb = StoreCallback::write_ext(
-            Box::new(move |resp| {
-                write_cb(on_write_result(resp).map_err(Error::into));
-            }),
-            proposed_cb,
-            committed_cb,
-        );
-        if let Some(deadline) = batch.deadline {
-            self.router.send_command_with_deadline(cmd, cb, deadline);
-        } else {
-            self.router.send_command(cmd, cb);
-        }
-        Ok(())
-    }
 }
 
 fn invalid_resp_type(exp: CmdType, act: CmdType) -> Error {
@@ -294,119 +315,169 @@ impl Engine for RaftKv {
     type Snap = RegionSnapshot;
     type Local = kvengine::Engine;
 
-    fn kv_engine(&self) -> kvengine::Engine {
-        self.engine.clone()
+    fn kv_engine(&self) -> Option<kvengine::Engine> {
+        Some(self.engine.clone())
     }
 
-    fn snapshot_on_kv_engine(&self, start_key: &[u8], end_key: &[u8]) -> kv::Result<Self::Snap> {
-        let mut region = metapb::Region::default();
-        region.set_start_key(start_key.to_owned());
-        region.set_end_key(end_key.to_owned());
-        // Use a fake peer to avoid panic.
-        region.mut_peers().push(Default::default());
-        Ok(RegionSnapshot::from_raw(&self.engine, &region))
+    fn modify_on_kv_engine(&self, _modifies: HashMap<u64, Vec<Modify>>) -> kv::Result<()> {
+        panic!();
     }
 
-    fn modify_on_kv_engine(&self, mut modifies: Vec<Modify>) -> kv::Result<()> {
-        for modify in &mut modifies {
-            match modify {
-                Modify::Delete(_, ref mut key) => {
-                    let bytes = keys::data_key(key.as_encoded());
-                    *key = Key::from_encoded(bytes);
-                }
-                Modify::Put(_, ref mut key, _) => {
-                    let bytes = keys::data_key(key.as_encoded());
-                    *key = Key::from_encoded(bytes);
-                }
-                Modify::DeleteRange(_, ref mut key1, ref mut key2, _) => {
-                    let bytes = keys::data_key(key1.as_encoded());
-                    *key1 = Key::from_encoded(bytes);
-                    let bytes = keys::data_end_key(key2.as_encoded());
-                    *key2 = Key::from_encoded(bytes);
-                }
-                Modify::PessimisticLock(ref mut key, _) => {
-                    let bytes = keys::data_key(key.as_encoded());
-                    *key = Key::from_encoded(bytes);
-                }
-            }
-        }
-        write_modifies(&self.engine, modifies)
-    }
-
+    type WriteRes = impl Stream<Item = WriteEvent> + Send + Unpin;
     fn async_write(
         &self,
         ctx: &Context,
-        batch: WriteData,
-        write_cb: Callback<()>,
-    ) -> kv::Result<()> {
-        self.async_write_ext(ctx, batch, write_cb, None, None)
-    }
-
-    fn async_write_ext(
-        &self,
-        ctx: &Context,
-        batch: WriteData,
-        write_cb: Callback<()>,
-        proposed_cb: Option<ExtCallback>,
-        committed_cb: Option<ExtCallback>,
-    ) -> kv::Result<()> {
-        fail_point!("raftkv_async_write");
-        if batch.modifies.is_empty() {
-            return Err(KvError::from(KvErrorInner::EmptyRequest));
-        }
+        mut batch: WriteData,
+        subscribed: u8,
+        on_applied: Option<OnAppliedCb>,
+    ) -> Self::WriteRes {
+        let mut res = (|| {
+            fail_point!("raftkv_async_write");
+            if batch.modifies.is_empty() {
+                return Err(KvError::from(KvErrorInner::EmptyRequest));
+            }
+            Ok(())
+        })();
 
         ASYNC_REQUESTS_COUNTER_VEC.write.all.inc();
         let begin_instant = Instant::now_coarse();
 
-        self.exec_write_requests(
-            ctx,
-            batch,
-            Box::new(move |res| match res {
+        if res.is_ok() {
+            // If rid is some, only the specified region reports error.
+            // If rid is None, all regions report error.
+            res = (|| {
+                fail_point!("raftkv_early_error_report", |rid| {
+                    let region_id = ctx.get_region_id();
+                    rid.and_then(|rid| {
+                        let rid: u64 = rid.parse().unwrap();
+                        if rid == region_id { None } else { Some(()) }
+                    })
+                    .ok_or_else(|| RaftServerError::RegionNotFound(region_id, None).into())
+                });
+                Ok(())
+            })();
+        }
+
+        let req = modifies_to_requests(ctx, &mut batch);
+        let txn_extra = batch.extra;
+        let mut header = self.new_request_header(ctx);
+        if txn_extra.one_pc {
+            header.set_flags(WriteBatchFlags::ONE_PC.bits());
+        }
+
+        let mut cmd = RaftCmdRequest::default();
+        cmd.set_header(header);
+        cmd.set_custom_request(req);
+
+        self.schedule_txn_extra(txn_extra);
+
+        let (tx, rx) = WriteResFeed::pair();
+        let proposed_cb = if !WriteEvent::subscribed_proposed(subscribed) {
+            None
+        } else {
+            let tx = tx.clone();
+            Some(Box::new(move || tx.notify_proposed()) as store::ExtCallback)
+        };
+        let committed_cb = if !WriteEvent::subscribed_committed(subscribed) {
+            None
+        } else {
+            let tx = tx.clone();
+            Some(Box::new(move || tx.notify_committed()) as store::ExtCallback)
+        };
+        let applied_tx = tx;
+        let applied_cb = Box::new(move |resp: WriteResponse| {
+            let mut res = match on_write_result(resp) {
                 Ok(CmdRes::Resp(_)) => {
+                    fail_point!("raftkv_async_write_finish");
+                    Ok(())
+                }
+                Ok(CmdRes::Snap(_)) => Err(box_err!("unexpect snapshot, should mutate instead.")),
+                Err(e) => Err(kv::Error::from(e)),
+            };
+            if let Some(cb) = on_applied {
+                cb(&mut res);
+            }
+            applied_tx.notify(res);
+        });
+
+        let cb = StoreCallback::write_ext(applied_cb, proposed_cb, committed_cb);
+        if res.is_ok() {
+            // TODO: do we need to support deadline?
+            self.router.send_command(cmd, cb);
+        }
+        rx.inspect(move |ev| {
+            let WriteEvent::Finished(res) = ev else { return };
+            match res {
+                Ok(()) => {
                     ASYNC_REQUESTS_COUNTER_VEC.write.success.inc();
                     ASYNC_REQUESTS_DURATIONS_VEC
                         .write
                         .observe(begin_instant.saturating_elapsed_secs());
-                    fail_point!("raftkv_async_write_finish");
-                    write_cb(Ok(()))
-                }
-                Ok(CmdRes::Snap(_)) => {
-                    write_cb(Err(box_err!("unexpect snapshot, should mutate instead.")))
                 }
                 Err(e) => {
-                    let status_kind = get_status_kind_from_engine_error(&e);
+                    let status_kind = get_status_kind_from_engine_error(e);
                     ASYNC_REQUESTS_COUNTER_VEC.write.get(status_kind).inc();
-                    write_cb(Err(e))
                 }
-            }),
-            proposed_cb,
-            committed_cb,
-        )
-        .map_err(|e| {
-            let status_kind = get_status_kind_from_error(&e);
-            ASYNC_REQUESTS_COUNTER_VEC.write.get(status_kind).inc();
-            e.into()
+            }
         })
     }
 
-    fn async_snapshot(&self, mut ctx: SnapContext<'_>, cb: Callback<Self::Snap>) -> kv::Result<()> {
-        fail_point!("raftkv_async_snapshot_err", |_| Err(box_err!(
-            "injected error for async_snapshot"
-        )));
+    type SnapshotRes = impl Future<Output = kv::Result<Self::Snap>> + Send;
+    fn async_snapshot(&mut self, mut ctx: SnapContext<'_>) -> Self::SnapshotRes {
+        let mut res: kv::Result<()> = (|| {
+            fail_point!("raftkv_async_snapshot_err", |_| {
+                Err(box_err!("injected error for async_snapshot"))
+            });
+            Ok(())
+        })();
 
         let mut req = Request::default();
         req.set_cmd_type(CmdType::Snap);
-        if !ctx.key_ranges.is_empty() && !ctx.start_ts.is_zero() {
-            req.mut_read_index().set_start_ts(ctx.start_ts.into_inner());
+        if !ctx.key_ranges.is_empty() && ctx.start_ts.map_or(false, |ts| !ts.is_zero()) {
+            req.mut_read_index()
+                .set_start_ts(ctx.start_ts.as_ref().unwrap().into_inner());
             req.mut_read_index()
                 .set_key_ranges(mem::take(&mut ctx.key_ranges).into());
         }
         ASYNC_REQUESTS_COUNTER_VEC.snapshot.all.inc();
         let begin_instant = Instant::now_coarse();
-        self.exec_snapshot(
-            ctx,
-            req,
-            Box::new(move |res| match res {
+        let (cb, f) = paired_must_called_future_callback(drop_snapshot_callback);
+
+        let mut header = new_request_header(ctx.pb_ctx);
+        let mut flags = 0;
+        if ctx.pb_ctx.get_stale_read() && ctx.start_ts.map_or(true, |ts| !ts.is_zero()) {
+            let mut data = [0u8; 8];
+            (&mut data[..])
+                .encode_u64(ctx.start_ts.unwrap_or_default().into_inner())
+                .unwrap();
+            flags |= WriteBatchFlags::STALE_READ.bits();
+            header.set_flag_data(data.into());
+        }
+        header.set_flags(flags);
+
+        let mut cmd = RaftCmdRequest::default();
+        cmd.set_header(header);
+        cmd.set_requests(vec![req].into());
+        if res.is_ok() {
+            res = self
+                .router
+                .read(
+                    ctx.read_id,
+                    cmd,
+                    StoreCallback::Read(Box::new(move |resp| {
+                        cb(on_read_result(resp).map_err(Error::into));
+                    })),
+                )
+                .map_err(kv::Error::from);
+        }
+        async move {
+            let res = match res {
+                Ok(()) => f
+                    .await
+                    .map_err(|_| tikv_kv::ErrorInner::Other(box_err!("canceled")))?,
+                Err(e) => Err(e),
+            };
+            match res {
                 Ok(CmdRes::Resp(mut r)) => {
                     let e = if r
                         .get(0)
@@ -418,27 +489,22 @@ impl Engine for RaftKv {
                     } else {
                         invalid_resp_type(CmdType::Snap, r[0].get_cmd_type()).into()
                     };
-                    cb(Err(e))
+                    Err(e)
                 }
                 Ok(CmdRes::Snap(s)) => {
                     ASYNC_REQUESTS_DURATIONS_VEC
                         .snapshot
                         .observe(begin_instant.saturating_elapsed_secs());
                     ASYNC_REQUESTS_COUNTER_VEC.snapshot.success.inc();
-                    cb(Ok(s))
+                    Ok(s)
                 }
                 Err(e) => {
                     let status_kind = get_status_kind_from_engine_error(&e);
                     ASYNC_REQUESTS_COUNTER_VEC.snapshot.get(status_kind).inc();
-                    cb(Err(e))
+                    Err(e)
                 }
-            }),
-        )
-        .map_err(|e| {
-            let status_kind = get_status_kind_from_error(&e);
-            ASYNC_REQUESTS_COUNTER_VEC.snapshot.get(status_kind).inc();
-            e.into()
-        })
+            }
+        }
     }
 
     fn get_mvcc_properties_cf(
@@ -450,6 +516,14 @@ impl Engine for RaftKv {
     ) -> Option<MvccProperties> {
         // TODO(x)
         None
+    }
+
+    fn schedule_txn_extra(&self, txn_extra: TxnExtra) {
+        if let Some(tx) = self.txn_extra_scheduler.as_ref() {
+            if !txn_extra.is_empty() {
+                tx.schedule(txn_extra);
+            }
+        }
     }
 }
 
@@ -476,7 +550,8 @@ impl Coprocessor for ReplicaReadLockChecker {}
 impl ReadIndexObserver for ReplicaReadLockChecker {
     fn on_step(&self, msg: &mut eraftpb::Message, role: StateRole) {
         // Only check and return result if the current peer is a leader.
-        // If it's not a leader, the read index request will be redirected to the leader later.
+        // If it's not a leader, the read index request will be redirected to the leader
+        // later.
         if msg.get_msg_type() != MessageType::MsgReadIndex || role != StateRole::Leader {
             return;
         }
@@ -526,50 +601,52 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
     }
 }
 
-/**
-Reconstruct transaction operations from separated modifications.
-
-pessimistic_lock
-    modify::put lock(pessimistic)
-
-prewrite
-    optional modify::put cf_default
-    | modify::put cf_lock
-
-1pc
-    optional modify::put cf_default
-    optional modify::del cf_lock
-    | modify::put cf_write:put
-    | modify::put cf_write:del
-
-commit
-    modify:put cf_write + modify::del cf_lock
-
-rollback
-    modify:del cf_lock
-    | modify::put cf_write::put overlapped + modify:del cf_lock + optional modify::del cf_write(collapse rollback)
-    | modify::put cf_write::rollback + optional modify::del cf_write(collapse rollback)
-    | modify::put cf_write::rollback + modify:del cf_lock + optional modify::del cf_write(collapse rollback)
-    | modify::put cf_lock(has rollback_ts) + modify:put cf_write:rollback + optional modify::del cf_write(collapse rollback)
-
-pessimistic_rollback
-    modify::del cf_lock(pessimistic)
-
-check_txn_status
-    | pessimistic_lock(push min_commit_ts)
-    | prewrite(push min_commit_ts)
-    | pessimistic_rollback
-    | rollback
-
-CheckSecondaryLocks
-    rollback
-
-ResolveLock
-    commit and rollback
-
-Heartbeat
-    modify::put cf_lock(optimistc or pessimistic)
-*/
+/// Reconstruct transaction operations from separated modifications.
+///
+/// pessimistic_lock
+/// modify::put lock(pessimistic)
+///
+/// prewrite
+/// optional modify::put cf_default
+/// | modify::put cf_lock
+///
+/// 1pc
+/// optional modify::put cf_default
+/// optional modify::del cf_lock
+/// | modify::put cf_write:put
+/// | modify::put cf_write:del
+///
+/// commit
+/// modify:put cf_write + modify::del cf_lock
+///
+/// rollback
+/// modify:del cf_lock
+/// | modify::put cf_write::put overlapped + modify:del cf_lock +
+///   optional modify::del cf_write(collapse rollback)
+/// | modify::put cf_write::rollback +
+///   optional modify::del cf_write(collapse rollback)
+/// | modify::put cf_write::rollback + modify:del cf_lock +
+///   optional modify::del cf_write(collapse rollback)
+/// | modify::put cf_lock(has rollback_ts) + modify:put cf_write:rollback +
+///   optional modify::del cf_write(collapse rollback)
+///
+/// pessimistic_rollback
+/// modify::del cf_lock(pessimistic)
+///
+/// check_txn_status
+/// | pessimistic_lock(push min_commit_ts)
+/// | prewrite(push min_commit_ts)
+/// | pessimistic_rollback
+/// | rollback
+///
+/// CheckSecondaryLocks
+/// rollback
+///
+/// ResolveLock
+/// commit and rollback
+///
+/// Heartbeat
+/// modify::put cf_lock(optimistc or pessimistic)
 pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomRequest {
     let builder = &mut rlog::CustomBuilder::new();
     let modifies = std::mem::take(&mut data.modifies);
@@ -746,7 +823,8 @@ fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
                 // Lock deletion is carried on putting write.
             }
             Modify::Put(CF_LOCK, ..) => {
-                // The EXTRA_CF ensures no overlapped rollback and commit record, so we ignore them.
+                // The EXTRA_CF ensures no overlapped rollback and commit
+                // record, so we ignore them.
             }
             Modify::Delete(CF_WRITE, _) => {
                 // No need to collapse rollback write due to the EXTRA_CF.
@@ -754,8 +832,9 @@ fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
             _ => unreachable!("unexpected modify: {:?}", m),
         }
     }
-    // Non-pessimistic lock in a pessimistic transaction doesn't check write and rollback record
-    // during prewrite, so rollback record and lock may both exist. In this case, we delete the lock only.
+    // Non-pessimistic lock in a pessimistic transaction doesn't check write and
+    // rollback record during prewrite, so rollback record and lock may both
+    // exist. In this case, we delete the lock only.
     for delete_only in deleted_locks {
         let raw_key = delete_only.into_raw().unwrap();
         builder.append_rollback(&raw_key, 0, true);
@@ -834,13 +913,15 @@ mod tests {
         sync::{mpsc, Mutex},
     };
 
+    use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
     use tikv_kv::RocksEngine;
     use txn_types::SHORT_VALUE_MAX_LEN;
     use uuid::Uuid;
 
     use super::*;
 
-    // This test ensures `ReplicaReadLockChecker` won't change UUID context of read index.
+    // This test ensures `ReplicaReadLockChecker` won't change UUID context of read
+    // index.
     #[test]
     fn test_replica_read_lock_checker_for_single_uuid() {
         let cm = ConcurrencyManager::new(1.into());
@@ -885,46 +966,29 @@ mod tests {
         type Snap = <RocksEngine as Engine>::Snap;
         type Local = <RocksEngine as Engine>::Local;
 
-        fn kv_engine(&self) -> Self::Local {
+        fn kv_engine(&self) -> Option<Self::Local> {
             self.base.kv_engine()
         }
 
-        fn snapshot_on_kv_engine(
-            &self,
-            start_key: &[u8],
-            end_key: &[u8],
-        ) -> kv::Result<Self::Snap> {
-            self.base.snapshot_on_kv_engine(start_key, end_key)
-        }
-
-        fn modify_on_kv_engine(&self, modifies: Vec<Modify>) -> kv::Result<()> {
+        fn modify_on_kv_engine(&self, modifies: HashMap<u64, Vec<Modify>>) -> kv::Result<()> {
             self.base.modify_on_kv_engine(modifies)
         }
 
-        fn async_snapshot(&self, ctx: SnapContext<'_>, cb: Callback<Self::Snap>) -> kv::Result<()> {
-            self.base.async_snapshot(ctx, cb)
+        type SnapshotRes = <RocksEngine as Engine>::SnapshotRes;
+        fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
+            self.base.async_snapshot(ctx)
         }
 
+        type WriteRes = <RocksEngine as Engine>::WriteRes;
         fn async_write(
             &self,
             ctx: &Context,
             batch: WriteData,
-            write_cb: Callback<()>,
-        ) -> kv::Result<()> {
-            self.async_write_ext(ctx, batch, write_cb, None, None)
-        }
-
-        fn async_write_ext(
-            &self,
-            ctx: &Context,
-            batch: WriteData,
-            write_cb: Callback<()>,
-            proposed_cb: Option<ExtCallback>,
-            committed_cb: Option<ExtCallback>,
-        ) -> kv::Result<()> {
+            subscribed: u8,
+            on_applied: Option<OnAppliedCb>,
+        ) -> Self::WriteRes {
             self.set_write_data(&batch);
-            self.base
-                .async_write_ext(ctx, batch, write_cb, proposed_cb, committed_cb)
+            self.base.async_write(ctx, batch, subscribed, on_applied)
         }
     }
 
@@ -932,16 +996,18 @@ mod tests {
     fn test_custom_raft_log() {
         use kvproto::kvrpcpb::AssertionLevel;
         use tikv::storage::{
-            kv::TestEngineBuilder, lock_manager::DummyLockManager, test_util::expect_ok_callback,
+            kv::TestEngineBuilder, lock_manager::MockLockManager, test_util::expect_ok_callback,
             txn::commands, TestStorageBuilderApiV1,
         };
         use txn_types::Mutation;
 
         let engine = MockEngine::new(TestEngineBuilder::new().build().unwrap());
-        let storage =
-            TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine.clone(), DummyLockManager {})
-                .build()
-                .unwrap();
+        let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(
+            engine.clone(),
+            MockLockManager::new(),
+        )
+        .build()
+        .unwrap();
         let (tx, rx) = mpsc::channel();
         let get_modify_value = |modify: &_| match modify {
             Modify::Put(_, _, v) => v.clone(),
@@ -1013,6 +1079,7 @@ mod tests {
                         false,
                         (ts + 1).into(),
                         Default::default(),
+                        false,
                         false,
                         Context::default(),
                     ),
@@ -1131,9 +1198,12 @@ mod tests {
             vec![
                 (
                     Mutation::make_put(Key::from_raw(b"k1"), b"v1".to_vec()),
-                    true,
+                    DoPessimisticCheck,
                 ),
-                (Mutation::make_lock(Key::from_raw(b"k2")), false),
+                (
+                    Mutation::make_lock(Key::from_raw(b"k2")),
+                    SkipPessimisticCheck,
+                ),
             ],
             b"k1",
             40,
@@ -1331,7 +1401,10 @@ mod tests {
         });
         assert_eq!(cnt, 1);
         pessimistic_prewrite(
-            vec![(Mutation::make_delete(Key::from_raw(b"k1")), true)],
+            vec![(
+                Mutation::make_delete(Key::from_raw(b"k1")),
+                DoPessimisticCheck,
+            )],
             b"k1",
             90,
             false,
@@ -1414,7 +1487,8 @@ mod tests {
         });
         assert_eq!(cnt, 1);
 
-        // Rollback a missing lock and there is a lock of another async-commit transaction.
+        // Rollback a missing lock and there is a lock of another async-commit
+        // transaction.
         prewrite(
             vec![Mutation::make_put(Key::from_raw(b"k1"), b"v1".to_vec())],
             b"k1",
