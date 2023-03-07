@@ -163,6 +163,11 @@ pub fn restore_keyspace(
     restore_snapshots(runtime, pd_client.clone(), snapshots)?;
     step!("Restore {snapshots_count} regions");
 
+    let files = cluster.get_all_shard_files();
+    if let Err(e) = retain_sst_files(files, &dfs) {
+        return Err(box_err!("Fail to retain restored sst files in s3. {:?}", e));
+    }
+
     Ok(())
 }
 
@@ -309,11 +314,6 @@ impl BackupCluster {
             )?;
         }
         cluster.load_shards()?;
-
-        let files = cluster.get_all_shard_files();
-        if let Err(e) = retain_sst_files(files, &dfs) {
-            return Err(box_err!("Fail to retain restored sst files in s3. {:?}", e));
-        }
 
         let stores_id: Vec<_> = cluster.get_all_stores_id().collect();
         for store_id in stores_id {
