@@ -425,7 +425,8 @@ pub(crate) struct Peer {
     /// preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
     /// The index which is skipped replicating to learner.
-    /// By now it is used to trigger TiFlash acquiring latest snapshot after "restore_shard".
+    /// By now it is used to trigger TiFlash acquiring latest snapshot after
+    /// "restore_shard".
     pub learner_skip_idx: u64,
 
     pub(crate) pending_remove: bool,
@@ -881,7 +882,7 @@ impl Peer {
                 continue;
             }
 
-            info!(
+            debug!(
                 "send raft msg";
                 "tag" => self.tag(),
                 "peer_id" => self.peer.get_id(),
