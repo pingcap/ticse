@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use futures::executor::block_on;
+use kvproto::metapb;
 use pd_client::PdClient;
 use test_cloud_server::{
     client::{RequestOptions, RequestPeerRole},
@@ -68,6 +69,7 @@ fn test_replica_read() {
     for i in 0..DATA_COUNT {
         let (val, ctx) =
             client.must_get_key_version_opt(&i_to_key(i), u64::MAX, put_time, &options);
+        assert_eq!(ctx.get_peer().get_role(), metapb::PeerRole::Learner);
         assert_eq!(ctx.get_peer().get_id(), learner_peer.id);
         assert_eq!(val, i_to_val(i));
     }

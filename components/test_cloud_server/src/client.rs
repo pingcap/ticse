@@ -135,7 +135,7 @@ impl RawRegion {
         &self.raw_end
     }
 
-    pub fn get_peers(&self) -> &[Peer] {
+    pub fn peers(&self) -> &[Peer] {
         &self.peers
     }
 }

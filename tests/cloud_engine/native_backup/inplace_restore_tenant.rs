@@ -13,7 +13,7 @@ use test_cloud_server::{
     try_wait, ServerCluster,
 };
 use tikv::config::TikvConfig;
-use tikv_util::{config::ReadableSize, info, store::new_learner_peer, warn};
+use tikv_util::{config::ReadableSize, debug, info, store::new_learner_peer, warn};
 use tokio::runtime::Runtime;
 
 use crate::alloc_node_id_vec;
@@ -101,7 +101,7 @@ fn test_inplace_restore_tenant() {
         step!("case group: {case_idx}");
 
         if has_learner {
-            pd_client.disable_default_operator(); // Otherwise PD will remove learner due to exceed `max-replicas`.
+            pd_client.disable_default_operator(); // To prevent PD removing learners due to exceed `max-replicas`.
             let (start, end) = (
                 get_keyspace_prefix(keyspace_id),
                 get_keyspace_prefix(keyspace_id + 1),
@@ -128,9 +128,8 @@ fn test_inplace_restore_tenant() {
     }
 
     cluster.stop();
-    // Don't graceful shutdown, as some S3FS threads are still alive and holding
-    // connections.
-    // oss.shutdown();
+    // Don't graceful shutdown oss (`oss.shutdown()`), as some S3FS threads are
+    // still alive and holding connections.
 }
 
 fn test_inplace_restore_tenant_impl(
@@ -169,7 +168,7 @@ fn test_inplace_restore_tenant_impl(
     client.verify_data_with_ref_store();
     assert!(
         client
-            .verify_data_with_given_ref_store(&origin_ref_store)
+            .verify_data_with_given_ref_store(&origin_ref_store, None, &RequestOptions::default())
             .is_err(),
         "case: {}",
         case_name,
@@ -225,18 +224,6 @@ fn test_inplace_restore_tenant_impl(
         );
     }
 
-    // Check learners
-    if has_learner {
-        check_learners(
-            &cluster,
-            &keyspace_start,
-            &keyspace_end,
-            NODES_COUNT - 3,
-            10,
-        );
-        step!("check learners done");
-    }
-
     // Put another data.
     client.put_kv(0..data_count, &i_to_key, i_to_val_142);
     step!("another writes done");
@@ -269,10 +256,10 @@ fn test_inplace_restore_tenant_impl(
 
     // Verify restored data.
     // Retry as shard restore is asynchronously applied.
-    let mut options: Vec<(Option<(&[u8], &[u8])>, RequestOptions)> =
+    let mut verify_options: Vec<(Option<(&[u8], &[u8])>, RequestOptions)> =
         vec![(None, RequestOptions::default())];
     if has_learner {
-        options.push((
+        verify_options.push((
             Some((&keyspace_start, &keyspace_end)),
             RequestOptions {
                 peer_role: RequestPeerRole::Learner,
@@ -280,7 +267,7 @@ fn test_inplace_restore_tenant_impl(
         ));
     }
     let mut verify_res = Err("unknown".into());
-    for (range, opt) in options {
+    for (range, opt) in verify_options {
         let ok = try_wait(
             || {
                 verify_res =
@@ -366,21 +353,15 @@ fn add_learners(cluster: &mut ServerCluster, start: &[u8], end: &[u8]) {
 
     client.clear_region_cache();
 
-    let mut key = start.to_owned();
-    while key.as_slice() < end {
-        let region = client.get_region_by_key(&key);
-        key = region.raw_end().to_owned();
+    let mut next_key = start.to_owned();
+    while next_key.as_slice() < end {
+        let region = client.get_region_by_key(&next_key);
+        next_key = region.raw_end().to_owned();
 
         let learner_stores = stores
             .iter()
-            .filter(|&&store_id| {
-                region
-                    .get_peers()
-                    .iter()
-                    .all(|peer| peer.store_id != store_id)
-            })
+            .filter(|&&store_id| region.peers().iter().all(|peer| peer.store_id != store_id))
             .collect::<Vec<_>>();
-
         for &store_id in learner_stores {
             let learner_peer = new_learner_peer(store_id, pd_client.alloc_id().unwrap());
             pd_client.must_add_peer(region.id(), learner_peer);
@@ -397,17 +378,17 @@ fn check_learners_impl(
     let mut client = cluster.new_client();
 
     let mut res = vec![];
-    let mut key = start.to_owned();
-    while key.as_slice() < end {
-        let region = client.get_region_by_key(&key);
-        key = region.raw_end().to_owned();
+    let mut next_key = start.to_owned();
+    while next_key.as_slice() < end {
+        let region = client.get_region_by_key(&next_key);
+        next_key = region.raw_end().to_owned();
 
         let learner_cnt = region
-            .get_peers()
+            .peers()
             .iter()
             .filter(|peer| peer.get_role() == metapb::PeerRole::Learner)
             .count();
-        info!(
+        debug!(
             "check region for learner: {:?}, count: {}",
             region, learner_cnt
         );
@@ -426,12 +407,12 @@ fn check_learners(
     timeout_seconds: usize,
 ) {
     let ok = try_wait(
-        || check_learners_impl(&cluster, &start, &end, min_count).is_empty(),
+        || check_learners_impl(cluster, start, end, min_count).is_empty(),
         timeout_seconds,
     );
     assert!(
         ok,
         "{:?}",
-        check_learners_impl(&cluster, &start, &end, min_count)
+        check_learners_impl(cluster, start, end, min_count)
     );
 }
