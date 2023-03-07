@@ -6,7 +6,7 @@ use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::Request;
 use hyper::Body;
-use kvengine::dfs::{DFS, S3FS};
+use kvengine::dfs::{DFS, S3Fs};
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
@@ -163,7 +163,7 @@ macro_rules! step_error( ($($args:tt)+) => {
     eprintln!("[{}] {}", now(), msg);
 };);
 
-pub fn retain_sst_files(file_ids: Vec<u64>, s3fs: &S3FS) -> Result<()> {
+pub fn retain_sst_files(file_ids: Vec<u64>, s3fs: &S3Fs) -> Result<()> {
     let runtime = s3fs.get_runtime();
     let file_cnt = file_ids.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(file_cnt);
@@ -189,7 +189,7 @@ pub fn retain_sst_files(file_ids: Vec<u64>, s3fs: &S3FS) -> Result<()> {
     }
 }
 
-async fn retain_s3_file(fs: S3FS, file_id: u64, tx: SyncSender<Result<u64>>) {
+async fn retain_s3_file(fs: S3Fs, file_id: u64, tx: SyncSender<Result<u64>>) {
     match fs.retain_file(file_id).await {
         Ok(()) => tx.send(Ok(file_id)).unwrap(),
         Err(e) => tx
