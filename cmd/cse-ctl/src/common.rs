@@ -166,7 +166,7 @@ macro_rules! step_error( ($($args:tt)+) => {
 pub fn retain_sst_files(file_ids: Vec<u64>, s3fs: &S3Fs) -> Result<()> {
     let runtime = s3fs.get_runtime();
     let file_cnt = file_ids.len();
-    let (tx, rx) = std::sync::mpsc::sync_channel(file_cnt);
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
     for id in file_ids {
         runtime.spawn(retain_s3_file(s3fs.clone(), id, tx.clone()));
     }
