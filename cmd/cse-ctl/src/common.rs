@@ -172,7 +172,7 @@ pub fn retain_sst_files(file_ids: Vec<u64>, s3fs: &S3Fs) -> Result<()> {
     let mut idx = 0;
     let mut total_cnt = 0;
     while idx < file_ids.len() {
-        let end_idx = std::cmp::min(file_ids.len() - idx, MAX_S3_REQ_BATCH_SIZE);
+        let end_idx = idx + std::cmp::min(file_ids.len() - idx, MAX_S3_REQ_BATCH_SIZE);
         total_cnt += retain_sst_files_in_batch(&file_ids[idx..end_idx], s3fs)?;
         idx = end_idx;
         // To avoid too much request to cause s3 SlowDown issue.
