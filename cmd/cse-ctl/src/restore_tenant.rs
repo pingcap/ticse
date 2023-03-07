@@ -117,7 +117,7 @@ pub fn restore_keyspace(
         &cluster_backup,
         working_path,
         pd_client.clone(),
-        dfs,
+        dfs.clone(),
         keyspace_id,
     )?;
     step!("Restore {} shards from backup", cluster.shards_count());
@@ -285,7 +285,7 @@ impl BackupCluster {
         let mut cluster = Self {
             path,
             pd_client,
-            dfs: dfs.clone(),
+            dfs,
             keyspace_id,
             keyspace_prefix,
             backup_ts: cluster_meta.backup_ts,
