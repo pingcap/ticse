@@ -479,7 +479,7 @@ mod tests {
         let mut oss = ObjectStorageService::new(base_dir.path());
         oss.start_server();
 
-        let s3fs = S3FS::new(
+        let s3fs = S3Fs::new(
             "oss_test".to_string(),
             format!("http://127.0.0.1:{}", oss.port()),
             "admin".to_string(),

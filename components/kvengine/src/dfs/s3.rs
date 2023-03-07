@@ -621,8 +621,8 @@ impl Dfs for S3Fs {
             if !self.hostname.contains("ksyuncs.com") {
                 return;
             }
-            // ks3 doesn't support copy object with tagging, workaround to send another request.
-            // TODO: remove it when KS3 fixed the compatibility issue.
+            // ks3 doesn't support copy object with tagging, workaround to send another
+            // request. TODO: remove it when KS3 fixed the compatibility issue.
             let mut req = self.new_tagging_request("PUT", &key);
             let tagging = Tagging::new_single_deleted();
             let tagging_xml = quick_xml::se::to_string(&tagging).unwrap();
