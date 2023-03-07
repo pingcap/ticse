@@ -1,6 +1,6 @@
 [package]
 name = "cloud_server"
-version = "6.1.0"
+version = "6.5.0"
 license = "Apache-2.0"
 edition = "2018"
 publish = false
@@ -28,8 +28,8 @@ nortcheck = ["engine_rocks/nortcheck"]
 [dependencies]
 api_version = { path = "../api_version" }
 async-stream = "0.2"
-backup = { path = "../backup", default-features = false }
 backtrace = "0.3"
+backup = { path = "../backup", default-features = false }
 bytes = "1.0"
 cdc = { path = "../cdc", default-features = false }
 chrono = "0.4"
