@@ -38,14 +38,16 @@ impl RaftApplyState {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub(crate) struct RaftState {
+pub struct RaftState {
     pub(crate) term: u64,
     pub(crate) vote: u64,
     pub(crate) commit: u64,
     pub(crate) last_index: u64,
-    /// `ShardMeta` is changed by preprocessed committed entries. When recovering, we can't replay
-    /// entries from applied_index to committed_index directly, because some committed entries may
-    /// not be preprocessed, so we record `last_preprocessed_index` to replay to it.
+    /// `ShardMeta` is changed by preprocessed committed entries. When
+    /// recovering, we can't replay entries from applied_index to
+    /// committed_index directly, because some committed entries may
+    /// not be preprocessed, so we record `last_preprocessed_index` to replay to
+    /// it.
     pub(crate) last_preprocessed_index: u64,
 }
 
@@ -60,7 +62,7 @@ impl RaftState {
         buf.freeze()
     }
 
-    pub(crate) fn unmarshal(&mut self, mut data: &[u8]) {
+    pub fn unmarshal(&mut self, mut data: &[u8]) {
         self.term = data.get_u64_le();
         self.vote = data.get_u64_le();
         self.commit = data.get_u64_le();
@@ -68,7 +70,7 @@ impl RaftState {
         self.last_preprocessed_index = data.get_u64_le();
     }
 
-    pub(crate) fn get_hard_state(&self) -> eraftpb::HardState {
+    pub fn get_hard_state(&self) -> eraftpb::HardState {
         let mut hs = eraftpb::HardState::default();
         hs.set_term(self.term);
         hs.set_vote(self.vote);

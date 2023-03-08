@@ -16,8 +16,8 @@ use protobuf::Message;
 use crate::{
     table::{
         blobtable::blobtable::BlobTable,
-        memtable::{CFTable, Hint},
-        sstable::{InMemFile, L0Table, SSTable},
+        memtable::{CfTable, Hint},
+        sstable::{InMemFile, L0Table, SsTable},
         table,
     },
     *,
@@ -27,6 +27,12 @@ pub struct Item<'a> {
     val: table::Value,
     pub path: AccessPath,
     phantom: PhantomData<&'a i32>,
+
+    // Uses to hold the value's memory when necessary, so that the life time of val can be at least
+    // long as the life time of Item itself. This is necessary when the caller is not responsible
+    // (or impossible) to manage the life time. e.g. During point get, caller does not hold the
+    // memory as in scan (held by the iterator).
+    val_mem_holder: Option<Vec<u8>>,
 }
 
 impl std::ops::Deref for Item<'_> {
@@ -43,6 +49,7 @@ impl Item<'_> {
             val: table::Value::new(),
             path: AccessPath::default(),
             phantom: Default::default(),
+            val_mem_holder: None,
         }
     }
 }
@@ -65,7 +72,7 @@ impl SnapAccess {
         Self { core }
     }
 
-    pub async fn from_change_set(dfs: Arc<dyn dfs::DFS>, change_set: pb::ChangeSet) -> Self {
+    pub async fn from_change_set(dfs: Arc<dyn dfs::Dfs>, change_set: pb::ChangeSet) -> Self {
         let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set).await);
         Self { core }
     }
@@ -97,7 +104,7 @@ pub struct SnapAccessCore {
 
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
-        let base_version = shard.base_version;
+        let base_version = shard.get_base_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
@@ -112,7 +119,7 @@ impl SnapAccessCore {
         }
     }
 
-    pub async fn from_change_set(dfs: Arc<dyn dfs::DFS>, change_set: pb::ChangeSet) -> Self {
+    pub async fn from_change_set(dfs: Arc<dyn dfs::Dfs>, change_set: pb::ChangeSet) -> Self {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
         if cs.has_snapshot() {
@@ -124,7 +131,7 @@ impl SnapAccessCore {
                 ids.insert(ln.id, ln.level);
             }
             for blob in snap.get_blob_creates() {
-                ids.insert(blob.id, BIT_BLOB);
+                ids.insert(blob.id, BLOB_LEVEL);
             }
         }
         let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(ids.len());
@@ -152,7 +159,7 @@ impl SnapAccessCore {
                         let l0_table = L0Table::new(Arc::new(file), None, true).unwrap();
                         cs.l0_tables.insert(id, l0_table);
                     } else {
-                        let ln_table = SSTable::new(Arc::new(file), None, level == 1).unwrap();
+                        let ln_table = SsTable::new(Arc::new(file), None, level == 1).unwrap();
                         cs.ln_tables.insert(id, ln_table);
                     }
                 }
@@ -174,7 +181,7 @@ impl SnapAccessCore {
             old_data.del_prefixes.clone(),
             old_data.truncate_ts,
             old_data.trim_over_bound,
-            vec![CFTable::new()],
+            vec![CfTable::new()],
             l0s,
             blob_tbls,
             scfs,
@@ -215,39 +222,36 @@ impl SnapAccessCore {
     }
 
     /// get an Item by key. Caller need to call is_some() before get_value.
-    /// We don't return Option because we may need AccessPath even if the item is none.
+    /// We don't return Option because we may need AccessPath even if the item
+    /// is none.
     pub fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
         let mut version = version;
         if version == 0 {
             version = u64::MAX;
         }
         let mut item = Item::new();
-        item.val = self.get_value(cf, key, version, &mut item.path);
+        item.val_mem_holder = Some(vec![]);
+        item.val = self.get_value(
+            cf,
+            key,
+            version,
+            &mut item.path,
+            item.val_mem_holder.as_mut().unwrap(),
+        );
         item
     }
 
-    fn fetch_value_data(&self, v: table::Value) -> Bytes {
+    pub fn fetch_from_blob_store(&self, v: &Item<'_>) -> Bytes {
         assert!(v.is_external_link());
-        let external_link = v.get_external_link();
-
-        let blobtable = match self.data.blob_table_map.get(&external_link.fid) {
-            Some(blobtable) => blobtable,
-            None => {
-                panic!(
-                    "blob table not found, fid: {}, shard id {}",
-                    external_link.fid, self.tag.id_ver.id
-                );
-            }
-        };
-        return match blobtable.get(external_link.offset, external_link.len) {
-            Ok(data) => data,
-            Err(_) => {
-                panic!(
-                    "blob table get failed, fid: {}, shard id {}",
-                    external_link.fid, self.tag.id_ver.id
-                );
-            }
-        };
+        if let Some(blob_table_map) = &self.data.blob_tbl_map {
+            let external_link = v.get_external_link();
+            let blob_table = blob_table_map.get(&external_link.fid).unwrap();
+            blob_table
+                .get(external_link.offset, external_link.len)
+                .unwrap()
+        } else {
+            panic!("Trying to fetch a blob but the file id map is missing");
+        }
     }
 
     fn get_value(
@@ -256,6 +260,7 @@ impl SnapAccessCore {
         key: &[u8],
         version: u64,
         path: &mut AccessPath,
+        val_mem_holder: &mut Vec<u8>,
     ) -> table::Value {
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
@@ -269,13 +274,15 @@ impl SnapAccessCore {
             path.mem_table += 1;
             if v.is_valid() {
                 assert!(!v.is_external_link());
-                return v;
+                val_mem_holder.resize(v.encoded_size(), 0);
+                v.encode(val_mem_holder.as_mut_slice());
+                return table::Value::decode(val_mem_holder.as_slice());
             }
         }
         let key_hash = farmhash::fingerprint64(key);
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let mut v = tbl.get(key, version, key_hash);
+                let v = tbl.get(key, version, key_hash, val_mem_holder);
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
                     if v.is_external_link() {
@@ -287,7 +294,7 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let mut v = lh.get(key, version, key_hash);
+            let v = lh.get(key, version, key_hash, val_mem_holder);
             path.ln += 1;
             if v.is_valid() {
                 if v.is_external_link() {
@@ -391,14 +398,16 @@ impl SnapAccessCore {
                 continue;
             }
             let l0_cf = l0_cf.as_ref().unwrap();
-            let val = l0_cf.get(key, u64::MAX, key_hash);
+            let mut val_mem_holder = vec![];
+            let val = l0_cf.get(key, u64::MAX, key_hash, &mut val_mem_holder);
             if val.is_valid() {
                 return !val.is_deleted();
             }
         }
         for l in self.data.get_cf(cf).levels.as_slice() {
             if let Some(tbl) = l.get_table(key) {
-                let val = tbl.get(key, u64::MAX, key_hash);
+                let mut val_mem_holder = vec![];
+                let val = tbl.get(key, u64::MAX, key_hash, &mut val_mem_holder);
                 if val.is_valid() {
                     return !val.is_deleted();
                 }
@@ -442,14 +451,17 @@ impl SnapAccessCore {
             l0.set_biggest(v.biggest().to_vec());
             snap.mut_l0_creates().push(l0);
         }
-        for v in &self.data.blob_tbls {
-            count += 1;
-            // FIXME: Overlap check
-            let mut blob = pb::BlobCreate::new();
-            blob.set_id(v.id());
-            blob.set_smallest(v.smallest_key().to_vec());
-            blob.set_biggest(v.biggest_key().to_vec());
-            snap.mut_blob_creates().push(blob);
+        if let Some(blob_tbl_map) = &self.data.blob_tbl_map {
+            for (k, v) in blob_tbl_map {
+                assert_eq!(k, &v.id());
+                count += 1;
+                // FIXME: Overlap check
+                let mut blob = pb::BlobCreate::new();
+                blob.set_id(v.id());
+                blob.set_smallest(v.smallest_key().to_vec());
+                blob.set_biggest(v.biggest_key().to_vec());
+                snap.mut_blob_creates().push(blob);
+            }
         }
         self.data.for_each_level(|cf, lh| {
             if cf == LOCK_CF {
@@ -517,22 +529,31 @@ impl SnapAccessCore {
 
     pub fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
         let mut item = Item::new();
-        item.val = self.get_newer_val(cf, key, version);
+        item.val_mem_holder = Some(vec![]);
+        item.val = self.get_newer_val(cf, key, version, item.val_mem_holder.as_mut().unwrap());
         item
     }
 
-    fn get_newer_val(&self, cf: usize, key: &[u8], version: u64) -> table::Value {
+    fn get_newer_val(
+        &self,
+        cf: usize,
+        key: &[u8],
+        version: u64,
+        val_mem_holder: &mut Vec<u8>,
+    ) -> table::Value {
         let key_hash = farmhash::fingerprint64(key);
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
             let v = tbl.get_newer(key, version);
             if v.is_valid() {
-                return v;
+                val_mem_holder.resize(v.encoded_size(), 0);
+                v.encode(val_mem_holder.as_mut_slice());
+                return table::Value::decode(val_mem_holder.as_slice());
             }
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let mut v = tbl.get_newer(key, version, key_hash);
+                let v = tbl.get_newer(key, version, key_hash, val_mem_holder);
                 if v.is_valid() {
                     if v.is_external_link() {
                         v.set_value(&self.fetch_value_data(v.clone()));
@@ -543,7 +564,7 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let mut v = lh.get_newer(key, version, key_hash);
+            let v = lh.get_newer(key, version, key_hash, val_mem_holder);
             if v.is_valid() {
                 if v.is_external_link() {
                     v.set_value(&self.fetch_value_data(v.clone()));
@@ -595,6 +616,7 @@ impl Iterator {
             val: self.val.clone(),
             path: AccessPath::default(),
             phantom: Default::default(),
+            val_mem_holder: None,
         }
     }
 
@@ -659,9 +681,9 @@ impl Iterator {
         self.val = table::Value::new();
     }
 
-    // seek would seek to the provided key if present. If absent, it would seek to the next smallest key
-    // greater than provided if iterating in the forward direction. Behavior would be reversed is
-    // iterating backwards.
+    // seek would seek to the provided key if present. If absent, it would seek to
+    // the next smallest key greater than provided if iterating in the forward
+    // direction. Behavior would be reversed is iterating backwards.
     pub fn seek(&mut self, key: &[u8]) {
         if !self.reversed {
             self.inner.seek(key);
@@ -673,9 +695,10 @@ impl Iterator {
         self.parse_item();
     }
 
-    // rewind would rewind the iterator cursor all the way to zero-th position, which would be the
-    // smallest key if iterating forward, and largest if iterating backward. It does not keep track of
-    // whether the cursor started with a seek().
+    // rewind would rewind the iterator cursor all the way to zero-th position,
+    // which would be the smallest key if iterating forward, and largest if
+    // iterating backward. It does not keep track of whether the cursor started
+    // with a seek().
     pub fn rewind(&mut self) {
         self.inner.rewind();
         if self.inner.valid() {

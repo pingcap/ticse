@@ -14,7 +14,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use rand::Rng;
 
 use super::{
-    super::table::{Value, VALUE_VERSION_OFF},
+    super::table::{Value, VALUE_VERSION_LEN, VALUE_VERSION_OFF},
     skl::{deref, Node, MAX_HEIGHT},
     WriteBatchEntry,
 };
@@ -130,8 +130,8 @@ impl Arena {
         m_buf[0] = entry.meta;
         m_buf[1] = entry.user_meta_len;
         let mut offset = VALUE_VERSION_OFF;
-        m_buf[offset..offset + version.len()].copy_from_slice(&version);
-        offset += version.len();
+        LittleEndian::write_u64(&mut m_buf[offset..], entry.version);
+        offset += VALUE_VERSION_LEN;
         m_buf[offset..offset + entry.user_meta_len as usize].copy_from_slice(entry.user_meta(buf));
         offset += entry.user_meta_len as usize;
         m_buf[offset..offset + entry.val_len as usize].copy_from_slice(entry.value(buf));
@@ -149,7 +149,7 @@ impl Arena {
         node.addr = node_addr;
         node.height = height;
         node.key_addr = key_addr;
-        node.value_addr.store(val_addr.0, Ordering::Relaxed);
+        node.value_addr.store(val_addr.0, Ordering::SeqCst);
         node
     }
 

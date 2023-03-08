@@ -11,15 +11,15 @@ use std::{
 };
 
 use bytes::Buf;
-use file_system::IORateLimiter;
+use file_system::IoRateLimiter;
 use kvenginepb as pb;
 use tempfile::TempDir;
 use tikv_util::{mpsc, time::Instant};
 
-use crate::{dfs::InMemFS, *};
+use crate::{dfs::InMemFs, *};
 
 macro_rules! unwrap_or_return {
-    ( $e:expr, $m:expr ) => {
+    ($e:expr, $m:expr) => {
         match $e {
             Ok(x) => x,
             Err(y) => {
@@ -36,7 +36,7 @@ fn new_test_engine() -> (Engine, mpsc::Sender<ApplyTask>) {
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
     });
-    let rate_limiter = Arc::new(IORateLimiter::new_for_test());
+    let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
     let mut meta_iter = tester.clone();
     let engine = Engine::open(
         tester.fs.clone(),
@@ -279,7 +279,7 @@ fn test_truncate_ts_request() {
     let truncated_ts = TruncateTs::from(version + 20);
     cs.set_property_value(truncated_ts.marshal().to_vec());
     let ret = engine.apply_change_set(apply::ChangeSet::new(cs.clone()));
-    assert!(ret.is_ok());
+    ret.unwrap();
     assert_eq!(
         Some(truncate_ts),
         engine.get_shard(1).unwrap().get_data().truncate_ts
@@ -290,7 +290,7 @@ fn test_truncate_ts_request() {
     cs.set_sequence(3);
     cs.set_property_value(truncated_ts.marshal().to_vec());
     let ret = engine.apply_change_set(apply::ChangeSet::new(cs));
-    assert!(ret.is_ok());
+    ret.unwrap();
     assert_eq!(None, engine.get_shard(1).unwrap().get_data().truncate_ts);
 }
 
@@ -542,7 +542,7 @@ impl EngineTester {
             core: Arc::new(EngineTesterCore {
                 _tmp_dir: tmp_dir,
                 metas,
-                fs: Arc::new(InMemFS::new()),
+                fs: Arc::new(InMemFs::new()),
                 opts: Arc::new(opts),
                 id: AtomicU64::new(0),
             }),
@@ -553,7 +553,7 @@ impl EngineTester {
 struct EngineTesterCore {
     _tmp_dir: TempDir,
     metas: dashmap::DashMap<u64, Arc<ShardMeta>>,
-    fs: Arc<dfs::InMemFS>,
+    fs: Arc<dfs::InMemFs>,
     opts: Arc<Options>,
     id: AtomicU64,
 }
@@ -580,7 +580,7 @@ impl RecoverHandler for EngineTester {
     }
 }
 
-impl IDAllocator for EngineTesterCore {
+impl IdAllocator for EngineTesterCore {
     fn alloc_id(&self, count: usize) -> Vec<u64> {
         let start_id = self
             .id
@@ -860,7 +860,12 @@ fn check_get(
                         key, shard.id, shard.ver, cf, shard_stats,
                     );
                 }
-                assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
+                if item.is_external_link() {
+                    let bytes = snap.fetch_from_blob_store(&item);
+                    assert_eq!(bytes, key.repeat(cf + 2).as_bytes());
+                } else {
+                    assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
+                }
                 if cf != 1 && check_version.is_some() {
                     assert_eq!(item.version, check_version.unwrap());
                 }
@@ -895,8 +900,12 @@ fn check_iterater(begin: usize, end: usize, en: &Engine) {
                 let key = i_to_key(i as i32, en.opts.min_blob_size);
                 assert_eq!(iter.key(), key.as_bytes());
                 let item = iter.item();
-                let v = item.get_value();
-                assert_eq!(v, key.repeat(cf + 2).as_bytes());
+                if item.is_external_link() {
+                    let bytes = snap.fetch_from_blob_store(&item);
+                    assert_eq!(bytes, key.repeat(cf + 2).as_bytes());
+                } else {
+                    assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
+                };
                 i += 1;
                 iter.next();
             }

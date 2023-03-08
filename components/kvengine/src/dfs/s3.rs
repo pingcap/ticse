@@ -21,13 +21,13 @@ use rusoto_core::{
     HttpClient, HttpDispatchError, Region, RusotoError,
 };
 use rusoto_s3::{
-    CopyObjectError, GetObjectError, GetObjectTaggingError, ListObjectsV2Error, PutObjectError,
-    PutObjectTaggingError,
+    CopyObjectError, DeleteObjectTaggingError, GetObjectError, GetObjectTaggingError,
+    ListObjectsV2Error, PutObjectError, PutObjectTaggingError,
 };
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
-use crate::dfs::{metrics::*, Options, DFS};
+use crate::dfs::{self, metrics::*, Dfs, Options};
 
 const MAX_RETRY_COUNT: u32 = 9;
 const RETRY_SLEEP_MS: u64 = 500;
@@ -36,11 +36,11 @@ const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
 const READ_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
-pub struct S3FS {
-    core: Arc<S3FSCore>,
+pub struct S3Fs {
+    core: Arc<S3FsCore>,
 }
 
-impl S3FS {
+impl S3Fs {
     pub fn new(
         prefix: String,
         endpoint: String,
@@ -49,7 +49,7 @@ impl S3FS {
         region: String,
         bucket: String,
     ) -> Self {
-        let core = Arc::new(S3FSCore::new(
+        let core = Arc::new(S3FsCore::new(
             endpoint, key_id, secret_key, region, bucket, prefix,
         ));
         Self { core }
@@ -58,7 +58,7 @@ impl S3FS {
     #[cfg(test)]
     pub fn new_for_test(s3c: rusoto_core::Client, bucket: String, prefix: String) -> Self {
         Self {
-            core: Arc::new(S3FSCore::new_with_s3_client(
+            core: Arc::new(S3FsCore::new_with_s3_client(
                 s3c,
                 "".to_string(),
                 "local".to_string(),
@@ -69,15 +69,15 @@ impl S3FS {
     }
 }
 
-impl Deref for S3FS {
-    type Target = S3FSCore;
+impl Deref for S3Fs {
+    type Target = S3FsCore;
 
     fn deref(&self) -> &Self::Target {
         &self.core
     }
 }
 
-pub struct S3FSCore {
+pub struct S3FsCore {
     s3c: rusoto_core::Client,
     hostname: String,
     region: Region,
@@ -87,7 +87,7 @@ pub struct S3FSCore {
     virtual_host: bool,
 }
 
-impl S3FSCore {
+impl S3FsCore {
     pub fn new(
         endpoint: String,
         key_id: String,
@@ -148,8 +148,8 @@ impl S3FSCore {
             .find("://")
             .map(|p| &endpoint[p + 3..])
             .unwrap_or(&endpoint);
-        // local deployed s3 service like minio does not support virtual host addressing, it always
-        // has a port defined at the end.
+        // local deployed s3 service like minio does not support virtual host
+        // addressing, it always has a port defined at the end.
         let virtual_host = !no_schema_endpoint.contains(':');
         let hostname = if virtual_host {
             format!("{}.{}", &bucket, no_schema_endpoint)
@@ -171,7 +171,7 @@ impl S3FSCore {
         }
     }
 
-    fn file_key(&self, file_id: u64) -> String {
+    pub fn file_key(&self, file_id: u64) -> String {
         let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
         format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
     }
@@ -224,7 +224,8 @@ impl S3FSCore {
     }
 
     // list gets a list of file ids(full path) greater than start_after.
-    // The result contains a vector of file ids and a boolean indicate if there is more.
+    // The result contains a vector of file ids and a boolean indicate if there is
+    // more.
     pub async fn list(&self, start_after: &str) -> crate::dfs::Result<(Vec<String>, bool)> {
         let prefix = format!("{}/", self.prefix.clone());
         let start_after = format!("{}/{}", self.prefix.clone(), start_after);
@@ -268,14 +269,11 @@ impl S3FSCore {
         }
     }
 
-    pub async fn is_removed(&self, file_id: u64) -> bool {
+    pub async fn is_removed(&self, file_id: u64) -> Result<bool, dfs::Error> {
         let mut retry_cnt = 0;
         loop {
             let key = self.file_key(file_id);
-            let mut req = self.new_request("GET", &key);
-            let mut params = Params::new();
-            params.put_key("tagging");
-            req.set_params(params);
+            let req = self.new_tagging_request("GET", &key);
             let mut result = self
                 .dispatch(req, GetObjectTaggingError::from_response)
                 .await;
@@ -286,18 +284,17 @@ impl S3FSCore {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
                     let tagging: Tagging = quick_xml::de::from_str(body_str).unwrap();
-                    return tagging
-                        .tag_set
-                        .tag
-                        .iter()
-                        .any(|tag| tag.key == "deleted" && tag.value == "true");
+                    return Ok(tagging.has_deleted_tag());
                 } else {
                     result = Err(body_res.unwrap_err().into());
                 }
             }
             let err = result.unwrap_err();
             if let RusotoError::Service(_) = err {
-                return true;
+                return Err(dfs::Error::S3(format!(
+                    "Get file {} tagging fail {:?}",
+                    file_id, err
+                )));
             }
             if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
                 retry_cnt += 1;
@@ -305,11 +302,10 @@ impl S3FSCore {
                 tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
                 continue;
             }
-            error!(
-                "failed to get tagging for file {}, reach max retry count {}, err {:?}",
+            return Err(dfs::Error::S3(format!(
+                "Get file {} tagging, reach max retry count {}, err {:?}",
                 file_id, MAX_RETRY_COUNT, err,
-            );
-            return true;
+            )));
         }
     }
 
@@ -321,6 +317,14 @@ impl S3FSCore {
         };
         let mut req = SignedRequest::new(method, "s3", &self.region, &path);
         req.scheme = Some("http".to_string());
+        req
+    }
+
+    fn new_tagging_request(&self, method: &str, key: &str) -> SignedRequest {
+        let mut req = self.new_request(method, key);
+        let mut params = Params::new();
+        params.put_key("tagging");
+        req.set_params(params);
         req
     }
 
@@ -468,9 +472,45 @@ impl S3FSCore {
             return Err(err.into());
         }
     }
+
+    async fn remove_file_tagging(&self, file_id: u64) -> Result<(), dfs::Error> {
+        let mut retry_cnt = 0;
+        loop {
+            let key = self.file_key(file_id);
+            let req = self.new_tagging_request("DELETE", &key);
+            if let Err(err) = self
+                .dispatch(req, DeleteObjectTaggingError::from_response)
+                .await
+            {
+                if retry_cnt < MAX_RETRY_COUNT {
+                    retry_cnt += 1;
+                    warn!(
+                        "{}nd retry remove file {} tag error {:?}",
+                        retry_cnt, file_id, &err
+                    );
+                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                    continue;
+                } else {
+                    return Err(dfs::Error::S3(format!(
+                        "Failed to remove file {} tag, reach max retry count {}, err {:?}",
+                        file_id, MAX_RETRY_COUNT, err,
+                    )));
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    pub async fn retain_file(&self, file_id: u64) -> Result<(), dfs::Error> {
+        if self.is_removed(file_id).await? {
+            self.remove_file_tagging(file_id).await?
+        }
+        Ok(())
+    }
 }
 
-impl ObjectStorage for S3FS {
+impl ObjectStorage for S3Fs {
     fn put_objects(&self, objects: Vec<(String, Bytes)>) -> Result<(), String> {
         let runtime = self.get_runtime();
         let len = objects.len();
@@ -534,7 +574,7 @@ impl ObjectStorage for S3FS {
 }
 
 #[async_trait]
-impl DFS for S3FS {
+impl Dfs for S3Fs {
     async fn read_file(&self, file_id: u64, _opts: Options) -> crate::dfs::Result<Bytes> {
         self.get_object(
             self.file_key(file_id),
@@ -554,7 +594,8 @@ impl DFS for S3FS {
         let mut copied = false;
         loop {
             let key = self.file_key(file_id);
-            // copy object
+            // Copy object to update the creation time, as the s3 clean policy
+            // depends on the creation time.
             if !copied {
                 let mut req = self.new_request("PUT", &key);
                 req.add_header("x-amz-copy-source", &format!("{}/{}", self.bucket, key));
@@ -580,16 +621,13 @@ impl DFS for S3FS {
             if !self.hostname.contains("ksyuncs.com") {
                 return;
             }
-            // ks3 doesn't support copy object with tagging, workaround to send another request.
-            // TODO: remove it when KS3 fixed the compatibility issue.
-            let mut req = self.new_request("PUT", &key);
-            let mut params = Params::new();
-            params.put_key("tagging");
-            req.set_params(params);
-            req.set_content_type("application/xml".to_string());
-            let tagging = Tagging::new_single("deleted", "true");
+            // ks3 doesn't support copy object with tagging, workaround to send another
+            // request. TODO: remove it when KS3 fixed the compatibility issue.
+            let mut req = self.new_tagging_request("PUT", &key);
+            let tagging = Tagging::new_single_deleted();
             let tagging_xml = quick_xml::se::to_string(&tagging).unwrap();
             let stream = futures::stream::once(async move { Ok(Bytes::from(tagging_xml)) });
+            req.set_content_type("application/xml".to_string());
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
             if let Err(err) = self
                 .dispatch(req, PutObjectTaggingError::from_response)
@@ -625,41 +663,46 @@ struct ListObjects {
     is_truncated: bool,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct ListObjectContent {
     key: String,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
-struct Tagging {
+pub struct Tagging {
     tag_set: TagSet,
 }
 
 impl Tagging {
-    fn new_single(key: &str, value: &str) -> Tagging {
+    fn new_single_deleted() -> Tagging {
         Self {
             tag_set: TagSet {
-                tag: vec![Tag {
-                    key: key.to_string(),
-                    value: value.to_string(),
-                }],
+                tag: vec![Tag::new_deleted()],
             },
         }
     }
+
+    pub fn add_tag(&mut self, key: String, value: String) {
+        self.tag_set.tag.push(Tag { key, value });
+    }
+
+    fn has_deleted_tag(&self) -> bool {
+        self.tag_set.tag.iter().any(|tag| tag.is_deleted())
+    }
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct TagSet {
     tag: Vec<Tag>,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 struct Tag {
@@ -667,6 +710,19 @@ struct Tag {
     key: String,
     #[serde(rename = "$unflatten=Value")]
     value: String,
+}
+
+impl Tag {
+    fn new_deleted() -> Self {
+        Self {
+            key: "deleted".to_string(),
+            value: "true".to_string(),
+        }
+    }
+
+    fn is_deleted(&self) -> bool {
+        self.key == "deleted" && self.value == "true"
+    }
 }
 
 struct Response {
@@ -723,7 +779,7 @@ mod tests {
                 MockRequestDispatcher::with_status(200),
             ]),
         );
-        let s3fs = S3FS::new_for_test(s3c, "shard-db".into(), "prefix".into());
+        let s3fs = S3Fs::new_for_test(s3c, "shard-db".into(), "prefix".into());
         let (tx, rx) = tikv_util::mpsc::bounded(1);
 
         let fs = s3fs.clone();
@@ -797,7 +853,7 @@ mod tests {
                 MockRequestDispatcher::with_status(200),
             ]),
         );
-        let s3fs = S3FS::new_for_test(s3c, "shard-db".into(), "prefix".into());
+        let s3fs = S3Fs::new_for_test(s3c, "shard-db".into(), "prefix".into());
         let file_key = s3fs.file_key(random());
         assert_eq!(
             format!("{}/{}", "prefix", s3fs.parse_sst_file_suffix(&file_key)),

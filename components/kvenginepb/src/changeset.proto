@@ -36,7 +36,8 @@ message ChangeSet {
   TableChange destroy_range = 18;
   TableChange truncate_ts = 19;
   TableChange trim_over_bound = 20;
-  MajorCompaction major_compaction = 21;
+  Snapshot restore_shard = 21;
+  MajorCompaction major_compaction = 22;
 }
 
 message Compaction {
@@ -58,6 +59,7 @@ message Flush {
   L0Create l0Create = 1;
   Properties properties = 2;
   uint64 version = 3;
+  uint64 max_ts = 5;
   BlobCreate BlobCreate = 4;
 }
 
@@ -70,6 +72,7 @@ message Snapshot {
   uint64 baseVersion = 7;
   uint64 data_sequence = 8;
   repeated BlobCreate BlobCreates = 9;
+  uint64 max_ts = 10;
 }
 
 message L0Create {

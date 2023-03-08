@@ -8,7 +8,7 @@ use farmhash;
 use xorf::BinaryFuse8;
 
 use super::super::table::Value;
-use crate::table::BIT_HAS_OLD_VERSION;
+use crate::table::{ExternalLink, BIT_HAS_OLD_VERSION, VALUE_VERSION_LEN, VALUE_VERSION_OFF};
 
 pub const CRC32C: u8 = 1;
 pub const PROP_KEY_SMALLEST: &str = "smallest";
@@ -68,12 +68,21 @@ impl EntrySlice {
         self.end_offs.push(self.buf.len() as u32);
     }
 
-    fn append_value(&mut self, val: Value) {
+    fn append_value(&mut self, val: Value, external_link: Option<ExternalLink>) {
         let old_len = self.buf.len();
-        let new_len = old_len + val.encoded_size();
+        let new_len = if external_link.is_some() {
+            old_len + val.encoded_size_with_external_link()
+        } else {
+            old_len + val.encoded_size()
+        };
         self.buf.resize(new_len, 0);
         let slice = self.buf.as_mut_slice();
-        val.encode(&mut slice[old_len..]);
+        match external_link {
+            Some(external_link) => {
+                val.encode_with_external_link(&mut slice[old_len..], external_link)
+            }
+            None => val.encode(&mut slice[old_len..]),
+        }
         self.end_offs.push(new_len as u32);
     }
 
@@ -118,6 +127,8 @@ pub struct Builder {
     max_ts: u64,
     old_entries: u32,
     tombs: u32,
+    // Total size of key-value before compression of latest entries, excluding meta and version
+    // field.
     kv_size: u64,
     /// Total size of the in use values stored in the blob table.
     in_use_total_blob_size: u64,
@@ -156,14 +167,11 @@ impl Builder {
         buf.put_slice(val);
     }
 
-    pub fn add(&mut self, key: &[u8], val: &Value) {
+    pub fn add(&mut self, key: &[u8], val: &Value, external_link: Option<ExternalLink>) {
         if self.block_builder.same_last_key(key) {
             self.block_builder
                 .set_last_entry_old_ver_if_zero(val.version);
-            if val.is_external_link() {
-                self.in_use_total_blob_size += val.blob_size() as u64;
-            }
-            self.old_builder.add_entry(key, (*val).clone());
+            self.old_builder.add_entry(key, *val, external_link);
             self.old_entries += 1;
         } else {
             // Only try to finish block when the key is different than last.
@@ -175,13 +183,8 @@ impl Builder {
                 self.old_builder
                     .finish_block(self.sst_fid, self.checksum_tp);
             }
-
-            if val.is_external_link() {
-                self.in_use_total_blob_size += val.blob_size() as u64;
-            }
-            self.kv_size += (key.len() + val.value_len()) as u64;
-
-            self.block_builder.add_entry(key, (*val).clone());
+            self.kv_size += (key.len() + val.user_meta_len() + val.value_len()) as u64;
+            self.block_builder.add_entry(key, *val, external_link);
             self.key_hashes.push(farmhash::fingerprint64(key));
             if self.smallest.is_empty() {
                 self.smallest.extend_from_slice(key);
@@ -319,10 +322,6 @@ impl Builder {
     pub fn get_compression_level(&self) -> i32 {
         self.block_builder.compression_lvl
     }
-
-    pub fn total_blob_size(&self) -> u64 {
-        self.in_use_total_blob_size
-    }
 }
 
 pub const FOOTER_SIZE: usize = mem::size_of::<Footer>();
@@ -450,16 +449,20 @@ impl BlockBuilder {
         if self.block.old_vers[last_old_ver_idx] == 0 {
             self.block.old_vers[last_old_ver_idx] = ver;
             let last_entry_size_idx = self.block.entry_sizes.len() - 1;
-            self.block.entry_sizes[last_entry_size_idx] +=
-                Value::get_encoded_version_len(ver) as u32;
+            self.block.entry_sizes[last_entry_size_idx] += VALUE_VERSION_LEN as u32;
         }
     }
 
-    fn add_entry(&mut self, key: &[u8], val: Value) {
+    fn add_entry(&mut self, key: &[u8], val: Value, external_link: Option<ExternalLink>) {
         self.block.tmp_keys.append(key);
-        self.block.tmp_vals.append_value(val.clone());
+        self.block.tmp_vals.append_value(val, external_link);
         self.block.old_vers.push(0);
-        let entry_size = 2 + key.len() + val.encoded_size();
+        let encoded_size = if external_link.is_some() {
+            val.encoded_size_with_external_link()
+        } else {
+            val.encoded_size()
+        };
+        let entry_size = VALUE_VERSION_OFF + key.len() + encoded_size;
         self.block.entry_sizes.push(entry_size as u32);
         self.block.kv_size += entry_size;
         if self.block.tmp_keys.length() % 64 == 0 {
@@ -493,7 +496,8 @@ impl BlockBuilder {
         let mut offset = 0u32;
         for i in 0..num_entries {
             buf.put_u32_le(offset);
-            // The entry size calculated in the first pass use full key size, we need to subtract common prefix size.
+            // The entry size calculated in the first pass use full key size, we need to
+            // subtract common prefix size.
             offset += self.block.entry_sizes[i] - common_prefix_len as u32;
         }
         buf.put_u16_le(common_prefix_len as u16);
@@ -667,7 +671,7 @@ mod tests {
         es.append("abc".as_bytes());
         let val_buf = Value::encode_buf(1, &[1], 1, "abc".as_bytes());
         let val = Value::decode(&val_buf);
-        es.append_value(val);
+        es.append_value(val, None);
         // dbg!(es.buf);
         // dbg!(es.end_offs);
     }

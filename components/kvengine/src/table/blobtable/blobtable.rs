@@ -1,13 +1,16 @@
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{mem, sync::Arc};
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{cmp, mem, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 
 use super::builder::*;
-use crate::table::{sstable::File, Error, Result};
+use crate::table::{
+    sstable::{File, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
+    Error, Result,
+};
 
-#[allow(dead_code)]
 #[derive(Clone)]
 pub struct BlobTable {
     file: Arc<dyn File>,
@@ -49,21 +52,66 @@ impl BlobTable {
         })
     }
 
-    pub fn get(&self, off: u32, len: u32) -> Result<Bytes> {
+    pub fn get(&self, offset: u32, size: u32) -> Result<Bytes> {
         let mut data = self.file.read(
-            off as u64,
-            len as usize + mem::size_of::<Checksum>() + mem::size_of::<ValueLength>(),
+            offset as u64,
+            size as usize + mem::size_of::<Checksum>() + mem::size_of::<ValueLength>(),
         )?;
         let checksum = LittleEndian::read_u32(&data);
         data.advance(4);
         let val_len = LittleEndian::read_u32(&data);
         data.advance(4);
-        assert_eq!(val_len, len);
+        assert_eq!(val_len, size);
+        assert!(val_len == size);
         let val = data.chunk();
         if self.footer.checksum_type == CRC32C && checksum != crc32c::crc32c(val) {
             return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
         }
         Ok(Bytes::copy_from_slice(val))
+    }
+
+    pub fn decode(&self, data: &[u8], size: u32, decompressed_buf: &mut Vec<u8>) -> Result<bool> {
+        let total_data_size =
+            size as usize + mem::size_of::<Checksum>() + mem::size_of::<ValueLength>();
+        assert!(data.len() >= total_data_size);
+        let checksum = LittleEndian::read_u32(data);
+        let compressed_len = LittleEndian::read_u32(&data[mem::size_of::<Checksum>()..]);
+        assert_eq!(compressed_len, size);
+        let compressed_data = &data[mem::size_of::<Checksum>() + mem::size_of::<ValueLength>()..];
+        if self.footer.checksum_type == CRC32C && checksum != crc32c::crc32c(compressed_data) {
+            return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
+        }
+        return match self.footer.compression_type {
+            NO_COMPRESSION => Ok(false), // in place decoding
+            LZ4_COMPRESSION => unsafe {
+                let decompressed = lz4::block::decompress(data, None)?;
+                if decompressed_buf.capacity() < decompressed.len() {
+                    decompressed_buf.reserve(decompressed.len() - decompressed_buf.capacity());
+                }
+                decompressed_buf.copy_from_slice(&decompressed);
+                decompressed_buf.set_len(decompressed.len());
+                Ok(true)
+            },
+            ZSTD_COMPRESSION => unsafe {
+                let capacity = zstd_sys::ZSTD_getFrameContentSize(
+                    compressed_data.as_ptr() as *const libc::c_void,
+                    compressed_data.len(),
+                ) as usize;
+                if decompressed_buf.capacity() < capacity {
+                    decompressed_buf.reserve(capacity - decompressed_buf.capacity());
+                }
+                let result = zstd_sys::ZSTD_decompress(
+                    decompressed_buf.as_mut_ptr() as *mut libc::c_void,
+                    capacity,
+                    compressed_data.as_ptr() as *const libc::c_void,
+                    compressed_data.len(),
+                );
+                assert_eq!(zstd_sys::ZSTD_isError(result), 0u32);
+                decompressed_buf.set_len(capacity);
+                Ok(true)
+            },
+            _ => panic!("unknown compression type {}", self.footer.compression_type),
+        };
     }
 
     pub fn id(&self) -> u64 {
@@ -81,12 +129,16 @@ impl BlobTable {
     pub fn biggest_key(&self) -> &[u8] {
         &self.biggest_key
     }
+
     pub fn size(&self) -> u64 {
         self.file.size()
     }
+    pub fn smallest_biggest_key(&self) -> (&[u8], &[u8]) {
+        (self.smallest_key.chunk(), self.biggest_key.chunk())
+    }
 
-    pub fn total_blob_size(&self) -> u64 {
-        self.footer.total_blob_size as u64
+    pub fn total_blob_size(&self) -> u32 {
+        self.footer.total_blob_size
     }
 }
 
@@ -102,11 +154,57 @@ fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
     (key, val, remained)
 }
 
+pub struct BlobPrefetcher {
+    blob_table: BlobTable,
+    raw_buffer: Bytes,
+    offset: u32,
+    prefetch_size: usize,
+    decompressed_buffer: Vec<u8>,
+}
+
+impl BlobPrefetcher {
+    pub fn new(blob_table: BlobTable, prefetch_size: usize) -> Self {
+        Self {
+            blob_table,
+            raw_buffer: Default::default(),
+            offset: 0,
+            prefetch_size,
+            decompressed_buffer: vec![],
+        }
+    }
+
+    pub fn get(&mut self, offset: u32, size: u32) -> Result<&[u8]> {
+        let meta_size = mem::size_of::<Checksum>() + mem::size_of::<ValueLength>();
+        let data_size = size as usize + meta_size;
+        if self.raw_buffer.is_empty()
+            || !(offset >= self.offset
+                && offset + data_size as u32 <= self.offset + self.raw_buffer.len() as u32)
+        {
+            self.raw_buffer = self.blob_table.file.read(
+                offset as u64,
+                cmp::min(
+                    cmp::max(self.prefetch_size, data_size),
+                    self.blob_table.file.size() as usize - offset as usize,
+                ),
+            )?;
+            self.offset = offset;
+        }
+        let data = &self.raw_buffer[(offset - self.offset) as usize..];
+        if self
+            .blob_table
+            .decode(data, size, &mut self.decompressed_buffer)?
+        {
+            return Ok(&self.decompressed_buffer);
+        }
+        Ok(&self.raw_buffer[(offset - self.offset) as usize + meta_size
+            ..(offset - self.offset) as usize + data_size])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use bytes::Bytes;
     use rand::{distributions::Alphanumeric, rngs::ThreadRng, Rng};
 
     use crate::table::{sstable, ExternalLink, Value};
@@ -120,14 +218,8 @@ mod tests {
     }
 
     struct TestData {
-        value: Value,
         blob: String,
-    }
-
-    impl TestData {
-        fn set_value(&mut self, blob: &Bytes) {
-            self.value.set_value(blob);
-        }
+        external_link: ExternalLink,
     }
 
     #[test]
@@ -139,34 +231,55 @@ mod tests {
 
         for i in 0..128 {
             let key = format!("key_{}", i);
-            let blob = get_blob_text(8192, &mut rng);
+            let blob = get_blob_text(64, &mut rng);
             let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
-            let mut value = Value::decode(encoded.as_slice());
+            let value = Value::decode(encoded.as_slice());
             // In this test assume that all values are converted to external links.
             let mut external_link = ExternalLink::new();
-            external_link.len = value.blob_size() as u32;
-            external_link.offset = builder.add(key.as_bytes(), &value);
-            value.set_external_link(&external_link);
-            assert!(value.is_external_link());
-            assert!(!value.is_external_data_loaded());
-            assert!(value.link_len() > 0);
-            assert!(value.get_external_link() == external_link);
+            let (offset, len) = builder.add(key.as_bytes(), &value);
+            external_link.len = len;
+            external_link.offset = offset;
 
-            test_data.push(TestData { value, blob });
+            test_data.push(TestData {
+                blob,
+                external_link,
+            });
         }
 
         let file = sstable::InMemFile::new(1, builder.finish());
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
 
         for td in &mut test_data {
-            let external_link = td.value.get_external_link();
-            let blob = table.get(external_link.offset, external_link.len).unwrap();
-            td.set_value(&blob);
-            assert!(td.value.is_external_data_loaded());
-            assert_eq!(td.blob.as_bytes(), td.value.get_value());
+            let blob = table
+                .get(td.external_link.offset, td.external_link.len)
+                .unwrap();
+            assert_eq!(td.blob.as_bytes(), blob);
         }
 
         assert_eq!(table.smallest_key, format!("key_{}", 0));
         assert_eq!(table.biggest_key, format!("key_{}", 127));
+    }
+
+    #[test]
+    fn test_prefetcher() {
+        let mut builder = super::BlobTableBuilder::new(0, 0, 0, 0);
+        let mut offsets = Vec::new();
+        for i in 0..100 {
+            let key_str = format!("key_{}", i);
+            let val_str = format!("val_{}", i);
+            let val_buf = Value::encode_buf(b'A', &[0], 0, val_str.as_bytes());
+            let (offset, _) = builder.add(key_str.as_bytes(), &Value::decode(val_buf.as_slice()));
+            offsets.push(offset);
+        }
+        let file = sstable::InMemFile::new(1, builder.finish());
+        let table = super::BlobTable::new(Arc::new(file)).unwrap();
+        let mut prefetcher = super::BlobPrefetcher::new(table, 1000);
+        for i in 0..100 {
+            let expected_val = format!("val_{}", i);
+            let val = prefetcher
+                .get(offsets[i], expected_val.len() as u32)
+                .unwrap();
+            assert_eq!(val, expected_val.as_bytes());
+        }
     }
 }

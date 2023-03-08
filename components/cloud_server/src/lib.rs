@@ -2,6 +2,7 @@
 
 #![feature(box_patterns)]
 #![recursion_limit = "400"]
+#![feature(type_alias_impl_trait)]
 
 #[macro_use(fail_point)]
 extern crate fail;
@@ -28,4 +29,5 @@ mod status_server;
 mod tikv_server;
 mod transport;
 
+pub use status_server::TruncateTsConfig;
 pub use tikv_server::*;

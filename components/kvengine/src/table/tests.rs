@@ -402,7 +402,7 @@ mod tests {
         sstable::{
             file::InMemFile,
             sstable::{
-                get_test_key, new_table_builder_for_test, new_test_cache, SSTable, TEST_ID_ALLOC,
+                get_test_key, new_table_builder_for_test, new_test_cache, SsTable, TEST_ID_ALLOC,
             },
         },
         Iterator,
@@ -426,11 +426,11 @@ mod tests {
     }
 
     #[cfg(test)]
-    fn test_fetch_value_from_blob_table(bt: &BlobTable, v: &mut Value) {
+    fn test_fetch_value_from_blob_table(bt: &BlobTable, v: Value) -> Result<Bytes> {
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
         assert_eq!(bt.id(), external_link.fid);
-        v.set_value(&bt.get(external_link.offset, external_link.len).unwrap());
+        bt.get(external_link.offset, external_link.len)
     }
 
     #[cfg(test)]
@@ -439,20 +439,22 @@ mod tests {
         blob_fid: u64,
         k: &String,
         v: &mut Value,
-    ) {
+    ) -> ExternalLink {
         assert!(v.value_len() > size_of::<ExternalLink>() + v.user_meta_len());
+        v.set_external_link();
         let mut external_link = ExternalLink::new();
         external_link.fid = blob_fid;
-        external_link.len = v.blob_size() as u32;
-        external_link.offset = blob_builder.add(k.as_bytes(), v);
-        v.set_external_link(&external_link);
+        let (offset, len) = blob_builder.add(k.as_bytes(), v);
+        external_link.len = len;
+        external_link.offset = offset;
+        external_link
     }
 
     #[cfg(test)]
     pub(crate) fn build_blob_test_table_with_kvs(
         kvs: &Vec<(String, String)>,
         load_filter: bool,
-    ) -> (SSTable, BlobTable) {
+    ) -> (SsTable, BlobTable) {
         use crate::table::sstable::NO_COMPRESSION;
 
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -463,10 +465,10 @@ mod tests {
 
         for (k, v) in kvs {
             let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
-            let v = &mut Value::decode(value_buf.as_slice());
-
-            test_store_value_in_blob_table(&mut blob_builder, blob_fid, k, v);
-            sst_builder.add(k.as_bytes(), v);
+            let mut v = Value::decode(value_buf.as_slice());
+            let external_link =
+                test_store_value_in_blob_table(&mut blob_builder, blob_fid, k, &mut v);
+            sst_builder.add(k.as_bytes(), &v, Some(external_link));
         }
 
         let mut buf = BytesMut::with_capacity(sst_builder.estimated_size());
@@ -479,7 +481,7 @@ mod tests {
         let blob_file = InMemFile::new(blob_fid, bytes);
 
         (
-            SSTable::new(Arc::new(sst_file), new_test_cache(), load_filter).unwrap(),
+            SsTable::new(Arc::new(sst_file), new_test_cache(), load_filter).unwrap(),
             BlobTable::new(Arc::new(blob_file)).unwrap(),
         )
     }
@@ -489,7 +491,7 @@ mod tests {
         prefix: &str,
         n: usize,
         load_filter: bool,
-    ) -> ((SSTable, BlobTable), Vec<(String, String)>) {
+    ) -> ((SsTable, BlobTable), Vec<(String, String)>) {
         let kvs = generate_key_values(prefix, n);
         (build_blob_test_table_with_kvs(&kvs, load_filter), kvs)
     }
@@ -503,9 +505,8 @@ mod tests {
         while it.valid() {
             let k = it.key();
             assert_eq!(k, get_test_key("key", count).as_bytes());
-            let mut v = it.value();
-            test_fetch_value_from_blob_table(&bt, &mut v);
-            assert_eq!(v.get_value(), get_blob_test_value(count).as_bytes());
+            let value = test_fetch_value_from_blob_table(&bt, it.value());
+            assert_eq!(value.unwrap(), get_blob_test_value(count).as_bytes());
             count += 1;
             it.next()
         }

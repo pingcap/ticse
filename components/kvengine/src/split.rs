@@ -2,6 +2,7 @@
 
 use std::{
     cmp::{max, min},
+    collections::HashMap,
     sync::{
         atomic::{Ordering, Ordering::Release},
         Arc,
@@ -13,7 +14,7 @@ use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use slog_global::info;
 
-use crate::*;
+use crate::{table::blobtable::blobtable::BlobTable, *};
 
 impl Engine {
     pub fn split(&self, mut cs: pb::ChangeSet, initial_seq: u64) -> Result<()> {
@@ -48,11 +49,14 @@ impl Engine {
             }
             if new_shard.id == old_shard.id {
                 new_shard.set_active(old_shard.is_active());
-                new_shard.base_version = old_shard.base_version;
+                store_u64(&new_shard.base_version, old_shard.get_base_version());
                 store_u64(&new_shard.meta_seq, sequence);
                 store_u64(&new_shard.write_sequence, sequence);
             } else {
-                new_shard.base_version = old_shard.base_version + sequence;
+                store_u64(
+                    &new_shard.base_version,
+                    old_shard.get_base_version() + sequence,
+                );
                 store_u64(&new_shard.meta_seq, initial_seq);
                 store_u64(&new_shard.write_sequence, initial_seq);
             }
@@ -67,13 +71,23 @@ impl Engine {
                     new_l0s.push(l0.clone());
                 }
             }
-            let mut new_blobs = vec![];
-            for blob_table in &old_data.blob_tbls {
-                if new_shard.overlap_table(blob_table.smallest_key(), blob_table.biggest_key()) {
-                    new_blobs.push(blob_table.clone());
+            let new_blob_tbl_map = if let Some(blob_tbl_map) = &old_data.blob_tbl_map {
+                let mut new_blob_tbl_map = HashMap::<u64, BlobTable>::new();
+                for (k, v) in blob_tbl_map {
+                    assert_eq!(k, &v.id());
+                    if new_shard.overlap_table(v.smallest_key(), v.biggest_key()) {
+                        new_blob_tbl_map.insert(*k, v.clone());
+                    }
                 }
-            }
-            let mut new_cfs = [ShardCF::new(0), ShardCF::new(1), ShardCF::new(2)];
+                if new_blob_tbl_map.is_empty() {
+                    None
+                } else {
+                    Some(new_blob_tbl_map)
+                }
+            } else {
+                None
+            };
+            let mut new_cfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
             for cf in 0..NUM_CFS {
                 let old_scf = old_data.get_cf(cf);
                 for lh in &old_scf.levels {
@@ -98,7 +112,7 @@ impl Engine {
                 old_data.trim_over_bound,
                 new_mem_tbls,
                 new_l0s,
-                new_blobs,
+                new_blob_tbl_map,
                 new_cfs,
             );
             new_shard.set_data(new_data);
@@ -140,7 +154,7 @@ impl Engine {
         self.switch_mem_table(shard, version);
         self.flush_tx.send(FlushMsg::Clear(shard.id)).unwrap();
         self.compact_tx
-            .send(CompactMsg::Clear(IDVer::new(shard.id, shard.ver)))
+            .send(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)))
             .unwrap();
     }
 
@@ -150,7 +164,7 @@ impl Engine {
         source_ver: u64,
         target_id: u64,
         target_ver: u64,
-    ) -> Result<(bool /*source*/, bool /*target*/)> {
+    ) -> Result<(bool /* source */, bool /* target */)> {
         let source_shard = self.get_shard_with_ver(source_id, source_ver)?;
         if !source_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("source not initial flushed".to_string()));
@@ -175,8 +189,9 @@ impl Engine {
         let old_shard = self.get_shard_with_ver(shard_id, shard_ver).unwrap();
         self.prepare_update_shard_version(&old_shard, sequence);
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
-        // source shard may have non-empty mem-table, we need to flush them before commit merge.
-        // The initial_flushed of the new shard is false, set the parent for later initial flush.
+        // source shard may have non-empty mem-table, we need to flush them before
+        // commit merge. The initial_flushed of the new shard is false, set the
+        // parent for later initial flush.
         new_shard.parent_id = old_shard.id;
         {
             let mut guard = new_shard.parent_snap.write().unwrap();
@@ -190,7 +205,8 @@ impl Engine {
         let old_shard = self.get_shard_with_ver(shard_id, shard_ver).unwrap();
         self.prepare_update_shard_version(&old_shard, sequence);
         let new_shard = self.new_shard_version(&old_shard, sequence);
-        // There is no write during merging state, so we can directly set initial_flushed to true.
+        // There is no write during merging state, so we can directly set
+        // initial_flushed to true.
         new_shard.initial_flushed.store(true, Ordering::Release);
         info!("{} shard rollback merge", new_shard.tag());
         self.shards.insert(new_shard.id, Arc::new(new_shard));
@@ -213,24 +229,28 @@ impl Engine {
         new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         // make sure the new mem-table version is greater than source.
         let source_mem_tbl_version = source_snap.base_version + source.sequence;
-        let target_mem_tbl_version = old_shard.base_version + sequence;
-        new_shard.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
+        let target_mem_tbl_version = old_shard.get_base_version() + sequence;
+        store_u64(
+            &new_shard.base_version,
+            max(source_mem_tbl_version, target_mem_tbl_version) - sequence,
+        );
         let old_data = old_shard.get_data();
         let mem_tbls = old_data.mem_tbls.clone();
-        let mut blob_tbls = old_data.blob_tbls.clone();
-        for blob_table in source.blob_tables.values() {
-            blob_tbls.push(blob_table.clone())
+        let mut blob_tbl_map = old_data.blob_tbl_map.clone();
+        if let Some(blob_tbl_map) = &mut blob_tbl_map {
+            for v in source.blob_tables.values() {
+                blob_tbl_map.insert(v.id(), v.clone());
+            }
         }
-        blob_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
         let mut l0_tbls = old_data.l0_tbls.clone();
         for l0 in source.l0_tables.values() {
             l0_tbls.push(l0.clone())
         }
         l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
         let mut new_cf_builders = [
-            ShardCFBuilder::new(0),
-            ShardCFBuilder::new(1),
-            ShardCFBuilder::new(2),
+            ShardCfBuilder::new(0),
+            ShardCfBuilder::new(1),
+            ShardCfBuilder::new(2),
         ];
         for cf in 0..NUM_CFS {
             let old_scf = old_data.get_cf(cf);
@@ -260,7 +280,7 @@ impl Engine {
             old_data.trim_over_bound,
             mem_tbls,
             l0_tbls,
-            blob_tbls,
+            blob_tbl_map,
             new_cfs,
         );
         new_shard.set_data(data);
@@ -284,7 +304,7 @@ impl Engine {
 
     pub(crate) fn new_shard_version(&self, old_shard: &Shard, sequence: u64) -> Shard {
         let engine_id = self.get_engine_id();
-        let mut new_shard = Shard::new(
+        let new_shard = Shard::new(
             engine_id,
             &old_shard.properties.to_pb(old_shard.id),
             old_shard.ver + 1,
@@ -294,7 +314,7 @@ impl Engine {
         );
         new_shard.set_data(old_shard.get_data());
         new_shard.set_active(old_shard.is_active());
-        new_shard.base_version = old_shard.base_version;
+        store_u64(&new_shard.base_version, old_shard.get_base_version());
         store_u64(&new_shard.meta_seq, sequence);
         store_u64(&new_shard.write_sequence, sequence);
         new_shard

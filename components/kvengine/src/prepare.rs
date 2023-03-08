@@ -3,16 +3,16 @@
 use std::{collections::HashMap, io::Write, path::PathBuf};
 
 use bytes::{Buf, Bytes};
-use file_system::{IOOp, IOType};
+use file_system::{IoOp, IoType};
 
 use crate::{
     apply::ChangeSet, metrics::KVENGINE_LEVEL_WRITE_VEC, table::sstable::LocalFile, EngineCore, *,
 };
 
-pub const BIT_BLOB: u32 = 1 << 31;
+pub const BLOB_LEVEL: u32 = 1 << 31;
 
 pub fn is_blob_file(flags: u32) -> bool {
-    flags & BIT_BLOB > 0
+    flags == BLOB_LEVEL
 }
 
 impl EngineCore {
@@ -29,7 +29,7 @@ impl EngineCore {
                 ids.insert(flush.get_l0_create().id, 0);
             }
             if flush.has_blob_create() {
-                ids.insert(flush.get_blob_create().id, BIT_BLOB);
+                ids.insert(flush.get_blob_create().id, BLOB_LEVEL);
             }
         }
         if cs.has_compaction() {
@@ -61,6 +61,9 @@ impl EngineCore {
         if cs.has_initial_flush() {
             self.collect_snap_ids(cs.get_initial_flush(), &mut ids);
         }
+        if cs.has_restore_shard() {
+            self.collect_snap_ids(cs.get_restore_shard(), &mut ids);
+        }
         if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
             for l0 in ingest_files.get_l0_creates() {
@@ -68,6 +71,9 @@ impl EngineCore {
             }
             for tbl in ingest_files.get_table_creates() {
                 ids.insert(tbl.id, tbl.level);
+            }
+            for blob in ingest_files.get_blob_creates() {
+                ids.insert(blob.id, BLOB_LEVEL);
             }
             for blob in ingest_files.get_blob_creates() {
                 ids.insert(blob.id, BIT_BLOB);
@@ -88,7 +94,7 @@ impl EngineCore {
 
     fn collect_snap_ids(&self, snap: &kvenginepb::Snapshot, ids: &mut HashMap<u64, u32>) {
         for blob in snap.get_blob_creates() {
-            ids.insert(blob.id, BIT_BLOB);
+            ids.insert(blob.id, BLOB_LEVEL);
         }
         for l0 in snap.get_l0_creates() {
             ids.insert(l0.id, 0);
@@ -178,7 +184,7 @@ impl EngineCore {
         let tmp_file_name = self.tmp_file_path(id);
         if use_direct_io {
             let mut writer =
-                file_system::DirectWriter::new(self.rate_limiter.clone(), IOType::Compaction);
+                file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction);
             writer.write_to_file(data.chunk(), &tmp_file_name)?;
         } else {
             let mut file = std::fs::File::create(&tmp_file_name)?;
@@ -186,7 +192,7 @@ impl EngineCore {
             let write_batch_size = 256 * 1024;
             while start_off < data.len() {
                 self.rate_limiter
-                    .request(IOType::Compaction, IOOp::Write, write_batch_size);
+                    .request(IoType::Compaction, IoOp::Write, write_batch_size);
                 let end_off = std::cmp::min(start_off + write_batch_size, data.len());
                 file.write_all(&data[start_off..end_off])?;
                 file.sync_data()?;

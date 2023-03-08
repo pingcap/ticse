@@ -11,7 +11,7 @@ use std::{
 use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
-use kvengine::{IDVer, Shard, TruncateTs, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY};
+use kvengine::{IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY};
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
@@ -25,14 +25,19 @@ use pd_client::{new_bucket_write_stats, BucketMeta, BucketStat};
 use protobuf::Message;
 use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
-use raftstore::store::{util, util::is_learner};
+use raftstore::store::util;
 use rand::{thread_rng, Rng};
-use tikv_util::{box_err, debug, error, info, time::duration_to_sec, trace, warn};
+use tikv_util::{
+    box_err, debug, error, info,
+    store::{find_peer, is_learner, region_on_same_stores},
+    time::duration_to_sec,
+    trace, warn,
+};
 use txn_types::{Key, WriteBatchFlags};
 
 use crate::{
     store::{
-        cmd_resp::{bind_term, new_error},
+        cmd_resp::{bind_term, message_error, new_error},
         ingest::convert_sst,
         load_last_peer_state,
         msg::Callback,
@@ -50,7 +55,8 @@ use crate::{
 
 /// Limits the maximum number of regions returned by error.
 ///
-/// Another choice is using coprocessor batch limit, but 10 should be a good fit in most case.
+/// Another choice is using coprocessor batch limit, but 10 should be a good fit
+/// in most case.
 const _MAX_REGIONS_IN_ERROR: usize = 10;
 
 pub struct PeerFsm {
@@ -74,7 +80,7 @@ impl PeerFsm {
         engines: Engines,
         region: &metapb::Region,
     ) -> Result<PeerFsm> {
-        let meta_peer = match util::find_peer(region, store_id) {
+        let meta_peer = match find_peer(region, store_id) {
             None => {
                 return Err(box_err!(
                     "find no peer for store {} in region {:?}",
@@ -99,9 +105,9 @@ impl PeerFsm {
         })
     }
 
-    // The peer can be created from another node with raft membership changes, and we only
-    // know the region_id and peer_id when creating this replicated peer, the region info
-    // will be retrieved later after restored snapshot.
+    // The peer can be created from another node with raft membership changes, and
+    // we only know the region_id and peer_id when creating this replicated
+    // peer, the region info will be retrieved later after restored snapshot.
     pub fn replicate(
         store_id: u64,
         cfg: &Config,
@@ -114,8 +120,8 @@ impl PeerFsm {
 
         let mut region = metapb::Region::default();
         region.set_id(region_id);
-        // Peer state key contains version, so that we have to set it to prevent destroyed
-        // uninitialized peer from being created by raft msg again.
+        // Peer state key contains version, so that we have to set it to prevent
+        // destroyed uninitialized peer from being created by raft msg again.
         region.set_region_epoch(region_epoch);
         let peer = Peer::new(store_id, cfg, engines, &region, peer)?;
         info!(
@@ -192,8 +198,7 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::RaftCommand(cmd) => {
                     self.ctx
                         .raft_metrics
-                        .propose
-                        .request_wait_time
+                        .propose_wait_time
                         .observe(duration_to_sec(cmd.send_time.saturating_elapsed()));
                     self.propose_raft_command(cmd.request, cmd.callback, None);
                 }
@@ -252,6 +257,8 @@ impl<'a> PeerMsgHandler<'a> {
                 shard_ver,
                 callback,
             } => self.on_truncate_ts(ts, shard_ver, callback),
+            CasualMessage::IngestFiles { cs, callback } => self.on_ingest_files(cs, callback),
+            CasualMessage::RestoreShard { cs, callback } => self.on_restore_shard(cs, callback),
         }
     }
 
@@ -301,8 +308,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_significant_msg(&mut self, msg: SignificantMsg) {
         match msg {
             SignificantMsg::StoreUnreachable { store_id } => {
-                if let Some(peer_id) = util::find_peer(self.region(), store_id).map(|p| p.get_id())
-                {
+                if let Some(peer_id) = find_peer(self.region(), store_id).map(|p| p.get_id()) {
                     if self.fsm.peer.is_leader() {
                         self.fsm.peer.raft_group.report_unreachable(peer_id);
                     }
@@ -392,8 +398,8 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if !res.results.is_empty() {
             self.fsm.peer.pending_apply_results.push(res);
-            // Some metadata change need to be handled by store FSM, so send the result to it
-            // and store FSM will handle all pending results of the peer.
+            // Some metadata change need to be handled by store FSM, so send the result to
+            // it and store FSM will handle all pending results of the peer.
             let region_id = self.region_id();
             let peer_id = self.peer_id();
             self.ctx
@@ -489,6 +495,7 @@ impl<'a> PeerMsgHandler<'a> {
         let is_snapshot = msg.get_message().has_snapshot();
         let regions_to_destroy = self.check_snapshot(&msg)?;
 
+        let from_peer_id = msg.get_from_peer().get_id();
         self.fsm.peer.insert_peer_cache(msg.take_from_peer());
 
         let result = if msg.get_message().get_msg_type() == MessageType::MsgTransferLeader {
@@ -500,6 +507,9 @@ impl<'a> PeerMsgHandler<'a> {
 
         if is_snapshot && self.fsm.peer.has_pending_snapshot() {
             self.destroy_regions_for_snapshot(regions_to_destroy);
+        }
+        if self.fsm.peer.any_new_peer_catch_up(from_peer_id) {
+            self.fsm.peer.heartbeat_pd(self.ctx);
         }
         result
     }
@@ -535,7 +545,11 @@ impl<'a> PeerMsgHandler<'a> {
                 "to_store_id" => to.get_store_id(),
                 "my_store_id" => self.store_id(),
             );
-            self.ctx.raft_metrics.message_dropped.mismatch_store_id += 1;
+            self.ctx
+                .raft_metrics
+                .message_dropped
+                .mismatch_store_id
+                .inc();
             return false;
         }
 
@@ -545,7 +559,11 @@ impl<'a> PeerMsgHandler<'a> {
                 "tag" => self.peer.tag(),
                 "region_id" => region_id,
             );
-            self.ctx.raft_metrics.message_dropped.mismatch_region_epoch += 1;
+            self.ctx
+                .raft_metrics
+                .message_dropped
+                .mismatch_region_epoch
+                .inc();
             return false;
         }
 
@@ -560,26 +578,29 @@ impl<'a> PeerMsgHandler<'a> {
         let from_store_id = msg.get_from_peer().get_store_id();
 
         // Let's consider following cases with three nodes [1, 2, 3] and 1 is leader:
-        // a. 1 removes 2, 2 may still send MsgAppendResponse to 1.
+        // - 1 removes 2, 2 may still send MsgAppendResponse to 1.
         //  We should ignore this stale message and let 2 remove itself after
         //  applying the ConfChange log.
-        // b. 2 is isolated, 1 removes 2. When 2 rejoins the cluster, 2 will
-        //  send stale MsgRequestVote to 1 and 3, at this time, we should tell 2 to gc itself.
-        // c. 2 is isolated but can communicate with 3. 1 removes 3.
+        // - 2 is isolated, 1 removes 2. When 2 rejoins the cluster, 2 will
+        //  send stale MsgRequestVote to 1 and 3, at this time, we should tell 2 to gc
+        // itself.
+        // - 2 is isolated but can communicate with 3. 1 removes 3.
         //  2 will send stale MsgRequestVote to 3, 3 should ignore this message.
-        // d. 2 is isolated but can communicate with 3. 1 removes 2, then adds 4, remove 3.
+        // - 2 is isolated but can communicate with 3. 1 removes 2, then adds 4, remove
+        //   3.
         //  2 will send stale MsgRequestVote to 3, 3 should tell 2 to gc itself.
-        // e. 2 is isolated. 1 adds 4, 5, 6, removes 3, 1. Now assume 4 is leader.
+        // - 2 is isolated. 1 adds 4, 5, 6, removes 3, 1. Now assume 4 is leader.
         //  After 2 rejoins the cluster, 2 may send stale MsgRequestVote to 1 and 3,
         //  1 and 3 will ignore this message. Later 4 will send messages to 2 and 2 will
         //  rejoin the raft group again.
-        // f. 2 is isolated. 1 adds 4, 5, 6, removes 3, 1. Now assume 4 is leader, and 4 removes 2.
+        // - 2 is isolated. 1 adds 4, 5, 6, removes 3, 1. Now assume 4 is leader, and 4
+        //   removes 2.
         //  unlike case e, 2 will be stale forever.
-        // TODO: for case f, if 2 is stale for a long time, 2 will communicate with pd and pd will
-        // tell 2 is stale, so 2 can remove itself.
+        // TODO: for case f, if 2 is stale for a long time, 2 will communicate with pd
+        // and pd will tell 2 is stale, so 2 can remove itself.
         if util::is_epoch_stale(from_epoch, self.fsm.peer.region().get_region_epoch())
             && self.peer.is_initialized()
-            && util::find_peer(self.fsm.peer.region(), from_store_id).is_none()
+            && find_peer(self.fsm.peer.region(), from_store_id).is_none()
         {
             self.ctx
                 .handle_stale_msg(msg, self.fsm.peer.region().get_region_epoch().clone(), None);
@@ -606,7 +627,7 @@ impl<'a> PeerMsgHandler<'a> {
                     "peer_id" => self.fsm.peer_id(),
                     "target_peer" => ?target,
                 );
-                self.ctx.raft_metrics.message_dropped.stale_msg += 1;
+                self.ctx.raft_metrics.message_dropped.stale_msg.inc();
                 true
             }
             cmp::Ordering::Greater => {
@@ -615,7 +636,7 @@ impl<'a> PeerMsgHandler<'a> {
                         region_id: self.region_id(),
                     });
                 } else {
-                    self.ctx.raft_metrics.message_dropped.applying_snap += 1;
+                    self.ctx.raft_metrics.message_dropped.applying_snap.inc();
                 }
                 true
             }
@@ -650,7 +671,7 @@ impl<'a> PeerMsgHandler<'a> {
                 region_id: self.region_id(),
             });
         } else {
-            self.ctx.raft_metrics.message_dropped.applying_snap += 1;
+            self.ctx.raft_metrics.message_dropped.applying_snap.inc();
         }
     }
 
@@ -666,9 +687,9 @@ impl<'a> PeerMsgHandler<'a> {
             "merge_state" => ?self.fsm.peer.pending_merge_state,
         );
         // Because of the checking before proposing `PrepareMerge`, which is
-        // no `CompactLog` proposal between the smallest commit index and the latest index.
-        // If the merge succeed, all source peers are impossible in apply snapshot state
-        // and must be initialized.
+        // no `CompactLog` proposal between the smallest commit index and the latest
+        // index. If the merge succeed, all source peers are impossible in apply
+        // snapshot state and must be initialized.
         // So `maybe_destroy` must succeed here.
         if self.fsm.peer.maybe_destroy() {
             // Destroy the apply fsm first, wait for the reply msg from apply fsm
@@ -678,9 +699,9 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    // Returns `Vec<(u64, bool)>` indicated (source_region_id, merge_to_this_peer) if the `msg`
-    // doesn't contain a snapshot or this snapshot doesn't conflict with any other snapshots or regions.
-    // Otherwise a `SnapKey` is returned.
+    // Returns `Vec<(u64, bool)>` indicated (source_region_id, merge_to_this_peer)
+    // if the `msg` doesn't contain a snapshot or this snapshot doesn't conflict
+    // with any other snapshots or regions. Otherwise a `SnapKey` is returned.
     fn check_snapshot(&mut self, msg: &RaftMessage) -> Result<Vec<(u64, bool)>> {
         if !msg.get_message().has_snapshot() {
             return Ok(vec![]);
@@ -694,7 +715,8 @@ impl<'a> PeerMsgHandler<'a> {
         // TODO(x)
     }
 
-    /// Check if a request is valid if it has valid prepare_merge/commit_merge proposal.
+    /// Check if a request is valid if it has valid prepare_merge/commit_merge
+    /// proposal.
     fn check_merge_proposal(
         &mut self,
         msg: &RaftCmdRequest,
@@ -742,7 +764,7 @@ impl<'a> PeerMsgHandler<'a> {
                     region
                 ));
             }
-            if !util::region_on_same_stores(target_region, region) {
+            if !region_on_same_stores(target_region, region) {
                 return Err(box_err!(
                     "peers doesn't match {:?} != {:?}, reject merge",
                     region.get_peers(),
@@ -764,12 +786,12 @@ impl<'a> PeerMsgHandler<'a> {
             if source_over_bound || target_over_bound {
                 let parameter = TrimOverBoundParameter {
                     source_shard: if source_over_bound {
-                        Some(IDVer::new(id, version))
+                        Some(IdVer::new(id, version))
                     } else {
                         None
                     },
                     target_shard: if target_over_bound {
-                        Some(IDVer::new(target_id, target_version))
+                        Some(IdVer::new(target_id, target_version))
                     } else {
                         None
                     },
@@ -789,7 +811,7 @@ impl<'a> PeerMsgHandler<'a> {
                     region
                 ));
             }
-            if !util::region_on_same_stores(source_region, region) {
+            if !region_on_same_stores(source_region, region) {
                 return Err(box_err!(
                     "peers not matched: {:?} {:?}",
                     source_region,
@@ -807,7 +829,11 @@ impl<'a> PeerMsgHandler<'a> {
     ) -> Result<Option<RaftCmdResponse>> {
         // Check store_id, make sure that the msg is dispatched to the right place.
         if let Err(e) = _util::check_store_id(msg, self.store_id()) {
-            self.ctx.raft_metrics.invalid_proposal.mismatch_store_id += 1;
+            self.ctx
+                .raft_metrics
+                .invalid_proposal
+                .mismatch_store_id
+                .inc();
             return Err(e);
         }
         if msg.has_status_request() {
@@ -839,13 +865,17 @@ impl<'a> PeerMsgHandler<'a> {
             && !allow_replica_read
             && !allow_stale_read
         {
-            self.ctx.raft_metrics.invalid_proposal.not_leader += 1;
+            self.ctx.raft_metrics.invalid_proposal.not_leader.inc();
             let leader = self.fsm.peer.get_peer_from_cache(leader_id);
             return Err(Error::NotLeader(region_id, leader));
         }
         // peer_id must be the same as peer's.
         if let Err(e) = _util::check_peer_id(msg, self.fsm.peer.peer_id()) {
-            self.ctx.raft_metrics.invalid_proposal.mismatch_peer_id += 1;
+            self.ctx
+                .raft_metrics
+                .invalid_proposal
+                .mismatch_peer_id
+                .inc();
             return Err(e);
         }
         // check whether the peer is initialized.
@@ -853,13 +883,18 @@ impl<'a> PeerMsgHandler<'a> {
             self.ctx
                 .raft_metrics
                 .invalid_proposal
-                .region_not_initialized += 1;
+                .region_not_initialized
+                .inc();
             return Err(Error::RegionNotInitialized(region_id));
         }
-        // If the peer is applying snapshot, it may drop some sending messages, that could
-        // make clients wait for response until timeout.
+        // If the peer is applying snapshot, it may drop some sending messages, that
+        // could make clients wait for response until timeout.
         if self.fsm.peer.is_applying_snapshot() {
-            self.ctx.raft_metrics.invalid_proposal.is_applying_snapshot += 1;
+            self.ctx
+                .raft_metrics
+                .invalid_proposal
+                .is_applying_snapshot
+                .inc();
             // TODO: replace to a more suitable error.
             return Err(Error::Other(box_err!(
                 "{} peer is applying snapshot",
@@ -868,18 +903,19 @@ impl<'a> PeerMsgHandler<'a> {
         }
         // Check whether the term is stale.
         if let Err(e) = _util::check_term(msg, self.fsm.peer.term()) {
-            self.ctx.raft_metrics.invalid_proposal.stale_command += 1;
+            self.ctx.raft_metrics.invalid_proposal.stale_command.inc();
             return Err(e);
         }
 
         match _util::check_region_epoch(msg, self.fsm.peer.region(), true) {
             Err(Error::EpochNotMatch(m, new_regions)) => {
-                // Attach the region which might be split from the current region. But it doesn't
-                // matter if the region is not split from the current region. If the region meta
-                // received by the TiKV driver is newer than the meta cached in the driver, the meta is
+                // Attach the region which might be split from the current region. But it
+                // doesn't matter if the region is not split from the current
+                // region. If the region meta received by the TiKV driver is
+                // newer than the meta cached in the driver, the meta is
                 // updated.
                 // TODO(x) add sibling region.
-                self.ctx.raft_metrics.invalid_proposal.epoch_not_match += 1;
+                self.ctx.raft_metrics.invalid_proposal.epoch_not_match.inc();
                 Err(Error::EpochNotMatch(m, new_regions))
             }
             Err(e) => Err(e),
@@ -934,9 +970,10 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         // Note:
-        // The peer that is being checked is a leader. It might step down to be a follower later. It
-        // doesn't matter whether the peer is a leader or not. If it's not a leader, the proposing
-        // command log entry can't be committed.
+        // The peer that is being checked is a leader. It might step down to be a
+        // follower later. It doesn't matter whether the peer is a leader or
+        // not. If it's not a leader, the proposing command log entry can't be
+        // committed.
 
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
@@ -948,8 +985,8 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, cb: Callback) {
-        // This is a ingest sst request, we need to redirect to worker thread and convert
-        // it to cloud engine format.
+        // This is a ingest sst request, we need to redirect to worker thread and
+        // convert it to cloud engine format.
         let importer = self.ctx.global.importer.clone();
         let router = self.ctx.global.router.clone();
         let kv = self.ctx.global.engines.kv.clone();
@@ -988,9 +1025,9 @@ impl<'a> PeerMsgHandler<'a> {
             if !shard.get_initial_flushed() {
                 return;
             }
-            // When Lightning or BR is importing data to TiKV, their ingest-request may fail because of
-            // region-epoch not matched. So we hope TiKV do not check region size and split region during
-            // importing.
+            // When Lightning or BR is importing data to TiKV, their ingest-request may fail
+            // because of region-epoch not matched. So we hope TiKV do not check
+            // region size and split region during importing.
             if self.ctx.global.importer.get_mode() == SwitchMode::Import {
                 return;
             }
@@ -1088,9 +1125,10 @@ impl<'a> PeerMsgHandler<'a> {
         self.schedule_ask_split(keys);
     }
 
-    // For idle regions, we need tick to trigger switch mem-table to reduce memory consumption.
-    // Only the applier knows how large the mem-table is and when the mem-table has been switched,
-    // so we don't need to check anything, just send a message.
+    // For idle regions, we need tick to trigger switch mem-table to reduce memory
+    // consumption. Only the applier knows how large the mem-table is and when
+    // the mem-table has been switched, so we don't need to check anything, just
+    // send a message.
     fn on_switch_mem_table_check_tick(&mut self) {
         self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
         if !self.peer.is_leader() {
@@ -1257,6 +1295,60 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, callback, None);
     }
 
+    fn on_ingest_files(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
+        if !self.peer.is_leader() {
+            let mut resp = RaftCmdResponse::default();
+            let header = resp.mut_header();
+            let error = header.mut_error();
+            let not_leader = error.mut_not_leader();
+            not_leader.set_region_id(self.region_id());
+            let leader_id = self.peer.leader_id();
+            if leader_id != 0 {
+                let leader_peer = self
+                    .region()
+                    .get_peers()
+                    .iter()
+                    .find(|p| p.id == leader_id)
+                    .unwrap();
+                not_leader.set_leader(leader_peer.clone());
+            }
+            callback.invoke_with_response(resp);
+            return;
+        }
+        if cs.get_shard_ver() != self.region().get_region_epoch().get_version() {
+            let mut resp = RaftCmdResponse::default();
+            let regions = resp
+                .mut_header()
+                .mut_error()
+                .mut_epoch_not_match()
+                .mut_current_regions();
+            regions.push(self.region().clone());
+            callback.invoke_with_response(resp);
+            return;
+        }
+        // Check overlap.
+        if let Some(shard) = self.ctx.global.engines.kv.get_shard(cs.get_shard_id()) {
+            let snap = shard.new_snap_access();
+            let mut it = snap.new_iterator(0, false, false, None, false);
+            let table_creates = cs.get_ingest_files().get_table_creates();
+            let smallest = table_creates.first().unwrap().smallest.as_slice();
+            let biggest = table_creates.last().unwrap().biggest.as_slice();
+            it.seek(smallest);
+            if it.valid() && it.key() <= biggest {
+                let mut resp = RaftCmdResponse::default();
+                let err = resp.mut_header().mut_error();
+                err.set_message(format!("region {} has overlap data", cs.get_shard_id()));
+                callback.invoke_with_response(resp);
+                return;
+            }
+        }
+        let mut cmd = self.new_raft_cmd_request();
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&cs);
+        cmd.set_custom_request(custom_builder.build());
+        self.propose_raft_command(cmd, callback, None);
+    }
+
     fn trigger_trim_over_bound(&mut self, shard_ver: u64, parameter: TrimOverBoundParameter) {
         if !self.peer.is_leader() {
             return;
@@ -1356,8 +1448,8 @@ impl<'a> PeerMsgHandler<'a> {
                 .get_version()
         {
             error!("change set version not match change {:?}", &change; "region" => tag);
-            // The peer can't change until applying snapshot finished, so applying snapshot should
-            // always succeed.
+            // The peer can't change until applying snapshot finished, so applying snapshot
+            // should always succeed.
             assert!(!change.has_snapshot(), "{:?}", change);
             return;
         }
@@ -1499,9 +1591,10 @@ impl<'a> PeerMsgHandler<'a> {
                 .min()
                 .unwrap_or(last_idx)
         } else {
-            // Followers can't know the progress of other replicas, so they truncate logs as many
-            // as possible, but it may result in snapshot transport when becomes leader.
-            // One solution is that leader propagates truncated index to followers.
+            // Followers can't know the progress of other replicas, so they truncate logs as
+            // many as possible, but it may result in snapshot transport when
+            // becomes leader. One solution is that leader propagates truncated
+            // index to followers.
             last_idx
         };
         let size_limit_index = engines.raft.index_to_truncate_to_size(
@@ -1509,7 +1602,8 @@ impl<'a> PeerMsgHandler<'a> {
             self.ctx.cfg.raft_log_gc_size_limit.unwrap().0 as usize,
         );
 
-        // If raft logs occupies too much memory, truncates them regardless of lagged replicas to avoid OOM.
+        // If raft logs occupies too much memory, truncates them regardless of lagged
+        // replicas to avoid OOM.
         let mut to_truncate_idx = cmp::max(size_limit_index, replicated_idx);
         // Shouldn't truncate unapplied logs.
         let applied_idx = self.peer.get_store().applied_index();
@@ -1563,8 +1657,9 @@ impl<'a> PeerMsgHandler<'a> {
         // from the cluster or probably destroyed.
         // Meantime, D, E, F would not reach B, since it's not in the cluster anymore.
         // In this case, peer B would notice that the leader is missing for a long time,
-        // and it would check with pd to confirm whether it's still a member of the cluster.
-        // If not, it destroys itself as a stale peer which is removed out already.
+        // and it would check with pd to confirm whether it's still a member of the
+        // cluster. If not, it destroys itself as a stale peer which is removed
+        // out already.
         let state = self.fsm.peer.check_stale_state(&self.ctx.cfg);
         fail_point!("peer_check_stale_state", state != StaleState::Valid, |_| {});
         match state {
@@ -1642,10 +1737,11 @@ impl<'a> PeerMsgHandler<'a> {
 
     /// Check if merge target region is staler than the local one in kv engine.
     /// It should be called when target region is not in region map in memory.
-    /// If everything is ok, the answer should always be true because PD should ensure all target peers exist.
-    /// So if not, error log will be printed and return false.
+    /// If everything is ok, the answer should always be true because PD should
+    /// ensure all target peers exist. So if not, error log will be printed
+    /// and return false.
     fn is_merge_target_region_stale(&self, target_region: &metapb::Region) -> Result<bool> {
-        let target_peer_id = util::find_peer(target_region, self.ctx.store_id())
+        let target_peer_id = find_peer(target_region, self.ctx.store_id())
             .unwrap()
             .get_id();
         if let Some(target_state) =
@@ -1656,10 +1752,11 @@ impl<'a> PeerMsgHandler<'a> {
                 return Ok(true);
             }
             // The local target region epoch is staler than target region's.
-            // In the case where the peer is destroyed by receiving gc msg rather than applying conf change,
-            // the epoch may staler but it's legal, so check peer id to assure that.
+            // In the case where the peer is destroyed by receiving gc msg rather than
+            // applying conf change, the epoch may staler but it's legal, so
+            // check peer id to assure that.
             if let Some(local_target_peer_id) =
-                util::find_peer(target_state.get_region(), self.ctx.store_id()).map(|r| r.get_id())
+                find_peer(target_state.get_region(), self.ctx.store_id()).map(|r| r.get_id())
             {
                 match local_target_peer_id.cmp(&target_peer_id) {
                     cmp::Ordering::Equal => {
@@ -1681,8 +1778,9 @@ impl<'a> PeerMsgHandler<'a> {
                             // There is a new peer and it's destroyed without being initialised.
                             return Ok(true);
                         }
-                        // The local target peer id is greater than the one in target region, but its epoch
-                        // is staler than target_region's. That is contradictory.
+                        // The local target peer id is greater than the one in target region, but
+                        // its epoch is staler than target_region's. That is
+                        // contradictory.
                         panic!("{} local target peer id {} is greater than the one in target region {}, but its epoch is staler, local target region {:?},
                                     target region {:?}", self.fsm.peer.tag(), local_target_peer_id, target_peer_id, target_state.get_region(), target_region);
                     }
@@ -1698,7 +1796,8 @@ impl<'a> PeerMsgHandler<'a> {
                     }
                 }
             } else {
-                // Can't get local target peer id probably because this target peer is removed by applying conf change
+                // Can't get local target peer id probably because this target peer is removed
+                // by applying conf change
                 error!(
                     "the local target peer does not exist in target region state";
                     "target_region" => ?target_region,
@@ -1786,7 +1885,7 @@ impl<'a> PeerMsgHandler<'a> {
             let target_id = expect_region.get_id();
             let sibling_region = expect_region;
 
-            let sibling_peer = util::find_peer(sibling_region, self.store_id()).unwrap();
+            let sibling_peer = find_peer(sibling_region, self.store_id()).unwrap();
             let mut request = new_admin_request(sibling_region.get_id(), sibling_peer.clone());
             request
                 .mut_header()
@@ -1823,9 +1922,10 @@ impl<'a> PeerMsgHandler<'a> {
             request.set_admin_request(admin);
             (request, target_id)
         };
-        // Please note that, here assumes that the unit of network isolation is store rather than
-        // peer. So a quorum stores of source region should also be the quorum stores of target
-        // region. Otherwise we need to enable proposal forwarding.
+        // Please note that, here assumes that the unit of network isolation is store
+        // rather than peer. So a quorum stores of source region should also be
+        // the quorum stores of target region. Otherwise we need to enable
+        // proposal forwarding.
         self.ctx.global.router.send(
             target_id,
             PeerMsg::RaftCommand(RaftCommand::new(request, Callback::None)),
@@ -1906,6 +2006,80 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             }
         }
+    }
+
+    fn on_restore_shard(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
+        let tag = self.peer.tag();
+        let region = self.peer.get_preprocessed_region();
+
+        // Check request.
+        if !cs.has_restore_shard() {
+            callback.invoke_with_response(message_error("invalid changeset"));
+            return;
+        }
+        let encoded_start_key = Key::from_raw(cs.get_restore_shard().get_start()).into_encoded();
+        let encoded_end_key = Key::from_raw(cs.get_restore_shard().get_end()).into_encoded();
+        if encoded_start_key != region.get_start_key() || encoded_end_key != region.get_end_key() {
+            let err_msg = format!(
+                "invalid snapshot range: [{:?},{:?}), expect: [{:?},{:?})",
+                encoded_start_key,
+                encoded_end_key,
+                region.get_start_key(),
+                region.get_end_key()
+            );
+            callback.invoke_with_response(message_error(err_msg));
+            return;
+        }
+
+        // Check peer.
+        if !self.peer.is_leader() {
+            callback.invoke_with_response(new_error(Error::NotLeader(
+                self.peer.region_id,
+                self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+            )));
+            return;
+        }
+        if cs.shard_ver != region.get_region_epoch().get_version() {
+            callback.invoke_with_response(new_error(Error::EpochNotMatch(
+                "restore_shard".to_owned(),
+                vec![region.clone()],
+            )));
+            return;
+        }
+
+        let shard = match self.ctx.global.engines.kv.get_shard(self.region_id()) {
+            // initial flushed is necessary ?
+            Some(shard) if !shard.get_initial_flushed() => {
+                let err_msg = format!("{tag} not initial flushed, try again");
+                callback.invoke_with_response(message_error(err_msg));
+                return;
+            }
+            None => {
+                let err_msg = format!("{tag} shard not found");
+                error!("{}", err_msg);
+                callback.invoke_with_response(message_error(err_msg));
+                return;
+            }
+            Some(shard) => shard,
+        };
+
+        debug!("{} on_restore_shard, original changeset: {:?}", tag, cs);
+
+        // Adjust base version.
+        let snap = cs.mut_restore_shard();
+        let write_seq = shard.get_write_sequence();
+        let old_mem_tbl_version = shard.get_base_version() + write_seq;
+        let new_mem_tbl_version =
+            cmp::max(snap.base_version + snap.data_sequence, old_mem_tbl_version);
+        snap.set_base_version(new_mem_tbl_version - write_seq);
+        snap.set_data_sequence(write_seq); // not necessary but just keep fields consistency.
+        info!("{} on_restore_shard, adjusted changeset: {:?}", tag, cs);
+
+        let mut cmd = self.new_raft_cmd_request();
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&cs);
+        cmd.set_custom_request(custom_builder.build());
+        self.propose_raft_command(cmd, callback, None);
     }
 }
 

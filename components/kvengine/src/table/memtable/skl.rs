@@ -16,7 +16,7 @@ use super::arena::*;
 use crate::{
     table::{
         is_deleted,
-        table::{Iterator, Value, VALUE_VERSION_OFF},
+        table::{Iterator, Value, VALUE_VERSION_LEN, VALUE_VERSION_OFF},
     },
     SnapAccess,
 };
@@ -118,16 +118,13 @@ impl WriteBatchEntry {
     }
 
     pub fn encoded_val_size(self) -> usize {
-        VALUE_VERSION_OFF
-            + Value::get_encoded_version_len(self.version)
-            + self.user_meta_len as usize
-            + self.val_len as usize
+        VALUE_VERSION_OFF + VALUE_VERSION_LEN + self.user_meta_len as usize + self.val_len as usize
     }
 
     pub fn encoded_full_size(self) -> usize {
         2 + self.key_len as usize
             + VALUE_VERSION_OFF
-            + Value::get_encoded_version_len(self.version)
+            + VALUE_VERSION_LEN
             + self.user_meta_len as usize
             + self.val_len as usize
     }
@@ -191,8 +188,8 @@ impl SkipList {
         }
     }
 
-    pub fn new_iterator(&self, reversed: bool) -> SKIterator {
-        SKIterator {
+    pub fn new_iterator(&self, reversed: bool) -> SkIterator {
+        SkIterator {
             list: self.clone(),
             n: ArenaAddr::null(),
             uk: BytesMut::new(),
@@ -305,8 +302,8 @@ impl SkipListCore {
     }
 
     fn put_with_hint(&self, buf: &[u8], entry: &WriteBatchEntry, h: &mut Hint) {
-        // Since we allow overwrite, we may not need to create a new node. We might not even need to
-        // increase the height. Let's defer these actions.
+        // Since we allow overwrite, we may not need to create a new node. We might not
+        // even need to increase the height. Let's defer these actions.
         let mut list_height = self.get_height();
         let height = self.random_height();
 
@@ -337,7 +334,8 @@ impl SkipListCore {
                 }
             }
         } else {
-            // Even the recomputeHeight is 0, we still need to check match and do in place update to insert the new version.
+            // Even the recomputeHeight is 0, we still need to check match and do in place
+            // update to insert the new version.
             if !h.next[0].is_null() {
                 let node = deref(self.arena.get_node(h.next[0]));
                 if self.arena.get_key(node).eq(key) {
@@ -350,8 +348,9 @@ impl SkipListCore {
         // We do need to create a new node.
         let x = self.arena.put_node(height, buf, entry);
 
-        // We always insert from the base level and up. After you add a node in base level, we cannot
-        // create a node in the level above because it would have discovered the node in the base level.
+        // We always insert from the base level and up. After you add a node in base
+        // level, we cannot create a node in the level above because it would
+        // have discovered the node in the base level.
         for i in 0..height {
             loop {
                 let next_off = h.next[i];
@@ -361,8 +360,9 @@ impl SkipListCore {
                     break;
                 }
                 // CAS failed. We need to recompute prev and next.
-                // It is unlikely to be helpful to try to use a different level as we redo the search,
-                // because it is unlikely that lots of nodes are inserted between prev[i] and next[i].
+                // It is unlikely to be helpful to try to use a different level as we redo the
+                // search, because it is unlikely that lots of nodes are
+                // inserted between prev[i] and next[i].
                 let (prev, next, _) = self.find_splice_for_level(key, h.prev[i], i);
                 h.prev[i] = prev;
                 h.next[i] = next;
@@ -608,8 +608,8 @@ impl SkipListCore {
         }
     }
 
-    // find_last returns the last element. If head (empty list), we return nil. All the find functions
-    // will NEVER return the head nodes.
+    // find_last returns the last element. If head (empty list), we return nil. All
+    // the find functions will NEVER return the head nodes.
     fn find_last(&self) -> ArenaAddr {
         let mut n = self.head;
         let mut level = self.height.load(SeqCst) - 1;
@@ -715,7 +715,8 @@ pub struct Hint {
 
     // hitHeight is used to reduce cost of calculate_recomput_height.
     // For random workload, comparing Hint keys from bottom up is wasted work.
-    // So we record the hit height of the last operation, only grow recompute height from near that height.
+    // So we record the hit height of the last operation, only grow recompute height from near that
+    // height.
     hit_height: usize,
     prev: [ArenaAddr; MAX_HEIGHT + 1],
     next: [ArenaAddr; MAX_HEIGHT + 1],
@@ -738,7 +739,7 @@ impl Default for Hint {
     }
 }
 
-pub struct SKIterator {
+pub struct SkIterator {
     list: SkipList,
     n: ArenaAddr,
 
@@ -749,10 +750,10 @@ pub struct SKIterator {
     reversed: bool,
 }
 
-unsafe impl Send for SKIterator {}
+unsafe impl Send for SkIterator {}
 
 #[allow(dead_code)]
-impl SKIterator {
+impl SkIterator {
     fn load_node(&mut self) {
         if self.n.is_null() {
             return;
@@ -821,7 +822,7 @@ impl SKIterator {
     }
 }
 
-impl Iterator for SKIterator {
+impl Iterator for SkIterator {
     fn next(&mut self) {
         if self.reversed {
             self.next_backward()
@@ -1281,10 +1282,47 @@ mod tests {
             }
         }
         assert!(l.size() > l.arena.size() as u64);
-        if crate::table::is_version_varint_encoding() {
-            assert!(l.size() * 8 / 10 < l.arena.size() as u64);
-        } else {
-            assert!(l.size() * 9 / 10 < l.arena.size() as u64);
+        assert!(l.size() * 9 / 10 < l.arena.size() as u64);
+    }
+
+    #[test]
+    fn test_race() {
+        for _ in 0..100 {
+            let l = Arc::new(SkipList::new(None));
+            let new_key = Arc::new(AtomicU64::new(0));
+            for _ in 0..4 {
+                let new_key = new_key.clone();
+                let l = l.clone();
+                std::thread::spawn(move || {
+                    let mut hint = Hint::new();
+                    loop {
+                        let i = new_key.load(Ordering::Acquire);
+                        let bin = i.to_le_bytes();
+                        let val = l.get_with_hint(&bin, u64::MAX, &mut hint);
+                        if val.is_valid() {
+                            assert_eq!(val.user_meta(), &bin, "{}", i);
+                            assert_eq!(val.get_value(), &bin, "{}", i);
+                        }
+                        if i == 10000 - 1 {
+                            return;
+                        }
+                    }
+                });
+            }
+            let mut wb = WriteBatch::new();
+            let mut hint = Hint::new();
+            for i in 0u64..10000 {
+                let bin = i.to_le_bytes();
+                let key = &bin;
+                let um = &bin;
+                let val = &bin;
+                wb.put(key, 1, um, i, val);
+                let entry = wb.get(0);
+                let buf = wb.buf.chunk();
+                l.put_with_hint(buf, &entry, &mut hint);
+                new_key.store(i, Ordering::Release);
+                wb.reset();
+            }
         }
     }
 }

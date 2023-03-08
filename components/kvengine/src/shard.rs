@@ -21,9 +21,9 @@ use crate::{
     table::{
         self,
         blobtable::blobtable::BlobTable,
-        memtable::{self, CFTable},
+        memtable::{self, CfTable},
         search,
-        sstable::{L0Table, SSTable},
+        sstable::{L0Table, SsTable},
     },
     Iterator as TableIterator, *,
 };
@@ -45,7 +45,7 @@ pub struct Shard {
     pub(crate) compacting: AtomicBool,
     pub(crate) initial_flushed: AtomicBool,
 
-    pub(crate) base_version: u64,
+    pub(crate) base_version: AtomicU64,
 
     pub(crate) estimated_size: AtomicU64,
     pub(crate) estimated_entries: AtomicU64,
@@ -141,7 +141,7 @@ impl Shard {
             let mut guard = shard.parent_snap.write().unwrap();
             *guard = Some(cs.get_parent().get_snapshot().clone());
         }
-        shard.base_version = snap.base_version;
+        shard.base_version.store(snap.base_version, Release);
         shard.meta_seq.store(cs.sequence, Release);
         shard.write_sequence.store(snap.data_sequence, Release);
         info!(
@@ -199,7 +199,7 @@ impl Shard {
             data.trim_over_bound,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
-            data.blob_tbls.clone(),
+            data.blob_tbl_map.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
@@ -215,7 +215,7 @@ impl Shard {
             data.trim_over_bound,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
-            data.blob_tbls.clone(),
+            data.blob_tbl_map.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
@@ -245,7 +245,7 @@ impl Shard {
             data.trim_over_bound,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
-            data.blob_tbls.clone(),
+            data.blob_tbl_map.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
@@ -266,7 +266,7 @@ impl Shard {
             trim_over_bound,
             data.mem_tbls.clone(),
             data.l0_tbls.clone(),
-            data.blob_tbls.clone(),
+            data.blob_tbl_map.clone(),
             data.cfs.clone(),
         );
         self.set_data(new_data);
@@ -342,7 +342,7 @@ impl Shard {
     }
 
     pub(crate) fn load_mem_table_version(&self) -> u64 {
-        self.base_version + self.write_sequence.load(Acquire)
+        self.get_base_version() + self.write_sequence.load(Acquire)
     }
 
     pub fn get_all_files(&self) -> Vec<u64> {
@@ -350,8 +350,8 @@ impl Shard {
         data.get_all_files()
     }
 
-    pub fn split_mem_tables(&self, parent_mem_tbls: &[CFTable]) -> Vec<CFTable> {
-        let mut new_mem_tbls = vec![CFTable::new()];
+    pub fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
+        let mut new_mem_tbls = vec![CfTable::new()];
         for old_mem_tbl in parent_mem_tbls {
             if old_mem_tbl.has_data_in_range(self.start.chunk(), self.end.chunk()) {
                 new_mem_tbls.push(old_mem_tbl.new_split());
@@ -360,7 +360,7 @@ impl Shard {
         new_mem_tbls
     }
 
-    pub fn add_mem_table(&self, mem_tbl: CFTable) {
+    pub fn add_mem_table(&self, mem_tbl: CfTable) {
         let old_data = self.get_data();
         let mut new_mem_tbls = Vec::with_capacity(old_data.mem_tbls.len());
         new_mem_tbls.push(mem_tbl);
@@ -373,10 +373,14 @@ impl Shard {
             old_data.trim_over_bound,
             new_mem_tbls,
             old_data.l0_tbls.clone(),
-            old_data.blob_tbls.clone(),
+            old_data.blob_tbl_map.clone(),
             old_data.cfs.clone(),
         );
         self.set_data(new_data);
+    }
+
+    pub fn get_base_version(&self) -> u64 {
+        self.base_version.load(Ordering::Acquire)
     }
 
     pub fn get_write_sequence(&self) -> u64 {
@@ -453,6 +457,7 @@ impl Shard {
             let num_tbl_score = data.l0_tbls.len() as f64 / 4.0;
             score = size_score * 0.6 + num_tbl_score * 0.4;
         }
+        // FIXME: Does this apply to blob tables too?
         for l0 in &data.l0_tbls {
             if !data.cover_full_table(l0.smallest(), l0.biggest()) {
                 // set highest priority for newly split L0.
@@ -528,7 +533,7 @@ impl Shard {
     }
 
     pub fn tag(&self) -> ShardTag {
-        ShardTag::new(self.engine_id, IDVer::new(self.id, self.ver))
+        ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
     }
 
     pub(crate) fn ready_to_compact(&self) -> bool {
@@ -554,7 +559,7 @@ impl Shard {
             shard_data.trim_over_bound,
             mem_tbls,
             shard_data.l0_tbls.clone(),
-            shard_data.blob_tbls.clone(),
+            shard_data.blob_tbl_map.clone(),
             shard_data.cfs.clone(),
         );
         self.set_data(new_data);
@@ -582,10 +587,10 @@ impl ShardData {
             DeletePrefixes::default(),
             None,
             false,
-            vec![CFTable::new()],
+            vec![CfTable::new()],
             vec![],
-            vec![],
-            [ShardCF::new(0), ShardCF::new(1), ShardCF::new(2)],
+            None,
+            [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
         )
     }
 
@@ -595,10 +600,10 @@ impl ShardData {
         del_prefixes: DeletePrefixes,
         truncate_ts: Option<TruncateTs>,
         trim_over_bound: bool,
-        mem_tbls: Vec<memtable::CFTable>,
+        mem_tbls: Vec<memtable::CfTable>,
         l0_tbls: Vec<L0Table>,
-        blob_tbls: Vec<BlobTable>,
-        cfs: [ShardCF; 3],
+        blob_tbl_map: Option<HashMap<u64, BlobTable>>,
+        cfs: [ShardCf; 3],
     ) -> Self {
         assert!(!mem_tbls.is_empty());
         let mut blob_table_map = HashMap::new();
@@ -615,7 +620,7 @@ impl ShardData {
                 trim_over_bound,
                 mem_tbls,
                 l0_tbls,
-                blob_tbls,
+                blob_tbl_map,
                 cfs,
                 blob_table_map,
             }),
@@ -629,19 +634,18 @@ pub(crate) struct ShardDataCore {
     pub(crate) del_prefixes: DeletePrefixes,
     pub(crate) truncate_ts: Option<TruncateTs>,
     pub(crate) trim_over_bound: bool,
-    pub(crate) mem_tbls: Vec<memtable::CFTable>,
+    pub(crate) mem_tbls: Vec<memtable::CfTable>,
     pub(crate) l0_tbls: Vec<L0Table>,
-    pub(crate) blob_tbls: Vec<BlobTable>,
-    pub(crate) cfs: [ShardCF; 3],
-    pub(crate) blob_table_map: HashMap<u64, BlobTable>,
+    pub(crate) blob_tbl_map: Option<HashMap<u64, BlobTable>>,
+    pub(crate) cfs: [ShardCf; 3],
 }
 
 impl ShardDataCore {
-    pub fn get_writable_mem_table(&self) -> &memtable::CFTable {
+    pub fn get_writable_mem_table(&self) -> &memtable::CfTable {
         self.mem_tbls.first().unwrap()
     }
 
-    pub(crate) fn get_cf(&self, cf: usize) -> &ShardCF {
+    pub(crate) fn get_cf(&self, cf: usize) -> &ShardCf {
         &self.cfs[cf]
     }
 
@@ -650,8 +654,10 @@ impl ShardDataCore {
         for l0 in &self.l0_tbls {
             files.push(l0.id());
         }
-        for blob in &self.blob_tbls {
-            files.push(blob.id());
+        if let Some(blob_tbl_map) = &self.blob_tbl_map {
+            for v in blob_tbl_map.values() {
+                files.push(v.id());
+            }
         }
         self.for_each_level(|_cf, lh| {
             for tbl in lh.tables.iter() {
@@ -665,7 +671,7 @@ impl ShardDataCore {
 
     pub(crate) fn for_each_level<F>(&self, mut f: F)
     where
-        F: FnMut(usize /*cf*/, &LevelHandler) -> bool, /*stopped*/
+        F: FnMut(usize /* cf */, &LevelHandler) -> bool, // stopped
     {
         for cf in 0..NUM_CFS {
             let scf = self.get_cf(cf);
@@ -709,21 +715,19 @@ impl ShardDataCore {
         (total_size, total_entries, total_kv_size, max_ts)
     }
 
-    /*
     // Return (total_size, total_blob_size).
-    pub(crate) fn get_blob_total_size(&self) -> u64 {
-        let mut total_size = 0u64;
-
-        self.blob_tbls.iter().for_each(|blob_tbl| {
-            if self.cover_full_table(blob_tbl.smallest_key(), blob_tbl.biggest_key()) {
-                total_size += blob_tbl.size();
-            } else {
-                total_size += blob_tbl.size() / 2;
-            };
-        });
-        total_size
-    }
-    */
+    // pub(crate) fn get_blob_total_size(&self) -> u64 {
+    // let mut total_size = 0u64;
+    //
+    // self.blob_tbls.iter().for_each(|blob_tbl| {
+    // if self.cover_full_table(blob_tbl.smallest_key(), blob_tbl.biggest_key()) {
+    // total_size += blob_tbl.size();
+    // } else {
+    // total_size += blob_tbl.size() / 2;
+    // };
+    // });
+    // total_size
+    // }
 
     pub(crate) fn get_level_total_size(&self, level: &LevelHandler) -> u64 {
         let (total_size, ..) = self.get_level_stats(level);
@@ -748,7 +752,7 @@ impl ShardDataCore {
         (total_size, total_entries, total_kv_size, max_ts)
     }
 
-    fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SSTable) -> bool {
+    fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SsTable) -> bool {
         let is_bound = i == 0 || i == level.tables.len() - 1;
         is_bound && !self.cover_full_table(tbl.smallest(), tbl.biggest())
     }
@@ -852,33 +856,33 @@ pub fn load_bool(ptr: &AtomicBool) -> bool {
     ptr.load(Acquire)
 }
 
-pub(crate) struct ShardCFBuilder {
+pub(crate) struct ShardCfBuilder {
     levels: Vec<LevelHandlerBuilder>,
 }
 
-impl ShardCFBuilder {
+impl ShardCfBuilder {
     pub(crate) fn new(cf: usize) -> Self {
         Self {
             levels: vec![LevelHandlerBuilder::new(); CF_LEVELS[cf]],
         }
     }
 
-    pub(crate) fn build(&mut self) -> ShardCF {
+    pub(crate) fn build(&mut self) -> ShardCf {
         let mut levels = Vec::with_capacity(self.levels.len());
         for i in 0..self.levels.len() {
             levels.push(self.levels[i].build(i + 1))
         }
-        ShardCF { levels }
+        ShardCf { levels }
     }
 
-    pub(crate) fn add_table(&mut self, tbl: SSTable, level: usize) {
+    pub(crate) fn add_table(&mut self, tbl: SsTable, level: usize) {
         self.levels[level - 1].add_table(tbl)
     }
 }
 
 #[derive(Clone)]
 struct LevelHandlerBuilder {
-    tables: Option<Vec<SSTable>>,
+    tables: Option<Vec<SsTable>>,
 }
 
 impl LevelHandlerBuilder {
@@ -894,7 +898,7 @@ impl LevelHandlerBuilder {
         LevelHandler::new(level, tables)
     }
 
-    fn add_table(&mut self, tbl: SSTable) {
+    fn add_table(&mut self, tbl: SsTable) {
         if self.tables.is_none() {
             self.tables = Some(vec![])
         }
@@ -903,11 +907,11 @@ impl LevelHandlerBuilder {
 }
 
 #[derive(Clone)]
-pub(crate) struct ShardCF {
+pub(crate) struct ShardCf {
     pub(crate) levels: Vec<LevelHandler>,
 }
 
-impl ShardCF {
+impl ShardCf {
     pub(crate) fn new(cf: usize) -> Self {
         let mut levels = vec![];
         for j in 1..=CF_LEVELS[cf] {
@@ -928,13 +932,13 @@ impl ShardCF {
 
 #[derive(Default, Clone)]
 pub struct LevelHandler {
-    pub(crate) tables: Arc<Vec<SSTable>>,
+    pub(crate) tables: Arc<Vec<SsTable>>,
     pub(crate) level: usize,
     pub(crate) max_ts: u64,
 }
 
 impl LevelHandler {
-    pub fn new(level: usize, tables: Vec<SSTable>) -> Self {
+    pub fn new(level: usize, tables: Vec<SsTable>) -> Self {
         let mut max_ts = 0;
         for tbl in &tables {
             if max_ts < tbl.max_ts {
@@ -956,8 +960,14 @@ impl LevelHandler {
         )
     }
 
-    pub fn get(&self, key: &[u8], version: u64, key_hash: u64) -> table::Value {
-        self.get_in_table(key, version, key_hash, self.get_table(key))
+    pub fn get(
+        &self,
+        key: &[u8],
+        version: u64,
+        key_hash: u64,
+        val_mem_holder: &mut Vec<u8>,
+    ) -> table::Value {
+        self.get_in_table(key, version, key_hash, self.get_table(key), val_mem_holder)
     }
 
     fn get_in_table(
@@ -965,15 +975,16 @@ impl LevelHandler {
         key: &[u8],
         version: u64,
         key_hash: u64,
-        tbl: Option<&SSTable>,
+        tbl: Option<&SsTable>,
+        val_mem_holder: &mut Vec<u8>,
     ) -> table::Value {
         if tbl.is_none() {
             return table::Value::new();
         }
-        tbl.unwrap().get(key, version, key_hash)
+        tbl.unwrap().get(key, version, key_hash, val_mem_holder)
     }
 
-    pub(crate) fn get_table(&self, key: &[u8]) -> Option<&SSTable> {
+    pub(crate) fn get_table(&self, key: &[u8]) -> Option<&SsTable> {
         let idx = search(self.tables.len(), |i| self.tables[i].biggest() >= key);
         if idx >= self.tables.len() {
             return None;
@@ -981,7 +992,7 @@ impl LevelHandler {
         Some(&self.tables[idx])
     }
 
-    pub(crate) fn get_table_by_id(&self, id: u64) -> Option<SSTable> {
+    pub(crate) fn get_table_by_id(&self, id: u64) -> Option<SsTable> {
         for tbl in self.tables.as_slice() {
             if tbl.id() == id {
                 return Some(tbl.clone());
@@ -1018,12 +1029,18 @@ impl LevelHandler {
         }
     }
 
-    pub(crate) fn get_newer(&self, key: &[u8], version: u64, key_hash: u64) -> table::Value {
+    pub(crate) fn get_newer(
+        &self,
+        key: &[u8],
+        version: u64,
+        key_hash: u64,
+        val_mem_holder: &mut Vec<u8>,
+    ) -> table::Value {
         if self.max_ts < version {
             return table::Value::new();
         }
         if let Some(tbl) = self.get_table(key) {
-            return tbl.get_newer(key, version, key_hash);
+            return tbl.get_newer(key, version, key_hash, val_mem_holder);
         }
         table::Value::new()
     }

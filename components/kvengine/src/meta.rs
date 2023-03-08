@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::max, collections::HashMap};
+use std::{cmp::max, collections::HashMap, iter::Iterator};
 
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
@@ -24,16 +24,22 @@ pub struct ShardMeta {
     pub base_version: u64,
     // data_sequence is the raft log index of data included in the latest L0 file.
     pub data_sequence: u64,
+    // max_ts is the max ts in all sst files.
+    pub max_ts: u64,
     pub parent: Option<Box<ShardMeta>>,
 }
 
 impl ShardMeta {
     pub fn new(engine_id: u64, cs: &pb::ChangeSet) -> Self {
-        assert!(cs.has_snapshot() || cs.has_initial_flush());
+        assert!(cs.has_snapshot() || cs.has_initial_flush() || cs.has_restore_shard());
         let snap = if cs.has_snapshot() {
             cs.get_snapshot()
-        } else {
+        } else if cs.has_initial_flush() {
             cs.get_initial_flush()
+        } else if cs.has_restore_shard() {
+            cs.get_restore_shard()
+        } else {
+            unreachable!();
         };
         let mut meta = Self {
             engine_id,
@@ -45,6 +51,7 @@ impl ShardMeta {
             properties: Properties::new().apply_pb(snap.get_properties()),
             base_version: snap.base_version,
             data_sequence: snap.data_sequence,
+            max_ts: snap.max_ts,
             ..Default::default()
         };
         for l0 in snap.get_l0_creates() {
@@ -54,7 +61,7 @@ impl ShardMeta {
             meta.add_file(
                 blob.id,
                 -1,
-                BIT_BLOB,
+                BLOB_LEVEL,
                 blob.get_smallest(),
                 blob.get_biggest(),
             );
@@ -76,7 +83,7 @@ impl ShardMeta {
     }
 
     pub fn tag(&self) -> ShardTag {
-        ShardTag::new(self.engine_id, IDVer::new(self.id, self.ver))
+        ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
     }
 
     pub fn new_split(
@@ -110,7 +117,7 @@ impl ShardMeta {
         fm.level = level as u8;
     }
 
-    fn add_file(&mut self, id: u64, cf: i32, level: u32, smallest: &[u8], biggest: &[u8]) {
+    pub fn add_file(&mut self, id: u64, cf: i32, level: u32, smallest: &[u8], biggest: &[u8]) {
         self.files
             .insert(id, FileMeta::new(cf, level, smallest, biggest));
     }
@@ -175,6 +182,10 @@ impl ShardMeta {
         }
         if cs.has_ingest_files() {
             self.apply_ingest_files(cs.get_ingest_files());
+            return;
+        }
+        if cs.has_restore_shard() {
+            self.apply_restore_shard(cs);
             return;
         }
         if cs.has_major_compaction() {
@@ -308,6 +319,9 @@ impl ShardMeta {
                 }
             }
         }
+        if cs.has_restore_shard() {
+            // TODO: skip duplicated
+        }
         false
     }
 
@@ -339,7 +353,7 @@ impl ShardMeta {
             self.add_file(
                 blob.id,
                 -1,
-                BIT_BLOB,
+                BLOB_LEVEL,
                 blob.get_smallest(),
                 blob.get_biggest(),
             );
@@ -356,6 +370,7 @@ impl ShardMeta {
             );
             self.data_sequence = new_data_seq;
         }
+        self.max_ts = std::cmp::max(self.max_ts, flush.max_ts);
     }
 
     pub fn apply_initial_flush(&mut self, cs: &pb::ChangeSet) {
@@ -443,14 +458,15 @@ impl ShardMeta {
     fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
         assert!(cs.has_destroy_range());
         self.apply_table_change(cs.get_destroy_range());
-        // ChangeSet of DestroyRange contains the corresponding delete-prefixes which should be
-        // cleaned up.
+        // ChangeSet of DestroyRange contains the corresponding delete-prefixes which
+        // should be cleaned up.
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         if let Some(data) = self.properties.get(DEL_PREFIXES_KEY) {
             let old = DeletePrefixes::unmarshal(data.chunk());
             let done = DeletePrefixes::unmarshal(cs.get_property_value());
             self.properties
                 .set(DEL_PREFIXES_KEY, &old.split(&done).marshal());
+            info!("Destroy range in meta changed from {:?} to {:?}", old, done);
         }
     }
 
@@ -459,7 +475,8 @@ impl ShardMeta {
         assert!(cs.has_truncate_ts());
         self.apply_table_change(cs.get_truncate_ts());
 
-        // ChangeSet of TruncateTs contains the corresponding ts which should be cleaned up.
+        // ChangeSet of TruncateTs contains the corresponding ts which should be cleaned
+        // up.
         assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
         if self.get_property(TRUNCATE_TS_KEY).is_some() {
             let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
@@ -473,6 +490,10 @@ impl ShardMeta {
             if need_update_truncate_ts(cur_truncate_ts, truncated_ts) {
                 self.set_property(TRUNCATE_TS_KEY, b"");
             }
+            info!(
+                "Request change truncate ts in meta from {:?} to {:?}",
+                cur_truncate_ts, truncated_ts
+            );
         }
     }
 
@@ -501,7 +522,7 @@ impl ShardMeta {
             self.add_file(
                 blob_tbl.id,
                 -1,
-                BIT_BLOB,
+                BLOB_LEVEL,
                 blob_tbl.get_smallest(),
                 blob_tbl.get_biggest(),
             );
@@ -514,6 +535,32 @@ impl ShardMeta {
             let val = &props.get_values()[i];
             self.properties.set(key, val.as_slice());
         }
+    }
+
+    fn apply_restore_shard(&mut self, cs: &pb::ChangeSet) {
+        assert!(cs.has_restore_shard());
+        assert_eq!(self.start, cs.get_restore_shard().start);
+        assert_eq!(self.end, cs.get_restore_shard().end);
+        info!(
+            "{} apply_restore_shard in meta: current ver:{}, seq:{}, base_ver:{}, data_seq:{}",
+            self.tag(),
+            self.ver,
+            self.seq,
+            self.base_version,
+            self.data_sequence
+        );
+
+        let mut new_meta = Self::new(self.engine_id, cs);
+        new_meta.data_sequence = cs.sequence;
+        *self = new_meta;
+        info!(
+            "{} apply_restore_shard in meta: new ver:{}, seq:{}, base_ver:{}, data_seq:{}",
+            self.tag(),
+            self.ver,
+            self.seq,
+            self.base_version,
+            self.data_sequence
+        );
     }
 
     pub fn apply_split(
@@ -576,6 +623,7 @@ impl ShardMeta {
         snap.set_properties(self.properties.to_pb(self.id));
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
+        snap.set_max_ts(self.max_ts);
         for (k, v) in self.files.iter() {
             if v.is_blob_file() {
                 let mut blob = pb::BlobCreate::new();
@@ -611,7 +659,7 @@ impl ShardMeta {
         cs.write_to_bytes().unwrap()
     }
 
-    pub fn all_files(&self) -> Vec<u64> {
+    pub fn all_file_keys(&self) -> Vec<u64> {
         let mut ids = Vec::with_capacity(self.files.len());
         for k in self.files.keys() {
             ids.push(*k);
@@ -619,7 +667,15 @@ impl ShardMeta {
         ids
     }
 
+    pub fn all_files(&self) -> &HashMap<u64, FileMeta> {
+        &self.files
+    }
+
     pub fn overlap_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
+        // [start-----smallest-----biggest-----end)
+        // smallest-----[start-----biggest-----end)
+        // [start-----smallest-----end)-----biggest
+        // smallest-----[start-----end)-----biggest
         self.start.as_slice() <= biggest && smallest < self.end.as_slice()
     }
 
@@ -634,12 +690,27 @@ impl ShardMeta {
         blob_files
     }
 
+    pub fn entirely_over_bound_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
+        // smallest-----biggest-----[start----------end)
+        // [start----------end)-----smallest-----biggest
+        !self.overlap_table(smallest, biggest)
+    }
+
+    pub fn partially_over_bound_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
+        // smallest-----[start-----end)-----biggest
+        // smallest-----[start-----biggest-----end)
+        // [start-----smallest-----end)-----biggest
+        self.overlap_table(smallest, biggest)
+            && (smallest < self.start.as_slice() || self.end.as_slice() <= biggest)
+    }
+
     pub(crate) fn get_ingest_level(&self, smallest: &[u8], biggest: &[u8]) -> u32 {
         let mut lowest_overlap_level = 4;
         for file in self.files.values() {
-            if file.is_blob_file() {
-                continue;
-            } else if biggest < file.smallest.chunk() || file.biggest.chunk() < smallest {
+            if file.is_blob_file()
+                || biggest < file.smallest.chunk()
+                || file.biggest.chunk() < smallest
+            {
                 continue;
             } else if lowest_overlap_level > file.get_level() {
                 lowest_overlap_level = file.get_level();
@@ -692,11 +763,11 @@ impl ShardMeta {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct FileMeta {
-    pub(crate) cf: i8,
-    level: u8,
-    pub(crate) smallest: Bytes,
-    pub(crate) biggest: Bytes,
+pub struct FileMeta {
+    pub cf: i8,
+    pub level: u8,
+    pub smallest: Bytes,
+    pub biggest: Bytes,
 }
 
 impl FileMeta {
@@ -720,7 +791,7 @@ impl FileMeta {
 
     pub(crate) fn get_level(&self) -> u32 {
         if self.is_blob_file() {
-            BIT_BLOB
+            BLOB_LEVEL
         } else {
             self.level as u32
         }
@@ -758,6 +829,7 @@ mod tests {
         let mut cs = new_change_set(1, 1);
         let snap = cs.mut_snapshot();
         snap.set_end(GLOBAL_SHARD_END_KEY.to_vec());
+        snap.set_max_ts(100);
         let mut id = 0;
         let mut make_table = |level: u32, smallest: &str, biggest: &str| {
             id += 1;
@@ -780,6 +852,7 @@ mod tests {
         snap.mut_l0_creates().push(tbl4);
 
         let meta = ShardMeta::new(1, &cs);
+        assert_eq!(meta.max_ts, 100);
         let assert_get_ingest_level = |smallest: &str, biggest: &str, level| {
             assert_eq!(
                 meta.get_ingest_level(smallest.as_bytes(), biggest.as_bytes()),
@@ -937,6 +1010,58 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_table_overlap() {
+        let meta = ShardMeta {
+            start: vec![10],
+            end: vec![20],
+            ..Default::default()
+        };
+
+        let cases: Vec<(u8, u8, bool, bool, bool)> = vec![
+            // smallest, biggest, overlap, entirely_over_bound, partially_over_bound
+            (3, 5, false, true, false),
+            (3, 10, true, false, true),
+            (3, 15, true, false, true),
+            (3, 20, true, false, true),
+            (3, 25, true, false, true),
+            (10, 15, true, false, false),
+            (10, 20, true, false, true),
+            (10, 25, true, false, true),
+            (13, 15, true, false, false),
+            (13, 20, true, false, true),
+            (13, 25, true, false, true),
+            (20, 25, false, true, false),
+            (23, 25, false, true, false),
+        ];
+
+        for (idx, (smallest, biggest, overlap, entirely_over_bound, partially_over_bound)) in
+            cases.into_iter().enumerate()
+        {
+            let smallest = [smallest];
+            let biggest = [biggest];
+
+            assert_eq!(
+                meta.overlap_table(&smallest, &biggest),
+                overlap,
+                "case {}",
+                idx
+            );
+            assert_eq!(
+                meta.entirely_over_bound_table(&smallest, &biggest),
+                entirely_over_bound,
+                "case {}",
+                idx
+            );
+            assert_eq!(
+                meta.partially_over_bound_table(&smallest, &biggest),
+                partially_over_bound,
+                "case {}",
+                idx
+            );
         }
     }
 }

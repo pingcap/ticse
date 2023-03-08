@@ -7,7 +7,7 @@ use clap::Args;
 use futures::executor::block_on;
 use http::{Request, Uri};
 use hyper::Body;
-use kvengine::dfs::{self, DFSConfig, S3FS};
+use kvengine::dfs::{self, DFSConfig, S3Fs};
 use kvproto::metapb::Store;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -15,10 +15,14 @@ use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use security::SecurityConfig;
 use slog_global::{error, info, warn};
 
-use crate::common::{
-    create_pd_client, generate_etcd_connect_opt, get_all_stores_except_tiflash,
-    send_request_to_store,
+use crate::{
+    common::{
+        create_pd_client, generate_etcd_connect_opt, get_all_stores_except_tiflash,
+        send_request_to_store,
+    },
+    error::Error,
 };
+
 const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
 const BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
 const MAX_BATCH_GET_CNT: i64 = 1024;
@@ -27,48 +31,13 @@ const PD_KEY_SPACE_META_PATH: [&str; 3] = ["keyspaces/", "region_label/keyspaces
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("Cluster topology error {0}")]
-    TopoChanged(String),
-    #[error("Backup meta of cluster {0} is not found")]
-    MetaNotFound(u64),
-    #[error("DFS error {0}")]
-    DFSError(dfs::Error),
-    #[error("Server error {0}")]
-    ServerError(String),
-    #[error("Safe ts {0} is greater than backup ts {1}")]
-    TsError(u64, u64),
-    #[error("PD error {0}")]
-    PDError(pd_client::Error),
-    #[error("Etcd error {0}")]
-    EtcdError(etcd_client::Error),
-}
-
-impl From<dfs::Error> for Error {
-    fn from(e: dfs::Error) -> Self {
-        Error::DFSError(e)
-    }
-}
-
-impl From<pd_client::Error> for Error {
-    fn from(e: pd_client::Error) -> Self {
-        Error::PDError(e)
-    }
-}
-
-impl From<etcd_client::Error> for Error {
-    fn from(e: etcd_client::Error) -> Self {
-        Error::EtcdError(e)
-    }
-}
-
 #[derive(Args)]
 pub struct BackupArgs {
     /// The path of the config file.
     #[clap(long, default_value = "")]
     pub config: PathBuf,
-    /// The name of the backup file, if empty, a system generated name will be used.
+    /// The name of the backup file, if empty, a system generated name will be
+    /// used.
     #[clap(long, default_value_t = String::new())]
     pub name: String,
     /// Incremental backup or full backup.
@@ -91,6 +60,9 @@ pub struct BackupArgs {
     pub key: PathBuf,
     #[clap(long, default_value_t = false)]
     pub skip_keyspace_meta: bool,
+    /// The tolerate num of stores' backup failure.
+    #[clap(long, default_value_t = 0)]
+    pub tolerate_err: usize,
 }
 
 fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
@@ -160,15 +132,33 @@ fn execute_full_backup(config: BackupConfig, name: String) {
     }
 }
 
-pub fn backup_cluster(
+fn backup_cluster(
     config: BackupConfig,
     incremental: bool,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<ClusterBackupMeta> {
-    let stores = get_all_stores_except_tiflash(pd_client)?;
     let backup_ts = block_on(pd_client.get_tso())?.into_inner();
+    backup_cluster_with_ts(
+        config,
+        incremental,
+        name,
+        pd_client,
+        backup_ts,
+        last_backup_meta,
+    )
+}
+
+pub fn backup_cluster_with_ts(
+    config: BackupConfig,
+    incremental: bool,
+    name: String,
+    pd_client: &dyn PdClient,
+    backup_ts: u64,
+    last_backup_meta: Option<ClusterBackupMeta>,
+) -> Result<ClusterBackupMeta> {
+    let stores = get_all_stores_except_tiflash(pd_client)?;
     let cluster_id = pd_client.get_cluster_id()?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -178,7 +168,7 @@ pub fn backup_cluster(
         .unwrap();
 
     let dfs_conf = config.dfs.clone();
-    let s3fs = S3FS::new(
+    let s3fs = S3Fs::new(
         dfs_conf.prefix,
         dfs_conf.s3_endpoint,
         dfs_conf.s3_key_id,
@@ -221,7 +211,10 @@ pub fn backup_cluster(
         }
     }
     if !errs.is_empty() {
-        error!("backup errors {:?}", errs);
+        error!(
+            "backup errors {:?}, tolerance {}",
+            errs, config.tolerate_err
+        );
         if errs.len() > config.tolerate_err {
             return Err(Error::ServerError(format!("backup errors {:?}", errs)));
         }
@@ -261,13 +254,13 @@ async fn backup_store(
     info!("Start backup with config {}", config);
     let json_string = serde_json::to_string(&config).unwrap();
     let req = Request::post(uri).body(Body::from(json_string)).unwrap();
-    match send_request_to_store(req, store.clone()).await {
+    match send_request_to_store(req, &store).await {
         Ok(resp) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();
             tx.send(Ok(store_backup_meta)).unwrap()
         }
-        Err(e) => tx.send(Err(Error::ServerError(e))).unwrap(),
+        Err(e) => tx.send(Err(e)).unwrap(),
     }
 }
 
@@ -326,7 +319,7 @@ fn get_backup_config(
     config
 }
 
-async fn get_all_backup_files(s3fs: &S3FS) -> dfs::Result<Vec<String>> {
+async fn get_all_backup_files(s3fs: &S3Fs) -> dfs::Result<Vec<String>> {
     let mut files = vec![];
     let mut start_key = format!(
         "backup/{}",
@@ -357,7 +350,7 @@ async fn get_all_backup_files(s3fs: &S3FS) -> dfs::Result<Vec<String>> {
 }
 
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
-async fn get_latest_backup_meta(s3fs: &S3FS, cluster_id: u64) -> Result<ClusterBackupMeta> {
+async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterBackupMeta> {
     let files = get_all_backup_files(s3fs).await?;
     if files.is_empty() {
         return Err(Error::MetaNotFound(cluster_id));
@@ -437,8 +430,8 @@ async fn backup_pd_keyspace_meta(
     let mut new_meta_cnt = 0;
     // Only backup raw key-value pairs in etcd.
     // Content is not parsed as it's hard to align to the format with PD repo.
-    // User cannot set placement rule in serverless cluster except the tiflash replica.
-    // So all placement rules are created inner, backup all of them.
+    // User cannot set placement rule in serverless cluster except the tiflash
+    // replica. So all placement rules are created inner, backup all of them.
     for path in PD_KEY_SPACE_META_PATH {
         let prefix = format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned();
         let mut seek_key = prefix.clone();
@@ -507,6 +500,9 @@ fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
         config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
     config.skip_keyspace_meta = args.skip_keyspace_meta;
+    if args.tolerate_err > 0 {
+        config.tolerate_err = args.tolerate_err;
+    }
     config.dfs.override_from_env();
     config
 }
@@ -588,7 +584,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert!(check_backup_meta_consistency(&meta, &stores).is_err());
+        check_backup_meta_consistency(&meta, &stores).unwrap_err();
 
         for i in 0..3 {
             meta.mut_stores().push(StoreBackupMeta {
@@ -596,7 +592,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert!(check_backup_meta_consistency(&meta, &stores).is_err());
+        check_backup_meta_consistency(&meta, &stores).unwrap_err();
 
         meta.clear_stores();
         for i in 0..3 {
@@ -605,6 +601,6 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert!(check_backup_meta_consistency(&meta, &stores).is_ok());
+        check_backup_meta_consistency(&meta, &stores).unwrap();
     }
 }

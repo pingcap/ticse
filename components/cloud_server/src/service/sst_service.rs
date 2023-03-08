@@ -4,16 +4,12 @@ use std::{
     future::Future,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use collections::HashSet;
-use file_system::{set_io_type, IOType};
-use futures::{
-    executor::{ThreadPool, ThreadPoolBuilder},
-    sink::SinkExt,
-    stream::TryStreamExt,
-    TryFutureExt,
-};
+use file_system::{set_io_type, IoType};
+use futures::{sink::SinkExt, stream::TryStreamExt, TryFutureExt};
 use grpcio::{
     ClientStreamingSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, ServerStreamingSink,
     UnarySink, WriteFlags,
@@ -29,7 +25,10 @@ use rfstore::{
     router::RaftStoreRouter,
     store::{Callback, RegionSnapshot},
 };
-use sst_importer::{error_inc, metrics::*, sst_meta_to_path, Config, Error, Result, SstImporter};
+use sst_importer::{
+    error_inc, metrics::*, sst_importer::DownloadExt, sst_meta_to_path, Config, Error, Result,
+    SstImporter,
+};
 use tikv::{
     import::{duplicate_detect::DuplicateDetector, make_rpc_error},
     server::CONFIG_ROCKSDB_GAUGE,
@@ -37,8 +36,10 @@ use tikv::{
 use tikv_util::{
     config::ReadableSize,
     future::{create_stream_with_buffer, paired_future_callback},
+    sys::thread::ThreadBuildWrapper,
     time::{Instant, Limiter},
 };
+use tokio::{runtime::Runtime, time::sleep};
 
 /// ImportSstService provides tikv-server with the ability to ingest SST files.
 ///
@@ -49,7 +50,7 @@ pub struct ImportSstService<Router> {
     cfg: Config,
     engine: kvengine::Engine,
     router: Router,
-    threads: ThreadPool,
+    threads: Arc<Runtime>,
     importer: Arc<SstImporter>,
     limiter: Limiter,
     task_slots: Arc<Mutex<HashSet<PathBuf>>>,
@@ -74,27 +75,36 @@ where
         importer: Arc<SstImporter>,
     ) -> ImportSstService<Router> {
         let props = tikv_util::thread_group::current_properties();
-        let threads = ThreadPoolBuilder::new()
-            .pool_size(cfg.num_threads)
-            .name_prefix("sst-importer")
-            .after_start(move |_| {
+        let threads = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(cfg.num_threads)
+            .enable_all()
+            .thread_name("sst-importer")
+            .after_start_wrapper(move || {
                 tikv_util::thread_group::set_properties(props.clone());
                 tikv_alloc::add_thread_memory_accessor();
-                set_io_type(IOType::Import);
+                set_io_type(IoType::Import);
             })
-            .before_stop(move |_| tikv_alloc::remove_thread_memory_accessor())
-            .create()
+            .before_stop_wrapper(move || tikv_alloc::remove_thread_memory_accessor())
+            .build()
             .unwrap();
-        importer.start_switch_mode_check(&threads, engine.clone());
+        importer.start_switch_mode_check(threads.handle(), engine.clone());
+        threads.spawn(Self::tick(importer.clone()));
         ImportSstService {
             cfg,
             engine,
-            threads,
+            threads: Arc::new(threads),
             router,
             importer,
             limiter: Limiter::new(f64::INFINITY),
             task_slots: Arc::new(Mutex::new(HashSet::default())),
             raft_entry_max_size,
+        }
+    }
+
+    async fn tick(importer: Arc<SstImporter>) {
+        loop {
+            sleep(Duration::from_secs(10)).await;
+            importer.shrink_by_tick();
         }
     }
 
@@ -272,8 +282,8 @@ macro_rules! impl_write {
                 tikv::send_rpc_response!(res, sink, label, timer);
             };
 
-            self.threads.spawn_ok(buf_driver);
-            self.threads.spawn_ok(handle_task);
+            self.threads.spawn(buf_driver);
+            self.threads.spawn(handle_task);
         }
     };
 }
@@ -355,8 +365,8 @@ where
             tikv::send_rpc_response!(res, sink, label, timer);
         };
 
-        self.threads.spawn_ok(buf_driver);
-        self.threads.spawn_ok(handle_task);
+        self.threads.spawn(buf_driver);
+        self.threads.spawn(handle_task);
     }
 
     // clear_files the KV files after apply finished.
@@ -391,10 +401,11 @@ where
             let resp = Ok(resp);
             tikv::send_rpc_response!(resp, sink, label, timer);
         };
-        self.threads.spawn_ok(handle_task);
+        self.threads.spawn(handle_task);
     }
 
-    // Downloads KV file and performs key-rewrite then apply kv into this tikv store.
+    // Downloads KV file and performs key-rewrite then apply kv into this tikv
+    // store.
     fn apply(&mut self, ctx: RpcContext<'_>, _req: ApplyRequest, sink: UnarySink<ApplyResponse>) {
         ctx.spawn(
             sink.fail(RpcStatus::new(RpcStatusCode::UNIMPLEMENTED))
@@ -432,7 +443,7 @@ where
                 .into_option()
                 .filter(|c| c.cipher_type != EncryptionMethod::Plaintext);
 
-            let res = importer.download::<kvengine::Engine>(
+            let res = importer.download_ext::<kvengine::Engine>(
                 req.get_request_type(),
                 req.get_sst(),
                 req.get_storage_backend(),
@@ -441,9 +452,10 @@ where
                 cipher,
                 limiter,
                 engine,
+                DownloadExt::default(),
             );
             let mut resp = DownloadResponse::default();
-            match res {
+            match res.await {
                 Ok(range) => match range {
                     Some(r) => resp.set_range(r),
                     None => resp.set_is_empty(true),
@@ -454,7 +466,7 @@ where
             tikv::send_rpc_response!(resp, sink, label, timer);
         };
 
-        self.threads.spawn_ok(handle_task);
+        self.threads.spawn(handle_task);
     }
 
     /// Ingest the file by sending a raft command to raftstore.
@@ -478,7 +490,6 @@ where
     }
 
     /// Ingest multiple files by sending a raft command to raftstore.
-    ///
     fn multi_ingest(
         &mut self,
         ctx: RpcContext<'_>,
@@ -538,13 +549,20 @@ where
         let task_slots = self.task_slots.clone();
         let f = self.ingest_files(req.take_context(), label, req.take_ssts().into());
         let handle_task = async move {
-            let res = f.await;
+            let mut res = f.await;
+            if res.is_err() {
+                let mut resp = IngestResponse::default();
+                let mut err = errorpb::Error::default();
+                err.set_message(format!("{:?}", res.unwrap_err()));
+                resp.set_error(err);
+                res = Ok(resp);
+            }
             for m in metas {
                 Self::release_lock(&task_slots, &m).unwrap();
             }
             tikv::send_rpc_response!(res, sink, label, timer);
         };
-        self.threads.spawn_ok(handle_task);
+        self.threads.spawn(handle_task);
         info!(
             "multi_ingest end first_uuid:{:?}",
             &log_wrappers::Value::key(first_uuid.as_slice())
@@ -651,7 +669,7 @@ where
             }
             let _ = sink.close().await;
         };
-        self.threads.spawn_ok(handle_task);
+        self.threads.spawn(handle_task);
     }
 
     impl_write!(write, WriteRequest, WriteResponse, Chunk, new_txn_writer);

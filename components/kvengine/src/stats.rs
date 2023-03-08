@@ -2,7 +2,7 @@
 
 use std::cmp;
 
-use bytes::Buf;
+use bytes::Bytes;
 
 use crate::{load_bool, EXTRA_CF, NUM_CFS, WRITE_CF};
 
@@ -27,9 +27,10 @@ pub struct EngineStats {
     pub cf_total_sizes: Vec<u64>,
     pub level_num_files: Vec<usize>,
     pub level_total_sizes: Vec<u64>,
-    pub tbl_index_size: u64,
-    pub tbl_filter_size: u64,
-    pub in_mem_tbl_filter_size: u64,
+    pub index_size: u64,
+    pub in_mem_index_size: u64,
+    pub filter_size: u64,
+    pub in_mem_filter_size: u64,
     pub max_ts: u64, // Use to check whether PiTR has completed.
     pub entries: usize,
     pub old_entries: usize,
@@ -85,9 +86,10 @@ impl super::Engine {
             engine_stats.partial_l0_count += shard.partial_l0s;
             engine_stats.partial_blob_count += shard.partial_blobs;
             engine_stats.partial_ln_count += shard.partial_tbls;
-            engine_stats.tbl_index_size += shard.tbl_index_size;
-            engine_stats.tbl_filter_size += shard.tbl_filter_size;
-            engine_stats.in_mem_tbl_filter_size += shard.in_mem_tbl_filter_size;
+            engine_stats.index_size += shard.index_size;
+            engine_stats.in_mem_index_size += shard.in_mem_index_size;
+            engine_stats.filter_size += shard.filter_size;
+            engine_stats.in_mem_filter_size += shard.in_mem_filter_size;
             engine_stats.max_ts = cmp::max(engine_stats.max_ts, shard.max_ts);
             engine_stats.entries += shard.entries;
             engine_stats.old_entries += shard.old_entries;
@@ -120,8 +122,8 @@ impl super::Engine {
 pub struct ShardStats {
     pub id: u64,
     pub ver: u64,
-    pub start: String,
-    pub end: String,
+    pub start: Bytes,
+    pub end: Bytes,
     pub active: bool,
     pub compacting: bool,
     pub flushed: bool,
@@ -130,7 +132,6 @@ pub struct ShardStats {
     pub l0_table_count: usize,
     pub blob_table_count: usize,
     pub l0_table_size: u64,
-    pub blob_table_size: u64,
     pub cfs: Vec<CFStats>,
     pub tbl_index_size: u64,
     pub tbl_filter_size: u64,
@@ -151,7 +152,7 @@ pub struct ShardStats {
     pub compaction_level: isize,
     pub compaction_score: f64,
     pub has_over_bound_data: bool,
-    pub delete_prefixes: String,
+    pub delete_prefixes: Vec<Vec<u8>>,
     pub truncate_ts: Option<u64>,
     pub trim_over_bound: bool,
 }
@@ -159,7 +160,7 @@ pub struct ShardStats {
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct CFStats {
+pub struct CfStats {
     pub levels: Vec<LevelStats>,
 }
 
@@ -171,6 +172,7 @@ pub struct LevelStats {
     pub num_tables: usize,
     pub data_size: u64,
     pub index_size: u64,
+    pub in_mem_index_size: u64,
     pub filter_size: u64,
     pub in_mem_filter_size: u64,
     pub max_ts: u64,
@@ -194,6 +196,7 @@ impl super::Shard {
     pub fn get_stats(&self) -> ShardStats {
         let mut total_size = 0;
         let mut tbl_index_size = 0;
+        let mut in_mem_tbl_index_size = 0;
         let mut tbl_filter_size = 0;
         let mut in_mem_tbl_filter_size = 0;
         let mut max_ts = 0;
@@ -212,19 +215,26 @@ impl super::Shard {
         let mut partial_l0s = 0;
         let mut partial_blobs = 0;
         let l0_table_count = data.l0_tbls.len();
-        let blob_table_count = data.blob_tbls.len();
+        let blob_table_count;
         let mut l0_table_size = 0;
-        // FIXME: Calculate the total size of blob files.
         let mut blob_table_size = 0;
-        for blob_tbl in data.blob_tbls.as_slice() {
-            if self.cover_full_table(blob_tbl.smallest_key(), blob_tbl.biggest_key()) {
-                blob_table_size += blob_tbl.size();
-            } else {
-                blob_table_size += blob_tbl.size() / 2;
-                partial_blobs += 1;
+        if let Some(blob_tbl_map) = &data.blob_tbl_map {
+            blob_table_count = blob_tbl_map.len();
+            // FIXME: Calculate the total size of blob files.
+            let mut blob_table_size = 0;
+            for v in blob_tbl_map.values() {
+                if self.cover_full_table(v.smallest_key(), v.biggest_key()) {
+                    blob_table_size += v.size();
+                } else {
+                    blob_table_size += v.size() / 2;
+                    partial_blobs += 1;
+                }
             }
+            total_size += blob_table_size;
+        } else {
+            blob_table_size = 0;
+            blob_table_count = 0;
         }
-        total_size += blob_table_size;
         for l0_tbl in data.l0_tbls.as_slice() {
             if self.cover_full_table(l0_tbl.smallest(), l0_tbl.biggest()) {
                 l0_table_size += l0_tbl.size();
@@ -234,6 +244,7 @@ impl super::Shard {
             }
             for cf in 0..NUM_CFS {
                 if let Some(cf_tbl) = l0_tbl.get_cf(cf) {
+                    cf_tbl.expire_index();
                     tbl_index_size += cf_tbl.index_size();
                     tbl_filter_size += cf_tbl.filter_size();
                     in_mem_tbl_filter_size += cf_tbl.filter_size();
@@ -252,15 +263,17 @@ impl super::Shard {
         let mut cfs = vec![];
         for cf in 0..NUM_CFS {
             let scf = data.get_cf(cf);
-            let mut cf_stat = CFStats { levels: vec![] };
+            let mut cf_stat = CfStats { levels: vec![] };
             for l in scf.levels.as_slice() {
                 let mut level_stats = LevelStats::default();
                 level_stats.level = l.level;
                 level_stats.num_tables = l.tables.len();
                 for t in l.tables.as_slice() {
+                    t.expire_index();
                     if data.cover_full_table(t.smallest(), t.biggest()) {
                         level_stats.data_size += t.size();
                         level_stats.index_size += t.index_size();
+                        level_stats.in_mem_index_size += t.in_mem_index_size();
                         level_stats.filter_size += t.filter_size();
                         if l.level == 1 {
                             level_stats.in_mem_filter_size += t.filter_size();
@@ -287,6 +300,7 @@ impl super::Shard {
                 }
                 total_size += level_stats.data_size;
                 tbl_index_size += level_stats.index_size;
+                in_mem_tbl_index_size += level_stats.in_mem_index_size;
                 tbl_filter_size += level_stats.filter_size;
                 in_mem_tbl_filter_size += level_stats.in_mem_filter_size;
                 max_ts = cmp::max(max_ts, level_stats.max_ts);
@@ -305,8 +319,8 @@ impl super::Shard {
         ShardStats {
             id: self.id,
             ver: self.ver,
-            start: format!("{:?}", self.start.chunk()),
-            end: format!("{:?}", self.end.chunk()),
+            start: self.start.clone(),
+            end: self.end.clone(),
             active: self.is_active(),
             compacting: load_bool(&self.compacting),
             flushed: self.get_initial_flushed(),
@@ -317,13 +331,14 @@ impl super::Shard {
             l0_table_size,
             blob_table_size,
             cfs,
-            base_version: self.base_version,
+            base_version: self.get_base_version(),
             meta_sequence: self.get_meta_sequence(),
             write_sequence: self.get_write_sequence(),
             total_size,
-            tbl_index_size,
-            tbl_filter_size,
-            in_mem_tbl_filter_size,
+            index_size: tbl_index_size,
+            in_mem_index_size: in_mem_tbl_index_size,
+            filter_size: tbl_filter_size,
+            in_mem_filter_size: in_mem_tbl_filter_size,
             max_ts,
             entries,
             old_entries,
@@ -336,7 +351,7 @@ impl super::Shard {
             compaction_level,
             compaction_score,
             has_over_bound_data: data.has_over_bound_data(),
-            delete_prefixes: format!("{:?}", data.del_prefixes),
+            delete_prefixes: data.del_prefixes.prefixes.clone(),
             truncate_ts: data.truncate_ts.map(|x| x.inner()),
             trim_over_bound: data.trim_over_bound,
         }
