@@ -240,35 +240,23 @@ impl SsTableCore {
         Ok(core)
     }
 
+    pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
+        let idx_data = self
+            .file
+            .read(self.start_off + offset as u64, length)
+            .unwrap();
+        Index::new(idx_data, self.footer.checksum_type)
+    }
+
     pub fn load_index(&self) -> Arc<Index> {
         self.idx
-            .get(|| {
-                let idx_data = self
-                    .file
-                    .read(
-                        self.start_off + self.footer.index_offset as u64,
-                        self.footer.index_len(),
-                    )
-                    .unwrap();
-                let idx = Index::new(idx_data, self.footer.checksum_type).unwrap();
-                Ok(idx)
-            })
+            .get(|| self.init_index(self.footer.index_offset, self.footer.index_len()))
             .expect("load index")
     }
 
     pub fn load_old_index(&self) -> Arc<Index> {
         self.old_idx
-            .get(|| {
-                let old_idx_data = self
-                    .file
-                    .read(
-                        self.start_off + self.footer.old_index_offset as u64,
-                        self.footer.old_index_len(),
-                    )
-                    .unwrap();
-                let old_idx = Index::new(old_idx_data, self.footer.checksum_type).unwrap();
-                Ok(old_idx)
-            })
+            .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
             .expect("load old index")
     }
 
