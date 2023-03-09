@@ -47,8 +47,7 @@ pub struct LocalFile {
 
 impl LocalFile {
     pub fn open(id: u64, path: &Path) -> table::Result<LocalFile> {
-        let fd = Arc::new(std::fs::File::open(path)?);
-        let meta = fd.metadata()?;
+        let meta = std::fs::metadata(path)?;
         let local_file = LocalFile {
             id,
             size: meta.size(),
