@@ -2,9 +2,6 @@
 
 use std::{convert::TryInto, io, mem::size_of, ptr, result, slice};
 
-#[cfg(any(version_encoding = "varint", external_link_encoding = "varint"))]
-use bincode::{DefaultOptions, Options};
-#[cfg(not(all(version_encoding = "varint", external_link_encoding = "varint")))]
 use byteorder::{ByteOrder, LittleEndian};
 use thiserror::Error;
 
@@ -242,8 +239,6 @@ impl Value {
         Self {
             ptr: ptr::null(),
             meta: BIT_DELETE,
-            #[cfg(external_link_encoding = "varint")]
-            external_link_len: 0,
             user_meta_len: 0,
             len: 0,
             version,
@@ -296,11 +291,6 @@ impl Value {
         self.value_len() == 0
     }
 
-    /// Return the value corresponding to the state
-    ///  1. No external link then return value data.
-    ///  2. External link but external data not loaded then return external link
-    /// data.  3. External link and external data loaded then return value
-    /// data.
     #[inline(always)]
     pub fn get_value(&self) -> &[u8] {
         unsafe { slice::from_raw_parts::<u8>(self.ptr.add(self.user_meta_len()), self.value_len()) }
