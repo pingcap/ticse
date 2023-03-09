@@ -292,10 +292,10 @@ impl SnapAccessCore {
             let blob = blob_table
                 .get(external_link.offset, external_link.len)
                 .unwrap();
-            let new_val_size = blob.len() + table::VALUE_OFF;
+            let new_val_size = blob.len() + table::VALUE_OFF + v.user_meta_len();
             val_mem_holder.resize(new_val_size, 0);
             // Keep the meta as it is, while copy the blob to the value.
-            val_mem_holder[table::VALUE_OFF..].copy_from_slice(&blob);
+            val_mem_holder[(table::VALUE_OFF + v.user_meta_len())..].copy_from_slice(&blob);
             table::Value::decode(val_mem_holder.as_slice())
         } else {
             panic!("Trying to fetch a blob but the file id map is missing");
