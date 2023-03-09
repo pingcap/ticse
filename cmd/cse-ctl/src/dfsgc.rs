@@ -7,6 +7,7 @@ use std::{
     path::PathBuf,
     str::FromStr,
     sync::atomic::{AtomicUsize, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -52,6 +53,10 @@ pub struct DfsGcArgs {
     #[clap(long)]
     pub gc_lifetime: Option<String>,
 
+    /// Loop interval, in seconds. Don't loop if not set.
+    #[clap(long)]
+    pub interval: Option<u64>,
+
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
@@ -88,8 +93,17 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
         progress_file_path,
         config.gc_lifetime.map(Into::into),
     );
-    gc_worker.collect_valid_files();
-    gc_worker.remove_garbage_files(start_after);
+
+    loop {
+        gc_worker.collect_valid_files();
+        gc_worker.remove_garbage_files(start_after.clone());
+
+        if let Some(interval) = &arg.interval {
+            thread::sleep(Duration::from_secs(*interval));
+        } else {
+            break;
+        }
+    }
 }
 
 static REMOVED: AtomicUsize = AtomicUsize::new(0);
