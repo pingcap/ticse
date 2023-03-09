@@ -14,7 +14,10 @@ use std::{
 use bytes::Buf;
 use chrono::{DateTime, FixedOffset};
 use clap::Args;
-use cse_ctl::common::{create_pd_client, get_all_stores_except_tiflash};
+use cse_ctl::{
+    common::{create_pd_client, get_all_stores_except_tiflash},
+    error::{Error, Result},
+};
 use http::Uri;
 use kvengine::{
     dfs,
@@ -23,7 +26,7 @@ use kvengine::{
 use kvproto::metapb::Store;
 use pd_client::RpcClient;
 use security::SecurityConfig;
-use tikv_util::{config::ReadableDuration, error, info, warn};
+use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
 
 /// DFS GC Rules:
 ///
@@ -48,10 +51,8 @@ pub struct DfsGcArgs {
     pub start: Option<String>,
 
     /// GC lifetime in duration string (see `ReadableDuration`).
-    /// Can also be configured by env variable "DFS_GC_LIFETIME" (with lower
-    /// priority than argument)
     #[clap(long)]
-    pub gc_lifetime: Option<String>,
+    pub gc_lifetime: Option<ReadableDuration>,
 
     /// Loop interval, in seconds. Don't loop if not set.
     #[clap(long)]
@@ -71,8 +72,6 @@ pub struct DfsGcArgs {
     pub key: PathBuf,
 }
 
-const DFS_GC_LIFETIME_ENV_NAME: &str = "DFS_GC_LIFETIME";
-
 pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     let config = DfsGcConfig::from_args(&arg);
 
@@ -87,21 +86,17 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
         config.dfs.s3_bucket,
     );
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
-    let mut gc_worker = GcWorker::new(
-        pd_client,
-        s3fs,
-        progress_file_path,
-        config.gc_lifetime.map(Into::into),
-    );
+    let mut gc_worker = GcWorker::new(pd_client, s3fs, progress_file_path, config.gc_lifetime);
 
-    loop {
-        gc_worker.collect_valid_files();
+    while arg.interval.is_some() {
+        if let Err(err) = gc_worker.collect_valid_files() {
+            error!("collect_valid_files error, try again: {:?}", err);
+            continue;
+        }
         gc_worker.remove_garbage_files(start_after.clone());
 
         if let Some(interval) = &arg.interval {
             thread::sleep(Duration::from_secs(*interval));
-        } else {
-            break;
         }
     }
 }
@@ -121,7 +116,7 @@ pub struct DfsGcConfig {
     // will load the progress and continue the task.
     pub data_dir: String,
 
-    pub gc_lifetime: Option<ReadableDuration>,
+    pub gc_lifetime: Option<Duration>,
 }
 
 impl DfsGcConfig {
@@ -150,11 +145,7 @@ impl DfsGcConfig {
             config.data_dir = ".".to_string();
         }
 
-        let lifetime_env = std::env::var(DFS_GC_LIFETIME_ENV_NAME).ok();
-        let lifetime_str = args.gc_lifetime.as_ref().or(lifetime_env.as_ref());
-        config.gc_lifetime = lifetime_str
-            .map(|s| ReadableDuration::from_str(s).expect("failed to parse gc_lifetime string"));
-
+        config.gc_lifetime = args.gc_lifetime.map(Into::into);
         config
     }
 }
@@ -183,20 +174,23 @@ impl GcWorker {
         }
     }
 
-    fn collect_valid_files(&mut self) {
-        let all_stores = get_all_stores_except_tiflash(&self.pd)
-            .unwrap_or_else(|e| panic!("failed get all stores {:?}", e));
+    fn collect_valid_files(&mut self) -> Result<()> {
+        self.valid_files.clear();
+
+        let all_stores = get_all_stores_except_tiflash(&self.pd)?;
         let start_time = Instant::now();
         let stores_len = all_stores.len();
         let (tx, rx) = std::sync::mpsc::sync_channel(stores_len);
         for store in all_stores {
             let tx = tx.clone();
             self.s3fs.get_runtime().spawn(async move {
-                tx.send(Self::get_store_files(store).await).unwrap();
+                // Send failed when receive error from following `rx.recv()` and close the
+                // channel. So it can be ignored.
+                let _ = tx.send(Self::get_store_files(store).await);
             });
         }
         for _ in 0..stores_len {
-            let store_files_ids = rx.recv().unwrap();
+            let store_files_ids = rx.recv().unwrap()?;
             for (_, region_file_ids) in store_files_ids {
                 self.valid_files.extend(region_file_ids.into_iter());
             }
@@ -213,16 +207,26 @@ impl GcWorker {
         // As it takes time to move peer, we concurrently collect the store files to
         // make the the collection faster and assume it takes at least 30s to
         // move all peers.
-        assert!(elapsed < Duration::from_secs(30));
+        if elapsed >= Duration::from_secs(30) {
+            return Err(box_err!(
+                "duration of collect_valid_files exceed 30s: elapsed {:?}",
+                elapsed
+            ));
+        }
+
+        Ok(())
     }
 
-    async fn get_store_files(store: Store) -> Vec<(u64, Vec<u64>)> {
+    async fn get_store_files(store: Store) -> Result<Vec<(u64, Vec<u64>)>> {
         let uri =
             Uri::from_str(&format!("http://{}/kvengine/files", &store.status_address)).unwrap();
         let client = hyper::Client::new();
-        let resp = client.get(uri).await.unwrap();
+        let resp = client
+            .get(uri)
+            .await
+            .map_err(|e| Error::Other(box_err!("get_store_files error {:?}", e)))?;
         let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-        serde_json::from_slice(body.chunk()).unwrap()
+        Ok(serde_json::from_slice(body.chunk()).unwrap())
     }
 
     fn remove_garbage_files(&self, mut start_after: String) {
