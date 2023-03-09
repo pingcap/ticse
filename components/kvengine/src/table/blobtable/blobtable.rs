@@ -54,21 +54,15 @@ impl BlobTable {
     }
 
     pub fn get(&self, offset: u32, size: u32) -> Result<Vec<u8>> {
-        let mut data = self
+        let data = self
             .file
             .read(offset as u64, size as usize + BLOB_ENTRY_META_SIZE)?;
-        let checksum = LittleEndian::read_u32(&data);
-        data.advance(4);
-        let val_len = LittleEndian::read_u32(&data);
-        data.advance(4);
-        assert_eq!(val_len, size);
-        let compressed = data.chunk();
-        if self.footer.checksum_type == CRC32C && checksum != crc32c::crc32c(compressed) {
-            return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
-        }
         let mut decompressed = Vec::with_capacity(size as usize);
-        self.decompress(compressed, size, &mut decompressed)?;
-        Ok(decompressed)
+        if self.decompress(&data, size, &mut decompressed)? {
+            Ok(decompressed)
+        } else {
+            Ok(data[BLOB_ENTRY_VALUE_OFFSET..].to_vec())
+        }
     }
 
     pub fn decompress(
@@ -276,7 +270,7 @@ mod tests {
         let file = sstable::InMemFile::new(1, builder.finish());
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
 
-        for td in &mut test_data {
+        for td in test_data {
             let blob = table
                 .get(td.external_link.offset, td.external_link.len)
                 .unwrap();
@@ -289,7 +283,7 @@ mod tests {
 
     #[test]
     fn test_prefetcher() {
-        let mut builder = super::BlobTableBuilder::new(0, 0, 0, 0);
+        let mut builder = super::BlobTableBuilder::new(0, 0, sstable::builder::NO_COMPRESSION, 0);
         let mut offsets = Vec::new();
         for i in 0..100 {
             let key_str = format!("key_{}", i);

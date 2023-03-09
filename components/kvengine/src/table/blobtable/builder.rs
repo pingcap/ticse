@@ -143,10 +143,7 @@ impl BlobTableBuilder {
         self.total_blob_size += value.value_len() as u64;
 
         let begin_off = self.buf.len();
-        self.buf.resize(
-            self.buf.len() + mem::size_of::<Checksum>() + mem::size_of::<ValueLength>(),
-            0,
-        );
+        self.buf.resize(self.buf.len() + BLOB_ENTRY_META_SIZE, 0);
         let compressed_len = match self.compression_tp {
             NO_COMPRESSION => {
                 self.buf.extend_from_slice(value.get_value());
@@ -159,19 +156,14 @@ impl BlobTableBuilder {
             _ => panic!("unexpected compression type {}", self.compression_tp),
         };
 
-        self.buf.put_u32_le(value.value_len() as ValueLength);
-        self.buf.extend_from_slice(value.get_value());
         let mut checksum = 0u32;
         if self.checksum_tp == CRC32C {
-            checksum = crc32c::crc32c(
-                &self.buf
-                    [(begin_off + mem::size_of::<Checksum>() + mem::size_of::<ValueLength>())..],
-            );
+            checksum = crc32c::crc32c(&self.buf[(begin_off + BLOB_ENTRY_VALUE_OFFSET)..]);
         }
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[begin_off..], checksum); // put checksum at the reserved place.
         LittleEndian::write_u32(
-            &mut slice[begin_off + mem::size_of::<Checksum>()..],
+            &mut slice[begin_off + BLOB_ENTRY_LENGTH_OFFSET..],
             compressed_len as ValueLength,
         ); // put compressed length at the reserved place.
         (begin_off as BlobOffset, compressed_len as ValueLength)
