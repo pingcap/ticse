@@ -88,15 +88,17 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
     let mut gc_worker = GcWorker::new(pd_client, s3fs, progress_file_path, config.gc_lifetime);
 
-    while arg.interval.is_some() {
+    loop {
         if let Err(err) = gc_worker.collect_valid_files() {
             error!("collect_valid_files error, try again: {:?}", err);
-            continue;
+        } else {
+            gc_worker.remove_garbage_files(start_after.clone());
         }
-        gc_worker.remove_garbage_files(start_after.clone());
 
         if let Some(interval) = &arg.interval {
             thread::sleep(Duration::from_secs(*interval));
+        } else {
+            break;
         }
     }
 }
