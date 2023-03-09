@@ -13,12 +13,10 @@ use moka::sync::SegmentedCache;
 use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
-use crate::{
-    table::{
-        sstable::{File, TtlCache},
-        table::Result,
-        *,
-    },
+use crate::table::{
+    sstable::{File, TtlCache},
+    table::Result,
+    *,
 };
 
 // 10 minutes idle idx would be cleared.

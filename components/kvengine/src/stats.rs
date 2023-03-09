@@ -4,8 +4,7 @@ use std::cmp;
 
 use bytes::Bytes;
 
-use crate::{load_bool, EXTRA_CF, NUM_CFS, WRITE_CF};
-use crate::metrics::ENGINE_OPEN_FILES;
+use crate::{load_bool, metrics::ENGINE_OPEN_FILES, EXTRA_CF, NUM_CFS, WRITE_CF};
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]

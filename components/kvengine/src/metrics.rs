@@ -44,11 +44,8 @@ lazy_static! {
         &["level"]
     )
     .unwrap();
-    pub static ref ENGINE_OPEN_FILES: IntGauge = register_int_gauge!(
-        "kv_engine_open_files",
-        "kv engine open files",
-    )
-    .unwrap();
+    pub static ref ENGINE_OPEN_FILES: IntGauge =
+        register_int_gauge!("kv_engine_open_files", "kv engine open files",).unwrap();
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {

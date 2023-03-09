@@ -198,9 +198,7 @@ mod tests {
     fn bench_ttl_cache(b: &mut test::Bencher) {
         let cache: TtlCache<u64> = TtlCache::default();
         b.iter(|| {
-            cache.get(|| {
-                Ok(1)
-            }).unwrap();
+            cache.get(|| Ok(1)).unwrap();
         });
     }
 }
