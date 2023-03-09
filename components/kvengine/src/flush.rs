@@ -15,7 +15,7 @@ use tikv_util::{
 use crate::{
     table::{
         blobtable::builder::BlobTableBuilder, memtable, memtable::CfTable, sstable,
-        sstable::L0Builder, table::ExternalLink,
+        sstable::L0Builder, table::ExternalLink, Iterator,
     },
     *,
 };

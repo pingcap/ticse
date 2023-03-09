@@ -146,7 +146,7 @@ impl L0TableCore {
         (smallest_buf.freeze(), biggest_buf.freeze(), max_ts)
     }
 
-    fn compute_total_blob_size(cfs: &[Option<SSTable>; NUM_CFS]) -> u64 {
+    fn compute_total_blob_size(cfs: &[Option<SsTable>; NUM_CFS]) -> u64 {
         let mut total_blob_size = 0;
         for i in 0..NUM_CFS {
             if let Some(cf_tbl) = &cfs[i] {
@@ -278,7 +278,7 @@ impl L0Builder {
     pub fn total_blob_size(&self) -> u64 {
         let mut total_blob_size = 0;
         for builder in &self.builders {
-            total_blob_size += builder.total_blob_size();
+            total_blob_size += builder.get_total_blob_size();
         }
         total_blob_size
     }

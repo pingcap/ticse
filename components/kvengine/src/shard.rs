@@ -431,8 +431,11 @@ impl Shard {
                     }
                 }
             }
-            for blob_table in &data.blob_tbls {
-                total_blob_size += blob_table.total_blob_size();
+
+            if let Some(blob_tbl_map) = &data.blob_tbl_map {
+                for blob_table in blob_tbl_map.values() {
+                    total_blob_size += blob_table.total_blob_size();
+                }
             }
             if total_blob_size == 0 {
                 if in_use_blob_size != 0 {
@@ -606,10 +609,6 @@ impl ShardData {
         cfs: [ShardCf; 3],
     ) -> Self {
         assert!(!mem_tbls.is_empty());
-        let mut blob_table_map = HashMap::new();
-        for blob_table in &blob_tbls {
-            blob_table_map.insert(blob_table.id(), blob_table.clone());
-        }
 
         Self {
             core: Arc::new(ShardDataCore {
@@ -622,7 +621,6 @@ impl ShardData {
                 l0_tbls,
                 blob_tbl_map,
                 cfs,
-                blob_table_map,
             }),
         }
     }

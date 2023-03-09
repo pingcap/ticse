@@ -34,11 +34,13 @@ pub struct Options {
 
     pub allow_fallback_local: bool,
 
-    pub min_blob_size: usize,
+    pub min_blob_size: u32,
 
     pub max_blob_table_size: usize,
 
     pub blob_table_gc_ratio: f64,
+
+    pub blob_prefetch_size: usize,
 }
 
 impl Default for Options {
@@ -57,6 +59,7 @@ impl Default for Options {
             min_blob_size: 20,
             max_blob_table_size: 64 * 1024 * 1024,
             blob_table_gc_ratio: 0.5,
+            blob_prefetch_size: 1024 * 1024,
         }
     }
 }

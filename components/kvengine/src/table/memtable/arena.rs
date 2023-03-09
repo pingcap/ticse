@@ -126,7 +126,6 @@ impl Arena {
         let size = entry.encoded_val_size();
         let addr = self.values.alloc(size as u32);
         let m_buf = self.values.get_mut_bytes(addr);
-        let version = Value::get_encoded_version(entry.version);
         m_buf[0] = entry.meta;
         m_buf[1] = entry.user_meta_len;
         let mut offset = VALUE_VERSION_OFF;

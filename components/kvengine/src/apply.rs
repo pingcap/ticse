@@ -350,7 +350,7 @@ impl EngineCore {
             to_be_deleted.insert(*del);
         }
         let mut del_file_is_subrange = HashMap::new();
-        let mut new_blobs = data.blob_tbls.clone();
+        let mut new_blob_tbl_map = data.blob_tbl_map.clone();
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();
         new_l0s.retain(|x| {
@@ -361,24 +361,31 @@ impl EngineCore {
             }
             !del
         });
-        new_blobs.retain(|x| {
-            let del = to_be_deleted.contains(&x.id());
-            if del {
-                del_file_is_subrange.insert(
-                    x.id(),
-                    shard.cover_full_table(x.smallest_key(), x.biggest_key()),
-                );
-            }
-            !del
-        });
+        if let Some(blob_tbl_map) = &mut new_blob_tbl_map {
+            blob_tbl_map.retain(|id, v| {
+                let del = to_be_deleted.contains(id);
+                if del {
+                    del_file_is_subrange.insert(
+                        *id,
+                        shard.cover_full_table(v.smallest_key(), v.biggest_key()),
+                    );
+                }
+                !del
+            });
+        }
 
         for new_blob_table in comp.get_new_blob_tables() {
-            new_blobs.push(
+            let mut blob_table_map = new_blob_tbl_map.unwrap_or_default();
+
+            blob_table_map.insert(
+                new_blob_table.get_id(),
                 cs.blob_tables
                     .get(&new_blob_table.get_id())
                     .unwrap()
                     .clone(),
             );
+
+            new_blob_tbl_map = Some(blob_table_map);
         }
         for cf in 0..NUM_CFS {
             for level in 1..=CF_LEVELS[cf] {
@@ -413,7 +420,7 @@ impl EngineCore {
             data.trim_over_bound,
             data.mem_tbls.clone(),
             new_l0s,
-            new_blobs,
+            new_blob_tbl_map,
             new_cfs,
         );
         shard.set_data(new_data);
@@ -427,7 +434,6 @@ impl EngineCore {
         tc: &pb::TableChange,
     ) -> (Vec<L0Table>, Option<HashMap<u64, BlobTable>>, [ShardCf; 3]) {
         let mut new_l0s = data.l0_tbls.clone();
-        let mut new_blobs = data.blob_tbls.clone();
         let mut new_cfs = data.cfs.clone();
         let mut new_blob_tbl_map = data.blob_tbl_map.clone();
         // Group files by cf and level.

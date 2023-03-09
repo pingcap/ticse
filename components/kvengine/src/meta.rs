@@ -420,14 +420,14 @@ impl ShardMeta {
             );
         }
         for delete in comp.get_old_blob_tables() {
-            self.delete_file(*delete, BIT_BLOB);
+            self.delete_file(*delete, BLOB_LEVEL);
         }
         for create in comp.get_new_blob_tables() {
             warn!("apply_flush: blob {:?}", create);
             self.add_file(
                 create.get_id(),
                 -1,
-                BIT_BLOB,
+                BLOB_LEVEL,
                 create.get_smallest(),
                 create.get_biggest(),
             );

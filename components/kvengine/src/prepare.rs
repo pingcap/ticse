@@ -75,9 +75,6 @@ impl EngineCore {
             for blob in ingest_files.get_blob_creates() {
                 ids.insert(blob.id, BLOB_LEVEL);
             }
-            for blob in ingest_files.get_blob_creates() {
-                ids.insert(blob.id, BIT_BLOB);
-            }
         }
         if cs.has_major_compaction() {
             let major_comp = cs.get_major_compaction();
@@ -85,7 +82,7 @@ impl EngineCore {
                 ids.insert(tbl.get_id(), tbl.get_level());
             }
             for blob in major_comp.get_new_blob_tables() {
-                ids.insert(blob.get_id(), BIT_BLOB);
+                ids.insert(blob.get_id(), BLOB_LEVEL);
             }
         }
         self.load_tables_by_ids(cs.shard_id, cs.shard_ver, ids, &mut cs, use_direct_io)?;

@@ -15,7 +15,7 @@ use protobuf::Message;
 
 use crate::{
     table::{
-        blobtable::blobtable::BlobTable,
+        blobtable::blobtable::{BlobPrefetcher, BlobTable},
         memtable::{CfTable, Hint},
         sstable::{InMemFile, L0Table, SsTable},
         table,
@@ -191,6 +191,38 @@ impl SnapAccessCore {
         Self::new(&shard)
     }
 
+    pub fn new_iterator_skip_blob(
+        &self,
+        cf: usize,
+        reversed: bool,
+        all_versions: bool,
+        read_ts: Option<u64>,
+        fill_cache: bool,
+    ) -> Iterator {
+        let read_ts = if let Some(ts) = read_ts {
+            ts
+        } else if CF_MANAGED[cf] && self.managed_ts != 0 {
+            self.managed_ts
+        } else {
+            u64::MAX
+        };
+        Iterator {
+            all_versions,
+            reversed,
+            read_ts,
+            key: BytesMut::new(),
+            val: table::Value::new(),
+            inner: self.new_table_iterator(cf, reversed, fill_cache),
+            start: self.clone_start_key(),
+            end: self.clone_end_key(),
+            bound: None,
+            bound_include: false,
+            blob_table_map: None,
+            blob_prefetcher: None,
+            blob_prefetch_size: 0,
+        }
+    }
+
     pub fn new_iterator(
         &self,
         cf: usize,
@@ -217,7 +249,10 @@ impl SnapAccessCore {
             end: self.clone_end_key(),
             bound: None,
             bound_include: false,
-            blob_table_map: Some(self.data.blob_table_map.clone()),
+            blob_table_map: self.data.blob_tbl_map.clone(),
+            blob_prefetcher: None,
+            // TODO: make it configurable
+            blob_prefetch_size: 1024 * 1024,
         }
     }
 
@@ -241,14 +276,27 @@ impl SnapAccessCore {
         item
     }
 
-    pub fn fetch_from_blob_store(&self, v: &Item<'_>) -> Bytes {
+    // Assumes val_mem_holder holds the encoded value, replaces the "user value"
+    // part with the actual blob value.
+    // inputs:
+    //     val_mem_holder = [meta, user_value (blob ref)],
+    //     v = [meta, &user_value (blob ref)] (decoded from val_mem_holder)
+    // outputs:
+    //     val_mem_holder = [meta, user_value (blob data)],
+    //     ret = [meta, &user_value] (decoded from the new val_mem_holder)
+    pub fn fetch_blob(&self, v: &table::Value, val_mem_holder: &mut Vec<u8>) -> table::Value {
         assert!(v.is_external_link());
         if let Some(blob_table_map) = &self.data.blob_tbl_map {
             let external_link = v.get_external_link();
             let blob_table = blob_table_map.get(&external_link.fid).unwrap();
-            blob_table
+            let blob = blob_table
                 .get(external_link.offset, external_link.len)
-                .unwrap()
+                .unwrap();
+            let new_val_size = blob.len() + table::VALUE_OFF;
+            val_mem_holder.resize(new_val_size, 0);
+            // Keep the meta as it is, while copy the blob to the value.
+            val_mem_holder[table::VALUE_OFF..].copy_from_slice(&blob);
+            table::Value::decode(val_mem_holder.as_slice())
         } else {
             panic!("Trying to fetch a blob but the file id map is missing");
         }
@@ -286,7 +334,7 @@ impl SnapAccessCore {
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
                     if v.is_external_link() {
-                        v.set_value(&self.fetch_value_data(v.clone()));
+                        return self.fetch_blob(&v, val_mem_holder);
                     }
                     return v;
                 }
@@ -298,7 +346,7 @@ impl SnapAccessCore {
             path.ln += 1;
             if v.is_valid() {
                 if v.is_external_link() {
-                    v.set_value(&self.fetch_value_data(v.clone()));
+                    return self.fetch_blob(&v, val_mem_holder);
                 }
                 return v;
             }
@@ -556,7 +604,7 @@ impl SnapAccessCore {
                 let v = tbl.get_newer(key, version, key_hash, val_mem_holder);
                 if v.is_valid() {
                     if v.is_external_link() {
-                        v.set_value(&self.fetch_value_data(v.clone()));
+                        return self.fetch_blob(&v, val_mem_holder);
                     }
                     return v;
                 }
@@ -567,7 +615,7 @@ impl SnapAccessCore {
             let v = lh.get_newer(key, version, key_hash, val_mem_holder);
             if v.is_valid() {
                 if v.is_external_link() {
-                    v.set_value(&self.fetch_value_data(v.clone()));
+                    return self.fetch_blob(&v, val_mem_holder);
                 }
                 return v;
             }
@@ -600,6 +648,8 @@ pub struct Iterator {
     pub bound: Option<Bytes>,
     pub bound_include: bool,
     blob_table_map: Option<HashMap<u64, BlobTable>>,
+    blob_prefetcher: Option<BlobPrefetcher>,
+    blob_prefetch_size: usize,
 }
 
 impl Iterator {
@@ -637,26 +687,27 @@ impl Iterator {
         self.key.truncate(0);
         self.key.extend_from_slice(self.inner.key());
         self.val = self.inner.value();
-        if self.blob_table_map.is_some()
-            && self.val.is_external_link()
-            && !self.val.is_external_data_loaded()
-        {
-            let blob_table_map = self.blob_table_map.as_ref().unwrap();
-            // FIXME: This should be done in one place.
-            let external_link = self.val.get_external_link();
-
-            match blob_table_map.get(&external_link.fid) {
-                Some(blobtable) => {
-                    let bytes = blobtable
-                        .get(external_link.offset, external_link.len)
-                        .unwrap();
-                    self.val.set_value(&bytes);
+        if self.val.is_external_link() {
+            // if blob_table_map is None, it means that the caller doesn't want to load
+            // blobs.
+            if let Some(blob_tbl_map) = &self.blob_table_map {
+                let external_link = self.val.get_external_link();
+                if let Some(blob_tbl) = blob_tbl_map.get(&external_link.fid) {
+                    if self.blob_prefetcher.is_none() {
+                        self.blob_prefetcher = Some(BlobPrefetcher::new(self.blob_prefetch_size));
+                    }
+                    let prefetcher = self.blob_prefetcher.as_mut().unwrap();
+                    if prefetcher.blob_table_id() != external_link.fid {
+                        prefetcher.reset_blob_table(blob_tbl.clone());
+                    }
+                    self.val = table::Value::decode(
+                        prefetcher
+                            .get(external_link.fid, external_link.offset, external_link.len)
+                            .unwrap(),
+                    );
+                } else {
+                    panic!("blob table not found for fid {}", external_link.fid);
                 }
-                None => warn!(
-                    "update_item: {:?}, {:?}",
-                    external_link,
-                    blob_table_map.keys().collect::<Vec<&u64>>()
-                ),
             }
         }
     }

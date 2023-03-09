@@ -426,7 +426,7 @@ mod tests {
     }
 
     #[cfg(test)]
-    fn test_fetch_value_from_blob_table(bt: &BlobTable, v: Value) -> Result<Bytes> {
+    fn test_fetch_value_from_blob_table(bt: &BlobTable, v: Value) -> Result<Vec<u8>> {
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
         assert_eq!(bt.id(), external_link.fid);

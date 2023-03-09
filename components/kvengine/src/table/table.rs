@@ -6,8 +6,6 @@ use std::{convert::TryInto, io, mem::size_of, ptr, result, slice};
 use bincode::{DefaultOptions, Options};
 #[cfg(not(all(version_encoding = "varint", external_link_encoding = "varint")))]
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::Bytes;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
@@ -76,6 +74,7 @@ pub const VALUE_VERSION_OFF: usize = 2;
 
 // Size in bytes of the version field.
 pub const VALUE_VERSION_LEN: usize = std::mem::size_of::<u64>();
+pub const VALUE_OFF: usize = VALUE_VERSION_OFF + VALUE_VERSION_LEN;
 
 /// Disk format is: [VAR_PTR_OFF + version: u64 + user_meta_len + data]
 /// Only data is stored in the blob file, eveything else goes in the SST.
@@ -223,17 +222,6 @@ impl Value {
         }
     }
 
-    pub fn set_value(&mut self, blob: &Bytes) {
-        assert!(self.is_external_link());
-        if !self.is_external_data_loaded() {
-            assert!(blob.len() == self.external_link.len as usize);
-            self.bytes = blob.clone();
-            self.ptr = blob.as_ptr();
-            self.meta |= BIT_EXTERNAL_DATA_LOADED;
-            self.meta &= !BIT_EXTERNAL_LINK;
-        }
-    }
-
     pub(crate) fn new_with_meta_version(
         meta: u8,
         version: u64,
@@ -301,11 +289,6 @@ impl Value {
     #[inline(always)]
     pub fn user_meta(&self) -> &[u8] {
         unsafe { slice::from_raw_parts::<u8>(self.ptr, self.user_meta_len()) }
-    }
-
-    #[inline(always)]
-    pub fn is_value_empty(&self) -> bool {
-        self.value_len() == 0
     }
 
     #[inline(always)]

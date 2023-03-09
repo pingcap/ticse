@@ -20,9 +20,13 @@ use tikv_util::mpsc;
 use crate::{
     dfs,
     table::{
-        blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
+        blobtable::{
+            blobtable::{BlobPrefetcher, BlobTable},
+            builder::BlobTableBuilder,
+        },
         search,
         sstable::{self, InMemFile, L0Builder, SsTable},
+        ExternalLink,
     },
     Error::{FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor, RemoteCompaction},
     Iterator, EXTRA_CF, LOCK_CF, WRITE_CF, *,
@@ -267,6 +271,10 @@ const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTE
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CompactionRequest {
+    pub cf: isize,
+    pub level: usize,
+    pub tops: Vec<u64>,
+
     pub engine_id: u64,
     pub shard_id: u64,
     pub shard_ver: u64,
@@ -316,7 +324,8 @@ pub struct MajorCompaction {
     blob_tables: Vec<u64>,
     max_sst_size: usize,
     max_blob_table_size: usize,
-    min_blob_size: usize,
+    min_blob_size: u32,
+    blob_prefetch_size: usize,
 }
 
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
@@ -730,7 +739,7 @@ impl Engine {
             info!("{} zero L0 tables", tag);
             return None;
         }
-        let mut req = self.new_compact_request(shard, -1, 0);
+        let mut req = self.new_compact_request_with_shard(shard, -1, 0);
         let mut l0_tbls = vec![];
         let mut multi_cfs_l1_tbls = vec![];
         let mut total_size = 0;
@@ -779,7 +788,7 @@ impl Engine {
         shard: &Shard,
         cf: isize,
         level: usize,
-        id_ver: IDVer,
+        id_ver: IdVer,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -799,7 +808,7 @@ impl Engine {
             upper_level.tables.clone()
         };
 
-        let sum_tbl_size = |tbls: &[sstable::SSTable]| tbls.iter().map(|tbl| tbl.size()).sum();
+        let sum_tbl_size = |tbls: &[sstable::SsTable]| tbls.iter().map(|tbl| tbl.size()).sum();
 
         let calc_ratio = |upper_size: u64, lower_size: u64| {
             if lower_size == 0 {
@@ -920,7 +929,7 @@ impl Engine {
                 has_overlap = true;
             }
         }
-        let mut req = self.new_compact_request(shard, cf as isize, level);
+        let mut req = self.new_compact_request_with_shard(shard, cf as isize, level);
         req.overlap = has_overlap;
         req.tops = upper_level_table_ids;
         req.bottoms = lower_level_table_ids;
@@ -939,7 +948,7 @@ impl Engine {
     }
 
     pub(crate) fn trigger_major_compacton(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
-        let mut req = self.new_compact_request(shard, 0, 0);
+        let mut req = self.new_compact_request_with_shard(shard, 0, 0);
         let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
         for (cf, shard_cf) in shard.get_data().cfs.iter().enumerate() {
@@ -959,19 +968,19 @@ impl Engine {
             .iter()
             .map(|t| t.size())
             .sum::<u64>();
-        total_size += shard
-            .get_data()
-            .blob_tbls
-            .iter()
-            .map(|t| t.size())
-            .sum::<u64>();
         req.major_compaction = Some(MajorCompaction {
             l0_tables: shard.get_data().l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
-            blob_tables: shard.get_data().blob_tbls.iter().map(|t| t.id()).collect(),
+            blob_tables: shard
+                .get_data()
+                .blob_tbl_map
+                .as_ref()
+                .map(|m| m.iter().map(|(id, _)| *id).collect())
+                .unwrap_or_default(),
             max_sst_size: self.opts.table_builder_options.max_table_size,
             max_blob_table_size: self.opts.max_blob_table_size,
             min_blob_size: self.opts.min_blob_size,
+            blob_prefetch_size: self.opts.blob_prefetch_size,
         });
         self.set_alloc_ids_for_request(&mut req, total_size);
         Some(self.comp_client.compact(req))
@@ -1954,7 +1963,7 @@ fn finish_up_sst(
     cf: usize,
     builder: &mut sstable::Builder,
     tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
-    fs: Arc<dyn dfs::DFS>,
+    fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
 ) {
     let mut buf = BytesMut::with_capacity(builder.estimated_size());
@@ -1982,13 +1991,13 @@ fn finish_up_blob_table(
     id: u64,
     builder: &mut BlobTableBuilder,
     tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
-    fs: Arc<dyn dfs::DFS>,
+    fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
 ) {
     let buf = builder.finish();
     let mut blob_table_create = pb::BlobCreate::new();
     blob_table_create.set_id(id);
-    let (smallest, biggest) = builder.smallest_biggest();
+    let (smallest, biggest) = builder.smallest_biggest_key();
     blob_table_create.set_smallest(smallest.to_vec());
     blob_table_create.set_biggest(biggest.to_vec());
     let fs_clone = fs.clone();
@@ -2011,7 +2020,7 @@ enum FilePersistResult {
 fn major_compact_for_cf(
     req: &CompactionRequest,
     major_compaction: &MajorCompaction,
-    fs: Arc<dyn dfs::DFS>,
+    fs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
     opts: dfs::Options,
     cf: usize,
@@ -2043,6 +2052,7 @@ fn major_compact_for_cf(
     );
     let mut blob_builder =
         BlobTableBuilder::new(cur_blob_table_id, 0, req.compression_tp, compression_lvl);
+    let mut blob_prefetcher = BlobPrefetcher::new(major_compaction.blob_prefetch_size);
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut cnt = 0;
     while iter.valid() && iter.key() < req.end.as_slice() {
@@ -2133,23 +2143,25 @@ fn major_compact_for_cf(
 
         if val.is_external_link() {
             let link = val.get_external_link();
-            let blob_table = blob_tables.get(&link.fid).unwrap();
-            let blob = blob_table.get(link.offset, link.len)?;
-            val.set_value(&blob);
+            if link.fid != blob_prefetcher.blob_table_id() {
+                blob_prefetcher.reset_blob_table(blob_tables.get(&link.fid).unwrap().clone());
+            }
+            val = table::Value::decode(
+                blob_prefetcher
+                    .get(link.fid, link.offset, link.len)
+                    .unwrap(),
+            );
         }
-        if val.value_len() >= major_compaction.min_blob_size {
-            let offset = blob_builder.add(&key, &val);
-            let external_link = table::ExternalLink {
-                offset,
-                len: val.blob_size() as u32,
-                fid: cur_blob_table_id,
-            };
-            val.set_external_link(&external_link);
-            builder.add(key, &val);
+        if val.value_len() >= major_compaction.min_blob_size as usize {
+            let (offset, len) = blob_builder.add(key, &val);
+            let mut external_link = ExternalLink::new();
+            external_link.fid = blob_builder.get_fid();
+            external_link.len = len;
+            external_link.offset = offset;
+            builder.add(key, &val, Some(external_link));
         } else {
-            builder.add(key, &val);
+            builder.add(key, &val, None);
         }
-        builder.add(key, &val);
         iter.next_all_version();
     }
     if !builder.is_empty() {
@@ -2194,7 +2206,7 @@ fn major_compact_for_cf(
 }
 
 fn load_blob_tables(
-    fs: Arc<dyn dfs::DFS>,
+    fs: Arc<dyn dfs::Dfs>,
     blob_table_ids: &[u64],
     opts: dfs::Options,
 ) -> Result<HashMap<u64, BlobTable>> {
@@ -2209,7 +2221,7 @@ fn load_blob_tables(
 fn major_compact(
     req: &CompactionRequest,
     major_compaction: &MajorCompaction,
-    fs: Arc<dyn dfs::DFS>,
+    fs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
 ) -> Result<pb::MajorCompaction> {
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);

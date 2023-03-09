@@ -51,14 +51,17 @@ pub const PROP_KEY_SMALLEST: &str = "smallest_key";
 pub struct BlobFooter {
     pub properties_offset: u32,
     pub version: u64,
-    pub total_blob_size: u32,
+    pub total_blob_size: u64,
     pub compression_type: u8,
     pub checksum_type: u8,
     pub blob_format_version: u16,
     pub magic: u32,
 }
 
-pub const BLOB_FOOTER_SIZE: usize = mem::size_of::<BlobFooter>();
+pub const BLOB_TABLE_FOOTER_SIZE: usize = mem::size_of::<BlobFooter>();
+pub const BLOB_ENTRY_META_SIZE: usize = mem::size_of::<Checksum>() + mem::size_of::<ValueLength>();
+pub const BLOB_ENTRY_LENGTH_OFFSET: usize = mem::size_of::<Checksum>();
+pub const BLOB_ENTRY_VALUE_OFFSET: usize = BLOB_ENTRY_META_SIZE;
 
 impl BlobFooter {
     pub fn data_len(&self) -> usize {
@@ -66,7 +69,7 @@ impl BlobFooter {
     }
 
     pub fn properties_len(&self, table_size: usize) -> usize {
-        table_size - BLOB_FOOTER_SIZE - self.properties_offset as usize
+        table_size - BLOB_TABLE_FOOTER_SIZE - self.properties_offset as usize
     }
 
     pub fn unmarshal(&mut self, data: &[u8]) {
@@ -76,7 +79,7 @@ impl BlobFooter {
 
     pub fn marshal(&self) -> &[u8] {
         let footer_ptr = self as *const BlobFooter as *const u8;
-        unsafe { slice::from_raw_parts(footer_ptr, BLOB_FOOTER_SIZE) }
+        unsafe { slice::from_raw_parts(footer_ptr, BLOB_TABLE_FOOTER_SIZE) }
     }
 }
 
@@ -87,7 +90,7 @@ pub struct BlobTableBuilder {
     checksum_tp: u8,
     compression_tp: u8,
     compression_lvl: i32,
-    total_blob_size: u32,
+    total_blob_size: u64,
     smallest_key: Vec<u8>,
     last_key: Vec<u8>,
 }
@@ -137,7 +140,7 @@ impl BlobTableBuilder {
             // TODO: move old versions to a different section.
             self.last_key = key.to_vec();
         }
-        self.total_blob_size += value.value_len() as BlobOffset;
+        self.total_blob_size += value.value_len() as u64;
 
         let begin_off = self.buf.len();
         self.buf.resize(
@@ -251,5 +254,9 @@ impl BlobTableBuilder {
 
     pub fn smallest_biggest_key(&self) -> (&[u8], &[u8]) {
         (&self.smallest_key, &self.last_key)
+    }
+
+    pub fn total_blob_size(&self) -> u64 {
+        self.total_blob_size
     }
 }

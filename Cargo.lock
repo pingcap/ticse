@@ -1712,7 +1712,7 @@ version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1b1d1d91c932ef41c0f2663aa8b0ca0342d444d842c06914aa0a7e352d0bada6"
 dependencies = [
- "libc 0.2.125",
+ "libc 0.2.132",
  "redox_users",
  "winapi 0.3.9",
 ]
