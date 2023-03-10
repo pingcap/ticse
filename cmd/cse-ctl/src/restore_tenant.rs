@@ -76,11 +76,20 @@ fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> Result<()> {
         keyspace.id
     };
 
+    let s3fs = S3Fs::new(
+        config.dfs.prefix,
+        config.dfs.s3_endpoint,
+        config.dfs.s3_key_id,
+        config.dfs.s3_secret_key,
+        config.dfs.s3_region,
+        config.dfs.s3_bucket,
+    );
+
     restore_keyspace(
         keyspace_id,
         &args.name,
         args.working_path.as_deref(),
-        &config,
+        Arc::new(s3fs),
         pd_client,
         &runtime,
     )
@@ -90,7 +99,7 @@ pub fn restore_keyspace(
     keyspace_id: u32,
     backup_name: &str,
     working_path: Option<&str>,
-    config: &RestoreConfig,
+    s3fs: Arc<S3Fs>,
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
 ) -> Result<()> {
@@ -110,14 +119,12 @@ pub fn restore_keyspace(
         keyspace_start,
         keyspace_end
     );
-
-    let (cluster_backup, s3fs) = get_cluster_backup_meta(config, backup_name.to_owned());
-    let dfs = Arc::new(s3fs);
+    let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
     let mut cluster = BackupCluster::new(
         &cluster_backup,
         working_path,
         pd_client.clone(),
-        dfs.clone(),
+        s3fs.clone(),
         keyspace_id,
     )?;
     step!("Restore {} shards from backup", cluster.shards_count());
@@ -163,7 +170,7 @@ pub fn restore_keyspace(
     step!("Restore {snapshots_count} regions");
 
     let files = cluster.get_all_shard_files();
-    if let Err(e) = retain_sst_files(files, &dfs) {
+    if let Err(e) = retain_sst_files(files, &s3fs) {
         return Err(box_err!("Fail to retain restored sst files in s3. {:?}", e));
     }
 

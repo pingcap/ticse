@@ -10,3 +10,5 @@ pub mod pd_control;
 pub mod restore;
 pub mod restore_tenant;
 pub mod truncate_ts;
+
+pub use backup::get_all_backup_files;
