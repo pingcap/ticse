@@ -423,7 +423,6 @@ impl ShardMeta {
             self.delete_file(*delete, BLOB_LEVEL);
         }
         for create in comp.get_new_blob_tables() {
-            warn!("apply_flush: blob {:?}", create);
             self.add_file(
                 create.get_id(),
                 -1,

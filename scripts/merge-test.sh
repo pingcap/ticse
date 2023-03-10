@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-for i in {1..10}
+for i in {1..100}
 do
     cargo test -p tests --test random random_merge > random_merge_$i.log 2>&1
     if grep -q 'total_write_count' random_merge_$i.log; then

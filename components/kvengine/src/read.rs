@@ -339,7 +339,10 @@ impl SnapAccessCore {
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
                     if v.is_external_link() {
-                        return self.fetch_blob(&v, val_mem_holder);
+                        info!("fetching blob from l0"; "key" => ?key, "cf" => cf, "l0" =>l0.id(), "blob fid" => v.get_external_link().fid);
+                        let new_v = self.fetch_blob(&v, val_mem_holder);
+                        info!("fetching blob from ln done"; "val_len" => new_v.value_len(), "val" => ?new_v.get_value());
+                        return new_v;
                     }
                     return v;
                 }
@@ -351,7 +354,10 @@ impl SnapAccessCore {
             path.ln += 1;
             if v.is_valid() {
                 if v.is_external_link() {
-                    return self.fetch_blob(&v, val_mem_holder);
+                    info!("fetching blob from ln"; "key" => ?key, "cf" => cf, "l0" =>lh.get_table(key).unwrap().id(), "blob fid" => v.get_external_link().fid);
+                    let new_v = self.fetch_blob(&v, val_mem_holder);
+                    info!("fetching blob from ln done"; "val_len" => new_v.value_len(), "val" => ?new_v.get_value());
+                    return new_v;
                 }
                 return v;
             }

@@ -2161,8 +2161,15 @@ fn major_compact_for_cf(
             if !val.is_external_link() {
                 val.set_external_link();
             }
+            info!(
+                "blob";
+                "key" => ?key,
+                "sst id" => cur_sst_id,
+                "link" => ?external_link,
+            );
             builder.add(key, &val, Some(external_link));
         } else {
+            assert!(!val.is_external_link());
             builder.add(key, &val, None);
         }
         iter.next_all_version();
@@ -2227,6 +2234,14 @@ fn major_compact(
     fs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
 ) -> Result<pb::MajorCompaction> {
+    info!(
+        "major compaction";
+        "shard id" => req.shard_id,
+        "shard ver" => req.shard_ver,
+        "l0 tables" => ?major_compaction.l0_tables,
+        "blob tables" => ?major_compaction.blob_tables,
+        "min blob size" => major_compaction.min_blob_size,
+    );
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
     let mut ret = pb::MajorCompaction::new();
     ret.mut_old_blob_tables()
@@ -2236,6 +2251,13 @@ fn major_compact(
     let l0_files = load_table_files(&major_compaction.l0_tables, fs.clone(), opts.clone())?;
     let mut l0_tbls = in_mem_files_to_l0_tables(l0_files);
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
+    l0_tbls.iter().for_each(|tbl| {
+        let mut tbl_delete = pb::TableDelete::new();
+        tbl_delete.set_id(tbl.id());
+        ret.mut_sstable_change()
+            .mut_table_deletes()
+            .push(tbl_delete);
+    });
     for cf in 0..NUM_CFS {
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {

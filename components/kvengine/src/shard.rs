@@ -421,13 +421,20 @@ impl Shard {
             let data = self.get_data();
             let mut in_use_blob_size = 0;
             let mut total_blob_size = 0;
+            let mut has_shared_ssts = false;
             for l0 in &data.l0_tbls {
                 in_use_blob_size += l0.total_blob_size();
+                if self.cover_full_table(l0.smallest(), l0.biggest()) {
+                    has_shared_ssts = true;
+                }
             }
             for cf in &data.cfs {
                 for lh in &cf.levels {
                     for sst in &(*lh.tables) {
                         in_use_blob_size += sst.total_blob_size();
+                    }
+                    if lh.has_over_bound_data(&self.start, &self.end) {
+                        has_shared_ssts = true;
                     }
                 }
             }
@@ -438,7 +445,7 @@ impl Shard {
                 }
             }
             if total_blob_size == 0 {
-                if in_use_blob_size != 0 {
+                if in_use_blob_size != 0 && !has_shared_ssts {
                     panic!(
                         "[{}] in_use_blob_size is not 0 but total_blob_size is 0",
                         self.tag()
