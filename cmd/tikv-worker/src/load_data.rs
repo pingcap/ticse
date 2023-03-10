@@ -284,6 +284,7 @@ pub struct SstMeta {
 pub(crate) struct LoadTaskWorker {
     ctx: LoadDataContext,
     task_ctx: TaskContext,
+    task_dir: PathBuf,
     kv_pairs: Vec<KvPair>,
     in_mem_size: usize,
     file_idx: usize,
@@ -386,9 +387,11 @@ impl LoadTaskWorker {
             states: Arc::new(Mutex::new(states)),
         };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
+        let task_dir = context.dir.join(format!("{}", task_ctx.start_ts));
         Self {
             ctx: context,
             task_ctx,
+            task_dir,
             kv_pairs: vec![],
             in_mem_size: 0,
             file_idx: 0,
@@ -493,15 +496,14 @@ impl LoadTaskWorker {
                 "{} flush to local file on in_mem_size {}",
                 self.task_ctx.start_ts, self.in_mem_size
             );
-            let ctx = self.ctx.clone();
             let kv_pairs = mem::take(&mut self.kv_pairs);
             let tx = self.file_tx.clone();
             let task_ctx = self.task_ctx;
-            let file_idx = self.file_idx;
+            let file_path = self.file_path(self.file_idx);
             let in_mem_size = self.in_mem_size;
             self.file_idx += 1;
             std::thread::spawn(move || {
-                let res = flush_to_local_file(ctx, kv_pairs, task_ctx, file_idx, in_mem_size);
+                let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
                 tx.send(res).unwrap();
             });
             if self.file_idx + FLUSH_FILE_CONCURRENCY > self.readers.len() {
@@ -565,10 +567,9 @@ impl LoadTaskWorker {
         if !self.kv_pairs.is_empty() {
             let kv_pairs = mem::take(&mut self.kv_pairs);
             let reader = flush_to_local_file(
-                self.ctx.clone(),
                 kv_pairs,
                 self.task_ctx,
-                self.file_idx,
+                self.file_path(self.file_idx),
                 self.in_mem_size,
             )?;
             self.readers.push(reader);
@@ -768,18 +769,18 @@ impl LoadTaskWorker {
         Ok(())
     }
 
-    fn task_dir(&self) -> PathBuf {
-        self.ctx.dir.join(format!("{}", self.task_ctx.start_ts))
+    fn file_path(&self, file_idx: usize) -> PathBuf {
+        self.task_dir.join(format!("kv_pairs_{}", file_idx))
     }
 
     fn init_task_dir(&self) {
-        if let Err(err) = fs::create_dir(self.task_dir()) {
+        if let Err(err) = fs::create_dir(&self.task_dir) {
             self.scheduler.cancel(format!("{:?}", err))
         }
     }
 
     fn remove_local_files(&self) {
-        if let Err(err) = fs::remove_dir_all(self.task_dir()) {
+        if let Err(err) = fs::remove_dir_all(&self.task_dir) {
             error!(
                 "failed to remove task {}, {:?}",
                 self.task_ctx.start_ts, err
@@ -969,16 +970,12 @@ impl From<std::io::Error> for Error {
 }
 
 fn flush_to_local_file(
-    ctx: LoadDataContext,
     mut kv_pairs: Vec<KvPair>,
     task_ctx: TaskContext,
-    file_idx: usize,
+    path: PathBuf,
     in_mem_size: usize,
 ) -> Result<KvPairsReader> {
     kv_pairs.sort_by(|a, b| a.key.cmp(&b.key));
-    let path = ctx
-        .dir
-        .join(format!("{}/kv_pairs_{}", task_ctx.start_ts, file_idx));
     let mut file = fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -1083,11 +1080,11 @@ impl MergeIterator {
         if !first.valid() {
             self.heap.swap(0, heap_len - 1);
             self.heap.pop();
+            if !self.valid() {
+                return Ok(());
+            }
         }
         self.down(0);
-        if !self.valid() {
-            return Ok(());
-        }
         let key = self.heap[0].key();
         if key == self.prev_key.as_slice() {
             return Err(Error::DuplicatedKey(format!("{:?}", key)));
