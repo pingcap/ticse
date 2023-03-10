@@ -6,7 +6,10 @@ use std::{
     fs,
     path::PathBuf,
     str::FromStr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -22,11 +25,13 @@ use http::Uri;
 use kvengine::{
     dfs,
     dfs::{DFSConfig, Dfs, S3Fs},
+    IdAllocator,
 };
 use kvproto::metapb::Store;
 use pd_client::RpcClient;
 use security::SecurityConfig;
 use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
+use txn_types::TimeStamp;
 
 /// DFS GC Rules:
 ///
@@ -58,6 +63,10 @@ pub struct DfsGcArgs {
     #[clap(long)]
     pub interval: Option<u64>,
 
+    /// Safe file_id interval. It's not recommended to set this argument.
+    #[clap(long, default_value = "1h")]
+    pub file_id_safe_interval: ReadableDuration,
+
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
@@ -72,11 +81,31 @@ pub struct DfsGcArgs {
     pub key: PathBuf,
 }
 
+// Get a "safe" file id to ensure that all files created after
+// `collect_valid_files` will not be removed.
+// Note that in server side there is a interval between the allocation and usage
+// of file ids. As the interval is difficult to acquire or estimate, we
+// rewind the latest file id by a interval of `file_id_safe_interval` for safe.
+// Here we also resume that the file id allocation is implemented by TSO.
+fn get_safe_file_id(
+    id_allocator: &cloud_server::PdIdAllocator,
+    file_id_safe_interval: &Duration,
+) -> Result<u64> {
+    let latest_file_id = TimeStamp::from(id_allocator.alloc_id(1)?.pop().unwrap());
+    let safe_file_id = TimeStamp::compose(
+        latest_file_id
+            .physical()
+            .saturating_sub(file_id_safe_interval.as_secs() * 1000),
+        latest_file_id.logical(),
+    );
+    Ok(safe_file_id.into_inner())
+}
+
 pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     let config = DfsGcConfig::from_args(&arg);
 
     let start_after = arg.start.unwrap_or_default();
-    let pd_client = create_pd_client(&config.security, &config.pd);
+    let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let s3fs = S3Fs::new(
         config.dfs.prefix,
         config.dfs.s3_endpoint,
@@ -86,13 +115,21 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
         config.dfs.s3_bucket,
     );
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
+    let file_id_safe_interval: Duration = arg.file_id_safe_interval.into();
+    let id_allocator = cloud_server::PdIdAllocator {
+        pd: pd_client.clone(),
+    };
     let mut gc_worker = GcWorker::new(pd_client, s3fs, progress_file_path, config.gc_lifetime);
 
     loop {
-        if let Err(err) = gc_worker.collect_valid_files() {
-            error!("collect_valid_files error, try again: {:?}", err);
-        } else {
-            gc_worker.remove_garbage_files(start_after.clone());
+        let mut gc = || -> Result<()> {
+            let safe_file_id = get_safe_file_id(&id_allocator, &file_id_safe_interval)?;
+            gc_worker.collect_valid_files()?;
+            gc_worker.remove_garbage_files(start_after.clone(), safe_file_id);
+            Ok(())
+        };
+        if let Err(err) = gc() {
+            error!("execute gc error, try again: {:?}", err);
         }
 
         if let Some(interval) = &arg.interval {
@@ -153,7 +190,7 @@ impl DfsGcConfig {
 }
 
 struct GcWorker {
-    pd: RpcClient,
+    pd: Arc<RpcClient>,
     s3fs: S3Fs,
     progress_file_path: PathBuf,
     valid_files: HashSet<u64>,
@@ -162,7 +199,7 @@ struct GcWorker {
 
 impl GcWorker {
     fn new(
-        pd: RpcClient,
+        pd: Arc<RpcClient>,
         s3fs: S3Fs,
         progress_file_path: PathBuf,
         gc_lifetime: Option<Duration>,
@@ -179,7 +216,7 @@ impl GcWorker {
     fn collect_valid_files(&mut self) -> Result<()> {
         self.valid_files.clear();
 
-        let all_stores = get_all_stores_except_tiflash(&self.pd)?;
+        let all_stores = get_all_stores_except_tiflash(self.pd.as_ref())?;
         let start_time = Instant::now();
         let stores_len = all_stores.len();
         let (tx, rx) = std::sync::mpsc::sync_channel(stores_len);
@@ -231,7 +268,7 @@ impl GcWorker {
         Ok(serde_json::from_slice(body.chunk()).unwrap())
     }
 
-    fn remove_garbage_files(&self, mut start_after: String) {
+    fn remove_garbage_files(&self, mut start_after: String, safe_file_id: u64) {
         if let Ok(data) = fs::read_to_string(self.progress_file_path.as_path()) {
             let state_start_after = data;
             if start_after < state_start_after {
@@ -243,10 +280,14 @@ impl GcWorker {
             }
         }
         info!(
-            "start remove garbage files after {}, gc lifetime {:?}",
-            start_after, self.gc_lifetime
+            "start remove garbage files after {}, safe_file_id {}, gc lifetime {:?}",
+            start_after, safe_file_id, self.gc_lifetime
         );
+
         let mut checked = 0;
+        REMOVED.store(0, Ordering::Relaxed);
+        PERMANENTLY_REMOVED.store(0, Ordering::Relaxed);
+
         loop {
             info!("loop start: {}", start_after);
             let s3fs = self.s3fs.clone();
@@ -259,19 +300,23 @@ impl GcWorker {
             let file_ids = files
                 .into_iter()
                 .filter_map(|obj| {
-                    self.s3fs.try_parse_file_id(&obj.key).map(|file_id| {
-                        (
-                            file_id,
-                            DateTime::parse_from_rfc3339(&obj.last_modified)
-                                .expect("parse last_modified"),
-                        )
-                    })
+                    self.s3fs
+                        .try_parse_file_id(&obj.key)
+                        .filter(|&file_id| file_id < safe_file_id)
+                        .map(|file_id| {
+                            (
+                                file_id,
+                                DateTime::parse_from_rfc3339(&obj.last_modified)
+                                    .expect("parse last_modified"),
+                                obj.storage_class,
+                            )
+                        })
                 })
                 .collect::<Vec<_>>();
-            for (file_id, last_modified) in file_ids {
+            for (file_id, last_modified, storage_class) in file_ids {
                 if !self.valid_files.contains(&file_id) {
                     // Remove the files one by one to prevent reach API rate limit.
-                    self.remove_garbage_file(file_id, last_modified);
+                    self.remove_garbage_file(file_id, last_modified, &storage_class);
                     checked += 1;
                 }
             }
@@ -296,38 +341,49 @@ impl GcWorker {
         info!("finished");
     }
 
-    fn remove_garbage_file(&self, file_id: u64, last_modified: DateTime<FixedOffset>) {
+    fn is_storage_class_for_remove(storage_class: &str) -> bool {
+        storage_class == dfs::STORAGE_CLASS_STANDARD_IA
+    }
+
+    fn remove_garbage_file(
+        &self,
+        file_id: u64,
+        last_modified: DateTime<FixedOffset>,
+        storage_class: &str,
+    ) {
         let opts = dfs::Options::new(0, 0);
         let s3fs = self.s3fs.clone();
         self.s3fs.get_runtime().block_on(async move {
-            match s3fs.is_removed(file_id).await {
-                Ok(removed) => {
-                    if !removed {
-                        s3fs.remove(file_id, opts).await;
-                        REMOVED.fetch_add(1, Ordering::SeqCst);
-                        info!("{} is removed", file_id);
-                    } else if let Some(gc_lifetime) = self.gc_lifetime {
-                        let now = chrono::Utc::now();
-                        let last_modified_utc: DateTime<chrono::Utc> = last_modified.into();
-                        let duration = now - last_modified_utc;
-
-                        if duration > gc_lifetime {
-                            if let Err(err) = s3fs.permanently_remove(file_id, opts).await {
-                                warn!("{} permanently_remove error: {:?}", file_id, err);
-                            } else {
-                                info!(
-                                    "{} is permanently removed, removed at {} ({:.2} min)",
-                                    file_id,
-                                    last_modified,
-                                    duration.num_seconds() as f64 / 60.0
-                                );
-                                PERMANENTLY_REMOVED.fetch_add(1, Ordering::SeqCst);
-                            }
-                        }
+            let removed = Self::is_storage_class_for_remove(storage_class)
+                || match s3fs.is_removed(file_id).await {
+                    Ok(removed) => removed,
+                    Err(e) => {
+                        error!("Fail to get file {} status, {:?}", file_id, e);
+                        return;
                     }
-                }
-                Err(e) => {
-                    error!("Fail to get file {} status, {:?}", file_id, e);
+                };
+
+            if !removed {
+                s3fs.remove(file_id, opts).await;
+                REMOVED.fetch_add(1, Ordering::SeqCst);
+                info!("{} is removed", file_id);
+            } else if let Some(gc_lifetime) = self.gc_lifetime {
+                let now = chrono::Utc::now();
+                let last_modified_utc: DateTime<chrono::Utc> = last_modified.into();
+                let duration = now - last_modified_utc;
+
+                if duration > gc_lifetime {
+                    if let Err(err) = s3fs.permanently_remove(file_id, opts).await {
+                        warn!("{} permanently_remove error: {:?}", file_id, err);
+                    } else {
+                        info!(
+                            "{} is permanently removed, removed at {} ({:.2} min)",
+                            file_id,
+                            last_modified,
+                            duration.num_seconds() as f64 / 60.0
+                        );
+                        PERMANENTLY_REMOVED.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             }
         });

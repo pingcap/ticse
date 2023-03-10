@@ -45,6 +45,7 @@ thiserror = "1.0"
 tikv = { path = "../..", default-features = false }
 tikv-client = { version = "0.1.0", git = "http://github.com/tikv/client-rust.git", rev = "a675082f7569a305100ee5605ebee756d3c346b9", default-features = false, features = ["protobuf-codec"] }
 tikv_util = { path = "../../components/tikv_util", default-features = false }
+txn_types = { path = "../../components/txn_types" }
 tokio = { version = "1.12", features = ["full"] }
 toml = "0.5"
 

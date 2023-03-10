@@ -1546,6 +1546,7 @@ dependencies = [
  "tikv_util",
  "tokio",
  "toml",
+ "txn_types",
 ]
 
 [[package]]

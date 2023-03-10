@@ -36,6 +36,8 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
 const READ_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
+pub const STORAGE_CLASS_STANDARD_IA: &str = "STANDARD_IA";
+
 #[derive(Clone)]
 pub struct S3Fs {
     core: Arc<S3FsCore>,
@@ -677,7 +679,7 @@ impl Dfs for S3Fs {
                 req.add_header("x-amz-tagging", "deleted=true");
                 req.add_header("x-amz-tagging-directive", "REPLACE");
                 if self.hostname.contains("amazonaws") {
-                    req.add_header("x-amz-storage-class", "STANDARD_IA");
+                    req.add_header("x-amz-storage-class", STORAGE_CLASS_STANDARD_IA);
                 }
                 if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
                     if retry_cnt < MAX_RETRY_COUNT {
@@ -753,6 +755,7 @@ struct ListObjects {
 pub struct ListObjectContent {
     pub key: String,
     pub last_modified: String,
+    pub storage_class: String,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
