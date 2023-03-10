@@ -288,7 +288,12 @@ impl SnapAccessCore {
         assert!(v.is_external_link());
         if let Some(blob_table_map) = &self.data.blob_tbl_map {
             let external_link = v.get_external_link();
-            let blob_table = blob_table_map.get(&external_link.fid).unwrap();
+            let blob_table = blob_table_map.get(&external_link.fid).unwrap_or_else(|| {
+                panic!(
+                    "[{}] Trying to fetch a blob but the file id map is missing: {}",
+                    self.tag, external_link.fid
+                )
+            });
             let blob = blob_table
                 .get(external_link.offset, external_link.len)
                 .unwrap();
@@ -700,7 +705,7 @@ impl Iterator {
                     if prefetcher.blob_table_id() != external_link.fid {
                         prefetcher.reset_blob_table(blob_tbl.clone());
                     }
-                    self.val = table::Value::decode(
+                    self.val.replace_ref_with_blob(
                         prefetcher
                             .get(external_link.fid, external_link.offset, external_link.len)
                             .unwrap(),

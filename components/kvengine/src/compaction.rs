@@ -25,7 +25,7 @@ use crate::{
             builder::BlobTableBuilder,
         },
         search,
-        sstable::{self, InMemFile, L0Builder, SsTable},
+        sstable::{self, InMemFile, L0Builder, SsTable, NO_COMPRESSION},
         ExternalLink,
     },
     Error::{FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor, RemoteCompaction},
@@ -2051,7 +2051,7 @@ fn major_compact_for_cf(
         compression_lvl,
     );
     let mut blob_builder =
-        BlobTableBuilder::new(cur_blob_table_id, 0, req.compression_tp, compression_lvl);
+        BlobTableBuilder::new(cur_blob_table_id, 0, NO_COMPRESSION, compression_lvl);
     let mut blob_prefetcher = BlobPrefetcher::new(major_compaction.blob_prefetch_size);
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut cnt = 0;
@@ -2146,7 +2146,7 @@ fn major_compact_for_cf(
             if link.fid != blob_prefetcher.blob_table_id() {
                 blob_prefetcher.reset_blob_table(blob_tables.get(&link.fid).unwrap().clone());
             }
-            val = table::Value::decode(
+            val.replace_ref_with_blob(
                 blob_prefetcher
                     .get(link.fid, link.offset, link.len)
                     .unwrap(),
@@ -2158,6 +2158,9 @@ fn major_compact_for_cf(
             external_link.fid = blob_builder.get_fid();
             external_link.len = len;
             external_link.offset = offset;
+            if !val.is_external_link() {
+                val.set_external_link();
+            }
             builder.add(key, &val, Some(external_link));
         } else {
             builder.add(key, &val, None);

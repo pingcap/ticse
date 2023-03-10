@@ -439,7 +439,10 @@ impl Shard {
             }
             if total_blob_size == 0 {
                 if in_use_blob_size != 0 {
-                    panic!("in_use_blob_size is not 0 but total_blob_size is 0");
+                    panic!(
+                        "[{}] in_use_blob_size is not 0 but total_blob_size is 0",
+                        self.tag()
+                    );
                 }
                 1.0
             } else {
