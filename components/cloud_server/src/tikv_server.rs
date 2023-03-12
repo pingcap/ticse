@@ -936,7 +936,8 @@ impl TikvServer {
             });
         kv_opts.allow_fallback_local = conf.dfs.allow_fallback_local;
         let opts = Arc::new(kv_opts);
-        let id_allocator = Arc::new(PdIdAllocator { pd });
+        let pd_var=pd.clone();
+        let id_allocator = Arc::new(PdIdAllocator { pd:pd_var });
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let meta_change_listener = Box::new(MetaChangeListener {
             sender: sender.clone(),
@@ -949,6 +950,7 @@ impl TikvServer {
             id_allocator,
             meta_change_listener,
             rate_limiter,
+            pd
         )?;
         Ok((kv_engine, sender, receiver))
     }

@@ -15,6 +15,7 @@ use kvenginepb as pb;
 use protobuf::Message;
 use slog_global::error;
 use tikv_util::mpsc;
+use api_version::ApiV2;
 
 use crate::{
     dfs,
@@ -1252,13 +1253,19 @@ impl CompactL0Helper {
             // end up discarding the only valid version for a running
             // transaction.
             let val = iter.value();
-            if val.version <= self.safe_ts {
+
+
+            // todo: get safepoint by keyspace
+            let keyspace_id = ApiV2::get_keyspace_id(key);
+            let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
+            let keyspace_safe_ts=0;
+            if val.version <= keyspace_safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the
                 // rest of the versions.
                 self.skip_key.clear();
                 self.skip_key.extend_from_slice(key);
                 if !val.is_deleted() {
-                    match filter(self.safe_ts, self.cf, val) {
+                    match filter(keyspace_safe_ts, self.cf, val) {
                         Decision::Keep => {}
                         Decision::Drop => {
                             iter.next_all_version();

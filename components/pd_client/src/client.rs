@@ -41,9 +41,15 @@ use super::{
     BucketStat, Config, Error, FeatureGate, PdClient, PdFuture, RegionInfo, RegionStat, Result,
     UnixSecs, REQUEST_TIMEOUT,
 };
+use lazy_static::*;
+use dashmap::DashMap;
 
 pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
+
+lazy_static! {
+    pub static ref ks_safepoint: Arc<dashmap::DashMap<u32, u64>> = Arc::new(dashmap::DashMap::default());
+}
 
 pub struct RpcClient {
     cluster_id: u64,

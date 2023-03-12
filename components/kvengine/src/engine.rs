@@ -34,6 +34,8 @@ use crate::{
     *,
 };
 
+use pd_client::PdClient;
+
 #[derive(Clone)]
 pub struct Engine {
     pub core: Arc<EngineCore>,
@@ -66,6 +68,7 @@ impl Engine {
         id_allocator: Arc<dyn IdAllocator>,
         meta_change_listener: Box<dyn MetaChangeListener>,
         rate_limiter: Arc<IoRateLimiter>,
+        pd: Arc<dyn pd_client::PdClient>,
     ) -> Result<Engine> {
         info!("open KVEngine");
         if !opts.local_dir.exists() {
@@ -109,6 +112,7 @@ impl Engine {
             tmp_file_id: AtomicU64::new(0),
             rate_limiter,
             free_tx,
+            pd_client:pd
         };
         let en = Engine {
             core: Arc::new(core),
@@ -210,6 +214,7 @@ pub struct EngineCore {
     pub(crate) tmp_file_id: AtomicU64,
     pub(crate) rate_limiter: Arc<IoRateLimiter>,
     pub(crate) free_tx: mpsc::Sender<CfTable>,
+    pub(crate) pd_client: Arc<dyn pd_client::PdClient>,
 }
 
 impl EngineCore {

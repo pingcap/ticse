@@ -32,3 +32,4 @@ tokio = { version = "1", features = ["sync"] }
 tokio-timer = { workspace = true }
 txn_types = { workspace = true }
 yatp = { workspace = true }
+dashmap = "5"
