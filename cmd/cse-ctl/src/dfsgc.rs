@@ -63,7 +63,9 @@ pub struct DfsGcArgs {
     #[clap(long)]
     pub interval: Option<u64>,
 
-    /// Safe file_id interval. It's not recommended to set this argument.
+    /// Safe file_id interval.
+    /// Note: this argument would be removed in the future after we find a
+    /// better way for file_id safety.
     #[clap(long, default_value = "1h")]
     pub file_id_safe_interval: ReadableDuration,
 
@@ -81,12 +83,15 @@ pub struct DfsGcArgs {
     pub key: PathBuf,
 }
 
-// Get a "safe" file id to ensure that all files created after
-// `collect_valid_files` will not be removed.
-// Note that in server side there is a interval between the allocation and usage
-// of file ids. As the interval is difficult to acquire or estimate, we
-// rewind the latest file id by a interval of `file_id_safe_interval` for safe.
-// Here we also resume that the file id allocation is implemented by TSO.
+/// Get a "safe" file id to ensure that all files created after
+/// `collect_valid_files` will not be removed.
+///
+/// Note 1: in server side there is a interval between the allocation and
+/// usage of file ids.
+/// As the interval is not easy to acquire or estimate, by now we rewind the
+/// latest file id by a interval of `file_id_safe_interval` for safety.
+///
+/// Note 2: we resume that the file id allocation is implemented by TSO.
 fn get_safe_file_id(
     id_allocator: &cloud_server::PdIdAllocator,
     file_id_safe_interval: &Duration,
@@ -96,7 +101,7 @@ fn get_safe_file_id(
         latest_file_id
             .physical()
             .saturating_sub(file_id_safe_interval.as_secs() * 1000),
-        latest_file_id.logical(),
+        0,
     );
     Ok(safe_file_id.into_inner())
 }
@@ -297,23 +302,20 @@ impl GcWorker {
                 .block_on(s3fs.list(start_after.as_str()))
                 .unwrap();
             info!("listed {} files", files.len());
-            let file_ids = files
-                .into_iter()
-                .filter_map(|obj| {
-                    self.s3fs
-                        .try_parse_file_id(&obj.key)
-                        .filter(|&file_id| file_id < safe_file_id)
-                        .map(|file_id| {
-                            (
-                                file_id,
-                                DateTime::parse_from_rfc3339(&obj.last_modified)
-                                    .expect("parse last_modified"),
-                                obj.storage_class,
-                            )
-                        })
-                })
-                .collect::<Vec<_>>();
-            for (file_id, last_modified, storage_class) in file_ids {
+            let file_objs = files.into_iter().filter_map(|obj| {
+                self.s3fs
+                    .try_parse_file_id(&obj.key)
+                    .filter(|&file_id| file_id < safe_file_id)
+                    .map(|file_id| {
+                        (
+                            file_id,
+                            DateTime::parse_from_rfc3339(&obj.last_modified)
+                                .expect("parse last_modified"),
+                            obj.storage_class,
+                        )
+                    })
+            });
+            for (file_id, last_modified, storage_class) in file_objs {
                 if !self.valid_files.contains(&file_id) {
                     // Remove the files one by one to prevent reach API rate limit.
                     self.remove_garbage_file(file_id, last_modified, &storage_class);
