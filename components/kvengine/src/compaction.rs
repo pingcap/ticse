@@ -1264,16 +1264,26 @@ impl CompactL0Helper {
             // todo: get safepoint by keyspace
             let keyspace_id = ApiV2::get_keyspace_id(key);
             let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
-            info!("[test-yjy]compaction build_one keyspace_id:{}",keyspace_id_u32);
+            
             let ks_sp_map=pd_client::client::ks_safepoint.clone();
-            let keyspace_safe_ts=ks_sp_map.get(keyspace_id_u32);
-            if val.version <= self.safe_ts {
+            let keyspace_sp_ts=ks_sp_map.get(&keyspace_id_u32);
+
+            let mut ks_sp_ts=0 as u64;
+            match keyspace_sp_ts{
+                None => ks_sp_ts=0,  
+                Some(ks2sp) => ks_sp_ts=*ks2sp.value(), 
+            }
+
+            info!("[test-yjy]compaction build_one keyspace_id:{},gc safepoint:{}",keyspace_id_u32,ks_sp_ts);
+
+
+            if val.version <= ks_sp_ts {
                 // key is the latest readable version of this key, so we simply discard all the
                 // rest of the versions.
                 self.skip_key.clear();
                 self.skip_key.extend_from_slice(key);
                 if !val.is_deleted() {
-                    match filter(self.safe_ts, self.cf, val) {
+                    match filter(ks_sp_ts, self.cf, val) {
                         Decision::Keep => {}
                         Decision::Drop => {
                             iter.next_all_version();
