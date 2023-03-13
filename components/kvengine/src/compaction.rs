@@ -484,6 +484,12 @@ impl Engine {
         }
     }
 
+    pub fn update_managed_safe_ts_v2(&self,keyspace_id:u32, ts: u64) {
+        info!("[test-yjy]update_managed_safe_ts_v2 ksid:{};ts{}",keyspace_id,ts);
+        let ks_sp_map=pd_client::client::ks_safepoint.clone();
+        ks_sp_map.insert(keyspace_id, ts);
+    }
+
     pub(crate) fn run_compaction(&self, compact_rx: mpsc::Receiver<CompactMsg>) {
         let mut runner = CompactRunner::new(self.clone(), compact_rx);
         runner.run();
@@ -1254,18 +1260,20 @@ impl CompactL0Helper {
             // transaction.
             let val = iter.value();
 
-
+            
             // todo: get safepoint by keyspace
             let keyspace_id = ApiV2::get_keyspace_id(key);
             let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
+            info!("[test-yjy]compaction build_one keyspace_id:{}",keyspace_id_u32);
+            let ks_sp_map=pd_client::client::ks_safepoint.clone();
             let keyspace_safe_ts=0;
-            if val.version <= keyspace_safe_ts {
+            if val.version <= self.safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the
                 // rest of the versions.
                 self.skip_key.clear();
                 self.skip_key.extend_from_slice(key);
                 if !val.is_deleted() {
-                    match filter(keyspace_safe_ts, self.cf, val) {
+                    match filter(self.safe_ts, self.cf, val) {
                         Decision::Keep => {}
                         Decision::Drop => {
                             iter.next_all_version();

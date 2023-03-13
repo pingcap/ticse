@@ -1291,6 +1291,7 @@ impl PdClient for RpcClient {
     }
 
     fn get_gc_safe_point(&mut self) -> PdFuture<u64> {
+        info!("[test-yjy]client v2 get_gc_safe_point");
         let timer = Instant::now_coarse();
 
         let mut req = pdpb::GetGcSafePointRequest::default();
