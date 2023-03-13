@@ -1008,8 +1008,8 @@ fn load_black_list(black_list_path: &str) -> Option<BlackList> {
     None
 }
 
-pub struct PdIdAllocator {
-    pub pd: Arc<dyn pd_client::PdClient>,
+struct PdIdAllocator {
+    pd: Arc<dyn pd_client::PdClient>,
 }
 
 const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(30 * 60);

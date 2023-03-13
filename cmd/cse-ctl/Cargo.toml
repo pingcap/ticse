@@ -47,7 +47,6 @@ tikv-client = { version = "0.1.0", git = "http://github.com/tikv/client-rust.git
 tikv_util = { path = "../../components/tikv_util", default-features = false }
 tokio = { version = "1.12", features = ["full"] }
 toml = "0.5"
-txn_types = { path = "../../components/txn_types" }
 
 [[bin]]
 name = "cse-ctl"

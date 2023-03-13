@@ -25,13 +25,11 @@ use http::Uri;
 use kvengine::{
     dfs,
     dfs::{DFSConfig, Dfs, S3Fs},
-    IdAllocator,
 };
 use kvproto::metapb::Store;
 use pd_client::RpcClient;
 use security::SecurityConfig;
 use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
-use txn_types::TimeStamp;
 
 /// DFS GC Rules:
 ///
@@ -63,12 +61,6 @@ pub struct DfsGcArgs {
     #[clap(long)]
     pub interval: Option<u64>,
 
-    /// Safe file_id interval.
-    /// Note: this argument would be removed in the future after we find a
-    /// better way for file_id safety.
-    #[clap(long, default_value = "1h")]
-    pub file_id_safe_interval: ReadableDuration,
-
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
@@ -83,28 +75,7 @@ pub struct DfsGcArgs {
     pub key: PathBuf,
 }
 
-/// Get a "safe" file id to ensure that all files created after
-/// `collect_valid_files` will not be removed.
-///
-/// Note 1: in server side there is a interval between the allocation and
-/// usage of file ids.
-/// As the interval is not easy to acquire or estimate, by now we rewind the
-/// latest file id by a interval of `file_id_safe_interval` for safety.
-///
-/// Note 2: we resume that the file id allocation is implemented by TSO.
-fn get_safe_file_id(
-    id_allocator: &cloud_server::PdIdAllocator,
-    file_id_safe_interval: &Duration,
-) -> Result<u64> {
-    let latest_file_id = TimeStamp::from(id_allocator.alloc_id(1)?.pop().unwrap());
-    let safe_file_id = TimeStamp::compose(
-        latest_file_id
-            .physical()
-            .saturating_sub(file_id_safe_interval.as_secs() * 1000),
-        0,
-    );
-    Ok(safe_file_id.into_inner())
-}
+const START_TIME_SAFE_INTERVAL_SECONDS: i64 = 60 * 5;
 
 pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     let config = DfsGcConfig::from_args(&arg);
@@ -120,17 +91,18 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
         config.dfs.s3_bucket,
     );
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
-    let file_id_safe_interval: Duration = arg.file_id_safe_interval.into();
-    let id_allocator = cloud_server::PdIdAllocator {
-        pd: pd_client.clone(),
-    };
     let mut gc_worker = GcWorker::new(pd_client, s3fs, progress_file_path, config.gc_lifetime);
 
     loop {
         let mut gc = || -> Result<()> {
-            let safe_file_id = get_safe_file_id(&id_allocator, &file_id_safe_interval)?;
+            // `start_time` should be acquired before `collect_valid_files`, and skip GC on
+            // SST files modified after `start_time`.
+            // Subtract by `START_TIME_SAFE_INTERVAL` to tolerate clock drift.
+            let start_time =
+                chrono::Utc::now() - chrono::Duration::seconds(START_TIME_SAFE_INTERVAL_SECONDS);
+
             gc_worker.collect_valid_files()?;
-            gc_worker.remove_garbage_files(start_after.clone(), safe_file_id);
+            gc_worker.remove_garbage_files(start_after.clone(), start_time);
             Ok(())
         };
         if let Err(err) = gc() {
@@ -273,7 +245,7 @@ impl GcWorker {
         Ok(serde_json::from_slice(body.chunk()).unwrap())
     }
 
-    fn remove_garbage_files(&self, mut start_after: String, safe_file_id: u64) {
+    fn remove_garbage_files(&self, mut start_after: String, start_time: DateTime<chrono::Utc>) {
         if let Ok(data) = fs::read_to_string(self.progress_file_path.as_path()) {
             let state_start_after = data;
             if start_after < state_start_after {
@@ -285,8 +257,8 @@ impl GcWorker {
             }
         }
         info!(
-            "start remove garbage files after {}, safe_file_id {}, gc lifetime {:?}",
-            start_after, safe_file_id, self.gc_lifetime
+            "start remove garbage files after {}, start_time {}, gc lifetime {:?}",
+            start_after, start_time, self.gc_lifetime
         );
 
         let mut checked = 0;
@@ -305,7 +277,6 @@ impl GcWorker {
             let file_objs = files.into_iter().filter_map(|obj| {
                 self.s3fs
                     .try_parse_file_id(&obj.key)
-                    .filter(|&file_id| file_id < safe_file_id)
                     .map(|file_id| {
                         (
                             file_id,
@@ -314,11 +285,12 @@ impl GcWorker {
                             obj.storage_class,
                         )
                     })
+                    .filter(|obj| obj.1 < start_time)
             });
             for (file_id, last_modified, storage_class) in file_objs {
                 if !self.valid_files.contains(&file_id) {
                     // Remove the files one by one to prevent reach API rate limit.
-                    self.remove_garbage_file(file_id, last_modified, &storage_class);
+                    self.remove_garbage_file(file_id, last_modified, &storage_class, &start_time);
                     checked += 1;
                 }
             }
@@ -352,6 +324,7 @@ impl GcWorker {
         file_id: u64,
         last_modified: DateTime<FixedOffset>,
         storage_class: &str,
+        start_time: &DateTime<chrono::Utc>,
     ) {
         let opts = dfs::Options::new(0, 0);
         let s3fs = self.s3fs.clone();
@@ -370,9 +343,8 @@ impl GcWorker {
                 REMOVED.fetch_add(1, Ordering::SeqCst);
                 info!("{} is removed", file_id);
             } else if let Some(gc_lifetime) = self.gc_lifetime {
-                let now = chrono::Utc::now();
                 let last_modified_utc: DateTime<chrono::Utc> = last_modified.into();
-                let duration = now - last_modified_utc;
+                let duration = *start_time - last_modified_utc;
 
                 if duration > gc_lifetime {
                     if let Err(err) = s3fs.permanently_remove(file_id, opts).await {

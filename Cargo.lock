@@ -1546,7 +1546,6 @@ dependencies = [
  "tikv_util",
  "tokio",
  "toml",
- "txn_types",
 ]
 
 [[package]]
@@ -3140,6 +3139,7 @@ dependencies = [
  "tokio",
  "tracker",
  "txn_types",
+ "url",
  "xorf",
  "zstd-sys",
 ]
