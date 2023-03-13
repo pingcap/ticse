@@ -1266,7 +1266,7 @@ impl CompactL0Helper {
             let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
             info!("[test-yjy]compaction build_one keyspace_id:{}",keyspace_id_u32);
             let ks_sp_map=pd_client::client::ks_safepoint.clone();
-            let keyspace_safe_ts=0;
+            let keyspace_safe_ts=ks_sp_map.get(keyspace_id_u32);
             if val.version <= self.safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the
                 // rest of the versions.
