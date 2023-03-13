@@ -15,7 +15,10 @@ pub use engine_tiflash::{CachedRegionInfo, CachedRegionInfoManager};
 pub use engine_traits::{RaftEngine, SstMetaInfo, CF_LOCK, CF_RAFT};
 pub use kvproto::{
     metapb::Region,
-    raft_cmdpb::{AdminCmdType, AdminRequest, AdminResponse, CmdType, RaftCmdRequest, RaftCmdResponse, Request},
+    raft_cmdpb::{
+        AdminCmdType, AdminRequest, AdminResponse, CmdType, RaftCmdRequest, RaftCmdResponse,
+        Request,
+    },
     raft_serverpb::{PeerState, RaftApplyState, RaftMessage, RegionLocalState},
 };
 pub use protobuf::Message;
@@ -23,7 +26,9 @@ pub use raft::{eraftpb, eraftpb::MessageType, StateRole};
 pub use raftstore::{
     coprocessor::{ApplyCtxInfo, Cmd, RegionChangeEvent, RegionState, RoleChange, StoreSizeInfo},
     store::{
-        self, check_sst_for_ingestion, entry_storage, rlog,
+        self, check_sst_for_ingestion, entry_storage,
+        peer_storage::encode_snap_data,
+        rlog,
         snap::{plain_file_used, SnapEntry},
         SnapKey, SnapManager, Transport,
     },

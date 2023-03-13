@@ -308,6 +308,17 @@ where
     }
 }
 
+pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::ChangeSet) -> Bytes {
+    let size1 = region.compute_size() as usize;
+    let size2 = change_set.compute_size() as usize;
+    let mut buf = BytesMut::with_capacity(4 + size1 + 4 + size2);
+    buf.put_u32_le(size1 as u32);
+    buf.extend_from_slice(&region.write_to_bytes().unwrap());
+    buf.put_u32_le(size2 as u32);
+    buf.extend_from_slice(&change_set.write_to_bytes().unwrap());
+    buf.freeze()
+}
+
 pub fn decode_snap_data(data: &[u8]) -> crate::Result<(metapb::Region, kvenginepb::ChangeSet)> {
     let mut offset = 0;
     let size1 = LittleEndian::read_u32(data) as usize;

@@ -77,7 +77,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             "peer_id" => peer_id,
             "region_id" => region_id,
             "snap_key" => ?snap_key,
-            "has_snap" => snap.is_some(),
             "pending" => self.engine.proxy_ext.pending_applies_count.load(Ordering::SeqCst),
         );
         fail::fail_point!("on_ob_pre_handle_snapshot", |_| {});
