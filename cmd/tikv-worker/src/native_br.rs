@@ -160,7 +160,7 @@ pub(crate) struct BrContext {
     pub working_path: Option<String>,
     pub s3fs: Arc<S3Fs>,
     pub runtime: Arc<Runtime>,
-    pub restore_task: Arc<RwLock<HashMap<String, RestoreStatus>>>,
+    pub restore_task: RwLock<HashMap<String, RestoreStatus>>,
 }
 
 impl BrContext {
@@ -241,7 +241,7 @@ impl NativeBrManger {
                 s3fs,
                 working_path,
                 runtime,
-                restore_task: Arc::new(RwLock::new(HashMap::new())),
+                restore_task: RwLock::new(HashMap::new()),
             }),
         }
     }
