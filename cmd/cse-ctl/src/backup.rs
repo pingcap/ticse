@@ -67,10 +67,7 @@ pub struct BackupArgs {
 
 fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
     if name.is_empty() {
-        let folder = format!(
-            "backup/{}",
-            chrono::Local::now().format(BACKUP_FOLDER_FORMAT)
-        );
+        let folder = format!("backup/{}", chrono::Utc::now().format(BACKUP_FOLDER_FORMAT));
         format!("{}/{}/{}.meta", prefix, folder, backup_ts)
     } else {
         format!("{}/backup/{}", prefix, name)
@@ -325,7 +322,7 @@ pub async fn get_all_backup_files(s3fs: &S3Fs, date: String) -> dfs::Result<Vec<
     let prefix = format!("{}/{}", s3fs.get_prefix(), start_key);
     loop {
         match s3fs.list(&start_key).await {
-            Ok((backup_files, mut more, _)) => {
+            Ok((backup_files, mut more, next_start_after)) => {
                 for file in backup_files {
                     if !file.key.starts_with(&prefix) {
                         more = false;
@@ -336,7 +333,7 @@ pub async fn get_all_backup_files(s3fs: &S3Fs, date: String) -> dfs::Result<Vec<
                 if !more {
                     break;
                 }
-                start_key = files.last().unwrap().clone();
+                start_key = next_start_after.unwrap();
             }
             Err(e) => {
                 return Err(e);
@@ -348,9 +345,7 @@ pub async fn get_all_backup_files(s3fs: &S3Fs, date: String) -> dfs::Result<Vec<
 
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
 async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterBackupMeta> {
-    let date = chrono::Local::now()
-        .format(BACKUP_FOLDER_FORMAT)
-        .to_string();
+    let date = chrono::Utc::now().format(BACKUP_FOLDER_FORMAT).to_string();
     let files = get_all_backup_files(s3fs, date).await?;
     if files.is_empty() {
         return Err(Error::MetaNotFound(cluster_id));
