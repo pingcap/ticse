@@ -1,11 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    path::PathBuf,
-    str::FromStr,
-    sync::{mpsc::SyncSender, Arc},
-    time::Duration,
-};
+use std::{path::PathBuf, str::FromStr, sync::mpsc::SyncSender, time::Duration};
 
 use bytes::Bytes;
 use clap::Args;
@@ -84,28 +79,14 @@ fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
 
 pub fn execute_backup(args: BackupArgs) {
     let config: BackupConfig = get_backup_config_from_args(&args);
-    let dfs_conf = config.dfs.clone();
-    let s3fs = Arc::new(S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    ));
     if args.incremental {
-        execute_incremental_backup(config, args.name, s3fs, Duration::from_secs(args.interval))
+        execute_incremental_backup(config, args.name, Duration::from_secs(args.interval))
     } else {
-        execute_full_backup(config, args.name, s3fs)
+        execute_full_backup(config, args.name)
     }
 }
 
-fn execute_incremental_backup(
-    config: BackupConfig,
-    name: String,
-    s3fs: Arc<S3Fs>,
-    interval: Duration,
-) {
+fn execute_incremental_backup(config: BackupConfig, name: String, interval: Duration) {
     if !name.is_empty() {
         error!("Don't support non-empty name for incremental backup.");
         return;
@@ -118,7 +99,6 @@ fn execute_incremental_backup(
             true,
             name.clone(),
             &pd_client,
-            s3fs.clone(),
             cluster_backup_meta.clone(),
         ) {
             Ok(meta) => {
@@ -129,14 +109,7 @@ fn execute_incremental_backup(
                 if need_full_backup(&e) {
                     warn!("Incremental backup fails {:?}, fallback to full backup", e);
                     // If incremental backup fails, restart full backup automatically.
-                    match backup_cluster(
-                        config.clone(),
-                        false,
-                        name.clone(),
-                        &pd_client,
-                        s3fs.clone(),
-                        None,
-                    ) {
+                    match backup_cluster(config.clone(), false, name.clone(), &pd_client, None) {
                         Ok(meta) => cluster_backup_meta = Some(meta),
                         Err(e) => {
                             error!("Full backup still fail {:?}", e);
@@ -152,9 +125,9 @@ fn execute_incremental_backup(
     }
 }
 
-fn execute_full_backup(config: BackupConfig, name: String, s3fs: Arc<S3Fs>) {
+fn execute_full_backup(config: BackupConfig, name: String) {
     let pd_client = create_pd_client(&config.security, &config.pd);
-    if let Err(e) = backup_cluster(config, false, name, &pd_client, s3fs, None) {
+    if let Err(e) = backup_cluster(config, false, name, &pd_client, None) {
         error!("Full backup fail, {:?}", e)
     }
 }
@@ -164,7 +137,6 @@ fn backup_cluster(
     incremental: bool,
     name: String,
     pd_client: &dyn PdClient,
-    s3fs: Arc<S3Fs>,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<ClusterBackupMeta> {
     let backup_ts = block_on(pd_client.get_tso())?.into_inner();
@@ -173,7 +145,6 @@ fn backup_cluster(
         incremental,
         name,
         pd_client,
-        s3fs,
         backup_ts,
         last_backup_meta,
     )
@@ -184,7 +155,6 @@ pub fn backup_cluster_with_ts(
     incremental: bool,
     name: String,
     pd_client: &dyn PdClient,
-    s3fs: Arc<S3Fs>,
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<ClusterBackupMeta> {
@@ -196,6 +166,16 @@ pub fn backup_cluster_with_ts(
         .enable_all()
         .build()
         .unwrap();
+
+    let dfs_conf = config.dfs.clone();
+    let s3fs = S3Fs::new(
+        dfs_conf.prefix,
+        dfs_conf.s3_endpoint,
+        dfs_conf.s3_key_id,
+        dfs_conf.s3_secret_key,
+        dfs_conf.s3_region,
+        dfs_conf.s3_bucket,
+    );
     let mut cluster_backup_meta = if let Some(meta) = last_backup_meta {
         meta
     } else if !incremental {
