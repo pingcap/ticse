@@ -155,7 +155,7 @@ pub fn restore_keyspace(
     // trigger initial flush & flush mem-table to S3
     // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
     let flush_cnt = cluster.flush_shards()?;
-    step!("Keyspace {} flush {} shards", flush_cnt, keyspace_id);
+    step!("Keyspace {keyspace_id} flush {flush_cnt} shards");
 
     let truncate_ts_cnt = cluster.truncate_backup_ts()?;
     step!(
