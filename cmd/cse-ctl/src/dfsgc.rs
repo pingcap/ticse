@@ -61,6 +61,12 @@ pub struct DfsGcArgs {
     #[clap(long)]
     pub interval: Option<u64>,
 
+    /// Start time safe interval, in duration string (see `ReadableDuration`).
+    /// GC `start_time` = now() - `start-time-safe-interval`.
+    /// It's recommended to be at less 1 hour.
+    #[clap(long, default_value = "1h")]
+    pub start_time_safe_interval: ReadableDuration,
+
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
@@ -75,8 +81,6 @@ pub struct DfsGcArgs {
     pub key: PathBuf,
 }
 
-const START_TIME_SAFE_INTERVAL_SECONDS: i64 = 60 * 5;
-
 pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     let config = DfsGcConfig::from_args(&arg);
 
@@ -90,6 +94,8 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
         config.dfs.s3_region,
         config.dfs.s3_bucket,
     );
+    let start_time_safe_interval =
+        chrono::Duration::from_std(Duration::from(arg.start_time_safe_interval)).unwrap();
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
     let mut gc_worker = GcWorker::new(pd_client, s3fs, progress_file_path, config.gc_lifetime);
 
@@ -97,9 +103,9 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
         let mut gc = || -> Result<()> {
             // `start_time` should be acquired before `collect_valid_files`, and skip GC on
             // SST files modified after `start_time`.
-            // Subtract by `START_TIME_SAFE_INTERVAL` to tolerate clock drift.
-            let start_time =
-                chrono::Utc::now() - chrono::Duration::seconds(START_TIME_SAFE_INTERVAL_SECONDS);
+            // Subtract by `start_time_safe_interval` to tolerate clock drift, and deal with
+            // situations such as SST files are created long before applied to kvengine.
+            let start_time = chrono::Utc::now() - start_time_safe_interval;
 
             gc_worker.collect_valid_files()?;
             gc_worker.remove_garbage_files(start_after.clone(), start_time);

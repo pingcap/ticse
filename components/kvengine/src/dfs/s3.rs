@@ -582,7 +582,7 @@ impl S3FsCore {
                     if self.hostname.contains("amazonaws") {
                         req.add_header("x-amz-storage-class", target_storage_class);
                     } else {
-                        info!(
+                        debug!(
                             "{} ignore target_storage_class {} which is not supported by {}",
                             target_file_id, target_storage_class, self.hostname
                         );
