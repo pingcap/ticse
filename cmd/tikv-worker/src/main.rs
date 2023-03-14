@@ -134,7 +134,7 @@ fn main() {
                 .long("backup-interval")
                 .takes_value(true)
                 .value_name("BACKUP INTERVAL")
-                .help("The backup interval"),
+                .help("The backup interval(s)"),
         )
         .get_matches();
 
