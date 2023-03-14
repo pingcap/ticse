@@ -67,7 +67,7 @@ fn gen_val(i: usize) -> Vec<u8> {
 }
 
 #[test]
-fn test_raft_log_gc() {
+fn test_raft_log_gc_truncate_idx() {
     test_util::init_log_for_test();
     let mut node_ids = (0..3).map(|_| alloc_node_id()).collect::<Vec<_>>();
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, cfg| {
@@ -77,7 +77,7 @@ fn test_raft_log_gc() {
         cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
         cfg.raft_store.hibernate_regions = false;
         cfg.raft_store.max_peer_down_duration = ReadableDuration::secs(2);
-        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
+        cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(18);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
