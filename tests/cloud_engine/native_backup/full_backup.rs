@@ -3,10 +3,11 @@
 use std::{
     iter::FromIterator,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use cse_ctl::{backup, restore};
-use kvengine::dfs::DFSConfig;
+use kvengine::dfs::{DFSConfig, S3Fs};
 use rand::Rng;
 use test_cloud_server::{client, oss::ObjectStorageService, ServerCluster};
 use tikv::config::TikvConfig;
@@ -44,16 +45,25 @@ fn start_cluster_and_full_backup(
     // `skip_keyspace_meta: true` as there is no ETCD in CI.
     // TODO: support testing for keyspace meta backup.
     let backup_config = backup::BackupConfig {
-        dfs: dfs_config,
+        dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
         ..Default::default()
     };
+    let s3fs = S3Fs::new(
+        dfs_config.prefix,
+        dfs_config.s3_endpoint,
+        dfs_config.s3_key_id,
+        dfs_config.s3_secret_key,
+        dfs_config.s3_region,
+        dfs_config.s3_bucket,
+    );
     let backup_ts = client.get_ts().into_inner();
     let backup_meta = backup::backup_cluster_with_ts(
         backup_config,
         false,
         backup_name,
         cluster.get_pd_client().as_ref(),
+        Arc::new(s3fs),
         backup_ts,
         None,
     )

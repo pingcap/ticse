@@ -237,7 +237,7 @@ fn main() {
                         "/analyze" => handle_remote_analysis(dfs, req).await,
                         "/load_data" => handle_load_data(load_manager, req).await,
                         "/backup" => handle_backup(br_manager, req).await,
-                        "/restore" => handle_restore_tenant(br_manager, req).await,
+                        "/restore-tenant" => handle_restore_tenant(br_manager, req).await,
                         _ => Ok(hyper::Response::builder()
                             .status(404)
                             .body(hyper::Body::from("Not Found"))

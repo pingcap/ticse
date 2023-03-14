@@ -97,7 +97,7 @@ pub fn restore_keyspace_with_cfg(
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
 ) -> Result<()> {
-    let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
+    let pd_control = PdControl::new(config.pd.clone(), config.security);
     let keyspace_id = {
         let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
         assert_eq!(keyspace_name, keyspace.name);

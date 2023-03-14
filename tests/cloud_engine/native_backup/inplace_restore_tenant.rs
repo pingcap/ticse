@@ -153,6 +153,15 @@ fn test_inplace_restore_tenant_impl(
     // Import data.
     client.put_kv(0..data_count, &i_to_key, i_to_val_140);
     let origin_ref_store = client.dump_ref_store();
+    let dfs_config2 = dfs_config.clone();
+    let s3fs = Arc::new(S3Fs::new(
+        dfs_config2.prefix,
+        dfs_config2.s3_endpoint,
+        dfs_config2.s3_key_id,
+        dfs_config2.s3_secret_key,
+        dfs_config2.s3_region,
+        dfs_config2.s3_bucket,
+    ));
 
     // Execute backup.
     let backup_name = format!("restore_tenant_test_{}", rand::thread_rng().gen::<u64>());
@@ -179,6 +188,7 @@ fn test_inplace_restore_tenant_impl(
         false,
         backup_name.clone(),
         cluster.get_pd_client().as_ref(),
+        s3fs.clone(),
         backup_ts,
         None,
     )
@@ -238,20 +248,11 @@ fn test_inplace_restore_tenant_impl(
     step!("verify ok");
 
     // Restore tenant.
-    let dfs_config = dfs_config.clone();
-    let s3fs = S3Fs::new(
-        dfs_config.prefix,
-        dfs_config.s3_endpoint,
-        dfs_config.s3_key_id,
-        dfs_config.s3_secret_key,
-        dfs_config.s3_region,
-        dfs_config.s3_bucket,
-    );
     restore_tenant::restore_keyspace(
         keyspace_id,
         &backup_name,
         None,
-        Arc::new(s3fs),
+        s3fs,
         cluster.get_pd_client(),
         runtime,
     )

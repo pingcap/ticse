@@ -13,13 +13,15 @@ use cse_ctl::{
     restore_tenant::restore_keyspace_with_cfg,
 };
 use http::{header, Method, Response, StatusCode};
-use hyper::Body;
 use kvengine::dfs::S3Fs;
 use pd_client::PdClient;
 use security::SecurityConfig;
 use tokio::runtime::Runtime;
 
-use crate::{common::get_u64_param, error::Error};
+use crate::{
+    common::{get_u64_param, make_response},
+    error::Error,
+};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -28,7 +30,7 @@ type Result<T> = std::result::Result<T, Error>;
 /// 1. backup:
 ///   GET    /backup?cluster_id=%date=%s
 /// 2. restore tenant:
-///   POST   /restore-tenant?cluster_id=%d&name=%s&keyspace=%s
+///   PUT    /restore-tenant?cluster_id=%d&name=%s&keyspace=%s
 ///   GET    /restore-tenant?cluster_id=%d&keyspace=%s
 ///   DELETE /restore-tenant?cluster_id=%d&keyspace=%s
 
@@ -102,7 +104,7 @@ pub(crate) async fn handle_restore_tenant(
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             }
         }
-        Method::POST => {
+        Method::PUT => {
             let backup_name = query_pairs.get("name");
             if backup_name.is_none() {
                 return Ok(make_response(
@@ -112,7 +114,7 @@ pub(crate) async fn handle_restore_tenant(
             }
             let backup_name = backup_name.unwrap().to_string();
             match manager.restore_tenant(keyspace, backup_name) {
-                Ok(()) => Ok(make_response(StatusCode::OK, "")),
+                Ok(()) => Ok(make_response(StatusCode::OK, "Restore task is triggered")),
                 Err(e) => Ok(make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     e.to_string(),
@@ -120,8 +122,8 @@ pub(crate) async fn handle_restore_tenant(
             }
         }
         Method::DELETE => {
-            if let Some(_) = manager.delete_restore(keyspace) {
-                Ok(make_response(StatusCode::OK, ""))
+            if manager.delete_restore(keyspace).is_some() {
+                Ok(make_response(StatusCode::OK, "Restore task is deleted"))
             } else {
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             }
@@ -130,22 +132,12 @@ pub(crate) async fn handle_restore_tenant(
     }
 }
 
-fn make_response<T>(status_code: StatusCode, message: T) -> Response<Body>
-where
-    T: Into<Body>,
-{
-    Response::builder()
-        .status(status_code)
-        .body(message.into())
-        .unwrap()
-}
-
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq, PartialOrd)]
 enum RestoreState {
     #[default]
     Init,
     Running,
-    Finish,
+    Succeed,
     Error,
 }
 
@@ -212,7 +204,7 @@ impl BrContext {
             self.pd_client.clone(),
             &self.runtime,
         ) {
-            Ok(()) => self.change_restore_state(&keyspace_name, RestoreState::Finish),
+            Ok(()) => self.change_restore_state(&keyspace_name, RestoreState::Succeed),
             Err(_) => self.change_restore_state(&keyspace_name, RestoreState::Error),
         };
     }
