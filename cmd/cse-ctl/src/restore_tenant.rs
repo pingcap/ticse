@@ -128,7 +128,7 @@ pub fn restore_keyspace(
         None => TempDir::new(WORKING_PATH_PREFIX),
     }
     .unwrap();
-    let working_path = working_dir.into_path();
+    let working_path = working_dir.path().to_path_buf();
 
     let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
     step!(
