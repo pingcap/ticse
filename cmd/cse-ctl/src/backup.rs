@@ -100,7 +100,7 @@ pub fn execute_backup(args: BackupArgs) {
     }
 }
 
-pub fn execute_incremental_backup(
+fn execute_incremental_backup(
     config: BackupConfig,
     name: String,
     s3fs: Arc<S3Fs>,

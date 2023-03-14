@@ -8,9 +8,7 @@ use std::{
 };
 
 use cse_ctl::{
-    backup::{execute_incremental_backup, get_all_backup_files, BackupConfig},
-    restore::RestoreConfig,
-    restore_tenant::restore_keyspace_with_cfg,
+    backup::get_all_backup_files, restore::RestoreConfig, restore_tenant::restore_keyspace_with_cfg,
 };
 use http::{header, Method, Response, StatusCode};
 use kvengine::dfs::S3Fs;
@@ -25,14 +23,14 @@ use crate::{
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// Backup and tenant restore API:
+/// Backup and restore keyspace API:
 ///
 /// 1. backup:
-///   GET    /backup?cluster_id=%date=%s
-/// 2. restore tenant:
-///   PUT    /restore-tenant?cluster_id=%d&name=%s&keyspace=%s
-///   GET    /restore-tenant?cluster_id=%d&keyspace=%s
-///   DELETE /restore-tenant?cluster_id=%d&keyspace=%s
+///   GET    /backups?cluster_id=%date=%s
+/// 2. restore keyspace:
+///   PUT    /restore_keyspace?cluster_id=%d&name=%s&keyspace=%s
+///   GET    /restore_keyspace?cluster_id=%d&keyspace=%s
+///   DELETE /restore_keyspace?cluster_id=%d&keyspace=%s
 
 pub(crate) async fn handle_backup(
     manager: Arc<NativeBrManger>,
@@ -71,7 +69,7 @@ pub(crate) async fn handle_backup(
     }
 }
 
-pub(crate) async fn handle_restore_tenant(
+pub(crate) async fn handle_restore_keyspace(
     manager: Arc<NativeBrManger>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
@@ -113,7 +111,7 @@ pub(crate) async fn handle_restore_tenant(
                 ));
             }
             let backup_name = backup_name.unwrap().to_string();
-            match manager.restore_tenant(keyspace, backup_name) {
+            match manager.restore_keyspace(keyspace, backup_name) {
                 Ok(()) => Ok(make_response(StatusCode::OK, "Restore task is triggered")),
                 Err(e) => Ok(make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -188,7 +186,7 @@ impl BrContext {
         true
     }
 
-    fn restore_tenant(&self, keyspace_name: String, backup_name: String) {
+    fn restore_keyspace(&self, keyspace_name: String, backup_name: String) {
         self.change_restore_state(&keyspace_name, RestoreState::Running);
         let config = RestoreConfig {
             pd: self.pd.clone(),
@@ -207,16 +205,6 @@ impl BrContext {
             Ok(()) => self.change_restore_state(&keyspace_name, RestoreState::Succeed),
             Err(_) => self.change_restore_state(&keyspace_name, RestoreState::Error),
         };
-    }
-
-    fn incremental_backup(&self, interval: Duration) {
-        let backup_config = BackupConfig {
-            pd: self.pd.clone(),
-            security: self.security.clone(),
-            skip_keyspace_meta: false,
-            ..Default::default()
-        };
-        execute_incremental_backup(backup_config, "".to_string(), self.s3fs.clone(), interval);
     }
 }
 
@@ -246,11 +234,6 @@ impl NativeBrManger {
         }
     }
 
-    pub(crate) fn start_incremental_backup(&self, interval: Duration) {
-        let context = self.context.clone();
-        thread::spawn(move || context.incremental_backup(interval));
-    }
-
     async fn list_backups(&self, date: String) -> Result<Vec<String>> {
         Ok(get_all_backup_files(&self.context.s3fs, date).await?)
     }
@@ -259,7 +242,7 @@ impl NativeBrManger {
         Ok(self.context.pd_client.get_cluster_id()?)
     }
 
-    fn restore_tenant(&self, keyspace_name: String, backup_name: String) -> Result<()> {
+    fn restore_keyspace(&self, keyspace_name: String, backup_name: String) -> Result<()> {
         if !self
             .context
             .change_restore_state(&keyspace_name, RestoreState::Init)
@@ -269,7 +252,7 @@ impl NativeBrManger {
             ));
         }
         let context = self.context.clone();
-        thread::spawn(move || context.restore_tenant(keyspace_name, backup_name));
+        thread::spawn(move || context.restore_keyspace(keyspace_name, backup_name));
         Ok(())
     }
 

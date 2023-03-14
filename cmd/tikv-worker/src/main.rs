@@ -34,7 +34,7 @@ use tikv_util::{config::ReadableDuration, time::Instant};
 
 use crate::{
     load_data::{handle_load_data, LoadDataManager, MAX_IN_MEM_SIZE},
-    native_br::{handle_backup, handle_restore_tenant, NativeBrManger},
+    native_br::{handle_backup, handle_restore_keyspace, NativeBrManger},
 };
 
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
@@ -122,20 +122,6 @@ fn main() {
                 .value_name("DIR")
                 .help("data dir for load_data"),
         )
-        .arg(
-            Arg::with_name("backup")
-                .long("backup")
-                .takes_value(true)
-                .value_name("Bool")
-                .help("Start background backup loop"),
-        )
-        .arg(
-            Arg::with_name("backup-interval")
-                .long("backup-interval")
-                .takes_value(true)
-                .value_name("BACKUP INTERVAL")
-                .help("The backup interval(s)"),
-        )
         .get_matches();
 
     let mut config: Config = match matches.value_of_os("config") {
@@ -205,7 +191,7 @@ fn main() {
     );
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
-        config.data_dir.into(),
+        config.data_dir.clone().into(),
         dfs.clone(),
         thread_pool.clone(),
         MAX_IN_MEM_SIZE,
@@ -216,9 +202,8 @@ fn main() {
         config.security.clone(),
         pd.clone(),
         dfs.clone(),
-        None,
+        Some(config.data_dir),
     ));
-    let br_manager_cl = br_manager.clone();
     let server_builder = hyper::Server::builder(incoming);
     let dfs_clone = dfs.clone();
     let server = server_builder.serve(make_service_fn(move |_| {
@@ -243,8 +228,8 @@ fn main() {
                         }
                         "/analyze" => handle_remote_analysis(dfs, req).await,
                         "/load_data" => handle_load_data(load_manager, req).await,
-                        "/backup" => handle_backup(br_manager, req).await,
-                        "/restore-tenant" => handle_restore_tenant(br_manager, req).await,
+                        "/backups" => handle_backup(br_manager, req).await,
+                        "/restore_keyspace" => handle_restore_keyspace(br_manager, req).await,
                         _ => Ok(hyper::Response::builder()
                             .status(404)
                             .body(hyper::Body::from("Not Found"))
@@ -268,9 +253,6 @@ fn main() {
                 std::thread::sleep(duration);
             }
         });
-    }
-    if config.backup {
-        br_manager_cl.start_incremental_backup(config.backup_interval.0);
     }
 
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -418,8 +400,6 @@ pub struct Config {
     pub log_file: String,
     pub data_dir: String,
     pub register: bool,
-    pub backup: bool,
-    pub backup_interval: ReadableDuration,
 }
 
 impl Default for Config {
@@ -435,8 +415,6 @@ impl Default for Config {
             log_file: String::default(),
             data_dir: String::default(),
             register: false,
-            backup: false,
-            backup_interval: ReadableDuration::minutes(5),
         }
     }
 }
@@ -485,12 +463,6 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
 
     if let Some(register) = matches.value_of("register") {
         config.register = register == "true"
-    }
-    if let Some(backup_str) = matches.value_of("backup") {
-        config.backup = backup_str == "true";
-    }
-    if let Some(interval) = matches.value_of("backup-interval") {
-        config.backup_interval = ReadableDuration::secs(interval.parse().unwrap());
     }
 
     if let Some(dir) = matches.value_of("data-dir") {
