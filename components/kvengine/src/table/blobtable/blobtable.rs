@@ -1,5 +1,4 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
-
 use std::{cmp, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -13,7 +12,8 @@ use crate::table::{
 
 #[derive(Clone)]
 pub struct BlobTable {
-    file: Arc<dyn File>,
+    file: Option<Arc<dyn File>>,
+    preloaded_data: Option<Bytes>,
     footer: BlobFooter,
     smallest_key: Bytes,
     biggest_key: Bytes,
@@ -46,7 +46,38 @@ impl BlobTable {
             }
         }
         Ok(Self {
-            file,
+            file: Some(file),
+            preloaded_data: None,
+            footer,
+            smallest_key,
+            biggest_key,
+        })
+    }
+
+    pub fn from_bytes(bytes: Bytes) -> Result<Self> {
+        let mut footer = BlobFooter::default();
+        let size = bytes.len();
+        if size < BLOB_TABLE_FOOTER_SIZE {
+            return Err(Error::InvalidFileSize);
+        }
+        let footer_data = &bytes[size - BLOB_TABLE_FOOTER_SIZE..size];
+        footer.unmarshal(footer_data);
+        let mut props_data = &bytes[footer.properties_offset as usize
+            ..footer.properties_offset as usize + footer.properties_len(size)];
+        let mut smallest_key = Bytes::new();
+        let mut biggest_key = Bytes::new();
+        while !props_data.is_empty() {
+            let (key, val, remain) = parse_prop_data(props_data);
+            props_data = remain;
+            if key == PROP_KEY_SMALLEST.as_bytes() {
+                smallest_key = Bytes::copy_from_slice(val);
+            } else if key == PROP_KEY_BIGGEST.as_bytes() {
+                biggest_key = Bytes::copy_from_slice(val);
+            }
+        }
+        Ok(Self {
+            file: None,
+            preloaded_data: Some(bytes),
             footer,
             smallest_key,
             biggest_key,
@@ -56,12 +87,32 @@ impl BlobTable {
     pub fn get(&self, offset: u32, size: u32) -> Result<Vec<u8>> {
         let data = self
             .file
+            .as_ref()
+            .unwrap_or_else(|| panic!("file is not set"))
             .read(offset as u64, size as usize + BLOB_ENTRY_META_SIZE)?;
         let mut decompressed = Vec::with_capacity(size as usize);
         if self.decompress(&data, size, &mut decompressed)? {
             Ok(decompressed)
         } else {
             Ok(data[BLOB_ENTRY_VALUE_OFFSET..].to_vec())
+        }
+    }
+
+    // If data is compressed, the buf will be used to store decompressed data, and
+    // the returned slice is a reference to the decompressed data. Otherwise,
+    // the returned slice is a reference to the original data.
+    pub fn get_from_preloaded<'a>(
+        &'a self,
+        offset: u32,
+        size: u32,
+        buf: &'a mut Vec<u8>,
+    ) -> Result<&[u8]> {
+        let data = &self.preloaded_data.as_ref().unwrap()
+            [offset as usize..offset as usize + BLOB_ENTRY_VALUE_OFFSET + size as usize];
+        if self.decompress(data, size, buf)? {
+            Ok(buf.as_slice())
+        } else {
+            Ok(&data[BLOB_ENTRY_VALUE_OFFSET..])
         }
     }
 
@@ -83,7 +134,7 @@ impl BlobTable {
         return match self.footer.compression_type {
             NO_COMPRESSION => Ok(false), // in place decoding
             LZ4_COMPRESSION => unsafe {
-                let decompressed = lz4::block::decompress(data, None)?;
+                let decompressed = lz4::block::decompress(compressed_data, None)?;
                 if decompressed_buf.capacity() < decompressed.len() {
                     decompressed_buf.reserve(decompressed.len() - decompressed_buf.capacity());
                 }
@@ -114,7 +165,10 @@ impl BlobTable {
     }
 
     pub fn id(&self) -> u64 {
-        self.file.id()
+        self.file
+            .as_ref()
+            .unwrap_or_else(|| panic!("file is not set"))
+            .id()
     }
 
     pub fn version(&self) -> u64 {
@@ -130,7 +184,10 @@ impl BlobTable {
     }
 
     pub fn size(&self) -> u64 {
-        self.file.size()
+        self.file
+            .as_ref()
+            .unwrap_or_else(|| panic!("file is not set"))
+            .size()
     }
     pub fn smallest_biggest_key(&self) -> (&[u8], &[u8]) {
         (self.smallest_key.chunk(), self.biggest_key.chunk())
@@ -199,16 +256,20 @@ impl BlobPrefetcher {
             || !(offset >= self.offset
                 && offset + data_size as u32 <= self.offset + self.raw_buffer.len() as u32)
         {
+            let file = blob_table.file.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "blob table file not set, blob table id: {}",
+                    blob_table.id()
+                )
+            });
             let len = cmp::min(
                 cmp::max(self.prefetch_size, data_size),
-                blob_table.file.size() as usize - offset as usize,
+                file.size() as usize - offset as usize,
             );
             if len != self.raw_buffer.len() {
                 self.raw_buffer.resize(len, 0);
             }
-            blob_table
-                .file
-                .read_at(&mut self.raw_buffer, offset as u64)?;
+            file.read_at(&mut self.raw_buffer, offset as u64)?;
             self.offset = offset;
         }
         let data = &self.raw_buffer[(offset - self.offset) as usize..];
@@ -251,7 +312,7 @@ mod tests {
         let meta: u8 = 0;
 
         for i in 0..128 {
-            let key = format!("key_{}", i);
+            let key = format!("key_{:03}", i);
             let blob = get_blob_text(64, &mut rng);
             let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
             let value = Value::decode(encoded.as_slice());
@@ -277,8 +338,8 @@ mod tests {
             assert_eq!(td.blob.as_bytes(), blob);
         }
 
-        assert_eq!(table.smallest_key, format!("key_{}", 0));
-        assert_eq!(table.biggest_key, format!("key_{}", 127));
+        assert_eq!(table.smallest_key, format!("key_{:03}", 0));
+        assert_eq!(table.biggest_key, format!("key_{:03}", 127));
     }
 
     #[test]
@@ -286,8 +347,8 @@ mod tests {
         let mut builder = super::BlobTableBuilder::new(0, 0, sstable::builder::NO_COMPRESSION, 0);
         let mut offsets = Vec::new();
         for i in 0..100 {
-            let key_str = format!("key_{}", i);
-            let val_str = format!("val_{}", i);
+            let key_str = format!("key_{:03}", i);
+            let val_str = format!("val_{:03}", i);
             let val_buf = Value::encode_buf(b'A', &[0], 0, val_str.as_bytes());
             let (offset, _) = builder.add(key_str.as_bytes(), &Value::decode(val_buf.as_slice()));
             offsets.push(offset);
@@ -297,7 +358,7 @@ mod tests {
         let mut prefetcher = super::BlobPrefetcher::new(1000);
         prefetcher.reset_blob_table(table);
         for i in 0..100 {
-            let expected_val = format!("val_{}", i);
+            let expected_val = format!("val_{:03}", i);
             let val = prefetcher
                 .get(1, offsets[i], expected_val.len() as u32)
                 .unwrap();

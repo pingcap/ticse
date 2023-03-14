@@ -340,6 +340,23 @@ impl EngineCore {
 
     fn apply_major_compaction(&self, shard: &Shard, cs: &ChangeSet) {
         let comp = cs.get_major_compaction();
+        let mut del_file_is_subrange = HashMap::new();
+        if comp.conflicted {
+            for sst_create in comp.get_sstable_change().get_table_creates() {
+                let is_subrange =
+                    shard.cover_full_table(sst_create.get_smallest(), sst_create.get_biggest());
+                del_file_is_subrange.insert(sst_create.get_id(), is_subrange);
+            }
+            for blob_tbl_create in comp.get_new_blob_tables() {
+                let is_subrange = shard.cover_full_table(
+                    blob_tbl_create.get_smallest(),
+                    blob_tbl_create.get_biggest(),
+                );
+                del_file_is_subrange.insert(blob_tbl_create.get_id(), is_subrange);
+            }
+            self.remove_dfs_files(shard, del_file_is_subrange);
+            return;
+        }
         let mut to_be_deleted = HashSet::new();
         let data = shard.get_data();
 
@@ -349,7 +366,6 @@ impl EngineCore {
         for del in comp.get_old_blob_tables() {
             to_be_deleted.insert(*del);
         }
-        let mut del_file_is_subrange = HashMap::new();
         let mut new_blob_tbl_map = data.blob_tbl_map.clone();
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();

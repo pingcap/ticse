@@ -53,6 +53,7 @@ message MajorCompaction {
   TableChange sstableChange = 1;
   repeated BlobCreate newBlobTables = 2;
   repeated uint64 oldBlobTables = 3;
+  bool conflicted = 4;
 }
 
 message Flush {

@@ -20,10 +20,7 @@ use tikv_util::mpsc;
 use crate::{
     dfs,
     table::{
-        blobtable::{
-            blobtable::{BlobPrefetcher, BlobTable},
-            builder::BlobTableBuilder,
-        },
+        blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
         search,
         sstable::{self, InMemFile, L0Builder, SsTable, NO_COMPRESSION},
         ExternalLink,
@@ -802,7 +799,7 @@ impl Engine {
             if upper_level.tables.first().unwrap().smallest() < shard.start {
                 Arc::new(vec![upper_level.tables.first().unwrap().clone()])
             } else {
-                Arc::new(vec![lower_level.tables.last().unwrap().clone()])
+                Arc::new(vec![upper_level.tables.last().unwrap().clone()])
             }
         } else {
             upper_level.tables.clone()
@@ -1284,7 +1281,7 @@ impl CompactL0Helper {
                 self.skip_key.clear();
                 self.skip_key.extend_from_slice(key);
                 if !val.is_deleted() {
-                    match filter(self.safe_ts, self.cf, val.clone()) {
+                    match filter(self.safe_ts, self.cf, val) {
                         Decision::Keep => {}
                         Decision::Drop => {
                             iter.next_all_version();
@@ -1403,7 +1400,7 @@ pub(crate) fn compact_tables(
                         continue;
                     }
                 } else {
-                    match filter(req.safe_ts, req.cf as usize, val.clone()) {
+                    match filter(req.safe_ts, req.cf as usize, val) {
                         Decision::Keep => {}
                         Decision::Drop => {
                             iter.next_all_version();
@@ -2029,6 +2026,7 @@ fn major_compact_for_cf(
     id_idx: usize,
     ret: &mut pb::MajorCompaction,
 ) -> Result<usize> {
+    info!("major compaction for cf {} with req {:?}", cf, req);
     iter.seek(&req.start);
     let mut last_key = BytesMut::new();
     let mut skip_key = BytesMut::new();
@@ -2044,6 +2042,9 @@ fn major_compact_for_cf(
     let mut cur_blob_table_id = req.file_ids[id_idx + 1];
     let mut next_availabl_id_idx = id_idx + 2;
 
+    // Owns the decompressed blob value while reading from the orginal blob
+    // table, to reduce the memory re-allocation.
+    let mut decompressed_blob_buf = vec![];
     let mut builder = sstable::Builder::new(
         cur_sst_id,
         req.block_size,
@@ -2052,9 +2053,9 @@ fn major_compact_for_cf(
     );
     let mut blob_builder =
         BlobTableBuilder::new(cur_blob_table_id, 0, NO_COMPRESSION, compression_lvl);
-    let mut blob_prefetcher = BlobPrefetcher::new(major_compaction.blob_prefetch_size);
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut cnt = 0;
+    let mut set = HashSet::new();
     while iter.valid() && iter.key() < req.end.as_slice() {
         let mut val = iter.value();
         let key = iter.key();
@@ -2068,6 +2069,11 @@ fn major_compact_for_cf(
             }
         }
         if key != last_key {
+            info!("major compaction for cf {} key {:?}", cf, key);
+            if set.contains(key) {
+                panic!("key {:?} is duplicated", key);
+            }
+            set.insert(key.to_vec());
             if !last_key.is_empty() {
                 // This is a new key but not the first key.
                 if builder.estimated_size() > req.max_table_size {
@@ -2130,25 +2136,24 @@ fn major_compact_for_cf(
             if val.is_deleted() {
                 iter.next_all_version();
                 continue;
-            } else {
-                match filter(req.safe_ts, cf, val.clone()) {
-                    Decision::Keep => {}
-                    Decision::Drop | Decision::MarkTombStone => {
-                        iter.next_all_version();
-                        continue;
-                    }
+            }
+            match filter(req.safe_ts, cf, val) {
+                Decision::Keep => {}
+                Decision::Drop | Decision::MarkTombStone => {
+                    iter.next_all_version();
+                    continue;
                 }
             }
         }
 
         if val.is_external_link() {
             let link = val.get_external_link();
-            if link.fid != blob_prefetcher.blob_table_id() {
-                blob_prefetcher.reset_blob_table(blob_tables.get(&link.fid).unwrap().clone());
-            }
+            let blob_table = blob_tables
+                .get(&link.fid)
+                .unwrap_or_else(|| panic!("[{}] blob table {} not found", req.shard_id, link.fid));
             val.replace_ref_with_blob(
-                blob_prefetcher
-                    .get(link.fid, link.offset, link.len)
+                blob_table
+                    .get_from_preloaded(link.offset, link.len, &mut decompressed_blob_buf)
                     .unwrap(),
             );
         }
@@ -2161,12 +2166,13 @@ fn major_compact_for_cf(
             if !val.is_external_link() {
                 val.set_external_link();
             }
-            info!(
-                "blob";
-                "key" => ?key,
-                "sst id" => cur_sst_id,
-                "link" => ?external_link,
-            );
+            // info!(
+            //     "blob";
+            //     "key" => ?key,
+            //     "sst id" => cur_sst_id,
+            //     "link" => ?external_link,
+            //     "val" => ?val.get_value(),
+            // );
             builder.add(key, &val, Some(external_link));
         } else {
             assert!(!val.is_external_link());
@@ -2220,10 +2226,32 @@ fn load_blob_tables(
     blob_table_ids: &[u64],
     opts: dfs::Options,
 ) -> Result<HashMap<u64, BlobTable>> {
-    let blob_table_files = load_table_files(blob_table_ids, fs.clone(), opts)?;
     let mut blob_tables = HashMap::new();
-    for file in blob_table_files {
-        blob_tables.insert(file.id, BlobTable::new(Arc::new(file))?);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u64, Bytes)>>(blob_table_ids.len());
+    for id in blob_table_ids {
+        let aid = *id;
+        let atx = tx.clone();
+        let afs = fs.clone();
+        fs.get_runtime().spawn(async move {
+            let res = afs
+                .read_file(aid, opts)
+                .await
+                .map(|data| (aid, data))
+                .map_err(|e| Error::DfsError(e));
+            atx.send(res).unwrap();
+        });
+    }
+    let mut errors = vec![];
+    for _ in blob_table_ids {
+        match rx.recv().unwrap() {
+            Err(err) => errors.push(err),
+            Ok((id, data)) => {
+                blob_tables.insert(id, BlobTable::from_bytes(data)?);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap());
     }
     Ok(blob_tables)
 }
@@ -2239,6 +2267,7 @@ fn major_compact(
         "shard id" => req.shard_id,
         "shard ver" => req.shard_ver,
         "l0 tables" => ?major_compaction.l0_tables,
+        "ln tables" => ?major_compaction.ln_tables,
         "blob tables" => ?major_compaction.blob_tables,
         "min blob size" => major_compaction.min_blob_size,
     );
@@ -2267,8 +2296,21 @@ fn major_compact(
             }
         }
         if let Some(sstables) = major_compaction.ln_tables.get(&cf) {
-            sstables.iter().for_each(|(level, tables)| {
-                tables.iter().for_each(|t| {
+            info!(
+                "major compaction, ln iter";
+                "shard id" => req.shard_id,
+                "shard ver" => req.shard_ver,
+                "cf" => cf
+            );
+            for (level, table_ids) in sstables.iter() {
+                info!(
+                    "major compaction, ln iter";
+                    "shard id" => req.shard_id,
+                    "shard ver" => req.shard_ver,
+                    "cf" => cf,
+                    "level" => *level, "table ids" => ?table_ids
+                );
+                table_ids.iter().for_each(|t| {
                     let mut tbl_delete = pb::TableDelete::new();
                     tbl_delete.set_cf(cf as i32);
                     tbl_delete.set_level(*level as u32);
@@ -2277,11 +2319,21 @@ fn major_compact(
                         .mut_table_deletes()
                         .push(tbl_delete);
                 });
-            });
-            for (_, table_ids) in sstables {
                 let files = load_table_files(table_ids, fs.clone(), opts.clone())?;
                 let mut tables = in_mem_files_to_tables(files);
                 tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
+                for tbl in &tables {
+                    info!(
+                        "major compaction, ln iter";
+                        "shard id" => req.shard_id,
+                        "shard ver" => req.shard_ver,
+                        "cf" => cf,
+                        "level" => *level,
+                        "table id" => tbl.id(),
+                        "smallest" => ?tbl.smallest(),
+                        "largest" => ?tbl.biggest(),
+                    );
+                }
                 let level_concat_iter =
                     Box::new(ConcatIterator::new_with_tables(tables, false, false));
                 iters.push(level_concat_iter);

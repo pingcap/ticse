@@ -109,6 +109,11 @@ impl EngineCore {
         cs: &mut ChangeSet,
         use_direct_io: bool,
     ) -> Result<()> {
+        info!(
+            "load tables by ids";
+            "shard_id" => shard_id,
+            "ids" => ?cs,
+        );
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
         let runtime = self.fs.get_runtime();
         let opts = dfs::Options::new(shard_id, shard_ver);

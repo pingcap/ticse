@@ -124,9 +124,12 @@ impl ShardMeta {
 
     fn delete_file(&mut self, id: u64, level: u32) {
         if self.has_file_at_level(id, level) {
+            if is_blob_file(level) {
+                info!("[{}] delete blob file", self.tag(); "id" => id, "level" => level);
+            }
             self.files.remove(&id);
         } else {
-            warn!(
+            panic!(
                 "{} ShardMeta.delete_file: already deleted or level not match, request {}(L{}), current {:?}",
                 self.tag(),
                 id,
@@ -263,6 +266,25 @@ impl ShardMeta {
         false
     }
 
+    pub fn is_duplicated_major_compaction(&self, comp: &mut pb::MajorCompaction) -> bool {
+        let ssts_already_deleted = comp
+            .get_sstable_change()
+            .get_table_deletes()
+            .iter()
+            .any(|sst_delete| !self.has_file_at_level(sst_delete.get_id(), sst_delete.get_level()));
+        let blobs_already_deleted = comp
+            .get_old_blob_tables()
+            .iter()
+            .any(|blob_tbl_delete| !self.has_file_at_level(*blob_tbl_delete, BLOB_LEVEL));
+        if ssts_already_deleted || blobs_already_deleted {
+            info!("{} skip duplicated major compaction {:?}", self.tag(), comp);
+            // set compaction to be conflicted, so that newly created files will be GCed.
+            comp.conflicted = true;
+            return true;
+        }
+        false
+    }
+
     pub fn is_duplicated_change_set(&self, cs: &mut pb::ChangeSet) -> bool {
         if cs.sequence > 0 && self.seq >= cs.sequence {
             info!("{} skip duplicated change {:?}", self.tag(), cs);
@@ -289,6 +311,12 @@ impl ShardMeta {
         if cs.has_compaction() {
             let comp = cs.mut_compaction();
             if self.is_duplicated_compaction(comp) {
+                return true;
+            }
+        }
+        if cs.has_major_compaction() {
+            let comp = cs.mut_major_compaction();
+            if self.is_duplicated_major_compaction(comp) {
                 return true;
             }
         }

@@ -289,6 +289,11 @@ impl SnapAccessCore {
         if let Some(blob_table_map) = &self.data.blob_tbl_map {
             let external_link = v.get_external_link();
             let blob_table = blob_table_map.get(&external_link.fid).unwrap_or_else(|| {
+                // let blobs = blob_table_map
+                //     .iter()
+                //     .map(|(fid, _)| *fid)
+                //     .collect::<Vec<_>>();
+                // info!("[{}] fetch blob file failed, fids: {:?} ", self.tag, blobs);
                 panic!(
                     "[{}] Trying to fetch a blob but the file id map is missing: {}",
                     self.tag, external_link.fid
@@ -303,7 +308,11 @@ impl SnapAccessCore {
             val_mem_holder[(table::VALUE_OFF + v.user_meta_len())..].copy_from_slice(&blob);
             table::Value::decode(val_mem_holder.as_slice())
         } else {
-            panic!("Trying to fetch a blob but the file id map is missing");
+            panic!(
+                "[{}] Trying to fetch a blob but the file id map is missing: {}",
+                self.tag,
+                v.get_external_link().fid
+            )
         }
     }
 
@@ -339,9 +348,11 @@ impl SnapAccessCore {
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
                     if v.is_external_link() {
-                        info!("fetching blob from l0"; "key" => ?key, "cf" => cf, "l0" =>l0.id(), "blob fid" => v.get_external_link().fid);
+                        // info!("fetching blob from l0"; "key" => ?key, "cf" => cf, "l0" =>l0.id(),
+                        // "blob fid" => v.get_external_link().fid);
                         let new_v = self.fetch_blob(&v, val_mem_holder);
-                        info!("fetching blob from ln done"; "val_len" => new_v.value_len(), "val" => ?new_v.get_value());
+                        // info!("fetching blob from ln done"; "val_len" => new_v.value_len(), "val"
+                        // => ?new_v.get_value());
                         return new_v;
                     }
                     return v;
@@ -354,9 +365,11 @@ impl SnapAccessCore {
             path.ln += 1;
             if v.is_valid() {
                 if v.is_external_link() {
-                    info!("fetching blob from ln"; "key" => ?key, "cf" => cf, "l0" =>lh.get_table(key).unwrap().id(), "blob fid" => v.get_external_link().fid);
+                    // info!("fetching blob from ln"; "key" => ?key, "cf" => cf, "l0"
+                    // =>lh.get_table(key).unwrap().id(), "blob fid" => v.get_external_link().fid);
                     let new_v = self.fetch_blob(&v, val_mem_holder);
-                    info!("fetching blob from ln done"; "val_len" => new_v.value_len(), "val" => ?new_v.get_value());
+                    // info!("fetching blob from ln done"; "val_len" => new_v.value_len(), "val" =>
+                    // ?new_v.get_value());
                     return new_v;
                 }
                 return v;

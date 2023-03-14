@@ -92,7 +92,7 @@ pub struct BlobTableBuilder {
     compression_lvl: i32,
     total_blob_size: u64,
     smallest_key: Vec<u8>,
-    last_key: Vec<u8>,
+    biggest_key: Vec<u8>,
 }
 
 impl BlobTableBuilder {
@@ -105,7 +105,7 @@ impl BlobTableBuilder {
             compression_lvl,
             total_blob_size: 0,
             smallest_key: vec![],
-            last_key: vec![],
+            biggest_key: vec![],
         }
     }
 
@@ -114,7 +114,7 @@ impl BlobTableBuilder {
         self.buf.clear();
         self.total_blob_size = 0;
         self.smallest_key.clear();
-        self.last_key.clear();
+        self.biggest_key.clear();
         self.smallest_key.clear();
     }
 
@@ -136,9 +136,8 @@ impl BlobTableBuilder {
         if self.smallest_key.is_empty() {
             self.smallest_key = key.to_vec();
         }
-        if !key.eq(&self.last_key) {
-            // TODO: move old versions to a different section.
-            self.last_key = key.to_vec();
+        if self.biggest_key.as_slice() < key {
+            self.biggest_key = key.to_vec();
         }
         self.total_blob_size += value.value_len() as u64;
 
@@ -223,7 +222,7 @@ impl BlobTableBuilder {
 
         let properties_offset = buf.len();
         BlobTableBuilder::add_property(&mut buf, PROP_KEY_SMALLEST.as_bytes(), &self.smallest_key);
-        BlobTableBuilder::add_property(&mut buf, PROP_KEY_BIGGEST.as_bytes(), &self.last_key);
+        BlobTableBuilder::add_property(&mut buf, PROP_KEY_BIGGEST.as_bytes(), &self.biggest_key);
 
         let mut footer = BlobFooter::default();
         footer.properties_offset = properties_offset as u32;
@@ -245,7 +244,7 @@ impl BlobTableBuilder {
     }
 
     pub fn smallest_biggest_key(&self) -> (&[u8], &[u8]) {
-        (&self.smallest_key, &self.last_key)
+        (&self.smallest_key, &self.biggest_key)
     }
 
     pub fn total_blob_size(&self) -> u64 {

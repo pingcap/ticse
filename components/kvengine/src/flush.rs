@@ -188,10 +188,9 @@ impl Engine {
             }
         }
         for blob_create in flush.parent_snap.get_blob_creates() {
-            // if task.overlap_table(blob_create.get_smallest(), blob_create.get_biggest())
-            // {
-            initial_flush.mut_blob_creates().push(blob_create.clone());
-            //}
+            if task.overlap_table(blob_create.get_smallest(), blob_create.get_biggest()) {
+                initial_flush.mut_blob_creates().push(blob_create.clone());
+            }
         }
         let mut builders = vec![];
         for m in &flush.mem_tbls {
@@ -260,6 +259,14 @@ impl Engine {
                         let (offset, len) = blob_builder.add(it.key(), &v);
                         external_link.len = len;
                         external_link.offset = offset;
+                        // info!(
+                        //     "blob table {} add key {:?} offset {} len {}, value {:?}",
+                        //     external_link.fid,
+                        //     it.key(),
+                        //     offset,
+                        //     len,
+                        //     v.get_value(),
+                        // );
                         l0_builder.add(cf, it.key(), &v, Some(external_link));
                     } else {
                         l0_builder.add(cf, it.key(), &v, None);
