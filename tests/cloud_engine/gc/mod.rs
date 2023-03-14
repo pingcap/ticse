@@ -70,7 +70,7 @@ fn gen_val(i: usize) -> Vec<u8> {
 }
 
 #[test]
-fn test_raft_log_gc_truncate_idx() {
+fn test_raft_log_gc() {
     test_util::init_log_for_test();
     let mut node_ids = (0..3).map(|_| alloc_node_id()).collect::<Vec<_>>();
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, cfg| {
