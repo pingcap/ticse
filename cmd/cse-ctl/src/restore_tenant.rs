@@ -196,12 +196,17 @@ pub fn restore_keyspace(
     step!("Keyspace {keyspace_id} restore {snapshots_count} regions");
 
     let files = cluster.get_all_shard_files();
-    if let Err(e) = retain_sst_files(files, &s3fs) {
-        return Err(box_err!(
-            "Keyspace {} Fail to retain restored sst files in s3. {:?}",
-            keyspace_id,
-            e
-        ));
+    match retain_sst_files(files, &s3fs) {
+        Err(e) => {
+            return Err(box_err!(
+                "Keyspace {} fail to retain restored sst files in s3, {:?}",
+                keyspace_id,
+                e
+            ));
+        }
+        Ok(file_cnt) => {
+            step!("Keyspace {keyspace_id} retain {file_cnt} files successfully");
+        }
     }
 
     Ok(())
