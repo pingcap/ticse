@@ -127,7 +127,14 @@ fn main() {
                 .long("backup")
                 .takes_value(true)
                 .value_name("Bool")
-                .help("start background backup loop"),
+                .help("Start background backup loop"),
+        )
+        .arg(
+            Arg::with_name("backup-interval")
+                .long("backup-interval")
+                .takes_value(true)
+                .value_name("BACKUP INTERVAL")
+                .help("The backup interval"),
         )
         .get_matches();
 
@@ -263,7 +270,7 @@ fn main() {
         });
     }
     if config.backup {
-        br_manager_cl.start_incremental_backup();
+        br_manager_cl.start_incremental_backup(config.backup_interval.0);
     }
 
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -412,6 +419,7 @@ pub struct Config {
     pub data_dir: String,
     pub register: bool,
     pub backup: bool,
+    pub backup_interval: ReadableDuration,
 }
 
 impl Default for Config {
@@ -428,6 +436,7 @@ impl Default for Config {
             data_dir: String::default(),
             register: false,
             backup: false,
+            backup_interval: ReadableDuration::minutes(5),
         }
     }
 }
@@ -479,6 +488,9 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
     }
     if let Some(backup_str) = matches.value_of("backup") {
         config.backup = backup_str == "true";
+    }
+    if let Some(interval) = matches.value_of("backup-interval") {
+        config.backup_interval = ReadableDuration::secs(interval.parse().unwrap());
     }
 
     if let Some(dir) = matches.value_of("data-dir") {

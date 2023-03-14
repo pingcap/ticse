@@ -209,19 +209,14 @@ impl BrContext {
         };
     }
 
-    fn incremental_backup(&self) {
+    fn incremental_backup(&self, interval: Duration) {
         let backup_config = BackupConfig {
             pd: self.pd.clone(),
             security: self.security.clone(),
             skip_keyspace_meta: false,
             ..Default::default()
         };
-        execute_incremental_backup(
-            backup_config,
-            "".to_string(),
-            self.s3fs.clone(),
-            Duration::from_secs(5u64 * 60),
-        );
+        execute_incremental_backup(backup_config, "".to_string(), self.s3fs.clone(), interval);
     }
 }
 
@@ -251,9 +246,9 @@ impl NativeBrManger {
         }
     }
 
-    pub(crate) fn start_incremental_backup(&self) {
+    pub(crate) fn start_incremental_backup(&self, interval: Duration) {
         let context = self.context.clone();
-        thread::spawn(move || context.incremental_backup());
+        thread::spawn(move || context.incremental_backup(interval));
     }
 
     async fn list_backups(&self, date: String) -> Result<Vec<String>> {
