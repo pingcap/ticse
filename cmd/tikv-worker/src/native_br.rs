@@ -4,10 +4,14 @@ use std::{
     collections::HashMap,
     sync::{Arc, RwLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use cse_ctl::{pd_control::PdControl, restore_tenant::restore_keyspace};
+use cse_ctl::{
+    backup::{execute_incremental_backup, get_all_backup_files, BackupConfig},
+    restore::RestoreConfig,
+    restore_tenant::restore_keyspace_with_cfg,
+};
 use http::{header, Method, Response, StatusCode};
 use hyper::Body;
 use kvengine::dfs::S3Fs;
@@ -22,10 +26,11 @@ type Result<T> = std::result::Result<T, Error>;
 /// Backup and tenant restore API:
 ///
 /// 1. backup:
-///   GET  /backup?cluster_id=%date=%s
+///   GET    /backup?cluster_id=%date=%s
 /// 2. restore tenant:
-///   POST /restore-tenant?cluster_id=%d&name=%s&keyspace=%s
-///   GET  /restore-tenant?cluster_id=%d&keyspace=%s
+///   POST   /restore-tenant?cluster_id=%d&name=%s&keyspace=%s
+///   GET    /restore-tenant?cluster_id=%d&keyspace=%s
+///   DELETE /restore-tenant?cluster_id=%d&keyspace=%s
 
 pub(crate) async fn handle_backup(
     manager: Arc<NativeBrManger>,
@@ -114,6 +119,13 @@ pub(crate) async fn handle_restore_tenant(
                 )),
             }
         }
+        Method::DELETE => {
+            if let Some(_) = manager.delete_restore(keyspace) {
+                Ok(make_response(StatusCode::OK, ""))
+            } else {
+                Ok(make_response(StatusCode::NOT_FOUND, ""))
+            }
+        }
         _ => Ok(make_response(StatusCode::BAD_REQUEST, "invalid method")),
     }
 }
@@ -137,14 +149,19 @@ enum RestoreState {
     Error,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
-#[serde(rename_all = "kebab-case")]
 pub(crate) struct RestoreStatus {
     state: RestoreState,
-    start: Duration,
+    start: Instant,
 }
 
-pub(crate) struct RestoreContext {
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) struct ReadableRestoreStatus {
+    state: RestoreState,
+    duration: Duration,
+}
+
+pub(crate) struct BrContext {
     pub pd: pd_client::Config,
     pub security: SecurityConfig,
     pub pd_client: Arc<dyn PdClient>,
@@ -154,7 +171,7 @@ pub(crate) struct RestoreContext {
     pub restore_task: Arc<RwLock<HashMap<String, RestoreStatus>>>,
 }
 
-impl RestoreContext {
+impl BrContext {
     // Return false if the state if falling back.
     fn change_restore_state(&self, keyspace_name: &String, state: RestoreState) -> bool {
         let mut states = self.restore_task.write().unwrap();
@@ -171,7 +188,7 @@ impl RestoreContext {
                     keyspace_name.to_owned(),
                     RestoreStatus {
                         state: RestoreState::Init,
-                        start: Duration::from_secs(0),
+                        start: Instant::now(),
                     },
                 );
             }
@@ -180,18 +197,15 @@ impl RestoreContext {
     }
 
     fn restore_tenant(&self, keyspace_name: String, backup_name: String) {
-        let pd_control = PdControl::new(self.pd.clone(), self.security.clone());
-        let keyspace_id = {
-            let keyspace = self
-                .runtime
-                .block_on(pd_control.get_keyspace_by_name(&keyspace_name))
-                .unwrap();
-            assert_eq!(keyspace_name, keyspace.name);
-            keyspace.id
-        };
         self.change_restore_state(&keyspace_name, RestoreState::Running);
-        match restore_keyspace(
-            keyspace_id,
+        let config = RestoreConfig {
+            pd: self.pd.clone(),
+            security: self.security.clone(),
+            ..Default::default()
+        };
+        match restore_keyspace_with_cfg(
+            config,
+            &keyspace_name,
             &backup_name,
             self.working_path.as_deref(),
             self.s3fs.clone(),
@@ -202,11 +216,25 @@ impl RestoreContext {
             Err(_) => self.change_restore_state(&keyspace_name, RestoreState::Error),
         };
     }
+
+    fn incremental_backup(&self) {
+        let backup_config = BackupConfig {
+            pd: self.pd.clone(),
+            security: self.security.clone(),
+            skip_keyspace_meta: false,
+            ..Default::default()
+        };
+        execute_incremental_backup(
+            backup_config,
+            "".to_string(),
+            self.s3fs.clone(),
+            Duration::from_secs(5u64 * 60),
+        );
+    }
 }
 
 pub(crate) struct NativeBrManger {
-    pub context: Arc<RestoreContext>,
-    pub restore_task: Arc<RwLock<HashMap<String, RestoreStatus>>>,
+    pub context: Arc<BrContext>,
 }
 
 impl NativeBrManger {
@@ -218,28 +246,26 @@ impl NativeBrManger {
         s3fs: Arc<S3Fs>,
         working_path: Option<String>,
     ) -> Self {
-        let restore_task = Arc::new(RwLock::new(HashMap::new()));
         Self {
-            context: Arc::new(RestoreContext {
+            context: Arc::new(BrContext {
                 pd,
                 security,
                 pd_client,
                 s3fs,
                 working_path,
                 runtime,
-                restore_task: restore_task.clone(),
+                restore_task: Arc::new(RwLock::new(HashMap::new())),
             }),
-            restore_task,
         }
     }
 
-    pub(crate) fn start_incremental_backup(&self) -> Result<()> {
-        backup_cluster()
-        Ok(())
+    pub(crate) fn start_incremental_backup(&self) {
+        let context = self.context.clone();
+        thread::spawn(move || context.incremental_backup());
     }
 
     async fn list_backups(&self, date: String) -> Result<Vec<String>> {
-        Ok(cse_ctl::backup::get_all_backup_files(&self.context.s3fs, date).await?)
+        Ok(get_all_backup_files(&self.context.s3fs, date).await?)
     }
 
     fn get_cluster_id(&self) -> Result<u64> {
@@ -260,7 +286,19 @@ impl NativeBrManger {
         Ok(())
     }
 
-    fn restore_status(&self, keyspace: String) -> Option<RestoreStatus> {
-        self.restore_task.read().unwrap().get(&keyspace).cloned()
+    fn restore_status(&self, keyspace: String) -> Option<ReadableRestoreStatus> {
+        self.context
+            .restore_task
+            .read()
+            .unwrap()
+            .get(&keyspace)
+            .map(|s| ReadableRestoreStatus {
+                state: s.state.clone(),
+                duration: Instant::now().duration_since(s.start),
+            })
+    }
+
+    fn delete_restore(&self, keyspace: String) -> Option<RestoreStatus> {
+        self.context.restore_task.write().unwrap().remove(&keyspace)
     }
 }

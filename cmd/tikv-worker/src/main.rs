@@ -122,6 +122,13 @@ fn main() {
                 .value_name("DIR")
                 .help("data dir for load_data"),
         )
+        .arg(
+            Arg::with_name("backup")
+                .long("backup")
+                .takes_value(true)
+                .value_name("Bool")
+                .help("start background backup loop"),
+        )
         .get_matches();
 
     let mut config: Config = match matches.value_of_os("config") {
@@ -204,6 +211,7 @@ fn main() {
         dfs.clone(),
         None,
     ));
+    let br_manager_cl = br_manager.clone();
     let server_builder = hyper::Server::builder(incoming);
     let dfs_clone = dfs.clone();
     let server = server_builder.serve(make_service_fn(move |_| {
@@ -253,6 +261,9 @@ fn main() {
                 std::thread::sleep(duration);
             }
         });
+    }
+    if config.backup {
+        br_manager_cl.start_incremental_backup();
     }
 
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -400,6 +411,7 @@ pub struct Config {
     pub log_file: String,
     pub data_dir: String,
     pub register: bool,
+    pub backup: bool,
 }
 
 impl Default for Config {
@@ -415,6 +427,7 @@ impl Default for Config {
             log_file: String::default(),
             data_dir: String::default(),
             register: false,
+            backup: false,
         }
     }
 }
@@ -463,6 +476,9 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
 
     if let Some(register) = matches.value_of("register") {
         config.register = register == "true"
+    }
+    if let Some(backup_str) = matches.value_of("backup") {
+        config.backup = backup_str == "true";
     }
 
     if let Some(dir) = matches.value_of("data-dir") {

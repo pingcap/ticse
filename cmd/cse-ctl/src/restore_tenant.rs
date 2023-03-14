@@ -62,36 +62,55 @@ pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
 fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> Result<()> {
     let config: RestoreConfig = get_restore_keyspace_config_from_args(args);
     let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
-    let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
-
+    let dfs_config = config.dfs.clone();
+    let s3fs = S3Fs::new(
+        dfs_config.prefix,
+        dfs_config.s3_endpoint,
+        dfs_config.s3_key_id,
+        dfs_config.s3_secret_key,
+        dfs_config.s3_region,
+        dfs_config.s3_bucket,
+    );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
         .build()
         .unwrap();
 
-    let keyspace_id = {
-        let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(&args.keyspace_name))?;
-        assert_eq!(args.keyspace_name, keyspace.name);
-        keyspace.id
-    };
-
-    let s3fs = S3Fs::new(
-        config.dfs.prefix,
-        config.dfs.s3_endpoint,
-        config.dfs.s3_key_id,
-        config.dfs.s3_secret_key,
-        config.dfs.s3_region,
-        config.dfs.s3_bucket,
-    );
-
-    restore_keyspace(
-        keyspace_id,
+    restore_keyspace_with_cfg(
+        config,
+        &args.keyspace_name,
         &args.name,
         args.working_path.as_deref(),
         Arc::new(s3fs),
         pd_client,
         &runtime,
+    )
+}
+
+pub fn restore_keyspace_with_cfg(
+    config: RestoreConfig,
+    keyspace_name: &str,
+    backup_name: &str,
+    working_path: Option<&str>,
+    s3fs: Arc<S3Fs>,
+    pd_client: Arc<dyn PdClient>,
+    runtime: &Runtime,
+) -> Result<()> {
+    let pd_control = PdControl::new(config.pd.clone(), config.security.clone());
+    let keyspace_id = {
+        let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
+        assert_eq!(keyspace_name, keyspace.name);
+        keyspace.id
+    };
+
+    restore_keyspace(
+        keyspace_id,
+        backup_name,
+        working_path,
+        s3fs,
+        pd_client,
+        runtime,
     )
 }
 
