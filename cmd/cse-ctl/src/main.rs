@@ -9,7 +9,7 @@ mod unsafe_recover;
 use std::{env, fs::OpenOptions, io};
 
 use clap::{Parser, Subcommand};
-use cse_ctl::{
+use native_br::{
     backup::{execute_backup, BackupArgs},
     restore::{execute_restore_command, RestoreCommand},
     truncate_ts::{execute_truncate_ts, TruncateTsArgs},
