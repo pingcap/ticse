@@ -5,7 +5,6 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use clap::Args;
 use native_br::{
     common::create_pd_client,
-    truncate_ts,
     truncate_ts::{truncate_ts_with_cfg, TruncateTsConfig},
 };
 

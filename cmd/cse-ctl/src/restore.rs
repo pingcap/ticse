@@ -8,7 +8,6 @@ use native_br::{
     common::{create_pd_client, now},
     restore,
     restore::{restore_pd, restore_tikv, RestoreConfig},
-    restore_keyspace,
     restore_keyspace::restore_keyspace_with_cfg,
     step, step_error,
 };
