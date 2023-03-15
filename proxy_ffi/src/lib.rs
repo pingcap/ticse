@@ -25,8 +25,8 @@ pub mod sst_reader_impls;
 pub mod utils;
 
 pub use self::{
-    basic_ffi_impls::*, cloud_helper:*, domain_impls::*, encryption_impls::*, engine_store_helper_impls::*,
-    interfaces::root::DB as interfaces_ffi, raftstore_proxy::*,
+    basic_ffi_impls::*, cloud_helper::*, domain_impls::*, encryption_impls::*,
+    engine_store_helper_impls::*, interfaces::root::DB as interfaces_ffi, raftstore_proxy::*,
     raftstore_proxy_helper_impls::*, sst_reader_impls::*,
 };
 

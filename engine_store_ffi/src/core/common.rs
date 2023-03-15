@@ -22,6 +22,7 @@ pub use kvproto::{
     raft_serverpb::{PeerState, RaftApplyState, RaftMessage, RegionLocalState},
 };
 pub use protobuf::Message;
+pub use proxy_ffi::{WriteCmd, WriteCmds};
 pub use raft::{eraftpb, eraftpb::MessageType, StateRole};
 pub use raftstore::{
     coprocessor::{ApplyCtxInfo, Cmd, RegionChangeEvent, RegionState, RoleChange, StoreSizeInfo},
@@ -49,7 +50,7 @@ pub(crate) use crate::{
             ColumnFamilyType, EngineStoreApplyRes, EngineStoreServerHelper, RaftCmdHeader,
             RawCppPtr, WriteCmdType,
         },
-        name_to_cf, WriteCmd, WriteCmds,
+        name_to_cf,
     },
     TiFlashEngine,
 };

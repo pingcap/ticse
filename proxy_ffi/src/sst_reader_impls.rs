@@ -4,14 +4,14 @@ use std::{cell::RefCell, sync::Arc};
 use encryption::DataKeyManager;
 use engine_rocks::{get_env, RocksSstIterator, RocksSstReader};
 use engine_traits::{IterOptions, Iterator, RefIterable, SstReader};
+use protobuf::Message;
 
 use super::{
     interfaces_ffi::{
         BaseBuffView, ColumnFamilyType, RaftStoreProxyPtr, RawVoidPtr, SSTReaderInterfaces,
         SSTReaderPtr, SSTView,
     },
-    {CloudHelper, CloudLockSstReader, CloudSstReader},
-    RaftStoreProxyFFI,
+    CloudLockSstReader, CloudSstReader,
 };
 
 #[allow(clippy::clone_on_copy)]
@@ -121,10 +121,10 @@ pub unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, type_: Co
 pub unsafe extern "C" fn ffi_gc_sst_reader(reader: SSTReaderPtr, type_: ColumnFamilyType) {
     match type_ {
         ColumnFamilyType::Lock => {
-            drop(Box::from_raw(reader.inner as *mut LockCFFileReader));
+            drop(Box::from_raw(reader.inner as *mut CloudLockSstReader));
         }
         _ => {
-            drop(Box::from_raw(reader.inner as *mut SSTFileReader));
+            drop(Box::from_raw(reader.inner as *mut CloudSstReader));
         }
     }
 }

@@ -475,7 +475,7 @@ where
         let timer = Instant::now();
 
         self.coprocessor_host
-            .post_apply_snapshot(&region, peer_id, &snap_key, Some(&s), &sst_views);
+            .post_apply_snapshot(&region, peer_id, &snap_key, &sst_views);
 
         // delete snapshot state.
         let mut wb = self.engine.write_batch();
@@ -736,7 +736,6 @@ where
             region_state.get_region(),
             *peer_id,
             &snap_key,
-            Some(&s),
             &sst_views,
         );
         Ok(())
@@ -770,7 +769,7 @@ where
                 }) = self.pending_applies.pop_front()
                 {
                     new_batch = false;
-                    self.handle_apply(region_id, peer_id, status, change_set);
+                    self.handle_apply(region_id, peer_id, status, &change_set);
                 }
             }
         }

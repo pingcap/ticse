@@ -1,4 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+use kvproto::raft_serverpb::RaftTruncatedState;
+use raftstore::coprocessor::ObserverContext;
+
 use crate::core::{common::*, ProxyForwarder};
 
 impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
@@ -387,14 +390,14 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
 
         debug!(
             "post_exec_query";
-            "region_id" => ob_ctx.region().get_id(),
+            "region_id" => ob_region.get_id(),
             "index" => index,
             "term" => term,
             "type" => ?tp,
         );
 
         let mut write_cmds = vec![];
-        let region_id = ob_ctx.region().get_id();
+        let region_id = ob_region.get_id();
 
         match tp {
             rlog::TYPE_PREWRITE => cl.iterate_lock(|k, v| {
@@ -484,7 +487,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         }
         self.engine_store_server_helper.handle_write_raft_cmd(
             &cmds,
-            RaftCmdHeader::new(ob_ctx.region().get_id(), index, term),
+            RaftCmdHeader::new(ob_region.get_id(), index, term),
         );
 
         // update apply_state

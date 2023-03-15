@@ -1440,6 +1440,7 @@ where
                 let pre_apply_res = ApplyResult::Res(ExecResult::CompactLog {
                     state: truncated_state.clone(),
                     first_index,
+                    has_pending: false,
                 });
                 debug!(
                     "compact log";

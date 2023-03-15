@@ -406,8 +406,8 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
 
         // Set empty changeset
         let change_set: kvenginepb::ChangeSet = Default::default();
-        let snap_data = encode_snap_data(new_region, &change_set);
-        pd_snapshot.set_data(snap_data);
+        let snap_data = encode_snap_data(&new_region, &change_set);
+        pb_snapshot.set_data(snap_data);
         let pb_snapshot_metadata: &mut eraftpb::SnapshotMetadata = pb_snapshot.mut_metadata();
 
         pb_snapshot_metadata

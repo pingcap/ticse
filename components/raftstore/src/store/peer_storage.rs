@@ -14,6 +14,7 @@ use std::{
 };
 
 use byteorder::{ByteOrder, LittleEndian};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::{Engines, KvEngine, Mutable, Peekable, RaftEngine, RaftLogBatch, CF_RAFT};
 use fail::fail_point;
 use into_other::into_other;
@@ -682,7 +683,7 @@ where
             write_peer_state(kv_wb, r, PeerState::Tombstone, None)?;
         }
 
-        write_peer_state(kv_wb, &region, state, None)?;
+        write_peer_state(kv_wb, &region, PeerState::Applying, None)?;
 
         let cs_bin = change_set.write_to_bytes().unwrap();
         kv_wb.put_cf(CF_RAFT, &keys::snapshot_change_set_key(region_id), &cs_bin)?;

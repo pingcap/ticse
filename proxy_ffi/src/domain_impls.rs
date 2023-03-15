@@ -95,15 +95,15 @@ impl WriteCmds {
     }
 }
 
-struct WriteCmd {
-    key: Vec<u8>,
-    val: Vec<u8>,
-    cmd_type: WriteCmdType,
-    cf: ColumnFamilyType,
+pub struct WriteCmd {
+    pub key: Vec<u8>,
+    pub val: Vec<u8>,
+    pub cmd_type: WriteCmdType,
+    pub cf: ColumnFamilyType,
 }
 
 impl WriteCmd {
-    fn new(key: Vec<u8>, val: Vec<u8>, cmd_type: WriteCmdType, cf: ColumnFamilyType) -> Self {
+    pub fn new(key: Vec<u8>, val: Vec<u8>, cmd_type: WriteCmdType, cf: ColumnFamilyType) -> Self {
         Self {
             key,
             val,

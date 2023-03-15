@@ -20,7 +20,7 @@ mod async_io;
 mod bootstrap;
 mod compaction_guard;
 mod hibernate_state;
-mod peer_storage;
+pub mod peer_storage;
 mod region_snapshot;
 mod replication_mode;
 pub mod snap;

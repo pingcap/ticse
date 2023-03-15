@@ -1210,7 +1210,7 @@ impl<EK: KvEngine, ER: RaftEngine, T> RaftPollerBuilder<EK, ER, T> {
                     region_id
                 ));
                 applying_count += 1;
-                applying_regions.push(region.clone(), change_set);
+                applying_regions.push((region.clone(), change_set));
                 return Ok(true);
             }
 

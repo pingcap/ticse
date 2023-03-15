@@ -1,17 +1,18 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{collections::HashMap, sync::Arc};
+
 use byteorder::{ByteOrder, LittleEndian};
-use collections::HashMap;
-use kvengine::dfs::DFS;
-use kvengine::table::sstable::InMemFile;
-use kvengine::{table, ChangeSet};
+use kvengine::{dfs::DFS, table, table::sstable::InMemFile, ChangeSet};
 use kvproto::metapb;
 use protobuf::Message;
-use std::sync::Arc;
-use tikv_util::codec::bytes::BytesEncoder;
-use tikv_util::codec::number::NumberEncoder;
-use tikv_util::{error, info};
+use tikv_util::{
+    codec::{bytes::BytesEncoder, number::NumberEncoder},
+    error, info,
+};
 use txn_types::WriteType;
+
+use super::interfaces_ffi::BaseBuffView;
 
 #[derive(Clone)]
 pub struct CloudHelper {
@@ -141,11 +142,11 @@ impl CloudSstReader {
         (!self.key_buf.is_empty()) as u8
     }
 
-    pub fn ffi_key(&self) -> crate::BaseBuffView {
+    pub fn ffi_key(&self) -> BaseBuffView {
         self.key_buf.as_slice().into()
     }
 
-    pub fn ffi_val(&self) -> crate::BaseBuffView {
+    pub fn ffi_val(&self) -> BaseBuffView {
         self.val_buf.as_slice().into()
     }
 
@@ -223,11 +224,11 @@ impl CloudLockSstReader {
         (!self.key_buf.is_empty()) as u8
     }
 
-    pub fn ffi_key(&self) -> crate::BaseBuffView {
+    pub fn ffi_key(&self) -> BaseBuffView {
         self.key_buf.as_slice().into()
     }
 
-    pub fn ffi_val(&self) -> crate::BaseBuffView {
+    pub fn ffi_val(&self) -> BaseBuffView {
         self.val_buf.as_slice().into()
     }
 

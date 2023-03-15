@@ -1318,7 +1318,7 @@ mod tests {
         host.post_apply_snapshot(&region, 0, &key, &vec![]);
         index += ObserverIndex::PostApplySnapshot as usize;
         assert_all!([&ob.called], &[index]);
-
+ 
         host.should_pre_apply_snapshot();
         index += ObserverIndex::ShouldPreApplySnapshot as usize;
         assert_all!([&ob.called], &[index]);

@@ -2952,15 +2952,8 @@ where
             change_set,
             destroy_regions,
             last_first_index,
-            for_witness,
         }) = res
         {
-            if for_witness {
-                // inform next round to check apply status
-                ctx.router
-                    .send_casual_msg(snap_region.get_id(), CasualMessage::SnapshotApplied)
-                    .unwrap();
-            }
             // When applying snapshot, there is no log applied and not compacted yet.
             self.raft_log_size_hint = 0;
 
@@ -2973,7 +2966,7 @@ where
                     region: snap_region,
                     change_set,
                     destroy_regions,
-                    for_witness,
+                    for_witness: false,
                 }),
             });
             if self.last_compacted_idx == 0 && last_first_index >= RAFT_INIT_LOG_INDEX {
