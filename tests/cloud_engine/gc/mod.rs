@@ -194,11 +194,11 @@ fn test_raft_log_gc() {
     let (flushed, mut curr_shard_stats) =
         wait_for_memtable_flush(&cluster, &node_ids, Duration::from_secs(1));
     if !flushed {
-        // If flushed, don't invoke another `flush_memtable`.
+        // Invoke `flush_memtable` only when memtable has not flushed.
         // Otherwise, `switch_mem_table` on empty memtable will advance
-        // `Shard.sequence`, but keep `ShardMeta.data_sequence` unchanged. In this
-        // situation, raft log truncate index will be just equal to `Shard.sequence -
-        // 1`.
+        // `Shard.sequence` only, but `ShardMeta.data_sequence` is unchanged.
+        // In this situation, raft log truncate index will be less than `Shard.sequence`
+        // (and `shard_stat.write_sequence`).
         curr_shard_stats = flush_memtable(&cluster, &node_ids);
     }
     let curr_truncated_idxes = wait_truncated(curr_truncated_idxes);
