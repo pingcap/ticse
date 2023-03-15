@@ -6,11 +6,12 @@ use test_cloud_server::{must_wait, ServerCluster};
 use tikv_util::config::ReadableSize;
 
 use super::{i_to_key, i_to_val};
+use crate::cases::alloc_node_id_vec;
 
 #[test]
 fn test_retry_failed_flush() {
     test_util::init_log_for_test();
-    let mut cluster = ServerCluster::new(vec![1], |_, cfg| {
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
         cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
     });
 

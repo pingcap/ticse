@@ -5,11 +5,12 @@ use test_cloud_server::{try_wait, ServerCluster};
 use tikv_util::store::find_peer;
 
 use super::{i_to_key, i_to_val};
+use crate::cases::alloc_node_id_vec;
 
 #[test]
 fn test_remove_peer_after_split() {
     test_util::init_log_for_test();
-    let mut cluster = ServerCluster::new(vec![1, 2, 3], |_, _| {});
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
     client.put_kv(0..100, i_to_key, i_to_val);
