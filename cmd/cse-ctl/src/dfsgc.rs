@@ -2,14 +2,12 @@
 
 use std::{
     collections::HashSet,
-    fmt::Debug,
+    fmt,
+    fmt::{Debug, Formatter},
     fs,
     path::PathBuf,
     str::FromStr,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -35,12 +33,15 @@ use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
 ///
 /// 1. If the file is in used, do nothing. Otherwise,
 ///
-/// 2. If the file is NOT tagged with "deleted=true", add the tag. Otherwise,
+/// 2. If the file is NOT removed, remove it. Otherwise,
 ///
 /// 3. The file will be permanently removed when:
-///   3a. The file IS tagged with "deleted=true", and,
+///   3a. The file IS removed, and,
 ///   3b. `gc_lifetime` is configured, and,
 ///   3c. the duration since file creation has been longer than `gc_lifetime`.
+///
+/// (A file is "removed" when it's tagged with "delete=true" or in "STANDARD_IA"
+/// storage class)
 
 /// DFSGC arguments
 #[derive(Args)]
@@ -66,6 +67,13 @@ pub struct DfsGcArgs {
     /// It's recommended to be at less 1 hour.
     #[clap(long, default_value = "1h")]
     pub start_time_safe_interval: ReadableDuration,
+
+    /// The method to check in-used files are removed or not. Options: ["all",
+    /// "storage-class"].
+    /// "all": check by tagging and storage class.
+    /// "storage-class": check by storage class only.
+    #[clap(long, default_value = "all")]
+    pub check: CheckMethod,
 
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
@@ -97,8 +105,18 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     let start_time_safe_interval =
         chrono::Duration::from_std(Duration::from(arg.start_time_safe_interval)).unwrap();
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
-    let mut gc_worker = GcWorker::new(pd_client, s3fs, progress_file_path, config.gc_lifetime);
+    let mut gc_worker = GcWorker::new(
+        pd_client,
+        s3fs,
+        progress_file_path,
+        config.gc_lifetime,
+        arg.check,
+    );
 
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     loop {
         let mut gc = || -> Result<()> {
             // `start_time` should be acquired before `collect_valid_files`, and skip GC on
@@ -108,7 +126,7 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
             let start_time = chrono::Utc::now() - start_time_safe_interval;
 
             gc_worker.collect_valid_files()?;
-            gc_worker.remove_garbage_files(start_after.clone(), start_time);
+            runtime.block_on(gc_worker.remove_garbage_files(start_after.clone(), start_time))?;
             Ok(())
         };
         if let Err(err) = gc() {
@@ -122,9 +140,6 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
         }
     }
 }
-
-static REMOVED: AtomicUsize = AtomicUsize::new(0);
-static PERMANENTLY_REMOVED: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -178,6 +193,25 @@ struct GcWorker {
     progress_file_path: PathBuf,
     valid_files: HashSet<u64>,
     gc_lifetime: Option<chrono::Duration>,
+    check_method: CheckMethod,
+}
+
+#[derive(Default)]
+struct GcStat {
+    checked: usize,
+    removed: usize,
+    permanently_removed: usize,
+    in_used_and_removed: usize,
+}
+
+impl fmt::Display for GcStat {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} files checked, {} files removed, {} files permanently removed, {} files in-used but removed",
+            self.checked, self.removed, self.permanently_removed, self.in_used_and_removed
+        )
+    }
 }
 
 impl GcWorker {
@@ -186,6 +220,7 @@ impl GcWorker {
         s3fs: S3Fs,
         progress_file_path: PathBuf,
         gc_lifetime: Option<Duration>,
+        check_method: CheckMethod,
     ) -> Self {
         Self {
             pd,
@@ -193,6 +228,7 @@ impl GcWorker {
             progress_file_path,
             valid_files: HashSet::default(),
             gc_lifetime: gc_lifetime.map(|d| chrono::Duration::from_std(d).unwrap()),
+            check_method,
         }
     }
 
@@ -251,7 +287,11 @@ impl GcWorker {
         Ok(serde_json::from_slice(body.chunk()).unwrap())
     }
 
-    fn remove_garbage_files(&self, mut start_after: String, start_time: DateTime<chrono::Utc>) {
+    async fn remove_garbage_files(
+        &self,
+        mut start_after: String,
+        start_time: DateTime<chrono::Utc>,
+    ) -> Result<()> {
         if let Ok(data) = fs::read_to_string(self.progress_file_path.as_path()) {
             let state_start_after = data;
             if start_after < state_start_after {
@@ -263,22 +303,15 @@ impl GcWorker {
             }
         }
         info!(
-            "start remove garbage files after {}, start_time {}, gc lifetime {:?}",
-            start_after, start_time, self.gc_lifetime
+            "start remove garbage files after {}, start_time {}, gc lifetime {:?}, check method: {:?}",
+            start_after, start_time, self.gc_lifetime, self.check_method,
         );
 
-        let mut checked = 0;
-        REMOVED.store(0, Ordering::Relaxed);
-        PERMANENTLY_REMOVED.store(0, Ordering::Relaxed);
-
+        let mut stat = GcStat::default();
         loop {
             info!("loop start: {}", start_after);
             let s3fs = self.s3fs.clone();
-            let (files, _, next_start_after) = self
-                .s3fs
-                .get_runtime()
-                .block_on(s3fs.list(start_after.as_str()))
-                .unwrap();
+            let (files, _, next_start_after) = s3fs.list(start_after.as_str()).await?;
             info!("listed {} files", files.len());
             let file_objs = files.into_iter().filter_map(|obj| {
                 self.s3fs
@@ -296,9 +329,24 @@ impl GcWorker {
             for (file_id, last_modified, storage_class) in file_objs {
                 if !self.valid_files.contains(&file_id) {
                     // Remove the files one by one to prevent reach API rate limit.
-                    self.remove_garbage_file(file_id, last_modified, &storage_class, &start_time);
-                    checked += 1;
+                    self.remove_garbage_file(
+                        file_id,
+                        last_modified,
+                        &storage_class,
+                        &start_time,
+                        &mut stat,
+                    )
+                    .await;
+                } else if self.is_file_removed(file_id, &storage_class).await? {
+                    warn!(
+                        "{} in-used but removed, last_modified {}, storage_class {}",
+                        file_id, last_modified, storage_class
+                    );
+                    stat.in_used_and_removed += 1;
+                    s3fs.retain_file(file_id).await?;
+                    info!("{} is retained", file_id);
                 }
+                stat.checked += 1;
             }
             if let Some(next_start_after) = next_start_after {
                 start_after = next_start_after;
@@ -311,61 +359,76 @@ impl GcWorker {
             fs::remove_file(self.progress_file_path.as_path()).unwrap();
         }
 
-        info!(
-            "{} files valid, {} files checked, {} files removed, {} files permanently removed",
-            self.valid_files.len(),
-            checked,
-            REMOVED.load(Ordering::SeqCst),
-            PERMANENTLY_REMOVED.load(Ordering::SeqCst),
-        );
-        info!("finished");
+        info!("finished: {} files valid, {}", self.valid_files.len(), stat);
+        Ok(())
     }
 
     fn is_storage_class_for_remove(storage_class: &str) -> bool {
         storage_class == dfs::STORAGE_CLASS_STANDARD_IA
     }
 
-    fn remove_garbage_file(
+    async fn is_file_removed(&self, file_id: u64, storage_class: &str) -> Result<bool> {
+        Ok(Self::is_storage_class_for_remove(storage_class)
+            || (matches!(self.check_method, CheckMethod::All)
+                && self.s3fs.is_removed(file_id).await?))
+    }
+
+    async fn remove_garbage_file(
         &self,
         file_id: u64,
         last_modified: DateTime<FixedOffset>,
         storage_class: &str,
         start_time: &DateTime<chrono::Utc>,
+        stat: &mut GcStat,
     ) {
         let opts = dfs::Options::new(0, 0);
-        let s3fs = self.s3fs.clone();
-        self.s3fs.get_runtime().block_on(async move {
-            let removed = Self::is_storage_class_for_remove(storage_class)
-                || match s3fs.is_removed(file_id).await {
-                    Ok(removed) => removed,
-                    Err(e) => {
-                        error!("Fail to get file {} status, {:?}", file_id, e);
-                        return;
-                    }
-                };
+        let removed = match self.is_file_removed(file_id, storage_class).await {
+            Ok(removed) => removed,
+            Err(e) => {
+                error!("{} check is_file_removed failed: {:?}", file_id, e);
+                return;
+            }
+        };
 
-            if !removed {
-                s3fs.remove(file_id, opts).await;
-                REMOVED.fetch_add(1, Ordering::SeqCst);
-                info!("{} is removed", file_id);
-            } else if let Some(gc_lifetime) = self.gc_lifetime {
-                let last_modified_utc: DateTime<chrono::Utc> = last_modified.into();
-                let duration = *start_time - last_modified_utc;
+        if !removed {
+            self.s3fs.remove(file_id, opts).await;
+            stat.removed += 1;
+            info!("{} is removed", file_id);
+        } else if let Some(gc_lifetime) = self.gc_lifetime {
+            let last_modified_utc: DateTime<chrono::Utc> = last_modified.into();
+            let duration = *start_time - last_modified_utc;
 
-                if duration > gc_lifetime {
-                    if let Err(err) = s3fs.permanently_remove(file_id, opts).await {
-                        warn!("{} permanently_remove error: {:?}", file_id, err);
-                    } else {
-                        info!(
-                            "{} is permanently removed, removed at {} ({:.2} min)",
-                            file_id,
-                            last_modified,
-                            duration.num_seconds() as f64 / 60.0
-                        );
-                        PERMANENTLY_REMOVED.fetch_add(1, Ordering::SeqCst);
-                    }
+            if duration > gc_lifetime {
+                if let Err(err) = self.s3fs.permanently_remove(file_id, opts).await {
+                    warn!("{} permanently_remove error: {:?}", file_id, err);
+                } else {
+                    info!(
+                        "{} is permanently removed, removed at {} ({:.2} min)",
+                        file_id,
+                        last_modified,
+                        duration.num_seconds() as f64 / 60.0
+                    );
+                    stat.permanently_removed += 1;
                 }
             }
-        });
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum CheckMethod {
+    All,
+    StorageClass,
+}
+
+impl FromStr for CheckMethod {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "all" => Ok(CheckMethod::All),
+            "storage-class" => Ok(CheckMethod::StorageClass),
+            _ => Err(format!("invalid value: {}", s)),
+        }
     }
 }
