@@ -203,7 +203,7 @@ async fn backup_store(
     tx: SyncSender<Result<StoreBackupMeta>>,
 ) {
     let uri = Uri::from_str(&format!("http://{}/rfengine/backup", &store.status_address)).unwrap();
-    info!("Start backup with config {}", config);
+    info!("Start backup with config {}, uri {:?}", config, uri);
     let json_string = serde_json::to_string(&config).unwrap();
     let req = Request::post(uri).body(Body::from(json_string)).unwrap();
     match send_request_to_store(req, &store).await {
