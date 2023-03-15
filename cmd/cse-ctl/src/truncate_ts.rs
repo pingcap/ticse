@@ -1,9 +1,13 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use clap::Args;
-use native_br::{common::create_pd_client, truncate_ts};
+use native_br::{
+    common::create_pd_client,
+    truncate_ts,
+    truncate_ts::{truncate_ts_with_cfg, TruncateTsConfig},
+};
 
 const DEFAULT_TRUNCATE_TS_TIMEOUT: u64 = 5 * 60; // 5 min
 
@@ -35,7 +39,7 @@ pub struct TruncateTsArgs {
 pub fn execute_truncate_ts(args: TruncateTsArgs) {
     let config = get_truncate_ts_config_from_args(&args);
     let pd_client = create_pd_client(&config.security, &config.pd);
-    truncate_ts::truncate_ts_with_cfg(
+    truncate_ts_with_cfg(
         config,
         Arc::new(pd_client),
         args.truncate_ts,
@@ -45,8 +49,8 @@ pub fn execute_truncate_ts(args: TruncateTsArgs) {
     .unwrap();
 }
 
-fn get_truncate_ts_config_from_args(args: &TruncateTsArgs) -> truncate_ts::TruncateTsConfig {
-    let mut config = truncate_ts::TruncateTsConfig::default();
+fn get_truncate_ts_config_from_args(args: &TruncateTsArgs) -> TruncateTsConfig {
+    let mut config = TruncateTsConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
         config = toml::from_slice(&data).unwrap();

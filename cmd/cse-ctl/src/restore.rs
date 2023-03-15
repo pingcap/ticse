@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -6,7 +6,11 @@ use clap::{Args, Subcommand};
 use kvengine::dfs::S3Fs;
 use native_br::{
     common::{create_pd_client, now},
-    restore, restore_keyspace, step, step_error,
+    restore,
+    restore::{restore_pd, restore_tikv, RestoreConfig},
+    restore_keyspace,
+    restore_keyspace::restore_keyspace_with_cfg,
+    step, step_error,
 };
 use pd_client::PdClient;
 use slog_global::{error, info};
@@ -105,15 +109,15 @@ pub fn execute_restore_command(cmd: RestoreCommand) {
 
 fn execute_restore_tikv(args: RestoreTikvArgs) {
     let config = get_restore_tikv_config_from_args(&args);
-    restore::restore_tikv(&config, args.name, args.store_id, &args.path);
+    restore_tikv(&config, args.name, args.store_id, &args.path);
 }
 
 fn execute_restore_pd(args: RestorePdArgs) {
     let config = get_restore_pd_config_from_args(&args);
-    restore::restore_pd(config, args.name);
+    restore_pd(config, args.name);
 }
 
-pub(crate) fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
+fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
     match execute_restore_keyspace_impl(&args) {
         Ok(()) => {
             step!("Restore keyspace {} succeed", args.keyspace_name);
@@ -142,7 +146,7 @@ fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> native_br::Resul
         .build()
         .unwrap();
 
-    restore_keyspace::restore_keyspace_with_cfg(
+    restore_keyspace_with_cfg(
         config,
         &args.keyspace_name,
         &args.name,
@@ -153,8 +157,8 @@ fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> native_br::Resul
     )
 }
 
-fn get_restore_pd_config_from_args(args: &RestorePdArgs) -> restore::RestoreConfig {
-    let mut config = restore::RestoreConfig::default();
+fn get_restore_pd_config_from_args(args: &RestorePdArgs) -> RestoreConfig {
+    let mut config = RestoreConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
         config = toml::from_slice(&data).unwrap();
@@ -176,8 +180,8 @@ fn get_restore_pd_config_from_args(args: &RestorePdArgs) -> restore::RestoreConf
     config
 }
 
-fn get_restore_tikv_config_from_args(args: &RestoreTikvArgs) -> restore::RestoreConfig {
-    let mut config = restore::RestoreConfig::default();
+fn get_restore_tikv_config_from_args(args: &RestoreTikvArgs) -> RestoreConfig {
+    let mut config = RestoreConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
         config = toml::from_slice(&data).unwrap();
@@ -187,8 +191,8 @@ fn get_restore_tikv_config_from_args(args: &RestoreTikvArgs) -> restore::Restore
     config
 }
 
-pub fn get_restore_keyspace_config_from_args(args: &RestoreKeyspaceArgs) -> restore::RestoreConfig {
-    let mut config = restore::RestoreConfig::default();
+pub fn get_restore_keyspace_config_from_args(args: &RestoreKeyspaceArgs) -> RestoreConfig {
+    let mut config = RestoreConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
         config = toml::from_slice(&data).unwrap();

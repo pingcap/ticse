@@ -1,9 +1,9 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{path::PathBuf, time::Duration};
 
 use clap::Args;
-use native_br::backup;
+use native_br::backup::{execute_full_backup, execute_incremental_backup, BackupConfig};
 
 const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
 
@@ -42,16 +42,16 @@ pub struct BackupArgs {
 }
 
 pub fn execute_backup(args: BackupArgs) {
-    let config: backup::BackupConfig = get_backup_config_from_args(&args);
+    let config: BackupConfig = get_backup_config_from_args(&args);
     if args.incremental {
-        backup::execute_incremental_backup(config, args.name, Duration::from_secs(args.interval))
+        execute_incremental_backup(config, args.name, Duration::from_secs(args.interval))
     } else {
-        backup::execute_full_backup(config, args.name)
+        execute_full_backup(config, args.name)
     }
 }
 
-fn get_backup_config_from_args(args: &BackupArgs) -> backup::BackupConfig {
-    let mut config = backup::BackupConfig::default();
+fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
+    let mut config = BackupConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
         config = toml::from_slice(&data).unwrap();
