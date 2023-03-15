@@ -43,8 +43,8 @@ impl FlushTask {
     ) -> Self {
         Self {
             id_ver: IdVer::new(shard.id, shard.ver),
-            start: shard.start.to_vec(),
-            end: shard.end.to_vec(),
+            start: shard.inner_start().to_vec(),
+            end: shard.inner_end().to_vec(),
             normal,
             initial,
         }

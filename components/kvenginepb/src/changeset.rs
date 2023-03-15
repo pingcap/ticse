@@ -2268,6 +2268,7 @@ pub struct Snapshot {
     pub data_sequence: u64,
     pub blob_creates: ::protobuf::RepeatedField<BlobCreate>,
     pub max_ts: u64,
+    pub inner_key_off: u32,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -2488,6 +2489,21 @@ impl Snapshot {
     pub fn set_max_ts(&mut self, v: u64) {
         self.max_ts = v;
     }
+
+    // uint32 inner_key_off = 11;
+
+
+    pub fn get_inner_key_off(&self) -> u32 {
+        self.inner_key_off
+    }
+    pub fn clear_inner_key_off(&mut self) {
+        self.inner_key_off = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_inner_key_off(&mut self, v: u32) {
+        self.inner_key_off = v;
+    }
 }
 
 impl ::protobuf::Message for Snapshot {
@@ -2558,6 +2574,13 @@ impl ::protobuf::Message for Snapshot {
                     let tmp = is.read_uint64()?;
                     self.max_ts = tmp;
                 },
+                11 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.inner_key_off = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -2601,6 +2624,9 @@ impl ::protobuf::Message for Snapshot {
         if self.max_ts != 0 {
             my_size += ::protobuf::rt::value_size(10, self.max_ts, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.inner_key_off != 0 {
+            my_size += ::protobuf::rt::value_size(11, self.inner_key_off, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -2641,6 +2667,9 @@ impl ::protobuf::Message for Snapshot {
         };
         if self.max_ts != 0 {
             os.write_uint64(10, self.max_ts)?;
+        }
+        if self.inner_key_off != 0 {
+            os.write_uint32(11, self.inner_key_off)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -2729,6 +2758,11 @@ impl ::protobuf::Message for Snapshot {
                     |m: &Snapshot| { &m.max_ts },
                     |m: &mut Snapshot| { &mut m.max_ts },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "inner_key_off",
+                    |m: &Snapshot| { &m.inner_key_off },
+                    |m: &mut Snapshot| { &mut m.inner_key_off },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<Snapshot>(
                     "Snapshot",
                     fields,
@@ -2760,6 +2794,7 @@ impl ::protobuf::Clear for Snapshot {
         self.data_sequence = 0;
         self.blob_creates.clear();
         self.max_ts = 0;
+        self.inner_key_off = 0;
         self.unknown_fields.clear();
     }
 }
@@ -2778,6 +2813,7 @@ impl ::protobuf::PbPrint for Snapshot {
         ::protobuf::PbPrint::fmt(&self.data_sequence, "data_sequence", buf);
         ::protobuf::PbPrint::fmt(&self.blob_creates, "blob_creates", buf);
         ::protobuf::PbPrint::fmt(&self.max_ts, "max_ts", buf);
+        ::protobuf::PbPrint::fmt(&self.inner_key_off, "inner_key_off", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -2797,6 +2833,7 @@ impl ::std::fmt::Debug for Snapshot {
         ::protobuf::PbPrint::fmt(&self.data_sequence, "data_sequence", &mut s);
         ::protobuf::PbPrint::fmt(&self.blob_creates, "blob_creates", &mut s);
         ::protobuf::PbPrint::fmt(&self.max_ts, "max_ts", &mut s);
+        ::protobuf::PbPrint::fmt(&self.inner_key_off, "inner_key_off", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -5049,34 +5086,35 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\
     \x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\x06max_ts\x18\x05\
     \x20\x01(\x04B\0\x12*\n\nBlobCreate\x18\x04\x20\x01(\x0b2\x14.enginepb.B\
-    lobCreateB\0:\0\"\x9f\x02\n\x08Snapshot\x12\x0f\n\x05start\x18\x01\x20\
+    lobCreateB\0:\0\"\xb8\x02\n\x08Snapshot\x12\x0f\n\x05start\x18\x01\x20\
     \x01(\x0cB\0\x12\r\n\x03end\x18\x02\x20\x01(\x0cB\0\x12*\n\nproperties\
     \x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12'\n\tl0Creates\x18\
     \x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\
     \x06\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x15\n\x0bbaseVersion\
     \x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_sequence\x18\x08\x20\x01(\x04B\
     \0\x12+\n\x0bBlobCreates\x18\t\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\
-    \x12\x10\n\x06max_ts\x18\n\x20\x01(\x04B\0:\0\"A\n\x08L0Create\x12\x0c\n\
-    \x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\
-    \x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"C\n\nBlobCreate\
-    \x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\
-    \x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"c\n\
-    \x0bTableCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05lev\
-    el\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0\x12\x12\
-    \n\x08smallest\x18\x04\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x05\x20\
-    \x01(\x0cB\0:\0\"<\n\x0bTableDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04\
-    B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\
-    \x01(\x05B\0:\0\"D\n\x05Split\x12)\n\tnewShards\x18\x01\x20\x03(\x0b2\
-    \x14.enginepb.PropertiesB\0\x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\0\
-    \"\xc0\x01\n\x0bIngestFiles\x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\x12.\
-    enginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.en\
-    ginepb.TableCreateB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.engin\
-    epb.PropertiesB\0\x12+\n\x0bBlobCreates\x18\x04\x20\x03(\x0b2\x14.engine\
-    pb.BlobCreateB\0:\0\"C\n\nProperties\x12\x11\n\x07shardID\x18\x01\x20\
-    \x01(\x04B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\tB\0\x12\x10\n\x06values\
-    \x18\x03\x20\x03(\x0cB\0:\0\"m\n\x0bTableChange\x12-\n\x0ctableDeletes\
-    \x18\x01\x20\x03(\x0b2\x15.enginepb.TableDeleteB\0\x12-\n\x0ctableCreate\
-    s\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0:\0B\0b\x06proto3\
+    \x12\x10\n\x06max_ts\x18\n\x20\x01(\x04B\0\x12\x17\n\rinner_key_off\x18\
+    \x0b\x20\x01(\rB\0:\0\"A\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\x01(\
+    \x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07bigge\
+    st\x18\x03\x20\x01(\x0cB\0:\0\"C\n\nBlobCreate\x12\x0c\n\x02ID\x18\x01\
+    \x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\
+    \x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"c\n\x0bTableCreate\x12\x0c\n\x02\
+    ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\
+    \x0c\n\x02CF\x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\x20\
+    \x01(\x0cB\0\x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0:\0\"<\n\x0bTab\
+    leDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\
+    \x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"D\n\x05Sp\
+    lit\x12)\n\tnewShards\x18\x01\x20\x03(\x0b2\x14.enginepb.PropertiesB\0\
+    \x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\0\"\xc0\x01\n\x0bIngestFiles\
+    \x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\
+    \x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12*\
+    \n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12+\n\
+    \x0bBlobCreates\x18\x04\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0:\0\"C\n\
+    \nProperties\x12\x11\n\x07shardID\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04k\
+    eys\x18\x02\x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\
+    \"m\n\x0bTableChange\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\x15.en\
+    ginepb.TableDeleteB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.e\
+    nginepb.TableCreateB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

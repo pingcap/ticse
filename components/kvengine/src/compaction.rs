@@ -277,6 +277,7 @@ pub struct CompactionRequest {
     pub shard_ver: u64,
     pub start: Vec<u8>,
     pub end: Vec<u8>,
+    pub inner_key_off: usize,
 
     /// If `destroy_range` is true, `in_place_compact_files` will be compacted
     /// in place to filter out data that covered by `del_prefixes`.
@@ -311,6 +312,19 @@ pub struct CompactionRequest {
     /// Required version of remote compactor.
     /// Must be set to `CURRENT_COMPACTOR_VERSION`.
     pub compactor_version: u32,
+}
+
+impl CompactionRequest {
+    pub fn inner_start(&self) -> &[u8] {
+        &self.start[self.inner_key_off..]
+    }
+
+    pub fn inner_end(&self) -> &[u8] {
+        if self.inner_key_off == self.end.len() {
+            return GLOBAL_SHARD_END_KEY;
+        }
+        &self.end[self.inner_key_off..]
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -440,6 +454,7 @@ impl Engine {
             shard.ver,
             shard.start.to_vec(),
             shard.end.to_vec(),
+            shard.inner_key_off,
             cf,
             level,
         )
@@ -455,8 +470,9 @@ impl Engine {
             meta.engine_id,
             meta.id,
             meta.ver,
-            meta.start.clone(),
-            meta.end.clone(),
+            meta.range.start.to_vec(),
+            meta.range.end.to_vec(),
+            meta.range.inner_key_off,
             cf,
             level,
         )
@@ -469,6 +485,7 @@ impl Engine {
         shard_ver: u64,
         start: Vec<u8>,
         end: Vec<u8>,
+        inner_key_off: usize,
         cf: isize,
         level: usize,
     ) -> CompactionRequest {
@@ -478,6 +495,7 @@ impl Engine {
             shard_ver,
             start,
             end,
+            inner_key_off,
             destroy_range: false,
             del_prefixes: vec![],
             in_place_compact_files: vec![],
@@ -647,7 +665,7 @@ impl Engine {
         // Tables that are partially over bound.
         let mut overlaps = vec![];
         for t in &data.l0_tbls {
-            if t.biggest() < data.start || t.smallest() >= data.end {
+            if t.biggest() < data.inner_start() || t.smallest() >= data.inner_end() {
                 // -----smallest-----biggest-----[start----------end)
                 // [start----------end)-----smallest-----biggest-----
                 let mut delete = pb::TableDelete::default();
@@ -655,14 +673,14 @@ impl Engine {
                 delete.set_level(0);
                 delete.set_cf(-1);
                 deletes.push(delete);
-            } else if t.smallest() < data.start || t.biggest() >= data.end {
+            } else if t.smallest() < data.inner_start() || t.biggest() >= data.inner_end() {
                 // -----smallest-----[start----------end)-----biggest-----
                 overlaps.push((t.id(), 0, -1));
             }
         }
         data.for_each_level(|cf, lh| {
             for t in lh.tables.iter() {
-                if t.biggest() < data.start || t.smallest() >= data.end {
+                if t.biggest() < data.inner_start() || t.smallest() >= data.inner_end() {
                     // -----smallest-----biggest-----[start----------end)
                     // [start----------end)-----smallest-----biggest-----
                     let mut delete = pb::TableDelete::default();
@@ -670,7 +688,7 @@ impl Engine {
                     delete.set_level(lh.level as u32);
                     delete.set_cf(cf as i32);
                     deletes.push(delete);
-                } else if t.smallest() < data.start || t.biggest() >= data.end {
+                } else if t.smallest() < data.inner_start() || t.biggest() >= data.inner_end() {
                     // -----smallest-----[start----------end)-----biggest-----
                     overlaps.push((t.id(), lh.level as u32, cf as i32));
                 }
@@ -1129,7 +1147,7 @@ pub(crate) fn compact_l0(
             cf,
             l0_tbls.clone(),
             std::mem::take(&mut mult_cf_bot_tbls[cf]),
-            &req.start,
+            req.inner_start(),
         );
         let mut helper = CompactL0Helper::new(cf, req, compression_lvl);
         loop {
@@ -1265,7 +1283,7 @@ impl CompactL0Helper {
             skip_key: BytesMut::new(),
             safe_ts: req.safe_ts,
             max_table_size: req.max_table_size,
-            end: req.end.clone(),
+            end: req.inner_end().to_vec(),
         }
     }
 
@@ -1366,7 +1384,7 @@ pub(crate) fn compact_tables(
     let top_iter = Box::new(ConcatIterator::new_with_tables(top_tables, false, false));
     let bot_iter = Box::new(ConcatIterator::new_with_tables(bot_tables, false, false));
     let mut iter = table::new_merge_iterator(vec![top_iter, bot_iter], false);
-    iter.seek(&req.start);
+    iter.seek(req.inner_start());
 
     let mut last_key = BytesMut::new();
     let mut skip_key = BytesMut::new();
@@ -1403,7 +1421,7 @@ pub(crate) fn compact_tables(
                 if !last_key.is_empty() && builder.estimated_size() + kv_size > req.max_table_size {
                     break;
                 }
-                if key >= req.end.as_slice() {
+                if key >= req.inner_end() {
                     reach_end = true;
                     break;
                 }
@@ -1671,7 +1689,8 @@ fn compact_destroy_range(
 
     let mut deletes = vec![];
     let mut creates = vec![];
-    let del_prefixes = DeletePrefixes::unmarshal(&req.del_prefixes);
+    let mut del_prefixes = DeletePrefixes::unmarshal(&req.del_prefixes, req.inner_key_off);
+    del_prefixes.inner_key_off = req.inner_key_off;
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     for (&(id, level, cf), &new_id) in req.in_place_compact_files.iter().zip(req.file_ids.iter()) {
         let file = files.remove(&id).unwrap();
@@ -1912,10 +1931,10 @@ fn compact_trim_over_bound(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(&req.start);
+                    iter.seek(req.inner_start());
                     while iter.valid() {
                         let key = iter.key();
-                        if key >= req.end.as_slice() {
+                        if key >= req.inner_end() {
                             break;
                         }
                         builder.add(cf, key, &iter.value(), None);
@@ -1938,10 +1957,10 @@ fn compact_trim_over_bound(
                 compression_lvl,
             );
             let mut iter = t.new_iterator(false, false);
-            iter.seek(&req.start);
+            iter.seek(req.inner_start());
             while iter.valid() {
                 let key = iter.key();
-                if key >= req.end.as_slice() {
+                if key >= req.inner_end() {
                     break;
                 }
                 builder.add(key, &iter.value(), None);

@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use dashmap::{mapref::entry::Entry, DashMap};
 use file_system::IoRateLimiter;
 use fslock;
@@ -260,8 +260,7 @@ impl EngineCore {
         let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs);
         let old_data = shard.get_data();
         let data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
+            shard.range.clone(),
             old_data.del_prefixes.clone(),
             old_data.truncate_ts,
             old_data.trim_over_bound,
@@ -386,7 +385,7 @@ impl EngineCore {
             );
             if mem_tbl.get_version() > parent_snap.base_version + parent_snap.data_sequence
                 && mem_tbl.get_version() <= shard.get_base_version() + data_sequence
-                && mem_tbl.has_data_in_range(&shard.start, &shard.end)
+                && mem_tbl.has_data_in_range(shard.inner_start(), shard.inner_end())
             {
                 mem_tbls.push(mem_tbl.clone());
             }
@@ -667,4 +666,15 @@ fn free_mem(free_rx: mpsc::Receiver<CfTable>) {
         thread::sleep(Duration::from_secs(5));
         drop(tables);
     }
+}
+
+pub const KEYSPACE_HEAD: u8 = b'x';
+pub const KEYSPACE_PREFIX_LEN: usize = 4;
+
+pub fn is_keyspace_split_shard(mut start: &[u8], mut end: &[u8]) -> bool {
+    start.len() == KEYSPACE_PREFIX_LEN
+        && end.len() == KEYSPACE_PREFIX_LEN
+        && start[0] == KEYSPACE_HEAD
+        && end[0] == KEYSPACE_HEAD
+        && start.get_u32() + 1 == end.get_u32()
 }

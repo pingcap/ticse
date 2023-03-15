@@ -34,12 +34,16 @@ impl Engine {
                 split.get_keys(),
                 i,
             );
+            let range = if is_keyspace_split_shard(start_key, end_key) {
+                ShardRange::new(start_key, end_key, KEYSPACE_PREFIX_LEN)
+            } else {
+                old_shard.range.clone()
+            };
             let mut new_shard = Shard::new(
                 self.get_engine_id(),
                 &new_shard_props[i],
                 new_ver,
-                start_key,
-                end_key,
+                range,
                 self.opts.clone(),
             );
             new_shard.parent_id = old_shard.id;
@@ -91,12 +95,13 @@ impl Engine {
                     new_cfs[cf].set_level(new_level);
                 }
             }
-            let new_del_prefixes = old_data
-                .del_prefixes
-                .build_split(&new_shard.start, &new_shard.end);
+            let new_del_prefixes = old_data.del_prefixes.build_split(
+                &new_shard.start,
+                &new_shard.end,
+                new_shard.inner_key_off,
+            );
             let new_data = ShardData::new(
-                new_shard.start.clone(),
-                new_shard.end.clone(),
+                new_shard.range.clone(),
                 new_del_prefixes,
                 old_data.truncate_ts, // TODO: maybe not necessary to truncate ts on the new shard.
                 old_data.trim_over_bound,
@@ -214,8 +219,8 @@ impl Engine {
         self.prepare_update_shard_version(&old_shard, sequence);
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
         let source_snap = source.get_snapshot();
-        new_shard.start = min(old_shard.start.clone(), source_snap.start.clone().into());
-        new_shard.end = max(old_shard.end.clone(), source_snap.end.clone().into());
+        new_shard.range.start = min(old_shard.start.clone(), source_snap.start.clone().into());
+        new_shard.range.end = max(old_shard.end.clone(), source_snap.end.clone().into());
         new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         // make sure the new mem-table version is greater than source.
         let source_mem_tbl_version = source_snap.base_version + source.sequence;
@@ -261,8 +266,7 @@ impl Engine {
             new_cf_builders[2].build(),
         ];
         let data = ShardData::new(
-            new_shard.start.clone(),
-            new_shard.end.clone(),
+            new_shard.range.clone(),
             old_data.del_prefixes.clone(),
             old_data.truncate_ts,
             old_data.trim_over_bound,
@@ -296,8 +300,7 @@ impl Engine {
             engine_id,
             &old_shard.properties.to_pb(old_shard.id),
             old_shard.ver + 1,
-            &old_shard.start,
-            &old_shard.end,
+            old_shard.range.clone(),
             old_shard.opt.clone(),
         );
         new_shard.set_data(old_shard.get_data());

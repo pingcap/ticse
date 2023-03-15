@@ -74,6 +74,7 @@ message Snapshot {
   uint64 data_sequence = 8;
   repeated BlobCreate BlobCreates = 9;
   uint64 max_ts = 10;
+  uint32 inner_key_off = 11;
 }
 
 message L0Create {

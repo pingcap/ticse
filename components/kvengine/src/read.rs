@@ -180,8 +180,7 @@ impl SnapAccessCore {
         let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs);
         let old_data = shard.get_data();
         let data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
+            shard.range.clone(),
             old_data.del_prefixes.clone(),
             old_data.truncate_ts,
             old_data.trim_over_bound,
@@ -210,18 +209,20 @@ impl SnapAccessCore {
         } else {
             u64::MAX
         };
+        let data = self.data.clone();
+        let mut key = BytesMut::new();
+        key.extend_from_slice(data.prefix());
         Iterator {
             all_versions,
             reversed,
             read_ts,
-            key: BytesMut::new(),
+            key,
             val: table::Value::new(),
             inner: self.new_table_iterator(cf, reversed, fill_cache),
-            start: self.clone_start_key(),
-            end: self.clone_end_key(),
             bound: None,
             bound_include: false,
             blob_prefetcher: None,
+            data,
         }
     }
 
@@ -244,18 +245,20 @@ impl SnapAccessCore {
             self.data.blob_tbl_map.clone(),
             self.blob_table_prefetch_size,
         ));
+        let data = self.data.clone();
+        let mut key = BytesMut::new();
+        key.extend_from_slice(data.prefix());
         Iterator {
             all_versions,
             reversed,
             read_ts,
-            key: BytesMut::new(),
+            key,
             val: table::Value::new(),
             inner: self.new_table_iterator(cf, reversed, fill_cache),
-            start: self.clone_start_key(),
-            end: self.clone_end_key(),
             bound: None,
             bound_include: false,
             blob_prefetcher,
+            data,
         }
     }
 
@@ -280,6 +283,7 @@ impl SnapAccessCore {
         if version == 0 {
             version = u64::MAX;
         }
+        let key = &key[self.data.inner_key_off..];
         let mut item = Item::new();
         item.val_mem_holder = Some(vec![]);
         item.val = self.get_value(
@@ -394,10 +398,6 @@ impl SnapAccessCore {
 
     pub fn get_start_key(&self) -> &[u8] {
         self.data.start.chunk()
-    }
-
-    pub fn clone_start_key(&self) -> Bytes {
-        self.data.start.clone()
     }
 
     pub fn get_end_key(&self) -> &[u8] {
@@ -562,6 +562,7 @@ impl SnapAccessCore {
     }
 
     pub fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
+        let key = &key[self.data.inner_key_off..];
         let mut item = Item::new();
         item.val_mem_holder = Some(vec![]);
         item.val = self.get_newer_val(cf, key, version, item.val_mem_holder.as_mut().unwrap());
@@ -608,7 +609,14 @@ impl SnapAccessCore {
         table::Value::new()
     }
 
-    pub fn has_data_in_prefix(&self, prefix: &[u8]) -> bool {
+    pub fn has_data_in_prefix<'a>(&'a self, mut prefix: &'a [u8]) -> bool {
+        let shard_prefix = self.data.prefix();
+        if !prefix.starts_with(shard_prefix) {
+            if !shard_prefix.starts_with(prefix) {
+                return false;
+            }
+            prefix = shard_prefix;
+        }
         if self.data.del_prefixes.cover_prefix(prefix) {
             return false;
         }
@@ -628,11 +636,10 @@ pub struct Iterator {
     pub key: BytesMut,
     val: table::Value,
     pub inner: Box<dyn table::Iterator>,
-    start: Bytes,
-    end: Bytes,
     pub bound: Option<Bytes>,
     pub bound_include: bool,
     blob_prefetcher: Option<BlobPrefetcher>,
+    data: ShardData,
 }
 
 impl Iterator {
@@ -683,7 +690,7 @@ impl Iterator {
     }
 
     fn update_item(&mut self) {
-        self.key.truncate(0);
+        self.key.truncate(self.data.inner_key_off);
         self.key.extend_from_slice(self.inner.key());
         self.val = self.inner.value();
     }
@@ -712,12 +719,10 @@ impl Iterator {
     // the next smallest key greater than provided if iterating in the forward
     // direction. Behavior would be reversed is iterating backwards.
     pub fn seek(&mut self, key: &[u8]) {
-        if !self.reversed {
-            self.inner.seek(key);
-        } else if key.is_empty() {
+        if key.len() <= self.data.inner_key_off {
             self.inner.rewind();
         } else {
-            self.inner.seek(key);
+            self.inner.seek(&key[self.data.inner_key_off..])
         }
         self.parse_item();
     }
@@ -730,14 +735,14 @@ impl Iterator {
         self.inner.rewind();
         if self.inner.valid() {
             if self.reversed {
-                if self.inner.key() >= self.end.chunk() {
-                    self.inner.seek(self.end.chunk());
-                    if self.inner.key() == self.end.chunk() {
+                if self.inner.key() >= self.data.inner_end() {
+                    self.inner.seek(self.data.inner_end());
+                    if self.inner.key() == self.data.inner_end() {
                         self.inner.next();
                     }
                 }
-            } else if self.inner.key() < self.start.chunk() {
-                self.inner.seek(self.start.chunk())
+            } else if self.inner.key() < self.data.inner_start() {
+                self.inner.seek(self.data.inner_start())
             }
         }
         self.parse_item();
@@ -752,7 +757,7 @@ impl Iterator {
     }
 
     pub fn set_bound(&mut self, bound: Bytes, bound_include: bool) {
-        self.bound = Some(bound);
+        self.bound = Some(bound.slice(self.data.inner_key_off..));
         self.bound_include = bound_include;
     }
 
@@ -770,9 +775,9 @@ impl Iterator {
                 self.inner.key() >= bound.chunk()
             }
         } else if self.reversed {
-            self.inner.key() < self.start.chunk()
+            self.inner.key() < self.data.inner_start()
         } else {
-            self.inner.key() >= self.end.chunk()
+            self.inner.key() >= self.data.inner_end()
         }
     }
 }

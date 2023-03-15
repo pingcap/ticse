@@ -19,7 +19,7 @@ use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
 use itertools::Itertools;
-use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardStats, ShardTag};
+use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag};
 use kvenginepb as pb;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -221,11 +221,11 @@ impl BackupShard {
     }
 
     pub fn start(&self) -> &[u8] {
-        &self.meta.start
+        &self.meta.range.start
     }
 
     pub fn end(&self) -> &[u8] {
-        &self.meta.end
+        &self.meta.range.end
     }
 
     pub fn table_version(&self) -> u64 {
@@ -236,6 +236,7 @@ impl BackupShard {
 #[derive(Debug, PartialEq)]
 struct AlignedRegion {
     target_region: RawRegion,
+    inner_key_off: usize,
     backup_shards_id: Vec<u64>,
 }
 
@@ -768,6 +769,12 @@ impl BackupCluster {
     ) -> Vec<AlignedRegion> {
         let mut aligned_regions = Vec::with_capacity(sorted_target_regions.len());
         let mut idx = 0;
+        let inner_key_off = backup_shards
+            .get(sorted_backup_shards_id.first().unwrap())
+            .unwrap()
+            .meta
+            .range
+            .inner_key_off;
 
         let key_in_shard =
             |key: &[u8], shard: &BackupShard| key >= shard.start() && key < shard.end();
@@ -792,6 +799,7 @@ impl BackupCluster {
             aligned_regions.push(AlignedRegion {
                 target_region,
                 backup_shards_id: aligned_shards_id,
+                inner_key_off,
             });
         }
 
@@ -817,12 +825,15 @@ impl BackupCluster {
     ) -> (Vec<ShardMeta>, usize /* number of sstables */) {
         let mut sstables_cnt = 0;
         let mut target_shards = Vec::with_capacity(aligned_regions.len());
-        for mut region in aligned_regions {
+        for region in aligned_regions {
             let mut meta = ShardMeta::default();
             meta.id = region.target_region.id;
             meta.ver = region.target_region.epoch.version;
-            meta.start = region.target_region.take_start_key();
-            meta.end = region.target_region.take_end_key();
+            meta.range = ShardRange::new(
+                region.target_region.get_start_key(),
+                region.target_region.get_end_key(),
+                region.inner_key_off,
+            );
 
             for shard_id in region.backup_shards_id {
                 let shard = self.get_shard(shard_id).unwrap();
@@ -1218,8 +1229,7 @@ mod tests {
             let mut shard = BackupShard::default();
             shard.region_id = tuple.0;
             shard.meta.ver = tuple.1;
-            shard.meta.start = tuple.2.as_bytes().to_vec();
-            shard.meta.end = tuple.3.as_bytes().to_vec();
+            shard.meta.range = ShardRange::new(tuple.2.as_bytes(), tuple.3.as_bytes(), 0);
             // Use `ver` as raft log index, assume that the newer ver, the faster raft
             // progress.
             shard.raft_commit_index = shard.ver();
@@ -1369,11 +1379,10 @@ mod tests {
         let make_backup_shards = |regions: Vec<RawRegion>| {
             let mut shards = HashMap::with_capacity(regions.len());
             let mut shards_id = Vec::with_capacity(regions.len());
-            for mut r in regions {
+            for r in regions {
                 let mut shard = BackupShard::default();
                 shard.region_id = r.id;
-                shard.meta.start = r.take_start_key();
-                shard.meta.end = r.take_end_key();
+                shard.meta.range = ShardRange::new(r.get_start_key(), r.get_end_key(), 0);
 
                 shards_id.push(shard.region_id);
                 shards.insert(shard.region_id, shard);
@@ -1395,6 +1404,7 @@ mod tests {
                 expected.push(AlignedRegion {
                     target_region,
                     backup_shards_id: expected_regions_id[i].clone(),
+                    inner_key_off: 0,
                 });
             }
 

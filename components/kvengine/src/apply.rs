@@ -203,8 +203,7 @@ impl EngineCore {
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
 
             let new_data = ShardData::new(
-                shard.start.clone(),
-                shard.end.clone(),
+                old_data.range.clone(),
                 old_data.del_prefixes.clone(),
                 old_data.truncate_ts,
                 old_data.trim_over_bound,
@@ -234,8 +233,7 @@ impl EngineCore {
             !flushed
         });
         let new_data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
+            data.range.clone(),
             data.del_prefixes.clone(),
             data.truncate_ts,
             data.trim_over_bound,
@@ -306,8 +304,7 @@ impl EngineCore {
             }
         }
         let new_data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
+            data.range.clone(),
             data.del_prefixes.clone(),
             data.truncate_ts,
             data.trim_over_bound,
@@ -405,8 +402,7 @@ impl EngineCore {
         }
 
         let new_data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
+            shard.range.clone(),
             data.del_prefixes.clone(),
             data.truncate_ts,
             data.trim_over_bound,
@@ -479,10 +475,9 @@ impl EngineCore {
         let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
 
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
-        let done = DeletePrefixes::unmarshal(cs.get_property_value());
+        let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.inner_key_off);
         let new_data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
+            data.range.clone(),
             data.del_prefixes.split(&done),
             data.truncate_ts,
             data.trim_over_bound,
@@ -516,8 +511,7 @@ impl EngineCore {
             new_truncate_ts = None;
         }
         let new_data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
+            data.range.clone(),
             data.del_prefixes.clone(),
             new_truncate_ts,
             data.trim_over_bound,
@@ -545,8 +539,7 @@ impl EngineCore {
         let tc = cs.get_trim_over_bound();
         let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
         let new_data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
+            data.range.clone(),
             data.del_prefixes.clone(),
             data.truncate_ts,
             false,
@@ -683,8 +676,7 @@ impl EngineCore {
         let mut new_cfs = old_data.cfs.clone();
         new_cfs[0] = new_cf;
         let new_data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
+            old_data.range.clone(),
             old_data.del_prefixes.clone(),
             old_data.truncate_ts,
             old_data.trim_over_bound,
@@ -705,20 +697,19 @@ impl EngineCore {
         assert_eq!(shard.start, snap.start);
         assert_eq!(shard.end, snap.end);
 
+        let range = ShardRange::from_snap(snap);
         let snap_shard = Shard::new(
             self.get_engine_id(),
             snap.get_properties(),
             cs.shard_ver,
-            snap.start.as_slice(),
-            snap.end.as_slice(),
+            range,
             shard.opt.clone(),
         );
         let snap_data = snap_shard.get_data();
         let old_data = shard.get_data();
         let (l0_tbls, blob_tbl_map, cfs) = create_snapshot_tables(cs.get_restore_shard(), cs);
         let new_data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
+            snap_data.range.clone(),
             snap_data.del_prefixes.clone(),
             snap_data.truncate_ts,
             snap_data.trim_over_bound,
