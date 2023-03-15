@@ -2051,13 +2051,18 @@ fn major_compact_for_cf(
         req.compression_tp,
         compression_lvl,
     );
-    let mut blob_builder =
-        BlobTableBuilder::new(cur_blob_table_id, 0, NO_COMPRESSION, compression_lvl);
+    let mut blob_builder = BlobTableBuilder::new(
+        cur_blob_table_id,
+        0,
+        NO_COMPRESSION,
+        compression_lvl,
+        major_compaction.min_blob_size,
+    );
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut cnt = 0;
     let mut set = HashSet::new();
     while iter.valid() && iter.key() < req.end.as_slice() {
-        let mut val = iter.value();
+        let val = iter.value();
         let key = iter.key();
         // See if we need to skip this key.
         if !skip_key.is_empty() {
@@ -2146,37 +2151,53 @@ fn major_compact_for_cf(
             }
         }
 
+        let mut need_recompress_blob = false;
         if val.is_external_link() {
             let link = val.get_external_link();
             let blob_table = blob_tables
                 .get(&link.fid)
                 .unwrap_or_else(|| panic!("[{}] blob table {} not found", req.shard_id, link.fid));
-            val.replace_ref_with_blob(
-                blob_table
-                    .get_from_preloaded(link.offset, link.len, &mut decompressed_blob_buf)
-                    .unwrap(),
-            );
-        }
-        if val.value_len() >= major_compaction.min_blob_size as usize {
-            let (offset, len) = blob_builder.add(key, &val);
-            let mut external_link = ExternalLink::new();
-            external_link.fid = blob_builder.get_fid();
-            external_link.len = len;
-            external_link.offset = offset;
-            if !val.is_external_link() {
-                val.set_external_link();
+            if blob_table.compression_tp() != req.compression_tp
+                || blob_table.compression_lvl() != compression_lvl
+                || blob_table.min_blob_size() < major_compaction.min_blob_size
+            {
+                need_recompress_blob = true;
             }
-            // info!(
-            //     "blob";
-            //     "key" => ?key,
-            //     "sst id" => cur_sst_id,
-            //     "link" => ?external_link,
-            //     "val" => ?val.get_value(),
-            // );
-            builder.add(key, &val, Some(external_link));
+            let blob = blob_table
+                .get_from_preloaded(
+                    link.offset,
+                    link.len,
+                    need_recompress_blob,
+                    &mut decompressed_blob_buf,
+                )
+                .unwrap();
+            if !need_recompress_blob || blob.len() >= major_compaction.min_blob_size as usize {
+                let (offset, len) = blob_builder.add_blob(key, blob, need_recompress_blob);
+                let mut external_link = ExternalLink::new();
+                external_link.fid = blob_builder.get_fid();
+                external_link.len = len;
+                external_link.offset = offset;
+                builder.add(key, &val, Some(external_link));
+            } else {
+                let mut new_val_buf = Vec::with_capacity(val.encoded_size());
+                val.encode(&mut new_val_buf);
+                new_val_buf.truncate(table::VALUE_OFF + val.user_meta_len());
+                new_val_buf.extend_from_slice(blob);
+                let new_val = table::Value::decode(&new_val_buf);
+                builder.add(key, &new_val, None);
+            }
         } else {
             assert!(!val.is_external_link());
-            builder.add(key, &val, None);
+            if val.value_len() >= major_compaction.min_blob_size as usize {
+                let (offset, len) = blob_builder.add(key, &val);
+                let mut external_link = ExternalLink::new();
+                external_link.fid = blob_builder.get_fid();
+                external_link.len = len;
+                external_link.offset = offset;
+                builder.add(key, &val, Some(external_link));
+            } else {
+                builder.add(key, &val, None);
+            }
         }
         iter.next_all_version();
     }

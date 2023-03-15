@@ -6,12 +6,14 @@ use std::{
     fmt::{Debug, Formatter},
     marker::PhantomData,
     ops::Deref,
+    slice,
     sync::{Arc, Mutex},
 };
 
 use bytes::{Buf, Bytes, BytesMut};
 use kvenginepb as pb;
 use protobuf::Message;
+use table::ExternalLink;
 
 use crate::{
     table::{
@@ -33,6 +35,9 @@ pub struct Item<'a> {
     // (or impossible) to manage the life time. e.g. During point get, caller does not hold the
     // memory as in scan (held by the iterator).
     val_mem_holder: Option<Vec<u8>>,
+
+    owned_blob: Option<Vec<u8>>,
+    blob: Option<&'a [u8]>,
 }
 
 impl std::ops::Deref for Item<'_> {
@@ -50,6 +55,28 @@ impl Item<'_> {
             path: AccessPath::default(),
             phantom: Default::default(),
             val_mem_holder: None,
+            owned_blob: None,
+            blob: None,
+        }
+    }
+
+    pub fn get_value(&self) -> &[u8] {
+        if let Some(blob) = &self.blob {
+            &blob
+        } else if let Some(owned_blob) = &self.owned_blob {
+            &owned_blob
+        } else {
+            self.val.get_value()
+        }
+    }
+
+    pub fn value_len(&self) -> usize {
+        if let Some(blob) = &self.blob {
+            blob.len()
+        } else if let Some(owned_blob) = &self.owned_blob {
+            owned_blob.len()
+        } else {
+            self.val.value_len()
         }
     }
 }
@@ -220,6 +247,8 @@ impl SnapAccessCore {
             blob_table_map: None,
             blob_prefetcher: None,
             blob_prefetch_size: 0,
+            blob_ptr: std::ptr::null(),
+            blob_size: 0,
         }
     }
 
@@ -253,6 +282,8 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             // TODO: make it configurable
             blob_prefetch_size: 1024 * 1024,
+            blob_ptr: std::ptr::null(),
+            blob_size: 0,
         }
     }
 
@@ -273,6 +304,10 @@ impl SnapAccessCore {
             &mut item.path,
             item.val_mem_holder.as_mut().unwrap(),
         );
+        if item.val.is_external_link() {
+            let external_link = item.val.get_external_link();
+            item.owned_blob = Some(self.fetch_blob(&external_link));
+        }
         item
     }
 
@@ -284,11 +319,9 @@ impl SnapAccessCore {
     // outputs:
     //     val_mem_holder = [meta, user_value (blob data)],
     //     ret = [meta, &user_value] (decoded from the new val_mem_holder)
-    pub fn fetch_blob(&self, v: &table::Value, val_mem_holder: &mut Vec<u8>) -> table::Value {
-        assert!(v.is_external_link());
+    pub fn fetch_blob(&self, blob_link: &ExternalLink) -> Vec<u8> {
         if let Some(blob_table_map) = &self.data.blob_tbl_map {
-            let external_link = v.get_external_link();
-            let blob_table = blob_table_map.get(&external_link.fid).unwrap_or_else(|| {
+            let blob_table = blob_table_map.get(&blob_link.fid).unwrap_or_else(|| {
                 // let blobs = blob_table_map
                 //     .iter()
                 //     .map(|(fid, _)| *fid)
@@ -296,22 +329,14 @@ impl SnapAccessCore {
                 // info!("[{}] fetch blob file failed, fids: {:?} ", self.tag, blobs);
                 panic!(
                     "[{}] Trying to fetch a blob but the file id map is missing: {}",
-                    self.tag, external_link.fid
+                    self.tag, blob_link.fid
                 )
             });
-            let blob = blob_table
-                .get(external_link.offset, external_link.len)
-                .unwrap();
-            let new_val_size = blob.len() + table::VALUE_OFF + v.user_meta_len();
-            val_mem_holder.resize(new_val_size, 0);
-            // Keep the meta as it is, while copy the blob to the value.
-            val_mem_holder[(table::VALUE_OFF + v.user_meta_len())..].copy_from_slice(&blob);
-            table::Value::decode(val_mem_holder.as_slice())
+            return blob_table.get(blob_link.offset, blob_link.len).unwrap();
         } else {
             panic!(
                 "[{}] Trying to fetch a blob but the file id map is missing: {}",
-                self.tag,
-                v.get_external_link().fid
+                self.tag, blob_link.fid
             )
         }
     }
@@ -335,7 +360,6 @@ impl SnapAccessCore {
             };
             path.mem_table += 1;
             if v.is_valid() {
-                assert!(!v.is_external_link());
                 val_mem_holder.resize(v.encoded_size(), 0);
                 v.encode(val_mem_holder.as_mut_slice());
                 return table::Value::decode(val_mem_holder.as_slice());
@@ -347,14 +371,6 @@ impl SnapAccessCore {
                 let v = tbl.get(key, version, key_hash, val_mem_holder);
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
-                    if v.is_external_link() {
-                        // info!("fetching blob from l0"; "key" => ?key, "cf" => cf, "l0" =>l0.id(),
-                        // "blob fid" => v.get_external_link().fid);
-                        let new_v = self.fetch_blob(&v, val_mem_holder);
-                        // info!("fetching blob from ln done"; "val_len" => new_v.value_len(), "val"
-                        // => ?new_v.get_value());
-                        return new_v;
-                    }
                     return v;
                 }
             }
@@ -364,14 +380,6 @@ impl SnapAccessCore {
             let v = lh.get(key, version, key_hash, val_mem_holder);
             path.ln += 1;
             if v.is_valid() {
-                if v.is_external_link() {
-                    // info!("fetching blob from ln"; "key" => ?key, "cf" => cf, "l0"
-                    // =>lh.get_table(key).unwrap().id(), "blob fid" => v.get_external_link().fid);
-                    let new_v = self.fetch_blob(&v, val_mem_holder);
-                    // info!("fetching blob from ln done"; "val_len" => new_v.value_len(), "val" =>
-                    // ?new_v.get_value());
-                    return new_v;
-                }
                 return v;
             }
         }
@@ -627,9 +635,6 @@ impl SnapAccessCore {
             if let Some(tbl) = &l0.get_cf(cf) {
                 let v = tbl.get_newer(key, version, key_hash, val_mem_holder);
                 if v.is_valid() {
-                    if v.is_external_link() {
-                        return self.fetch_blob(&v, val_mem_holder);
-                    }
                     return v;
                 }
             }
@@ -638,9 +643,6 @@ impl SnapAccessCore {
         for lh in &scf.levels {
             let v = lh.get_newer(key, version, key_hash, val_mem_holder);
             if v.is_valid() {
-                if v.is_external_link() {
-                    return self.fetch_blob(&v, val_mem_holder);
-                }
                 return v;
             }
         }
@@ -674,7 +676,11 @@ pub struct Iterator {
     blob_table_map: Option<HashMap<u64, BlobTable>>,
     blob_prefetcher: Option<BlobPrefetcher>,
     blob_prefetch_size: usize,
+    blob_ptr: *const u8,
+    blob_size: usize,
 }
+
+unsafe impl Send for Iterator {}
 
 impl Iterator {
     pub fn valid(&self) -> bool {
@@ -691,6 +697,8 @@ impl Iterator {
             path: AccessPath::default(),
             phantom: Default::default(),
             val_mem_holder: None,
+            owned_blob: None,
+            blob: unsafe { Some(slice::from_raw_parts(self.blob_ptr, self.blob_size)) },
         }
     }
 
@@ -707,7 +715,7 @@ impl Iterator {
         self.parse_item();
     }
 
-    fn update_item(&mut self) {
+    fn update_item<'a>(&'a mut self) {
         self.key.truncate(0);
         self.key.extend_from_slice(self.inner.key());
         self.val = self.inner.value();
@@ -724,11 +732,11 @@ impl Iterator {
                     if prefetcher.blob_table_id() != external_link.fid {
                         prefetcher.reset_blob_table(blob_tbl.clone());
                     }
-                    self.val.replace_ref_with_blob(
-                        prefetcher
-                            .get(external_link.fid, external_link.offset, external_link.len)
-                            .unwrap(),
-                    );
+                    let blob = prefetcher
+                        .get(external_link.fid, external_link.offset, external_link.len)
+                        .unwrap();
+                    self.blob_ptr = blob.as_ptr();
+                    self.blob_size = blob.len();
                 } else {
                     panic!("blob table not found for fid {}", external_link.fid);
                 }

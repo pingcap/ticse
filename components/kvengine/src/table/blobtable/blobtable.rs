@@ -98,18 +98,20 @@ impl BlobTable {
         }
     }
 
-    // If data is compressed, the buf will be used to store decompressed data, and
-    // the returned slice is a reference to the decompressed data. Otherwise,
-    // the returned slice is a reference to the original data.
+    // If data is compressed and the caller want it to be decpressed, the buf will
+    // be used to store decompressed data, and the returned slice is a reference
+    // to the decompressed data. Otherwise, the returned slice is a reference to
+    // the original data.
     pub fn get_from_preloaded<'a>(
         &'a self,
         offset: u32,
         size: u32,
+        need_decompress: bool,
         buf: &'a mut Vec<u8>,
     ) -> Result<&[u8]> {
         let data = &self.preloaded_data.as_ref().unwrap()
             [offset as usize..offset as usize + BLOB_ENTRY_VALUE_OFFSET + size as usize];
-        if self.decompress(data, size, buf)? {
+        if need_decompress && self.decompress(data, size, buf)? {
             Ok(buf.as_slice())
         } else {
             Ok(&data[BLOB_ENTRY_VALUE_OFFSET..])
@@ -195,6 +197,18 @@ impl BlobTable {
 
     pub fn total_blob_size(&self) -> u64 {
         self.footer.total_blob_size
+    }
+
+    pub fn compression_tp(&self) -> u8 {
+        self.footer.compression_type
+    }
+
+    pub fn compression_lvl(&self) -> i32 {
+        self.footer.compression_lvl
+    }
+
+    pub fn min_blob_size(&self) -> u32 {
+        self.footer.min_blob_size
     }
 }
 
@@ -307,7 +321,8 @@ mod tests {
     #[test]
     fn test_basic() {
         let mut rng = rand::thread_rng();
-        let mut builder = super::BlobTableBuilder::new(0, 0, sstable::builder::NO_COMPRESSION, 0);
+        let mut builder =
+            super::BlobTableBuilder::new(0, 0, sstable::builder::NO_COMPRESSION, 0, 0);
         let mut test_data = Vec::new();
         let meta: u8 = 0;
 
@@ -344,7 +359,8 @@ mod tests {
 
     #[test]
     fn test_prefetcher() {
-        let mut builder = super::BlobTableBuilder::new(0, 0, sstable::builder::NO_COMPRESSION, 0);
+        let mut builder =
+            super::BlobTableBuilder::new(0, 0, sstable::builder::NO_COMPRESSION, 0, 0);
         let mut offsets = Vec::new();
         for i in 0..100 {
             let key_str = format!("key_{:03}", i);

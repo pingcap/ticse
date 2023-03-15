@@ -55,6 +55,8 @@ pub struct BlobFooter {
     pub compression_type: u8,
     pub checksum_type: u8,
     pub blob_format_version: u16,
+    pub compression_lvl: i32,
+    pub min_blob_size: u32,
     pub magic: u32,
 }
 
@@ -90,19 +92,27 @@ pub struct BlobTableBuilder {
     checksum_tp: u8,
     compression_tp: u8,
     compression_lvl: i32,
+    min_blob_size: u32,
     total_blob_size: u64,
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
 }
 
 impl BlobTableBuilder {
-    pub fn new(fid: u64, checksum_tp: u8, compression_tp: u8, compression_lvl: i32) -> Self {
+    pub fn new(
+        fid: u64,
+        checksum_tp: u8,
+        compression_tp: u8,
+        compression_lvl: i32,
+        min_blob_size: u32,
+    ) -> Self {
         Self {
             fid,
             buf: vec![],
             checksum_tp,
             compression_tp,
             compression_lvl,
+            min_blob_size,
             total_blob_size: 0,
             smallest_key: vec![],
             biggest_key: vec![],
@@ -118,41 +128,38 @@ impl BlobTableBuilder {
         self.smallest_key.clear();
     }
 
-    pub fn add(&mut self, key: &[u8], value: &Value) -> (BlobOffset, ValueLength) {
-        if value.value_len() > BlobOffset::max_value() as usize {
-            panic!(
-                "value length {} exceeds max value length {}",
-                value.value_len(),
-                BlobOffset::max_value()
-            );
-        }
-        if self.total_blob_size as usize + value.value_len() > BlobOffset::max_value() as usize {
-            panic!(
-                "total blob size {} exceeds max blob size {}",
-                self.total_blob_size as usize + value.value_len(),
-                BlobOffset::max_value()
-            );
-        }
+    pub fn add_blob(
+        &mut self,
+        key: &[u8],
+        blob: &[u8],
+        need_compress_blob: bool,
+    ) -> (BlobOffset, ValueLength) {
+        assert!(blob.len() >= self.min_blob_size as usize);
+        assert!(blob.len() <= ValueLength::max_value() as usize);
+        assert!(self.total_blob_size as usize + blob.len() <= BlobOffset::max_value() as usize);
         if self.smallest_key.is_empty() {
             self.smallest_key = key.to_vec();
         }
         if self.biggest_key.as_slice() < key {
             self.biggest_key = key.to_vec();
         }
-        self.total_blob_size += value.value_len() as u64;
+        self.total_blob_size += blob.len() as u64;
 
         let begin_off = self.buf.len();
         self.buf.resize(self.buf.len() + BLOB_ENTRY_META_SIZE, 0);
-        let compressed_len = match self.compression_tp {
-            NO_COMPRESSION => {
-                self.buf.extend_from_slice(value.get_value());
-                value.value_len()
+        let compressed_len = if need_compress_blob {
+            match self.compression_tp {
+                NO_COMPRESSION => {
+                    self.buf.extend_from_slice(blob);
+                    blob.len()
+                }
+                LZ4_COMPRESSION => Self::compress_lz4(blob, &mut self.buf),
+                ZSTD_COMPRESSION => Self::compress_zstd(blob, self.compression_lvl, &mut self.buf),
+                _ => panic!("unexpected compression type {}", self.compression_tp),
             }
-            LZ4_COMPRESSION => Self::compress_lz4(value.get_value(), &mut self.buf),
-            ZSTD_COMPRESSION => {
-                Self::compress_zstd(value.get_value(), self.compression_lvl, &mut self.buf)
-            }
-            _ => panic!("unexpected compression type {}", self.compression_tp),
+        } else {
+            self.buf.extend_from_slice(blob);
+            blob.len()
         };
 
         let mut checksum = 0u32;
@@ -166,6 +173,10 @@ impl BlobTableBuilder {
             compressed_len as ValueLength,
         ); // put compressed length at the reserved place.
         (begin_off as BlobOffset, compressed_len as ValueLength)
+    }
+
+    pub fn add(&mut self, key: &[u8], value: &Value) -> (BlobOffset, ValueLength) {
+        self.add_blob(key, value.get_value(), true)
     }
 
     fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> usize {
@@ -230,6 +241,8 @@ impl BlobTableBuilder {
         footer.compression_type = self.compression_tp;
         footer.checksum_type = self.checksum_tp;
         footer.blob_format_version = BLOB_FORMAT_V1;
+        footer.compression_lvl = self.compression_lvl;
+        footer.min_blob_size = self.min_blob_size;
         footer.magic = BLOB_MAGIC_NUMBER;
         buf.extend_from_slice(footer.marshal());
         buf.freeze()
