@@ -15,7 +15,6 @@ bstr = "0.2"
 byteorder = "1.2"
 bytes = "1.0"
 chrono = "0.4"
-clap = { version = "3.2", features = ["derive"] }
 cloud_server = { workspace = true }
 engine_traits = { workspace = true }
 etcd-client = { git = "https://github.com/pingcap/etcd-client", rev = "14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e", features = ["pub-response-field", "tls-openssl-vendored"] }
@@ -48,4 +47,3 @@ tikv = { workspace = true }
 tikv-client = { version = "0.1.0", git = "http://github.com/tikv/client-rust.git", rev = "a675082f7569a305100ee5605ebee756d3c346b9", default-features = false, features = ["protobuf-codec"] }
 tikv_util = { workspace = true }
 tokio = { version = "1.12", features = ["full"] }
-toml = "0.5"
