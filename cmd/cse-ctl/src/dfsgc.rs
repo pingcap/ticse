@@ -31,17 +31,27 @@ use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
 
 /// DFS GC Rules:
 ///
-/// 1. If the file is in used, do nothing. Otherwise,
+/// * For files with last modified time later than `start_time_safe_interval`,
+///   do nothing.
 ///
-/// 2. If the file is NOT removed, remove it. Otherwise,
+/// * For files IN USED: If it's removed, retain it. Also write a warning in
+///   logs.
 ///
-/// 3. The file will be permanently removed when:
-///   3a. The file IS removed, and,
-///   3b. `gc_lifetime` is configured, and,
-///   3c. the duration since file creation has been longer than `gc_lifetime`.
+/// * For files NOT in used:
 ///
-/// (A file is "removed" when it's tagged with "delete=true" or in "STANDARD_IA"
-/// storage class)
+///     1. The file will be removed if it's NOT removed.
+///
+///     2. The file will be permanently removed when:
+///
+///         2a. The file IS removed, and,
+///
+///         2b. `gc_lifetime` is configured, and,
+///
+///         2c. the duration since file last modified has been longer than
+/// `gc_lifetime`.
+///
+/// * A file is "removed" when it's tagged with "delete=true" or in
+///   "STANDARD_IA" storage class.
 
 /// DFSGC arguments
 #[derive(Args)]
@@ -68,7 +78,7 @@ pub struct DfsGcArgs {
     #[clap(long, default_value = "1h")]
     pub start_time_safe_interval: ReadableDuration,
 
-    /// The method to check in-used files are removed or not. Options: ["all",
+    /// The method to check files are removed or not. Options: ["all",
     /// "storage-class"].
     /// "all": check by tagging and storage class.
     /// "storage-class": check by storage class only.
