@@ -18,7 +18,7 @@ mod native_backup;
 mod replica_read;
 mod truncate_ts;
 
-static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
+static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(200);
 
 pub(crate) fn alloc_node_id() -> u16 {
     let node_id = NODE_ALLOCATOR.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
