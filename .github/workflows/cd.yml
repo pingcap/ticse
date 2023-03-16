@@ -48,8 +48,6 @@ jobs:
     name: Create Multi-Architecture Image
     runs-on: arm64
     needs: ["build-arm64", "build-amd64"]
-    env:
-      GCR_IMAGE: gcr.io/pingcap-public/serverless/tikv-cse:v6.6.0
     steps:
       - name: create-manifest
         run: |
@@ -60,17 +58,26 @@ jobs:
         run: |
           docker manifest push xexplorersun/tikv:cse-${{ github.sha }}
 
+  sync-image:
+    name: Sync image to GCR for tests
+    runs-on: arm64
+    needs: ["multi-arch"]
+    if: ${{ inputs.overwrite_gcr || github.ref == 'refs/heads/cloud-engine' }}
+    env:
+      GCR_IMAGE: gcr.io/pingcap-public/serverless/tikv-cse:v6.6.0
+    steps:
       - name: Set up Cloud SDK
-        if: ${{ inputs.overwrite_gcr || github.ref == 'refs/heads/cloud-engine' }}
         uses: google-github-actions/setup-gcloud@v0
 
       - name: Configure Gcloud
-        if: ${{ inputs.overwrite_gcr || github.ref == 'refs/heads/cloud-engine' }}
         run: |
           gcloud auth configure-docker gcr.io --quiet
 
-      - name: Push manifest to GCR
-        if: ${{ inputs.overwrite_gcr || github.ref == 'refs/heads/cloud-engine' }}
+      - name: Install regctl
         run: |
-          docker manifest annotate xexplorersun/tikv:cse-${{ github.sha }} ${{ env.GCR_IMAGE }}
-          docker manifest push ${{ env.GCR_IMAGE }}
+          wget -q https://github.com/regclient/regclient/releases/download/v0.4.0/regctl-linux-arm64
+          chmod +x regctl-linux-arm64
+
+      - name: Sync image to GCR
+        run: |
+          ./regctl-linux-arm64 image copy xexplorersun/tikv:cse-${{ github.sha }} ${{ env.GCR_IMAGE }} -v info
