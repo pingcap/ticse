@@ -925,6 +925,13 @@ impl StatusServer {
                             ));
                         }
 
+                        info!(
+                            "{} status req method {:?}, path {}",
+                            engine.get_engine_id(),
+                            method,
+                            path
+                        );
+
                         match (method, path.as_ref()) {
                             (Method::GET, "/metrics") => {
                                 Self::handle_get_metrics(req, &cfg_controller)

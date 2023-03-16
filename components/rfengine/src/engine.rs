@@ -511,6 +511,11 @@ impl RfEngineCore {
     }
 
     pub fn backup(&self, mut task: BackupTask) {
+        info!(
+            "{} backup task, offset {}",
+            self.get_engine_id(),
+            task.file_off
+        );
         let writer = self.writer.lock().unwrap();
         task.file_off = writer.file_off;
         self.task_sender.send(Task::Backup(task)).unwrap();
