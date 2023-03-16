@@ -18,9 +18,7 @@ mod native_backup;
 mod replica_read;
 mod truncate_ts;
 
-// Start from 200 to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.
-// TODO: Revert to start from 1.
-static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(200);
+static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 
 pub(crate) fn alloc_node_id() -> u16 {
     let node_id = NODE_ALLOCATOR.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
