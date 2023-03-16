@@ -16,6 +16,8 @@ fn i_to_val(i: usize) -> Vec<u8> {
     format!("val{:08}", i).into_bytes().repeat(10)
 }
 
+// Start from 400 to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.
+// TODO: Start from 1.
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(400);
 
 pub(crate) fn alloc_node_id() -> u16 {
