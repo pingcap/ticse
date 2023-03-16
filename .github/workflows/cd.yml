@@ -5,6 +5,11 @@ on:
     branches:
       - cloud-engine
   workflow_dispatch:
+    inputs:
+      overwrite_gcr:
+        description: "overwrite gcr daily-run imagee"
+        type: boolean
+        default: false
 
 jobs:
   build-arm64:
@@ -52,3 +57,22 @@ jobs:
       - name: push-manifest
         run: |
           docker manifest push xexplorersun/tikv:cse-${{ github.sha }}
+  gcr:
+    name: Push Multi-Architecture Image to GCR for test
+    runs-on: arm64
+    needs: ["multi-arch"]
+    env:
+      GCR_IMAGE: gcr.io/pingcap-public/serverless/tikv-cse:v6.6.0
+    if: ${{ inputs.overwrite_gcr || github.ref == 'refs/heads/cloud-engine' }}
+    steps:
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v0
+
+      - name: Configure Gcloud
+        run: |
+          gcloud auth configure-docker gcr.io --quiet
+
+      - name: Push manifest to GCR
+        run: |
+          docker tag xexplorersun/tiflash:cse-${{ github.sha }} ${{ env.GCR_IMAGE }}
+          docker manifest push ${{ env.GCR_IMAGE }}
