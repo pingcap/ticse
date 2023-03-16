@@ -113,8 +113,8 @@ impl StatusServer {
             .enable_all()
             .worker_threads(status_thread_pool_size)
             .thread_name("status-server")
-            .after_start_wrapper(|| debug!("Status server started"))
-            .before_stop_wrapper(|| debug!("stopping status server"))
+            .after_start_wrapper(|| info!("Status server started"))
+            .before_stop_wrapper(|| info!("stopping status server"))
             .build()?;
 
         let (tx, rx) = oneshot::channel::<()>();
@@ -778,6 +778,7 @@ impl StatusServer {
     }
 
     pub fn stop(self) {
+        info!("{} status server stop", self.kvengine.get_engine_id());
         let _ = self.tx.send(());
         self.thread_pool.shutdown_timeout(Duration::from_secs(3));
     }
