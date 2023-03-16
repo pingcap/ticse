@@ -845,6 +845,10 @@ impl TikvServer {
                 error_unknown!(%e; "failed to bind addr for status service");
             } else {
                 self.to_stop.push(status_server);
+                info!(
+                    "status server startup, addr: {}",
+                    self.config.server.status_addr
+                );
             }
         }
     }
