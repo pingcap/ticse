@@ -24,7 +24,7 @@ fn start_cluster_and_full_backup(
     backup_name: String,
     dfs_config: DFSConfig,
 ) -> (rfenginepb::ClusterBackupMeta, client::RefStore) {
-    let nodes = Vec::from_iter((0..NODES_SIZE).into_iter().map(|_| alloc_node_id()));
+    let nodes = Vec::from_iter((0..NODES_SIZE).into_iter().map(|_| alloc_node_id() + 1000));
     let mut cluster = ServerCluster::new(nodes, |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
     });
