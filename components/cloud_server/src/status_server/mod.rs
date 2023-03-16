@@ -999,7 +999,10 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
                                 Self::ingest_files(req, router).await
                             }
-                            _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
+                            (method, path) => Ok(make_response(
+                                StatusCode::NOT_FOUND,
+                                format!("path not found, method {:?}, path {}", method, path),
+                            )),
                         }
                     }
                 }))
