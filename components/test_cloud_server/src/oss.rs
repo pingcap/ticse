@@ -442,7 +442,6 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "cse_test".to_string(),
-            None,
         );
 
         let runtime = s3fs.get_runtime();
@@ -514,7 +513,6 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "cse_test".to_string(),
-            None,
         );
 
         let runtime = s3fs.get_runtime();

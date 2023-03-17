@@ -27,11 +27,7 @@ use native_br::{
 };
 use pd_client::RpcClient;
 use security::SecurityConfig;
-use tikv_util::{
-    box_err,
-    config::{ReadableDuration, ReadableSize},
-    error, info, warn,
-};
+use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
 
 /// DFS GC Rules:
 ///
@@ -82,14 +78,6 @@ pub struct DfsGcArgs {
     #[clap(long, default_value = "1h")]
     pub start_time_safe_interval: ReadableDuration,
 
-    /// The threshold to treat S3 file as small in size string (see
-    /// `ReadableSize`).
-    ///
-    /// On removing, NOT small files will be moved to STANDARD_IA storage class
-    /// for cost efficiency.
-    #[clap(long)]
-    pub s3_small_file_threshold: Option<ReadableSize>,
-
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
@@ -109,7 +97,14 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
 
     let start_after = arg.start.unwrap_or_default();
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
-    let s3fs = S3Fs::from_config(config.dfs);
+    let s3fs = S3Fs::new(
+        config.dfs.prefix,
+        config.dfs.s3_endpoint,
+        config.dfs.s3_key_id,
+        config.dfs.s3_secret_key,
+        config.dfs.s3_region,
+        config.dfs.s3_bucket,
+    );
     let start_time_safe_interval =
         chrono::Duration::from_std(Duration::from(arg.start_time_safe_interval)).unwrap();
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
@@ -178,7 +173,6 @@ impl DfsGcConfig {
         if args.key.exists() {
             config.security.key_path = args.key.to_str().unwrap().to_owned();
         }
-        config.dfs.s3_small_file_threshold_bytes = args.s3_small_file_threshold.map(|s| s.0);
         config.dfs.override_from_env();
 
         if config.data_dir.is_empty() {
@@ -331,11 +325,8 @@ impl GcWorker {
             }
         }
         info!(
-            "start remove garbage files after {}, start_time {}, gc lifetime {:?}, small file threshold {}",
-            start_after,
-            start_time,
-            self.gc_lifetime,
-            self.s3fs.small_file_threshold(),
+            "start remove garbage files after {}, start_time {}, gc lifetime {:?}",
+            start_after, start_time, self.gc_lifetime
         );
 
         let mut stat = GcStat::default();

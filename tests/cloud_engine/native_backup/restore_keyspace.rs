@@ -239,7 +239,14 @@ fn test_restore_keyspace_impl(
 
     // Restore keyspace.
     let dfs_config = dfs_config.clone();
-    let s3fs = Arc::new(S3Fs::from_config(dfs_config));
+    let s3fs = Arc::new(S3Fs::new(
+        dfs_config.prefix,
+        dfs_config.s3_endpoint,
+        dfs_config.s3_key_id,
+        dfs_config.s3_secret_key,
+        dfs_config.s3_region,
+        dfs_config.s3_bucket,
+    ));
     restore_keyspace::restore_keyspace(
         keyspace_id,
         &backup_name,

@@ -28,7 +28,7 @@ use rusoto_s3::{
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
-use crate::dfs::{self, metrics::*, DFSConfig, Dfs, Options};
+use crate::dfs::{self, metrics::*, Dfs, Options};
 
 const MAX_RETRY_COUNT: u32 = 9;
 const RETRY_SLEEP_MS: u64 = 500;
@@ -38,7 +38,8 @@ const READ_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub const STORAGE_CLASS_DEFAULT: &str = "STANDARD";
 pub const STORAGE_CLASS_STANDARD_IA: &str = "STANDARD_IA";
-pub const SMALL_FILE_THRESHOLD_BYTES: u64 = 500 * 1024; // 500KB
+
+const SMALL_FILE_THRESHOLD_BYTES: u64 = 1024 * 1024; // 1MB
 
 #[derive(Clone)]
 pub struct S3Fs {
@@ -53,30 +54,11 @@ impl S3Fs {
         secret_key: String,
         region: String,
         bucket: String,
-        small_file_threshold_bytes: Option<u64>,
     ) -> Self {
         let core = Arc::new(S3FsCore::new(
-            endpoint,
-            key_id,
-            secret_key,
-            region,
-            bucket,
-            prefix,
-            small_file_threshold_bytes.unwrap_or(SMALL_FILE_THRESHOLD_BYTES),
+            endpoint, key_id, secret_key, region, bucket, prefix,
         ));
         Self { core }
-    }
-
-    pub fn from_config(config: DFSConfig) -> Self {
-        Self::new(
-            config.prefix,
-            config.s3_endpoint,
-            config.s3_key_id,
-            config.s3_secret_key,
-            config.s3_region,
-            config.s3_bucket,
-            config.s3_small_file_threshold_bytes,
-        )
     }
 
     #[cfg(test)]
@@ -88,7 +70,6 @@ impl S3Fs {
                 "local".to_string(),
                 bucket,
                 prefix,
-                SMALL_FILE_THRESHOLD_BYTES,
             )),
         }
     }
@@ -110,12 +91,6 @@ pub struct S3FsCore {
     prefix: String,
     runtime: tokio::runtime::Runtime,
     virtual_host: bool,
-
-    /// The threshold to treat S3 file as small, in bytes.
-    ///
-    /// On removing, NOT small files will be moved to STANDARD_IA storage class
-    /// for cost efficiency.
-    small_file_threshold_bytes: u64,
 }
 
 impl S3FsCore {
@@ -126,7 +101,6 @@ impl S3FsCore {
         region: String,
         bucket: String,
         prefix: String,
-        small_file_threshold_bytes: u64,
     ) -> Self {
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
@@ -157,14 +131,7 @@ impl S3FsCore {
         } else {
             endpoint
         };
-        Self::new_with_s3_client(
-            s3c,
-            endpoint,
-            region,
-            bucket,
-            prefix,
-            small_file_threshold_bytes,
-        )
+        Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix)
     }
 
     pub fn new_with_s3_client(
@@ -173,7 +140,6 @@ impl S3FsCore {
         region: String,
         bucket: String,
         mut prefix: String,
-        small_file_threshold_bytes: u64,
     ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -208,12 +174,7 @@ impl S3FsCore {
             prefix,
             runtime,
             virtual_host,
-            small_file_threshold_bytes,
         }
-    }
-
-    pub fn small_file_threshold(&self) -> u64 {
-        self.small_file_threshold_bytes
     }
 
     pub fn file_key(&self, file_id: u64) -> String {
@@ -733,7 +694,7 @@ impl S3FsCore {
     pub fn choose_storage_class_for_removed_files(&self, file_len: Option<u64>) -> &'static str {
         // STORAGE_CLASS_STANDARD_IA is more cost efficient than STORAGE_CLASS_STANDARD
         // for NOT small files.
-        if file_len.is_some() && file_len.unwrap() > self.small_file_threshold_bytes {
+        if file_len.is_some() && file_len.unwrap() > SMALL_FILE_THRESHOLD_BYTES {
             STORAGE_CLASS_STANDARD_IA
         } else {
             STORAGE_CLASS_DEFAULT

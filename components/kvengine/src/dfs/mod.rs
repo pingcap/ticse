@@ -40,7 +40,7 @@ pub trait Dfs: Sync + Send {
     /// remove removes the file from the DFS.
     /// `file_len` is used to choose proper storage class for cost
     /// efficiency, in bytes.
-    /// Pass `None` if file_len is unknown when invoke this method.
+    /// `None` if file_len is unknown when invoke this method.
     async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options);
 
     /// Remove the file from DFS permanently.
