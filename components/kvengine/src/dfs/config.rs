@@ -25,6 +25,12 @@ pub struct Config {
     pub remote_analyzer_addr: String,
 
     pub allow_fallback_local: bool,
+
+    /// The threshold to treat S3 file as small, in bytes.
+    /// See `S3FsCore.small_file_threshold_bytes`.
+    ///
+    /// `None` to use default value from `S3Fs`.
+    pub s3_small_file_threshold_bytes: Option<u64>,
 }
 
 impl Default for Config {
@@ -40,6 +46,7 @@ impl Default for Config {
             zstd_compression_level: "".to_string(),
             remote_analyzer_addr: "".to_string(),
             allow_fallback_local: true,
+            s3_small_file_threshold_bytes: None,
         }
     }
 }
@@ -78,5 +85,12 @@ impl Config {
         );
 
         Self::env_or_default_bool("DFS_ALLOW_FALLBACK_LOCAL", &mut self.allow_fallback_local);
+
+        self.s3_small_file_threshold_bytes = env::var("DFS_S3_SMALL_SIZE_THRESHOLD_BYTES")
+            .map(|s| {
+                s.parse::<u64>()
+                    .expect("parse env DFS_S3_SMALL_SIZE_THRESHOLD_BYTES")
+            })
+            .ok();
     }
 }

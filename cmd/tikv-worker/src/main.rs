@@ -151,14 +151,7 @@ fn main() {
     }
 
     info!("config is {:?}", &config);
-    let dfs = Arc::new(kvengine::dfs::S3Fs::new(
-        config.dfs.prefix,
-        config.dfs.s3_endpoint,
-        config.dfs.s3_key_id,
-        config.dfs.s3_secret_key,
-        config.dfs.s3_region,
-        config.dfs.s3_bucket,
-    ));
+    let dfs = Arc::new(kvengine::dfs::S3Fs::from_config(config.dfs.clone()));
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()

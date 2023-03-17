@@ -21,14 +21,7 @@ const MAX_TXN_OPTS: usize = 128; // Default configuration in etcd server.
 
 pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &str) {
     let dfs_conf = config.dfs.clone();
-    let s3fs = S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    );
+    let s3fs = S3Fs::from_config(dfs_conf);
     let cluster_backup = get_cluster_backup_meta(&s3fs, name);
     if store_id > 0 {
         rfengine::restore(
@@ -43,14 +36,7 @@ pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &
 
 pub fn restore_pd(config: RestoreConfig, name: String) {
     let dfs_conf = config.dfs.clone();
-    let s3fs = S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    );
+    let s3fs = S3Fs::from_config(dfs_conf);
     let cluster_backup = get_cluster_backup_meta(&s3fs, name);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
