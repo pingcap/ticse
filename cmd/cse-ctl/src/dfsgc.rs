@@ -50,6 +50,11 @@ use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
 ///         2c. the duration since file last modified is longer than
 /// `gc_lifetime`.
 ///
+/// NOTE:
+///
+/// * `gc_lifetime` MUST NOT be set for production environment, in which files
+///   are recycled by S3 lifecycle.
+///
 /// * A file is "removed" when it's in "STANDARD_IA" storage class or tagged
 ///   with "delete=true".
 
@@ -65,6 +70,9 @@ pub struct DfsGcArgs {
     pub start: Option<String>,
 
     /// GC lifetime in duration string (see `ReadableDuration`).
+    ///
+    /// WARNING: will permanently remove files if this argument is set. Should
+    /// be used for test environment ONLY.
     #[clap(long)]
     pub gc_lifetime: Option<ReadableDuration>,
 
@@ -94,6 +102,7 @@ pub struct DfsGcArgs {
 
 pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     let config = DfsGcConfig::from_args(&arg);
+    validate_config(&config);
 
     let start_after = arg.start.unwrap_or_default();
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
@@ -135,6 +144,20 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
         } else {
             break;
         }
+    }
+}
+
+fn validate_config(config: &DfsGcConfig) {
+    let s3_endpoint = url::Url::parse(&config.dfs.s3_endpoint).expect("parse dfs.s3_endpoint");
+
+    if config.gc_lifetime.is_some() {
+        // Assume that in test environment (e.g. minio) s3 endpoint must be configured
+        // with port.
+        assert!(
+            s3_endpoint.port().is_some(),
+            "gc_lifetime should be used on test environment only (dfs.s3_endpoint: {:?})",
+            config.dfs.s3_endpoint
+        );
     }
 }
 

@@ -270,7 +270,7 @@ impl Options {
 
 pub type Result<T> = result::Result<T, Error>;
 
-#[derive(Debug, Error, Clone)]
+#[derive(Debug, Error)]
 pub enum Error {
     #[error("IO error: {0}")]
     Io(String),
@@ -278,6 +278,8 @@ pub enum Error {
     NotExists(u64),
     #[error("S3 error {0}")]
     S3(String),
+    #[error("Other error {0}")]
+    Other(#[from] Box<dyn std::error::Error + Sync + Send>),
 }
 
 impl From<io::Error> for Error {
