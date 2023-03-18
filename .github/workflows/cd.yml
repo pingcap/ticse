@@ -68,7 +68,7 @@ jobs:
     steps:
       - name: create-manifest
         run: |
-          docker manifest create {{ env.GCR_IMAGE }} \
+          docker manifest create ${{ env.GCR_IMAGE }} \
           --amend xexplorersun/tikv:cse-${{ github.sha }}-amd64 \
           --amend xexplorersun/tikv:cse-${{ github.sha }}-arm64
       - name: push-manifest
