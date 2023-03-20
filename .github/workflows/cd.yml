@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       overwrite_gcr:
-        description: "overwrite gcr daily-run imagee"
+        description: "overwrite gcr daily-run image"
         type: boolean
         default: false
 
