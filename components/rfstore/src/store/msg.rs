@@ -103,7 +103,7 @@ pub enum StoreMsg {
         callback: Box<dyn FnOnce(Vec<RegionIdVer>) + Send>,
     },
     SyncRegion {
-        keyspace_id: Option<u32>,
+        range: (Vec<u8>, Vec<u8>),
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     },
     ApplyResult {

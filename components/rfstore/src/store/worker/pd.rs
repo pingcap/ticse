@@ -131,7 +131,7 @@ pub enum PdTask {
     UpdateSafeTs,
     ReportBuckets(BucketStat),
     SyncRegion {
-        keyspace_id: Option<u32>,
+        range: (Vec<u8>, Vec<u8>),
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     },
     RoleChanged {
@@ -1135,19 +1135,12 @@ impl PdRunner {
 
     fn handle_sync_region(
         &mut self,
-        keyspace_id: Option<u32>,
+        (start, mut end): (Vec<u8>, Vec<u8>),
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     ) {
-        let (start, end) = if let Some(keyspace_id) = keyspace_id {
-            let mut prefix: [u8; 4] = keyspace_id.to_be_bytes();
-            prefix[0] = api_version::api_v2::TXN_KEY_PREFIX;
-            let start = prefix.to_vec();
-            let mut end = start.clone();
+        if end.is_empty() {
             end.extend_from_slice(GLOBAL_SHARD_END_KEY);
-            (start, end)
-        } else {
-            (vec![], GLOBAL_SHARD_END_KEY.to_vec())
-        };
+        }
         let regions = self.region_map.get_regions_in_range(start, end);
         let mut resp_regions = Vec::with_capacity(regions.len());
         let mut resp_stats = Vec::with_capacity(regions.len());
@@ -1320,11 +1313,8 @@ impl Runnable for PdRunner {
             PdTask::ReportBuckets(buckets) => {
                 self.handle_report_region_buckets(buckets);
             }
-            PdTask::SyncRegion {
-                keyspace_id,
-                callback,
-            } => {
-                self.handle_sync_region(keyspace_id, callback);
+            PdTask::SyncRegion { range, callback } => {
+                self.handle_sync_region(range, callback);
             }
             PdTask::RoleChanged { region_id, role } => {
                 self.handle_role_changed(region_id, role);

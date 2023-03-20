@@ -663,11 +663,8 @@ impl<'a> StoreMsgHandler<'a> {
             } => {
                 self.on_get_regions_in_range(start, end, callback);
             }
-            StoreMsg::SyncRegion {
-                keyspace_id,
-                callback,
-            } => {
-                self.on_sync_region(keyspace_id, callback);
+            StoreMsg::SyncRegion { range, callback } => {
+                self.on_sync_region(range, callback);
             }
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 apply_region = self.on_apply_result(region_id, peer_id);
@@ -1538,16 +1535,13 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_sync_region(
         &mut self,
-        keyspace_id: Option<u32>,
+        range: (Vec<u8>, Vec<u8>),
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     ) {
         self.ctx
             .global
             .pd_scheduler
-            .schedule(PdTask::SyncRegion {
-                keyspace_id,
-                callback,
-            })
+            .schedule(PdTask::SyncRegion { range, callback })
             .unwrap();
     }
 

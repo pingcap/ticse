@@ -86,6 +86,14 @@ struct LogLevelRequest {
     pub log_level: LogLevel,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SyncRegionsRequest {
+    pub start: String,
+    pub end: String,
+    pub debug: bool,
+}
+
 pub struct StatusServer {
     thread_pool: Runtime,
     tx: Sender<()>,
@@ -815,22 +823,39 @@ impl StatusServer {
         req: Request<Body>,
         router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
-        let query = req.uri().query().unwrap_or("");
-        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-        let keyspace_id = if let Some(x) = query_pairs.get("keyspace_id") {
-            u32::from_str(x).map_or(None, |x| Some(x))
-        } else {
-            None
+        let mut body = Vec::new();
+        req.into_body()
+            .try_for_each(|bytes| {
+                body.extend(bytes);
+                ok(())
+            })
+            .await?;
+
+        let req = match serde_json::from_slice::<SyncRegionsRequest>(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request body: {:?}", e),
+                ));
+            }
         };
-        let debug = query_pairs.get("debug").map(|x| x.as_ref()) == Some("true");
+
+        let range = match (hex::decode(&req.start), hex::decode(&req.end)) {
+            (Ok(start), Ok(end)) => (start, end),
+            _ => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid range"),
+                ));
+            }
+        };
+
         let (callback, future) = paired_future_callback();
-        let store_msg = StoreMsg::SyncRegion {
-            keyspace_id,
-            callback,
-        };
+        let store_msg = StoreMsg::SyncRegion { range, callback };
         router.send_store_msg(store_msg);
         let resp = future.await.unwrap();
-        let body = if debug {
+        let body = if req.debug {
             format!("{:?}", resp).into_bytes()
         } else {
             resp.write_to_bytes().unwrap()
