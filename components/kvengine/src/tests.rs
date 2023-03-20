@@ -894,8 +894,7 @@ fn check_iterater(begin: usize, end: usize, en: &Engine) {
                 }
                 let key = i_to_key(i as i32, en.opts.min_blob_size);
                 assert_eq!(iter.key(), key.as_bytes());
-                let item = iter.item();
-                assert_eq!(item.get_value(), key.repeat(cf + 2).as_bytes());
+                assert_eq!(iter.val(), key.repeat(cf + 2).as_bytes());
                 i += 1;
                 iter.next();
             }

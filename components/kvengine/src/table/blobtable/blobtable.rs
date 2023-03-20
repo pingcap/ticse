@@ -1,5 +1,5 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{cmp, sync::Arc};
+use std::{cmp, collections::HashMap, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
@@ -225,7 +225,7 @@ fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
 }
 
 pub struct BlobPrefetcher {
-    blob_table: Option<BlobTable>,
+    tables: HashMap<u64, BlobTable>,
     raw_buffer: Vec<u8>,
     offset: u32,
     prefetch_size: usize,
@@ -233,9 +233,9 @@ pub struct BlobPrefetcher {
 }
 
 impl BlobPrefetcher {
-    pub fn new(prefetch_size: usize) -> Self {
+    pub fn new(tables: HashMap<u64, BlobTable>, prefetch_size: usize) -> Self {
         Self {
-            blob_table: None,
+            tables,
             raw_buffer: Default::default(),
             offset: 0,
             prefetch_size,
@@ -243,28 +243,11 @@ impl BlobPrefetcher {
         }
     }
 
-    pub fn reset_blob_table(&mut self, new_blob_table: BlobTable) {
-        self.blob_table = Some(new_blob_table);
-        self.raw_buffer.clear();
-        self.offset = 0;
-    }
-
-    pub fn blob_table_id(&self) -> u64 {
-        if let Some(ref blob_table) = self.blob_table {
-            blob_table.id()
-        } else {
-            0
-        }
-    }
-
     pub fn get(&mut self, fid: u64, offset: u32, size: u32) -> Result<&[u8]> {
-        if self.blob_table.is_none() {
-            panic!("blob table not set");
-        }
-        if fid != self.blob_table_id() {
-            return Err(Error::Other("blob table id mismatch".to_owned()));
-        }
-        let blob_table = self.blob_table.as_ref().unwrap();
+        let blob_table = self
+            .tables
+            .get(&fid)
+            .ok_or_else(|| Error::Other(format!("blob table not found, fid: {}", fid)))?;
         let data_size = size as usize + BLOB_ENTRY_META_SIZE;
         if self.raw_buffer.is_empty()
             || !(offset >= self.offset
@@ -371,8 +354,7 @@ mod tests {
         }
         let file = sstable::InMemFile::new(1, builder.finish());
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
-        let mut prefetcher = super::BlobPrefetcher::new(1000);
-        prefetcher.reset_blob_table(table);
+        let mut prefetcher = super::BlobPrefetcher::new([(1, table)].into(), 1000);
         for i in 0..100 {
             let expected_val = format!("val_{:03}", i);
             let val = prefetcher

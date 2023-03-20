@@ -6,14 +6,12 @@ use std::{
     fmt::{Debug, Formatter},
     marker::PhantomData,
     ops::Deref,
-    slice,
     sync::{Arc, Mutex},
 };
 
 use bytes::{Buf, Bytes, BytesMut};
 use kvenginepb as pb;
 use protobuf::Message;
-use table::ExternalLink;
 
 use crate::{
     table::{
@@ -35,9 +33,7 @@ pub struct Item<'a> {
     // (or impossible) to manage the life time. e.g. During point get, caller does not hold the
     // memory as in scan (held by the iterator).
     val_mem_holder: Option<Vec<u8>>,
-
-    owned_blob: Option<Vec<u8>>,
-    blob: Option<&'a [u8]>,
+    blob_mem_hodler: Option<Vec<u8>>,
 }
 
 impl std::ops::Deref for Item<'_> {
@@ -55,28 +51,7 @@ impl Item<'_> {
             path: AccessPath::default(),
             phantom: Default::default(),
             val_mem_holder: None,
-            owned_blob: None,
-            blob: None,
-        }
-    }
-
-    pub fn get_value(&self) -> &[u8] {
-        if let Some(blob) = &self.blob {
-            &blob
-        } else if let Some(owned_blob) = &self.owned_blob {
-            &owned_blob
-        } else {
-            self.val.get_value()
-        }
-    }
-
-    pub fn value_len(&self) -> usize {
-        if let Some(blob) = &self.blob {
-            blob.len()
-        } else if let Some(owned_blob) = &self.owned_blob {
-            owned_blob.len()
-        } else {
-            self.val.value_len()
+            blob_mem_hodler: None,
         }
     }
 }
@@ -127,6 +102,7 @@ pub struct SnapAccessCore {
     write_sequence: u64,
     data: ShardData,
     get_hint: Mutex<Hint>,
+    blob_table_prefetch_size: usize,
 }
 
 impl SnapAccessCore {
@@ -143,6 +119,7 @@ impl SnapAccessCore {
             managed_ts: 0,
             data,
             get_hint: Mutex::new(Hint::new()),
+            blob_table_prefetch_size: shard.opt.blob_prefetch_size,
         }
     }
 
@@ -244,11 +221,7 @@ impl SnapAccessCore {
             end: self.clone_end_key(),
             bound: None,
             bound_include: false,
-            blob_table_map: None,
             blob_prefetcher: None,
-            blob_prefetch_size: 0,
-            blob_ptr: std::ptr::null(),
-            blob_size: 0,
         }
     }
 
@@ -267,6 +240,11 @@ impl SnapAccessCore {
         } else {
             u64::MAX
         };
+        let blob_prefetcher = self
+            .data
+            .blob_tbl_map
+            .as_ref()
+            .map(|tbl_map| BlobPrefetcher::new(tbl_map.clone(), self.blob_table_prefetch_size));
         Iterator {
             all_versions,
             reversed,
@@ -278,13 +256,23 @@ impl SnapAccessCore {
             end: self.clone_end_key(),
             bound: None,
             bound_include: false,
-            blob_table_map: self.data.blob_tbl_map.clone(),
-            blob_prefetcher: None,
-            // TODO: make it configurable
-            blob_prefetch_size: 1024 * 1024,
-            blob_ptr: std::ptr::null(),
-            blob_size: 0,
+            blob_prefetcher,
         }
+    }
+
+    fn fetch_blob(&self, key: &[u8], val: &table::Value) -> Vec<u8> {
+        assert!(val.is_external_link());
+        let blob_link = val.get_external_link();
+        let blob_table = self
+            .data
+            .blob_tbl_map
+            .as_ref()
+            .unwrap_or_else(|| panic!("[{}] blob table map is empty  {:?}", self.tag, key))
+            .get(&blob_link.fid)
+            .unwrap_or_else(|| panic!("[{}] blob table not found {:?}", self.tag, key));
+        blob_table
+            .get(blob_link.offset, blob_link.len)
+            .unwrap_or_else(|e| panic!("[{}] blob table get failed {:?} {:?}", self.tag, key, e))
     }
 
     /// get an Item by key. Caller need to call is_some() before get_value.
@@ -305,40 +293,11 @@ impl SnapAccessCore {
             item.val_mem_holder.as_mut().unwrap(),
         );
         if item.val.is_external_link() {
-            let external_link = item.val.get_external_link();
-            item.owned_blob = Some(self.fetch_blob(&external_link));
+            item.blob_mem_hodler = Some(self.fetch_blob(key, &item.val));
+            item.val
+                .fill_in_blob(&item.blob_mem_hodler.as_ref().unwrap());
         }
         item
-    }
-
-    // Assumes val_mem_holder holds the encoded value, replaces the "user value"
-    // part with the actual blob value.
-    // inputs:
-    //     val_mem_holder = [meta, user_value (blob ref)],
-    //     v = [meta, &user_value (blob ref)] (decoded from val_mem_holder)
-    // outputs:
-    //     val_mem_holder = [meta, user_value (blob data)],
-    //     ret = [meta, &user_value] (decoded from the new val_mem_holder)
-    pub fn fetch_blob(&self, blob_link: &ExternalLink) -> Vec<u8> {
-        if let Some(blob_table_map) = &self.data.blob_tbl_map {
-            let blob_table = blob_table_map.get(&blob_link.fid).unwrap_or_else(|| {
-                // let blobs = blob_table_map
-                //     .iter()
-                //     .map(|(fid, _)| *fid)
-                //     .collect::<Vec<_>>();
-                // info!("[{}] fetch blob file failed, fids: {:?} ", self.tag, blobs);
-                panic!(
-                    "[{}] Trying to fetch a blob but the file id map is missing: {}",
-                    self.tag, blob_link.fid
-                )
-            });
-            return blob_table.get(blob_link.offset, blob_link.len).unwrap();
-        } else {
-            panic!(
-                "[{}] Trying to fetch a blob but the file id map is missing: {}",
-                self.tag, blob_link.fid
-            )
-        }
     }
 
     fn get_value(
@@ -611,6 +570,11 @@ impl SnapAccessCore {
         let mut item = Item::new();
         item.val_mem_holder = Some(vec![]);
         item.val = self.get_newer_val(cf, key, version, item.val_mem_holder.as_mut().unwrap());
+        if item.val.is_external_link() {
+            item.blob_mem_hodler = Some(self.fetch_blob(key, &item.val));
+            item.val
+                .fill_in_blob(&item.blob_mem_hodler.as_ref().unwrap());
+        }
         item
     }
 
@@ -673,16 +637,10 @@ pub struct Iterator {
     end: Bytes,
     pub bound: Option<Bytes>,
     pub bound_include: bool,
-    blob_table_map: Option<HashMap<u64, BlobTable>>,
     blob_prefetcher: Option<BlobPrefetcher>,
-    blob_prefetch_size: usize,
-    blob_ptr: *const u8,
-    blob_size: usize,
 }
 
-unsafe impl Send for Iterator {}
-
-impl Iterator {
+impl<'a> Iterator {
     pub fn valid(&self) -> bool {
         self.val.is_valid()
     }
@@ -691,15 +649,29 @@ impl Iterator {
         self.key.chunk()
     }
 
-    pub fn item(&self) -> Item<'_> {
-        Item {
-            val: self.val,
-            path: AccessPath::default(),
-            phantom: Default::default(),
-            val_mem_holder: None,
-            owned_blob: None,
-            blob: unsafe { Some(slice::from_raw_parts(self.blob_ptr, self.blob_size)) },
+    pub fn val(&mut self) -> &[u8] {
+        if self.val.is_external_link() {
+            if let Some(prefetcher) = &mut self.blob_prefetcher {
+                let blob_link = self.val.get_external_link();
+                return prefetcher
+                    .get(blob_link.fid, blob_link.offset, blob_link.len)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "failed to get blob for fid {}, offset {}, len {}, err {:?}",
+                            blob_link.fid, blob_link.offset, blob_link.len, e
+                        )
+                    });
+            }
         }
+        self.val.get_value()
+    }
+
+    pub fn meta(&self) -> u8 {
+        self.val.meta
+    }
+
+    pub fn user_meta(&self) -> &[u8] {
+        self.val.user_meta()
     }
 
     pub fn valid_for_prefix(&self, prefix: &[u8]) -> bool {
@@ -715,33 +687,10 @@ impl Iterator {
         self.parse_item();
     }
 
-    fn update_item<'a>(&'a mut self) {
+    fn update_item(&mut self) {
         self.key.truncate(0);
         self.key.extend_from_slice(self.inner.key());
         self.val = self.inner.value();
-        if self.val.is_external_link() {
-            // if blob_table_map is None, it means that the caller doesn't want to load
-            // blobs.
-            if let Some(blob_tbl_map) = &self.blob_table_map {
-                let external_link = self.val.get_external_link();
-                if let Some(blob_tbl) = blob_tbl_map.get(&external_link.fid) {
-                    if self.blob_prefetcher.is_none() {
-                        self.blob_prefetcher = Some(BlobPrefetcher::new(self.blob_prefetch_size));
-                    }
-                    let prefetcher = self.blob_prefetcher.as_mut().unwrap();
-                    if prefetcher.blob_table_id() != external_link.fid {
-                        prefetcher.reset_blob_table(blob_tbl.clone());
-                    }
-                    let blob = prefetcher
-                        .get(external_link.fid, external_link.offset, external_link.len)
-                        .unwrap();
-                    self.blob_ptr = blob.as_ptr();
-                    self.blob_size = blob.len();
-                } else {
-                    panic!("blob table not found for fid {}", external_link.fid);
-                }
-            }
-        }
     }
 
     fn parse_item(&mut self) {

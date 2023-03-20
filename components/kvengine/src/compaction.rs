@@ -2062,7 +2062,7 @@ fn major_compact_for_cf(
     let mut cnt = 0;
     let mut set = HashSet::new();
     while iter.valid() && iter.key() < req.end.as_slice() {
-        let val = iter.value();
+        let mut val = iter.value();
         let key = iter.key();
         // See if we need to skip this key.
         if !skip_key.is_empty() {
@@ -2157,6 +2157,11 @@ fn major_compact_for_cf(
             let blob_table = blob_tables
                 .get(&link.fid)
                 .unwrap_or_else(|| panic!("[{}] blob table {} not found", req.shard_id, link.fid));
+            // TODO: we can avoid decompressing the blob in some cases even if the
+            // min_blob_size that we use to build the blob table is different
+            // from the min_blob_size that is requested by the major compaction.
+            // This requires the compression library to support getting the
+            // uncompressed size of a compressed blob.
             if blob_table.compression_tp() != req.compression_tp
                 || blob_table.compression_lvl() != compression_lvl
                 || blob_table.min_blob_size() < major_compaction.min_blob_size
@@ -2171,6 +2176,10 @@ fn major_compact_for_cf(
                     &mut decompressed_blob_buf,
                 )
                 .unwrap();
+            // If need_recompress_blob is false, we can write the blob directly to the new
+            // blob table, and it is guaranteed that the blob size is larger
+            // than min_blob_size, so we don't need to check the blob size.
+            // If need_recompress_blob is true, we need to check the blob size.
             if !need_recompress_blob || blob.len() >= major_compaction.min_blob_size as usize {
                 let (offset, len) = blob_builder.add_blob(key, blob, need_recompress_blob);
                 let mut external_link = ExternalLink::new();
@@ -2179,12 +2188,8 @@ fn major_compact_for_cf(
                 external_link.offset = offset;
                 builder.add(key, &val, Some(external_link));
             } else {
-                let mut new_val_buf = Vec::with_capacity(val.encoded_size());
-                val.encode(&mut new_val_buf);
-                new_val_buf.truncate(table::VALUE_OFF + val.user_meta_len());
-                new_val_buf.extend_from_slice(blob);
-                let new_val = table::Value::decode(&new_val_buf);
-                builder.add(key, &new_val, None);
+                val.fill_in_blob(blob);
+                builder.add(key, &val, None);
             }
         } else {
             assert!(!val.is_external_link());
