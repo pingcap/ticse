@@ -88,9 +88,19 @@ struct LogLevelRequest {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct SyncRegionsRequest {
+struct SyncRegionRequest {
     pub start: String,
     pub end: String,
+    pub limit: usize,
+    pub reverse: bool,
+    pub debug: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct SyncRegionByIdRequest {
+    pub region_id: u64,
+    #[serde(default)]
     pub debug: bool,
 }
 
@@ -831,7 +841,13 @@ impl StatusServer {
             })
             .await?;
 
-        let req = match serde_json::from_slice::<SyncRegionsRequest>(&body) {
+        let SyncRegionRequest {
+            start,
+            end,
+            limit,
+            reverse,
+            debug,
+        } = match serde_json::from_slice::<SyncRegionRequest>(&body) {
             Ok(req) => req,
             Err(e) => {
                 return Ok(make_response(
@@ -841,26 +857,69 @@ impl StatusServer {
             }
         };
 
-        let range = match (hex::decode(&req.start), hex::decode(&req.end)) {
-            (Ok(start), Ok(end)) => (start, end),
+        let (start, end) = match (hex::decode(&start), hex::decode(&end)) {
+            (Ok(start), Ok(end)) if end.is_empty() || start <= end => (start, end),
             _ => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("invalid range"),
+                    format!("invalid range: [{}, {})", start, end),
                 ));
             }
         };
 
         let (callback, future) = paired_future_callback();
-        let store_msg = StoreMsg::SyncRegion { range, callback };
+        let store_msg = StoreMsg::SyncRegion {
+            start,
+            end,
+            limit,
+            reverse,
+            callback,
+        };
         router.send_store_msg(store_msg);
         let resp = future.await.unwrap();
-        let body = if req.debug {
+        let body = if debug {
             format!("{:?}", resp).into_bytes()
         } else {
             resp.write_to_bytes().unwrap()
         };
-        Ok(hyper::Response::new(body.into()))
+        Ok(Response::new(body.into()))
+    }
+
+    pub async fn handle_sync_region_by_id(
+        req: Request<Body>,
+        router: RaftRouter,
+    ) -> hyper::Result<Response<Body>> {
+        let mut body = Vec::new();
+        req.into_body()
+            .try_for_each(|bytes| {
+                body.extend(bytes);
+                ok(())
+            })
+            .await?;
+
+        let SyncRegionByIdRequest { region_id, debug } = match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request body: {:?}", e),
+                ));
+            }
+        };
+
+        let (callback, future) = paired_future_callback();
+        let store_msg = StoreMsg::SyncRegionById {
+            region_id,
+            callback,
+        };
+        router.send_store_msg(store_msg);
+        let resp = future.await.unwrap();
+        let body = if debug {
+            format!("{:?}", resp).into_bytes()
+        } else {
+            resp.write_to_bytes().unwrap()
+        };
+        Ok(Response::new(body.into()))
     }
 
     fn handle_get_metrics(
@@ -982,6 +1041,9 @@ impl StatusServer {
                             }
                             (Method::GET, path) if path.starts_with("/region") => {
                                 Self::dump_region_meta(req, router).await
+                            }
+                            (Method::GET, path) if path.starts_with("/sync_region_by_id") => {
+                                Self::handle_sync_region_by_id(req, router).await
                             }
                             (Method::GET, path) if path.starts_with("/sync_region") => {
                                 Self::handle_sync_region(req, router).await

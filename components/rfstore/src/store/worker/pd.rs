@@ -131,7 +131,14 @@ pub enum PdTask {
     UpdateSafeTs,
     ReportBuckets(BucketStat),
     SyncRegion {
-        range: (Vec<u8>, Vec<u8>),
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+        reverse: bool,
+        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
+    },
+    SyncRegionById {
+        region_id: u64,
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     },
     RoleChanged {
@@ -285,7 +292,7 @@ impl ReportBucket {
 
 impl Display for PdTask {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self {
             PdTask::AskBatchSplit {
                 ref region,
                 ref split_keys,
@@ -329,8 +336,16 @@ impl Display for PdTask {
             PdTask::ReportBuckets(ref buckets) => {
                 write!(f, "report buckets: {:?}", buckets)
             }
-            PdTask::SyncRegion { .. } => {
-                write!(f, "sync region")
+            PdTask::SyncRegion { start, end, .. } => {
+                write!(
+                    f,
+                    "sync region, range: [{}, {})",
+                    log_wrappers::Value(start),
+                    log_wrappers::Value(end)
+                )
+            }
+            PdTask::SyncRegionById { region_id, .. } => {
+                write!(f, "sync region by id: {}", region_id)
             }
             PdTask::RoleChanged { region_id, role } => {
                 write!(f, "region {} change role to {:?}", region_id, role)
@@ -1134,14 +1149,32 @@ impl PdRunner {
     }
 
     fn handle_sync_region(
-        &mut self,
-        (start, mut end): (Vec<u8>, Vec<u8>),
+        &self,
+        start: Vec<u8>,
+        mut end: Vec<u8>,
+        limit: usize,
+        reverse: bool,
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     ) {
         if end.is_empty() {
             end.extend_from_slice(GLOBAL_SHARD_END_KEY);
         }
-        let regions = self.region_map.get_regions_in_range(start, end);
+        let regions = self.region_map.scan_regions(start, end, limit, reverse);
+        let resp = self.make_sync_region_resp(regions);
+        callback(resp);
+    }
+
+    fn handle_sync_region_by_id(
+        &self,
+        region_id: u64,
+        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
+    ) {
+        let region = self.region_map.regions.get(&region_id);
+        let resp = self.make_sync_region_resp(region.into_iter().collect());
+        callback(resp);
+    }
+
+    fn make_sync_region_resp(&self, regions: Vec<&Region>) -> SyncRegionResponse {
         let mut resp_regions = Vec::with_capacity(regions.len());
         let mut resp_stats = Vec::with_capacity(regions.len());
         let mut resp_leaders = Vec::with_capacity(regions.len());
@@ -1181,7 +1214,7 @@ impl PdRunner {
         resp.set_region_leaders(resp_leaders.into());
         resp.set_region_stats(resp_stats.into());
         resp.set_buckets(resp_buckets.into());
-        callback(resp);
+        resp
     }
 
     fn handle_role_changed(&mut self, region_id: u64, role: StateRole) {
@@ -1313,8 +1346,20 @@ impl Runnable for PdRunner {
             PdTask::ReportBuckets(buckets) => {
                 self.handle_report_region_buckets(buckets);
             }
-            PdTask::SyncRegion { range, callback } => {
-                self.handle_sync_region(range, callback);
+            PdTask::SyncRegion {
+                start,
+                end,
+                limit,
+                reverse,
+                callback,
+            } => {
+                self.handle_sync_region(start, end, limit, reverse, callback);
+            }
+            PdTask::SyncRegionById {
+                region_id,
+                callback,
+            } => {
+                self.handle_sync_region_by_id(region_id, callback);
             }
             PdTask::RoleChanged { region_id, role } => {
                 self.handle_role_changed(region_id, role);
