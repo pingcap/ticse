@@ -3,6 +3,7 @@
 use std::{str::FromStr, sync::mpsc::SyncSender, time::Duration};
 
 use bytes::Bytes;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures::executor::block_on;
 use http::{Request, Uri};
 use hyper::Body;
@@ -10,6 +11,7 @@ use kvengine::dfs::{self, DFSConfig, S3Fs};
 use kvproto::metapb::Store;
 use pd_client::PdClient;
 use protobuf::Message;
+use regex::Regex;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use security::SecurityConfig;
 use slog_global::{error, info, warn};
@@ -22,20 +24,51 @@ use crate::{
     error::Error,
 };
 
-const BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
+const INCREMENTAL_BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
+const INCREMENTAL_BACKUP_FILE_NAME_FORMAT: &str = "%H%M%S";
+
 const MAX_BATCH_GET_CNT: i64 = 1024;
 // keyspace meta in pd is "/pd/$cluster_id/PD_KEYSPACE_META_PATH"
 const PD_KEY_SPACE_META_PATH: [&str; 3] = ["keyspaces/", "region_label/keyspaces/", "rules/"];
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn backup_file_name(prefix: String, name: String, backup_ts: u64) -> String {
-    if name.is_empty() {
-        let folder = format!("backup/{}", chrono::Utc::now().format(BACKUP_FOLDER_FORMAT));
-        format!("{}/{}/{}.meta", prefix, folder, backup_ts)
+pub fn backup_file_full_path(prefix: String, name: String) -> String {
+    let name = if name.is_empty() {
+        let now = Utc::now();
+        generate_backup_name(&now)
     } else {
-        format!("{}/backup/{}", prefix, name)
+        name
+    };
+    format!("{}/backup/{}", prefix, name)
+}
+
+/// Generate backup name by datetime.
+/// Then the backups can be uniquely identified by datetime with second
+/// preciseness.
+pub fn generate_backup_name(datetime: &DateTime<Utc>) -> String {
+    format!(
+        "{}/{}.meta",
+        datetime.format(INCREMENTAL_BACKUP_FOLDER_FORMAT),
+        datetime.format(INCREMENTAL_BACKUP_FILE_NAME_FORMAT)
+    )
+}
+
+/// Parse full path of incremental backup files.
+/// Return the DateTime when the backup is created, and can be used to uniquely
+/// identify a backup.
+///
+/// Backup file full path format: "/<s3_prefix>/backup/YYYYmmdd/HHMMSS.meta".
+/// See `generate_backup_name`.
+pub fn parse_incremental_backup_file_full_path(name: &str) -> Option<DateTime<Utc>> {
+    lazy_static::lazy_static! {
+        static ref RE: Regex = Regex::new(r"/backup/([0-9]{8})/([0-9]{6})\.meta$").unwrap();
     }
+    let caps = RE.captures(name)?;
+    let date = NaiveDate::parse_from_str(&caps[1], INCREMENTAL_BACKUP_FOLDER_FORMAT).unwrap();
+    let time = NaiveTime::parse_from_str(&caps[2], INCREMENTAL_BACKUP_FILE_NAME_FORMAT).unwrap();
+    let datetime = NaiveDateTime::new(date, time);
+    Some(DateTime::<Utc>::from_utc(datetime, Utc))
 }
 
 pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: Duration) {
@@ -188,7 +221,7 @@ pub fn backup_cluster_with_ts(
         cluster_backup_meta.safe_ts,
         cluster_backup_meta.get_stores().len(),
     );
-    let backup_key = backup_file_name(s3fs.get_prefix(), name, backup_ts);
+    let backup_key = backup_file_full_path(s3fs.get_prefix(), name);
     let backup_data = Bytes::from(cluster_backup_meta.write_to_bytes().unwrap());
     runtime
         .block_on(s3fs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
@@ -271,18 +304,24 @@ fn get_backup_config(
     config
 }
 
-pub async fn get_all_backup_files(s3fs: &S3Fs, date: String) -> dfs::Result<Vec<String>> {
+/// Return full path of incremental backups in S3.
+pub async fn get_all_incremental_backups(
+    s3fs: &S3Fs,
+    start_date: &chrono::Date<Utc>,
+    start_time: Option<&NaiveTime>,
+) -> dfs::Result<Vec<String>> {
     let mut files = vec![];
-    let mut start_key = format!("backup/{}", date);
-    let prefix = format!("{}/{}", s3fs.get_prefix(), start_key);
+    let mut start_key = start_time
+        .map(|t| t.format(INCREMENTAL_BACKUP_FILE_NAME_FORMAT).to_string())
+        .unwrap_or_default();
+    let prefix = format!(
+        "backup/{}/",
+        start_date.format(INCREMENTAL_BACKUP_FOLDER_FORMAT),
+    );
     loop {
-        match s3fs.list(&start_key).await {
-            Ok((backup_files, mut more, next_start_after)) => {
+        match s3fs.list(&start_key, Some(&prefix)).await {
+            Ok((backup_files, more, next_start_after)) => {
                 for file in backup_files {
-                    if !file.key.starts_with(&prefix) {
-                        more = false;
-                        break;
-                    }
                     files.push(file.key);
                 }
                 if !more {
@@ -300,8 +339,8 @@ pub async fn get_all_backup_files(s3fs: &S3Fs, date: String) -> dfs::Result<Vec<
 
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
 async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterBackupMeta> {
-    let date = chrono::Utc::now().format(BACKUP_FOLDER_FORMAT).to_string();
-    let files = get_all_backup_files(s3fs, date).await?;
+    let now = Utc::now();
+    let files = get_all_incremental_backups(s3fs, &now.date(), None).await?;
     if files.is_empty() {
         return Err(Error::MetaNotFound(cluster_id));
     }

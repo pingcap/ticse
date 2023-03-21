@@ -26,8 +26,14 @@ pub(crate) enum Error {
     LeaderNotFound(u64),
     #[error("duplicated key {0}")]
     DuplicatedKey(String),
-    #[error("Restore failed {0}")]
+    #[error("restore failed {0}")]
     RestoreError(String),
+    #[error("restore keyspace conflict with restore id {0}")]
+    RestoreKeyspaceConflict(u64),
+    #[error("datetime parse error {0}")]
+    DateTimeParseError(#[from] chrono::ParseError),
+    #[error("native br error {0}")]
+    NativeBrError(#[from] native_br::error::Error),
 }
 
 impl From<dfs::Error> for Error {

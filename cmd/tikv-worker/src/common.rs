@@ -42,3 +42,14 @@ where
         .body(message.into())
         .unwrap()
 }
+
+pub(crate) fn make_json_response<T>(resp: &T) -> Response<Body>
+where
+    T: ?Sized + serde::Serialize,
+{
+    let json = serde_json::to_string(resp).unwrap();
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json.into())
+        .unwrap()
+}
