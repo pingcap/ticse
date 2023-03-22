@@ -592,7 +592,7 @@ impl EngineCore {
 
     // lock_file is used to prevent race between local file gc and
     // prepare_change_set.
-    pub fn lock_file(&self, file_id: u64) -> MutexGuard<()> {
+    pub fn lock_file(&self, file_id: u64) -> MutexGuard<'_, ()> {
         let idx = file_id as usize % FILE_LOCK_SLOTS;
         self.file_locks[idx].lock().unwrap()
     }
