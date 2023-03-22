@@ -20,7 +20,7 @@ use crate::table::{
 };
 
 // higher level ttl is longer than lower level.
-const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
+const IDX_TTL_LEVELS: [u64; 4] = [60 * 2, 60, 30, 15];
 const FILTER_TTL_LEVELS: [u64; 4] = [60, 30, 15, 5];
 
 #[derive(Clone)]
