@@ -33,7 +33,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Generate full path `/<prefix>/backup/<name>`.
 pub fn backup_file_full_path(prefix: String, name: String) -> String {
     let name = if name.is_empty() {
-        IncrementalBackupFile::new().into_name()
+        IncrementalBackupFile::default().into_name()
     } else {
         name
     };
@@ -528,6 +528,12 @@ impl IncrementalBackupFile {
             utc.format(INCREMENTAL_BACKUP_FOLDER_FORMAT),
             utc.format(INCREMENTAL_BACKUP_FILE_NAME_FORMAT)
         )
+    }
+}
+
+impl Default for IncrementalBackupFile {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

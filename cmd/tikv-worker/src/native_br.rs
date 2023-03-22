@@ -273,7 +273,7 @@ fn handle_restore_status(
     restore_id: u64,
     keyspace: &str,
 ) -> hyper::Result<Response<Body>> {
-    match manager.restore_status(restore_id, &keyspace) {
+    match manager.restore_status(restore_id, keyspace) {
         Ok(Some(status)) => {
             let resp = RestoreProgressResponse::from_restore_status(restore_id, status);
             Ok(make_json_response(StatusCode::ACCEPTED, &resp))
@@ -457,16 +457,7 @@ impl BrContext {
         new_state: RestoreState,
         err: Option<Error>,
     ) -> Result<bool> {
-        let err_msg = err.map(|err| format!("{:?}", err)).unwrap_or_default();
-        let mut tasks = self.restore_tasks.write().unwrap();
-        let task = tasks.get_mut(&restore_id);
-
-        if let Some(ref task) = task {
-            check_task(task, keyspace_name)?;
-        }
-
-        if task.is_none() || task.as_ref().unwrap().state.is_retry(&new_state) {
-            debug_assert_eq!(new_state, RestoreState::Init);
+        let new_task = |tasks: &mut TasksMap| -> Result<()> {
             let mut keyspaces = self.keyspace_tasks.write().unwrap();
             if let Some(&restore_id) = keyspaces.get(keyspace_name) {
                 return Err(Error::RestoreKeyspaceTaskConflict(restore_id));
@@ -477,22 +468,36 @@ impl BrContext {
                 RestoreTask {
                     state: RestoreState::Init,
                     keyspace_name: keyspace_name.to_string(),
-                    error: err_msg,
+                    error: String::new(),
                     start: Utc::now(),
                     end: None,
                 },
             );
-        } else {
-            let task = task.unwrap();
-            if task.state >= new_state {
-                return Ok(false);
-            }
-            task.state = new_state;
-            task.error = err_msg;
+            Ok(())
+        };
 
-            if task.state.is_final() {
-                task.end = Some(Utc::now());
-                self.keyspace_tasks.write().unwrap().remove(keyspace_name);
+        let mut tasks = self.restore_tasks.write().unwrap();
+        match tasks.get_mut(&restore_id) {
+            None => {
+                debug_assert_eq!(new_state, RestoreState::Init);
+                new_task(&mut tasks)?;
+            }
+            Some(task) if task.state.is_retry(&new_state) => {
+                check_task(task, keyspace_name)?;
+                new_task(&mut tasks)?;
+            }
+            Some(task) => {
+                check_task(task, keyspace_name)?;
+                if task.state >= new_state {
+                    return Ok(false);
+                }
+                task.state = new_state;
+                task.error = err.map(|err| format!("{:?}", err)).unwrap_or_default();
+
+                if task.state.is_final() {
+                    task.end = Some(Utc::now());
+                    self.keyspace_tasks.write().unwrap().remove(keyspace_name);
+                }
             }
         }
         Ok(true)
