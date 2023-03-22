@@ -1,11 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::HashMap,
-    io::Write,
-    path::PathBuf,
-    sync::atomic::Ordering::Relaxed,
-};
+use std::{collections::HashMap, io::Write, path::PathBuf, sync::atomic::Ordering::Relaxed};
 
 use bytes::{Buf, Bytes};
 use file_system::{IoOp, IoType};
