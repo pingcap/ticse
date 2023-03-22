@@ -187,7 +187,7 @@ impl SnapAccessCore {
             old_data.trim_over_bound,
             vec![CfTable::new()],
             l0s,
-            blob_tbls,
+            Arc::new(blob_tbls),
             scfs,
         );
         shard.id = cs.shard_id;
@@ -240,11 +240,10 @@ impl SnapAccessCore {
         } else {
             u64::MAX
         };
-        let blob_prefetcher = self
-            .data
-            .blob_tbl_map
-            .as_ref()
-            .map(|tbl_map| BlobPrefetcher::new(tbl_map.clone(), self.blob_table_prefetch_size));
+        let blob_prefetcher = Some(BlobPrefetcher::new(
+            self.data.blob_tbl_map.clone(),
+            self.blob_table_prefetch_size,
+        ));
         Iterator {
             all_versions,
             reversed,
@@ -266,8 +265,6 @@ impl SnapAccessCore {
         let blob_table = self
             .data
             .blob_tbl_map
-            .as_ref()
-            .unwrap_or_else(|| panic!("[{}] blob table map is empty  {:?}", self.tag, key))
             .get(&blob_link.fid)
             .unwrap_or_else(|| panic!("[{}] blob table not found {:?}", self.tag, key));
         blob_table
@@ -490,17 +487,15 @@ impl SnapAccessCore {
             l0.set_biggest(v.biggest().to_vec());
             snap.mut_l0_creates().push(l0);
         }
-        if let Some(blob_tbl_map) = &self.data.blob_tbl_map {
-            for (k, v) in blob_tbl_map {
-                assert_eq!(k, &v.id());
-                count += 1;
-                // FIXME: Overlap check
-                let mut blob = pb::BlobCreate::new();
-                blob.set_id(v.id());
-                blob.set_smallest(v.smallest_key().to_vec());
-                blob.set_biggest(v.biggest_key().to_vec());
-                snap.mut_blob_creates().push(blob);
-            }
+        for (k, v) in self.data.blob_tbl_map.iter() {
+            assert_eq!(k, &v.id());
+            count += 1;
+            // FIXME: Overlap check
+            let mut blob = pb::BlobCreate::new();
+            blob.set_id(v.id());
+            blob.set_smallest(v.smallest_key().to_vec());
+            blob.set_biggest(v.biggest_key().to_vec());
+            snap.mut_blob_creates().push(blob);
         }
         self.data.for_each_level(|cf, lh| {
             if cf == LOCK_CF {

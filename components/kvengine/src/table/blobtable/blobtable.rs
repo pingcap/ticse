@@ -129,7 +129,8 @@ impl BlobTable {
         let checksum = LittleEndian::read_u32(data);
         let compressed_len = LittleEndian::read_u32(&data[BLOB_ENTRY_LENGTH_OFFSET..]);
         assert_eq!(compressed_len, size);
-        let compressed_data = &data[BLOB_ENTRY_VALUE_OFFSET..];
+        let compressed_data =
+            &data[BLOB_ENTRY_VALUE_OFFSET..BLOB_ENTRY_VALUE_OFFSET + size as usize];
         if self.footer.checksum_type == CRC32C && checksum != crc32c::crc32c(compressed_data) {
             return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
         }
@@ -225,19 +226,17 @@ fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
 }
 
 pub struct BlobPrefetcher {
-    tables: HashMap<u64, BlobTable>,
-    raw_buffer: Vec<u8>,
-    offset: u32,
+    tables: Arc<HashMap<u64, BlobTable>>,
+    tbl_buffers: HashMap<u64, (u32, Vec<u8>)>,
     prefetch_size: usize,
     decompressed_buffer: Vec<u8>,
 }
 
 impl BlobPrefetcher {
-    pub fn new(tables: HashMap<u64, BlobTable>, prefetch_size: usize) -> Self {
+    pub fn new(tables: Arc<HashMap<u64, BlobTable>>, prefetch_size: usize) -> Self {
         Self {
             tables,
-            raw_buffer: Default::default(),
-            offset: 0,
+            tbl_buffers: Default::default(),
             prefetch_size,
             decompressed_buffer: vec![],
         }
@@ -249,9 +248,12 @@ impl BlobPrefetcher {
             .get(&fid)
             .ok_or_else(|| Error::Other(format!("blob table not found, fid: {}", fid)))?;
         let data_size = size as usize + BLOB_ENTRY_META_SIZE;
-        if self.raw_buffer.is_empty()
-            || !(offset >= self.offset
-                && offset + data_size as u32 <= self.offset + self.raw_buffer.len() as u32)
+        let (buffer_offset, buffer) = self
+            .tbl_buffers
+            .entry(fid)
+            .or_insert_with(|| (offset, vec![]));
+        if !(offset >= *buffer_offset
+            && offset + data_size as u32 <= *buffer_offset + buffer.len() as u32)
         {
             let file = blob_table.file.as_ref().unwrap_or_else(|| {
                 panic!(
@@ -263,19 +265,19 @@ impl BlobPrefetcher {
                 cmp::max(self.prefetch_size, data_size),
                 file.size() as usize - offset as usize,
             );
-            if len != self.raw_buffer.len() {
-                self.raw_buffer.resize(len, 0);
+            if len != buffer.len() {
+                buffer.resize(len, 0);
             }
-            file.read_at(&mut self.raw_buffer, offset as u64)?;
-            self.offset = offset;
+            file.read_at(buffer, offset as u64)?;
+            *buffer_offset = offset;
         }
-        let data = &self.raw_buffer[(offset - self.offset) as usize..];
+        let data = &buffer[(offset - *buffer_offset) as usize..];
         if blob_table.decompress(data, size, &mut self.decompressed_buffer)? {
             return Ok(&self.decompressed_buffer);
         }
         Ok(
-            &self.raw_buffer[(offset - self.offset) as usize + BLOB_ENTRY_VALUE_OFFSET
-                ..(offset - self.offset) as usize + data_size],
+            &buffer[(offset - *buffer_offset) as usize + BLOB_ENTRY_VALUE_OFFSET
+                ..(offset - *buffer_offset) as usize + data_size],
         )
     }
 }

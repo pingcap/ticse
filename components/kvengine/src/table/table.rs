@@ -71,7 +71,6 @@ pub const VALUE_VERSION_OFF: usize = 2;
 
 // Size in bytes of the version field.
 pub const VALUE_VERSION_LEN: usize = std::mem::size_of::<u64>();
-pub const VALUE_OFF: usize = VALUE_VERSION_OFF + VALUE_VERSION_LEN;
 
 /// Disk format is: [VAR_PTR_OFF + version: u64 + user_meta_len + data]
 /// Only data is stored in the blob file, eveything else goes in the SST.

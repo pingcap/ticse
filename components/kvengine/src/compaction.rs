@@ -971,9 +971,9 @@ impl Engine {
             blob_tables: shard
                 .get_data()
                 .blob_tbl_map
-                .as_ref()
-                .map(|m| m.iter().map(|(id, _)| *id).collect())
-                .unwrap_or_default(),
+                .keys()
+                .map(|key| *key)
+                .collect(),
             max_sst_size: self.opts.table_builder_options.max_table_size,
             max_blob_table_size: self.opts.max_blob_table_size,
             min_blob_size: self.opts.min_blob_size,

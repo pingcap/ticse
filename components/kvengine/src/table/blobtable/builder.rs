@@ -141,7 +141,8 @@ impl BlobTableBuilder {
             self.smallest_key = key.to_vec();
         }
         if self.biggest_key.as_slice() < key {
-            self.biggest_key = key.to_vec();
+            self.biggest_key.clear();
+            self.biggest_key.extend_from_slice(key);
         }
         self.total_blob_size += blob.len() as u64;
 

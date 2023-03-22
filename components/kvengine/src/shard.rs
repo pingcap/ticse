@@ -417,72 +417,45 @@ impl Shard {
     }
 
     fn refresh_compaction_priority(&self) {
-        let blob_table_utilization = {
-            let data = self.get_data();
-            let mut in_use_blob_size = 0;
-            let mut total_blob_size = 0;
-            let mut has_shared_ssts = false;
-            for l0 in &data.l0_tbls {
-                info!(
-                    "l0 table: smallest: {:?}, biggest: {:?}, totoal_blob_size: {:?}",
-                    l0.smallest(),
-                    l0.biggest(),
-                    l0.total_blob_size(),
-                );
-                in_use_blob_size += l0.total_blob_size();
-                if self.cover_full_table(l0.smallest(), l0.biggest()) {
-                    has_shared_ssts = true;
+        let data = self.get_data();
+        if !data.blob_tbl_map.is_empty() {
+            let blob_table_utilization = {
+                let mut in_use_blob_size = 0;
+                let mut total_blob_size = 0;
+                for l0 in &data.l0_tbls {
+                    in_use_blob_size += l0.total_blob_size();
                 }
-            }
-            for cf in &data.cfs {
-                for lh in &cf.levels {
-                    for sst in &(*lh.tables) {
-                    info!(
-                        "sst table: smallest: {:?}, biggest: {:?}, totoal_blob_size: {:?}",
-                        sst.smallest(),
-                        sst.biggest(),
-                        sst.total_blob_size(),
-                    );
-                        in_use_blob_size += sst.total_blob_size();
-                    }
-                    if lh.has_over_bound_data(&self.start, &self.end) {
-                        has_shared_ssts = true;
+                for cf in &data.cfs {
+                    for lh in &cf.levels {
+                        for sst in &(*lh.tables) {
+                            in_use_blob_size += sst.total_blob_size();
+                        }
                     }
                 }
-            }
 
-            if let Some(blob_tbl_map) = &data.blob_tbl_map {
-                for blob_table in blob_tbl_map.values() {
+                for blob_table in data.blob_tbl_map.values() {
                     total_blob_size += blob_table.total_blob_size();
                 }
-            }
-            if total_blob_size == 0 {
-                if in_use_blob_size != 0 && !has_shared_ssts {
-                    panic!(
-                        "[{}] in_use_blob_size is not 0 but total_blob_size is 0",
-                        self.tag()
-                    );
+                if total_blob_size == 0 {
+                    1.0
+                } else {
+                    in_use_blob_size as f64 / total_blob_size as f64
                 }
-                1.0
-            } else {
-                in_use_blob_size as f64 / total_blob_size as f64
+            };
+            if blob_table_utilization < self.opt.blob_table_gc_ratio {
+                let mut lock = self.compaction_priority.write().unwrap();
+                *lock = Some(CompactionPriority::Major);
+                return;
             }
-        };
-        if blob_table_utilization < self.opt.blob_table_gc_ratio {
-            let mut lock = self.compaction_priority.write().unwrap();
-            *lock = Some(CompactionPriority::Major);
-            return;
         }
         let mut score = 0.0;
         let mut cf_with_highest_score = -1;
         let mut level_with_highest_score = 0;
-        let data = self.get_data();
         if data.l0_tbls.len() > 2 {
             let size_score = data.get_l0_total_size() as f64 / self.opt.base_size as f64;
             let num_tbl_score = data.l0_tbls.len() as f64 / 4.0;
             score = size_score * 0.6 + num_tbl_score * 0.4;
         }
-        // FIXME: Does this apply to blob tables too?
         for l0 in &data.l0_tbls {
             if !data.cover_full_table(l0.smallest(), l0.biggest()) {
                 // set highest priority for newly split L0.
@@ -614,7 +587,7 @@ impl ShardData {
             false,
             vec![CfTable::new()],
             vec![],
-            None,
+            Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
         )
     }
@@ -627,7 +600,7 @@ impl ShardData {
         trim_over_bound: bool,
         mem_tbls: Vec<memtable::CfTable>,
         l0_tbls: Vec<L0Table>,
-        blob_tbl_map: Option<HashMap<u64, BlobTable>>,
+        blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
         cfs: [ShardCf; 3],
     ) -> Self {
         assert!(!mem_tbls.is_empty());
@@ -656,7 +629,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) trim_over_bound: bool,
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
     pub(crate) l0_tbls: Vec<L0Table>,
-    pub(crate) blob_tbl_map: Option<HashMap<u64, BlobTable>>,
+    pub(crate) blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
     pub(crate) cfs: [ShardCf; 3],
 }
 
@@ -674,10 +647,8 @@ impl ShardDataCore {
         for l0 in &self.l0_tbls {
             files.push(l0.id());
         }
-        if let Some(blob_tbl_map) = &self.blob_tbl_map {
-            for v in blob_tbl_map.values() {
-                files.push(v.id());
-            }
+        for blob_tbl_id in self.blob_tbl_map.keys() {
+            files.push(*blob_tbl_id);
         }
         self.for_each_level(|_cf, lh| {
             for tbl in lh.tables.iter() {
