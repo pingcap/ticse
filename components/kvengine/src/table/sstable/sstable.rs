@@ -21,8 +21,7 @@ use crate::table::{
 
 // higher level ttl is longer than lower level.
 const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
-const FILTER_TTL_LEVELS: [u64; 4] = [60 * 2, 60, 30, 15];
-const SMALL_VALUE_SIZE: usize = 128;
+const FILTER_TTL_LEVELS: [u64; 4] = [60, 30, 15, 5];
 
 #[derive(Clone)]
 pub struct SsTable {
@@ -78,10 +77,9 @@ impl SsTable {
         val_mem_holder: &mut Vec<u8>,
         level: usize,
     ) -> table::Value {
-        // For small value on level 3, load the filter is not cost-effective.
-        // TODO: avoid build filter on level 3 small value table.
-        let small_value = self.footer.data_len() < self.entries as usize * SMALL_VALUE_SIZE;
-        let skip_filter = small_value && level == 3;
+        // For value on level 3, load the filter is not cost-effective.
+        // TODO: avoid build filter on level 3 table.
+        let skip_filter = level == 3;
         if self.filter_size() > 0 && !skip_filter {
             let filter = self
                 .filter
