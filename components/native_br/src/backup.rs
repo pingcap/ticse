@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{str::FromStr, sync::mpsc::SyncSender, time::Duration};
+use std::{path::Path, str::FromStr, sync::mpsc::SyncSender, time::Duration};
 
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -24,51 +24,26 @@ use crate::{
     error::Error,
 };
 
-const INCREMENTAL_BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
-const INCREMENTAL_BACKUP_FILE_NAME_FORMAT: &str = "%H%M%S";
-
 const MAX_BATCH_GET_CNT: i64 = 1024;
 // keyspace meta in pd is "/pd/$cluster_id/PD_KEYSPACE_META_PATH"
 const PD_KEY_SPACE_META_PATH: [&str; 3] = ["keyspaces/", "region_label/keyspaces/", "rules/"];
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Generate full path `/<prefix>/backup/<name>`.
 pub fn backup_file_full_path(prefix: String, name: String) -> String {
     let name = if name.is_empty() {
-        let now = Utc::now();
-        generate_backup_name(&now)
+        IncrementalBackupFile::new().into_name()
     } else {
         name
     };
-    format!("{}/backup/{}", prefix, name)
-}
-
-/// Generate backup name by datetime.
-/// Then the backups can be uniquely identified by datetime with second
-/// preciseness.
-pub fn generate_backup_name(datetime: &DateTime<Utc>) -> String {
-    format!(
-        "{}/{}.meta",
-        datetime.format(INCREMENTAL_BACKUP_FOLDER_FORMAT),
-        datetime.format(INCREMENTAL_BACKUP_FILE_NAME_FORMAT)
-    )
-}
-
-/// Parse full path of incremental backup files.
-/// Return the DateTime when the backup is created, and can be used to uniquely
-/// identify a backup.
-///
-/// Backup file full path format: "/<s3_prefix>/backup/YYYYmmdd/HHMMSS.meta".
-/// See `generate_backup_name`.
-pub fn parse_incremental_backup_file_full_path(name: &str) -> Option<DateTime<Utc>> {
-    lazy_static::lazy_static! {
-        static ref RE: Regex = Regex::new(r"/backup/([0-9]{8})/([0-9]{6})\.meta$").unwrap();
-    }
-    let caps = RE.captures(name)?;
-    let date = NaiveDate::parse_from_str(&caps[1], INCREMENTAL_BACKUP_FOLDER_FORMAT).unwrap();
-    let time = NaiveTime::parse_from_str(&caps[2], INCREMENTAL_BACKUP_FILE_NAME_FORMAT).unwrap();
-    let datetime = NaiveDateTime::new(date, time);
-    Some(DateTime::<Utc>::from_utc(datetime, Utc))
+    // Use `Path` to handle path separators.
+    Path::new(&prefix)
+        .join("backup")
+        .join(name)
+        .to_str()
+        .unwrap()
+        .to_string()
 }
 
 pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: Duration) {
@@ -344,7 +319,7 @@ async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterB
     if files.is_empty() {
         return Err(Error::MetaNotFound(cluster_id));
     }
-    // Incremental backup file name is generated with `backup_file_name`.
+    // Incremental backup file name is generated with `backup_file_full_path`.
     // The last should be the latest one in most cases.
     let last_file = files.last().unwrap();
     let object = s3fs
@@ -469,12 +444,100 @@ pub struct BackupConfig {
     pub skip_keyspace_meta: bool,
 }
 
+/// Incremental Backup ID, name, and S3 path
+///
+/// Backup ID (`backup_id`) is the UNIX timestamp when the backup is created.
+///
+/// Backup Name is in the format of "YYYYmmdd/HHMMSS.meta", in which "YYYYmmdd"
+/// & "HHMMSS" are the UTC data & time respectively, when the backup is created.
+///
+/// Backup S3 path is `/<s3_prefix>/backup/{{backup_name}}`.
+///
+/// Manual backups without name also follow this rule.
+
+const INCREMENTAL_BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
+const INCREMENTAL_BACKUP_FILE_NAME_FORMAT: &str = "%H%M%S";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncrementalBackupFile {
+    name: String,
+    created_at: DateTime<Utc>,
+}
+
+impl IncrementalBackupFile {
+    pub fn new() -> Self {
+        let created_at = Utc::now();
+        Self::from_datetime(created_at)
+    }
+
+    pub fn from_datetime(utc: DateTime<Utc>) -> Self {
+        let name = Self::generate_name_from_utc(&utc);
+        Self {
+            name,
+            created_at: utc,
+        }
+    }
+
+    pub fn try_from_full_path(path: &str) -> Option<Self> {
+        lazy_static::lazy_static! {
+            static ref RE: Regex = Regex::new(r"/backup/([0-9]{8})/([0-9]{6})\.meta$").unwrap();
+        }
+        let caps = RE.captures(path)?;
+        let date = NaiveDate::parse_from_str(&caps[1], INCREMENTAL_BACKUP_FOLDER_FORMAT).ok()?;
+        let time = NaiveTime::parse_from_str(&caps[2], INCREMENTAL_BACKUP_FILE_NAME_FORMAT).ok()?;
+        let datetime = NaiveDateTime::new(date, time);
+        let utc = DateTime::<Utc>::from_utc(datetime, Utc);
+        Some(Self::from_datetime(utc))
+    }
+
+    pub fn from_id(backup_id: u64) -> Self {
+        let datetime = NaiveDateTime::from_timestamp(backup_id as i64, 0);
+        let utc = DateTime::<Utc>::from_utc(datetime, Utc);
+        Self::from_datetime(utc)
+    }
+
+    pub fn id(&self) -> u64 {
+        self.created_at.timestamp() as u64
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn into_name(self) -> String {
+        self.name
+    }
+
+    pub fn created_at(&self) -> &DateTime<Utc> {
+        &self.created_at
+    }
+
+    // `/<s3_prefix>/backup/{{backup_name}}`
+    pub fn full_path(&self, s3_prefix: &str) -> String {
+        Path::new(s3_prefix)
+            .join("backup")
+            .join(&self.name)
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn generate_name_from_utc(utc: &DateTime<Utc>) -> String {
+        format!(
+            "{}/{}.meta",
+            utc.format(INCREMENTAL_BACKUP_FOLDER_FORMAT),
+            utc.format(INCREMENTAL_BACKUP_FILE_NAME_FORMAT)
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use chrono::{DateTime, NaiveDateTime, Utc};
     use kvproto::metapb::Store;
     use rfenginepb::{ChangeSet, ClusterBackupMeta, StoreBackupMeta, WalChunk};
 
-    use super::{check_backup_meta_consistency, merge_store_backup_meta};
+    use super::*;
 
     #[test]
     fn test_merge_store_backup_meta() {
@@ -564,5 +627,28 @@ mod tests {
             });
         }
         check_backup_meta_consistency(&meta, &stores).unwrap();
+    }
+
+    #[test]
+    fn test_incremental_backup_file() {
+        let datetime =
+            NaiveDateTime::parse_from_str("2023-03-21 11:22:33", "%Y-%m-%d %H:%M:%S").unwrap();
+        let utc = DateTime::<Utc>::from_utc(datetime, Utc);
+
+        let backup = IncrementalBackupFile::from_datetime(utc);
+        assert_eq!(backup.name(), "20230321/112233.meta");
+        assert_eq!(backup.id(), 1679397753);
+        let full_path = backup.full_path("cse-local");
+        assert_eq!(&full_path, "cse-local/backup/20230321/112233.meta");
+        assert_eq!(
+            full_path,
+            backup_file_full_path("cse-local".to_owned(), backup.name.to_owned())
+        );
+
+        let backup1 = IncrementalBackupFile::try_from_full_path(&full_path).unwrap();
+        assert_eq!(backup, backup1);
+
+        let backup2 = IncrementalBackupFile::from_id(backup.id());
+        assert_eq!(backup, backup2);
     }
 }

@@ -51,7 +51,6 @@ impl PdControl {
         for endpoint in &self.endpoints {
             let uri = endpoint.join(&query).unwrap();
             let uri = Uri::from_str(uri.as_str()).unwrap();
-            println!("pd restful {:?}", uri);
             let resp = match post_data {
                 Some(ref post_data) => {
                     let req = Request::post(uri)

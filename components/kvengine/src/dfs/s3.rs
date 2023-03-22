@@ -255,9 +255,9 @@ impl S3FsCore {
     ///     An optional `next_start_after` for next loop if `has_more` is true.
     ///
     /// Note:
-    ///     `start_after` should NOT include `prefix`.
+    ///     `prefix` should NOT be contained in `start_after`.
     ///     The file ids in result are in full path, including `S3Fs.prefix` and
-    /// `prefix` argument.
+    /// `prefix`.
     ///
     /// Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
     pub async fn list(

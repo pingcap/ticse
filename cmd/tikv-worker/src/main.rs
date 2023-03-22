@@ -39,9 +39,10 @@ use crate::{
 };
 
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
+const DEFAULT_LOG_LEVEL: Level = Level::Info;
 
 fn main() {
-    init_logger(io::stdout(), Level::Info);
+    init_logger(io::stdout(), DEFAULT_LOG_LEVEL);
     let matches = App::new("tikv-worker")
         .about("tikv remote worker")
         .arg(
@@ -147,12 +148,14 @@ fn main() {
     };
 
     override_from_args(&mut config, &matches);
+    let log_level =
+        tikv_util::logger::get_level_by_string(&config.log_level).unwrap_or(DEFAULT_LOG_LEVEL);
     if !config.log_file.is_empty() {
         let log = tikv_util::logger::file_writer(&config.log_file, 300, 0, 0, rename_by_timestamp)
             .unwrap();
-        let level =
-            tikv_util::logger::get_level_by_string(&config.log_level).unwrap_or(Level::Warning);
-        init_logger(log, level);
+        init_logger(log, log_level);
+    } else if log_level != DEFAULT_LOG_LEVEL {
+        init_logger(io::stdout(), log_level);
     }
     config.dfs.override_from_env();
 
@@ -239,8 +242,8 @@ fn main() {
                         }
                         "/analyze" => handle_remote_analysis(dfs, req).await,
                         "/load_data" => handle_load_data(load_manager, req).await,
-                        "/backups" => handle_backup(br_manager, req).await,
-                        path if path.starts_with("/restore_keyspace/") => {
+                        native_br::BACKUPS_URI_PATH => handle_backup(br_manager, req).await,
+                        path if path.starts_with(native_br::RESTORE_KEYSPACE_URI_PATH_BASE) => {
                             handle_restore_keyspace(br_manager, req).await
                         }
                         _ => Ok(hyper::Response::builder()
@@ -276,7 +279,7 @@ fn main() {
     rx.recv().unwrap().unwrap();
 }
 
-fn init_logger<W: 'static + io::Write + Send>(writer: W, level: slog::Level) {
+fn init_logger<W: 'static + io::Write + Send>(writer: W, level: Level) {
     use slog::Drain;
     let decorator = slog_term::PlainDecorator::new(writer);
     let drain = slog_term::CompactFormat::new(decorator).build();
