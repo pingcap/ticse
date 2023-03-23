@@ -1,9 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    mem,
     sync::atomic::{AtomicUsize, Ordering},
-    thread,
     thread::JoinHandle,
     time::Duration,
 };
@@ -19,15 +17,10 @@ use crate::cases::{alloc_node_id_vec, i_to_key, i_to_val};
 #[test]
 fn test_merge_pending_state_conflict() {
     const TEST_DURATION: Duration = Duration::from_secs(10);
-    const APPLY_DELAY: &str = "sleep(100)"; // Used for `exec_rollback_merge_fp`.
-
-    const WAIT_MS: u64 = 500;
+    const APPLY_DELAY: &str = "sleep(100)";
 
     let schedule_merge_error_fp = "on_schedule_merge_error";
-    let on_rollback_merge_fp = "on_rollback_merge";
-    let preprocess_rollback_merge_fp = "preprocess_rollback_merge";
     let on_follower_exec_rollback_merge_fp = "on_follower_exec_rollback_merge";
-    let apply_finish_for_before_send_fp = "apply_finish_for_before_send";
 
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
@@ -43,6 +36,7 @@ fn test_merge_pending_state_conflict() {
 
     client.put_kv(0..10, i_to_key, i_to_val);
 
+    // `schedule_merge` returns error to trigger merge rollback.
     fail::cfg(schedule_merge_error_fp, "return").unwrap();
 
     let handle = spawn_merge(
@@ -53,34 +47,17 @@ fn test_merge_pending_state_conflict() {
     );
 
     // Delay the apply of rollback merge.
-    // fail::cfg(on_rollback_merge_fp, "pause").unwrap();
+    // The delay is applied to followers only, as this issue would not happen on
+    // leader (when there is a pending merge, leader will reject other merge
+    // proposals).
     fail::cfg(on_follower_exec_rollback_merge_fp, APPLY_DELAY).unwrap();
-    // fail::cfg(apply_finish_for_before_send_fp, "3*sleep(100)").unwrap();
-    // fail::cfg(on_rollback_merge_fp, "1*sleep(2000)").unwrap();
-    // fail::cfg(preprocess_rollback_merge_fp, "pause").unwrap();
-    // client.try_merge(&i_to_key(0), &i_to_key(10));
-    // client.put_kv(10..20, i_to_key, i_to_val);
-    // thread::sleep(Duration::from_millis(WAIT_MS));
-
-    // client.try_merge(&i_to_key(0), &i_to_key(10));
-    // thread::sleep(Duration::from_millis(WAIT_MS));
-    // thread::sleep(Duration::from_millis(WAIT_MS));
-
-    // fail::cfg(on_rollback_merge_fp, "off").unwrap();
-    // fail::cfg(exec_rollback_merge_fp, "off").unwrap();
-    // fail::cfg(apply_finish_for_before_send_fp, "off").unwrap();
-    // thread::sleep(Duration::from_millis(WAIT_MS));
-    // fail::cfg(preprocess_rollback_merge_fp, "off").unwrap();
-    // thread::sleep(Duration::from_millis(WAIT_MS));
-
-    // fail::remove(schedule_merge_error_fp);
-    // fail::remove(on_rollback_merge_fp);
-    // fail::remove(preprocess_rollback_merge_fp);
-
-    // client.merge(&i_to_key(0), &i_to_key(10));
 
     handle.join().unwrap();
 
+    fail::remove(schedule_merge_error_fp);
+    fail::remove(on_follower_exec_rollback_merge_fp);
+
+    client.merge(&i_to_key(0), &i_to_key(10));
     cluster.wait_pd_region_count(1);
     client.verify_data_with_ref_store();
     cluster.stop();
@@ -99,7 +76,8 @@ fn spawn_merge(
             client.try_merge(&source_key, &target_key);
             merge_counter.fetch_add(1, Ordering::SeqCst);
 
-            // mem::swap(&mut source_key, &mut target_key);
+            // Swap keys to propose more merges, and make issue reproduction more easily.
+            std::mem::swap(&mut source_key, &mut target_key);
         }
         info!(
             "merge thread exit, merge counter {}",

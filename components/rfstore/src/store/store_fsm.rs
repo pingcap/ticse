@@ -1656,17 +1656,8 @@ impl<'a> StoreMsgHandler<'a> {
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let raft_ctx = &mut self.ctx.raft_ctx;
         let store_meta = &mut self.ctx.store_meta;
-        info!(
-            "{} on_prepare_merge_request before propose, req {:?}",
-            peer_fsm.peer.tag(),
-            req
-        );
-        let tag = peer_fsm.peer.tag().clone();
-        let cb = Callback::write(Box::new(move |resp| {
-            info!("{} on_prepare_merge_request callback resp {:?}", tag, resp);
-        }));
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
-        handler.propose_raft_command(req, cb, Some(store_meta));
+        handler.propose_raft_command(req, Callback::None, Some(store_meta));
     }
 
     fn on_prepare_merge_result(&mut self, region: Region) {
@@ -1736,36 +1727,11 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_rollback_merge(&mut self, region: Region, commit: u64) {
-        fail_point!("on_rollback_merge", |_| {});
         let peer = match self.ctx.peers.get(&region.id) {
             Some(peer) => peer,
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-
-        info!(
-            "{} on_rollback_merge, peer_id {}, commit_index {}",
-            peer_fsm.peer.tag(),
-            peer_fsm.peer_id(),
-            commit,
-        );
-
-        // if let Some(ref pending_merge_state) = peer_fsm.peer.pending_merge_state {
-        //     let pending_commit = pending_merge_state.get_commit();
-        //     if commit != 0 && pending_commit != commit {
-        //         // The `pending_merge_state` would be overwritten by a later
-        // prepare_merge (in         // rfstore thread). So ignore the clearing
-        // of mismatch commit.         // See https://github.com/tidbcloud/cloud-storage-engine/issues/664.
-        //         info!("ignore clear `pending_merge_state` due to commit mismatch";
-        //             "tag" => peer_fsm.peer.tag(),
-        //             "peer_id" => peer_fsm.peer_id(),
-        //             "commit_index" => commit,
-        //             "pending_commit" => pending_commit,
-        //         );
-        //         return;
-        //     }
-        // }
-
         peer_fsm.peer.clear_merge_in_mem_data();
         self.ctx.store_meta.set_region(
             region,

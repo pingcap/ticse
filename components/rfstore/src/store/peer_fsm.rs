@@ -729,7 +729,6 @@ impl<'a> PeerMsgHandler<'a> {
         let admin_req = msg.get_admin_request();
         let region = self.fsm.peer.get_preprocessed_region();
         if admin_req.has_prepare_merge() {
-            info!("{} check_merge_proposal", self.fsm.peer.tag());
             let store_meta = store_meta.unwrap();
             // Just for simplicity, do not start region merge while in joint state
             if self.fsm.peer.in_joint_state() {
@@ -1952,7 +1951,6 @@ impl<'a> PeerMsgHandler<'a> {
             request.set_admin_request(admin);
             request
         };
-        info!("{} rollback_merge, req {:?}", self.peer.tag(), req);
         self.propose_raft_command(req, Callback::None, None);
     }
 
