@@ -398,16 +398,28 @@ impl Engine {
     }
 
     pub(crate) fn set_alloc_ids_for_request(&self, req: &mut CompactionRequest, total_size: u64) {
-        // FIXME: support blob case.
         let tag = ShardTag::from_comp_req(req);
-        // We must ensure there are enough ids for remote compactor to use, so we need
-        // to allocate more ids than needed.
-        let mut old_ids_num = 0usize;
-        for bot_ids in req.multi_cf_bottoms.iter() {
-            old_ids_num += bot_ids.len();
-        }
-        old_ids_num += req.tops.len() + req.bottoms.len();
-        let id_cnt = (total_size as usize / req.max_table_size) * 2 + 16 + old_ids_num;
+        let id_cnt = if let Some(major) = &req.major_compaction {
+            let mut old_ids_num = 0usize;
+            for cf in major.ln_tables.values() {
+                for (_, ssts) in cf {
+                    old_ids_num += ssts.len();
+                }
+            }
+            old_ids_num += major.l0_tables.len() + major.blob_tables.len();
+            (total_size as usize / std::cmp::min(major.max_blob_table_size, major.max_sst_size)) * 2
+                + 16
+                + old_ids_num
+        } else {
+            // We must ensure there are enough ids for remote compactor to use, so we need
+            // to allocate more ids than needed.
+            let mut old_ids_num = 0usize;
+            for bot_ids in req.multi_cf_bottoms.iter() {
+                old_ids_num += bot_ids.len();
+            }
+            old_ids_num += req.tops.len() + req.bottoms.len();
+            (total_size as usize / req.max_table_size) * 2 + 16 + old_ids_num
+        };
         info!(
             "{} alloc id count {} for total size {}",
             tag, id_cnt, total_size
