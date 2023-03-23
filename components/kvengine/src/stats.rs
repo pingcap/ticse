@@ -19,7 +19,8 @@ pub struct EngineStats {
     pub l0_tables_count: usize,
     pub l0_tables_size: u64,
     pub blob_tables_count: usize,
-    pub blob_size: u64,
+    pub in_use_blob_size: u64,
+    pub total_blob_size: u64,
     pub partial_l0_count: usize,
     pub partial_blob_count: usize,
     pub partial_ln_count: usize,
@@ -82,7 +83,8 @@ impl super::Engine {
             engine_stats.l0_tables_count += shard.l0_table_count;
             engine_stats.l0_tables_size += shard.l0_table_size;
             engine_stats.blob_tables_count += shard.blob_table_count;
-            engine_stats.blob_size += shard.in_use_blob_size;
+            engine_stats.in_use_blob_size += shard.in_use_blob_size;
+            engine_stats.total_blob_size += shard.total_blob_size;
             engine_stats.partial_l0_count += shard.partial_l0s;
             engine_stats.partial_blob_count += shard.partial_blobs;
             engine_stats.partial_ln_count += shard.partial_tbls;

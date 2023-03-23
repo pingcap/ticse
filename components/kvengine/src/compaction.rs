@@ -2060,7 +2060,6 @@ fn major_compact_for_cf(
     );
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut cnt = 0;
-    let mut set = HashSet::new();
     while iter.valid() && iter.key() < req.end.as_slice() {
         let mut val = iter.value();
         let key = iter.key();
@@ -2074,11 +2073,6 @@ fn major_compact_for_cf(
             }
         }
         if key != last_key {
-            info!("major compaction for cf {} key {:?}", cf, key);
-            if set.contains(key) {
-                panic!("key {:?} is duplicated", key);
-            }
-            set.insert(key.to_vec());
             if !last_key.is_empty() {
                 // This is a new key but not the first key.
                 if builder.estimated_size() > req.max_table_size {
