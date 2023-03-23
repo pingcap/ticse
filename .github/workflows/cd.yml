@@ -66,7 +66,7 @@ jobs:
     env:
       GCR_IMAGE: xexplorersun/tikv-cse:v6.6.0
       # Additional tag to label the image with the commit SHA.
-      ADDITIONAL_TAG: xexplorersun/tikv:v6.6.0-${{ github.sha }}
+      ADDITIONAL_TAG: xexplorersun/tikv-cse:cse-${{ github.sha }}
     steps:
       - name: create-manifest
         run: |
