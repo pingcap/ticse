@@ -1003,7 +1003,7 @@ impl Engine {
         req.major_compaction = Some(MajorCompaction {
             l0_tables: shard.get_data().l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
-            blob_tables: shard.get_data().blob_tbl_map.keys().copied(),
+            blob_tables: shard.get_data().blob_tbl_map.keys().copied().collect(),
             max_sst_size: self.opts.table_builder_options.max_table_size,
             max_blob_table_size: self.opts.max_blob_table_size,
             min_blob_size: self.opts.min_blob_size,
