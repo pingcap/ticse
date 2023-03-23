@@ -1915,6 +1915,12 @@ impl Peer {
         merge_state.set_min_index(prepare_merge.get_min_index());
         let parent_meta = self.get_store().shard_meta.as_ref().unwrap().clone();
         let parent_snap = parent_meta.to_change_set().take_snapshot();
+        info!(
+            "M{} preprocess_prepare_merge, commit {}, parent_snap {:?}",
+            self.tag(),
+            entry.index,
+            parent_snap
+        );
         ctx.apply_msgs
             .msgs
             .push(ApplyMsg::PendingPrepareMerge(parent_snap));

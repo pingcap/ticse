@@ -875,7 +875,21 @@ impl Applier {
         &mut self,
         ctx: &mut ApplyContext,
     ) -> Result<(AdminResponse, ApplyResult)> {
+        if self.prepare_merge_parent_snap.is_none() {
+            panic!(
+                "M{} exec_prepare_merge: prepare_merge_parent_snap is none, log_index {}",
+                self.tag(),
+                ctx.exec_log_index,
+            );
+        }
+
         let parent_snap = self.prepare_merge_parent_snap.take().unwrap();
+        info!(
+            "M{} exec_prepare_merge, log_index {}, parent_snap {:?}",
+            self.tag(),
+            ctx.exec_log_index,
+            parent_snap
+        );
         ctx.engine.prepare_merge(
             self.region_id(),
             self.region.get_region_epoch().get_version(),
@@ -1320,6 +1334,12 @@ impl Applier {
                 self.handle_check_switch_mem_table(ctx, region_id);
             }
             ApplyMsg::PendingPrepareMerge(parent_snap) => {
+                info!(
+                    "M{} apply PendingPrepareMerge, log index {}, {:?}",
+                    self.tag(),
+                    ctx.exec_log_index,
+                    parent_snap
+                );
                 self.prepare_merge_parent_snap = Some(parent_snap);
             }
             ApplyMsg::PrepareCommitMerge {
