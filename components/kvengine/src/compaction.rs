@@ -384,7 +384,7 @@ impl Engine {
             return self.truncate_ts(&shard).transpose();
         }
         if shard.get_data().ready_to_trim_over_bound() {
-            return Some(self.trim_over_bound(&shard));
+            return self.trim_over_bound(&shard).transpose();
         }
         store_bool(&shard.compacting, true);
         let pri = shard.get_compaction_priority()?;
@@ -424,7 +424,7 @@ impl Engine {
             "{} alloc id count {} for total size {}",
             tag, id_cnt, total_size
         );
-        let ids = self.id_allocator.alloc_id(id_cnt);
+        let ids = self.id_allocator.alloc_id(id_cnt).unwrap();
         req.file_ids = ids;
     }
 
@@ -557,7 +557,10 @@ impl Engine {
             req.destroy_range = true;
             req.in_place_compact_files = overlaps;
             req.del_prefixes = data.del_prefixes.marshal();
-            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            req.file_ids = self
+                .id_allocator
+                .alloc_id(req.in_place_compact_files.len())
+                .unwrap();
             let mut cs = self.comp_client.compact(req)?;
             let dr = cs.mut_destroy_range();
             deletes.extend(dr.take_table_deletes().into_iter());
@@ -575,7 +578,7 @@ impl Engine {
         self.truncate_with_ts(shard, shard.get_data().truncate_ts.unwrap())
     }
 
-    // Also used by cse-ctl in tenant restore
+    // Also used by keyspace restore
     pub fn truncate_with_ts(
         &self,
         shard: &Shard,
@@ -614,7 +617,10 @@ impl Engine {
             let mut req = self.new_compact_request_with_shard(shard, 0, 0);
             req.truncate_ts = Some(truncate_ts.inner());
             req.in_place_compact_files = overlaps;
-            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            req.file_ids = self
+                .id_allocator
+                .alloc_id(req.in_place_compact_files.len())
+                .unwrap();
             self.comp_client.compact(req)?
         };
         cs.set_shard_id(shard.id);
@@ -624,9 +630,18 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    fn trim_over_bound(&self, shard: &Shard) -> Result<pb::ChangeSet> {
+    fn trim_over_bound(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
         let data = shard.get_data();
-        assert!(data.trim_over_bound);
+        if !data.trim_over_bound {
+            // `data.trim_over_bound is possible to be false.
+            // See https://github.com/tidbcloud/cloud-storage-engine/issues/663.
+            info!(
+                "{} shard.data.trim_over_bound is false, skip trim_over_bound",
+                shard.tag()
+            );
+            return Ok(None);
+        }
+
         // Tables that are entirely over bound.
         let mut deletes = vec![];
         // Tables that are partially over bound.
@@ -678,7 +693,10 @@ impl Engine {
             let mut req = self.new_compact_request_with_shard(shard, 0, 0);
             req.trim_over_bound = true;
             req.in_place_compact_files = overlaps;
-            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            req.file_ids = self
+                .id_allocator
+                .alloc_id(req.in_place_compact_files.len())
+                .unwrap();
             let mut cs = self.comp_client.compact(req)?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
@@ -689,7 +707,7 @@ impl Engine {
         cs.set_shard_ver(shard.ver);
         cs.set_property_key(TRIM_OVER_BOUND.to_string());
         cs.set_property_value(TRIM_OVER_BOUND_DISABLE.to_vec());
-        Ok(cs)
+        Ok(Some(cs))
     }
 
     pub fn trim_over_bound_by_meta(&self, meta: &ShardMeta) -> Result<pb::ChangeSet> {
@@ -727,7 +745,10 @@ impl Engine {
             let mut req = self.new_compact_request_with_meta(meta, 0, 0);
             req.trim_over_bound = true;
             req.in_place_compact_files = overlaps;
-            req.file_ids = self.id_allocator.alloc_id(req.in_place_compact_files.len());
+            req.file_ids = self
+                .id_allocator
+                .alloc_id(req.in_place_compact_files.len())
+                .unwrap();
             let mut cs = self.comp_client.compact(req)?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());

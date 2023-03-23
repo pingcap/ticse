@@ -27,6 +27,7 @@ engine_traits = { path = "../engine_traits", default-features = false }
 fail = "0.5"
 farmhash = "1.1.5"
 file_system = { path = "../file_system", default-features = false }
+filetime = "0.2"
 fslock = "0.1.7"
 futures = { version = "0.3", features = ["thread-pool"] }
 hex = "0.4"
@@ -45,6 +46,7 @@ prometheus-static-metric = "0.5"
 protobuf = "2.8"
 quick-xml = { version = "0.23.1", features = ["serialize"] }
 rand = "0.8"
+regex = "1"
 rusoto_core = "0.46.0"
 rusoto_credential = "0.46.0"
 rusoto_mock = "0.46.0"
@@ -59,9 +61,11 @@ thiserror = "1.0"
 tidb_query_common = { path = "../tidb_query_common", default-features = false }
 tikv_alloc = { path = "../tikv_alloc" }
 tikv_util = { path = "../tikv_util", default-features = false }
+time = "0.1"
 tokio = { version = "1.5", features = ["full"] }
 tracker = { path = "../tracker" }
 txn_types = { path = "../txn_types", default-features = false }
+url = "2"
 # xorf = { version = "0.8", features = ["serde"] }
 xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-serde", features = ["serde"] }
 zstd-sys = "2.0.7"

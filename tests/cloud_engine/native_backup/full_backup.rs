@@ -5,8 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cse_ctl::{backup, restore};
 use kvengine::dfs::DFSConfig;
+use native_br::{backup, restore};
 use rand::Rng;
 use test_cloud_server::{client, oss::ObjectStorageService, ServerCluster};
 use tikv::config::TikvConfig;
@@ -147,7 +147,8 @@ fn test_native_full_backup() {
         ref_store,
     );
 
-    oss.shutdown();
+    // Don't graceful shutdown oss (`oss.shutdown()`), as some S3FS threads are
+    // still alive and holding connections.
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {

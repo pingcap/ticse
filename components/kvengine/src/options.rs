@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use dyn_clone::DynClone;
 
@@ -41,6 +41,8 @@ pub struct Options {
     pub blob_table_gc_ratio: f64,
 
     pub blob_prefetch_size: usize,
+
+    pub max_del_range_delay: Duration,
 }
 
 impl Default for Options {
@@ -60,6 +62,7 @@ impl Default for Options {
             max_blob_table_size: 64 * 1024 * 1024,
             blob_table_gc_ratio: 0.5,
             blob_prefetch_size: 256 * 1024,
+            max_del_range_delay: Duration::from_secs(3600),
         }
     }
 }
@@ -81,7 +84,7 @@ impl CfConfig {
 
 pub trait IdAllocator: Sync + Send {
     // alloc_id returns the last id, and last_id - count is valid.
-    fn alloc_id(&self, count: usize) -> Vec<u64>;
+    fn alloc_id(&self, count: usize) -> Result<Vec<u64>>;
 }
 
 pub trait RecoverHandler: Clone + Send {

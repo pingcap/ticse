@@ -694,6 +694,9 @@ impl PdRunner {
 
         let kv_all_shard_stats = store_info.kv_engine.get_all_shard_stats();
         let kv_engine_stats = kvengine::Engine::get_engine_stats(kv_all_shard_stats);
+        for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
+            store_info.kv_engine.trigger_compact(id_ver);
+        }
         for cf in 0..kv_engine_stats.cf_total_sizes.len() {
             STORE_ENGINE_SIZE_GAUGE_VEC
                 .with_label_values(&["kv", store_info.kv_engine.cf_names()[cf]])
@@ -707,7 +710,7 @@ impl PdRunner {
             .set(store_info.kv_engine.get_cache_size() as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_index"])
-            .set(kv_engine_stats.index_size as i64);
+            .set(kv_engine_stats.in_mem_index_size as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "table_filter"])
             .set(kv_engine_stats.in_mem_filter_size as i64);
