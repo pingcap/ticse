@@ -494,7 +494,7 @@ impl Shard {
             }
         }
         let priority = if score > 1.0 {
-            let max_pri = if level_with_highest_score <= 0 {
+            let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 { score }
             } else {
                 CompactionPriority::L1Plus {

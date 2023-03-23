@@ -292,7 +292,7 @@ impl SnapAccessCore {
         if item.val.is_external_link() {
             item.blob_mem_hodler = Some(self.fetch_blob(key, &item.val));
             item.val
-                .fill_in_blob(&item.blob_mem_hodler.as_ref().unwrap());
+                .fill_in_blob(item.blob_mem_hodler.as_ref().unwrap());
         }
         item
     }
@@ -568,7 +568,7 @@ impl SnapAccessCore {
         if item.val.is_external_link() {
             item.blob_mem_hodler = Some(self.fetch_blob(key, &item.val));
             item.val
-                .fill_in_blob(&item.blob_mem_hodler.as_ref().unwrap());
+                .fill_in_blob(item.blob_mem_hodler.as_ref().unwrap());
         }
         item
     }
@@ -635,7 +635,7 @@ pub struct Iterator {
     blob_prefetcher: Option<BlobPrefetcher>,
 }
 
-impl<'a> Iterator {
+impl Iterator {
     pub fn valid(&self) -> bool {
         self.val.is_valid()
     }

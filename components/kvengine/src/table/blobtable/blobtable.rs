@@ -284,10 +284,11 @@ impl BlobPrefetcher {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::HashMap, sync::Arc};
 
     use rand::{distributions::Alphanumeric, rngs::ThreadRng, Rng};
 
+    use super::BlobTable;
     use crate::table::{sstable, ExternalLink, Value};
 
     fn get_blob_text(max_len: usize, rng: &mut ThreadRng) -> String {
@@ -356,7 +357,8 @@ mod tests {
         }
         let file = sstable::InMemFile::new(1, builder.finish());
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
-        let mut prefetcher = super::BlobPrefetcher::new([(1, table)].into(), 1000);
+        let blob_tables: HashMap<u64, BlobTable> = [(1, table)].into();
+        let mut prefetcher = super::BlobPrefetcher::new(Arc::new(blob_tables), 1000);
         for i in 0..100 {
             let expected_val = format!("val_{:03}", i);
             let val = prefetcher

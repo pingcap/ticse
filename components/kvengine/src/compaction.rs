@@ -874,7 +874,8 @@ impl Engine {
         }
         // Expand to left to include more tops as long as the ratio doesn't decrease and
         // the total size do not exceed maxCompactionExpandSize.
-        for i in (0..upper_left_idx).rev() {
+        let cur_upper_left_idx = upper_left_idx;
+        for i in (0..cur_upper_left_idx).rev() {
             let t = &upper_level_candidates[i];
             let (left, right) = get_tables_in_range(&lower_level.tables, t.smallest(), t.biggest());
             if right < lower_left_idx {
@@ -896,7 +897,8 @@ impl Engine {
         }
         // Expand to right to include more tops as long as the ratio doesn't decrease
         // and the total size do not exceeds maxCompactionExpandSize.
-        for i in upper_right_idx..upper_level_candidates.len() {
+        let cur_upper_right_idx = upper_right_idx;
+        for i in cur_upper_right_idx..upper_level_candidates.len() {
             let t = &upper_level_candidates[i];
             let (left, right) = get_tables_in_range(&lower_level.tables, t.smallest(), t.biggest());
             if left > lower_right_idx {
@@ -932,9 +934,9 @@ impl Engine {
             let mut comp = pb::Compaction::new();
             comp.set_cf(cf as i32);
             comp.set_level(level as u32);
-            comp.set_top_deletes(upper_level_table_ids.clone());
+            comp.set_top_deletes(upper_level_table_ids);
             let tbl_creates = upper_level_candidates[upper_left_idx..upper_right_idx]
-                .into_iter()
+                .iter()
                 .map(|top_tbl| {
                     let mut tbl_create = pb::TableCreate::new();
                     tbl_create.set_id(top_tbl.id());
@@ -959,7 +961,7 @@ impl Engine {
                 has_overlap = true;
             }
         }
-        let mut req = self.new_compact_request_with_shard(shard, cf as isize, level);
+        let mut req = self.new_compact_request_with_shard(shard, cf, level);
         req.overlap = has_overlap;
         req.tops = upper_level_table_ids;
         req.bottoms = lower_level_table_ids;
@@ -1001,12 +1003,7 @@ impl Engine {
         req.major_compaction = Some(MajorCompaction {
             l0_tables: shard.get_data().l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
-            blob_tables: shard
-                .get_data()
-                .blob_tbl_map
-                .keys()
-                .map(|key| *key)
-                .collect(),
+            blob_tables: shard.get_data().blob_tbl_map.keys().copied(),
             max_sst_size: self.opts.table_builder_options.max_table_size,
             max_blob_table_size: self.opts.max_blob_table_size,
             min_blob_size: self.opts.min_blob_size,
@@ -2011,7 +2008,7 @@ fn finish_up_sst(
             fs_clone
                 .create(id, buf.freeze(), opts)
                 .await
-                .map(|_| FilePersistResult::SSTableCreate(tbl_create)),
+                .map(|_| FilePersistResult::SsTableCreate(tbl_create)),
         )
         .unwrap();
     });
@@ -2043,7 +2040,7 @@ fn finish_up_blob_table(
 }
 
 enum FilePersistResult {
-    SSTableCreate(pb::TableCreate),
+    SsTableCreate(pb::TableCreate),
     BlobTableCreate(pb::BlobCreate),
 }
 
@@ -2110,14 +2107,7 @@ fn major_compact_for_cf(
                 // This is a new key but not the first key.
                 if builder.estimated_size() > req.max_table_size {
                     cnt += 1;
-                    finish_up_sst(
-                        cur_sst_id,
-                        cf,
-                        &mut builder,
-                        tx.clone(),
-                        fs.clone(),
-                        opts.clone(),
-                    );
+                    finish_up_sst(cur_sst_id, cf, &mut builder, tx.clone(), fs.clone(), opts);
 
                     if next_availabl_id_idx >= req.file_ids.len() {
                         panic!(
@@ -2138,7 +2128,7 @@ fn major_compact_for_cf(
                         &mut blob_builder,
                         tx.clone(),
                         fs.clone(),
-                        opts.clone(),
+                        opts,
                     );
                     if next_availabl_id_idx >= req.file_ids.len() {
                         panic!(
@@ -2235,30 +2225,17 @@ fn major_compact_for_cf(
     }
     if !builder.is_empty() {
         cnt += 1;
-        finish_up_sst(
-            cur_sst_id,
-            cf,
-            &mut builder,
-            tx.clone(),
-            fs.clone(),
-            opts.clone(),
-        );
+        finish_up_sst(cur_sst_id, cf, &mut builder, tx.clone(), fs.clone(), opts);
     }
     if !blob_builder.is_empty() {
         cnt += 1;
-        finish_up_blob_table(
-            cur_blob_table_id,
-            &mut blob_builder,
-            tx.clone(),
-            fs.clone(),
-            opts.clone(),
-        );
+        finish_up_blob_table(cur_blob_table_id, &mut blob_builder, tx, fs.clone(), opts);
     }
     let mut errors = vec![];
     for _ in 0..cnt {
         match rx.recv().unwrap() {
             Err(err) => errors.push(err),
-            Ok(FilePersistResult::SSTableCreate(tbl_create)) => {
+            Ok(FilePersistResult::SsTableCreate(tbl_create)) => {
                 ret.mut_sstable_change()
                     .mut_table_creates()
                     .push(tbl_create);
@@ -2329,8 +2306,8 @@ fn major_compact(
     ret.mut_old_blob_tables()
         .extend_from_slice(&major_compaction.blob_tables);
     let mut id_idx = 0;
-    let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts.clone())?;
-    let l0_files = load_table_files(&major_compaction.l0_tables, fs.clone(), opts.clone())?;
+    let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts)?;
+    let l0_files = load_table_files(&major_compaction.l0_tables, fs.clone(), opts)?;
     let mut l0_tbls = in_mem_files_to_l0_tables(l0_files);
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     l0_tbls.iter().for_each(|tbl| {
@@ -2372,7 +2349,7 @@ fn major_compact(
                         .mut_table_deletes()
                         .push(tbl_delete);
                 });
-                let files = load_table_files(table_ids, fs.clone(), opts.clone())?;
+                let files = load_table_files(table_ids, fs.clone(), opts)?;
                 let mut tables = in_mem_files_to_tables(files);
                 tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
                 for tbl in &tables {
@@ -2401,7 +2378,7 @@ fn major_compact(
             major_compaction,
             fs.clone(),
             compression_lvl,
-            opts.clone(),
+            opts,
             cf,
             &mut iter,
             &blob_tables,
