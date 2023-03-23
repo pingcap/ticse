@@ -1922,6 +1922,11 @@ impl Peer {
         new_meta.prepare_merge(entry.index);
         new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         self.update_meta_on_version_change(ctx, &new_meta, &region, Some(merge_state.clone()));
+        info!(
+            "{} preprocess_prepare_merge, merge_state {:?}",
+            self.tag(),
+            merge_state
+        );
         self.pending_merge_state = Some(merge_state);
     }
 
@@ -1931,7 +1936,13 @@ impl Peer {
         entry: &Entry,
         req: &RaftCmdRequest,
     ) {
+        fail_point!("preprocess_rollback_merge", |_| {});
         let commit = req.get_admin_request().get_rollback_merge().get_commit();
+        info!(
+            "{} preprocess_rollback_merge, commit {}",
+            self.tag(),
+            commit
+        );
         if self.pending_merge_state.is_none() {
             panic!("{} pending merge state is none", self.tag());
         }

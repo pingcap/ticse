@@ -897,6 +897,9 @@ impl Applier {
         ctx: &mut ApplyContext,
         request: &AdminRequest,
     ) -> Result<(AdminResponse, ApplyResult)> {
+        fail_point!("on_follower_exec_rollback_merge", !self.is_leader(), |_| {
+            unimplemented!()
+        });
         ctx.engine.rollback_merge(
             self.region_id(),
             self.region.get_region_epoch().version,
