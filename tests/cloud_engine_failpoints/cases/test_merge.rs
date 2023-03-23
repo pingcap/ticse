@@ -23,11 +23,9 @@ fn test_merge_pending_state_conflict() {
     let on_follower_exec_rollback_merge_fp = "on_follower_exec_rollback_merge";
 
     test_util::init_log_for_test();
-    let node_ids = alloc_node_id_vec(3);
-    let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
-    let pd_client = cluster.get_pd_client();
-    pd_client.disable_default_operator();
+    cluster.get_pd_client().disable_default_operator();
 
     let mut client = cluster.new_client();
     let split_key = i_to_key(5);
@@ -36,10 +34,10 @@ fn test_merge_pending_state_conflict() {
 
     client.put_kv(0..10, i_to_key, i_to_val);
 
-    // `schedule_merge` returns error to trigger merge rollback.
+    // `schedule_merge` returns error to make merges rollback.
     fail::cfg(schedule_merge_error_fp, "return").unwrap();
 
-    let handle = spawn_merge(
+    let merge_thread = spawn_merge(
         cluster.new_client(),
         i_to_key(0),
         i_to_key(10),
@@ -52,12 +50,12 @@ fn test_merge_pending_state_conflict() {
     // proposals).
     fail::cfg(on_follower_exec_rollback_merge_fp, APPLY_DELAY).unwrap();
 
-    handle.join().unwrap();
+    merge_thread.join().unwrap();
 
     fail::remove(schedule_merge_error_fp);
     fail::remove(on_follower_exec_rollback_merge_fp);
 
-    client.merge(&i_to_key(0), &i_to_key(10));
+    client.try_merge(&i_to_key(0), &i_to_key(10));
     cluster.wait_pd_region_count(1);
     client.verify_data_with_ref_store();
     cluster.stop();

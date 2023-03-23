@@ -613,7 +613,7 @@ impl ClusterClient {
             .merge_region(source_region.id, target_region.id);
     }
 
-    pub fn try_merge(&mut self, source_key: &[u8], target_key: &[u8]) {
+    pub fn try_merge(&mut self, source_key: &[u8], target_key: &[u8]) -> bool {
         let source_region = self
             .pd_client
             .get_region(&encode_bytes(source_key))
@@ -622,9 +622,12 @@ impl ClusterClient {
             .pd_client
             .get_region(&encode_bytes(target_key))
             .unwrap();
-        assert_ne!(source_region.id, target_region.id);
+        if source_region.id == target_region.id {
+            return false;
+        }
         self.pd_client
             .try_merge_region(source_region.id, target_region.id);
+        true
     }
 
     pub fn try_merge_adjacent_region(
