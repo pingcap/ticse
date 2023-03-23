@@ -27,10 +27,10 @@ impl CloudReader {
         start_ts: TimeStamp,
     ) -> Option<TxnCommitRecord> {
         if user_meta.start_ts == start_ts.into_inner() {
-            let (write_type, short_value) = if value.len() > 0 {
-                (WriteType::Put, Some(value.to_vec()))
-            } else {
+            let (write_type, short_value) = if value.is_empty() {
                 (WriteType::Delete, None)
+            } else {
+                (WriteType::Put, Some(value.to_vec()))
             };
             let write = Write::new(write_type, TimeStamp::new(user_meta.start_ts), short_value);
             return Some(TxnCommitRecord::SingleRecord {
