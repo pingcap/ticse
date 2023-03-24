@@ -1101,12 +1101,21 @@ impl Applier {
             let is_initial_flush = cs.has_initial_flush();
             let result = if cs.has_snapshot() {
                 self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
-                ctx.engine.ingest(cs, false).map(|()| cs_pb)
+                ctx.engine.ingest(cs, false).map(|()| cs_pb.clone())
             } else {
-                ctx.engine.apply_change_set(cs).map(|()| cs_pb)
+                ctx.engine.apply_change_set(cs).map(|()| cs_pb.clone())
             };
+            let is_ok = result.is_ok();
             let router = ctx.router.as_ref().unwrap();
             router.send(self.region_id(), PeerMsg::ApplyChangeSetResult(result));
+
+            if is_ok && cs_pb.has_restore_shard() {
+                self.region
+                    .mut_region_epoch()
+                    .set_version(cs_pb.shard_ver + 1);
+                router.send_store(StoreMsg::ApplyChangeSetResult(cs_pb));
+            }
+
             if is_ingest_files && self.last_ingest_seq == seq {
                 self.paused_for_ingest = false;
             }

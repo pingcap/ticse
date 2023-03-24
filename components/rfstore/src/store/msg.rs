@@ -110,6 +110,7 @@ pub enum StoreMsg {
         region_id: u64,
         peer_id: u64,
     },
+    ApplyChangeSetResult(kvenginepb::ChangeSet),
     DependentsEmpty(u64 /* region id */),
     PrepareMerge {
         region_id: u64,

@@ -1741,6 +1741,19 @@ impl Peer {
                 "{} truncate raft log for restore_shard, term {} index {}",
                 tag, entry.term, entry.index
             );
+
+            let mut new_region = peer_storage.get_preprocessed_region().clone();
+            let region_version = new_region.get_region_epoch().get_version() + 1;
+            new_region.mut_region_epoch().set_version(region_version);
+
+            write_peer_state(
+                &mut ctx.raft_wb,
+                peer_id,
+                &new_region,
+                PeerState::Normal,
+                None,
+            );
+            peer_storage.preprocessed_region = Some(new_region);
         }
         let shard_meta = peer_storage.mut_engine_meta();
         shard_meta.apply_change_set(&cs);

@@ -672,6 +672,11 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 apply_region = self.on_apply_result(region_id, peer_id);
             }
+            StoreMsg::ApplyChangeSetResult(cs) => {
+                if cs.has_restore_shard() {
+                    self.on_restore_shard_result(cs);
+                }
+            }
             StoreMsg::DependentsEmpty(region_id) => {
                 self.on_dependents_empty(region_id);
             }
@@ -1765,6 +1770,43 @@ impl<'a> StoreMsgHandler<'a> {
                 "commit_index" => commit,
             );
             peer_fsm.peer.heartbeat_pd(self.ctx);
+        }
+    }
+
+    fn on_restore_shard_result(&mut self, cs: kvenginepb::ChangeSet) {
+        assert!(cs.has_restore_shard());
+
+        let mut region = match self.ctx.store_meta.region_map.get(cs.shard_id) {
+            Some(region) => region.clone(),
+            None => return,
+        };
+        region.mut_region_epoch().set_version(cs.shard_ver + 1);
+
+        let peer = match self.ctx.peers.get(&region.id) {
+            Some(peer) => peer,
+            None => return,
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+        let is_leader = peer_fsm.peer.is_leader();
+        // self.ctx
+        //     .global
+        //     .engines
+        //     .kv
+        //     .set_shard_active(region.id, is_leader);
+        self.ctx.store_meta.set_region(
+            region,
+            &mut peer_fsm.peer,
+            RegionChangeReason::RestoreShard,
+        );
+        let tag = peer_fsm.peer.tag();
+        if is_leader {
+            peer_fsm.peer.heartbeat_pd(self.ctx);
+            // Notify pd immediately to let it update the region meta.
+            info!(
+                "notify pd with restore shard";
+                "tag" => tag,
+                "peer_id" => peer_fsm.peer_id(),
+            );
         }
     }
 }
