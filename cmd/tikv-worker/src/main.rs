@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod common;
+mod dataflow;
 mod error;
 mod load_data;
 mod native_br;
@@ -45,7 +46,7 @@ use tikv_util::{
 
 use crate::{
     load_data::{handle_load_data, LoadDataManager, MAX_IN_MEM_SIZE},
-    native_br::{handle_backup, handle_restore_keyspace, NativeBrManger},
+    native_br::NativeBrManger,
 };
 
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
@@ -254,11 +255,19 @@ fn main() {
                         }
                         "/analyze" => handle_remote_analysis(dfs, req).await,
                         "/load_data" => handle_load_data(load_manager, req).await,
-                        native_br::BACKUPS_URI_PATH => handle_backup(br_manager, req).await,
-                        path if path.starts_with(native_br::RESTORE_KEYSPACE_URI_PATH_BASE) => {
-                            handle_restore_keyspace(br_manager, req).await
-                        }
                         "/metrics" => handle_get_metrics(req).await,
+                        native_br::BACKUPS_API_PATH => {
+                            native_br::handle_backup(br_manager, req).await
+                        }
+                        path if path.starts_with(native_br::RESTORE_KEYSPACE_API_PATH) => {
+                            native_br::handle_restore_keyspace(br_manager, req).await
+                        }
+                        dataflow::DATAFLOW_BACKUPS_API_PATH => {
+                            dataflow::handle_backup(br_manager, req).await
+                        }
+                        path if path.starts_with(dataflow::DATAFLOW_RESTORE_KEYSPACE_API_PATH) => {
+                            dataflow::handle_restore_keyspace(br_manager, req).await
+                        }
                         _ => Ok(hyper::Response::builder()
                             .status(404)
                             .body(hyper::Body::from("Not Found"))

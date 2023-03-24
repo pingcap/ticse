@@ -6,9 +6,9 @@ use std::{
     thread,
 };
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use http::{Method, StatusCode};
-use hyper::{Body, Request, Response};
+use hyper::{Body, Response};
 use kvengine::dfs::S3Fs;
 use native_br::{
     backup, backup::IncrementalBackupFile, restore::RestoreConfig,
@@ -21,86 +21,73 @@ use tikv_util::{debug, error, info, HandyRwLock};
 use tokio::runtime::Runtime;
 
 use crate::{
-    common::{make_json_response, make_response},
+    common::{get_u64_param, make_json_response, make_response},
     error::Error,
 };
 
-type Result<T> = std::result::Result<T, Error>;
+pub(crate) type Result<T> = std::result::Result<T, Error>;
 
-/// Backup and Restore Keyspace API:
-///
-/// 1. List incremental backups:
-///   POST  /dataflow/v1/backups
-///   REQ   {"lastbackuptime":<last-backup-time>}
-///
-/// 2. New restore keyspace task:
-///   POST  /dataflow/v1/restore_keyspace/new
-///   REQ   {"id":<restore_id>,"token":<keyspace-name>,"backup":{"id","name"}}
-///
-/// 3. Query restore keyspace task info:
-///   POST  /dataflow/v1/restore_keyspace/info
-///   REQ   {"id":<restore_id>,"token":<keyspace-name>}
-///
-/// 4. Clan up restore keyspace task:
-///   POST  /dataflow/v1/restore_keyspace/cleanup
-///   REQ   {"id":<restore_id>,"token":<keyspace-name>}
+pub(crate) const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
 
-/// Restore Keyspace Task State Transition:
+pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
+pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
+
+const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
+
+/// Backup and restore keyspace API:
 ///
-///   Pending -> Init -> Running -> Succeed / Error
-///               ^                             |
-///               |                             |
-///               +----------- retry -----------+
-
-/// `dataflow` & version are contained in request path for interfaces
-/// extensibility.
-pub(crate) const BACKUPS_URI_PATH: &str = "/dataflow/v1/backups";
-pub(crate) const RESTORE_KEYSPACE_URI_PATH_BASE: &str = "/dataflow/v1/restore_keyspace";
-
-const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
-const DATAFLOW_BACKUP_NAME_FORMAT: &str = "%Y-%m-%dt%H:%M:%S";
+/// 1. backup:
+///   * GET    /backups?cluster_id=%date=%s
+///
+/// 2. restore keyspace:
+///   * PUT    /restore_keyspace/<keyspace>/<restore_id>?cluster_id=%d&
+///     backup_id=%d&backup_name=%s
+///   * GET    /restore_keyspace/<keyspace>/<restore_id>?cluster_id=%d
+///   * DELETE /restore_keyspace/<keyspace>/<restore_id>?cluster_id=%d
 
 pub(crate) async fn handle_backup(
     manager: Arc<NativeBrManger>,
-    req: Request<Body>,
-) -> hyper::Result<Response<Body>> {
-    match req.method() {
-        &Method::POST => {
-            let data = hyper::body::to_bytes(req.into_body()).await?;
-            let req = serde_json::from_slice::<ListBackupRequest>(&data);
-            if let Err(err) = req {
+    req: hyper::Request<hyper::Body>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let query = req.uri().query().unwrap_or("");
+    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    match get_u64_param(&query_pairs, "cluster_id") {
+        Some(cluster_id) if cluster_id != manager.get_cluster_id().unwrap() => {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Cluster id mismatch",
+            ));
+        }
+        _ => {}
+    }
+    match *req.method() {
+        Method::GET => {
+            let date = query_pairs.get("date");
+            if date.is_none() {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("parse request error: {:?}", err),
+                    "Backup Date is none",
                 ));
             }
-            let req = req.unwrap();
-
-            let last_backup_time =
-                NaiveDateTime::parse_from_str(&req.lastbackuptime, JSON_TIME_FORMAT);
-            if let Err(err) = last_backup_time {
+            let start_backup_date = NaiveDate::parse_from_str(date.unwrap(), "%Y%m%d");
+            if let Err(err) = start_backup_date {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
                     format!(
-                        "lastbackuptime({}) format error {:?}",
-                        req.lastbackuptime, err
+                        "Backup Date({}) format is invalid: {:?}",
+                        date.unwrap(),
+                        err
                     ),
                 ));
             }
-            let start_backup_time = last_backup_time
-                .unwrap()
-                .checked_add_signed(chrono::Duration::seconds(1))
-                .unwrap();
+            let start_backup_time =
+                NaiveDateTime::new(start_backup_date.unwrap(), NaiveTime::from_hms(0, 0, 0));
             let start_utc = DateTime::<Utc>::from_utc(start_backup_time, Utc);
 
             match manager.list_backups(&start_utc).await {
                 Ok(backups) => {
-                    let items = backups.into_iter().map(Into::into).collect::<Vec<_>>();
-                    let resp = ListBackupResponse {
-                        items,
-                        hasmore: false, // TODO: paging
-                    };
-                    Ok(make_json_response(StatusCode::OK, &resp))
+                    let backups: Vec<BackupItem> = backups.into_iter().map(Into::into).collect();
+                    Ok(make_json_response(StatusCode::OK, &backups))
                 }
                 Err(e) => Ok(make_response(StatusCode::NOT_FOUND, e.to_string())),
             }
@@ -111,68 +98,71 @@ pub(crate) async fn handle_backup(
 
 pub(crate) async fn handle_restore_keyspace(
     manager: Arc<NativeBrManger>,
-    req: Request<Body>,
-) -> hyper::Result<Response<Body>> {
+    req: hyper::Request<hyper::Body>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let query = req.uri().query().unwrap_or("");
+    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let cluster_id = get_u64_param(&query_pairs, "cluster_id").unwrap_or_default();
+    if cluster_id != manager.get_cluster_id().unwrap() {
+        return Ok(make_response(
+            StatusCode::BAD_REQUEST,
+            "Cluster id mismatch",
+        ));
+    }
     let path = req
         .uri()
         .path()
-        .strip_prefix(RESTORE_KEYSPACE_URI_PATH_BASE)
+        .strip_prefix(RESTORE_KEYSPACE_API_PATH)
         .unwrap();
-    match (req.method(), path) {
-        (&Method::POST, "/info") => {
-            let data = hyper::body::to_bytes(req.into_body()).await?;
-            let req = serde_json::from_slice::<RestoreRequestInfo>(&data);
-            if let Err(err) = req {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("parse request error: {:?}", err),
-                ));
-            }
-            let req = req.unwrap();
-            let restore_id = req.id;
-
-            let keyspace = req.token;
-            if keyspace.is_empty() {
-                return Ok(make_response(StatusCode::BAD_REQUEST, "token is empty"));
-            }
-
+    let path_segments = path.split('/').collect::<Vec<_>>();
+    let (keyspace, restore_id) = match (
+        path_segments.first(),
+        path_segments.get(1).and_then(|s| s.parse::<u64>().ok()),
+    ) {
+        (Some(keyspace), Some(restore_id)) => (keyspace.to_string(), restore_id),
+        _ => {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid keyspace or restore id, expect /<keyspace>/<restore_id>",
+            ));
+        }
+    };
+    match *req.method() {
+        Method::GET => {
+            debug!(
+                "{} request to GET restore_keyspace, restore_id {}",
+                keyspace, restore_id
+            );
             handle_restore_status(&manager, restore_id, &keyspace)
         }
-        (&Method::POST, "/new") => {
-            let data = hyper::body::to_bytes(req.into_body()).await?;
-            let req = serde_json::from_slice::<RestoreRequest>(&data);
-            if let Err(err) = req {
+        Method::PUT => {
+            let backup_id = match get_u64_param(&query_pairs, "backup_id") {
+                Some(id) => id,
+                None => {
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        "Backup ID is invalid",
+                    ));
+                }
+            };
+            let backup_name = query_pairs
+                .get("backup_name")
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let backup = IncrementalBackupFile::from_id(backup_id);
+            if backup_name != backup.created_at().format(BACKUP_NAME_FORMAT).to_string() {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("parse request error: {:?}", err),
+                    "Backup ID & name mismatch",
                 ));
             }
-            let req = req.unwrap();
-            let restore_id = req.id;
-
-            let keyspace = req.token;
-            if keyspace.is_empty() {
-                return Ok(make_response(StatusCode::BAD_REQUEST, "token is empty"));
-            }
-
-            if req.backup.id == 0 {
-                return Ok(make_response(StatusCode::BAD_REQUEST, "backup.id is zero"));
-            }
-
-            let backup = req.backup.into_backup_file();
-            if let Err(err) = backup {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid backup: {:?}", err),
-                ));
-            }
-            let backup = backup.unwrap();
 
             debug!(
-                "{} request to restore_keyspace/new, restore_id {}, backup {:?}",
+                "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace, restore_id, backup
             );
-            match manager.restore_keyspace(restore_id, keyspace.clone(), backup.name().to_owned()) {
+            match manager.restore_keyspace(restore_id, keyspace.clone(), backup.name().to_string())
+            {
                 Ok(true) => {
                     info!(
                         "{} restore keyspace started, restore_id {}, backup {:?}",
@@ -182,7 +172,7 @@ pub(crate) async fn handle_restore_keyspace(
                         status: RestoreState::Pending,
                         error: String::new(),
                         duration: 0,
-                        id: req.id,
+                        id: restore_id,
                     };
                     Ok(make_json_response(StatusCode::CREATED, &resp))
                 }
@@ -199,8 +189,8 @@ pub(crate) async fn handle_restore_keyspace(
                         "{} restore keyspace conflict, restore_id {}, backup {:?}, conflict restore_id {}",
                         keyspace, restore_id, backup, conflict_restore_id,
                     );
-                    let resp = RestoreResponse {
-                        token: keyspace,
+                    let resp = RestoreConflictResponse {
+                        keyspace,
                         id: restore_id,
                         conflict_restore_id,
                     };
@@ -215,22 +205,9 @@ pub(crate) async fn handle_restore_keyspace(
                 }
             }
         }
-        (&Method::POST, "/cleanup") => {
-            let data = hyper::body::to_bytes(req.into_body()).await?;
-            let req = serde_json::from_slice::<RestoreCleanupRequest>(&data);
-            if let Err(err) = req {
-                return Ok(make_response(StatusCode::BAD_REQUEST, format!("{:?}", err)));
-            }
-            let req = req.unwrap();
-            let restore_id = req.id;
-
-            let keyspace = req.token;
-            if keyspace.is_empty() {
-                return Ok(make_response(StatusCode::BAD_REQUEST, "token is empty"));
-            }
-
+        Method::DELETE => {
             debug!(
-                "{} request to restore_keyspace/cleanup, restore_id {}",
+                "{} request to DELETE restore_keyspace, restore_id {}",
                 keyspace, restore_id
             );
             match manager.delete_restore(restore_id, &keyspace) {
@@ -239,8 +216,7 @@ pub(crate) async fn handle_restore_keyspace(
                         "{} restore keyspace task deleted, restore_id {}",
                         keyspace, restore_id
                     );
-                    let resp = RestoreCleanupResponse {};
-                    Ok(make_json_response(StatusCode::OK, &resp))
+                    Ok(make_response(StatusCode::OK, "restore task deleted"))
                 }
                 Ok(Some(false)) => {
                     info!(
@@ -275,19 +251,19 @@ pub(crate) async fn handle_restore_keyspace(
     }
 }
 
-fn handle_restore_status(
+pub(crate) fn handle_restore_status(
     manager: &Arc<NativeBrManger>,
     restore_id: u64,
     keyspace: &str,
 ) -> hyper::Result<Response<Body>> {
     match manager.restore_status(restore_id, keyspace) {
-        Ok(Some(status)) => {
-            let resp = RestoreProgressResponse::from_restore_status(restore_id, status);
+        Ok(Some(task)) => {
+            let resp = RestoreProgressResponse::from_restore_status(restore_id, task);
             Ok(make_json_response(StatusCode::ACCEPTED, &resp))
         }
         Ok(None) => Ok(make_response(
             StatusCode::NOT_FOUND,
-            format!("restore task {} not found", restore_id),
+            format!("Restore task {} not found", restore_id),
         )),
         Err(err) => {
             error!(
@@ -299,7 +275,7 @@ fn handle_restore_status(
     }
 }
 
-fn handle_error(err: Error) -> hyper::Result<Response<Body>> {
+pub(crate) fn handle_error(err: Error) -> hyper::Result<Response<Body>> {
     match err {
         Error::CheckError(msg) => Ok(make_response(StatusCode::BAD_REQUEST, msg)),
         err => Ok(make_response(
@@ -311,38 +287,17 @@ fn handle_error(err: Error) -> hyper::Result<Response<Body>> {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-struct ListBackupRequest {
-    lastbackuptime: String,
-    maxcount: u64,
-}
-
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
 struct BackupItem {
     id: u64,
     name: String,
     time: String,
 }
 
-impl BackupItem {
-    fn into_backup_file(self) -> Result<IncrementalBackupFile> {
-        let created_at = NaiveDateTime::parse_from_str(&self.name, DATAFLOW_BACKUP_NAME_FORMAT)?;
-        if created_at.timestamp() as u64 != self.id {
-            return Err(Error::CheckError("backup id & name not match".to_string()));
-        }
-
-        Ok(IncrementalBackupFile::from_id(self.id))
-    }
-}
-
 impl From<IncrementalBackupFile> for BackupItem {
     fn from(backup: IncrementalBackupFile) -> Self {
         Self {
             id: backup.id(),
-            name: backup
-                .created_at()
-                .format(DATAFLOW_BACKUP_NAME_FORMAT)
-                .to_string(),
+            name: backup.created_at().format(BACKUP_NAME_FORMAT).to_string(),
             time: backup.created_at().format(JSON_TIME_FORMAT).to_string(),
         }
     }
@@ -350,45 +305,15 @@ impl From<IncrementalBackupFile> for BackupItem {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-struct ListBackupResponse {
-    items: Vec<BackupItem>,
-    hasmore: bool,
-}
-
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct RestoreRequest {
-    backup: BackupItem,
-    token: String,
-    id: u64,
-}
-
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct RestoreResponse {
-    token: String,
-    id: u64,
-    conflict_restore_id: u64,
-}
-
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct RestoreRequestInfo {
-    token: String,
-    id: u64,
-}
-
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct RestoreProgressResponse {
-    status: RestoreState,
-    error: String,
-    duration: i64, // in seconds
-    id: u64,
+pub(crate) struct RestoreProgressResponse {
+    pub(crate) status: RestoreState,
+    pub(crate) error: String,
+    pub(crate) duration: i64, // in seconds
+    pub(crate) id: u64,
 }
 
 impl RestoreProgressResponse {
-    fn from_restore_status(restore_id: u64, status: RestoreTask) -> Self {
+    pub(crate) fn from_restore_status(restore_id: u64, status: RestoreTask) -> Self {
         let duration = status
             .end
             .unwrap_or_else(|| Utc::now())
@@ -404,17 +329,14 @@ impl RestoreProgressResponse {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-struct RestoreCleanupRequest {
-    token: String,
-    id: u64,
+pub(crate) struct RestoreConflictResponse {
+    pub(crate) keyspace: String,
+    pub(crate) id: u64,
+    pub(crate) conflict_restore_id: u64,
 }
 
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct RestoreCleanupResponse {}
-
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq, PartialOrd)]
-enum RestoreState {
+pub(crate) enum RestoreState {
     #[default]
     Pending,
     Init,
@@ -436,11 +358,11 @@ impl RestoreState {
 
 #[derive(Clone)]
 pub(crate) struct RestoreTask {
-    state: RestoreState,
-    keyspace_name: String,
-    error: String,
-    start: DateTime<Utc>,
-    end: Option<DateTime<Utc>>,
+    pub(crate) state: RestoreState,
+    pub(crate) keyspace_name: String,
+    pub(crate) error: String,
+    pub(crate) start: DateTime<Utc>,
+    pub(crate) end: Option<DateTime<Utc>>,
 }
 
 type TasksMap = HashMap<u64 /* restore_id */, RestoreTask>;
@@ -582,7 +504,7 @@ impl NativeBrManger {
     }
 
     // TODO: local cache
-    async fn list_backups(
+    pub(crate) async fn list_backups(
         &self,
         start_backup_time: &DateTime<Utc>,
     ) -> Result<Vec<IncrementalBackupFile>> {
@@ -598,11 +520,15 @@ impl NativeBrManger {
         Ok(backups)
     }
 
+    pub(crate) fn get_cluster_id(&self) -> Result<u64> {
+        Ok(self.context.pd_client.get_cluster_id()?)
+    }
+
     /// Return:
     ///   Ok(true): task started.
     ///   Ok(false): request ignored due to duplicated.
     ///   Err(err): error occurred.
-    fn restore_keyspace(
+    pub(crate) fn restore_keyspace(
         &self,
         restore_id: u64,
         keyspace_name: String,
@@ -627,7 +553,11 @@ impl NativeBrManger {
     ///   Ok(Some): succeed.
     ///   Ok(None): not found.
     ///   Err(err): error occurred.
-    fn restore_status(&self, restore_id: u64, keyspace_name: &str) -> Result<Option<RestoreTask>> {
+    pub(crate) fn restore_status(
+        &self,
+        restore_id: u64,
+        keyspace_name: &str,
+    ) -> Result<Option<RestoreTask>> {
         let tasks = self.context.restore_tasks.rl();
         if let Some(task) = tasks.get(&restore_id) {
             check_task(task, keyspace_name)?;
@@ -642,7 +572,11 @@ impl NativeBrManger {
     ///   Ok(Some(false)): ignored due state is not final.
     ///   Ok(None): restore task not found.
     ///   Err(err): error occurred.
-    fn delete_restore(&self, restore_id: u64, keyspace_name: &str) -> Result<Option<bool>> {
+    pub(crate) fn delete_restore(
+        &self,
+        restore_id: u64,
+        keyspace_name: &str,
+    ) -> Result<Option<bool>> {
         let mut tasks = self.context.restore_tasks.wl();
         if let Some(task) = tasks.get(&restore_id) {
             check_task(task, keyspace_name)?;
