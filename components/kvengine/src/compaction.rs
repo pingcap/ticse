@@ -874,7 +874,8 @@ impl Engine {
         }
         // Expand to left to include more tops as long as the ratio doesn't decrease and
         // the total size do not exceed maxCompactionExpandSize.
-        for i in (0..upper_left_idx).rev() {
+        let cur_upper_left_idx = upper_left_idx;
+        for i in (0..cur_upper_left_idx).rev() {
             let t = &upper_level_candidates[i];
             let (left, right) = get_tables_in_range(&lower_level.tables, t.smallest(), t.biggest());
             if right < lower_left_idx {
@@ -896,7 +897,8 @@ impl Engine {
         }
         // Expand to right to include more tops as long as the ratio doesn't decrease
         // and the total size do not exceeds maxCompactionExpandSize.
-        for i in upper_right_idx..upper_level_candidates.len() {
+        let cur_upper_right_idx = upper_right_idx;
+        for i in cur_upper_right_idx..upper_level_candidates.len() {
             let t = &upper_level_candidates[i];
             let (left, right) = get_tables_in_range(&lower_level.tables, t.smallest(), t.biggest());
             if left > lower_right_idx {
