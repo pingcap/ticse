@@ -71,7 +71,8 @@ fn spawn_merge(
     std::thread::spawn(move || {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < duration {
-            client.try_merge(&source_key, &target_key);
+            let req_sent = client.try_merge(&source_key, &target_key);
+            assert!(req_sent);
             merge_counter.fetch_add(1, Ordering::SeqCst);
 
             // Swap keys to propose more merges, and make issue reproduction more easily.

@@ -613,7 +613,10 @@ impl ClusterClient {
             .merge_region(source_region.id, target_region.id);
     }
 
-    pub fn try_merge(&mut self, source_key: &[u8], target_key: &[u8]) -> bool {
+    /// Try to merge.
+    /// Return true: merge request sent.
+    /// Return false: `source_key` & `target_key` had been merged.
+    pub fn try_merge(&mut self, source_key: &[u8], target_key: &[u8]) -> bool /* sent */ {
         let source_region = self
             .pd_client
             .get_region(&encode_bytes(source_key))

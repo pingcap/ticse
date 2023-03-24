@@ -37,7 +37,7 @@ use raftstore::store::{
     util::{ChangePeerI, ConfChangeKind},
 };
 use tikv_util::{
-    box_err, error, info,
+    box_err, debug, error, info,
     store::{find_peer, find_peer_mut, remove_peer},
     time::Instant,
     warn,
@@ -1311,6 +1311,11 @@ impl Applier {
     }
 
     pub(crate) fn handle_msg(&mut self, ctx: &mut ApplyContext, msg: ApplyMsg) {
+        if self.pending_remove || self.stopped {
+            debug!("{} skip apply msg {:?}", self.tag(), msg);
+            return;
+        }
+
         match msg {
             ApplyMsg::Apply(apply) => {
                 self.handle_apply(ctx, apply);

@@ -1735,11 +1735,14 @@ impl<'a> StoreMsgHandler<'a> {
 
         if let Some(ref pending_merge_state) = peer_fsm.peer.pending_merge_state {
             let pending_commit = pending_merge_state.get_commit();
-            if commit != 0 && pending_commit != commit {
-                // The `pending_merge_state` would be overwritten by a later prepare_merge.
-                // Check `commit` and skip stale `on_rollback_merge`.
-                // See https://github.com/tidbcloud/cloud-storage-engine/issues/664.
-                info!("skip stale on_rollback_merge";
+            // The `pending_merge_state` would be overwritten by a later prepare_merge.
+            // Check `commit` and skip `clear_merge_in_mem_data` for stale
+            // `on_rollback_merge`.
+            // See https://github.com/tidbcloud/cloud-storage-engine/issues/664.
+            if commit != 0 && pending_commit == commit {
+                peer_fsm.peer.clear_merge_in_mem_data();
+            } else {
+                info!("skip clear_merge_in_mem_data for stale on_rollback_merge";
                     "tag" => peer_fsm.peer.tag(),
                     "peer_id" => peer_fsm.peer_id(),
                     "commit_index" => commit,
@@ -1749,7 +1752,6 @@ impl<'a> StoreMsgHandler<'a> {
             }
         }
 
-        peer_fsm.peer.clear_merge_in_mem_data();
         self.ctx.store_meta.set_region(
             region,
             &mut peer_fsm.peer,
