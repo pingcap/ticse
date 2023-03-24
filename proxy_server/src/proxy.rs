@@ -262,6 +262,13 @@ pub unsafe fn run_proxy(
                 .long("only-decryption")
                 .help("Only do decryption in Proxy"),
         )
+        .arg(
+            Arg::with_name("blacklist-file")
+                .long("blacklist-file")
+                .help("blacklist file contains keyspace id list in json format")
+                .required(false)
+                .takes_value(true),
+        )
         .get_matches_from(args);
 
     if matches.is_present("print-sample-config") {

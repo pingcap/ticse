@@ -92,7 +92,7 @@ use crate::{
         peer_storage,
         transport::Transport,
         util,
-        util::{is_initial_msg, RegionReadProgressRegistry},
+        util::{get_keyspace_id, is_initial_msg, Blacklist, RegionReadProgressRegistry},
         worker::{
             AutoSplitController, CleanupRunner, CleanupSstRunner, CleanupSstTask, CleanupTask,
             CompactRunner, CompactTask, ConsistencyCheckRunner, ConsistencyCheckTask,
@@ -155,6 +155,8 @@ pub struct StoreMeta {
     pub region_read_progress: RegionReadProgressRegistry,
     /// record sst_file_name -> (sst_smallest_key, sst_largest_key)
     pub damaged_ranges: HashMap<String, (Vec<u8>, Vec<u8>)>,
+
+    pub blacklist: Option<Blacklist>,
 }
 
 impl StoreMeta {
@@ -172,6 +174,7 @@ impl StoreMeta {
             destroyed_region_for_snap: HashMap::default(),
             region_read_progress: RegionReadProgressRegistry::new(),
             damaged_ranges: HashMap::default(),
+            blacklist: None,
         }
     }
 
@@ -1992,6 +1995,32 @@ impl<'a, EK: KvEngine, ER: RaftEngine, T: Transport> StoreFsmDelegate<'a, EK, ER
             // Target tombstone peer doesn't exist, so ignore it.
             return Ok(());
         }
+
+        {
+            let store_meta = self.ctx.store_meta.lock().unwrap();
+
+            if let Some(blacklist) = store_meta.blacklist.as_ref() {
+                if blacklist.is_region_blocked(region_id) {
+                    debug!(
+                        "raft msg blocked by blacklist";
+                        "region_id" => region_id
+                    );
+                    return Ok(());
+                }
+
+                if let Some(keyspace_id) = get_keyspace_id(msg.get_start_key(), msg.get_end_key()) {
+                    if blacklist.is_keyspace_blocked(keyspace_id) {
+                        debug!(
+                            "raft msg blocked by blacklist";
+                            "region_id" => region_id,
+                            "keyspace_id" => keyspace_id
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let check_msg_status = self.check_msg(&msg)?;
         let is_first_request = match check_msg_status {
             CheckMsgStatus::DropMsg => return Ok(()),
