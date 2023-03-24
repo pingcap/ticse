@@ -87,9 +87,13 @@ pub(crate) async fn handle_backup(
                     ),
                 ));
             }
-            let last_backup_time = DateTime::<Utc>::from_utc(last_backup_time.unwrap(), Utc);
+            let start_backup_time = last_backup_time
+                .unwrap()
+                .checked_add_signed(chrono::Duration::seconds(1))
+                .unwrap();
+            let start_utc = DateTime::<Utc>::from_utc(start_backup_time, Utc);
 
-            match manager.list_backups(&last_backup_time).await {
+            match manager.list_backups(&start_utc).await {
                 Ok(backups) => {
                     let items = backups.into_iter().map(Into::into).collect::<Vec<_>>();
                     let resp = ListBackupResponse {
@@ -253,7 +257,10 @@ pub(crate) async fn handle_restore_keyspace(
                         "{} delete restore keyspace task not found, restore_id {}",
                         keyspace, restore_id
                     );
-                    Ok(make_response(StatusCode::NOT_FOUND, ""))
+                    Ok(make_response(
+                        StatusCode::NOT_FOUND,
+                        format!("restore task {} not found", restore_id),
+                    ))
                 }
                 Err(err) => {
                     error!(
@@ -278,7 +285,10 @@ fn handle_restore_status(
             let resp = RestoreProgressResponse::from_restore_status(restore_id, status);
             Ok(make_json_response(StatusCode::ACCEPTED, &resp))
         }
-        Ok(None) => Ok(make_response(StatusCode::NOT_FOUND, "")),
+        Ok(None) => Ok(make_response(
+            StatusCode::NOT_FOUND,
+            format!("restore task {} not found", restore_id),
+        )),
         Err(err) => {
             error!(
                 "{} query restore keyspace task status error, restore_id {}, error {:?}",
@@ -574,12 +584,12 @@ impl NativeBrManger {
     // TODO: local cache
     async fn list_backups(
         &self,
-        last_backup_time: &DateTime<Utc>,
+        start_backup_time: &DateTime<Utc>,
     ) -> Result<Vec<IncrementalBackupFile>> {
         let backups = backup::get_all_incremental_backups(
             &self.context.s3fs,
-            &last_backup_time.date(),
-            Some(&last_backup_time.time()),
+            &start_backup_time.date(),
+            Some(&start_backup_time.time()),
         )
         .await?
         .into_iter()

@@ -286,15 +286,16 @@ pub async fn get_all_incremental_backups(
     start_time: Option<&NaiveTime>,
 ) -> dfs::Result<Vec<String>> {
     let mut files = vec![];
-    let mut start_key = start_time
-        .map(|t| t.format(INCREMENTAL_BACKUP_FILE_NAME_FORMAT).to_string())
-        .unwrap_or_default();
-    let prefix = format!(
-        "backup/{}/",
+    let mut start_key = format!(
+        "{}/{}",
         start_date.format(INCREMENTAL_BACKUP_FOLDER_FORMAT),
+        start_time
+            .map(|t| t.format(INCREMENTAL_BACKUP_FILE_NAME_FORMAT).to_string())
+            .unwrap_or_default()
     );
+    let prefix = "backup/";
     loop {
-        match s3fs.list(&start_key, Some(&prefix)).await {
+        match s3fs.list(&start_key, Some(prefix)).await {
             Ok((backup_files, more, next_start_after)) => {
                 for file in backup_files {
                     files.push(file.key);
