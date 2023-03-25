@@ -63,7 +63,7 @@ pub(crate) async fn handle_backup(
             if let Err(err) = req {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("parse request error: {:?}", err),
+                    format!("Parse request error: {:?}", err),
                 ));
             }
             let req = req.unwrap();
@@ -74,8 +74,8 @@ pub(crate) async fn handle_backup(
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
                     format!(
-                        "lastbackuptime({}) format error {:?}",
-                        req.lastbackuptime, err
+                        "Last backup time format error {:?}",
+                        err
                     ),
                 ));
             }
@@ -94,10 +94,10 @@ pub(crate) async fn handle_backup(
                     };
                     Ok(make_json_response(StatusCode::OK, &resp))
                 }
-                Err(e) => Ok(make_response(StatusCode::NOT_FOUND, e.to_string())),
+                Err(e) => Ok(make_response(StatusCode::NOT_FOUND, format!("Backups not found: {:?}", e))),
             }
         }
-        _ => Ok(make_response(StatusCode::BAD_REQUEST, "invalid method")),
+        _ => Ok(make_response(StatusCode::BAD_REQUEST, "Invalid method")),
     }
 }
 
@@ -117,7 +117,7 @@ pub(crate) async fn handle_restore_keyspace(
             if let Err(err) = req {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("parse request error: {:?}", err),
+                    format!("Parse request error: {:?}", err),
                 ));
             }
             let req = req.unwrap();
@@ -125,7 +125,7 @@ pub(crate) async fn handle_restore_keyspace(
 
             let keyspace = req.token;
             if keyspace.is_empty() {
-                return Ok(make_response(StatusCode::BAD_REQUEST, "token is empty"));
+                return Ok(make_response(StatusCode::BAD_REQUEST, "Token is empty"));
             }
 
             handle_restore_status(&manager, restore_id, &keyspace)
@@ -136,7 +136,7 @@ pub(crate) async fn handle_restore_keyspace(
             if let Err(err) = req {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("parse request error: {:?}", err),
+                    format!("Parse request error: {:?}", err),
                 ));
             }
             let req = req.unwrap();
@@ -144,18 +144,18 @@ pub(crate) async fn handle_restore_keyspace(
 
             let keyspace = req.token;
             if keyspace.is_empty() {
-                return Ok(make_response(StatusCode::BAD_REQUEST, "token is empty"));
+                return Ok(make_response(StatusCode::BAD_REQUEST, "Token is empty"));
             }
 
             if req.backup.id == 0 {
-                return Ok(make_response(StatusCode::BAD_REQUEST, "backup.id is zero"));
+                return Ok(make_response(StatusCode::BAD_REQUEST, "Backup ID is zero"));
             }
 
             let backup = req.backup.into_backup_file();
             if let Err(err) = backup {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("invalid backup: {:?}", err),
+                    format!("Invalid backup: {:?}", err),
                 ));
             }
             let backup = backup.unwrap();
@@ -211,14 +211,14 @@ pub(crate) async fn handle_restore_keyspace(
             let data = hyper::body::to_bytes(req.into_body()).await?;
             let req = serde_json::from_slice::<RestoreCleanupRequest>(&data);
             if let Err(err) = req {
-                return Ok(make_response(StatusCode::BAD_REQUEST, format!("{:?}", err)));
+                return Ok(make_response(StatusCode::BAD_REQUEST, format!("Parse request error: {:?}", err)));
             }
             let req = req.unwrap();
             let restore_id = req.id;
 
             let keyspace = req.token;
             if keyspace.is_empty() {
-                return Ok(make_response(StatusCode::BAD_REQUEST, "token is empty"));
+                return Ok(make_response(StatusCode::BAD_REQUEST, "Token is empty"));
             }
 
             debug!(
@@ -241,7 +241,7 @@ pub(crate) async fn handle_restore_keyspace(
                     );
                     Ok(make_response(
                         StatusCode::CONFLICT,
-                        "restore task is not in final state",
+                        "Restore task is not in final state",
                     ))
                 }
                 Ok(None) => {
@@ -251,7 +251,7 @@ pub(crate) async fn handle_restore_keyspace(
                     );
                     Ok(make_response(
                         StatusCode::NOT_FOUND,
-                        format!("restore task {} not found", restore_id),
+                        format!("Restore task not found: {}", restore_id),
                     ))
                 }
                 Err(err) => {
@@ -263,7 +263,7 @@ pub(crate) async fn handle_restore_keyspace(
                 }
             }
         }
-        _ => Ok(make_response(StatusCode::BAD_REQUEST, "invalid method")),
+        _ => Ok(make_response(StatusCode::BAD_REQUEST, "Invalid method")),
     }
 }
 
@@ -279,7 +279,7 @@ fn handle_restore_status(
         }
         Ok(None) => Ok(make_response(
             StatusCode::NOT_FOUND,
-            format!("restore task {} not found", restore_id),
+            format!("Restore task not found: {}", restore_id),
         )),
         Err(err) => {
             error!(

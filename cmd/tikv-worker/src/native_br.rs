@@ -37,13 +37,16 @@ const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 /// Backup and restore keyspace API:
 ///
 /// 1. backup:
-///   * GET    /backups?cluster_id=%date=%s
+///   * GET    /api/v1/backups?cluster_id=%date=%s
 ///
 /// 2. restore keyspace:
-///   * PUT    /restore_keyspace/<keyspace>/<restore_id>?cluster_id=%d&
+///   * PUT    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s&
 ///     backup_id=%d&backup_name=%s
-///   * GET    /restore_keyspace/<keyspace>/<restore_id>?cluster_id=%d
-///   * DELETE /restore_keyspace/<keyspace>/<restore_id>?cluster_id=%d
+///   * GET    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
+///   * DELETE /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
+///
+/// Note that "cluster_id" is optional as some components cannot get cluster id
+/// from PD.
 
 pub(crate) async fn handle_backup(
     manager: Arc<NativeBrManger>,
@@ -55,7 +58,7 @@ pub(crate) async fn handle_backup(
         Some(cluster_id) if cluster_id != manager.get_cluster_id().unwrap() => {
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
-                "Cluster id mismatch",
+                "Cluster ID mismatch",
             ));
         }
         _ => {}
@@ -66,18 +69,14 @@ pub(crate) async fn handle_backup(
             if date.is_none() {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    "Backup Date is none",
+                    "Backup date is none",
                 ));
             }
             let start_backup_date = NaiveDate::parse_from_str(date.unwrap(), "%Y%m%d");
             if let Err(err) = start_backup_date {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!(
-                        "Backup Date({}) format is invalid: {:?}",
-                        date.unwrap(),
-                        err
-                    ),
+                    format!("Backup date format is invalid: {:?}", err),
                 ));
             }
             let start_backup_time =
@@ -89,10 +88,10 @@ pub(crate) async fn handle_backup(
                     let backups: Vec<BackupItem> = backups.into_iter().map(Into::into).collect();
                     Ok(make_json_response(StatusCode::OK, &backups))
                 }
-                Err(e) => Ok(make_response(StatusCode::NOT_FOUND, e.to_string())),
+                Err(e) => Ok(make_response(StatusCode::NOT_FOUND, format!("Backups not found: {:?}", e))),
             }
         }
-        _ => Ok(make_response(StatusCode::BAD_REQUEST, "invalid method")),
+        _ => Ok(make_response(StatusCode::BAD_REQUEST, "Invalid method")),
     }
 }
 
@@ -102,31 +101,36 @@ pub(crate) async fn handle_restore_keyspace(
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+
     let cluster_id = get_u64_param(&query_pairs, "cluster_id").unwrap_or_default();
     if cluster_id != manager.get_cluster_id().unwrap() {
         return Ok(make_response(
             StatusCode::BAD_REQUEST,
-            "Cluster id mismatch",
+            "Cluster ID mismatch",
         ));
     }
-    let path = req
+
+    let keyspace = query_pairs.get("keyspace");
+    if keyspace.is_none() {
+        return Ok(make_response(
+            StatusCode::BAD_REQUEST,
+            "Keyspace name is none",
+        ));
+    }
+    let keyspace = keyspace.unwrap().to_string();
+
+    let sub_path = req
         .uri()
         .path()
         .strip_prefix(RESTORE_KEYSPACE_API_PATH)
         .unwrap();
-    let path_segments = path.split('/').collect::<Vec<_>>();
-    let (keyspace, restore_id) = match (
-        path_segments.first(),
-        path_segments.get(1).and_then(|s| s.parse::<u64>().ok()),
-    ) {
-        (Some(keyspace), Some(restore_id)) => (keyspace.to_string(), restore_id),
-        _ => {
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "Invalid keyspace or restore id, expect /<keyspace>/<restore_id>",
-            ));
+    let restore_id = match sub_path.parse::<u64>() {
+        Ok(id) => id,
+        Err(_) => {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid restore id"));
         }
     };
+
     match *req.method() {
         Method::GET => {
             debug!(
@@ -216,7 +220,7 @@ pub(crate) async fn handle_restore_keyspace(
                         "{} restore keyspace task deleted, restore_id {}",
                         keyspace, restore_id
                     );
-                    Ok(make_response(StatusCode::OK, "restore task deleted"))
+                    Ok(make_response(StatusCode::OK, "Restore task deleted"))
                 }
                 Ok(Some(false)) => {
                     info!(
@@ -225,7 +229,7 @@ pub(crate) async fn handle_restore_keyspace(
                     );
                     Ok(make_response(
                         StatusCode::CONFLICT,
-                        "restore task is not in final state",
+                        "Restore task is not in final state",
                     ))
                 }
                 Ok(None) => {
@@ -235,7 +239,7 @@ pub(crate) async fn handle_restore_keyspace(
                     );
                     Ok(make_response(
                         StatusCode::NOT_FOUND,
-                        format!("restore task {} not found", restore_id),
+                        format!("Restore task not found: {}", restore_id),
                     ))
                 }
                 Err(err) => {
@@ -247,7 +251,7 @@ pub(crate) async fn handle_restore_keyspace(
                 }
             }
         }
-        _ => Ok(make_response(StatusCode::BAD_REQUEST, "invalid method")),
+        _ => Ok(make_response(StatusCode::BAD_REQUEST, "Invalid method")),
     }
 }
 
@@ -263,7 +267,7 @@ pub(crate) fn handle_restore_status(
         }
         Ok(None) => Ok(make_response(
             StatusCode::NOT_FOUND,
-            format!("Restore task {} not found", restore_id),
+            format!("Restore task not found: {}", restore_id),
         )),
         Err(err) => {
             error!(
