@@ -348,28 +348,8 @@ impl Engine {
         runner.run();
     }
 
-    // pub(crate) fn get_in_use_total_blob_size(&self, id_ver: IDVer) ->
-    // Option<HashMap<u64, u64>> { let shard =
-    // self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?; let pri = shard.
-    // get_compaction_priority()?; let (_, cd) =
-    // self.build_compact_request(&shard, pri)?; let mut in_use_total_blob_size
-    // = HashMap::<u64, u64>::default();
-    //
-    // if let None = cd {
-    // return None;
-    // }
-    //
-    // for sstable in cd.unwrap().top {
-    // let v = in_use_total_blob_size
-    // .entry(sstable.id())
-    // .or_insert_with(|| 0);
-    // v += sstable.in_use_total_blob_size;
-    // }
-    //
-    // Some(in_use_total_blob_size)
-    // }
-
     pub(crate) fn compact(&self, id_ver: IdVer) -> Option<Result<pb::ChangeSet>> {
+        info!("compact shard {:?}", id_ver);
         let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
         let tag = shard.tag();
         if !shard.ready_to_compact() {
@@ -2381,6 +2361,7 @@ pub(crate) enum CompactMsg {
     /// inactive. Then all the previous tasks will be discarded.
     /// This simplifies the logic, avoid race condition.
     Clear(IdVer),
+    Dump,
 }
 
 pub(crate) struct CompactRunner {
@@ -2429,6 +2410,7 @@ impl CompactRunner {
                 CompactMsg::Applied(id_ver) => self.compaction_applied(id_ver),
 
                 CompactMsg::Clear(id_ver) => self.clear(id_ver),
+                CompactMsg::Dump => self.dump(),
             }
         }
     }
@@ -2437,9 +2419,11 @@ impl CompactRunner {
         // The shard is compacting, and following compaction will be trigger after
         // apply.
         if self.is_compacting(id_ver) {
+            info!("shard is compacting"; "shard" => ?id_ver);
             return;
         }
         if self.is_full() {
+            info!("compaction queue is full"; "shard" => ?id_ver);
             self.pending.insert(id_ver);
             return;
         }
@@ -2571,5 +2555,12 @@ impl CompactRunner {
 
     fn is_compacting(&self, id_ver: IdVer) -> bool {
         self.running.contains_key(&id_ver) || self.notified.contains(&id_ver)
+    }
+
+    fn dump(&self) {
+        info!(
+            "compactor: running: {:?}, notified: {:?}, pending: {:?}",
+            self.running, self.notified, self.pending
+        );
     }
 }

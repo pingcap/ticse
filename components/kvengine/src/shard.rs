@@ -551,6 +551,16 @@ impl Shard {
 
     pub(crate) fn ready_to_compact(&self) -> bool {
         let data = self.get_data();
+        info!(
+            "{} ready_to_compact: active={}, flushed={}, priority={:?}, destroy_range={}, truncate_ts={}, trim_over_bound={}",
+            self.tag(),
+            self.is_active(),
+            self.get_initial_flushed(),
+            self.get_compaction_priority(),
+            data.ready_to_destroy_range(),
+            data.ready_to_truncate_ts(),
+            data.ready_to_trim_over_bound()
+        );
         self.is_active()
             && self.get_initial_flushed()
             && (self.get_compaction_priority().is_some()

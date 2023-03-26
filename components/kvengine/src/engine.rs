@@ -586,6 +586,10 @@ impl EngineCore {
         self.compact_tx.send(CompactMsg::Compact(id_ver)).unwrap();
     }
 
+    pub fn trigger_compaction_dump(&self) {
+        self.compact_tx.send(CompactMsg::Dump).unwrap();
+    }
+
     pub fn get_cache_size(&self) -> u64 {
         self.cache.weighted_size()
     }
