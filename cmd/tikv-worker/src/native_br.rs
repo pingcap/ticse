@@ -25,9 +25,9 @@ use crate::{
     error::Error,
 };
 
-pub(crate) type Result<T> = std::result::Result<T, Error>;
+type Result<T> = std::result::Result<T, Error>;
 
-pub(crate) const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
+const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
 
 pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
 pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
@@ -89,7 +89,10 @@ pub(crate) async fn handle_backup(
                     };
                     Ok(make_json_response(StatusCode::OK, &resp))
                 }
-                Err(e) => Ok(make_response(StatusCode::NOT_FOUND, format!("Backups not found: {:?}", e))),
+                Err(e) => Ok(make_response(
+                    StatusCode::NOT_FOUND,
+                    format!("Backups not found: {:?}", e),
+                )),
             }
         }
         _ => Ok(make_response(StatusCode::BAD_REQUEST, "Invalid method")),
@@ -256,7 +259,7 @@ pub(crate) async fn handle_restore_keyspace(
     }
 }
 
-pub(crate) fn handle_restore_status(
+fn handle_restore_status(
     manager: &Arc<NativeBrManger>,
     restore_id: u64,
     keyspace: &str,
@@ -280,7 +283,7 @@ pub(crate) fn handle_restore_status(
     }
 }
 
-pub(crate) fn handle_error(err: Error) -> hyper::Result<Response<Body>> {
+fn handle_error(err: Error) -> hyper::Result<Response<Body>> {
     match err {
         Error::CheckError(msg) => Ok(make_response(StatusCode::BAD_REQUEST, msg)),
         err => Ok(make_response(
@@ -317,15 +320,15 @@ struct ListBackupResponse {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-pub(crate) struct RestoreProgressResponse {
-    pub(crate) status: RestoreState,
-    pub(crate) error: String,
-    pub(crate) duration: i64, // in seconds
-    pub(crate) id: u64,
+struct RestoreProgressResponse {
+    status: RestoreState,
+    error: String,
+    duration: i64, // in seconds
+    id: u64,
 }
 
 impl RestoreProgressResponse {
-    pub(crate) fn from_restore_status(restore_id: u64, status: RestoreTask) -> Self {
+    fn from_restore_status(restore_id: u64, status: RestoreTask) -> Self {
         let duration = status
             .end
             .unwrap_or_else(|| Utc::now())
@@ -341,14 +344,14 @@ impl RestoreProgressResponse {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-pub(crate) struct RestoreConflictResponse {
-    pub(crate) keyspace: String,
-    pub(crate) id: u64,
-    pub(crate) conflict_restore_id: u64,
+struct RestoreConflictResponse {
+    keyspace: String,
+    id: u64,
+    conflict_restore_id: u64,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq, PartialOrd)]
-pub(crate) enum RestoreState {
+enum RestoreState {
     #[default]
     Pending,
     Init,
@@ -370,11 +373,11 @@ impl RestoreState {
 
 #[derive(Clone)]
 pub(crate) struct RestoreTask {
-    pub(crate) state: RestoreState,
-    pub(crate) keyspace_name: String,
-    pub(crate) error: String,
-    pub(crate) start: DateTime<Utc>,
-    pub(crate) end: Option<DateTime<Utc>>,
+    state: RestoreState,
+    keyspace_name: String,
+    error: String,
+    start: DateTime<Utc>,
+    end: Option<DateTime<Utc>>,
 }
 
 type TasksMap = HashMap<u64 /* restore_id */, RestoreTask>;
@@ -516,7 +519,7 @@ impl NativeBrManger {
     }
 
     // TODO: local cache
-    pub(crate) async fn list_backups(
+    async fn list_backups(
         &self,
         start_backup_time: &DateTime<Utc>,
     ) -> Result<Vec<IncrementalBackupFile>> {
@@ -532,7 +535,7 @@ impl NativeBrManger {
         Ok(backups)
     }
 
-    pub(crate) fn get_cluster_id(&self) -> Result<u64> {
+    fn get_cluster_id(&self) -> Result<u64> {
         Ok(self.context.pd_client.get_cluster_id()?)
     }
 
@@ -540,7 +543,7 @@ impl NativeBrManger {
     ///   Ok(true): task started.
     ///   Ok(false): request ignored due to duplicated.
     ///   Err(err): error occurred.
-    pub(crate) fn restore_keyspace(
+    fn restore_keyspace(
         &self,
         restore_id: u64,
         keyspace_name: String,
@@ -565,11 +568,7 @@ impl NativeBrManger {
     ///   Ok(Some): succeed.
     ///   Ok(None): not found.
     ///   Err(err): error occurred.
-    pub(crate) fn restore_status(
-        &self,
-        restore_id: u64,
-        keyspace_name: &str,
-    ) -> Result<Option<RestoreTask>> {
+    fn restore_status(&self, restore_id: u64, keyspace_name: &str) -> Result<Option<RestoreTask>> {
         let tasks = self.context.restore_tasks.rl();
         if let Some(task) = tasks.get(&restore_id) {
             check_task(task, keyspace_name)?;
@@ -584,11 +583,7 @@ impl NativeBrManger {
     ///   Ok(Some(false)): ignored due state is not final.
     ///   Ok(None): restore task not found.
     ///   Err(err): error occurred.
-    pub(crate) fn delete_restore(
-        &self,
-        restore_id: u64,
-        keyspace_name: &str,
-    ) -> Result<Option<bool>> {
+    fn delete_restore(&self, restore_id: u64, keyspace_name: &str) -> Result<Option<bool>> {
         let mut tasks = self.context.restore_tasks.wl();
         if let Some(task) = tasks.get(&restore_id) {
             check_task(task, keyspace_name)?;

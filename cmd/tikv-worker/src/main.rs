@@ -1,7 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod common;
-mod dataflow;
 mod error;
 mod load_data;
 mod native_br;
@@ -261,12 +260,6 @@ fn main() {
                         }
                         path if path.starts_with(native_br::RESTORE_KEYSPACE_API_PATH) => {
                             native_br::handle_restore_keyspace(br_manager, req).await
-                        }
-                        dataflow::DATAFLOW_BACKUPS_API_PATH => {
-                            dataflow::handle_backup(br_manager, req).await
-                        }
-                        path if path.starts_with(dataflow::DATAFLOW_RESTORE_KEYSPACE_API_PATH) => {
-                            dataflow::handle_restore_keyspace(br_manager, req).await
                         }
                         _ => Ok(hyper::Response::builder()
                             .status(404)
