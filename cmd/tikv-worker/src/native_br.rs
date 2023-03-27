@@ -6,7 +6,7 @@ use std::{
     thread,
 };
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use http::{Method, StatusCode};
 use hyper::{Body, Response};
 use kvengine::dfs::S3Fs;
@@ -37,7 +37,7 @@ const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 /// Backup and restore keyspace API:
 ///
 /// 1. backup:
-///   * GET    /api/v1/backups?cluster_id=%date=%s
+///   * GET    /api/v1/backups?cluster_id=%last_backup_time=<JSON_TIME_FORMAT>
 ///
 /// 2. restore keyspace:
 ///   * PUT    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s&
@@ -65,28 +65,29 @@ pub(crate) async fn handle_backup(
     }
     match *req.method() {
         Method::GET => {
-            let date = query_pairs.get("date");
-            if date.is_none() {
+            let last_backup_time = query_pairs.get("last_backup_time").and_then(|s| {
+                NaiveDateTime::parse_from_str(s, JSON_TIME_FORMAT)
+                    .ok()
+                    .map(|t| DateTime::<Utc>::from_utc(t, Utc))
+            });
+            if last_backup_time.is_none() {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    "Backup date is none",
+                    "Last backup time is none or invalid",
                 ));
             }
-            let start_backup_date = NaiveDate::parse_from_str(date.unwrap(), "%Y%m%d");
-            if let Err(err) = start_backup_date {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("Backup date format is invalid: {:?}", err),
-                ));
-            }
-            let start_backup_time =
-                NaiveDateTime::new(start_backup_date.unwrap(), NaiveTime::from_hms(0, 0, 0));
-            let start_utc = DateTime::<Utc>::from_utc(start_backup_time, Utc);
+            let start_backup_time = last_backup_time
+                .unwrap()
+                .checked_add_signed(chrono::Duration::seconds(1))
+                .unwrap();
 
-            match manager.list_backups(&start_utc).await {
+            match manager.list_backups(&start_backup_time).await {
                 Ok(backups) => {
-                    let backups: Vec<BackupItem> = backups.into_iter().map(Into::into).collect();
-                    Ok(make_json_response(StatusCode::OK, &backups))
+                    let resp = ListBackupResponse {
+                        items: backups.into_iter().map(Into::into).collect(),
+                        has_more: false, // TODO: paging
+                    };
+                    Ok(make_json_response(StatusCode::OK, &resp))
                 }
                 Err(e) => Ok(make_response(StatusCode::NOT_FOUND, format!("Backups not found: {:?}", e))),
             }
@@ -305,6 +306,13 @@ impl From<IncrementalBackupFile> for BackupItem {
             time: backup.created_at().format(JSON_TIME_FORMAT).to_string(),
         }
     }
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+struct ListBackupResponse {
+    items: Vec<BackupItem>,
+    has_more: bool,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
