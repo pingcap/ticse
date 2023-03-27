@@ -1638,6 +1638,15 @@ impl Blacklist {
         self.region_ids.contains(&region_id)
     }
 
+    pub(crate) fn is_blocked(&self, region_id: u64, start: &[u8], end: &[u8]) -> bool {
+        if let Some(keyspace_id) = get_keyspace_id(start, end) {
+            if self.keyspace_ids.contains(&keyspace_id) {
+                return true;
+            }
+        }
+        self.region_ids.contains(&region_id)
+    }
+
     pub(crate) fn is_region_blocked(&self, region_id: u64) -> bool {
         self.region_ids.contains(&region_id)
     }
