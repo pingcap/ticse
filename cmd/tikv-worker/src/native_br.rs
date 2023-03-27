@@ -54,8 +54,9 @@ pub(crate) async fn handle_backup(
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-    if let Some(cluster_id) = get_u64_param(&query_pairs, "cluster_id") {
-        if cluster_id != manager.get_cluster_id().unwrap() {
+    match get_u64_param(&query_pairs, "cluster_id") {
+        Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
+        _ => {
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
                 "Cluster ID mismatch",
@@ -105,8 +106,9 @@ pub(crate) async fn handle_restore_keyspace(
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
-    if let Some(cluster_id) = get_u64_param(&query_pairs, "cluster_id") {
-        if cluster_id != manager.get_cluster_id().unwrap() {
+    match get_u64_param(&query_pairs, "cluster_id") {
+        Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
+        _ => {
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
                 "Cluster ID mismatch",
