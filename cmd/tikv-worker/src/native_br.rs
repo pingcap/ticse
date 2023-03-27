@@ -37,7 +37,7 @@ const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 /// Backup and restore keyspace API:
 ///
 /// 1. backup:
-///   * GET    /api/v1/backups?cluster_id=%last_backup_time=<JSON_TIME_FORMAT>
+///   * GET    /api/v1/backups?cluster_id=%d&last_backup_time=<JSON_TIME_FORMAT>
 ///
 /// 2. restore keyspace:
 ///   * PUT    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s&
@@ -54,14 +54,13 @@ pub(crate) async fn handle_backup(
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-    match get_u64_param(&query_pairs, "cluster_id") {
-        Some(cluster_id) if cluster_id != manager.get_cluster_id().unwrap() => {
+    if let Some(cluster_id) = get_u64_param(&query_pairs, "cluster_id") {
+        if cluster_id != manager.get_cluster_id().unwrap() {
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
                 "Cluster ID mismatch",
             ));
         }
-        _ => {}
     }
     match *req.method() {
         Method::GET => {
@@ -106,12 +105,13 @@ pub(crate) async fn handle_restore_keyspace(
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
-    let cluster_id = get_u64_param(&query_pairs, "cluster_id").unwrap_or_default();
-    if cluster_id != manager.get_cluster_id().unwrap() {
-        return Ok(make_response(
-            StatusCode::BAD_REQUEST,
-            "Cluster ID mismatch",
-        ));
+    if let Some(cluster_id) = get_u64_param(&query_pairs, "cluster_id") {
+        if cluster_id != manager.get_cluster_id().unwrap() {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Cluster ID mismatch",
+            ));
+        }
     }
 
     let keyspace = query_pairs.get("keyspace");
