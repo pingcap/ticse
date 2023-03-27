@@ -138,7 +138,7 @@ impl SnapAccessCore {
                 ids.insert(blob.id, BLOB_LEVEL);
             }
         }
-        let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(ids.len());
+        let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::new(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
@@ -147,7 +147,7 @@ impl SnapAccessCore {
             let tx = result_tx.clone();
             runtime.spawn(async move {
                 let res = fs.read_file(id, opts).await;
-                tx.send(res.map(|data| (id, level, data))).await.unwrap();
+                tx.send(res.map(|data| (id, level, data))).unwrap();
             });
             msg_count += 1;
         }
