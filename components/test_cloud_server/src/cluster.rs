@@ -152,13 +152,6 @@ impl ServerCluster {
         server.get_kv_engine()
     }
 
-    pub fn dump_compaction_runner(&self) {
-        for node_id in self.get_nodes() {
-            let engine = self.get_kvengine(node_id);
-            engine.trigger_compaction_dump();
-        }
-    }
-
     pub fn get_rfengine(&self, node_id: u16) -> rfengine::RfEngine {
         let server = self.servers.get(&node_id).unwrap();
         server.get_raft_engine()

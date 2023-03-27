@@ -349,7 +349,6 @@ impl Engine {
     }
 
     pub(crate) fn compact(&self, id_ver: IdVer) -> Option<Result<pb::ChangeSet>> {
-        info!("compact shard {:?}", id_ver);
         let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
         let tag = shard.tag();
         if !shard.ready_to_compact() {
@@ -366,7 +365,6 @@ impl Engine {
         if shard.get_data().ready_to_trim_over_bound() {
             return self.trim_over_bound(&shard).transpose();
         }
-        store_bool(&shard.compacting, true);
         let pri = shard.get_compaction_priority()?;
         match pri {
             CompactionPriority::L0 { .. } => self.trigger_l0_compaction(&shard),
@@ -790,6 +788,7 @@ impl Engine {
         }
         self.set_alloc_ids_for_request(&mut req, total_size);
         info!("start compact L0 for {}", tag);
+        store_bool(&shard.compacting, true);
         Some(self.comp_client.compact(req))
     }
 
@@ -930,6 +929,8 @@ impl Engine {
             comp.set_table_creates(tbl_creates.into());
             let mut cs = new_change_set(id_ver.id, id_ver.ver);
             cs.set_compaction(comp);
+            // This may not be necessary, but it's safer to set it.
+            store_bool(&shard.compacting, true);
             return Some(Ok(cs));
         }
         let mut has_overlap = false;
@@ -956,6 +957,7 @@ impl Engine {
             req.file_ids.len(),
             upper_size + lower_size,
         );
+        store_bool(&shard.compacting, true);
         Some(self.comp_client.compact(req))
     }
 
@@ -993,6 +995,7 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
+        store_bool(&shard.compacting, true);
         Some(self.comp_client.compact(req))
     }
 
@@ -2361,7 +2364,6 @@ pub(crate) enum CompactMsg {
     /// inactive. Then all the previous tasks will be discarded.
     /// This simplifies the logic, avoid race condition.
     Clear(IdVer),
-    Dump,
 }
 
 pub(crate) struct CompactRunner {
@@ -2410,7 +2412,6 @@ impl CompactRunner {
                 CompactMsg::Applied(id_ver) => self.compaction_applied(id_ver),
 
                 CompactMsg::Clear(id_ver) => self.clear(id_ver),
-                CompactMsg::Dump => self.dump(),
             }
         }
     }
@@ -2419,11 +2420,9 @@ impl CompactRunner {
         // The shard is compacting, and following compaction will be trigger after
         // apply.
         if self.is_compacting(id_ver) {
-            info!("shard is compacting"; "shard" => ?id_ver);
             return;
         }
         if self.is_full() {
-            info!("compaction queue is full"; "shard" => ?id_ver);
             self.pending.insert(id_ver);
             return;
         }
@@ -2555,12 +2554,5 @@ impl CompactRunner {
 
     fn is_compacting(&self, id_ver: IdVer) -> bool {
         self.running.contains_key(&id_ver) || self.notified.contains(&id_ver)
-    }
-
-    fn dump(&self) {
-        info!(
-            "compactor: running: {:?}, notified: {:?}, pending: {:?}",
-            self.running, self.notified, self.pending
-        );
     }
 }
