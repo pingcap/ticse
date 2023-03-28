@@ -349,7 +349,6 @@ pub struct PdRunner {
     region_buckets: HashMap<u64, ReportBucket>,
     store_stat: StoreStat,
     store_map: HashMap<u64, bool>,
-    store_map_last_gc: UnixSecs,
     is_hb_receiver_scheduled: bool,
     // Records the boot time.
     start_ts: UnixSecs,
@@ -418,7 +417,6 @@ impl PdRunner {
             region_buckets: HashMap::default(),
             store_stat: StoreStat::default(),
             store_map: HashMap::default(),
-            store_map_last_gc: UnixSecs::now(),
             start_ts: UnixSecs::now(),
             scheduler,
             concurrency_manager,
@@ -527,14 +525,15 @@ impl PdRunner {
         });
         for p in region_peers {
             let store_id = p.get_store_id();
-            if !self.store_map.contains_key(&store_id) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.store_map.entry(store_id)
+            {
                 let resp = self.pd_client.get_store(store_id);
                 match resp {
                     Ok(store) => {
                         let is_tiflash = store.get_labels().iter().any(|label| {
                             label.get_key() == "engine" && label.get_value() == "tiflash"
                         });
-                        self.store_map.insert(store_id, is_tiflash);
+                        entry.insert(is_tiflash);
                     }
                     Err(e) => {
                         error!("failed to get store from pd"; "store_id" => store_id, "err" => ?e);
@@ -559,24 +558,6 @@ impl PdRunner {
             Some(region_stat.approximate_kv_size),
             tiflash_replicas,
         );
-
-        // GC store_map periodically, 1 day is enough.
-        if UnixSecs::now().into_inner() - self.store_map_last_gc.into_inner() > 60 * 60 * 24 {
-            let store_ids = self
-                .store_map
-                .iter()
-                .map(|(store_id, _)| *store_id)
-                .collect::<Vec<u64>>();
-            for store_id in store_ids {
-                let resp = self.pd_client.get_store(store_id);
-                if resp.is_err() {
-                    // If the store is tombstone or not exists, remove it from store_map.
-                    debug!("remove store from store_map"; "store_id" => store_id, "resp" => ?resp);
-                    self.store_map.remove(&store_id);
-                }
-            }
-            self.store_map_last_gc = UnixSecs::now();
-        }
 
         let changed = self
             .region_map
