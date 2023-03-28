@@ -932,7 +932,6 @@ impl Engine {
             comp.set_table_creates(tbl_creates.into());
             let mut cs = new_change_set(id_ver.id, id_ver.ver);
             cs.set_compaction(comp);
-            // This may not be necessary, but it's safer to set it.
             return Some(Ok(cs));
         }
         let mut has_overlap = false;
