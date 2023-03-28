@@ -120,7 +120,7 @@ pub(crate) async fn handle_restore_keyspace(
         .strip_prefix(RESTORE_KEYSPACE_API_PATH)
         .unwrap();
     if sub_path.is_empty() && *req.method() == Method::GET {
-        return handle_get_all_backup_task(&manager);
+        return handle_get_all_restore_task(&manager);
     }
 
     let restore_id = match sub_path.parse::<u64>() {
@@ -264,7 +264,7 @@ pub(crate) async fn handle_restore_keyspace(
     }
 }
 
-fn handle_get_all_backup_task(manager: &Arc<NativeBrManger>) -> hyper::Result<Response<Body>> {
+fn handle_get_all_restore_task(manager: &Arc<NativeBrManger>) -> hyper::Result<Response<Body>> {
     let resp_vec: Vec<RestoreProgressResponse> = manager
         .get_all_restore_task()
         .into_iter()
