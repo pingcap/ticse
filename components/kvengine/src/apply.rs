@@ -124,6 +124,12 @@ impl EngineCore {
             cs.sequence
         );
         if shard.ver != cs.shard_ver {
+            warn!(
+                "{} kvengine::apply_change_set: shard not match, shard {}, cs {}",
+                shard.tag(),
+                shard.ver,
+                cs.shard_ver
+            );
             return Err(Error::ShardNotMatch);
         }
         let seq = load_u64(&shard.meta_seq);
@@ -698,18 +704,17 @@ impl EngineCore {
     }
 
     fn apply_restore_shard(&self, old_shard: &Shard, cs: &ChangeSet) -> Result<()> {
-        assert!(cs.has_restore_shard());
+        debug_assert!(cs.has_restore_shard());
         // TODO: skip duplicated.
 
         let snap = cs.get_restore_shard();
         assert_eq!(old_shard.start, snap.start);
         assert_eq!(old_shard.end, snap.end);
 
-        // TODO: clear flush & compaction
-        // self.flush_tx.send(FlushMsg::Clear(shard.id)).unwrap();
-        // self.compact_tx
-        //     .send(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)))
-        //     .unwrap();
+        self.flush_tx.send(FlushMsg::Clear(old_shard.id)).unwrap();
+        self.compact_tx
+            .send(CompactMsg::Clear(IdVer::new(old_shard.id, old_shard.ver)))
+            .unwrap();
 
         let new_shard = Shard::new(
             self.get_engine_id(),
@@ -723,8 +728,8 @@ impl EngineCore {
         let old_data = old_shard.get_data();
         let (l0_tbls, blob_tbl_map, cfs) = create_snapshot_tables(cs.get_restore_shard(), cs);
         let new_data = ShardData::new(
-            old_shard.start.clone(),
-            old_shard.end.clone(),
+            snap_data.start.clone(),
+            snap_data.end.clone(),
             snap_data.del_prefixes.clone(),
             snap_data.truncate_ts,
             snap_data.trim_over_bound,
@@ -739,7 +744,7 @@ impl EngineCore {
         store_u64(&new_shard.base_version, snap.base_version);
         store_u64(&new_shard.meta_seq, cs.sequence);
         store_u64(&new_shard.write_sequence, cs.sequence);
-        assert!(!cs.has_parent());
+        debug_assert!(!cs.has_parent());
         store_bool(&new_shard.initial_flushed, true);
 
         let mut old_mem_tbls = old_data.mem_tbls.clone();

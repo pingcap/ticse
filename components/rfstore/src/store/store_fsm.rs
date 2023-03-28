@@ -1774,7 +1774,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_restore_shard_result(&mut self, cs: kvenginepb::ChangeSet) {
-        assert!(cs.has_restore_shard());
+        debug_assert!(cs.has_restore_shard());
 
         let mut region = match self.ctx.store_meta.region_map.get(cs.shard_id) {
             Some(region) => region.clone(),
@@ -1787,25 +1787,26 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+
+        let tag = peer_fsm.peer.tag();
+        info!(
+            "{} store_fsm::on_restore_shard_result: set region to {:?}",
+            tag, region
+        );
+
         let is_leader = peer_fsm.peer.is_leader();
-        // self.ctx
-        //     .global
-        //     .engines
-        //     .kv
-        //     .set_shard_active(region.id, is_leader);
         self.ctx.store_meta.set_region(
             region,
             &mut peer_fsm.peer,
             RegionChangeReason::RestoreShard,
         );
-        let tag = peer_fsm.peer.tag();
+
         if is_leader {
             peer_fsm.peer.heartbeat_pd(self.ctx);
-            // Notify pd immediately to let it update the region meta.
             info!(
-                "notify pd with restore shard";
-                "tag" => tag,
-                "peer_id" => peer_fsm.peer_id(),
+                "{} on_restore_shard_result: notify pd, peer_id: {}",
+                tag,
+                peer_fsm.peer_id(),
             );
         }
     }

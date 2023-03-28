@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cmp,
     cmp::min,
     collections::{HashMap, VecDeque},
     fmt::{self, Debug, Formatter},
@@ -389,17 +390,40 @@ impl Applier {
         } else {
             UserMeta::from_slice(item.user_meta()).commit_ts
         };
-        if old_commit_ts != commit_ts {
-            panic!(
-                "{} failed to get lock for key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}",
-                snap.get_tag(),
-                key,
-                snap.get_write_sequence(),
-                snap.get_all_files(),
-                log_index,
-            );
+        match old_commit_ts.cmp(&commit_ts) {
+            cmp::Ordering::Equal => {
+                warn!(
+                    "{} duplicated commit for key {:?}, commit_ts: {}",
+                    snap.get_tag(),
+                    key,
+                    commit_ts
+                );
+            }
+            cmp::Ordering::Less => {
+                warn!(
+                    "{} lock not found, maybe caused by in-place restoration, key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index: {}, old_commit_ts: {}, commit_ts: {}",
+                    snap.get_tag(),
+                    key,
+                    snap.get_write_sequence(),
+                    snap.get_all_files(),
+                    log_index,
+                    old_commit_ts,
+                    commit_ts,
+                );
+            }
+            cmp::Ordering::Greater => {
+                panic!(
+                    "{} failed to get lock for key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index: {}, old_commit_ts: {}, commit_ts: {}",
+                    snap.get_tag(),
+                    key,
+                    snap.get_write_sequence(),
+                    snap.get_all_files(),
+                    log_index,
+                    old_commit_ts,
+                    commit_ts,
+                );
+            }
         }
-        warn!("duplicated commit for key {:?}, {}", key, snap.get_tag());
         vec![]
     }
 
@@ -1101,20 +1125,25 @@ impl Applier {
             let is_initial_flush = cs.has_initial_flush();
             let result = if cs.has_snapshot() {
                 self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
-                ctx.engine.ingest(cs, false).map(|()| cs_pb.clone())
+                ctx.engine.ingest(cs, false)
             } else {
-                ctx.engine.apply_change_set(cs).map(|()| cs_pb.clone())
+                ctx.engine.apply_change_set(cs)
             };
-            let is_ok = result.is_ok();
             let router = ctx.router.as_ref().unwrap();
-            router.send(self.region_id(), PeerMsg::ApplyChangeSetResult(result));
-
-            if is_ok && cs_pb.has_restore_shard() {
+            if result.is_ok() && cs_pb.has_restore_shard() {
+                debug_assert_eq!(
+                    self.region.get_region_epoch().get_version(),
+                    cs_pb.shard_ver
+                );
                 self.region
                     .mut_region_epoch()
                     .set_version(cs_pb.shard_ver + 1);
-                router.send_store(StoreMsg::ApplyChangeSetResult(cs_pb));
+                router.send_store(StoreMsg::ApplyChangeSetResult(cs_pb.clone()));
             }
+            router.send(
+                self.region_id(),
+                PeerMsg::ApplyChangeSetResult(result.map(|()| cs_pb)),
+            );
 
             if is_ingest_files && self.last_ingest_seq == seq {
                 self.paused_for_ingest = false;
