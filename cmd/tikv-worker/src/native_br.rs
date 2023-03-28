@@ -44,6 +44,7 @@ const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 ///     backup_id=%d&backup_name=%s
 ///   * GET    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * DELETE /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
+///   * GET    /api/v1/restore_keyspace/all?cluster_id=%d
 ///
 /// Note that "cluster_id" is optional as some components cannot get cluster id
 /// from PD.
