@@ -474,7 +474,7 @@ impl RegionMap {
             .range((Included(end.clone()), Unbounded))
             .next()
         {
-            right_bound = Included(end.clone());
+            right_bound = Included(end);
             let region = self.regions.get(region_id);
             if let Some(region) = region {
                 if region.start_key < encoded_end {
