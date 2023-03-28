@@ -7,10 +7,7 @@ use std::{
         Deref, DerefMut,
     },
     sync::{
-        atomic::{
-            AtomicU64,
-            Ordering::SeqCst,
-        },
+        atomic::{AtomicU64, Ordering::SeqCst},
         Arc,
     },
     thread::JoinHandle,
