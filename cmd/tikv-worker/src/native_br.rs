@@ -122,7 +122,7 @@ pub(crate) async fn handle_restore_keyspace(
         .path()
         .strip_prefix(RESTORE_KEYSPACE_API_PATH)
         .unwrap();
-    if sub_path == "all" && *req.method() == Method::GET {
+    if sub_path.is_empty() && *req.method() == Method::GET {
         return handle_get_all_backup_task(&manager);
     }
 
@@ -273,7 +273,11 @@ fn handle_get_all_backup_task(manager: &Arc<NativeBrManger>) -> hyper::Result<Re
         .into_iter()
         .map(|(id, task)| RestoreProgressResponse::from_restore_status(id, task))
         .collect();
-    Ok(make_json_response(StatusCode::OK, &resp_vec))
+    if resp_vec.is_empty() {
+        Ok(make_response(StatusCode::NOT_FOUND, "No restore task"))
+    } else {
+        Ok(make_json_response(StatusCode::OK, &resp_vec))
+    }
 }
 
 fn handle_restore_status(
