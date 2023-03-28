@@ -504,23 +504,21 @@ impl PdRunner {
             .region_keys_read
             .observe(region_stat.read_keys as f64);
 
-        // TODO: clean up store_map if store is removed.
+        // TODO: clean tombstone store from store_map.
         let mut region_peers = region.get_peers().to_vec();
         region_peers.retain(|peer| {
             // retain peers not in pending_peers and down_peers
             if region_stat
                 .pending_peers
                 .iter()
-                .find(|p| p.get_id() == peer.get_id())
-                .is_some()
+                .any(|p| p.get_id() == peer.get_id())
             {
                 return false;
             }
             if region_stat
                 .down_peers
                 .iter()
-                .find(|ps| ps.get_peer().get_id() == peer.get_id())
-                .is_some()
+                .any(|ps| ps.get_peer().get_id() == peer.get_id())
             {
                 return false;
             }
