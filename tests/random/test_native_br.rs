@@ -1,10 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{
-        atomic::{Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc, Mutex},
     thread::{sleep, JoinHandle},
     time::Duration,
 };
@@ -14,7 +11,6 @@ use native_br::{backup, restore_keyspace};
 use pd_client::PdClient;
 use rand::{prelude::SliceRandom, Rng};
 use tempfile::TempDir;
-use tokio::runtime::Runtime;
 use test_cloud_server::{
     client::ClusterClient, oss::ObjectStorageService, try_wait, ServerCluster,
 };
@@ -24,11 +20,11 @@ use tikv_util::{
     info,
     time::Instant,
 };
+use tokio::runtime::Runtime;
 
 use crate::{
-    alloc_node_id_vec, i_to_key, i_to_val, spawn_gc_worker,
-    CONCURRENCY, MERGE_COUNTER, MOVE_COUNTER, TIMEOUT, TRANSFER_COUNTER,
-    WRITE_COUNTER,
+    alloc_node_id_vec, i_to_key, i_to_val, spawn_gc_worker, CONCURRENCY, MERGE_COUNTER,
+    MOVE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
 };
 
 const KEYSPACE_COUNT: usize = 10;
@@ -52,7 +48,7 @@ fn test_random_br() {
         conf.rfengine.batch_compression_threshold =
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
     };
-    let mut cluster = ServerCluster::new(nodes.clone(), update_conf_fn);
+    let mut cluster = ServerCluster::new(nodes, update_conf_fn);
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
@@ -109,7 +105,13 @@ fn test_random_br() {
         };
 
         let keyspace = rng.gen_range(0..=KEYSPACE_COUNT) as u32;
-        do_restore_keyspace(&mut cluster, &runtime, dfs_config.clone(), keyspace, &backup_name);
+        do_restore_keyspace(
+            &mut cluster,
+            &runtime,
+            dfs_config.clone(),
+            keyspace,
+            &backup_name,
+        );
         info!(
             "restore keyspace {} from backup {} success",
             keyspace, backup_name
@@ -161,7 +163,7 @@ fn do_restore_keyspace(
     ));
     restore_keyspace::restore_keyspace(
         keyspace,
-        &backup_name,
+        backup_name,
         None,
         s3fs,
         cluster.get_pd_client(),
