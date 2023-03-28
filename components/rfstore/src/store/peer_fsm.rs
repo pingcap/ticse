@@ -5,7 +5,10 @@ use std::{
     collections::VecDeque,
     mem,
     ops::{Deref, DerefMut},
-    sync::{atomic::AtomicU64, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     u64,
 };
 
@@ -410,7 +413,14 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "res" => ?res,
         );
-        // TODO(x) update metrics.
+        self.ctx
+            .global
+            .engine_total_bytes_written
+            .fetch_add(res.metrics.written_bytes, Ordering::Relaxed);
+        self.ctx
+            .global
+            .engine_total_keys_written
+            .fetch_add(res.metrics.written_keys, Ordering::Relaxed);
         self.fsm.peer.post_apply(self.ctx, &res);
         if self.fsm.stopped {}
     }
