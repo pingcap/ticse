@@ -1,5 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod test_native_br;
+
 use std::{
     sync::{
         atomic::{AtomicU16, AtomicUsize, Ordering},
@@ -14,6 +16,7 @@ use kvproto::pdpb::CheckPolicy;
 use pd_client::PdClient;
 use rand::{Rng, RngCore};
 use test_cloud_server::{client::ClusterClient, scheduler::Scheduler, try_wait, ServerCluster};
+use test_pd_client::TestPdClient;
 use tikv::config::TikvConfig;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -22,18 +25,28 @@ use tikv_util::{
 };
 use txn_types::Key;
 
+lazy_static::lazy_static! {
+    pub static ref WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref MOVE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref MERGE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref TRANSFER_COUNTER: AtomicUsize = AtomicUsize::new(0);
+}
+
+pub const TIMEOUT: Duration = Duration::from_secs(60);
+pub const CONCURRENCY: usize = 4;
+
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
-static WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-static MOVE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-static MERGE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-static TRANSFER_COUNTER: AtomicUsize = AtomicUsize::new(0);
-const TIMEOUT: Duration = Duration::from_secs(60);
-const CONCURRENCY: usize = 4;
 
 pub(crate) fn alloc_node_id() -> u16 {
     let node_id = NODE_ALLOCATOR.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     info!("allocated node_id {}", node_id);
     node_id
+}
+
+pub(crate) fn alloc_node_id_vec(count: usize) -> Vec<u16> {
+    let mut nodes = vec![];
+    nodes.resize_with(count, || alloc_node_id());
+    nodes
 }
 
 #[test]
@@ -217,7 +230,7 @@ fn test_random_merge() {
     );
 }
 
-fn spawn_write(idx: usize, mut client: ClusterClient) -> JoinHandle<()> {
+pub(crate) fn spawn_write(idx: usize, mut client: ClusterClient) -> JoinHandle<()> {
     std::thread::spawn(move || {
         // Make sure each write thread don't conflict with others.
         let begin = idx * 2000;
@@ -237,7 +250,7 @@ fn spawn_write(idx: usize, mut client: ClusterClient) -> JoinHandle<()> {
     })
 }
 
-fn spawn_move(scheduler: Scheduler, two_node_down: Arc<RwLock<()>>) -> JoinHandle<()> {
+pub(crate) fn spawn_move(scheduler: Scheduler, two_node_down: Arc<RwLock<()>>) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < TIMEOUT {
@@ -251,7 +264,7 @@ fn spawn_move(scheduler: Scheduler, two_node_down: Arc<RwLock<()>>) -> JoinHandl
     })
 }
 
-fn spawn_merge(scheduler: Scheduler) -> JoinHandle<()> {
+pub(crate) fn spawn_merge(scheduler: Scheduler) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < TIMEOUT {
@@ -263,7 +276,7 @@ fn spawn_merge(scheduler: Scheduler) -> JoinHandle<()> {
     })
 }
 
-fn spawn_transfer(scheduler: Scheduler) -> JoinHandle<()> {
+pub(crate) fn spawn_transfer(scheduler: Scheduler) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < TIMEOUT {
@@ -276,11 +289,23 @@ fn spawn_transfer(scheduler: Scheduler) -> JoinHandle<()> {
     })
 }
 
-fn i_to_key(i: usize) -> Vec<u8> {
+pub(crate) fn spawn_gc_worker(pd_client: Arc<TestPdClient>, timeout: Duration) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let start_time = Instant::now();
+        while start_time.saturating_elapsed() < timeout {
+            let ts = block_on(pd_client.get_tso()).unwrap();
+            sleep(Duration::from_secs(10));
+            pd_client.set_gc_safe_point(ts.into_inner());
+        }
+        info!("gc worker thread exit");
+    })
+}
+
+pub(crate) fn i_to_key(i: usize) -> Vec<u8> {
     format!("key{:08}", i).into_bytes()
 }
 
-fn i_to_val(i: usize) -> Vec<u8> {
+pub(crate) fn i_to_val(i: usize) -> Vec<u8> {
     let mut rng = rand::thread_rng();
     let mut buf = vec![0; i % 512 + 1];
     rng.fill_bytes(&mut buf);
