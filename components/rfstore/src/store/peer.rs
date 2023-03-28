@@ -1359,7 +1359,7 @@ impl Peer {
             if size_diff < bucket_size && self.buckets.is_some() {
                 return;
             }
-            let expected_bucket_count = (estimated_size + bucket_size / 2) / bucket_size;
+            let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
             let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
             if let Some(keys) = shard.get_evenly_split_keys(expected_bucket_count as usize) {
                 bucket_keys.extend(
