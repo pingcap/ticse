@@ -3705,8 +3705,10 @@ dependencies = [
  "kvengine",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
  "pd_client",
  "protobuf",
+ "regex",
  "rfengine",
  "rfenginepb",
  "rfstore",
@@ -3724,6 +3726,7 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -7327,6 +7330,7 @@ dependencies = [
  "clap 2.33.0",
  "dashmap 4.0.2",
  "file_system",
+ "flate2",
  "futures 0.3.15",
  "grpcio",
  "hex 0.4.2",
@@ -7337,6 +7341,7 @@ dependencies = [
  "kvproto",
  "native_br",
  "pd_client",
+ "prometheus",
  "protobuf",
  "rand 0.8.5",
  "rfstore",
