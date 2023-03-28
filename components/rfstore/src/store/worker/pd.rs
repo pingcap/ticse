@@ -580,7 +580,7 @@ impl PdRunner {
                 let resp = self.pd_client.get_store_async(store_id);
                 let store_map = self.store_map.clone();
                 let f = async move {
-                    if let Err(_) = resp.await {
+                    if resp.await.is_err() {
                         // If the store is tombstone or not exists, remove it from store_map.
                         store_map.lock().unwrap().remove(&store_id);
                     }
