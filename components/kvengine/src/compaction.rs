@@ -365,6 +365,7 @@ impl Engine {
         if shard.get_data().ready_to_trim_over_bound() {
             return self.trim_over_bound(&shard).transpose();
         }
+        store_bool(&shard.compacting, true);
         let pri = shard.get_compaction_priority()?;
         match pri {
             CompactionPriority::L0 { .. } => self.trigger_l0_compaction(&shard),
@@ -745,6 +746,7 @@ impl Engine {
         let data = shard.get_data();
         if data.l0_tbls.is_empty() {
             info!("{} zero L0 tables", tag);
+            store_bool(&shard.compacting, false);
             return None;
         }
         let mut req = self.new_compact_request_with_shard(shard, -1, 0);
@@ -788,7 +790,6 @@ impl Engine {
         }
         self.set_alloc_ids_for_request(&mut req, total_size);
         info!("start compact L0 for {}", tag);
-        store_bool(&shard.compacting, true);
         Some(self.comp_client.compact(req))
     }
 
@@ -805,6 +806,7 @@ impl Engine {
         let upper_level = &scf.levels[level - 1];
         let lower_level = &scf.levels[level];
         if upper_level.tables.len() == 0 {
+            store_bool(&shard.compacting, false);
             return None;
         }
         let upper_level_candidates = if upper_level.has_over_bound_data(&shard.start, &shard.end) {
@@ -849,6 +851,7 @@ impl Engine {
             }
         }
         if upper_left_idx == upper_right_idx {
+            store_bool(&shard.compacting, false);
             return None;
         }
         // Expand to left to include more tops as long as the ratio doesn't decrease and
@@ -930,7 +933,6 @@ impl Engine {
             let mut cs = new_change_set(id_ver.id, id_ver.ver);
             cs.set_compaction(comp);
             // This may not be necessary, but it's safer to set it.
-            store_bool(&shard.compacting, true);
             return Some(Ok(cs));
         }
         let mut has_overlap = false;
@@ -957,7 +959,6 @@ impl Engine {
             req.file_ids.len(),
             upper_size + lower_size,
         );
-        store_bool(&shard.compacting, true);
         Some(self.comp_client.compact(req))
     }
 
@@ -995,7 +996,6 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
-        store_bool(&shard.compacting, true);
         Some(self.comp_client.compact(req))
     }
 
