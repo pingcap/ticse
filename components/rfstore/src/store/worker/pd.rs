@@ -504,26 +504,7 @@ impl PdRunner {
             .region_keys_read
             .observe(region_stat.read_keys as f64);
 
-        let mut region_peers = region.get_peers().to_vec();
-        region_peers.retain(|peer| {
-            // retain peers not in pending_peers and down_peers
-            if region_stat
-                .pending_peers
-                .iter()
-                .any(|p| p.get_id() == peer.get_id())
-            {
-                return false;
-            }
-            if region_stat
-                .down_peers
-                .iter()
-                .any(|ps| ps.get_peer().get_id() == peer.get_id())
-            {
-                return false;
-            }
-            true
-        });
-        for p in region_peers {
+        for p in region.get_peers() {
             let store_id = p.get_store_id();
             if let std::collections::hash_map::Entry::Vacant(entry) = self.store_map.entry(store_id)
             {
@@ -542,21 +523,17 @@ impl PdRunner {
             }
         }
 
-        let tiflash_replicas = region
-            .get_peers()
-            .iter()
-            .filter(|p| {
-                let store_id = p.get_store_id();
-                self.store_map
-                    .get(&store_id)
-                    .map_or(false, |is_tiflash| *is_tiflash)
-            })
-            .count();
+        let has_tiflash_replicas = region.get_peers().iter().any(|p| {
+            let store_id = p.get_store_id();
+            self.store_map
+                .get(&store_id)
+                .map_or(false, |is_tiflash| *is_tiflash)
+        });
 
         PdRunner::set_storage_size_metric(
             &region,
             Some(region_stat.approximate_kv_size),
-            tiflash_replicas,
+            has_tiflash_replicas,
         );
 
         let changed = self
@@ -606,7 +583,7 @@ impl PdRunner {
     pub fn set_storage_size_metric(
         region: &metapb::Region,
         kv_size: Option<u64>,
-        tiflash_replicas: usize,
+        has_tiflash_replicas: bool,
     ) {
         let keyspace_id = rfengine::get_region_keyspace_id_str(region);
         let region_id = region.get_id();
@@ -635,14 +612,15 @@ impl PdRunner {
                             "region_id_str" => region_id_str,
                             "keyspace_id_str" => keyspace_id_str,
                             "kv_size"=>size,
-                            "tiflash_replicas"=>tiflash_replicas,
+                            "has_tiflash_replicas" => has_tiflash_replicas,
                         );
                         STORE_SIZE_GAUGE_VEC
                             .with_label_values(&["used", region_id_str, keyspace_id_str])
                             .set(size as i64);
+                        let tiflash_size = if has_tiflash_replicas { size } else { 0 };
                         STORE_SIZE_GAUGE_VEC
                             .with_label_values(&["tiflash_used", region_id_str, keyspace_id_str])
-                            .set((size * tiflash_replicas as u64) as i64);
+                            .set(tiflash_size as i64);
                     }
                 }
             }
