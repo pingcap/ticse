@@ -131,7 +131,7 @@ impl Default for Config {
             region_split_keys: 2_560_000,
             enable_region_bucket: false,
             region_bucket_size: ReadableSize::mb(96),
-            report_region_buckets_tick_interval: ReadableDuration::secs(10),
+            report_region_buckets_tick_interval: ReadableDuration::secs(30),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
             local_file_gc_timeout: ReadableDuration::minutes(30),
