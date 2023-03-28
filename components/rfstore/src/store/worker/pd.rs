@@ -349,6 +349,7 @@ pub struct PdRunner {
     region_buckets: HashMap<u64, ReportBucket>,
     store_stat: StoreStat,
     store_map: Arc<Mutex<HashMap<u64, metapb::Store>>>,
+    store_map_last_gc: UnixSecs,
     is_hb_receiver_scheduled: bool,
     // Records the boot time.
     start_ts: UnixSecs,
@@ -417,6 +418,7 @@ impl PdRunner {
             region_buckets: HashMap::default(),
             store_stat: StoreStat::default(),
             store_map: Arc::new(Mutex::new(HashMap::default())),
+            store_map_last_gc: UnixSecs::now(),
             start_ts: UnixSecs::now(),
             scheduler,
             concurrency_manager,
@@ -504,7 +506,6 @@ impl PdRunner {
             .region_keys_read
             .observe(region_stat.read_keys as f64);
 
-        // TODO: clean tombstone store from store_map.
         let mut region_peers = region.get_peers().to_vec();
         region_peers.retain(|peer| {
             // retain peers not in pending_peers and down_peers
@@ -565,6 +566,29 @@ impl PdRunner {
             Some(region_stat.approximate_kv_size),
             tiflash_replicas,
         );
+
+        // GC store_map periodically, 60 minutes is enough.
+        if UnixSecs::now().into_inner() - self.store_map_last_gc.into_inner() > 3600 {
+            let store_ids = self
+                .store_map
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(store_id, _)| *store_id)
+                .collect::<Vec<u64>>();
+            for store_id in store_ids {
+                let resp = self.pd_client.get_store_async(store_id);
+                let store_map = self.store_map.clone();
+                let f = async move {
+                    if let Err(_) = resp.await {
+                        // If the store is tombstone or not exists, remove it from store_map.
+                        store_map.lock().unwrap().remove(&store_id);
+                    }
+                };
+                self.remote.spawn(f);
+            }
+            self.store_map_last_gc = UnixSecs::now();
+        }
 
         let changed = self
             .region_map
