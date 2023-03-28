@@ -38,6 +38,7 @@ use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
 use tikv_util::{
     box_err,
+    codec::bytes::encode_bytes,
     config::VersionTrack,
     debug, error, info,
     mpsc::Receiver,
