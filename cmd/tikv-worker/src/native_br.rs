@@ -116,6 +116,22 @@ pub(crate) async fn handle_restore_keyspace(
         }
     }
 
+    let sub_path = req
+        .uri()
+        .path()
+        .strip_prefix(RESTORE_KEYSPACE_API_PATH)
+        .unwrap();
+    if sub_path == "all" && *req.method() == Method::GET {
+        return handle_get_all_backup_task(&manager);
+    }
+
+    let restore_id = match sub_path.parse::<u64>() {
+        Ok(id) => id,
+        Err(_) => {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid restore id"));
+        }
+    };
+
     let keyspace = query_pairs.get("keyspace");
     if keyspace.is_none() {
         return Ok(make_response(
@@ -124,18 +140,6 @@ pub(crate) async fn handle_restore_keyspace(
         ));
     }
     let keyspace = keyspace.unwrap().to_string();
-
-    let sub_path = req
-        .uri()
-        .path()
-        .strip_prefix(RESTORE_KEYSPACE_API_PATH)
-        .unwrap();
-    let restore_id = match sub_path.parse::<u64>() {
-        Ok(id) => id,
-        Err(_) => {
-            return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid restore id"));
-        }
-    };
 
     match *req.method() {
         Method::GET => {
@@ -259,6 +263,15 @@ pub(crate) async fn handle_restore_keyspace(
         }
         _ => Ok(make_response(StatusCode::BAD_REQUEST, "Invalid method")),
     }
+}
+
+fn handle_get_all_backup_task(manager: &Arc<NativeBrManger>) -> hyper::Result<Response<Body>> {
+    let resp_vec: Vec<RestoreProgressResponse> = manager
+        .get_all_restore_task()
+        .into_iter()
+        .map(|(id, task)| RestoreProgressResponse::from_restore_status(id, task))
+        .collect();
+    Ok(make_json_response(StatusCode::ACCEPTED, &resp_vec))
 }
 
 fn handle_restore_status(
@@ -578,6 +591,11 @@ impl NativeBrManger {
         } else {
             Ok(None)
         }
+    }
+
+    /// Return all restore tasks in memory.
+    fn get_all_restore_task(&self) -> HashMap<u64, RestoreTask> {
+        self.context.restore_tasks.rl().clone()
     }
 
     /// Return:
