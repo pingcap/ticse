@@ -187,6 +187,7 @@ pub(crate) async fn handle_restore_keyspace(
                         error: String::new(),
                         duration: 0,
                         id: restore_id,
+                        keyspace,
                     };
                     Ok(make_json_response(StatusCode::CREATED, &resp))
                 }
@@ -340,6 +341,7 @@ struct RestoreProgressResponse {
     error: String,
     duration: i64, // in seconds
     id: u64,
+    keyspace: String,
 }
 
 impl RestoreProgressResponse {
@@ -353,6 +355,7 @@ impl RestoreProgressResponse {
             error: status.error,
             duration: duration.num_seconds().clamp(0, i64::MAX),
             id: restore_id,
+            keyspace: status.keyspace_name,
         }
     }
 }
