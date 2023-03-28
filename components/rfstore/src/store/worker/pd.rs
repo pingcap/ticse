@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     fmt::{self, Display, Formatter},
     mem,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -348,6 +348,7 @@ pub struct PdRunner {
     region_map: RegionMap,
     region_buckets: HashMap<u64, ReportBucket>,
     store_stat: StoreStat,
+    store_map: Arc<Mutex<HashMap<u64, metapb::Store>>>,
     is_hb_receiver_scheduled: bool,
     // Records the boot time.
     start_ts: UnixSecs,
@@ -415,6 +416,7 @@ impl PdRunner {
             region_map: Default::default(),
             region_buckets: HashMap::default(),
             store_stat: StoreStat::default(),
+            store_map: Arc::new(Mutex::new(HashMap::default())),
             start_ts: UnixSecs::now(),
             scheduler,
             concurrency_manager,
@@ -502,7 +504,69 @@ impl PdRunner {
             .region_keys_read
             .observe(region_stat.read_keys as f64);
 
-        PdRunner::set_storage_size_metric(&region, Some(region_stat.approximate_kv_size));
+        // TODO: clean up store_map if store is removed.
+        let mut region_peers = region.get_peers().to_vec();
+        region_peers.retain(|peer| {
+            // retain peers not in pending_peers and down_peers
+            if region_stat
+                .pending_peers
+                .iter()
+                .find(|p| p.get_id() == peer.get_id())
+                .is_some()
+            {
+                return false;
+            }
+            if region_stat
+                .down_peers
+                .iter()
+                .find(|ps| ps.get_peer().get_id() == peer.get_id())
+                .is_some()
+            {
+                return false;
+            }
+            true
+        });
+        for p in region_peers {
+            let store_id = p.get_store_id();
+            if !self.store_map.lock().unwrap().contains_key(&store_id) {
+                let resp = self.pd_client.get_store_async(store_id);
+                let store_map = self.store_map.clone();
+                let f = async move {
+                    match resp.await {
+                        Ok(store) => {
+                            store_map.lock().unwrap().insert(store_id, store);
+                        }
+                        Err(e) => {
+                            error!("failed to get store from pd"; "store_id" => store_id, "err" => ?e);
+                        }
+                    }
+                };
+                self.remote.spawn(f);
+            }
+        }
+
+        let tiflash_replicas = region
+            .get_peers()
+            .iter()
+            .filter(|p| {
+                let store_id = p.get_store_id();
+                self.store_map
+                    .lock()
+                    .unwrap()
+                    .get(&store_id)
+                    .map_or(false, |store| {
+                        store.get_labels().iter().any(|label| {
+                            label.get_key() == "engine" && label.get_value() == "tiflash"
+                        })
+                    })
+            })
+            .count();
+
+        PdRunner::set_storage_size_metric(
+            &region,
+            Some(region_stat.approximate_kv_size),
+            tiflash_replicas,
+        );
 
         let changed = self
             .region_map
@@ -548,7 +612,11 @@ impl PdRunner {
         self.remote.spawn(f);
     }
 
-    pub fn set_storage_size_metric(region: &metapb::Region, kv_size: Option<u64>) {
+    pub fn set_storage_size_metric(
+        region: &metapb::Region,
+        kv_size: Option<u64>,
+        tiflash_replicas: usize,
+    ) {
         let keyspace_id = rfengine::get_region_keyspace_id_str(region);
         let region_id = region.get_id();
         let region_id_string = region_id.to_string();
@@ -564,6 +632,11 @@ impl PdRunner {
                             region_id_str,
                             keyspace_id_str,
                         ]);
+                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                            "tiflash_used",
+                            region_id_str,
+                            keyspace_id_str,
+                        ]);
                     }
                     Some(size) => {
                         debug!(
@@ -571,10 +644,14 @@ impl PdRunner {
                             "region_id_str" => region_id_str,
                             "keyspace_id_str" => keyspace_id_str,
                             "kv_size"=>size,
+                            "tiflash_replicas"=>tiflash_replicas,
                         );
                         STORE_SIZE_GAUGE_VEC
                             .with_label_values(&["used", region_id_str, keyspace_id_str])
                             .set(size as i64);
+                        STORE_SIZE_GAUGE_VEC
+                            .with_label_values(&["tiflash_used", region_id_str, keyspace_id_str])
+                            .set((size * tiflash_replicas as u64) as i64);
                     }
                 }
             }
