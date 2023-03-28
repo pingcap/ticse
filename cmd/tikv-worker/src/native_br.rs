@@ -272,7 +272,7 @@ fn handle_get_all_backup_task(manager: &Arc<NativeBrManger>) -> hyper::Result<Re
         .into_iter()
         .map(|(id, task)| RestoreProgressResponse::from_restore_status(id, task))
         .collect();
-    Ok(make_json_response(StatusCode::ACCEPTED, &resp_vec))
+    Ok(make_json_response(StatusCode::OK, &resp_vec))
 }
 
 fn handle_restore_status(
