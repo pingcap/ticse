@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     fmt::{self, Display, Formatter},
     mem,
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
 
@@ -348,7 +348,7 @@ pub struct PdRunner {
     region_map: RegionMap,
     region_buckets: HashMap<u64, ReportBucket>,
     store_stat: StoreStat,
-    store_map: Arc<Mutex<HashMap<u64, metapb::Store>>>,
+    store_map: HashMap<u64, bool>,
     store_map_last_gc: UnixSecs,
     is_hb_receiver_scheduled: bool,
     // Records the boot time.
@@ -417,7 +417,7 @@ impl PdRunner {
             region_map: Default::default(),
             region_buckets: HashMap::default(),
             store_stat: StoreStat::default(),
-            store_map: Arc::new(Mutex::new(HashMap::default())),
+            store_map: HashMap::default(),
             store_map_last_gc: UnixSecs::now(),
             start_ts: UnixSecs::now(),
             scheduler,
@@ -527,20 +527,19 @@ impl PdRunner {
         });
         for p in region_peers {
             let store_id = p.get_store_id();
-            if !self.store_map.lock().unwrap().contains_key(&store_id) {
-                let resp = self.pd_client.get_store_async(store_id);
-                let store_map = self.store_map.clone();
-                let f = async move {
-                    match resp.await {
-                        Ok(store) => {
-                            store_map.lock().unwrap().insert(store_id, store);
-                        }
-                        Err(e) => {
-                            error!("failed to get store from pd"; "store_id" => store_id, "err" => ?e);
-                        }
+            if !self.store_map.contains_key(&store_id) {
+                let resp = self.pd_client.get_store(store_id);
+                match resp {
+                    Ok(store) => {
+                        let is_tiflash = store.get_labels().iter().any(|label| {
+                            label.get_key() == "engine" && label.get_value() == "tiflash"
+                        });
+                        self.store_map.insert(store_id, is_tiflash);
                     }
-                };
-                self.remote.spawn(f);
+                    Err(e) => {
+                        error!("failed to get store from pd"; "store_id" => store_id, "err" => ?e);
+                    }
+                }
             }
         }
 
@@ -550,14 +549,8 @@ impl PdRunner {
             .filter(|p| {
                 let store_id = p.get_store_id();
                 self.store_map
-                    .lock()
-                    .unwrap()
                     .get(&store_id)
-                    .map_or(false, |store| {
-                        store.get_labels().iter().any(|label| {
-                            label.get_key() == "engine" && label.get_value() == "tiflash"
-                        })
-                    })
+                    .map_or(false, |is_tiflash| *is_tiflash)
             })
             .count();
 
@@ -567,25 +560,20 @@ impl PdRunner {
             tiflash_replicas,
         );
 
-        // GC store_map periodically, 60 minutes is enough.
-        if UnixSecs::now().into_inner() - self.store_map_last_gc.into_inner() > 3600 {
+        // GC store_map periodically, 1 day is enough.
+        if UnixSecs::now().into_inner() - self.store_map_last_gc.into_inner() > 60 * 60 * 24 {
             let store_ids = self
                 .store_map
-                .lock()
-                .unwrap()
                 .iter()
                 .map(|(store_id, _)| *store_id)
                 .collect::<Vec<u64>>();
             for store_id in store_ids {
-                let resp = self.pd_client.get_store_async(store_id);
-                let store_map = self.store_map.clone();
-                let f = async move {
-                    if resp.await.is_err() {
-                        // If the store is tombstone or not exists, remove it from store_map.
-                        store_map.lock().unwrap().remove(&store_id);
-                    }
-                };
-                self.remote.spawn(f);
+                let resp = self.pd_client.get_store(store_id);
+                if resp.is_err() {
+                    // If the store is tombstone or not exists, remove it from store_map.
+                    debug!("remove store from store_map"; "store_id" => store_id, "resp" => ?resp);
+                    self.store_map.remove(&store_id);
+                }
             }
             self.store_map_last_gc = UnixSecs::now();
         }
