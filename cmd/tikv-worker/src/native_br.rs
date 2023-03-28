@@ -270,11 +270,7 @@ fn handle_get_all_restore_task(manager: &Arc<NativeBrManger>) -> hyper::Result<R
         .into_iter()
         .map(|(id, task)| RestoreProgressResponse::from_restore_status(id, task))
         .collect();
-    if resp_vec.is_empty() {
-        Ok(make_response(StatusCode::NOT_FOUND, "No restore task"))
-    } else {
-        Ok(make_json_response(StatusCode::OK, &resp_vec))
-    }
+    Ok(make_json_response(StatusCode::OK, &resp_vec))
 }
 
 fn handle_restore_status(
