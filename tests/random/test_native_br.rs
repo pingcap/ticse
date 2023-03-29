@@ -10,21 +10,18 @@ use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{backup, restore_keyspace};
 use pd_client::PdClient;
 use rand::{prelude::SliceRandom, Rng};
-use tempfile::TempDir;
-use test_cloud_server::{
-    client::ClusterClient, oss::ObjectStorageService, try_wait, ServerCluster,
-};
+use test_cloud_server::{client::ClusterClient, try_wait, ServerCluster};
 use tikv::config::TikvConfig;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    error, info,
+    info,
     time::Instant,
 };
 use tokio::runtime::Runtime;
 
 use crate::{
-    alloc_node_id_vec, i_to_key, i_to_val, spawn_gc_worker, CONCURRENCY, MERGE_COUNTER,
-    MOVE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
+    alloc_node_id_vec, get_keyspace_prefix, prepare_dfs, spawn_gc_worker, spawn_keyspace_write,
+    CONCURRENCY, MERGE_COUNTER, MOVE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
 };
 
 const KEYSPACE_COUNT: usize = 10;
@@ -33,17 +30,18 @@ const KEYSPACE_COUNT: usize = 10;
 fn test_random_br() {
     test_util::init_log_for_test();
 
-    let (_temp_dir, _oss, dfs_config) = prepare_dfs();
+    let (_temp_dir, _oss, dfs_config) = prepare_dfs("random_br_");
 
     // Prepare cluster.
-    // Use 4 nodes for easier schedule merge.
     let nodes = alloc_node_id_vec(5);
     let update_conf_fn = |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
-        conf.coprocessor.region_split_size = ReadableSize::kb(128);
+        conf.coprocessor.region_split_size = ReadableSize::kb(192);
+        conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
         conf.rfengine.target_file_size = ReadableSize::mb(1);
         conf.rfengine.batch_compression_threshold =
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
@@ -83,7 +81,12 @@ fn test_random_br() {
         ),
     ];
     for idx in 0..CONCURRENCY {
-        handles.push(spawn_keyspace_write(idx, cluster.new_client(), TIMEOUT));
+        handles.push(spawn_keyspace_write(
+            idx,
+            cluster.new_client(),
+            KEYSPACE_COUNT,
+            TIMEOUT,
+        ));
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -175,44 +178,6 @@ fn do_restore_keyspace(
     .unwrap();
 }
 
-fn get_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
-    let mut prefix = keyspace_id.to_be_bytes();
-    prefix[0] = b'x';
-    prefix.to_vec()
-}
-
-fn generate_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
-    move |i: usize| -> Vec<u8> {
-        let mut key = get_keyspace_prefix(keyspace_id);
-        key.extend(i_to_key(i));
-        key
-    }
-}
-
-fn prepare_dfs() -> (TempDir, ObjectStorageService, DFSConfig) {
-    let base_dir = tempfile::Builder::new()
-        .prefix("test_random_br_")
-        .tempdir()
-        .unwrap();
-
-    let oss_dir = base_dir.path().join("oss");
-    let mut oss = ObjectStorageService::new(oss_dir);
-    oss.start_server();
-
-    let dfs_config = DFSConfig {
-        prefix: "random_br_".to_string(),
-        s3_endpoint: format!("http://127.0.0.1:{}", oss.port()),
-        s3_key_id: "admin".to_string(),
-        s3_secret_key: "admin".to_string(),
-        s3_bucket: "random_br".to_string(),
-        s3_region: "local".to_string(),
-        zstd_compression_level: "3".to_string(),
-        ..Default::default()
-    };
-
-    (base_dir, oss, dfs_config)
-}
-
 fn spawn_incremental_backup(
     backups: Arc<Mutex<Vec<String>>>,
     client: ClusterClient,
@@ -251,37 +216,5 @@ fn spawn_incremental_backup(
             sleep(Duration::from_secs(3));
         }
         info!("incremental backup thread exit");
-    })
-}
-
-pub(crate) fn spawn_keyspace_write(
-    idx: usize,
-    mut client: ClusterClient,
-    timeout: Duration,
-) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut rng = rand::thread_rng();
-
-        let keyspace = rng.gen_range(0..KEYSPACE_COUNT);
-        let i_to_keyspace_key = generate_keyspace_key(keyspace as u32);
-
-        // Make sure each write thread don't conflict with others.
-        let begin = idx * 2000;
-        let end = begin + 2000 - 10;
-        let start_time = Instant::now();
-        while start_time.saturating_elapsed() < timeout {
-            let i = rng.gen_range(begin..end);
-            let res = if rng.gen_ratio(2, 3) {
-                client.try_put_kv(i..(i + 10), &i_to_keyspace_key, i_to_val)
-            } else {
-                client.del_kv(i..(i + 10), &i_to_keyspace_key);
-                Ok(())
-            };
-            if res.is_err() {
-                error!("keyspace_write error: {:?}", res);
-            }
-            WRITE_COUNTER.fetch_add(10, Ordering::SeqCst);
-        }
-        info!("keyspace write thread {} exit", idx);
     })
 }
