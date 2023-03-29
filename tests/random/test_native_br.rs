@@ -104,7 +104,7 @@ fn test_random_br() {
             }
         };
 
-        let keyspace = rng.gen_range(0..=KEYSPACE_COUNT) as u32;
+        let keyspace = rng.gen_range(0..KEYSPACE_COUNT) as u32;
         do_restore_keyspace(
             &mut cluster,
             &runtime,

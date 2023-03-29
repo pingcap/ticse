@@ -3,9 +3,10 @@
 use std::{
     borrow::Cow,
     cmp,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     default::Default,
     fmt, mem,
+    ops::Bound::{Excluded, Included, Unbounded},
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, RwLock},
@@ -125,35 +126,62 @@ pub fn restore_keyspace(
         cluster.backup_ts
     );
 
-    // align target regions
-    let target_regions = runtime.block_on(get_target_regions(
-        &pd_client,
-        &keyspace_start,
-        &keyspace_end,
-    ))?;
-    let (aligned_regions, trimmed_shards_cnt) = cluster.align_target_regions(target_regions)?;
-    step!(
-        "Keyspace {} align {} backup shards to {} target regions and trim {} over bound shards",
-        keyspace_id,
-        cluster.shards_count(),
-        aligned_regions.len(),
-        trimmed_shards_cnt
-    );
+    let mut success_ranges = MergeRanges::default();
+    let mut retry = 0;
+    loop {
+        // align target regions
+        let mut target_regions = runtime.block_on(get_target_regions(
+            &pd_client,
+            &keyspace_start,
+            &keyspace_end,
+        ))?;
+        let target_regions_total_cnt = target_regions.len();
+        if !success_ranges.is_empty() {
+            target_regions.retain(|r| !success_ranges.covered(&r.raw_start, &r.raw_end));
+        }
+        step!(
+            "Keyspace {} target regions: {} ({} in total)",
+            keyspace_id,
+            target_regions.len(),
+            target_regions_total_cnt
+        );
 
-    // gather SSTables for target regions
-    let (target_shards, sstables_cnt) = cluster.gather_sstables(aligned_regions);
-    step!(
-        "Keyspace {} gather {} SSTables for {} target regions",
-        keyspace_id,
-        sstables_cnt,
-        target_shards.len(),
-    );
+        let (aligned_regions, trimmed_shards_cnt) = cluster.align_target_regions(target_regions)?;
+        step!(
+            "Keyspace {} align {} backup shards to {} target regions and trim {} over bound shards",
+            keyspace_id,
+            cluster.shards_count(),
+            aligned_regions.len(),
+            trimmed_shards_cnt
+        );
 
-    // TODO: retry on EpochNotMatch from `get_target_regions`.
-    let snapshots = cluster.generate_snapshots(target_shards);
-    let snapshots_count = snapshots.len();
-    restore_snapshots(runtime, pd_client.clone(), snapshots)?;
-    step!("Keyspace {keyspace_id} restore {snapshots_count} regions");
+        // gather SSTables for target regions
+        let (target_shards, sstables_cnt) = cluster.gather_sstables(aligned_regions);
+        step!(
+            "Keyspace {} gather {} SSTables for {} target regions",
+            keyspace_id,
+            sstables_cnt,
+            target_shards.len(),
+        );
+
+        let snapshots = cluster.generate_snapshots(target_shards);
+        let snapshots_count = snapshots.len();
+        restore_snapshots(
+            keyspace_id,
+            runtime,
+            pd_client.clone(),
+            snapshots,
+            &mut success_ranges,
+        )?;
+        step!("Keyspace {keyspace_id} restore {snapshots_count} regions");
+
+        if success_ranges.covered(&keyspace_start, &keyspace_end) {
+            break;
+        } else {
+            retry += 1;
+            step!("Keyspace {keyspace_id} restore retry {retry}");
+        }
+    }
 
     let files = cluster.get_all_shard_files();
     match retain_sst_files(files, &s3fs) {
@@ -1126,27 +1154,40 @@ fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegio
 }
 
 fn restore_snapshots(
+    keyspace_id: u32,
     runtime: &Runtime,
     pd_client: Arc<dyn PdClient>,
     snapshots: Vec<pb::ChangeSet>,
+    success_ranges: &mut MergeRanges,
 ) -> Result<()> {
     let mut handles = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
         let pd_client = pd_client.clone();
+        let start = snap.get_restore_shard().get_start().to_vec();
+        let end = snap.get_restore_shard().get_end().to_vec();
         let task = async move { request_restore_snapshot(pd_client, &snap).await };
-        handles.push(runtime.spawn(task));
+        handles.push((runtime.spawn(task), start, end));
     }
 
-    let errors: Vec<_> = runtime
-        .block_on(futures::future::join_all(handles))
-        .into_iter()
-        .filter_map(|x| x.unwrap().err())
-        .collect();
-    if !errors.is_empty() {
-        Err(box_err!("{:?}", errors))
-    } else {
-        Ok(())
+    for (h, start, end) in handles {
+        match runtime.block_on(h).unwrap() {
+            Ok(()) => success_ranges.insert(start, end),
+            Err(e @ Error::RegionVerNotMatch { .. }) => {
+                info!(
+                    "Keyspace {} request_restore_snapshot error: {:?}, retry in next loop",
+                    keyspace_id, e
+                );
+            }
+            Err(e) => {
+                error!(
+                    "Keyspace {} request_restore_snapshot error: {:?}",
+                    keyspace_id, e
+                );
+                return Err(e);
+            }
+        }
     }
+    Ok(())
 }
 
 async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeSet) -> Result<()> {
@@ -1167,11 +1208,10 @@ async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeS
         let region_ver = region.get_region_epoch().get_version();
         let shard_ver = cs.get_shard_ver();
         if region_ver != shard_ver {
-            return Err(box_err!(
-                "region version not match (region.ver {}, cs.ver {}), try again",
-                region_ver,
-                shard_ver
-            ));
+            return Err(Error::RegionVerNotMatch {
+                expected: shard_ver,
+                actual: region_ver,
+            });
         }
 
         let store = pd_client.get_store_async(leader.get_store_id()).await?;
@@ -1197,6 +1237,79 @@ async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeS
         }
     }
     Err(Error::Other(err.expect("there must be error")))
+}
+
+/// MergeRanges is used to record the successful ranges to reduce unnecessary
+/// retry.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MergeRanges {
+    ranges: BTreeMap<Vec<u8>, Vec<u8>>, // start -> end
+}
+
+impl MergeRanges {
+    #[cfg(test)]
+    fn new(start: Vec<u8>, end: Vec<u8>) -> Self {
+        let mut mr = Self::default();
+        mr.insert(start, end);
+        mr
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    fn insert(&mut self, start: Vec<u8>, mut end: Vec<u8>) {
+        if self.covered(&start, &end) {
+            return;
+        }
+
+        // Merge with overlapped on right: start < right.start <= end.
+        // Remove right, and set `end = max(end, rightmost.end)`.
+        let overlapped = self
+            .ranges
+            .range::<Vec<u8>, _>((Excluded(&start), Unbounded))
+            .take_while(|right| right.0 <= &end)
+            .map(|(k, _)| k.clone())
+            .collect::<Vec<_>>();
+        for (i, right_start) in overlapped.into_iter().rev().enumerate() {
+            let right_end = self.ranges.remove(&right_start).unwrap();
+            if i == 0 && end < right_end {
+                end = right_end;
+            }
+        }
+
+        // Merge with overlapped on left: left.start <= start <= left.end.
+        // Set `left.end = max(left.end, end)`.
+        if let Some(left) = self
+            .ranges
+            .range_mut::<Vec<u8>, _>((Unbounded, Included(&start)))
+            .rev()
+            .next()
+        {
+            if start <= *left.1 {
+                if *left.1 < end {
+                    *left.1 = end;
+                }
+                return;
+            }
+        }
+
+        self.ranges.insert(start, end);
+    }
+
+    // Check with overlapped on left: left.start <= start && end <= left.end
+    fn covered(&self, start: &Vec<u8>, end: &Vec<u8>) -> bool {
+        if let Some(left) = self
+            .ranges
+            .range::<Vec<u8>, _>((Unbounded, Included(start)))
+            .rev()
+            .next()
+        {
+            end <= left.1
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1403,6 +1516,78 @@ mod tests {
                 target_regions,
             );
             assert_eq!(aligned_regions, expected, "case: {}", case_idx);
+        }
+    }
+
+    #[test]
+    fn test_merge_ranges() {
+        let i_to_key = |i: u64| format!("{:04}", i).into_bytes();
+        let new_range = |i: u64, j: u64| MergeRanges::new(i_to_key(i), i_to_key(j));
+        let insert = |mr: &mut MergeRanges, i: u64, j: u64| {
+            mr.insert(i_to_key(i), i_to_key(j));
+        };
+        let covered = |mr: &MergeRanges, i: u64, j: u64| mr.covered(&i_to_key(i), &i_to_key(j));
+
+        // test `covered`
+        {
+            let mut mr = MergeRanges::default();
+            assert!(!covered(&mr, 0, 1));
+
+            insert(&mut mr, 0, 1);
+            assert!(covered(&mr, 0, 1));
+            assert!(!covered(&mr, 1, 2));
+
+            insert(&mut mr, 2, 4);
+            assert!(covered(&mr, 2, 3));
+            assert!(covered(&mr, 2, 4));
+            assert!(!covered(&mr, 1, 2));
+            assert!(!covered(&mr, 1, 3));
+            assert!(!covered(&mr, 1, 4));
+            assert!(!covered(&mr, 1, 5));
+            assert!(!covered(&mr, 2, 5));
+            assert!(!covered(&mr, 4, 5));
+            assert!(!covered(&mr, 0, 4));
+        }
+
+        // test `insert`
+        {
+            let mut mr = MergeRanges::default();
+            insert(&mut mr, 2, 3);
+            insert(&mut mr, 3, 4);
+            assert_eq!(mr, new_range(2, 4));
+
+            insert(&mut mr, 1, 2);
+            assert_eq!(mr, new_range(1, 4));
+
+            insert(&mut mr, 5, 6);
+            assert_ne!(mr, new_range(1, 6));
+            insert(&mut mr, 4, 5);
+            assert_eq!(mr, new_range(1, 6));
+
+            insert(&mut mr, 10, 11);
+            insert(&mut mr, 3, 12);
+            assert_eq!(mr, new_range(1, 12));
+
+            assert!(covered(&mr, 1, 12));
+        }
+
+        // test merge overlapping ranges
+        {
+            let mut mr = new_range(2, 12);
+            insert(&mut mr, 2, 6);
+            assert_eq!(mr, new_range(2, 12));
+
+            insert(&mut mr, 3, 8);
+            assert_eq!(mr, new_range(2, 12));
+
+            insert(&mut mr, 6, 12);
+            assert_eq!(mr, new_range(2, 12));
+
+            insert(&mut mr, 1, 4);
+            assert_eq!(mr, new_range(1, 12));
+
+            insert(&mut mr, 4, 15);
+            assert_eq!(mr, new_range(1, 15));
         }
     }
 }
