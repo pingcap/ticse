@@ -362,6 +362,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             GRPC_MSG_HISTOGRAM_STATIC
                 .unsafe_destroy_range
                 .observe(duration_to_sec(begin_instant.saturating_elapsed()));
+            
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -497,6 +498,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         mut req: SplitRegionRequest,
         sink: UnarySink<SplitRegionResponse>,
     ) {
+        info!("[test-yjy] split_region" );
         forward_unary!(self.proxy, split_region, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
 
@@ -547,9 +549,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 }
             }
             sink.success(resp).await?;
-            GRPC_MSG_HISTOGRAM_STATIC
-                .split_region
-                .observe(duration_to_sec(begin_instant.saturating_elapsed()));
+            GRPC_MSG_KS_HISTOGRAM_VEC
+            .with_label_values(&["split_region", "1"])
+            .observe(duration_to_sec(begin_instant.saturating_elapsed()));
+            // GRPC_MSG_HISTOGRAM_STATIC
+            //     .split_region
+            //     .observe(duration_to_sec(begin_instant.saturating_elapsed()));
             ServerResult::Ok(())
         }
         .map_err(|e| {

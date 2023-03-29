@@ -22,6 +22,6 @@ lazy_static! {
     register_int_gauge_vec!(
         "tikv_raftstore_region_count",
         "Number of regions collected in region_collector",
-        &["type"]
+        &["type","keyspace_id"]
     ).unwrap();
 }

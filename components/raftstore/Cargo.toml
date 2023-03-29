@@ -73,6 +73,7 @@ raft = { version = "0.7.0", default-features = false, features = ["protobuf-code
 raft-proto = { version = "0.7.0", default-features = false }
 rand = "0.8.3"
 resource_metering = { workspace = true }
+rfengine = { path = "../rfengine" }
 serde = "1.0"
 serde_derive = "1.0"
 serde_with = "1.4"

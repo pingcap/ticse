@@ -4899,6 +4899,7 @@ dependencies = [
  "raft-proto",
  "rand 0.8.5",
  "resource_metering",
+ "rfengine",
  "serde",
  "serde_derive",
  "serde_with",

@@ -19,7 +19,6 @@ use tikv_util::{
     box_err, debug, info, warn,
     worker::{Builder as WorkerBuilder, Runnable, RunnableWithTimer, Scheduler, Worker},
 };
-
 use super::{
     metrics::*, BoxRegionChangeObserver, BoxRoleObserver, Coprocessor, CoprocessorHost,
     ObserverContext, RegionChangeEvent, RegionChangeObserver, Result, RoleChange, RoleObserver,
@@ -283,6 +282,29 @@ impl RegionCollector {
         let old_region = &mut existing_region_info.region;
         assert_eq!(old_region.get_id(), region.get_id());
         existing_region_info.buckets = buckets;
+    }
+
+    fn setMetrics(&self,type_name: &str, keyspace_id: &str,ct: i64){
+            REGION_COUNT_GAUGE_VEC
+            .with_label_values(&[type_name,keyspace_id])
+            .set(ct);
+    }
+
+    fn inc(&self,  ks_region_map :&mut HashMap<String,i64>,keyspace_id: Option<String> ){
+        match keyspace_id {
+            Some(ks_id_str) => {
+                if !ks_region_map.contains_key(&ks_id_str) {
+                    ks_region_map.insert(ks_id_str, 1);
+                }else{
+                    let count=ks_region_map.get(&ks_id_str);
+                    match count{
+                        Some(ct) => {ks_region_map.insert(ks_id_str, ct+1); },
+                        None => {},
+                    }
+                }
+            },
+            None => {},
+        };
     }
 
     fn handle_create_region(&mut self, region: Region, role: StateRole) {
@@ -562,23 +584,68 @@ impl RunnableWithTimer for RegionCollector {
         let mut count = 0;
         let mut leader = 0;
         let mut buckets_count = 0;
+
+        fn make_inc() -> fn(i32) -> i32 {
+            fn inc(n: i32) -> i32 {
+                n + 1
+            }
+            inc
+        }
+
+        let mut ks_region_map:HashMap<String,i64>=HashMap::default();
+        let mut ks_leader_map:HashMap<String,i64>=HashMap::default();
+        let mut ks_bucket_map:HashMap<String,i64>=HashMap::default();
+
         for r in self.regions.values() {
+
+            let keyspace_id = rfengine::get_region_keyspace_id_str(&r.region);
+            
             count += 1;
+            
+            self.inc(&mut ks_region_map, keyspace_id.clone());
+
             if r.role == StateRole::Leader {
                 leader += 1;
+                self.inc(&mut ks_leader_map, keyspace_id.clone());
+                
             }
             buckets_count += r.buckets;
+            self.inc(&mut ks_bucket_map, keyspace_id.clone());
         }
+        for ks in ks_region_map.keys() {
+
+            let region_ct=ks_region_map.get(ks);
+            match region_ct{
+                Some(ct) => self.setMetrics("ks_region",ks,*ct),
+                None => {},
+            };
+
+            let leader_ct=ks_leader_map.get(ks);
+            match leader_ct{
+                Some(ct) => self.setMetrics("ks_leader",ks,*ct),
+                None => {},
+            };
+
+            let bucket_ct=ks_bucket_map.get(ks);
+            match bucket_ct{
+                Some(ct) => self.setMetrics("ks_buckets",ks,*ct),
+                None => {},
+            };
+
+        }
+
+
         REGION_COUNT_GAUGE_VEC
-            .with_label_values(&["region"])
+            .with_label_values(&["region",""])
             .set(count);
         REGION_COUNT_GAUGE_VEC
-            .with_label_values(&["leader"])
+            .with_label_values(&["leader",""])
             .set(leader);
         REGION_COUNT_GAUGE_VEC
-            .with_label_values(&["buckets"])
+            .with_label_values(&["buckets",""])
             .set(buckets_count as i64);
     }
+
     fn get_interval(&self) -> Duration {
         Duration::from_millis(METRICS_FLUSH_INTERVAL)
     }
