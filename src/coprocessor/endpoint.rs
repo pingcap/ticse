@@ -22,7 +22,7 @@ use tikv_kv::SnapshotExt;
 use tikv_util::{quota_limiter::QuotaLimiter, time::Instant};
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
-use txn_types::Lock;
+use txn_types::{Lock};
 
 use crate::{
     coprocessor::{
@@ -422,6 +422,18 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
+    fn add_ranges_to_snap_context(ctx: &ReqContext, snap_ctx: &mut SnapContext) {
+        // need to pass start_ts and ranges to check memory locks for replica read
+        for r in &ctx.ranges {
+            let start_key = txn_types::Key::from_raw(r.get_start());
+            let end_key = txn_types::Key::from_raw(r.get_end());
+            let mut key_range = kvrpcpb::KeyRange::default();
+            key_range.set_start_key(start_key.into_encoded());
+            key_range.set_end_key(end_key.into_encoded());
+            snap_ctx.key_ranges.push(key_range);
+        }
+    }
+
     #[inline]
     fn async_snapshot(
         engine: &mut E,
@@ -432,18 +444,52 @@ impl<E: Engine> Endpoint<E> {
             start_ts: Some(ctx.txn_start_ts),
             ..Default::default()
         };
-        // need to pass start_ts and ranges to check memory locks for replica read
         if need_check_locks_in_replica_read(&ctx.context) {
-            for r in &ctx.ranges {
-                let start_key = txn_types::Key::from_raw(r.get_start());
-                let end_key = txn_types::Key::from_raw(r.get_end());
-                let mut key_range = kvrpcpb::KeyRange::default();
-                key_range.set_start_key(start_key.into_encoded());
-                key_range.set_end_key(end_key.into_encoded());
-                snap_ctx.key_ranges.push(key_range);
-            }
+            Self::add_ranges_to_snap_context(ctx, &mut snap_ctx);
         }
         kv::snapshot(engine, snap_ctx).map_err(Error::from)
+    }
+
+    fn has_lock_conflict(engine: &mut E, ctx: &ReqContext) -> Result<bool> {
+        let mut snap_ctx = SnapContext {
+            pb_ctx: &ctx.context,
+            start_ts: Some(ctx.txn_start_ts),
+            ..Default::default()
+        };
+
+        Self::add_ranges_to_snap_context(ctx, &mut snap_ctx);
+
+        let snapshot = match engine.snapshot(snap_ctx) {
+            Ok(s) => s,
+            Err(e) => {
+                error!(?e; "Snapshot failed");
+                return Err(e.into());
+            }
+        };
+
+        let snap_store = CloudStore::new(
+            snapshot.clone(),
+            ctx.txn_start_ts.into_inner(),
+            ctx.bypass_locks.clone(),
+            !ctx.context.get_not_fill_cache(),
+        );
+
+        let mut reader = storage::mvcc::CloudReader::new(
+            snapshot.get_kvengine_snap().unwrap().clone(),
+            !ctx.context.get_not_fill_cache(),
+        );
+
+        let start_key = txn_types::Key::from_raw_maybe_unbounded(&ctx.lower_bound);
+        let end_key = txn_types::Key::from_raw_maybe_unbounded(&ctx.upper_bound);
+
+        let result = reader.scan_locks(
+            start_key.as_ref(),
+            end_key.as_ref(),
+            |lock| lock.ts <= 0.into(), // FIXME: max_ts,
+            10, // FIXME: limit,
+        ).map_err(storage::txn::Error::from);
+
+        Ok(true)
     }
 
     /// The real implementation of handling a unary request.
@@ -702,6 +748,7 @@ impl<E: Engine> Endpoint<E> {
                 with_tls_engine(|engine| Self::async_snapshot(engine, &tracker.req_ctx))
             }
             .await?;
+
             // When snapshot is retrieved, deadline may exceed.
             tracker.on_snapshot_finished();
             tracker.req_ctx.deadline.check()?;

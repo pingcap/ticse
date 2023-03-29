@@ -375,6 +375,7 @@ impl<E: Engine> Tracker<E> {
             ReqTag::analyze_full_sampling => &ANALYZE_FULL_SAMPLING,
             ReqTag::checksum_table => &CHECKSUM_TABLE,
             ReqTag::checksum_index => &CHECKSUM_INDEX,
+            ReqTag::fetch_mem_tbl => todo!(),
             ReqTag::test => &TEST,
         };
         tls_cell.with(|c| {

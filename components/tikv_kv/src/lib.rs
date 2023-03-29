@@ -42,6 +42,7 @@ use engine_traits::{
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use futures::{compat::Future01CompatExt, future::BoxFuture, prelude::*};
 use into_other::IntoOther;
+use kvengine::table::memtable;
 use kvproto::{
     errorpb::Error as ErrorHeader,
     kvrpcpb::{Context, DiskFullOpt, ExtraOp as TxnExtraOp, KeyRange},
@@ -480,6 +481,16 @@ pub trait Snapshot: Sync + Send + Clone {
 
     /// Specific for KVEngine.
     fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
+        None
+    }
+
+    // FIXME: Implement
+    fn serialized_memtbl() -> Option<memtable::CfTable> {
+        None
+    }
+
+    // FIXME: Implement
+    fn get_changeset() -> Option<kvengine::ChangeSet>  {
         None
     }
 }
