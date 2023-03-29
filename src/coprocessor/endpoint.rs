@@ -808,6 +808,57 @@ impl<E: Engine> Endpoint<E> {
             .or_else(|e| futures::future::ok(make_error_response(e))) // Stream<Resp, ()>
             .map(|item: std::result::Result<_, ()>| item.unwrap())
     }
+
+    pub fn handle_delegate_request(
+        &self,
+        mut req: coppb::DelegateRequest,
+    ) -> impl Future<Output = coppb::DelegateResponse> {
+        let req_ctx = ReqContext::new(
+            ReqTag::select,
+            req.take_context(),
+            req.take_ranges().into_vec(),
+            self.max_handle_duration,
+            None,
+            None,
+            req.start_ts.into(),
+            None,
+            self.perf_level,
+        );
+        let check_mem_res = self.check_memory_locks(&req_ctx);
+        let priority = req_ctx.context.get_priority();
+        let task_id = req_ctx.build_task_id();
+        let res = self
+            .read_pool
+            .spawn_handle(
+                async move {
+                    check_mem_res?;
+                    let resp = coppb::DelegateResponse::default();
+                    let snapshot =
+                        unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
+                            .await?;
+                    let _cloud_store = CloudStore::new(
+                        snapshot,
+                        req.start_ts,
+                        req_ctx.bypass_locks.clone(),
+                        false,
+                    );
+                    // TODO:
+                    // check locks and return serialized mem-table and kvenginepb::ChangeSet
+                    // snapshot.
+                    Ok(resp)
+                },
+                priority,
+                task_id,
+            )
+            .map_err(|_| Error::MaxPendingTasksExceeded);
+        async move {
+            match res.await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => make_error_delegate_response(e),
+                Err(e) => make_error_delegate_response(e),
+            }
+        }
+    }
 }
 
 pub fn parse_request_and_remote_analyze<S: 'static + Snapshot>(
@@ -937,6 +988,44 @@ fn make_error_response(e: Error) -> coppb::Response {
         "err" => %e
     );
     let mut resp = coppb::Response::default();
+    let tag;
+    match e {
+        Error::Region(e) => {
+            tag = storage::get_tag_from_header(&e);
+            resp.set_region_error(e);
+        }
+        Error::Locked(info) => {
+            tag = "meet_lock";
+            resp.set_locked(info);
+        }
+        Error::DeadlineExceeded => {
+            tag = "deadline_exceeded";
+            resp.set_other_error(e.to_string());
+        }
+        Error::MaxPendingTasksExceeded => {
+            tag = "max_pending_tasks_exceeded";
+            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+            server_is_busy_err.set_reason(e.to_string());
+            let mut errorpb = errorpb::Error::default();
+            errorpb.set_message(e.to_string());
+            errorpb.set_server_is_busy(server_is_busy_err);
+            resp.set_region_error(errorpb);
+        }
+        Error::Other(_) => {
+            tag = "other";
+            resp.set_other_error(e.to_string());
+        }
+    };
+    COPR_REQ_ERROR.with_label_values(&[tag]).inc();
+    resp
+}
+
+fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
+    warn!(
+        "error-response";
+        "err" => %e
+    );
+    let mut resp = coppb::DelegateResponse::default();
     let tag;
     match e {
         Error::Region(e) => {
