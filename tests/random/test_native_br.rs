@@ -36,10 +36,12 @@ fn test_random_br() {
     let nodes = alloc_node_id_vec(5);
     let update_conf_fn = |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
-        conf.coprocessor.region_split_size = ReadableSize::kb(128);
+        conf.coprocessor.region_split_size = ReadableSize::kb(192);
+        conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
         conf.rfengine.target_file_size = ReadableSize::mb(1);
         conf.rfengine.batch_compression_threshold =
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
