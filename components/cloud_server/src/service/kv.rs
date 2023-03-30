@@ -362,7 +362,6 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             GRPC_MSG_HISTOGRAM_STATIC
                 .unsafe_destroy_range
                 .observe(duration_to_sec(begin_instant.saturating_elapsed()));
-
             ServerResult::Ok(())
         }
         .map_err(|e| {

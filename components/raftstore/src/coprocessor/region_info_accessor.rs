@@ -285,7 +285,7 @@ impl RegionCollector {
         existing_region_info.buckets = buckets;
     }
 
-    fn set_metrics(&self, type_name: &str, keyspace_id: &str, ct: i64) {
+    fn set_region_count_metrics(&self, type_name: &str, keyspace_id: &str, ct: i64) {
         REGION_COUNT_GAUGE_VEC
             .with_label_values(&[type_name, keyspace_id])
             .set(ct);
@@ -585,13 +585,9 @@ impl RunnableWithTimer for RegionCollector {
         let mut ks_bucket_map: HashMap<String, i64> = HashMap::default();
 
         for r in self.regions.values() {
-            
             let keyspace_id = rfengine::get_region_keyspace_id_label(&r.region);
-
             count += 1;
-
             self.inc(&mut ks_region_map, keyspace_id.clone());
-
             if r.role == StateRole::Leader {
                 leader += 1;
                 self.inc(&mut ks_leader_map, keyspace_id.clone());
@@ -605,17 +601,17 @@ impl RunnableWithTimer for RegionCollector {
             // region count
             let region_ct = ks_region_map.get(ks);
             if let Some(ct) = region_ct {
-                self.set_metrics("ks_region", ks, *ct);
+                self.set_region_count_metrics("ks_region", ks, *ct);
             }
             // leader count
             let leader_ct = ks_leader_map.get(ks);
             if let Some(ct) = leader_ct {
-                self.set_metrics("ks_leader", ks, *ct);
+                self.set_region_count_metrics("ks_leader", ks, *ct);
             }
             // bucket count
             let bucket_ct = ks_bucket_map.get(ks);
             if let Some(ct) = bucket_ct {
-                self.set_metrics("ks_buckets", ks, *ct);
+                self.set_region_count_metrics("ks_buckets", ks, *ct);
             }
         }
 

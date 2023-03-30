@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use api_version::{
-    api_v2::{self, KEYSPACE_ID_LEN,DEFAULT_KEY_SPACE_ID_METRICS_LABEL},
+    api_v2::{self, DEFAULT_KEY_SPACE_ID_METRICS_LABEL, KEYSPACE_ID_LEN},
     ApiV2, KeyMode, KvFormat,
 };
 use bytes::{BufMut, Bytes, BytesMut};

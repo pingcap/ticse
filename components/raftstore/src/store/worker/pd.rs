@@ -1149,6 +1149,7 @@ where
         remote.spawn(f);
     }
 
+    // set keyspace metrics
     fn set_ks_region_metrics(&mut self, keyspace_id: String, region_stat: RegionStat) {
         self.store_stat
             .region_bytes_written
@@ -1176,7 +1177,6 @@ where
         region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
     ) {
-        
         let keyspace_id = rfengine::get_region_keyspace_id_label(&region);
         self.set_ks_region_metrics(keyspace_id, region_stat.clone());
 
