@@ -1259,12 +1259,29 @@ impl MergeRanges {
         self.ranges.is_empty()
     }
 
+    /// Search range by `range.start`.
+    /// Return:
+    /// - OK(idx) when `ranges[idx].start == key`.
+    /// - Err(idx) when not found, and `idx` is the index to insert.
+    /// Simple iteration is used as length of ranges is expected to be small,
+    /// and binary search is not efficient.
+    fn search_by_start(&self, key: &Vec<u8>) -> std::result::Result<usize, usize> {
+        for i in 0..self.ranges.len() {
+            match self.ranges[i].start.cmp(key) {
+                cmp::Ordering::Equal => return Ok(i),
+                cmp::Ordering::Greater => return Err(i),
+                cmp::Ordering::Less => continue,
+            }
+        }
+        Err(self.ranges.len())
+    }
+
     /// `search_overlapped` return the index of overlapped range for `key`.
     /// range.start <= key <= range.end.
     /// If not found, return the index where `key` should be inserted.
     fn search_overlapped(&self, key: &Vec<u8>) -> std::result::Result<usize, usize> {
         // Search range.start <= key.
-        match self.ranges.binary_search_by_key(&key, |r| &r.start) {
+        match self.search_by_start(key) {
             Ok(idx) => Ok(idx),
             Err(idx) if idx == 0 => Err(idx),
             Err(idx) => {
@@ -1285,7 +1302,7 @@ impl MergeRanges {
         }
     }
 
-    pub fn insert(&mut self, start: Vec<u8>, end: Vec<u8>) {
+    pub fn insert(&mut self, mut start: Vec<u8>, mut end: Vec<u8>) {
         let left = self.search_overlapped(&start);
         if let Ok(idx) = left {
             if end <= self.ranges[idx].end {
@@ -1294,30 +1311,20 @@ impl MergeRanges {
         }
 
         let right = self.search_overlapped(&end);
-        match (left, right) {
-            (Ok(left), Ok(right)) => {
-                // Merge left to right.
-                self.ranges[left].end = mem::take(&mut self.ranges[right].end);
-                self.ranges.drain(left + 1..=right);
-            }
-            (Ok(left), Err(idx)) => {
-                // Merge with left.
-                self.ranges[left].end = end;
-                self.ranges.drain(left + 1..idx); // exclusive as range[idx] is not overlapped.
-            }
-            (Err(idx), Ok(right)) => {
-                // Merge with right.
-                self.ranges[idx].start = start;
-                if idx < right {
-                    self.ranges[idx].end = mem::take(&mut self.ranges[right].end);
-                    self.ranges.drain(idx + 1..=right);
-                }
-            }
-            (Err(idx), Err(_)) => {
-                // No overlapped, insert a new range.
-                self.ranges.insert(idx, start..end);
-            }
+
+        if let Ok(ref left) = left {
+            start = mem::take(&mut self.ranges[*left].start);
         }
+        if let Ok(ref right) = right {
+            end = mem::take(&mut self.ranges[*right].end.clone());
+        }
+
+        // Remove overlapped.
+        let remove_left = left.unwrap_or_else(|idx| idx);
+        let remove_right = right.map(|idx| idx + 1).unwrap_or_else(|idx| idx);
+        self.ranges.drain(remove_left..remove_right);
+
+        self.ranges.insert(remove_left, start..end);
     }
 }
 
