@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     cmp,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     default::Default,
     fmt, mem,
     path::{Path, PathBuf},
@@ -12,7 +12,6 @@ use std::{
     thread,
     time::Duration,
 };
-use std::collections::VecDeque;
 
 use api_version::ApiV2;
 use cloud_server::TikvServer;
@@ -1275,7 +1274,7 @@ impl MergeRanges {
                 } else {
                     Err(idx)
                 }
-            },
+            }
         }
     }
 
@@ -1316,7 +1315,7 @@ impl MergeRanges {
             }
             (Err(idx), Err(_)) => {
                 // No overlapped, insert a new range.
-                self.ranges.insert(idx,start..end);
+                self.ranges.insert(idx, start..end);
             }
         }
     }
