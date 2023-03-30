@@ -883,12 +883,14 @@ impl<E: Engine> Endpoint<E> {
                     let snapshot =
                         unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
                             .await?;
+                    assert!(snapshot.get_kvengine_snap().is_some());
                     let _cloud_store = CloudStore::new(
                         snapshot,
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
                         false,
                     );
+                    println!("handle_delegate_request: FIXME!");
                     // TODO:
                     // check locks and return serialized mem-table and kvenginepb::ChangeSet
                     // snapshot.

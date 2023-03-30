@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+use kvproto::{coprocessor as coppb, kvrpcpb::IsolationLevel};
+
 use futures::executor::block_on;
 use grpcio::Channel;
 use kvproto::{
@@ -684,6 +686,86 @@ impl ClusterClient {
         put_time: Instant,
     ) -> (Vec<u8>, Context) {
         self.must_get_key_version_opt(key, version, put_time, &RequestOptions::default())
+    }
+
+    pub fn get_memtable_snapshot(
+        &mut self,
+        start_ts: u64,
+        ranges: Vec<coppb::KeyRange>,
+    ) -> Result<(Vec<u8>, Vec<u8>, Context), String> {
+        // FIXME: Make it work with a single range first.
+        assert!(ranges.len() == 1);
+        let start_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+        let mut region_id = 0;
+        let mut store_id_errors = vec![];
+
+        let mut req = coppb::DelegateRequest::default();
+
+        // All ranges should be in the same region.
+        for range in ranges {
+            let id = self.get_region_id(range.get_start());
+            if region_id != 0 && id != region_id {
+                return Err("Key ranges not in the same region".to_owned());
+            }
+            region_id = id;
+            req.mut_ranges().push(range);
+        }
+
+        
+        req.set_start_ts(start_ts);
+        req.mut_context().set_isolation_level(IsolationLevel::Si);
+
+        while start_time.saturating_elapsed() < timeout {
+            let ctx = self.new_rpc_ctx(region_id);
+
+            if ctx.is_none() {
+                continue;
+            }
+
+            let ctx = ctx.unwrap();
+            let store_id = ctx.get_peer().get_store_id();
+            let client = self.get_kv_client(store_id);
+
+            req.set_context(ctx.clone());
+
+            let result = client.delegate_coprocessor(&req);
+
+            if result.is_err() {
+                store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
+                sleep(Duration::from_millis(100));
+                continue;
+            }
+
+            let mut resp = result.unwrap();
+
+            if resp.has_locked() {
+                let locked = resp.get_locked();
+                println!("region: {} - locked {:?}", region_id, locked);
+                sleep(Duration::from_millis(100));
+                continue;
+            }
+
+            // FIXME: What about resp.get_other_error()?
+            if resp.has_region_error() {
+                let region_err = resp.get_region_error();
+
+                store_id_errors.push((store_id, format!("{:?}", region_err)));
+
+                if self.handle_retryable_error(region_id, region_err) {
+                    continue;
+                }
+
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
+                    continue;
+                }
+                panic!("unexpected error {:?}", region_err);
+            }
+
+            return Ok((resp.take_mem_table_data(), resp.take_snapshot(), ctx));
+        }
+
+        panic!( "region {} failed to get memtable snapshot: {:?}", region_id, store_id_errors);
     }
 
     pub fn must_get_key_version_opt(
