@@ -548,9 +548,6 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 }
             }
             sink.success(resp).await?;
-            GRPC_MSG_KS_HISTOGRAM_VEC
-                .with_label_values(&["split_region", "1"])
-                .observe(duration_to_sec(begin_instant.saturating_elapsed()));
             GRPC_MSG_HISTOGRAM_STATIC
                 .split_region
                 .observe(duration_to_sec(begin_instant.saturating_elapsed()));

@@ -13,7 +13,7 @@ use pd_client::{
     },
     PdClient,
 };
-use prometheus::local::LocalHistogram;
+use prometheus::local::{LocalHistogram, LocalHistogramVec};
 use slog::{error, warn};
 use tikv_util::{metrics::RecordPairVec, store::QueryStats, time::UnixSecs, topn::TopN};
 
@@ -48,10 +48,10 @@ pub struct StoreStat {
     pub engine_last_query_num: QueryStats,
     pub last_report_ts: UnixSecs,
 
-    pub region_bytes_read: LocalHistogram,
-    pub region_keys_read: LocalHistogram,
-    pub region_bytes_written: LocalHistogram,
-    pub region_keys_written: LocalHistogram,
+    pub region_bytes_read: LocalHistogramVec,
+    pub region_keys_read: LocalHistogramVec,
+    pub region_bytes_written: LocalHistogramVec,
+    pub region_keys_written: LocalHistogramVec,
 
     pub store_cpu_usages: RecordPairVec,
     pub store_read_io_rates: RecordPairVec,

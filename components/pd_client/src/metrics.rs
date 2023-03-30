@@ -50,9 +50,10 @@ lazy_static! {
         &["type", "region_id", "keyspace_id"]
     )
     .unwrap();
-    pub static ref REGION_READ_KEYS_HISTOGRAM: Histogram = register_histogram!(
+    pub static ref REGION_READ_KEYS_HISTOGRAM: HistogramVec = register_histogram_vec!(
         "tikv_region_read_keys",
         "Histogram of keys written for regions",
+        &["keyspace_id"],
         exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
@@ -74,21 +75,24 @@ lazy_static! {
         &["db", "type"]
     )
     .unwrap();
-    pub static ref REGION_READ_BYTES_HISTOGRAM: Histogram = register_histogram!(
+    pub static ref REGION_READ_BYTES_HISTOGRAM: HistogramVec = register_histogram_vec!(
         "tikv_region_read_bytes",
         "Histogram of bytes written for regions",
+        &["keyspace_id"],
         exponential_buckets(256.0, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref REGION_WRITTEN_BYTES_HISTOGRAM: Histogram = register_histogram!(
+    pub static ref REGION_WRITTEN_BYTES_HISTOGRAM: HistogramVec = register_histogram_vec!(
         "tikv_region_written_bytes",
         "Histogram of bytes written for regions",
+        &["keyspace_id"],
         exponential_buckets(256.0, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref REGION_WRITTEN_KEYS_HISTOGRAM: Histogram = register_histogram!(
+    pub static ref REGION_WRITTEN_KEYS_HISTOGRAM: HistogramVec = register_histogram_vec!(
         "tikv_region_written_keys",
         "Histogram of keys written for regions",
+        &["keyspace_id"],
         exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();

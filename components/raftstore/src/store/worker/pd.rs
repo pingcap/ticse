@@ -33,7 +33,7 @@ use kvproto::{
 };
 use ordered_float::OrderedFloat;
 use pd_client::{merge_bucket_stats, metrics::*, BucketStat, Error, PdClient, RegionStat};
-use prometheus::local::LocalHistogram;
+use prometheus::local::LocalHistogramVec;
 use raft::eraftpb::ConfChangeType;
 use resource_metering::{Collector, CollectorGuard, CollectorRegHandle, RawRecords};
 use tikv_util::{
@@ -210,10 +210,10 @@ pub struct StoreStat {
     pub engine_last_available_size: u64,
     pub last_report_ts: UnixSecs,
 
-    pub region_bytes_read: LocalHistogram,
-    pub region_keys_read: LocalHistogram,
-    pub region_bytes_written: LocalHistogram,
-    pub region_keys_written: LocalHistogram,
+    pub region_bytes_read: LocalHistogramVec,
+    pub region_keys_read: LocalHistogramVec,
+    pub region_bytes_written: LocalHistogramVec,
+    pub region_keys_written: LocalHistogramVec,
 
     pub store_cpu_usages: RecordPairVec,
     pub store_read_io_rates: RecordPairVec,
@@ -1149,26 +1149,35 @@ where
         remote.spawn(f);
     }
 
+    fn set_ks_region_metrics(&mut self, keyspace_id: String, region_stat: RegionStat) {
+        self.store_stat
+            .region_bytes_written
+            .with_label_values(&[&keyspace_id])
+            .observe(region_stat.written_bytes as f64);
+        self.store_stat
+            .region_keys_written
+            .with_label_values(&[&keyspace_id])
+            .observe(region_stat.written_keys as f64);
+        self.store_stat
+            .region_bytes_read
+            .with_label_values(&[&keyspace_id])
+            .observe(region_stat.read_bytes as f64);
+        self.store_stat
+            .region_keys_read
+            .with_label_values(&[&keyspace_id])
+            .observe(region_stat.read_keys as f64);
+    }
+
     fn handle_heartbeat(
-        &self,
+        &mut self,
         term: u64,
         region: metapb::Region,
         peer: metapb::Peer,
         region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
     ) {
-        self.store_stat
-            .region_bytes_written
-            .observe(region_stat.written_bytes as f64);
-        self.store_stat
-            .region_keys_written
-            .observe(region_stat.written_keys as f64);
-        self.store_stat
-            .region_bytes_read
-            .observe(region_stat.read_bytes as f64);
-        self.store_stat
-            .region_keys_read
-            .observe(region_stat.read_keys as f64);
+        let keyspace_id = rfengine::get_region_keyspace_id_label(&region);
+        self.set_ks_region_metrics(keyspace_id, region_stat.clone());
 
         let resp = self.pd_client.region_heartbeat(
             term,
