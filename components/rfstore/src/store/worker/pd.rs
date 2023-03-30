@@ -507,6 +507,7 @@ impl PdRunner {
         region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
     ) {
+        
         let keyspace_id = rfengine::get_region_keyspace_id_label(&region);
         self.set_ks_region_metrics(keyspace_id, region_stat.clone());
 

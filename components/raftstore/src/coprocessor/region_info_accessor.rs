@@ -585,6 +585,7 @@ impl RunnableWithTimer for RegionCollector {
         let mut ks_bucket_map: HashMap<String, i64> = HashMap::default();
 
         for r in self.regions.values() {
+            
             let keyspace_id = rfengine::get_region_keyspace_id_label(&r.region);
 
             count += 1;
@@ -598,17 +599,20 @@ impl RunnableWithTimer for RegionCollector {
             buckets_count += r.buckets;
             self.inc(&mut ks_bucket_map, keyspace_id.clone());
         }
+
+        // set keyspace metrics
         for ks in ks_region_map.keys() {
+            // region count
             let region_ct = ks_region_map.get(ks);
             if let Some(ct) = region_ct {
                 self.set_metrics("ks_region", ks, *ct);
             }
-
+            // leader count
             let leader_ct = ks_leader_map.get(ks);
             if let Some(ct) = leader_ct {
                 self.set_metrics("ks_leader", ks, *ct);
             }
-
+            // bucket count
             let bucket_ct = ks_bucket_map.get(ks);
             if let Some(ct) = bucket_ct {
                 self.set_metrics("ks_buckets", ks, *ct);
