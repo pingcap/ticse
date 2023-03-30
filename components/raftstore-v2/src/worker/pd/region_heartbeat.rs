@@ -128,8 +128,8 @@ where
             last_report_ts,
             cpu_usage,
         };
-        let keyspace_id = rfengine::get_region_keyspace_id_str(&region);
-        self.set_ks_region_metrics(keyspace_id, region_stat);
+        let keyspace_id = rfengine::get_region_keyspace_id_label(&task.region);
+        self.set_ks_region_metrics(keyspace_id, region_stat.clone());
 
         let resp = self.pd_client.region_heartbeat(
             task.term,
@@ -152,27 +152,22 @@ where
         self.remote.spawn(f);
     }
 
-    fn set_ks_region_metrics(&mut self, keyspace_id: Option<String>, region_stat: RegionStat) {
-        let ks_id_str: &str;
-        match keyspace_id {
-            Some(ks_id) => ks_id_str = &ks_id,
-            None => ks_id_str = "",
-        }
+    fn set_ks_region_metrics(&mut self, keyspace_id: String, region_stat: RegionStat) {
         self.store_stat
             .region_bytes_written
-            .with_label_values(&ks_id)
+            .with_label_values(&[&keyspace_id])
             .observe(region_stat.written_bytes as f64);
         self.store_stat
             .region_keys_written
-            .with_label_values(&ks_id)
+            .with_label_values(&[&keyspace_id])
             .observe(region_stat.written_keys as f64);
         self.store_stat
             .region_bytes_read
-            .with_label_values(&ks_id)
+            .with_label_values(&[&keyspace_id])
             .observe(region_stat.read_bytes as f64);
         self.store_stat
             .region_keys_read
-            .with_label_values(&ks_id)
+            .with_label_values(&[&keyspace_id])
             .observe(region_stat.read_keys as f64);
     }
 

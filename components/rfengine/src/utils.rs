@@ -50,14 +50,10 @@ pub fn get_region_keyspace_id_str(region: &metapb::Region) -> Option<String> {
 
 pub fn get_region_keyspace_id_label(region: &metapb::Region) -> String {
     let keyspace_id = get_region_keyspace_id_str(region);
-    let ks_id_str: String;
     match keyspace_id {
-        Some(ks_id) => {
-            ks_id_str = ks_id;
-        }
-        None => ks_id_str = "UNKOWN_KEYSPACE_ID".to_string(),
+        Some(ks_id) => ks_id,
+        None => "UNKOWN_KEYSPACE_ID".to_string(),
     }
-    return ks_id_str;
 }
 
 pub(crate) fn get_region_keyspace_id(region: &metapb::Region) -> [u8; KEYSPACE_ID_LEN] {

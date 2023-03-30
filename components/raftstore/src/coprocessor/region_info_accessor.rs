@@ -291,23 +291,15 @@ impl RegionCollector {
             .set(ct);
     }
 
-    fn inc(&self, ks_region_map: &mut HashMap<String, i64>, keyspace_id: Option<String>) {
-        match keyspace_id {
-            Some(ks_id_str) => {
-                if !ks_region_map.contains_key(&ks_id_str) {
-                    ks_region_map.insert(ks_id_str, 1);
-                } else {
-                    let count = ks_region_map.get(&ks_id_str);
-                    match count {
-                        Some(ct) => {
-                            ks_region_map.insert(ks_id_str, ct + 1);
-                        }
-                        None => {}
-                    }
-                }
+    fn inc(&self, ks_region_map: &mut HashMap<String, i64>, keyspace_id: String) {
+        if !ks_region_map.contains_key(&keyspace_id) {
+            ks_region_map.insert(keyspace_id, 1);
+        } else {
+            let count = ks_region_map.get(&keyspace_id);
+            if let Some(ct) = count {
+                ks_region_map.insert(keyspace_id, ct + 1);
             }
-            None => {}
-        };
+        }
     }
 
     fn handle_create_region(&mut self, region: Region, role: StateRole) {
@@ -593,7 +585,7 @@ impl RunnableWithTimer for RegionCollector {
         let mut ks_bucket_map: HashMap<String, i64> = HashMap::default();
 
         for r in self.regions.values() {
-            let keyspace_id = rfengine::get_region_keyspace_id_str(&r.region);
+            let keyspace_id = rfengine::get_region_keyspace_id_label(&r.region);
 
             count += 1;
 
@@ -608,22 +600,19 @@ impl RunnableWithTimer for RegionCollector {
         }
         for ks in ks_region_map.keys() {
             let region_ct = ks_region_map.get(ks);
-            match region_ct {
-                Some(ct) => self.set_metrics("ks_region", ks, *ct),
-                None => {}
-            };
+            if let Some(ct) = region_ct {
+                self.set_metrics("ks_region", ks, *ct);
+            }
 
             let leader_ct = ks_leader_map.get(ks);
-            match leader_ct {
-                Some(ct) => self.set_metrics("ks_leader", ks, *ct),
-                None => {}
-            };
+            if let Some(ct) = leader_ct {
+                self.set_metrics("ks_leader", ks, *ct);
+            }
 
             let bucket_ct = ks_bucket_map.get(ks);
-            match bucket_ct {
-                Some(ct) => self.set_metrics("ks_buckets", ks, *ct),
-                None => {}
-            };
+            if let Some(ct) = bucket_ct {
+                self.set_metrics("ks_buckets", ks, *ct);
+            }
         }
 
         REGION_COUNT_GAUGE_VEC
