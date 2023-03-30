@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, io::Write, path::PathBuf};
+use std::{collections::HashMap, io::Write, path::PathBuf, sync::atomic::Ordering::Relaxed};
 
 use bytes::{Buf, Bytes};
 use file_system::{IoOp, IoType};
@@ -76,6 +76,19 @@ impl EngineCore {
                 ids.insert(blob.id, BLOB_LEVEL);
             }
         }
+        if cs.has_major_compaction() {
+            let major_comp = cs.get_major_compaction();
+            for tbl in major_comp.get_sstable_change().get_table_creates() {
+                ids.insert(tbl.get_id(), tbl.get_level());
+            }
+            for blob in major_comp.get_new_blob_tables() {
+                ids.insert(blob.get_id(), BLOB_LEVEL);
+            }
+        }
+        debug!(
+            "[{}:{}] is preparing change set, loading file by ids", cs.shard_id, cs.shard_ver;
+            "ids" => ?ids,
+        );
         self.load_tables_by_ids(cs.shard_id, cs.shard_ver, ids, &mut cs, use_direct_io)?;
         Ok(cs)
     }
@@ -191,13 +204,20 @@ impl EngineCore {
     }
 
     fn open_sstable_file(&self, id: u64) -> Result<LocalFile> {
-        Ok(LocalFile::open(id, self.local_sst_file_path(id).as_path())?)
+        let _guard = self.lock_file(id);
+        Ok(LocalFile::open(
+            id,
+            self.local_sst_file_path(id).as_path(),
+            self.loaded.load(Relaxed),
+        )?)
     }
 
     fn open_blob_table_file(&self, id: u64) -> Result<LocalFile> {
+        let _guard = self.lock_file(id);
         Ok(LocalFile::open(
             id,
             self.local_blob_file_path(id).as_path(),
+            self.loaded.load(Relaxed),
         )?)
     }
 

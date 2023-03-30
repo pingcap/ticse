@@ -13,6 +13,7 @@ use bytes::{Buf, Bytes};
 use engine_traits::{GetObjectOptions, ObjectStorage};
 use farmhash::fingerprint64;
 use futures::StreamExt;
+use http::StatusCode;
 use hyper_tls::HttpsConnector;
 use regex::Regex;
 use rusoto_core::{
@@ -231,6 +232,13 @@ impl S3FsCore {
         }
     }
 
+    fn is_err_not_found<T>(&self, rustoto_err: &RusotoError<T>) -> bool {
+        match rustoto_err {
+            RusotoError::Unknown(resp) => resp.status == StatusCode::NOT_FOUND,
+            _ => false,
+        }
+    }
+
     async fn sleep_for_retry(&self, retry_cnt: &mut u32, file_name: &str) -> bool {
         if *retry_cnt < MAX_RETRY_COUNT {
             *retry_cnt += 1;
@@ -246,22 +254,31 @@ impl S3FsCore {
         }
     }
 
-    // list gets a list of file ids(full path) greater than start_after.
-    // The result contains:
-    // A vector of file content with `key` & `last_modified` timestamp.
-    // A boolean `has_more` indicate if there is more.
-    // An optional `next_start_after` for next loop if `has_more` is true.
-    // Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
+    /// list gets a list of file ids(full path) greater than `start_after`, with
+    /// optional prefix `prefix`.
+    ///
+    /// The result contains:
+    ///     A vector of file content with `key` & `last_modified` timestamp.
+    ///     A boolean `has_more` indicate if there is more.
+    ///     An optional `next_start_after` for next loop if `has_more` is true.
+    ///
+    /// Note:
+    ///     `prefix` should NOT be contained in `start_after`.
+    ///     The file ids in result are in full path, including `S3Fs.prefix` and
+    /// `prefix`.
+    ///
+    /// Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
     pub async fn list(
         &self,
         start_after: &str,
+        prefix: Option<&str>,
     ) -> crate::dfs::Result<(
         Vec<ListObjectContent>,
         bool,           // has_more. Deprecated, use `next_start_after`
         Option<String>, // next_start_after
     )> {
-        let prefix = format!("{}/", self.prefix.clone());
-        let start_after = format!("{}/{}", self.prefix.clone(), start_after);
+        let prefix = format!("{}/{}", self.prefix.clone(), prefix.unwrap_or_default());
+        let start_after = format!("{}{}", prefix, start_after);
         let mut retry_cnt = 0;
         loop {
             let mut req = self.new_request("GET", "");
@@ -278,16 +295,18 @@ impl S3FsCore {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
                     let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
-                    let next_start_after = list.is_truncated.then_some(
-                        list.contents.last().unwrap().key.as_str()[prefix.len()..].to_string(),
-                    );
+                    let next_start_after = list.is_truncated.then(|| {
+                        list.contents.last().unwrap().key.as_str()[prefix.len()..].to_string()
+                    });
                     return Ok((list.contents, list.is_truncated, next_start_after));
                 } else {
                     result = Err(body_res.unwrap_err().into());
                 }
             }
             let err = result.unwrap_err();
-            if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
+            if self.is_err_not_found(&err) {
+                return Ok((vec![], false, None));
+            } else if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
                 retry_cnt += 1;
                 let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
                 tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
@@ -1085,7 +1104,7 @@ mod tests {
         assert!(rx.recv().unwrap());
         let data = std::fs::read(&local_file).unwrap();
         assert_eq!(&data, &file_data);
-        let file = LocalFile::open(321, &local_file).unwrap();
+        let file = LocalFile::open(321, &local_file, false).unwrap();
         assert_eq!(file.size(), 8u64);
         assert_eq!(file.id(), 321u64);
         let data = file.read(0, 8).unwrap();
