@@ -153,10 +153,10 @@ where
     }
 
     fn set_ks_region_metrics(&mut self, keyspace_id: Option<String>, region_stat: RegionStat) {
-        let ks_id_str:&str;        
+        let ks_id_str: &str;
         match keyspace_id {
-            Some(ks_id) => ks_id_str=&ks_id,
-            None => ks_id_str="",
+            Some(ks_id) => ks_id_str = &ks_id,
+            None => ks_id_str = "",
         }
         self.store_stat
             .region_bytes_written
