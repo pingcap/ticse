@@ -712,7 +712,6 @@ impl ClusterClient {
             req.mut_ranges().push(range);
         }
 
-        
         req.set_start_ts(start_ts);
         req.mut_context().set_isolation_level(IsolationLevel::Si);
 
