@@ -195,6 +195,17 @@ impl<S: Snapshot> CloudStore<S> {
         Ok(())
     }
 
+    pub fn check_locks_in_range(&self, lower_bound: Option<Key>, upper_bound: Option<Key>) -> Result<()> {
+        let lower_bound = lower_bound.map(|k| Bytes::from(k.to_raw().unwrap()));
+        let upper_bound = upper_bound.map(|k| Bytes::from(k.to_raw().unwrap()));
+        self.verify_range(&lower_bound, &upper_bound)?;
+        let lock_iter = self
+            .snapshot
+            .new_iterator(LOCK_CF, false, false, Some(self.start_ts), self.fill_cache);
+        let mut stats = Statistics::default();
+        Ok(self.check_locks( lock_iter, lower_bound.clone(), upper_bound.clone(), &mut stats,)?)
+    }
+
     fn scanner_inner(
         &self,
         desc: bool,

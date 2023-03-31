@@ -35,7 +35,7 @@ use crate::{
     storage::{
         self,
         kv::{self, with_tls_engine, SnapContext},
-        mvcc::{Error as MvccError, CloudReader},
+        mvcc::{Error as MvccError},
         need_check_locks, need_check_locks_in_replica_read,
         txn::CloudStore,
         Engine, Snapshot,
@@ -451,6 +451,7 @@ impl<E: Engine> Endpoint<E> {
         kv::snapshot(engine, snap_ctx).map_err(Error::from)
     }
 
+    /*
     fn has_lock_conflict(cloud_reader: &mut CloudReader, req_ctx: &ReqContext) -> Result<()> {
         let start_ts = req_ctx.txn_start_ts;
         let mut start_key = txn_types::Key::from_raw_maybe_unbounded(&req_ctx.lower_bound);
@@ -460,7 +461,7 @@ impl<E: Engine> Endpoint<E> {
             let (locks, is_remain) = match cloud_reader.scan_locks(
                     start_key.as_ref(),
                     end_key.as_ref(),
-                    |lock| lock.ts <= start_ts,
+                    |lock| { info!("lock: {:?}", lock); lock.ts <= start_ts},
                     64,  // FIXME: What should this value be?
                 ).map_err(storage::txn::Error::from) {
                 Ok((locks, is_remain)) => (locks, is_remain),
@@ -493,6 +494,7 @@ impl<E: Engine> Endpoint<E> {
         }
         Ok(())
     }
+    */
 
     /// The real implementation of handling a unary request.
     ///
@@ -862,7 +864,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         mut req: coppb::DelegateRequest,
     ) -> impl Future<Output = coppb::DelegateResponse> {
-        info!("handle_delegate_request - enter");
+        info!("handle_delegate_request - {:?}", req);
         let req_ctx = ReqContext::new(
             ReqTag::select,
             req.take_context(),
@@ -887,21 +889,16 @@ impl<E: Engine> Endpoint<E> {
                         unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
                             .await?;
                     assert!(snapshot.get_kvengine_snap().is_some());
-                    let kvengine_snapshot = snapshot.get_kvengine_snap().unwrap().clone();
-                    let mut _cloud_store = CloudStore::new(
+                    let cloud_store = CloudStore::new(
                         snapshot,
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
                         !req_ctx.context.get_not_fill_cache(),
                     );
-                    let mut cloud_reader = CloudReader::new(
-                        kvengine_snapshot,
-                        !req_ctx.context.get_not_fill_cache(),
-                    );
-                    Self::has_lock_conflict(&mut cloud_reader, &req_ctx)?;
-                    // TODO:
-                    // check locks and return serialized mem-table and kvenginepb::ChangeSet
-                    // snapshot.
+                    let lower_bound = txn_types::Key::from_raw_maybe_unbounded(&req_ctx.lower_bound);
+                    let upper_bound = txn_types::Key::from_raw_maybe_unbounded(&req_ctx.upper_bound);
+                    cloud_store.check_locks_in_range(lower_bound, upper_bound)?;
+                    // FIXME: return serialized mem-table and kvenginepb::ChangeSet snapshot.
                     Ok(resp)
                 },
                 priority,
