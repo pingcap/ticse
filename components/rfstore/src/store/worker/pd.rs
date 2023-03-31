@@ -20,7 +20,7 @@ use kvproto::{
     metapb,
     metapb::Region,
     pdpb,
-    pdpb::SyncRegionResponse,
+    pdpb::{Peers, SyncRegionResponse},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, RaftCmdRequest,
         SplitRequest,
@@ -235,6 +235,9 @@ pub struct PeerStat {
     pub approximate_size: u64,
     pub approximate_kv_size: u64,
     pub role: StateRole,
+
+    pub down_peers: Vec<pdpb::PeerStats>,
+    pub pending_peers: Vec<metapb::Peer>,
 }
 
 #[derive(Default)]
@@ -1222,18 +1225,26 @@ impl PdRunner {
         let mut resp_stats = Vec::with_capacity(regions.len());
         let mut resp_leaders = Vec::with_capacity(regions.len());
         let mut resp_buckets = Vec::with_capacity(regions.len());
+        let mut resp_down_peers: Vec<pdpb::PeersStats> = Vec::with_capacity(regions.len());
+        let mut resp_pending_peers: Vec<Peers> = Vec::with_capacity(regions.len());
         for region in regions {
             resp_regions.push(region.clone());
             // The stats is used along with region, we need to push a default one if not
             // found.
             let mut region_stat = pdpb::RegionStat::new();
+            let mut down_peers = pdpb::PeersStats::new();
+            let mut pending_peers = Peers::new();
             if let Some(stats) = self.region_peers.get(&region.id) {
                 region_stat.set_bytes_read(stats.read_bytes);
                 region_stat.set_keys_read(stats.read_keys);
                 region_stat.set_bytes_written(stats.last_region_report_written_bytes);
                 region_stat.set_keys_written(stats.last_region_report_written_keys);
+                down_peers.peers = stats.down_peers.clone().into();
+                pending_peers.peers = stats.pending_peers.clone().into();
             }
             resp_stats.push(region_stat);
+            resp_down_peers.push(down_peers);
+            resp_pending_peers.push(pending_peers);
             let leader_peer = find_peer(region, self.store_id)
                 .cloned()
                 .unwrap_or_default();
@@ -1257,6 +1268,8 @@ impl PdRunner {
         resp.set_region_leaders(resp_leaders.into());
         resp.set_region_stats(resp_stats.into());
         resp.set_buckets(resp_buckets.into());
+        resp.set_down_peers(resp_down_peers.into());
+        resp.set_pending_peers(resp_pending_peers.into());
         resp
     }
 
@@ -1266,6 +1279,10 @@ impl PdRunner {
             .entry(region_id)
             .or_insert_with(PeerStat::default);
         peer_stat.role = role;
+        if role != StateRole::Leader {
+            peer_stat.down_peers.clear();
+            peer_stat.pending_peers.clear();
+        }
     }
 }
 
@@ -1336,6 +1353,9 @@ impl Runnable for PdRunner {
                     peer_stat.last_region_report_query_stats = peer_stat.query_stats.clone();
                     let unix_secs_now = UnixSecs::now();
                     peer_stat.last_region_report_ts = unix_secs_now;
+
+                    peer_stat.down_peers = hb_task.down_peers.clone();
+                    peer_stat.pending_peers = hb_task.pending_peers.clone();
 
                     if last_report_ts.is_zero() {
                         last_report_ts = self.start_ts;

@@ -60,6 +60,7 @@ use tikv_util::{
     logger::set_log_level,
     metrics::{dump, dump_to},
     sys::thread::ThreadBuildWrapper,
+    time::InstantExt,
     timer::GLOBAL_TIMER_HANDLE,
 };
 use tokio::{
@@ -69,7 +70,9 @@ use tokio::{
 };
 use tokio_openssl::SslStream;
 
-use crate::server::Result;
+use crate::{server::Result, status_server::metrics::STATUS_REQ_HISTOGRAM_STATIC};
+
+mod metrics;
 
 static TIMER_CANCELED: &str = "tokio timer canceled";
 
@@ -972,6 +975,7 @@ impl StatusServer {
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
+                    let start = Instant::now();
                     let x509 = x509.clone();
                     let security_config = security_config.clone();
                     let cfg_controller = cfg_controller.clone();
@@ -1043,10 +1047,18 @@ impl StatusServer {
                                 Self::dump_region_meta(req, router).await
                             }
                             (Method::GET, path) if path.starts_with("/sync_region_by_id") => {
-                                Self::handle_sync_region_by_id(req, router).await
+                                let resp = Self::handle_sync_region_by_id(req, router).await?;
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .sync_region_by_id
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                Ok(resp)
                             }
                             (Method::GET, path) if path.starts_with("/sync_region") => {
-                                Self::handle_sync_region(req, router).await
+                                let resp = Self::handle_sync_region(req, router).await?;
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .sync_region
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                Ok(resp)
                             }
                             (Method::PUT, path) if path.starts_with("/log-level") => {
                                 Self::change_log_level(req).await
