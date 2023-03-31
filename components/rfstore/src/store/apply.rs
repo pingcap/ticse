@@ -1116,7 +1116,10 @@ impl Applier {
                 self.region
                     .mut_region_epoch()
                     .set_version(cs_pb.shard_ver + 1);
-                router.send_store(StoreMsg::ApplyChangeSetResult(cs_pb.clone()));
+                router.send_store(StoreMsg::ApplyRestoreResult {
+                    region_id: self.region_id(),
+                    ver: cs_pb.shard_ver,
+                });
             }
             router.send(
                 self.region_id(),

@@ -679,10 +679,8 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 apply_region = self.on_apply_result(region_id, peer_id);
             }
-            StoreMsg::ApplyChangeSetResult(cs) => {
-                if cs.has_restore_shard() {
-                    self.on_restore_shard_result(cs);
-                }
+            StoreMsg::ApplyRestoreResult { region_id, ver } => {
+                self.on_restore_shard_result(region_id, ver);
             }
             StoreMsg::DependentsEmpty(region_id) => {
                 self.on_dependents_empty(region_id);
@@ -1781,14 +1779,12 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
-    fn on_restore_shard_result(&mut self, cs: kvenginepb::ChangeSet) {
-        debug_assert!(cs.has_restore_shard());
-
-        let mut region = match self.ctx.store_meta.region_map.get(cs.shard_id) {
+    fn on_restore_shard_result(&mut self, region_id: u64, ver: u64) {
+        let mut region = match self.ctx.store_meta.region_map.get(region_id) {
             Some(region) => region.clone(),
             None => return,
         };
-        region.mut_region_epoch().set_version(cs.shard_ver + 1);
+        region.mut_region_epoch().set_version(ver + 1);
 
         let peer = match self.ctx.peers.get(&region.id) {
             Some(peer) => peer,
