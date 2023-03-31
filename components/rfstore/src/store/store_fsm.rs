@@ -1798,7 +1798,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         let tag = peer_fsm.peer.tag();
         info!(
-            "{} store_fsm::on_restore_shard_result: set region to {:?}",
+            "{} store_fsm::on_restore_shard_result: set region {:?}",
             tag, region
         );
 
@@ -1812,7 +1812,7 @@ impl<'a> StoreMsgHandler<'a> {
         if is_leader {
             peer_fsm.peer.heartbeat_pd(self.ctx);
             info!(
-                "{} on_restore_shard_result: notify pd, peer_id: {}",
+                "{} store_fsm::on_restore_shard_result: notify pd, peer_id: {}",
                 tag,
                 peer_fsm.peer_id(),
             );

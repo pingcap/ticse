@@ -1,7 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp,
     cmp::min,
     collections::{HashMap, VecDeque},
     fmt::{self, Debug, Formatter},
@@ -390,40 +389,17 @@ impl Applier {
         } else {
             UserMeta::from_slice(item.user_meta()).commit_ts
         };
-        match old_commit_ts.cmp(&commit_ts) {
-            cmp::Ordering::Equal => {
-                warn!(
-                    "{} duplicated commit for key {:?}, commit_ts: {}",
-                    snap.get_tag(),
-                    key,
-                    commit_ts
-                );
-            }
-            cmp::Ordering::Less => {
-                warn!(
-                    "{} lock not found, maybe caused by in-place restoration, key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index: {}, old_commit_ts: {}, commit_ts: {}",
-                    snap.get_tag(),
-                    key,
-                    snap.get_write_sequence(),
-                    snap.get_all_files(),
-                    log_index,
-                    old_commit_ts,
-                    commit_ts,
-                );
-            }
-            cmp::Ordering::Greater => {
-                panic!(
-                    "{} failed to get lock for key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index: {}, old_commit_ts: {}, commit_ts: {}",
-                    snap.get_tag(),
-                    key,
-                    snap.get_write_sequence(),
-                    snap.get_all_files(),
-                    log_index,
-                    old_commit_ts,
-                    commit_ts,
-                );
-            }
+        if old_commit_ts != commit_ts {
+            panic!(
+                "{} failed to get lock for key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}",
+                snap.get_tag(),
+                key,
+                snap.get_write_sequence(),
+                snap.get_all_files(),
+                log_index,
+            );
         }
+        warn!("duplicated commit for key {:?}, {}", key, snap.get_tag());
         vec![]
     }
 

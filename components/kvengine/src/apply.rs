@@ -125,10 +125,11 @@ impl EngineCore {
         );
         if shard.ver != cs.shard_ver {
             warn!(
-                "{} kvengine::apply_change_set: shard not match, shard {}, cs {}",
+                "{} kvengine::apply_change_set: shard not match, shard {}, cs {}, {:?}",
                 shard.tag(),
                 shard.ver,
-                cs.shard_ver
+                cs.shard_ver,
+                cs
             );
             return Err(Error::ShardNotMatch);
         }
@@ -717,6 +718,8 @@ impl EngineCore {
             .send(CompactMsg::Clear(IdVer::new(old_shard.id, old_shard.ver)))
             .unwrap();
 
+        // Increase shard version to make change sets generated before restore shard
+        // stale.
         let new_shard = Shard::new(
             self.get_engine_id(),
             snap.get_properties(),
