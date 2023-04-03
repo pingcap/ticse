@@ -1641,17 +1641,15 @@ impl<'a> StoreMsgHandler<'a> {
         if !peer_fsm.peer.delay_destroy {
             return;
         }
-        // Some scenes (e.g. split region) are not expected to always destroy the peer.
-        if peer_fsm.peer.pending_remove {
-            info!(
-                "Dependents become empty, continue to destroy peer";
-                "tag" => peer_fsm.peer.tag(),
-                "peer_id" => peer_fsm.peer_id(),
-            );
-            let merged_by_target = peer_fsm.peer.delay_destroy_merged;
-            drop(peer_fsm);
-            self.on_destroy_peer(region_id, merged_by_target);
-        }
+        assert!(peer_fsm.peer.pending_remove);
+        info!(
+            "Dependents become empty, continue to destroy peer";
+            "tag" => peer_fsm.peer.tag(),
+            "peer_id" => peer_fsm.peer_id(),
+        );
+        let merged_by_target = peer_fsm.peer.delay_destroy_merged;
+        drop(peer_fsm);
+        self.on_destroy_peer(region_id, merged_by_target);
     }
 
     fn on_prepare_merge_request(&mut self, region_id: u64, req: RaftCmdRequest) {
