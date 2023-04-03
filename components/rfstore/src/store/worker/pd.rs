@@ -611,6 +611,14 @@ impl PdRunner {
                             region_id_str,
                             keyspace_id_str,
                         ]);
+                        let _ = pd_client::metrics::REGION_READ_BYTES_HISTOGRAM
+                            .remove_label_values(&[keyspace_id_str]);
+                        let _ = pd_client::metrics::REGION_READ_KEYS_HISTOGRAM
+                            .remove_label_values(&[keyspace_id_str]);
+                        let _ = pd_client::metrics::REGION_WRITTEN_BYTES_HISTOGRAM
+                            .remove_label_values(&[keyspace_id_str]);
+                        let _ = pd_client::metrics::REGION_WRITTEN_KEYS_HISTOGRAM
+                            .remove_label_values(&[keyspace_id_str]);
                     }
                     Some(size) => {
                         debug!(
