@@ -771,11 +771,17 @@ impl NativeBrManger {
     }
 
     fn add_whitelist(&self, keyspace: String) -> Result<()> {
+        if keyspace.is_empty() {
+            return Err(Error::CheckError("Keyspace is empty".to_string()));
+        }
         let mut wl = self.whitelist.lock().unwrap();
         wl.add(keyspace)
     }
 
     fn remove_whitelist(&self, keyspace: &String) -> Result<bool> {
+        if keyspace.is_empty() {
+            return Err(Error::CheckError("Keyspace is empty".to_string()));
+        }
         let mut wl = self.whitelist.lock().unwrap();
         wl.remove(keyspace)
     }
