@@ -226,9 +226,9 @@ pub struct RegionCollector {
 
 #[derive(PartialEq, Eq, Hash)]
 pub enum RegionCollectorLabel {
-    region,
-    leader,
-    bucket,
+    Region,
+    Leader,
+    Bucket,
 }
 
 impl RegionCollector {
@@ -299,7 +299,7 @@ impl RegionCollector {
             .set(ct);
     }
 
-    fn set_ks_metrics(&self) {
+    fn set_ks_region_metrics(&self) {
         // set keyspace metrics
         for ks in self.ks_region_ct_map.keys() {
             let keyspace_id = &ks.0;
@@ -308,14 +308,14 @@ impl RegionCollector {
             let region_ct = self.ks_region_ct_map.get(ks);
             if let Some(ct) = region_ct {
                 match label {
-                    RegionCollectorLabel::region => {
-                        self.set_region_count_metrics("ks_region", &keyspace_id, *ct);
+                    RegionCollectorLabel::Region => {
+                        self.set_region_count_metrics("ks_region", keyspace_id, *ct);
                     }
-                    RegionCollectorLabel::leader => {
-                        self.set_region_count_metrics("ks_leader", &keyspace_id, *ct);
+                    RegionCollectorLabel::Leader => {
+                        self.set_region_count_metrics("ks_leader", keyspace_id, *ct);
                     }
-                    RegionCollectorLabel::bucket => {
-                        self.set_region_count_metrics("ks_bucket", &keyspace_id, *ct);
+                    RegionCollectorLabel::Bucket => {
+                        self.set_region_count_metrics("ks_bucket", keyspace_id, *ct);
                     }
                 }
             }
@@ -332,6 +332,48 @@ impl RegionCollector {
                 self.ks_region_ct_map.insert(key, ct + 1);
             }
         }
+    }
+
+    fn set_metrics(&mut self) {
+        let mut count = 0;
+        let mut leader = 0;
+        let mut buckets_count = 0;
+
+        let old_ks_region_ct_map = std::mem::take(&mut self.ks_region_ct_map);
+
+        for r in self.regions.clone().values() {
+            let keyspace_id = rfengine::get_region_keyspace_id_label(&r.region);
+            count += 1;
+            self.inc_ks_region_ct(keyspace_id.clone(), RegionCollectorLabel::Region);
+            if r.role == StateRole::Leader {
+                leader += 1;
+                self.inc_ks_region_ct(keyspace_id.clone(), RegionCollectorLabel::Leader);
+            }
+            buckets_count += r.buckets;
+            self.inc_ks_region_ct(keyspace_id, RegionCollectorLabel::Bucket);
+        }
+
+        self.set_ks_region_metrics();
+
+        // remove the keyspace label, which is
+        for label in old_ks_region_ct_map.keys() {
+            let keyspace_id = &label.0;
+            if !self.ks_region_ct_map.contains_key(label) {
+                let _ = REGION_COUNT_GAUGE_VEC.remove_label_values(&["ks_region", keyspace_id]);
+                let _ = REGION_COUNT_GAUGE_VEC.remove_label_values(&["ks_leader", keyspace_id]);
+                let _ = REGION_COUNT_GAUGE_VEC.remove_label_values(&["ks_bucket", keyspace_id]);
+            }
+        }
+
+        REGION_COUNT_GAUGE_VEC
+            .with_label_values(&["region", ""])
+            .set(count);
+        REGION_COUNT_GAUGE_VEC
+            .with_label_values(&["leader", ""])
+            .set(leader);
+        REGION_COUNT_GAUGE_VEC
+            .with_label_values(&["buckets", ""])
+            .set(buckets_count as i64);
     }
 
     fn handle_create_region(&mut self, region: Region, role: StateRole) {
@@ -608,45 +650,7 @@ const METRICS_FLUSH_INTERVAL: u64 = 10_000; // 10s
 
 impl RunnableWithTimer for RegionCollector {
     fn on_timeout(&mut self) {
-        let mut count = 0;
-        let mut leader = 0;
-        let mut buckets_count = 0;
-
-        let old_ks_region_ct_map =
-            std::mem::replace(&mut self.ks_region_ct_map, HashMap::default());
-
-        for r in self.regions.clone().values() {
-            let keyspace_id = rfengine::get_region_keyspace_id_label(&r.region);
-            count += 1;
-            self.inc_ks_region_ct(keyspace_id.clone(), RegionCollectorLabel::region);
-            if r.role == StateRole::Leader {
-                leader += 1;
-                self.inc_ks_region_ct(keyspace_id.clone(), RegionCollectorLabel::leader);
-            }
-            buckets_count += r.buckets;
-            self.inc_ks_region_ct(keyspace_id, RegionCollectorLabel::bucket);
-        }
-
-        self.set_ks_metrics();
-        // remove  keyspace label
-        for label in old_ks_region_ct_map.keys() {
-            let keyspace_id = &label.0;
-            if !self.ks_region_ct_map.contains_key(&label) {
-                REGION_COUNT_GAUGE_VEC.remove_label_values(&["ks_region", &keyspace_id]);
-                REGION_COUNT_GAUGE_VEC.remove_label_values(&["ks_leader", &keyspace_id]);
-                REGION_COUNT_GAUGE_VEC.remove_label_values(&["ks_bucket", &keyspace_id]);
-            }
-        }
-
-        REGION_COUNT_GAUGE_VEC
-            .with_label_values(&["region", ""])
-            .set(count);
-        REGION_COUNT_GAUGE_VEC
-            .with_label_values(&["leader", ""])
-            .set(leader);
-        REGION_COUNT_GAUGE_VEC
-            .with_label_values(&["buckets", ""])
-            .set(buckets_count as i64);
+        self.set_metrics();
     }
 
     fn get_interval(&self) -> Duration {
