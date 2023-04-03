@@ -228,7 +228,7 @@ fn main() {
         config.security.clone(),
         pd.clone(),
         dfs.clone(),
-        Some(config.data_dir),
+        config.data_dir,
     ));
     let server_builder = hyper::Server::builder(incoming);
     let dfs_clone = dfs.clone();
@@ -260,6 +260,9 @@ fn main() {
                         }
                         path if path.starts_with(native_br::RESTORE_KEYSPACE_API_PATH) => {
                             native_br::handle_restore_keyspace(br_manager, req).await
+                        }
+                        native_br::NATIVE_BR_WHITELIST_PATH => {
+                            native_br::handle_native_br_whitelist(br_manager, req).await
                         }
                         _ => Ok(hyper::Response::builder()
                             .status(404)
