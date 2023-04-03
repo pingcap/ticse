@@ -31,7 +31,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
 
-pub(crate) const NATIVE_BR_WHITELIST_PATH: &str = "/api/v1/native_br/whitelist";
+pub(crate) const WHITELIST_PATH: &str = "/api/v1/native_br/whitelist";
 pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
 pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
 
@@ -50,7 +50,7 @@ const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 ///   * GET    /api/v1/restore_keyspace/?cluster_id=%d
 /// 3. whitelist:
 ///   * PUT    /api/v1/native_br/whitelist?cluster_id=%d&keyspace=%s
-///            /api/v1/native_br/whitelist?cluster_id=%d&enable={true|false}
+///     /api/v1/native_br/whitelist?cluster_id=%d&enable={true|false}
 ///   * DELETE /api/v1/native_br/whitelist?cluster_id=%d&keyspace=%s
 ///   * GET    /api/v1/native_br/whitelist?cluster_id=%d
 

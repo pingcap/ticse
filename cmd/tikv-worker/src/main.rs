@@ -261,7 +261,7 @@ fn main() {
                         path if path.starts_with(native_br::RESTORE_KEYSPACE_API_PATH) => {
                             native_br::handle_restore_keyspace(br_manager, req).await
                         }
-                        native_br::NATIVE_BR_WHITELIST_PATH => {
+                        native_br::WHITELIST_PATH => {
                             native_br::handle_native_br_whitelist(br_manager, req).await
                         }
                         _ => Ok(hyper::Response::builder()
