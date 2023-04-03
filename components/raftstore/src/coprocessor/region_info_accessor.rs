@@ -355,7 +355,7 @@ impl RegionCollector {
 
         self.set_ks_region_metrics();
 
-        // remove the keyspace label, which is
+        // Remove the keyspace label, which is non-existent.
         for label in old_ks_region_ct_map.keys() {
             let keyspace_id = &label.0;
             if !self.ks_region_ct_map.contains_key(label) {
