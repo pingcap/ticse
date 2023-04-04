@@ -532,13 +532,15 @@ impl RegionCollector {
         }
     }
 
-    fn set_region_count_metrics(&self, type_name: &str, keyspace_id: &str, ct: i64) {
+    // Set region count metrics by type name and keyspace id.
+    fn set_keyspace_region_count_metrics(&self, type_name: &str, keyspace_id: &str, ct: i64) {
         KS_REGION_COUNT_GAUGE_VEC
             .with_label_values(&[type_name, keyspace_id])
             .set(ct);
     }
 
-    fn set_ks_region_metrics(&self) {
+    // Set all keyspace region count metircs.
+    fn set_keyspaces_region_metrics(&self) {
         // set keyspace metrics
         for ks in self.ks_region_ct_map.keys() {
             let keyspace_id = &ks.0;
@@ -548,19 +550,20 @@ impl RegionCollector {
             if let Some(ct) = region_ct {
                 match label {
                     RegionCollectorLabel::Region => {
-                        self.set_region_count_metrics("ks_region", keyspace_id, *ct);
+                        self.set_keyspace_region_count_metrics("ks_region", keyspace_id, *ct);
                     }
                     RegionCollectorLabel::Leader => {
-                        self.set_region_count_metrics("ks_leader", keyspace_id, *ct);
+                        self.set_keyspace_region_count_metrics("ks_leader", keyspace_id, *ct);
                     }
                     RegionCollectorLabel::Bucket => {
-                        self.set_region_count_metrics("ks_bucket", keyspace_id, *ct);
+                        self.set_keyspace_region_count_metrics("ks_bucket", keyspace_id, *ct);
                     }
                 }
             }
         }
     }
 
+    // Add 1 to the corresponding type's region count under this keyspace id.
     fn inc_ks_region_ct(&mut self, keyspace_id: String, label: RegionCollectorLabel) {
         let key = (keyspace_id, label);
         if !self.ks_region_ct_map.contains_key(&(key)) {
@@ -592,7 +595,7 @@ impl RegionCollector {
             self.inc_ks_region_ct(keyspace_id, RegionCollectorLabel::Bucket);
         }
 
-        self.set_ks_region_metrics();
+        self.set_keyspaces_region_metrics();
 
         // Remove the keyspace label, which is non-existent.
         for label in old_ks_region_ct_map.keys() {
