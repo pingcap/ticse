@@ -429,7 +429,14 @@ pub(crate) struct Peer {
     /// The index which is skipped replicating to learner.
     /// By now it is used to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
+    /// The value is set before propose "restore shard".
     pub learner_skip_idx: u64,
+    /// The index which is early truncated in "restore shard" before applied.
+    /// In most time `early_truncated_idx` is equal to `learner_skip_idx`, but
+    /// it is set after "restore shard" is committed.
+    /// It is used to skip procedures which need to get unapplied raft entries
+    /// (e.g. raft base tick).
+    pub early_truncated_idx: u64,
 
     pub(crate) pending_remove: bool,
 
@@ -559,6 +566,7 @@ impl Peer {
             last_no_kv_idx: truncated,
             preprocessed_index: 0,
             learner_skip_idx: 0,
+            early_truncated_idx: 0,
             leader_lease: Lease::new(
                 cfg.raft_store_max_leader_lease(),
                 cfg.renew_leader_lease_advance_duration(),
@@ -1849,10 +1857,17 @@ impl Peer {
 
         // Truncate raft log to trigger TiFlash acquiring latest snapshot.
         peer_storage.truncate_raft_log(&mut ctx.raft_wb, entry.index, entry.term);
+        let old_idx = self.early_truncated_idx;
+        self.early_truncated_idx = entry.index;
         info!(
-            "{} truncate raft log for restore_shard, term {} index {}",
-            tag, entry.term, entry.index
+            "{} truncate raft log for restore_shard, term {} index {} old_idx {}",
+            tag, entry.term, entry.index, old_idx
         );
+    }
+
+    #[inline]
+    pub(crate) fn is_raft_log_early_truncated(&self) -> bool {
+        self.early_truncated_idx > 0 && self.early_truncated_idx > self.get_store().applied_index()
     }
 
     pub(crate) fn preprocess_pending_splits(

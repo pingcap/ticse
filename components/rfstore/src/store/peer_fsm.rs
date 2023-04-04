@@ -345,6 +345,10 @@ impl<'a> PeerMsgHandler<'a> {
             // need to check if snapshot is applied.
             return;
         }
+        if peer.is_raft_log_early_truncated() {
+            info!("{} raft log early truncated, skip tick", peer.tag(),);
+            return;
+        }
         if peer.pending_merge_state.is_some() && peer.get_store().initial_flushed() {
             self.ctx
                 .global
