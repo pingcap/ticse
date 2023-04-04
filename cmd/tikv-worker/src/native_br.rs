@@ -1,10 +1,8 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{HashMap, HashSet},
-    fs,
-    path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    collections::HashMap,
+    sync::{Arc, RwLock},
     thread,
 };
 
@@ -31,7 +29,6 @@ type Result<T> = std::result::Result<T, Error>;
 
 const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
 
-pub(crate) const WHITELIST_PATH: &str = "/api/v1/native_br/whitelist";
 pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
 pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
 
@@ -48,11 +45,6 @@ const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 ///   * GET    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * DELETE /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * GET    /api/v1/restore_keyspace/?cluster_id=%d
-/// 3. whitelist:
-///   * PUT    /api/v1/native_br/whitelist?cluster_id=%d&keyspace=%s
-///     /api/v1/native_br/whitelist?cluster_id=%d&enable={true|false}
-///   * DELETE /api/v1/native_br/whitelist?cluster_id=%d&keyspace=%s
-///   * GET    /api/v1/native_br/whitelist?cluster_id=%d
 
 pub(crate) async fn handle_backup(
     manager: Arc<NativeBrManger>,
@@ -284,7 +276,7 @@ fn handle_get_all_restore_task(manager: &Arc<NativeBrManger>) -> hyper::Result<R
 fn handle_restore_status(
     manager: &Arc<NativeBrManger>,
     restore_id: u64,
-    keyspace: &str,
+    keyspace: &String,
 ) -> hyper::Result<Response<Body>> {
     match manager.restore_status(restore_id, keyspace) {
         Ok(Some(task)) => {
@@ -312,76 +304,6 @@ fn handle_error(err: Error) -> hyper::Result<Response<Body>> {
             StatusCode::INTERNAL_SERVER_ERROR,
             err.to_string(),
         )),
-    }
-}
-
-pub(crate) async fn handle_native_br_whitelist(
-    manager: Arc<NativeBrManger>,
-    req: hyper::Request<hyper::Body>,
-) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let query = req.uri().query().unwrap_or("");
-    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-
-    match get_u64_param(&query_pairs, "cluster_id") {
-        Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
-        _ => {
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "Cluster ID mismatch",
-            ));
-        }
-    }
-    let keyspace = query_pairs
-        .get("keyspace")
-        .map_or(String::new(), |k| k.to_string());
-    let enable_wl = query_pairs.get("enable").map(|k| *k == "true");
-    match *req.method() {
-        Method::PUT => {
-            if let Some(enable) = enable_wl {
-                match manager.enable_whitelist(enable) {
-                    Ok(()) => Ok(make_response(
-                        StatusCode::OK,
-                        format!("Whitelist is change to {} ", enable),
-                    )),
-                    Err(e) => Ok(make_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Add white list err {:?}", e),
-                    )),
-                }
-            } else {
-                match manager.add_whitelist(keyspace.clone()) {
-                    Ok(()) => Ok(make_response(
-                        StatusCode::OK,
-                        format!("{} is added to whitelist", keyspace),
-                    )),
-                    Err(e) => Ok(make_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Add white list err {:?}", e),
-                    )),
-                }
-            }
-        }
-        Method::DELETE => match manager.remove_whitelist(&keyspace) {
-            Ok(removed) => Ok(make_response(
-                StatusCode::OK,
-                format!(
-                    "keyspace {} is removed from whitelist, exits: {}",
-                    keyspace, removed
-                ),
-            )),
-            Err(e) => Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Remove {} from white list err {:?}", keyspace, e),
-            )),
-        },
-        Method::GET => match manager.get_whitelist() {
-            Ok(list) => Ok(make_json_response(StatusCode::OK, &list)),
-            Err(e) => Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Get white list err {:?}", e),
-            )),
-        },
-        _ => Ok(make_response(StatusCode::BAD_REQUEST, "Invalid method")),
     }
 }
 
@@ -585,71 +507,30 @@ impl BrContext {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct WhiteList {
-    pub list: HashSet<String>,
-    pub enabled: bool,
-    pub work_path: PathBuf,
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct WhiteList {
+    enable: bool,
+    list: Vec<String>,
 }
 
 impl WhiteList {
-    pub(crate) fn new(work_dir: String) -> Self {
-        let whitelist_path = PathBuf::from(work_dir).join("whitelist.cfg");
-        if whitelist_path.exists() {
-            Self::load(whitelist_path)
-        } else {
-            Self {
-                list: HashSet::new(),
-                enabled: true, // Change to false after official release.
-                work_path: whitelist_path,
-            }
-        }
-    }
-
-    fn load(path: PathBuf) -> Self {
-        let content = fs::read(path.as_path()).unwrap();
-        let mut whitelist: WhiteList = serde_json::from_slice(&content).unwrap();
-        // Replace old one, it may not be the latest.
-        whitelist.work_path = path;
-        whitelist
-    }
-
-    fn persist(&mut self) -> Result<()> {
-        let json = serde_json::to_string(&self).unwrap();
-        fs::write(self.work_path.as_path(), json)?;
-        Ok(())
-    }
-
-    pub(crate) fn add(&mut self, keyspace: String) -> Result<()> {
-        if !self.enabled {
-            return Err(Error::CheckError("Whitelist is not enabled".to_string()));
-        }
-        self.list.insert(keyspace);
-        self.persist()
-    }
-
-    pub(crate) fn remove(&mut self, keyspace: &String) -> Result<bool> {
-        if !self.enabled {
-            return Err(Error::CheckError("Whitelist is not enabled".to_string()));
-        }
-        let removed = self.list.remove(keyspace);
-        self.persist()?;
-        Ok(removed)
-    }
-
     pub(crate) fn is_allowed(&self, keyspace: &String) -> bool {
-        !self.enabled || self.list.contains(keyspace)
+        !self.enable || self.list.contains(keyspace)
     }
+}
 
-    pub(crate) fn enable(&mut self, enable: bool) -> Result<()> {
-        self.enabled = enable;
-        self.persist()
-    }
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct NativeBrConfig {
+    whitelist: WhiteList,
 }
 
 pub(crate) struct NativeBrManger {
     pub context: Arc<BrContext>,
-    pub whitelist: Arc<Mutex<WhiteList>>,
+    pub config: NativeBrConfig,
 }
 
 impl NativeBrManger {
@@ -660,6 +541,7 @@ impl NativeBrManger {
         pd_client: Arc<dyn PdClient>,
         s3fs: Arc<S3Fs>,
         working_path: String,
+        config: NativeBrConfig,
     ) -> Self {
         Self {
             context: Arc::new(BrContext {
@@ -672,7 +554,7 @@ impl NativeBrManger {
                 restore_tasks: Default::default(),
                 keyspace_tasks: Default::default(),
             }),
-            whitelist: Arc::new(Mutex::new(WhiteList::new(working_path))),
+            config,
         }
     }
 
@@ -707,14 +589,11 @@ impl NativeBrManger {
         keyspace_name: String,
         backup_name: String,
     ) -> Result<bool> {
-        {
-            let wl = self.whitelist.lock().unwrap();
-            if !wl.is_allowed(&keyspace_name) {
-                return Err(Error::CheckError(format!(
-                    "Keyspace {} is not in whitelist",
-                    keyspace_name
-                )));
-            }
+        if !self.config.whitelist.is_allowed(&keyspace_name) {
+            return Err(Error::CheckError(format!(
+                "Keyspace {} is not in whitelist",
+                keyspace_name
+            )));
         }
         if self.context.change_restore_state(
             restore_id,
@@ -735,7 +614,17 @@ impl NativeBrManger {
     ///   Ok(Some): succeed.
     ///   Ok(None): not found.
     ///   Err(err): error occurred.
-    fn restore_status(&self, restore_id: u64, keyspace_name: &str) -> Result<Option<RestoreTask>> {
+    fn restore_status(
+        &self,
+        restore_id: u64,
+        keyspace_name: &String,
+    ) -> Result<Option<RestoreTask>> {
+        if !self.config.whitelist.is_allowed(keyspace_name) {
+            return Err(Error::CheckError(format!(
+                "Keyspace {} is not in whitelist",
+                keyspace_name
+            )));
+        }
         let tasks = self.context.restore_tasks.rl();
         if let Some(task) = tasks.get(&restore_id) {
             check_task(task, keyspace_name)?;
@@ -755,7 +644,13 @@ impl NativeBrManger {
     ///   Ok(Some(false)): ignored due state is not final.
     ///   Ok(None): restore task not found.
     ///   Err(err): error occurred.
-    fn delete_restore(&self, restore_id: u64, keyspace_name: &str) -> Result<Option<bool>> {
+    fn delete_restore(&self, restore_id: u64, keyspace_name: &String) -> Result<Option<bool>> {
+        if !self.config.whitelist.is_allowed(keyspace_name) {
+            return Err(Error::CheckError(format!(
+                "Keyspace {} is not in whitelist",
+                keyspace_name
+            )));
+        }
         let mut tasks = self.context.restore_tasks.wl();
         if let Some(task) = tasks.get(&restore_id) {
             check_task(task, keyspace_name)?;
@@ -768,32 +663,6 @@ impl NativeBrManger {
         } else {
             Ok(None)
         }
-    }
-
-    fn add_whitelist(&self, keyspace: String) -> Result<()> {
-        if keyspace.is_empty() {
-            return Err(Error::CheckError("Keyspace is empty".to_string()));
-        }
-        let mut wl = self.whitelist.lock().unwrap();
-        wl.add(keyspace)
-    }
-
-    fn remove_whitelist(&self, keyspace: &String) -> Result<bool> {
-        if keyspace.is_empty() {
-            return Err(Error::CheckError("Keyspace is empty".to_string()));
-        }
-        let mut wl = self.whitelist.lock().unwrap();
-        wl.remove(keyspace)
-    }
-
-    fn get_whitelist(&self) -> Result<WhiteList> {
-        let wl = self.whitelist.lock().unwrap();
-        Ok(wl.clone())
-    }
-
-    fn enable_whitelist(&self, enable: bool) -> Result<()> {
-        let mut wl = self.whitelist.lock().unwrap();
-        wl.enable(enable)
     }
 }
 
