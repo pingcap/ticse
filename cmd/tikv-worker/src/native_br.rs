@@ -27,13 +27,13 @@ use crate::{
 
 type Result<T> = std::result::Result<T, Error>;
 
+const MAX_RESTORE_CONCURRENCY: usize = 20;
 const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
+const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 
 pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
 pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
 pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
-
-const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 
 /// Backup and restore keyspace API:
 ///
@@ -621,7 +621,6 @@ impl NativeBrManger {
         }
     }
 
-    // TODO: local cache
     async fn list_backups(
         &self,
         start_backup_time: &DateTime<Utc>,
@@ -652,6 +651,10 @@ impl NativeBrManger {
         keyspace_name: String,
         backup_name: String,
     ) -> Result<bool> {
+        if self.get_all_restore_task().len() >= MAX_RESTORE_CONCURRENCY {
+            return Err(Error::Canceled)
+        }
+
         if self.context.change_restore_state(
             restore_id,
             &keyspace_name,
@@ -659,7 +662,6 @@ impl NativeBrManger {
             None,
         )? {
             let context = self.context.clone();
-            // TODO: limit concurrency
             thread::spawn(move || context.restore_keyspace(restore_id, keyspace_name, backup_name));
             Ok(true)
         } else {
