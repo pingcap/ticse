@@ -31,6 +31,7 @@ const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04
 
 pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
 pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
+pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
 
 const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 
@@ -45,6 +46,9 @@ const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 ///   * GET    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * DELETE /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * GET    /api/v1/restore_keyspace/?cluster_id=%d
+/// 3. whitelist
+///   * GET    /api/v1/native_br/whitelist/?cluster_id=%d
+///   * GET    /api/v1/native_br/whitelist/<keyspace>?cluster_id=%d
 
 pub(crate) async fn handle_backup(
     manager: Arc<NativeBrManger>,
@@ -313,6 +317,52 @@ fn handle_error(err: Error) -> hyper::Result<Response<Body>> {
     }
 }
 
+pub(crate) async fn handle_native_br_whitelist(
+    manager: Arc<NativeBrManger>,
+    req: hyper::Request<hyper::Body>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let query = req.uri().query().unwrap_or("");
+    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+
+    match get_u64_param(&query_pairs, "cluster_id") {
+        Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
+        _ => {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Cluster ID mismatch",
+            ));
+        }
+    }
+
+    let keyspace = req
+        .uri()
+        .path()
+        .strip_prefix(WHITELIST_API_PATH)
+        .unwrap()
+        .to_string();
+    match *req.method() {
+        Method::GET => {
+            if keyspace.is_empty() {
+                // Get all whitelist, for debug use only.
+                Ok(make_json_response(
+                    StatusCode::OK,
+                    &manager.config.whitelist,
+                ))
+            } else {
+                let resp = WhitelistResponse {
+                    is_allowed: manager.is_keyspace_allowed(&keyspace),
+                    keyspace,
+                };
+                Ok(make_json_response(StatusCode::OK, &resp))
+            }
+        }
+        _ => Ok(make_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid whitelist method",
+        )),
+    }
+}
+
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 struct BackupItem {
@@ -391,6 +441,13 @@ impl RestoreState {
     fn is_retry(&self, new_state: &Self) -> bool {
         *self == Self::Error && *new_state == Self::Init
     }
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+struct WhitelistResponse {
+    keyspace: String,
+    is_allowed: bool,
 }
 
 #[derive(Clone)]
