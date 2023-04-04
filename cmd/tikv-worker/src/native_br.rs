@@ -138,6 +138,12 @@ pub(crate) async fn handle_restore_keyspace(
         ));
     }
     let keyspace = keyspace.unwrap().to_string();
+    if !manager.is_keyspace_allowed(&keyspace) {
+        return Ok(make_response(
+            StatusCode::FORBIDDEN,
+            format!("Keyspace {} is not in whitelist", keyspace),
+        ));
+    }
 
     match *req.method() {
         Method::GET => {
@@ -589,12 +595,6 @@ impl NativeBrManger {
         keyspace_name: String,
         backup_name: String,
     ) -> Result<bool> {
-        if !self.config.whitelist.is_allowed(&keyspace_name) {
-            return Err(Error::CheckError(format!(
-                "Keyspace {} is not in whitelist",
-                keyspace_name
-            )));
-        }
         if self.context.change_restore_state(
             restore_id,
             &keyspace_name,
@@ -614,17 +614,7 @@ impl NativeBrManger {
     ///   Ok(Some): succeed.
     ///   Ok(None): not found.
     ///   Err(err): error occurred.
-    fn restore_status(
-        &self,
-        restore_id: u64,
-        keyspace_name: &String,
-    ) -> Result<Option<RestoreTask>> {
-        if !self.config.whitelist.is_allowed(keyspace_name) {
-            return Err(Error::CheckError(format!(
-                "Keyspace {} is not in whitelist",
-                keyspace_name
-            )));
-        }
+    fn restore_status(&self, restore_id: u64, keyspace_name: &str) -> Result<Option<RestoreTask>> {
         let tasks = self.context.restore_tasks.rl();
         if let Some(task) = tasks.get(&restore_id) {
             check_task(task, keyspace_name)?;
@@ -644,13 +634,7 @@ impl NativeBrManger {
     ///   Ok(Some(false)): ignored due state is not final.
     ///   Ok(None): restore task not found.
     ///   Err(err): error occurred.
-    fn delete_restore(&self, restore_id: u64, keyspace_name: &String) -> Result<Option<bool>> {
-        if !self.config.whitelist.is_allowed(keyspace_name) {
-            return Err(Error::CheckError(format!(
-                "Keyspace {} is not in whitelist",
-                keyspace_name
-            )));
-        }
+    fn delete_restore(&self, restore_id: u64, keyspace_name: &str) -> Result<Option<bool>> {
         let mut tasks = self.context.restore_tasks.wl();
         if let Some(task) = tasks.get(&restore_id) {
             check_task(task, keyspace_name)?;
@@ -663,6 +647,10 @@ impl NativeBrManger {
         } else {
             Ok(None)
         }
+    }
+
+    fn is_keyspace_allowed(&self, keyspace: &String) -> bool {
+        self.config.whitelist.is_allowed(keyspace)
     }
 }
 
