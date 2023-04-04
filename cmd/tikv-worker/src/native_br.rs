@@ -282,7 +282,7 @@ fn handle_get_all_restore_task(manager: &Arc<NativeBrManger>) -> hyper::Result<R
 fn handle_restore_status(
     manager: &Arc<NativeBrManger>,
     restore_id: u64,
-    keyspace: &String,
+    keyspace: &str,
 ) -> hyper::Result<Response<Body>> {
     match manager.restore_status(restore_id, keyspace) {
         Ok(Some(task)) => {
