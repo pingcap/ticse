@@ -9,6 +9,7 @@ use std::{
 };
 
 use bitflags::bitflags;
+use bytes::Buf;
 use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
@@ -25,7 +26,7 @@ use kvproto::{
     raft_serverpb::{ExtraMessage, ExtraMessageType, MergeState, PeerState, RaftMessage},
     *,
 };
-use pd_client::{simple_merge_bucket_write_stats, BucketStat};
+use pd_client::{new_bucket_write_stats, simple_merge_bucket_write_stats, BucketMeta, BucketStat};
 use protobuf::Message;
 use raft::{
     self, Changer, LightReady, ProgressState, ProgressTracker, RawNode, Ready, SnapshotStatus,
@@ -57,6 +58,7 @@ use tikv_util::{
     Either,
 };
 use time::Timespec;
+use txn_types::Key;
 use uuid::Uuid;
 
 use super::*;
@@ -464,7 +466,8 @@ pub(crate) struct Peer {
     /// buckets will be refreshed.
     pub(crate) last_bucket_split_region_size: u64,
 
-    pub buckets: Option<BucketStat>,
+    pub(crate) buckets: Option<BucketStat>,
+    pub(crate) bucket_version: u64,
 
     pub(crate) pending_merge_state: Option<MergeState>,
     /// The rollback merge proposal can be proposed only when the number
@@ -567,6 +570,7 @@ impl Peer {
             lead_transferee: raft::INVALID_ID,
             last_bucket_split_region_size: 0,
             buckets: None,
+            bucket_version: 0,
             pending_merge_state: None,
             want_rollback_merge_peers: Default::default(),
             check_stale_conf_ver: 0,
@@ -682,7 +686,7 @@ impl Peer {
             notify_req_region_removed(self.region_id, cb);
         }
 
-        PdRunner::set_storage_size_metric(self.region(), None);
+        PdRunner::set_storage_size_metric(self.region(), None, false);
 
         info!(
             "peer destroy itself";
@@ -1293,7 +1297,7 @@ impl Peer {
                 }
                 StateRole::Follower => {
                     self.leader_lease.expire();
-                    PdRunner::set_storage_size_metric(self.region(), None)
+                    PdRunner::set_storage_size_metric(self.region(), None, false)
                 }
                 _ => {}
             }
@@ -1346,7 +1350,53 @@ impl Peer {
         None
     }
 
+    fn update_buckets(&mut self, ctx: &RaftContext) {
+        if !ctx.cfg.enable_region_bucket {
+            return;
+        }
+        if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id) {
+            let estimated_size = shard.get_estimated_size();
+            let bucket_size = ctx.cfg.region_bucket_size.0;
+            let size_diff = estimated_size.abs_diff(self.last_bucket_split_region_size);
+            if size_diff < bucket_size && self.buckets.is_some() {
+                return;
+            }
+            let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
+            let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
+            if let Some(keys) = shard.get_evenly_split_keys(expected_bucket_count as usize) {
+                bucket_keys.extend(
+                    keys.into_iter()
+                        .map(|k| Key::from_raw(k.chunk()).into_encoded()),
+                );
+            }
+            bucket_keys.push(self.region().get_end_key().to_vec());
+            let mut bucket_meta = BucketMeta::new(self.region(), bucket_keys, bucket_size);
+            bucket_meta.version = self.bucket_version;
+            bucket_meta.incr_version(self.term());
+            let stats = new_bucket_write_stats(&bucket_meta);
+            let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
+            self.bucket_version = bucket_stat.meta.version;
+            self.buckets = Some(bucket_stat);
+            self.last_bucket_split_region_size = estimated_size;
+            if let Some(mut reader) = ctx.global.readers.get_mut(&self.region_id) {
+                reader.update(ReadProgress::RegionBuckets(
+                    self.buckets.as_ref().unwrap().meta.clone(),
+                ));
+            }
+        }
+    }
+
     pub fn heartbeat_pd(&mut self, ctx: &RaftContext) {
+        self.update_buckets(ctx);
+        let bucket_stat = self.buckets.as_mut().map(|buckets| {
+            let stats =
+                std::mem::replace(&mut buckets.stats, new_bucket_write_stats(&buckets.meta));
+            BucketStat {
+                meta: buckets.meta.clone(),
+                stats,
+                create_time: buckets.create_time,
+            }
+        });
         let task = PdTask::Heartbeat(HeartbeatTask {
             term: self.term(),
             region: self.region().clone(),
@@ -1359,6 +1409,7 @@ impl Peer {
             approximate_keys: self.peer_stat.approximate_keys,
             approximate_kv_size: self.peer_stat.approximate_kv_size,
             replication_status: None,
+            bucket_stat,
         });
         if let Err(e) = ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -1710,8 +1761,7 @@ impl Peer {
         let region_id = self.region_id;
         let tag = self.tag();
         let opt_parent_id = self.mut_store().parent_id();
-        let peer_storage = self.mut_store();
-        let shard_meta = peer_storage.shard_meta.as_ref().unwrap();
+        let shard_meta = self.mut_store().shard_meta.as_ref().unwrap();
         let mut rejected = false;
         if shard_meta.ver != cs.get_shard_ver() {
             rejected = true;
@@ -1734,15 +1784,9 @@ impl Peer {
             return;
         }
         if cs.has_restore_shard() {
-            Self::preprocess_restore_shard(entry, &mut cs);
-            // Truncate raft log to trigger TiFlash acquiring latest snapshot.
-            peer_storage.truncate_raft_log(&mut ctx.raft_wb, entry.index, entry.term);
-            info!(
-                "{} truncate raft log for restore_shard, term {} index {}",
-                tag, entry.term, entry.index
-            );
+            self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
-        let shard_meta = peer_storage.mut_engine_meta();
+        let shard_meta = self.mut_store().mut_engine_meta();
         shard_meta.apply_change_set(&cs);
         info!(
             "shard meta apply change set {:?}", &cs;
@@ -1756,32 +1800,59 @@ impl Peer {
         );
         if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
             if let Some(parent_id) = opt_parent_id {
-                if ctx
-                    .global
-                    .engines
-                    .raft
-                    .remove_dependent(parent_id, self.region_id)
-                    == 0
-                    && parent_id != self.region_id
-                {
-                    ctx.global
-                        .router
-                        .send_store(StoreMsg::DependentsEmpty(parent_id));
-                }
+                ctx.remove_dependent(parent_id, self.region_id);
             }
         }
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet(cs));
     }
 
-    fn preprocess_restore_shard(entry: &Entry, cs: &mut kvenginepb::ChangeSet) {
-        assert!(cs.has_restore_shard());
+    fn preprocess_restore_shard(
+        &mut self,
+        ctx: &mut RaftContext,
+        entry: &Entry,
+        cs: &mut kvenginepb::ChangeSet,
+    ) {
+        debug_assert!(cs.has_restore_shard());
 
-        // NOTE: `cse-ctl` do NOT set TERM_KEY in changeset. Set it here.
+        let tag = self.tag();
+        let peer_id = self.peer_id();
+        let peer_storage = self.mut_store();
+
+        // Increase region version to discard stale change sets.
+        // Otherwise, change sets generated before but apply after restore shard will
+        // result in undefined behavior.
+        let mut new_region = peer_storage.get_preprocessed_region().clone();
+        let region_version = new_region.get_region_epoch().get_version();
+        debug_assert_eq!(cs.shard_ver, region_version);
+        new_region
+            .mut_region_epoch()
+            .set_version(region_version + 1);
+        info!(
+            "{} preprocess_restore_shard: new_region: {:?}",
+            tag, new_region
+        );
+        write_peer_state(
+            &mut ctx.raft_wb,
+            peer_id,
+            &new_region,
+            PeerState::Normal,
+            None,
+        );
+        peer_storage.preprocessed_region = Some(new_region);
+
+        // Set raft term & index.
         let snap = cs.mut_restore_shard();
         snap.set_data_sequence(entry.index);
         let props = snap.mut_properties();
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(entry.term.to_le_bytes().to_vec());
+
+        // Truncate raft log to trigger TiFlash acquiring latest snapshot.
+        peer_storage.truncate_raft_log(&mut ctx.raft_wb, entry.index, entry.term);
+        info!(
+            "{} truncate raft log for restore_shard, term {} index {}",
+            tag, entry.term, entry.index
+        );
     }
 
     pub(crate) fn preprocess_pending_splits(
