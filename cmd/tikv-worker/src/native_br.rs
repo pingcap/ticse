@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
     thread,
 };
@@ -512,7 +512,7 @@ impl BrContext {
 #[serde(rename_all = "kebab-case")]
 pub struct WhiteList {
     enable: bool,
-    list: Vec<String>,
+    list: HashSet<String>,
 }
 
 impl WhiteList {
