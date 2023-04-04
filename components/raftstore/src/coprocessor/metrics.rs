@@ -24,4 +24,11 @@ lazy_static! {
         "Number of regions collected in region_collector",
         &["type"]
     ).unwrap();
+
+    pub static ref KS_REGION_COUNT_GAUGE_VEC: IntGaugeVec =
+    register_int_gauge_vec!(
+        "tikv_ks_raftstore_region_count",
+        "Number of regions collected in region_collector",
+        &["type","keyspace_id"]
+    ).unwrap();
 }

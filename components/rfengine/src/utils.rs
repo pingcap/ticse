@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use api_version::{
-    api_v2::{self, KEYSPACE_ID_LEN},
+    api_v2::{self, DEFAULT_KEY_SPACE_ID_METRICS_LABEL, KEYSPACE_ID_LEN},
     ApiV2, KeyMode, KvFormat,
 };
 use bytes::{BufMut, Bytes, BytesMut};
@@ -53,6 +53,14 @@ pub(crate) fn get_region_keyspace_id(region: &metapb::Region) -> [u8; KEYSPACE_I
         ApiV2::get_keyspace_id(region.start_key.as_slice())
     } else {
         api_v2::UNKOWN_KEYSPACE_ID
+    }
+}
+
+pub fn get_region_keyspace_id_label(region: &metapb::Region) -> String {
+    let keyspace_id = get_region_keyspace_id_str(region);
+    match keyspace_id {
+        Some(ks_id) => ks_id,
+        None => DEFAULT_KEY_SPACE_ID_METRICS_LABEL.to_string(),
     }
 }
 

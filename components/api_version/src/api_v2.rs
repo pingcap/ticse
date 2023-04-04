@@ -33,6 +33,8 @@ pub const TIDB_RANGES_COMPLEMENT: &[(&[u8], &[u8])] = &[
     (&[TIDB_TABLE_KEY_PREFIX + 1], &[]),
 ];
 
+pub const DEFAULT_KEY_SPACE_ID_METRICS_LABEL: &str = "UNKOWN_KEYSPACE_ID";
+
 bitflags::bitflags! {
     struct ValueMeta: u8 {
         const EXPIRE_TS = 0b0000_0001;
