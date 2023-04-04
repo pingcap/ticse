@@ -228,7 +228,7 @@ fn main() {
         config.security.clone(),
         pd.clone(),
         dfs.clone(),
-        config.data_dir,
+        Some(config.data_dir),
         config.native_br.clone(),
     ));
     let server_builder = hyper::Server::builder(incoming);

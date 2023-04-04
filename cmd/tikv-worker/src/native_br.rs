@@ -389,8 +389,8 @@ impl RestoreState {
 
 #[derive(Clone)]
 pub(crate) struct RestoreTask {
-    keyspace_name: String,
     state: RestoreState,
+    keyspace_name: String,
     error: String,
     start: DateTime<Utc>,
     end: Option<DateTime<Utc>>,
@@ -404,7 +404,7 @@ pub(crate) struct BrContext {
     pub pd: pd_client::Config,
     pub security: SecurityConfig,
     pub pd_client: Arc<dyn PdClient>,
-    pub working_path: String,
+    pub working_path: Option<String>,
     pub s3fs: Arc<S3Fs>,
     pub runtime: Arc<Runtime>,
     pub restore_tasks: RwLock<TasksMap>,
@@ -482,7 +482,7 @@ impl BrContext {
             config,
             &keyspace_name,
             &backup_name,
-            Some(&self.working_path),
+            self.working_path.as_deref(),
             self.s3fs.clone(),
             self.pd_client.clone(),
             &self.runtime,
@@ -540,7 +540,7 @@ impl NativeBrManger {
         security: SecurityConfig,
         pd_client: Arc<dyn PdClient>,
         s3fs: Arc<S3Fs>,
-        working_path: String,
+        working_path: Option<String>,
         config: NativeBrConfig,
     ) -> Self {
         Self {
@@ -549,7 +549,7 @@ impl NativeBrManger {
                 security,
                 pd_client,
                 s3fs,
-                working_path: working_path.clone(),
+                working_path,
                 runtime,
                 restore_tasks: Default::default(),
                 keyspace_tasks: Default::default(),
