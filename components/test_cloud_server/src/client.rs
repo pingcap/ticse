@@ -14,14 +14,14 @@ use std::{
     time::Duration,
 };
 
-use kvproto::{coprocessor as coppb, kvrpcpb::IsolationLevel};
-
 use futures::executor::block_on;
 use grpcio::Channel;
 use kvproto::{
+    coprocessor as coppb,
     errorpb::Error,
     kvrpcpb::{
-        CommitRequest, Context, GetRequest, Mutation, Op, PrewriteRequest, SplitRegionRequest,
+        CommitRequest, Context, GetRequest, IsolationLevel, Mutation, Op, PrewriteRequest,
+        SplitRegionRequest,
     },
     metapb,
     metapb::{Peer, Region, RegionEpoch},
@@ -39,7 +39,6 @@ use tikv_util::{
 };
 
 // use fail::fail_point;
-
 use crate::try_wait;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
@@ -181,26 +180,24 @@ impl ClusterClient {
         }
     }
 
-    /*
-    pub fn put_kv_no_commit<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G)
-    where
-        F: Fn(usize) -> Vec<u8>,
-        G: Fn(usize) -> Vec<u8>,
-    {
-        let start_key = gen_key(rng.start);
-        let start_ts = self.get_ts();
-
-        let mut mutations = vec![];
-        for i in rng {
-            let mut m = Mutation::default();
-            m.set_op(Op::Put);
-            m.set_key(gen_key(i));
-            m.set_value(gen_val(i));
-            mutations.push(m)
-        }
-        self.kv_prewrite(mutations.clone(), start_key, start_ts);
-    }
-    */
+    // pub fn put_kv_no_commit<F, G>(&mut self, rng: Range<usize>, gen_key: F,
+    // gen_val: G) where
+    // F: Fn(usize) -> Vec<u8>,
+    // G: Fn(usize) -> Vec<u8>,
+    // {
+    // let start_key = gen_key(rng.start);
+    // let start_ts = self.get_ts();
+    //
+    // let mut mutations = vec![];
+    // for i in rng {
+    // let mut m = Mutation::default();
+    // m.set_op(Op::Put);
+    // m.set_key(gen_key(i));
+    // m.set_value(gen_val(i));
+    // mutations.push(m)
+    // }
+    // self.kv_prewrite(mutations.clone(), start_key, start_ts);
+    // }
 
     pub fn put_kv<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G)
     where
@@ -802,7 +799,10 @@ impl ClusterClient {
             return Ok((resp.take_mem_table_data(), resp.take_snapshot(), ctx));
         }
 
-        panic!( "region {} failed to get memtable snapshot: {:?}", region_id, store_id_errors);
+        panic!(
+            "region {} failed to get memtable snapshot: {:?}",
+            region_id, store_id_errors
+        );
     }
 
     pub fn get_key_version_opt(

@@ -484,7 +484,7 @@ pub trait Snapshot: Sync + Send + Clone {
     }
 
     // FIXME: Implement
-    fn get_changeset() -> Option<kvengine::ChangeSet>  {
+    fn get_changeset() -> Option<kvengine::ChangeSet> {
         None
     }
 }

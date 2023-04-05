@@ -1,13 +1,14 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::thread;
-use kvproto::{coprocessor as coppb};
-use test_cloud_server::{ServerCluster, client::ClusterClient};
-use tikv_util::{ mpsc::{self, Sender, Receiver}};
+
+use kvproto::coprocessor as coppb;
+use serde::{Deserialize, Serialize};
+use test_cloud_server::{client::ClusterClient, ServerCluster};
+use tikv_util::mpsc::{self, Receiver, Sender};
+
 use super::*;
 use crate::alloc_node_id;
-
-use serde::{Serialize, Deserialize};
 
 // FIXME: The break points don't work and so the test fails.
 
@@ -31,16 +32,16 @@ impl Breakpoint {
                 let _ = tx_0.send(());
                 let _ = rx_1.recv();
             }
-
         };
 
         fail::cfg_callback(name, breakpoint).unwrap();
 
-        Self { tx: tx_1, rx: rx_0, }
+        Self { tx: tx_1, rx: rx_0 }
     }
 
     pub fn wait(&self, timeout_in_secs: u64) {
-        // FIXME: This times out and crashes because the failpoints don't work for some reason.
+        // FIXME: This times out and crashes because the failpoints don't work for some
+        // reason.
         self.rx
             .recv_timeout(Duration::from_secs(timeout_in_secs))
             .unwrap();
@@ -51,7 +52,7 @@ impl Breakpoint {
     }
 
     fn list() {
-        for  (failpoint, __) in fail::list() {
+        for (failpoint, __) in fail::list() {
             println!("failpoint: {}", failpoint);
         }
     }
@@ -63,11 +64,10 @@ fn insert_rows(mut client: ClusterClient, start: usize, end: usize) {
 }
 
 // FIXME: This should be defined in a common file
-#[derive(Serialize, Deserialize)]
-#[derive(Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct Row {
-	pub key: Vec<u8>,
-	pub value: Vec<u8>,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
 }
 
 #[test]
@@ -100,8 +100,8 @@ fn test_delegate_request_basic() {
     breakpoint.wait(2);
 
     match client.get_memtable_snapshot(100, ranges.clone()) {
-        Ok((_, _, _)) => panic!("Should not succeed"),
-        Err(e)=> println!("get_memtable_snapshot failed: {}", e),
+        Ok((..)) => panic!("Should not succeed"),
+        Err(e) => println!("get_memtable_snapshot failed: {}", e),
     }
 
     breakpoint.resume();
@@ -110,11 +110,15 @@ fn test_delegate_request_basic() {
         Ok((memtable, snapshot, ctx)) => {
             let rows = serde_json::from_reader::<&[u8], Vec<Row>>(memtable.as_slice()).unwrap();
             for row in &rows {
-                println!("{:?} => {:?}", std::str::from_utf8(&row.key).unwrap(), std::str::from_utf8(&row.value).unwrap());
+                println!(
+                    "{:?} => {:?}",
+                    std::str::from_utf8(&row.key).unwrap(),
+                    std::str::from_utf8(&row.value).unwrap()
+                );
             }
             println!("snapshot: {:?}, ctx: {:?}", snapshot, ctx);
-        },
-        Err(e)=> panic!("get_memtable_snapshot failed: {}", e),
+        }
+        Err(e) => panic!("get_memtable_snapshot failed: {}", e),
     }
 
     cluster.stop();

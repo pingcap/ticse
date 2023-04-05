@@ -27,8 +27,7 @@ use txn_types::Lock;
 use crate::{
     coprocessor::{
         cache::CachedRequestHandler, interceptors::*, metrics::*,
-        statistics::analyze::RemoteContext, tracker::Tracker, *,
-        Error,
+        statistics::analyze::RemoteContext, tracker::Tracker, Error, *,
     },
     read_pool::ReadPoolHandle,
     server::Config,
@@ -38,15 +37,14 @@ use crate::{
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
         txn::CloudStore,
-        Engine, Snapshot, Scanner,
+        Engine, Scanner, Snapshot,
     },
 };
 
-#[derive(Serialize, Deserialize)]
-#[derive(Debug)]
+#[derive(Serialize, Deserialize, Debug)]
 pub struct Row {
-	pub key: Vec<u8>,
-	pub value: Vec<u8>,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
 }
 
 /// Requests that need time of less than `LIGHT_TASK_THRESHOLD` is considered as
@@ -859,7 +857,8 @@ impl<E: Engine> Endpoint<E> {
                     let mut scanner = cloud_store.new_memtable_iterator(
                         req_ctx.is_desc_scan.unwrap_or(false),
                         &req_ctx.lower_bound,
-                        &req_ctx.upper_bound)?;
+                        &req_ctx.upper_bound,
+                    )?;
                     let mut resp = coppb::DelegateResponse::default();
                     let mut rows = vec![];
 
@@ -867,16 +866,21 @@ impl<E: Engine> Endpoint<E> {
                         match scanner.next() {
                             Ok(r) => match r {
                                 Some((k, v)) => {
-                                    rows.push(Row { key: k.into_raw().unwrap(), value: v});
-                                },
+                                    rows.push(Row {
+                                        key: k.into_raw().unwrap(),
+                                        value: v,
+                                    });
+                                }
                                 None => break,
                             },
                             Err(e) => return Err(Error::Other(e.to_string())),
                         }
                     }
-                    let json = serde_json::to_value(&rows)
-                        .map_err(|e| Error::Other(e.to_string()))?;
-                    resp.set_mem_table_data(serde_json::to_vec(&json).map_err(|e| Error::Other(e.to_string()))?);
+                    let json =
+                        serde_json::to_value(&rows).map_err(|e| Error::Other(e.to_string()))?;
+                    resp.set_mem_table_data(
+                        serde_json::to_vec(&json).map_err(|e| Error::Other(e.to_string()))?,
+                    );
                     Ok(resp)
                 },
                 priority,
