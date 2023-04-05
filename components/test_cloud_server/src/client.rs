@@ -774,14 +774,17 @@ impl ClusterClient {
             let mut resp = result.unwrap();
 
             if resp.has_locked() {
-                let locked = resp.get_locked();
-                println!("region: {} - locked {:?}", region_id, locked);
+                let lock_info = resp.get_locked();
+                println!("Lockied {:?}", lock_info);
                 sleep(Duration::from_millis(100));
                 continue;
             }
 
-            // FIXME: What about resp.get_other_error()?
-            if resp.has_region_error() {
+            let other_err = resp.get_other_error();
+
+            if !other_err.is_empty() {
+                panic!("unexpected error {:?}", other_err);
+            } else if resp.has_region_error() {
                 let region_err = resp.get_region_error();
 
                 store_id_errors.push((store_id, format!("{:?}", region_err)));
