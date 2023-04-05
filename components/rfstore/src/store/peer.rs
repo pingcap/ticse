@@ -429,16 +429,16 @@ pub(crate) struct Peer {
 
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
-    /// learner_skip_idx: the index which is skipped replicating to learner.
+    /// learner_skip_idx: the raft log which is skipped replicating to learner.
     /// It is set when proposing "restore_shard".
     pub learner_skip_idx: u64,
-    /// The index & term which is early truncated just after applied.
-    /// They are set after "restore_shard" is committed.
-    /// Note that `early_truncated_idx` is not necessarily equal to
+    /// pending_truncate_idx & term: the raft log pending to be truncated after
+    /// applied. They are set after "restore_shard" is committed.
+    /// Note that `pending_truncate_idx` is not necessarily equal to
     /// `learner_skip_idx`. E.g. when there is another "restore_shard"
     /// request in a short time.
-    pub early_truncated_idx: u64,
-    pub early_truncated_term: u64,
+    pub pending_truncate_idx: u64,
+    pub pending_truncate_term: u64,
 
     pub(crate) pending_remove: bool,
 
@@ -568,8 +568,8 @@ impl Peer {
             last_no_kv_idx: truncated,
             preprocessed_index: 0,
             learner_skip_idx: 0,
-            early_truncated_idx: 0,
-            early_truncated_term: 0,
+            pending_truncate_idx: 0,
+            pending_truncate_term: 0,
             leader_lease: Lease::new(
                 cfg.raft_store_max_leader_lease(),
                 cfg.renew_leader_lease_advance_duration(),
@@ -1858,33 +1858,37 @@ impl Peer {
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(entry.term.to_le_bytes().to_vec());
 
-        // Set early truncated raft log to trigger TiFlash acquiring latest snapshot.
-        let old_idx = self.early_truncated_idx;
-        self.early_truncated_idx = entry.index;
-        self.early_truncated_term = entry.term;
+        // Set pending truncate raft log to trigger TiFlash acquiring latest snapshot.
+        let old_idx = std::mem::replace(&mut self.pending_truncate_idx, entry.index);
+        self.pending_truncate_term = entry.term;
         info!(
-            "{} set early truncated raft log for restore_shard, term {} index {} old_idx {}",
+            "{} set pending truncate raft log for restore_shard, term {} index {} old_idx {}",
             tag, entry.term, entry.index, old_idx
         );
     }
 
-    fn early_truncate_raft_log(&mut self, ctx: &mut RaftContext, applied_index: u64) {
-        let (early_truncated_idx, early_truncated_term) =
-            (self.early_truncated_idx, self.early_truncated_term);
-        if early_truncated_idx > 0
-            && self.get_store().truncated_index() < early_truncated_idx
-            && early_truncated_idx <= applied_index
+    fn truncate_pending_raft_log(&mut self, ctx: &mut RaftContext, applied_index: u64) {
+        if self.pending_truncate_idx == 0 {
+            return;
+        }
+
+        let (pending_truncate_idx, pending_truncate_term) =
+            (self.pending_truncate_idx, self.pending_truncate_term);
+        if self.get_store().truncated_index() < pending_truncate_idx
+            && pending_truncate_idx <= applied_index
         {
             self.mut_store().truncate_raft_log(
                 &mut ctx.raft_wb,
-                early_truncated_idx,
-                early_truncated_term,
+                pending_truncate_idx,
+                pending_truncate_term,
             );
+            self.pending_truncate_idx = 0;
+            self.pending_truncate_term = 0;
             info!(
-                "{} early truncate raft log, term {} index {}",
+                "{} truncate pending raft log, term {} index {}",
                 self.tag(),
-                early_truncated_term,
-                early_truncated_idx
+                pending_truncate_term,
+                pending_truncate_idx
             );
         }
     }
@@ -2162,7 +2166,7 @@ impl Peer {
         let applied_index_term = apply_state.applied_index_term;
         self.raft_group.advance_apply_to(applied_index);
 
-        self.early_truncate_raft_log(ctx, applied_index);
+        self.truncate_pending_raft_log(ctx, applied_index);
 
         self.cmd_epoch_checker.advance_apply(
             applied_index,
