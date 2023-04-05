@@ -38,6 +38,8 @@ use tikv_util::{
     warn,
 };
 
+// use fail::fail_point;
+
 use crate::try_wait;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
@@ -179,6 +181,27 @@ impl ClusterClient {
         }
     }
 
+    /*
+    pub fn put_kv_no_commit<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G)
+    where
+        F: Fn(usize) -> Vec<u8>,
+        G: Fn(usize) -> Vec<u8>,
+    {
+        let start_key = gen_key(rng.start);
+        let start_ts = self.get_ts();
+
+        let mut mutations = vec![];
+        for i in rng {
+            let mut m = Mutation::default();
+            m.set_op(Op::Put);
+            m.set_key(gen_key(i));
+            m.set_value(gen_val(i));
+            mutations.push(m)
+        }
+        self.kv_prewrite(mutations.clone(), start_key, start_ts);
+    }
+    */
+
     pub fn put_kv<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G)
     where
         F: Fn(usize) -> Vec<u8>,
@@ -297,6 +320,9 @@ impl ClusterClient {
     }
 
     pub fn kv_commit(&mut self, keys: Vec<Vec<u8>>, start_ts: TimeStamp, commit_ts: TimeStamp) {
+        // fail_point!("kv_commmit");
+        // println!("{:?}", fail::list());
+
         let groups = self.group_keys_by_region(keys);
         for (id_ver, group_keys) in groups {
             self.kv_commit_single_region(id_ver, group_keys, start_ts, commit_ts);
@@ -704,7 +730,7 @@ impl ClusterClient {
         &mut self,
         start_ts: u64,
         ranges: Vec<coppb::KeyRange>,
-    ) -> Result<(Vec<u8>, Vec<u8>, Context), String> {
+    ) -> Result<(Vec<u8>, Vec<u8>, Context)> {
         // FIXME: Make it work with a single range first.
         assert!(ranges.len() == 1);
         let start_time = Instant::now();
@@ -718,7 +744,7 @@ impl ClusterClient {
         for range in ranges {
             let id = self.get_region_id(range.get_start());
             if region_id != 0 && id != region_id {
-                return Err("Key ranges not in the same region".to_owned());
+                return Err(box_err!("Key ranges not in the same region".to_owned()));
             }
             region_id = id;
             req.mut_ranges().push(range);

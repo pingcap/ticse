@@ -195,15 +195,36 @@ impl<S: Snapshot> CloudStore<S> {
         Ok(())
     }
 
-    pub fn check_locks_in_range(&self, lower_bound: Option<Key>, upper_bound: Option<Key>) -> Result<()> {
+    fn check_locks_in_range(&self, stats: &mut Statistics, lower_bound: Option<Bytes>, upper_bound: Option<Bytes>) -> Result<()> {
+        let iter = self
+            .snapshot
+            .new_iterator(LOCK_CF, false, false, Some(self.start_ts), self.fill_cache);
+        Ok(self.check_locks(iter, lower_bound, upper_bound, stats,)?)
+    }
+
+    pub fn new_memtable_iterator(&self, desc: bool, lower_bound: &[u8], upper_bound: &[u8]) -> Result<CloudStoreScanner> {
+        let lower_bound = txn_types::Key::from_raw_maybe_unbounded(lower_bound);
+        let upper_bound = txn_types::Key::from_raw_maybe_unbounded(upper_bound);
         let lower_bound = lower_bound.map(|k| Bytes::from(k.to_raw().unwrap()));
         let upper_bound = upper_bound.map(|k| Bytes::from(k.to_raw().unwrap()));
         self.verify_range(&lower_bound, &upper_bound)?;
-        let lock_iter = self
-            .snapshot
-            .new_iterator(LOCK_CF, false, false, Some(self.start_ts), self.fill_cache);
         let mut stats = Statistics::default();
-        Ok(self.check_locks( lock_iter, lower_bound.clone(), upper_bound.clone(), &mut stats,)?)
+        self.check_locks_in_range(&mut stats, lower_bound.clone(), upper_bound.clone())?;
+        let iter = self.snapshot.new_memtable_iterator(
+            WRITE_CF,
+            desc,
+            false,
+            Some(self.start_ts),
+            self.fill_cache);
+        Ok(CloudStoreScanner {
+            iter,
+            stats,
+            is_started: false,
+            lower_bound,
+            upper_bound,
+            output_delete: false,
+            desc,
+        })
     }
 
     fn scanner_inner(

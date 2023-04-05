@@ -22,7 +22,7 @@ use tikv_kv::SnapshotExt;
 use tikv_util::{quota_limiter::QuotaLimiter, time::Instant};
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
-use txn_types::{Lock};
+use txn_types::Lock;
 
 use crate::{
     coprocessor::{
@@ -35,12 +35,19 @@ use crate::{
     storage::{
         self,
         kv::{self, with_tls_engine, SnapContext},
-        mvcc::{Error as MvccError},
+        mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
         txn::CloudStore,
-        Engine, Snapshot,
+        Engine, Snapshot, Scanner,
     },
 };
+
+#[derive(Serialize, Deserialize)]
+#[derive(Debug)]
+pub struct Row {
+	pub key: Vec<u8>,
+	pub value: Vec<u8>,
+}
 
 /// Requests that need time of less than `LIGHT_TASK_THRESHOLD` is considered as
 /// light ones, which means they don't need a permit from the semaphore before
@@ -451,51 +458,6 @@ impl<E: Engine> Endpoint<E> {
         kv::snapshot(engine, snap_ctx).map_err(Error::from)
     }
 
-    /*
-    fn has_lock_conflict(cloud_reader: &mut CloudReader, req_ctx: &ReqContext) -> Result<()> {
-        let start_ts = req_ctx.txn_start_ts;
-        let mut start_key = txn_types::Key::from_raw_maybe_unbounded(&req_ctx.lower_bound);
-        let end_key = txn_types::Key::from_raw_maybe_unbounded(&req_ctx.upper_bound);
-
-        loop {
-            let (locks, is_remain) = match cloud_reader.scan_locks(
-                    start_key.as_ref(),
-                    end_key.as_ref(),
-                    |lock| { info!("lock: {:?}", lock); lock.ts <= start_ts},
-                    64,  // FIXME: What should this value be?
-                ).map_err(storage::txn::Error::from) {
-                Ok((locks, is_remain)) => (locks, is_remain),
-                Err(e) => panic!("FIXME: {:?}", e),
-            };
-
-            if !locks.is_empty() {
-                let begin_instant = Instant::now();
-                for (key, lock) in &locks {
-                    println!("key: {:?}, lock: {:?}", key, lock);
-                    Lock::check_ts_conflict(
-                        Cow::Borrowed(&lock),
-                        &key,
-                        req_ctx.txn_start_ts.into(),
-                        &req_ctx.bypass_locks,
-                        req_ctx.context.get_isolation_level())
-                        . map_err(|e| {
-                            MEM_LOCK_CHECK_HISTOGRAM_VEC_STATIC
-                                .locked
-                                .observe(begin_instant.saturating_elapsed().as_secs_f64());
-                            MvccError::from(e)
-                        })?;
-                }
-                start_key = Some(locks.last().unwrap().0.clone());
-            }
-
-            if !is_remain {
-                break;
-            }
-        }
-        Ok(())
-    }
-    */
-
     /// The real implementation of handling a unary request.
     ///
     /// It first retrieves a snapshot, then builds the `RequestHandler` over the
@@ -884,7 +846,6 @@ impl<E: Engine> Endpoint<E> {
             .spawn_handle(
                 async move {
                     check_mem_res?;
-                    let resp = coppb::DelegateResponse::default();
                     let snapshot =
                         unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
                             .await?;
@@ -895,10 +856,27 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx.bypass_locks.clone(),
                         !req_ctx.context.get_not_fill_cache(),
                     );
-                    let lower_bound = txn_types::Key::from_raw_maybe_unbounded(&req_ctx.lower_bound);
-                    let upper_bound = txn_types::Key::from_raw_maybe_unbounded(&req_ctx.upper_bound);
-                    cloud_store.check_locks_in_range(lower_bound, upper_bound)?;
-                    // FIXME: return serialized mem-table and kvenginepb::ChangeSet snapshot.
+                    let mut scanner = cloud_store.new_memtable_iterator(
+                        req_ctx.is_desc_scan.unwrap_or(false),
+                        &req_ctx.lower_bound,
+                        &req_ctx.upper_bound)?;
+                    let mut resp = coppb::DelegateResponse::default();
+                    let mut rows = vec![];
+
+                    loop {
+                        match scanner.next() {
+                            Ok(r) => match r {
+                                Some((k, v)) => {
+                                    rows.push(Row { key: k.into_raw().unwrap(), value: v});
+                                },
+                                None => break,
+                            },
+                            Err(e) => return Err(Error::Other(e.to_string())),
+                        }
+                    }
+                    let json = serde_json::to_value(&rows)
+                        .map_err(|e| Error::Other(e.to_string()))?;
+                    resp.set_mem_table_data(serde_json::to_vec(&json).map_err(|e| Error::Other(e.to_string()))?);
                     Ok(resp)
                 },
                 priority,

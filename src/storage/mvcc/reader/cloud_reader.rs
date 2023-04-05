@@ -217,10 +217,8 @@ impl CloudReader {
         } else {
             lock_iter.seek(self.snapshot.get_start_key());
         }
-        println!("1. lock iter");
         self.statistics.lock.seek += 1;
         while lock_iter.valid() {
-            println!("2. lock iter");
             let key = Key::from_raw(lock_iter.key());
             if let Some(end) = end {
                 if key >= *end {

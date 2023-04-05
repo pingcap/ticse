@@ -6773,6 +6773,8 @@ dependencies = [
  "rfenginepb",
  "rfstore",
  "security",
+ "serde",
+ "serde_derive",
  "serde_json",
  "slog",
  "slog-global",
