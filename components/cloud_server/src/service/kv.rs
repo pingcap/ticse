@@ -268,7 +268,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
 
     fn delegate_coprocessor(
         &mut self,
-        ctx: RpcContext,
+        ctx: RpcContext<'_>,
         req: DelegateRequest,
         sink: UnarySink<DelegateResponse>,
     ) {

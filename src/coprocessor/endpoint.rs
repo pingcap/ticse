@@ -428,7 +428,7 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
-    fn add_ranges_to_snap_context(ctx: &ReqContext, snap_ctx: &mut SnapContext) {
+    fn add_ranges_to_snap_context(ctx: &ReqContext, snap_ctx: &mut SnapContext<'_>) {
         // Need to pass start_ts and ranges to check memory locks for replica read
         for r in &ctx.ranges {
             let start_key = txn_types::Key::from_raw(r.get_start());

@@ -26,9 +26,7 @@ impl Breakpoint {
         let (tx_1, rx_1) = mpsc::bounded::<()>(1);
 
         let breakpoint = {
-            let name = name.to_string().clone();
             move || {
-                println!("Hit {}", name.clone());
                 let _ = tx_0.send(());
                 let _ = rx_1.recv();
             }
