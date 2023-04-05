@@ -432,13 +432,12 @@ pub(crate) struct Peer {
     /// learner_skip_idx: the raft log which is skipped replicating to learner.
     /// It is set when proposing "restore_shard".
     pub learner_skip_idx: u64,
-    /// pending_truncate_idx & term: the raft log pending to be truncated after
-    /// applied. They are set after "restore_shard" is committed.
-    /// Note that `pending_truncate_idx` is not necessarily equal to
+    /// pending_truncate: the raft log pending to be truncated after
+    /// applied. It is set after "restore_shard" is committed.
+    /// Note that index of `pending_truncate` is not necessarily equal to
     /// `learner_skip_idx`. E.g. when there is another "restore_shard"
     /// request in a short time.
-    pub pending_truncate_idx: u64,
-    pub pending_truncate_term: u64,
+    pub pending_truncate: Option<(u64 /* term */, u64 /* index */)>,
 
     pub(crate) pending_remove: bool,
 
@@ -568,8 +567,7 @@ impl Peer {
             last_no_kv_idx: truncated,
             preprocessed_index: 0,
             learner_skip_idx: 0,
-            pending_truncate_idx: 0,
-            pending_truncate_term: 0,
+            pending_truncate: None,
             leader_lease: Lease::new(
                 cfg.raft_store_max_leader_lease(),
                 cfg.renew_leader_lease_advance_duration(),
@@ -1859,36 +1857,28 @@ impl Peer {
         props.mut_values().push(entry.term.to_le_bytes().to_vec());
 
         // Set pending truncate raft log to trigger TiFlash acquiring latest snapshot.
-        let old_idx = std::mem::replace(&mut self.pending_truncate_idx, entry.index);
-        self.pending_truncate_term = entry.term;
+        let old = self.pending_truncate.replace((entry.term, entry.index));
         info!(
-            "{} set pending truncate raft log for restore_shard, term {} index {} old_idx {}",
-            tag, entry.term, entry.index, old_idx
+            "{} set pending truncate raft log for restore_shard, term {} index {} old {:?}",
+            tag, entry.term, entry.index, old
         );
     }
 
     fn truncate_pending_raft_log(&mut self, ctx: &mut RaftContext, applied_index: u64) {
-        if self.pending_truncate_idx == 0 {
+        if self.pending_truncate.is_none() {
             return;
         }
 
-        let (pending_truncate_idx, pending_truncate_term) =
-            (self.pending_truncate_idx, self.pending_truncate_term);
-        if self.get_store().truncated_index() < pending_truncate_idx
-            && pending_truncate_idx <= applied_index
-        {
-            self.mut_store().truncate_raft_log(
-                &mut ctx.raft_wb,
-                pending_truncate_idx,
-                pending_truncate_term,
-            );
-            self.pending_truncate_idx = 0;
-            self.pending_truncate_term = 0;
+        let (term, idx) = self.pending_truncate.unwrap();
+        if self.get_store().truncated_index() < idx && idx <= applied_index {
+            self.mut_store()
+                .truncate_raft_log(&mut ctx.raft_wb, idx, term);
+            self.pending_truncate = None;
             info!(
                 "{} truncate pending raft log, term {} index {}",
                 self.tag(),
-                pending_truncate_term,
-                pending_truncate_idx
+                term,
+                idx
             );
         }
     }
