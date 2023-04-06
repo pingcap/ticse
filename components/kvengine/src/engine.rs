@@ -159,8 +159,19 @@ impl Engine {
                 if !parents.contains_key(&id_ver) {
                     info!("load parent of {}", meta.tag());
                     let parent_shard = Arc::new(self.load_parent_shard(parent)?);
+
+                    // Ingest the parent shard before recovery, as recoverer depends on the shard
+                    // existing in kvengine.
+                    let normal_shard = self.shards.insert(parent.id, parent_shard.clone());
                     recoverer.recover(self, &parent_shard, parent)?;
                     parents.insert(IdVer::new(parent.id, parent.ver), parent_shard);
+                    // Do not keep the parent in the engine as we only use the parent's mem-table
+                    // for children.
+                    if let Some(normal_shard) = normal_shard {
+                        self.shards.insert(parent.id, normal_shard);
+                    } else {
+                        self.shards.remove(&parent.id);
+                    }
                 }
             }
         }
