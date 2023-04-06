@@ -450,7 +450,7 @@ impl BackupCluster {
             rf.stop_worker();
             drop(rf);
         }
-        let kv_engine = self.kv_engine.take().unwrap();
+        let kv_engine = self.kv_engine.take();
         drop(kv_engine);
     }
 

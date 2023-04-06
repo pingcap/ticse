@@ -32,6 +32,8 @@ pub enum Error {
     RfEngine(rfengine::Error),
     #[error("Region version not match expected:{} actual:{}", .expected, .actual)]
     RegionVerNotMatch { expected: u64, actual: u64 },
+    #[error("HTTP error {0}")]
+    HttpError(#[from] hyper::Error),
 }
 
 impl From<dfs::Error> for Error {
