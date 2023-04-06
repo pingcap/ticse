@@ -1170,10 +1170,15 @@ fn restore_snapshots(
         handles.push((runtime.spawn(task), start, end));
     }
 
+    let is_error_retryable = |e: &Error| match e {
+        Error::RegionVerNotMatch { .. } | Error::RegionNotFoundOrNoLeader(_) => true,
+        _ => false,
+    };
+
     for (h, start, end) in handles {
         match runtime.block_on(h).unwrap() {
             Ok(()) => success_ranges.insert(start, end),
-            Err(e @ Error::RegionVerNotMatch { .. }) => {
+            Err(e) if is_error_retryable(&e) => {
                 info!(
                     "Keyspace {} request_restore_snapshot error: {:?}, retry in next loop",
                     keyspace_id, e
@@ -1193,15 +1198,15 @@ fn restore_snapshots(
 
 async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeSet) -> Result<()> {
     let post_data = Cow::from(cs.write_to_bytes().unwrap());
-    let mut err = None;
+    let mut last_err = None;
     'retry: for i in 0..REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT {
         let (region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
             Some((region, leader)) => (region, leader),
             None => {
-                let err_msg = format!("no leader of region {}", cs.shard_id);
-                warn!("{}", err_msg);
-                err = box_err!(err_msg);
-                tokio::time::sleep(Duration::from_millis(1000)).await;
+                let e = Err(Error::RegionNotFoundOrNoLeader(cs.shard_id));
+                warn!("{}:{}: {:?}", cs.shard_id, cs.shard_ver, e);
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(200)).await;
                 continue 'retry;
             }
         };
@@ -1231,13 +1236,13 @@ async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeS
             Err(e) => {
                 let err_msg = format!("{} request_restore_snapshot #{i} error: {:?}", tag, e);
                 warn!("{}", err_msg);
-                err = box_err!(err_msg);
+                last_err = Some(Err(box_err!(err_msg)));
                 tokio::time::sleep(Duration::from_millis(1000)).await;
                 continue 'retry;
             }
         }
     }
-    Err(Error::Other(err.expect("there must be error")))
+    last_err.expect("there must be error")
 }
 
 /// MergeRanges is used to record the successful ranges to reduce unnecessary
