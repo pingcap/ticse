@@ -825,10 +825,19 @@ impl<E: Engine> Endpoint<E> {
         mut req: coppb::DelegateRequest,
     ) -> impl Future<Output = coppb::DelegateResponse> {
         info!("handle_delegate_request - {:?}", req);
+        let mut ranges = Vec::new();
+        let key_ranges = req.take_ranges().into_vec();
+        for key_range in key_ranges.clone() {
+            let kv_range = (
+                bytes::Bytes::from(key_range.start.clone()),
+                bytes::Bytes::from(key_range.end.clone()),
+            );
+            ranges.push(kv_range)
+        }
         let req_ctx = ReqContext::new(
             ReqTag::select,
             req.take_context(),
-            req.take_ranges().into_vec(),
+            key_ranges.clone(),
             self.max_handle_duration,
             None,
             None,
@@ -847,7 +856,8 @@ impl<E: Engine> Endpoint<E> {
                     let snapshot =
                         unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
                             .await?;
-                    assert!(snapshot.get_kvengine_snap().is_some());
+                    let snap_access = snapshot.get_kvengine_snap().unwrap().clone();
+                    let change_set = snap_access.marshal(ranges.as_slice());
                     let cloud_store = CloudStore::new(
                         snapshot,
                         req.start_ts,
@@ -877,10 +887,20 @@ impl<E: Engine> Endpoint<E> {
                         }
                     }
                     let json =
-                        serde_json::to_value(&rows).map_err(|e| Error::Other(e.to_string()))?;
+                        serde_json::to_value(&rows)
+                        .map_err(|e| Error::Other(e.to_string()))?;
+
                     resp.set_mem_table_data(
-                        serde_json::to_vec(&json).map_err(|e| Error::Other(e.to_string()))?,
-                    );
+                        serde_json::to_vec(&json)
+                        .map_err(|e| Error::Other(e.to_string()))?);
+
+                    if change_set.is_some() {
+                        println!("Set changeset to return to the client.");
+                        resp.set_snapshot(
+                            serde_json::to_vec(&change_set.unwrap().1)
+                            .map_err(|e| Error::Other(e.to_string()))?);
+                    }
+
                     Ok(resp)
                 },
                 priority,
