@@ -134,3 +134,8 @@ fn test_delegate_request_basic() {
 
     Breakpoint::list();
 }
+
+#[test]
+fn test_create_cloudstore() {
+    // FIXME: 
+}
