@@ -268,7 +268,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
 
     fn delegate_coprocessor(
         &mut self,
-        ctx: RpcContext,
+        ctx: RpcContext<'_>,
         req: DelegateRequest,
         sink: UnarySink<DelegateResponse>,
     ) {
@@ -278,7 +278,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             let resp = future.await;
             sink.success(resp).await?;
             GRPC_MSG_HISTOGRAM_STATIC
-                .coprocessor
+                .delegate_coprocessor
                 .observe(duration_to_sec(begin_instant.saturating_elapsed()));
             ServerResult::Ok(())
         }
@@ -287,7 +287,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 "request" => "delegate_coprocessor",
                 "err" => ?e
             );
-            GRPC_MSG_FAIL_COUNTER.coprocessor.inc();
+            GRPC_MSG_FAIL_COUNTER.delegate_coprocessor.inc();
         })
         .map(|_| ());
 

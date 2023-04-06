@@ -233,13 +233,6 @@ impl SnapAccessCore {
         read_ts: Option<u64>,
         fill_cache: bool,
     ) -> Iterator {
-        let read_ts = if let Some(ts) = read_ts {
-            ts
-        } else if CF_MANAGED[cf] && self.managed_ts != 0 {
-            self.managed_ts
-        } else {
-            u64::MAX
-        };
         let blob_prefetcher = Some(BlobPrefetcher::new(
             self.data.blob_tbl_map.clone(),
             self.blob_table_prefetch_size,
@@ -247,7 +240,7 @@ impl SnapAccessCore {
         Iterator {
             all_versions,
             reversed,
-            read_ts,
+            read_ts: self.get_read_ts(cf, read_ts),
             key: BytesMut::new(),
             val: table::Value::new(),
             inner: self.new_table_iterator(cf, reversed, fill_cache),
@@ -256,6 +249,39 @@ impl SnapAccessCore {
             bound: None,
             bound_include: false,
             blob_prefetcher,
+        }
+    }
+
+    pub fn new_memtable_iterator(
+        &self,
+        cf: usize,
+        reversed: bool,
+        all_versions: bool,
+        read_ts: Option<u64>,
+        fill_cache: bool,
+    ) -> Iterator {
+        Iterator {
+            all_versions,
+            reversed,
+            read_ts: self.get_read_ts(cf, read_ts),
+            key: BytesMut::new(),
+            val: table::Value::new(),
+            inner: self.new_mem_table_iterator(cf, reversed, fill_cache),
+            start: self.clone_start_key(),
+            end: self.clone_end_key(),
+            bound: None,
+            bound_include: false,
+            blob_prefetcher: None,
+        }
+    }
+
+    fn get_read_ts(&self, cf: usize, read_ts: Option<u64>) -> u64 {
+        if let Some(ts) = read_ts {
+            ts
+        } else if CF_MANAGED[cf] && self.managed_ts != 0 {
+            self.managed_ts
+        } else {
+            u64::MAX
         }
     }
 
@@ -383,6 +409,24 @@ impl SnapAccessCore {
                 reversed,
                 fill_cache,
             )));
+        }
+        table::new_merge_iterator(iters, reversed)
+    }
+
+    pub fn new_mem_table_iterator(
+        &self,
+        cf: usize,
+        reversed: bool,
+        fill_cache: bool,
+    ) -> Box<dyn table::Iterator> {
+        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+        for mem_tbl in &self.data.mem_tbls {
+            iters.push(Box::new(mem_tbl.get_cf(cf).new_iterator(reversed)));
+        }
+        for l0 in &self.data.l0_tbls {
+            if let Some(tbl) = &l0.get_cf(cf) {
+                iters.push(tbl.new_iterator(reversed, fill_cache));
+            }
         }
         table::new_merge_iterator(iters, reversed)
     }

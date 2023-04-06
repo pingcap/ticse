@@ -16,6 +16,7 @@ use futures_executor::block_on;
 use kvproto::{coprocessor as coppb, errorpb, kvrpcpb};
 use protobuf::{CodedInputStream, Message};
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
+use serde::{Deserialize, Serialize};
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::SnapshotExt;
@@ -27,7 +28,7 @@ use txn_types::Lock;
 use crate::{
     coprocessor::{
         cache::CachedRequestHandler, interceptors::*, metrics::*,
-        statistics::analyze::RemoteContext, tracker::Tracker, *,
+        statistics::analyze::RemoteContext, tracker::Tracker, Error, *,
     },
     read_pool::ReadPoolHandle,
     server::Config,
@@ -37,9 +38,15 @@ use crate::{
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
         txn::CloudStore,
-        Engine, Snapshot,
+        Engine, Scanner, Snapshot,
     },
 };
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Row {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
 
 /// Requests that need time of less than `LIGHT_TASK_THRESHOLD` is considered as
 /// light ones, which means they don't need a permit from the semaphore before
@@ -422,26 +429,30 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
+    fn add_ranges_to_snap_context(ctx: &ReqContext, snap_ctx: &mut SnapContext<'_>) {
+        // Need to pass start_ts and ranges to check memory locks for replica read
+        for r in &ctx.ranges {
+            let start_key = txn_types::Key::from_raw(r.get_start());
+            let end_key = txn_types::Key::from_raw(r.get_end());
+            let mut key_range = kvrpcpb::KeyRange::default();
+            key_range.set_start_key(start_key.into_encoded());
+            key_range.set_end_key(end_key.into_encoded());
+            snap_ctx.key_ranges.push(key_range);
+        }
+    }
+
     #[inline]
     fn async_snapshot(
         engine: &mut E,
-        ctx: &ReqContext,
+        req_ctx: &ReqContext,
     ) -> impl std::future::Future<Output = Result<E::Snap>> {
         let mut snap_ctx = SnapContext {
-            pb_ctx: &ctx.context,
-            start_ts: Some(ctx.txn_start_ts),
+            pb_ctx: &req_ctx.context,
+            start_ts: Some(req_ctx.txn_start_ts),
             ..Default::default()
         };
-        // need to pass start_ts and ranges to check memory locks for replica read
-        if need_check_locks_in_replica_read(&ctx.context) {
-            for r in &ctx.ranges {
-                let start_key = txn_types::Key::from_raw(r.get_start());
-                let end_key = txn_types::Key::from_raw(r.get_end());
-                let mut key_range = kvrpcpb::KeyRange::default();
-                key_range.set_start_key(start_key.into_encoded());
-                key_range.set_end_key(end_key.into_encoded());
-                snap_ctx.key_ranges.push(key_range);
-            }
+        if need_check_locks_in_replica_read(&req_ctx.context) {
+            Self::add_ranges_to_snap_context(req_ctx, &mut snap_ctx);
         }
         kv::snapshot(engine, snap_ctx).map_err(Error::from)
     }
@@ -702,6 +713,7 @@ impl<E: Engine> Endpoint<E> {
                 with_tls_engine(|engine| Self::async_snapshot(engine, &tracker.req_ctx))
             }
             .await?;
+
             // When snapshot is retrieved, deadline may exceed.
             tracker.on_snapshot_finished();
             tracker.req_ctx.deadline.check()?;
@@ -813,10 +825,20 @@ impl<E: Engine> Endpoint<E> {
         &self,
         mut req: coppb::DelegateRequest,
     ) -> impl Future<Output = coppb::DelegateResponse> {
+        info!("handle_delegate_request - {:?}", req);
+        let mut ranges = Vec::new();
+        let key_ranges = req.take_ranges().into_vec();
+        for key_range in key_ranges.clone() {
+            let kv_range = (
+                bytes::Bytes::from(key_range.start.clone()),
+                bytes::Bytes::from(key_range.end.clone()),
+            );
+            ranges.push(kv_range)
+        }
         let req_ctx = ReqContext::new(
             ReqTag::select,
             req.take_context(),
-            req.take_ranges().into_vec(),
+            key_ranges.clone(),
             self.max_handle_duration,
             None,
             None,
@@ -832,19 +854,49 @@ impl<E: Engine> Endpoint<E> {
             .spawn_handle(
                 async move {
                     check_mem_res?;
-                    let resp = coppb::DelegateResponse::default();
                     let snapshot =
                         unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
                             .await?;
-                    let _cloud_store = CloudStore::new(
+                    let snap_access = snapshot.get_kvengine_snap().unwrap().clone();
+                    let change_set = snap_access.marshal(ranges.as_slice());
+                    let cloud_store = CloudStore::new(
                         snapshot,
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
-                        false,
+                        !req_ctx.context.get_not_fill_cache(),
                     );
-                    // TODO:
-                    // check locks and return serialized mem-table and kvenginepb::ChangeSet
-                    // snapshot.
+                    let mut scanner = cloud_store.new_memtable_iterator(
+                        req_ctx.is_desc_scan.unwrap_or(false),
+                        &req_ctx.lower_bound,
+                        &req_ctx.upper_bound,
+                    )?;
+                    let mut resp = coppb::DelegateResponse::default();
+                    let mut rows = vec![];
+
+                    loop {
+                        match scanner.next() {
+                            Ok(r) => match r {
+                                Some((k, v)) => {
+                                    rows.push(Row {
+                                        key: k.into_raw().unwrap(),
+                                        value: v,
+                                    });
+                                }
+                                None => break,
+                            },
+                            Err(e) => return Err(Error::Other(e.to_string())),
+                        }
+                    }
+
+                    let encoded =
+                        bincode::serialize(&rows).map_err(|e| Error::Other(e.to_string()))?;
+
+                    resp.set_mem_table_data(encoded);
+
+                    if change_set.is_some() {
+                        resp.set_snapshot(change_set.unwrap().1);
+                    }
+
                     Ok(resp)
                 },
                 priority,
