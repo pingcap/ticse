@@ -21,8 +21,8 @@ use tokio::runtime::Runtime;
 
 use crate::{
     alloc_node_id_vec, get_keyspace_prefix, prepare_dfs, spawn_gc_worker, spawn_keyspace_write,
-    spawn_merge, spawn_move, spawn_transfer, CONCURRENCY, MERGE_COUNTER, MOVE_COUNTER, TIMEOUT,
-    TRANSFER_COUNTER, WRITE_COUNTER,
+    spawn_merge, spawn_move, spawn_transfer, CONCURRENCY, MERGE_COUNTER, MOVE_COUNTER,
+    NODE_RESTART_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
 };
 
 const KEYSPACE_COUNT: usize = 10;
@@ -47,7 +47,7 @@ fn test_random_br() {
         conf.rfengine.batch_compression_threshold =
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
     };
-    let mut cluster = ServerCluster::new(nodes, update_conf_fn);
+    let mut cluster = ServerCluster::new(nodes.clone(), update_conf_fn);
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
@@ -67,8 +67,6 @@ fn test_random_br() {
     let backups = Arc::new(Mutex::new(vec![]));
 
     // Start workloads & schedulers.
-    // TODO: restart nodes
-    // TODO: add scheduler: merge inside keyspace
     let mut handles = vec![
         spawn_transfer(cluster.new_scheduler()),
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
@@ -101,6 +99,17 @@ fn test_random_br() {
 
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TIMEOUT {
+        // TODO: restart node in another thread.
+        let stop_node_id = if rng.gen_ratio(1, 5) {
+            let node_id = *nodes.choose(&mut rng).unwrap();
+            info!("stop node {}", node_id);
+            cluster.stop_node(node_id);
+            info!("finish stop node {}", node_id);
+            Some(node_id)
+        } else {
+            None
+        };
+
         let backup_name = match backups.lock().unwrap().choose(&mut rng) {
             Some(name) => name.clone(),
             None => {
@@ -121,6 +130,13 @@ fn test_random_br() {
             "restore keyspace {} from backup {} success",
             keyspace, backup_name
         );
+
+        if let Some(node_id) = stop_node_id {
+            info!("start node {}", node_id);
+            cluster.start_node(node_id, update_conf_fn);
+            info!("finish start node {}", node_id);
+            NODE_RESTART_COUNTER.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     info!("test finished, stopping all workers");
@@ -154,10 +170,16 @@ fn test_random_br() {
     let total_merge_count = MERGE_COUNTER.load(Ordering::SeqCst);
     let total_move_count = MOVE_COUNTER.load(Ordering::SeqCst);
     let total_transfer_count = TRANSFER_COUNTER.load(Ordering::SeqCst);
+    let total_node_restart = NODE_RESTART_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
-        "total_write_count {}, region number {}, merge count {}, move count {}, transfer count {}",
-        total_write_count, region_number, total_merge_count, total_move_count, total_transfer_count,
+        "total_write_count {}, region number {}, merge count {}, move count {}, transfer count {}, node restart {}",
+        total_write_count,
+        region_number,
+        total_merge_count,
+        total_move_count,
+        total_transfer_count,
+        total_node_restart
     );
 }
 

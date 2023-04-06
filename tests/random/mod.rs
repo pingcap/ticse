@@ -34,6 +34,7 @@ lazy_static::lazy_static! {
     pub static ref MOVE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref MERGE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref TRANSFER_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref NODE_RESTART_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(60);
