@@ -21,7 +21,7 @@ use tokio::runtime::Runtime;
 
 use crate::{
     alloc_node_id_vec, get_keyspace_prefix, prepare_dfs, spawn_gc_worker, spawn_keyspace_write,
-    spawn_move, spawn_transfer, CONCURRENCY, MERGE_COUNTER, MOVE_COUNTER, TIMEOUT,
+    spawn_merge, spawn_move, spawn_transfer, CONCURRENCY, MERGE_COUNTER, MOVE_COUNTER, TIMEOUT,
     TRANSFER_COUNTER, WRITE_COUNTER,
 };
 
@@ -72,6 +72,7 @@ fn test_random_br() {
     let mut handles = vec![
         spawn_transfer(cluster.new_scheduler()),
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
+        spawn_merge(cluster.new_scheduler(), true),
         spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
         spawn_incremental_backup(
             backups.clone(),
