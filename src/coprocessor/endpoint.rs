@@ -838,7 +838,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = ReqContext::new(
             ReqTag::select,
             req.take_context(),
-            key_ranges.clone(),
+            key_ranges,
             self.max_handle_duration,
             None,
             None,
@@ -893,8 +893,8 @@ impl<E: Engine> Endpoint<E> {
 
                     resp.set_mem_table_data(encoded);
 
-                    if change_set.is_some() {
-                        resp.set_snapshot(change_set.unwrap().1);
+                    if let Some(change_set) = change_set {
+                        resp.set_snapshot(change_set.1);
                     }
 
                     Ok(resp)
