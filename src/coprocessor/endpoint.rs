@@ -16,6 +16,7 @@ use futures_executor::block_on;
 use kvproto::{coprocessor as coppb, errorpb, kvrpcpb};
 use protobuf::{CodedInputStream, Message};
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
+use serde::{Deserialize, Serialize};
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::SnapshotExt;
@@ -886,19 +887,14 @@ impl<E: Engine> Endpoint<E> {
                             Err(e) => return Err(Error::Other(e.to_string())),
                         }
                     }
-                    let json =
-                        serde_json::to_value(&rows)
-                        .map_err(|e| Error::Other(e.to_string()))?;
 
-                    resp.set_mem_table_data(
-                        serde_json::to_vec(&json)
-                        .map_err(|e| Error::Other(e.to_string()))?);
+                    let encoded =
+                        bincode::serialize(&rows).map_err(|e| Error::Other(e.to_string()))?;
+
+                    resp.set_mem_table_data(encoded);
 
                     if change_set.is_some() {
-                        println!("Set changeset to return to the client.");
-                        resp.set_snapshot(
-                            serde_json::to_vec(&change_set.unwrap().1)
-                            .map_err(|e| Error::Other(e.to_string()))?);
+                        resp.set_snapshot(change_set.unwrap().1);
                     }
 
                     Ok(resp)

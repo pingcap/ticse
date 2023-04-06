@@ -6,8 +6,8 @@ use kvproto::coprocessor as coppb;
 use protobuf::Message;
 use serde::{Deserialize, Serialize};
 use test_cloud_server::{client::ClusterClient, ServerCluster};
-// use tikv_util::mpsc::{self, Receiver, Sender};
 
+// use tikv_util::mpsc::{self, Receiver, Sender};
 use super::*;
 use crate::alloc_node_id;
 
@@ -109,8 +109,8 @@ fn test_delegate_request_basic() {
     // breakpoint.resume();
 
     match client.get_memtable_snapshot(100, ranges) {
-        Ok((memtable, snap_bytes, ctx)) => {
-            let rows = serde_json::from_reader::<&[u8], Vec<Row>>(memtable.as_slice()).unwrap();
+        Ok((rows, snap_bytes, ctx)) => {
+            let rows: Vec<Row> = bincode::deserialize(rows.as_slice()).unwrap();
 
             for row in &rows {
                 println!(
