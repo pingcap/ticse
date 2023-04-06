@@ -643,7 +643,7 @@ impl EngineCore {
     // will delay the remove.
     fn set_local_file_mtime(&self, file_id: u64) {
         let path = self.local_sst_file_path(file_id);
-        if let Err(err) = filetime::set_file_mtime(&path, filetime::FileTime::now()) {
+        if let Err(err) = filetime::set_file_mtime(path, filetime::FileTime::now()) {
             error!("failed to set local file mtime {} {:?}", file_id, err);
         }
     }
