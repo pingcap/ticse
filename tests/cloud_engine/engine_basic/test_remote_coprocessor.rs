@@ -58,7 +58,7 @@ impl Breakpoint {
 }
 
 #[cfg(test)]
-fn insert_rows(mut client: ClusterClient, start: usize, end: usize) {
+fn insert_rows(client: &mut ClusterClient, start: usize, end: usize) {
     client.put_kv(start..end, i_to_key, i_to_val);
 }
 
@@ -69,34 +69,87 @@ pub struct Row {
     pub value: Vec<u8>,
 }
 
+#[cfg(test)]
+fn create_cluster() -> ServerCluster {
+    let node_id = alloc_node_id();
+
+    ServerCluster::new(vec![node_id], |_, conf| {
+        conf.rocksdb.writecf.write_buffer_size = tikv_util::config::ReadableSize::kb(256);
+    })
+}
+
+#[cfg(test)]
+fn fetch_snapshot(client: &mut ClusterClient, start_ts: u64, key_ranges: Vec<coppb::KeyRange>,) -> (Vec<Row>, kvenginepb::ChangeSet, kvproto::kvrpcpb::Context) {
+    match client.get_memtable_snapshot(start_ts, key_ranges) {
+        Ok((rows, change_set_data, ctx)) => {
+            let rows: Vec<Row> = bincode::deserialize(rows.as_slice()).unwrap();
+            let mut change_set = kvenginepb::ChangeSet::default();
+            change_set.merge_from_bytes(&change_set_data).unwrap();
+            (rows, change_set, ctx)
+        }
+        Err(e) => panic!("get_memtable_snapshot failed: {}", e),
+    }
+}
+
+#[cfg(test)]
+fn create_ranges(start: usize, end: usize) -> Vec<coppb::KeyRange> {
+    let mut range = coppb::KeyRange::default();
+
+    range.set_start(i_to_key(start).to_vec());
+    range.set_end(i_to_key(end).to_vec());
+
+    vec![range]
+}
+
+#[cfg(test)]
+fn print(rows: &Vec<Row>, change_set: &kvenginepb::ChangeSet, ctx: &kvproto::kvrpcpb::Context) {
+    for row in rows {
+        println!(
+            "{:?} => {:?}",
+            std::str::from_utf8(&row.key).unwrap(),
+            std::str::from_utf8(&row.value).unwrap()
+        );
+    }
+    println!("changeset: {:?}, ctx: {:?}", change_set, ctx);
+}
+
 #[test]
-fn test_delegate_request_basic() {
+fn test_basic() {
     test_util::init_log_for_test();
 
-    let node_id = alloc_node_id();
-    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.rocksdb.writecf.write_buffer_size = tikv_util::config::ReadableSize::kb(256);
-    });
+    let mut cluster = create_cluster();
+    let key_ranges = create_ranges(10, 15);
+    let mut client = cluster.new_client();
+
+    insert_rows(&mut client, 0, 100);
+
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
+
+    print(&rows, &change_set, &ctx);
+
+    cluster.stop();
+}
+
+#[test]
+fn test_lock_conflict() {
+    test_util::init_log_for_test();
+
+    let mut cluster = create_cluster();
 
     // let breakpoint = Breakpoint::new("kv_commit");
 
     {
-        let inserter = cluster.new_client();
+        let  mut client = cluster.new_client();
 
-        let t = thread::spawn(|| {
-            insert_rows(inserter, 0, 100);
+        let t = thread::spawn(move || {
+            insert_rows(&mut client, 0, 100);
         });
 
         // FIXME: Until fail works we have to skip the lock test.
         let _ = t.join();
     }
 
-    let mut range = coppb::KeyRange::default();
-
-    range.set_start(i_to_key(51).to_vec());
-    range.set_end(i_to_key(55).to_vec());
-
-    let ranges = vec![range];
+    let key_ranges = create_ranges(50, 55);
     let mut client = cluster.new_client();
 
     // breakpoint.wait(1);
@@ -108,34 +161,11 @@ fn test_delegate_request_basic() {
 
     // breakpoint.resume();
 
-    match client.get_memtable_snapshot(100, ranges) {
-        Ok((rows, snap_bytes, ctx)) => {
-            let rows: Vec<Row> = bincode::deserialize(rows.as_slice()).unwrap();
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
 
-            for row in &rows {
-                println!(
-                    "{:?} => {:?}",
-                    std::str::from_utf8(&row.key).unwrap(),
-                    std::str::from_utf8(&row.value).unwrap()
-                );
-            }
-
-            // FIXME: This will create an empty changeset because of the
-            // small data set.
-            let mut change_set = kvenginepb::ChangeSet::default();
-            change_set.merge_from_bytes(&snap_bytes).unwrap();
-
-            println!("changeset: {:?}, ctx: {:?}", change_set, ctx);
-        }
-        Err(e) => panic!("get_memtable_snapshot failed: {}", e),
-    }
+    print(&rows, &change_set, &ctx);
 
     cluster.stop();
 
     Breakpoint::list();
-}
-
-#[test]
-fn test_create_cloudstore() {
-    // FIXME: 
 }
