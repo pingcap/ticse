@@ -1060,6 +1060,12 @@ impl Applier {
             return;
         }
         if self.is_paused() {
+            let indexes = apply
+                .entries
+                .iter()
+                .map(|e| e.get_index())
+                .collect::<Vec<_>>();
+            info!("{} handle_apply paused, indexes {:?}", self.tag(), indexes);
             self.paused_apply_queue.push(apply);
             return;
         }
