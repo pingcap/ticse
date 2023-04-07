@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::thread;
-
 use kvproto::coprocessor as coppb;
 use protobuf::Message;
 use serde::{Deserialize, Serialize};
@@ -101,7 +100,6 @@ fn create_ranges(start: usize, end: usize) -> Vec<coppb::KeyRange> {
     vec![range]
 }
 
-#[cfg(test)]
 fn print(rows: &Vec<Row>, change_set: &kvenginepb::ChangeSet, ctx: &kvproto::kvrpcpb::Context) {
     for row in rows {
         println!(
@@ -145,7 +143,7 @@ fn test_lock_conflict() {
             insert_rows(&mut client, 0, 100);
         });
 
-        // FIXME: Until fail works we have to skip the lock test.
+        // FIXME: Until crate::fail works we have to skip the lock test.
         let _ = t.join();
     }
 
