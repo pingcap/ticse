@@ -4,6 +4,7 @@ mod common;
 mod error;
 mod load_data;
 mod native_br;
+mod remote_cop;
 
 use std::{
     io,
