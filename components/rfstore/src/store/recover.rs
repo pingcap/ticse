@@ -211,6 +211,12 @@ impl kvengine::RecoverHandler for RecoverHandler {
             if req.get_header().get_region_epoch().version != shard.ver {
                 continue;
             }
+            info!(
+                "{} index {} recover cmd {:?}",
+                shard.tag(),
+                e.get_index(),
+                req
+            );
             if req.has_admin_request() {
                 let admin = req.get_admin_request();
                 if admin.has_splits() || admin.has_prepare_merge() || admin.has_commit_merge() {
@@ -224,6 +230,12 @@ impl kvengine::RecoverHandler for RecoverHandler {
             } else if let Some(custom) = rlog::get_custom_log(&req) {
                 if let Some(mut cs) = get_async_change_set(&custom) {
                     cs.sequence = e.get_index();
+                    info!(
+                        "{} index {} recover cs {:?}",
+                        shard.tag(),
+                        e.get_index(),
+                        cs
+                    );
                     if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
                         // We don't have a background region worker now, should do it synchronously.
                         let cs = engine.prepare_change_set(cs, false)?;
