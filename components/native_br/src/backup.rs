@@ -284,7 +284,8 @@ pub async fn get_all_incremental_backups(
     s3fs: &S3Fs,
     start_date: &chrono::Date<Utc>,
     start_time: Option<&NaiveTime>,
-) -> dfs::Result<Vec<String>> {
+    max_count: usize,
+) -> dfs::Result<(Vec<String>, bool)> {
     let mut files = vec![];
     let mut start_key = format!(
         "{}/{}",
@@ -294,13 +295,21 @@ pub async fn get_all_incremental_backups(
             .unwrap_or_default()
     );
     let prefix = "backup/";
+
+    let mut reach_limit = false;
+    let mut remain_size = max_count;
     loop {
         match s3fs.list(&start_key, Some(prefix)).await {
-            Ok((backup_files, more, next_start_after)) => {
-                for file in backup_files {
-                    files.push(file.key);
+            Ok((mut backup_files, more, next_start_after)) => {
+                if backup_files.len() > remain_size {
+                    backup_files.truncate(remain_size);
+                    reach_limit = true;
                 }
-                if !more {
+                let size = backup_files.len();
+                let mut file_keys: Vec<String> = backup_files.into_iter().map(|f| f.key).collect();
+                files.append(&mut file_keys);
+                remain_size -= size;
+                if reach_limit || !more {
                     break;
                 }
                 start_key = next_start_after.unwrap();
@@ -310,13 +319,13 @@ pub async fn get_all_incremental_backups(
             }
         }
     }
-    Ok(files)
+    Ok((files, reach_limit))
 }
 
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
 async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterBackupMeta> {
     let now = Utc::now();
-    let files = get_all_incremental_backups(s3fs, &now.date(), None).await?;
+    let (files, _) = get_all_incremental_backups(s3fs, &now.date(), None, usize::MAX).await?;
     if files.is_empty() {
         return Err(Error::MetaNotFound(cluster_id));
     }
