@@ -568,6 +568,7 @@ mod tests {
             rx,
             manifest,
             AtomicU32::new(0).into(),
+            125 * 1024 * 1024,
         );
         let epoch = 990;
         let mut cs = ChangeSet::new();
@@ -675,6 +676,7 @@ mod tests {
             rx,
             manifest,
             AtomicU32::new(0).into(),
+            125 * 1024 * 1024,
         );
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
