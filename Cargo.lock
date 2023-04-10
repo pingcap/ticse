@@ -1135,7 +1135,7 @@ dependencies = [
  "engine_rocks",
  "engine_traits",
  "error_code",
- "fail 0.4.0",
+ "fail 0.5.0",
  "file_system",
  "flate2",
  "fs2",
@@ -3143,7 +3143,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-6.6-keyspace#4e390e08c5a22effacead2e5bdb72a3df17fd8d5"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-6.6-keyspace#81efb17936a6ebc6b192bd4deb4a93c878b5262a"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
@@ -3705,8 +3705,10 @@ dependencies = [
  "kvengine",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
  "pd_client",
  "protobuf",
+ "regex",
  "rfengine",
  "rfenginepb",
  "rfstore",
@@ -3724,6 +3726,7 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -5342,7 +5345,7 @@ dependencies = [
  "engine_rocks",
  "engine_traits",
  "error_code",
- "fail 0.4.0",
+ "fail 0.5.0",
  "fs2",
  "futures 0.3.15",
  "futures-util",
@@ -6748,6 +6751,7 @@ dependencies = [
  "keys",
  "kvengine",
  "kvproto",
+ "lazy_static",
  "libc 0.2.132",
  "log_wrappers",
  "more-asserts",
@@ -7327,6 +7331,7 @@ dependencies = [
  "clap 2.33.0",
  "dashmap 4.0.2",
  "file_system",
+ "flate2",
  "futures 0.3.15",
  "grpcio",
  "hex 0.4.2",
@@ -7337,6 +7342,7 @@ dependencies = [
  "kvproto",
  "native_br",
  "pd_client",
+ "prometheus",
  "protobuf",
  "rand 0.8.5",
  "rfstore",

@@ -3,10 +3,13 @@
 use std::{
     collections::{btree_map::BTreeMap, HashMap, HashSet},
     ops::{
-        Bound::{Excluded, Unbounded},
+        Bound::{Excluded, Included, Unbounded},
         Deref, DerefMut,
     },
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering::SeqCst},
+        Arc,
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -142,6 +145,8 @@ impl RaftBatchSystem {
             coprocessor_host,
             importer,
             destroying: HashSet::default(),
+            engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
+            engine_total_keys_written: Arc::new(AtomicU64::new(0)),
         };
         let mut region_peers = self.load_peers(&ctx, &mut store_meta)?;
         for peer_fsm in &region_peers {
@@ -459,18 +464,43 @@ impl RegionMap {
         self.regions.is_empty()
     }
 
-    pub fn get_regions_in_range(&self, start: Vec<u8>, end: Vec<u8>) -> Vec<&Region> {
+    pub fn scan_regions(
+        &self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+        reverse: bool,
+    ) -> Vec<&Region> {
         let mut regions = vec![];
+        let mut right_bound = Unbounded;
         let encoded_end = encode_bytes(&end);
-        for (_, region_id) in self.region_ranges.range((Excluded(start), Unbounded)) {
+        if let Some((region_end, region_id)) = self
+            .region_ranges
+            .range((Included(end.clone()), Unbounded))
+            .next()
+        {
+            right_bound = Included(end);
+            let region = self.regions.get(region_id);
+            if let Some(region) = region {
+                if region.start_key < encoded_end {
+                    right_bound = Included(region_end.clone());
+                }
+            }
+        }
+        let mut iter: Box<dyn DoubleEndedIterator<Item = (&Vec<u8>, &u64)>> =
+            Box::new(self.region_ranges.range((Excluded(start), right_bound)));
+        if reverse {
+            iter = Box::new(iter.rev());
+        }
+        for (_, region_id) in iter {
+            if limit > 0 && regions.len() >= limit {
+                break;
+            }
             let region = self.regions.get(region_id);
             if region.is_none() {
                 continue;
             }
             let region = region.unwrap();
-            if region.start_key >= encoded_end {
-                break;
-            }
             regions.push(region);
         }
         regions
@@ -493,6 +523,8 @@ pub(crate) struct GlobalContext {
     /// between peer gc and split, i.e., split won't create a destroying
     /// region if they are in the same loop with checking it.
     pub(crate) destroying: HashSet<u64>,
+    pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
+    pub(crate) engine_total_keys_written: Arc<AtomicU64>,
 }
 
 pub(crate) struct RaftContext {
@@ -595,6 +627,20 @@ impl RaftContext {
     pub(crate) fn store_id(&self) -> u64 {
         self.global.store.get_id()
     }
+
+    // Region(dependent_id) depends on Region(parent_id).
+    pub fn remove_dependent(&self, parent_id: u64, dependent_id: u64) {
+        let dependent_len = self
+            .global
+            .engines
+            .raft
+            .remove_dependent(parent_id, dependent_id);
+        if dependent_len == 0 && parent_id != dependent_id {
+            self.global
+                .router
+                .send_store(StoreMsg::DependentsEmpty(parent_id));
+        }
+    }
 }
 
 pub(crate) struct StoreFsm {
@@ -664,13 +710,25 @@ impl<'a> StoreMsgHandler<'a> {
                 self.on_get_regions_in_range(start, end, callback);
             }
             StoreMsg::SyncRegion {
-                keyspace_id,
+                start,
+                end,
+                limit,
+                reverse,
                 callback,
             } => {
-                self.on_sync_region(keyspace_id, callback);
+                self.on_sync_region(start, end, limit, reverse, callback);
+            }
+            StoreMsg::SyncRegionById {
+                region_id,
+                callback,
+            } => {
+                self.on_sync_region_by_id(region_id, callback);
             }
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 apply_region = self.on_apply_result(region_id, peer_id);
+            }
+            StoreMsg::ApplyRestoreResult { region_id, ver } => {
+                self.on_restore_shard_result(region_id, ver);
             }
             StoreMsg::DependentsEmpty(region_id) => {
                 self.on_dependents_empty(region_id);
@@ -713,7 +771,8 @@ impl<'a> StoreMsgHandler<'a> {
 
         stats.set_start_time(self.store.start_time.unwrap().sec as u32);
 
-        // TODO(x): report store write flow to pd.
+        stats.set_bytes_written(self.ctx.global.engine_total_bytes_written.swap(0, SeqCst));
+        stats.set_keys_written(self.ctx.global.engine_total_keys_written.swap(0, SeqCst));
 
         let store_info = StoreInfo {
             kv_engine: self.ctx.global.engines.kv.clone(),
@@ -1189,11 +1248,7 @@ impl<'a> StoreMsgHandler<'a> {
                         "{} peer avoid replace by split, has pending snap {}, initialized {}, pending remove {}, peer_id changed {}",
                         tag, pending_snap, initialized, pending_remove, peer_id_changed,
                     );
-                    self.ctx
-                        .global
-                        .engines
-                        .raft
-                        .remove_dependent(region_id, new_region_id);
+                    self.ctx.remove_dependent(region_id, new_region_id);
                     continue;
                 }
             } else if load_last_peer_state(&self.ctx.global.engines.raft, new_peer_id)
@@ -1203,11 +1258,7 @@ impl<'a> StoreMsgHandler<'a> {
             {
                 // The peer has been destroyed.
                 info!("{} region {} avoid created by split", tag, new_region_id);
-                self.ctx
-                    .global
-                    .engines
-                    .raft
-                    .remove_dependent(region_id, new_region_id);
+                self.ctx.remove_dependent(region_id, new_region_id);
                 self.ctx.global.engines.kv.remove_shard(new_region_id);
                 continue;
             }
@@ -1443,20 +1494,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         let peer_store = peer_fsm.peer.get_store();
         if let Some(parent_id) = peer_store.parent_id() {
-            if self
-                .ctx
-                .global
-                .engines
-                .raft
-                .remove_dependent(parent_id, region_id)
-                == 0
-                && parent_id != region_id
-            {
-                self.ctx
-                    .global
-                    .router
-                    .send_store(StoreMsg::DependentsEmpty(parent_id));
-            }
+            self.ctx.remove_dependent(parent_id, region_id);
         }
 
         if peer_store.engines.raft.has_dependents(region_id) {
@@ -1529,7 +1567,7 @@ impl<'a> StoreMsgHandler<'a> {
             .ctx
             .store_meta
             .region_map
-            .get_regions_in_range(start, end)
+            .scan_regions(start, end, 0, false)
             .into_iter()
             .map(|r| RegionIdVer::from_region(r))
             .collect();
@@ -1538,14 +1576,35 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_sync_region(
         &mut self,
-        keyspace_id: Option<u32>,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+        reverse: bool,
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     ) {
         self.ctx
             .global
             .pd_scheduler
             .schedule(PdTask::SyncRegion {
-                keyspace_id,
+                start,
+                end,
+                limit,
+                reverse,
+                callback,
+            })
+            .unwrap();
+    }
+
+    fn on_sync_region_by_id(
+        &mut self,
+        region_id: u64,
+        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
+    ) {
+        self.ctx
+            .global
+            .pd_scheduler
+            .schedule(PdTask::SyncRegionById {
+                region_id,
                 callback,
             })
             .unwrap();
@@ -1732,7 +1791,26 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-        peer_fsm.peer.clear_merge_in_mem_data();
+
+        if let Some(ref pending_merge_state) = peer_fsm.peer.pending_merge_state {
+            let pending_commit = pending_merge_state.get_commit();
+            // The `pending_merge_state` would be overwritten by a later prepare_merge.
+            // Check `commit` and skip `clear_merge_in_mem_data` for stale
+            // `on_rollback_merge`.
+            // See https://github.com/tidbcloud/cloud-storage-engine/issues/664.
+            if commit != 0 && pending_commit == commit {
+                peer_fsm.peer.clear_merge_in_mem_data();
+            } else {
+                info!("skip clear_merge_in_mem_data for stale on_rollback_merge";
+                    "tag" => peer_fsm.peer.tag(),
+                    "peer_id" => peer_fsm.peer_id(),
+                    "commit_index" => commit,
+                    "pending_commit" => pending_commit,
+                );
+                return;
+            }
+        }
+
         self.ctx.store_meta.set_region(
             region,
             &mut peer_fsm.peer,
@@ -1746,6 +1824,42 @@ impl<'a> StoreMsgHandler<'a> {
                 "commit_index" => commit,
             );
             peer_fsm.peer.heartbeat_pd(self.ctx);
+        }
+    }
+
+    fn on_restore_shard_result(&mut self, region_id: u64, ver: u64) {
+        let mut region = match self.ctx.store_meta.region_map.get(region_id) {
+            Some(region) => region.clone(),
+            None => return,
+        };
+        region.mut_region_epoch().set_version(ver + 1);
+
+        let peer = match self.ctx.peers.get(&region.id) {
+            Some(peer) => peer,
+            None => return,
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+
+        let tag = peer_fsm.peer.tag();
+        info!(
+            "{} store_fsm::on_restore_shard_result: set region {:?}",
+            tag, region
+        );
+
+        let is_leader = peer_fsm.peer.is_leader();
+        self.ctx.store_meta.set_region(
+            region,
+            &mut peer_fsm.peer,
+            RegionChangeReason::RestoreShard,
+        );
+
+        if is_leader {
+            peer_fsm.peer.heartbeat_pd(self.ctx);
+            info!(
+                "{} store_fsm::on_restore_shard_result: notify pd, peer_id: {}",
+                tag,
+                peer_fsm.peer_id(),
+            );
         }
     }
 }

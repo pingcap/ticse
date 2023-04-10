@@ -20,7 +20,7 @@ use kvproto::{
     metapb,
     metapb::Region,
     pdpb,
-    pdpb::SyncRegionResponse,
+    pdpb::{Peers, SyncRegionResponse},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, RaftCmdRequest,
         SplitRequest,
@@ -89,6 +89,7 @@ pub struct HeartbeatTask {
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
     pub replication_status: Option<RegionReplicationStatus>,
+    pub bucket_stat: Option<BucketStat>,
 }
 
 /// Uses an asynchronous thread to tell PD something.
@@ -129,9 +130,15 @@ pub enum PdTask {
         txn_ext: Arc<TxnExt>,
     },
     UpdateSafeTs,
-    ReportBuckets(BucketStat),
     SyncRegion {
-        keyspace_id: Option<u32>,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+        reverse: bool,
+        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
+    },
+    SyncRegionById {
+        region_id: u64,
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     },
     RoleChanged {
@@ -228,6 +235,9 @@ pub struct PeerStat {
     pub approximate_size: u64,
     pub approximate_kv_size: u64,
     pub role: StateRole,
+
+    pub down_peers: Vec<pdpb::PeerStats>,
+    pub pending_peers: Vec<metapb::Peer>,
 }
 
 #[derive(Default)]
@@ -285,7 +295,7 @@ impl ReportBucket {
 
 impl Display for PdTask {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self {
             PdTask::AskBatchSplit {
                 ref region,
                 ref split_keys,
@@ -326,11 +336,16 @@ impl Display for PdTask {
                 region_id
             ),
             PdTask::UpdateSafeTs => write!(f, "update safe ts"),
-            PdTask::ReportBuckets(ref buckets) => {
-                write!(f, "report buckets: {:?}", buckets)
+            PdTask::SyncRegion { start, end, .. } => {
+                write!(
+                    f,
+                    "sync region, range: [{}, {})",
+                    log_wrappers::Value(start),
+                    log_wrappers::Value(end)
+                )
             }
-            PdTask::SyncRegion { .. } => {
-                write!(f, "sync region")
+            PdTask::SyncRegionById { region_id, .. } => {
+                write!(f, "sync region by id: {}", region_id)
             }
             PdTask::RoleChanged { region_id, role } => {
                 write!(f, "region {} change role to {:?}", region_id, role)
@@ -348,6 +363,7 @@ pub struct PdRunner {
     region_map: RegionMap,
     region_buckets: HashMap<u64, ReportBucket>,
     store_stat: StoreStat,
+    store_map: HashMap<u64, bool>,
     is_hb_receiver_scheduled: bool,
     // Records the boot time.
     start_ts: UnixSecs,
@@ -415,6 +431,7 @@ impl PdRunner {
             region_map: Default::default(),
             region_buckets: HashMap::default(),
             store_stat: StoreStat::default(),
+            store_map: HashMap::default(),
             start_ts: UnixSecs::now(),
             scheduler,
             concurrency_manager,
@@ -502,7 +519,37 @@ impl PdRunner {
             .region_keys_read
             .observe(region_stat.read_keys as f64);
 
-        PdRunner::set_storage_size_metric(&region, Some(region_stat.approximate_kv_size));
+        for p in region.get_peers() {
+            let store_id = p.get_store_id();
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.store_map.entry(store_id)
+            {
+                let resp = self.pd_client.get_store(store_id);
+                match resp {
+                    Ok(store) => {
+                        let is_tiflash = store.get_labels().iter().any(|label| {
+                            label.get_key() == "engine" && label.get_value() == "tiflash"
+                        });
+                        entry.insert(is_tiflash);
+                    }
+                    Err(e) => {
+                        error!("failed to get store from pd"; "store_id" => store_id, "err" => ?e);
+                    }
+                }
+            }
+        }
+
+        let has_tiflash_replicas = region.get_peers().iter().any(|p| {
+            let store_id = p.get_store_id();
+            self.store_map
+                .get(&store_id)
+                .map_or(false, |is_tiflash| *is_tiflash)
+        });
+
+        PdRunner::set_storage_size_metric(
+            &region,
+            Some(region_stat.approximate_kv_size),
+            has_tiflash_replicas,
+        );
 
         let changed = self
             .region_map
@@ -548,7 +595,11 @@ impl PdRunner {
         self.remote.spawn(f);
     }
 
-    pub fn set_storage_size_metric(region: &metapb::Region, kv_size: Option<u64>) {
+    pub fn set_storage_size_metric(
+        region: &metapb::Region,
+        kv_size: Option<u64>,
+        has_tiflash_replicas: bool,
+    ) {
         let keyspace_id = rfengine::get_region_keyspace_id_str(region);
         let region_id = region.get_id();
         let region_id_string = region_id.to_string();
@@ -564,6 +615,11 @@ impl PdRunner {
                             region_id_str,
                             keyspace_id_str,
                         ]);
+                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                            "tiflash_used",
+                            region_id_str,
+                            keyspace_id_str,
+                        ]);
                     }
                     Some(size) => {
                         debug!(
@@ -571,10 +627,15 @@ impl PdRunner {
                             "region_id_str" => region_id_str,
                             "keyspace_id_str" => keyspace_id_str,
                             "kv_size"=>size,
+                            "has_tiflash_replicas" => has_tiflash_replicas,
                         );
                         STORE_SIZE_GAUGE_VEC
                             .with_label_values(&["used", region_id_str, keyspace_id_str])
                             .set(size as i64);
+                        let tiflash_size = if has_tiflash_replicas { size } else { 0 };
+                        STORE_SIZE_GAUGE_VEC
+                            .with_label_values(&["tiflash_used", region_id_str, keyspace_id_str])
+                            .set(tiflash_size as i64);
                     }
                 }
             }
@@ -1134,37 +1195,56 @@ impl PdRunner {
     }
 
     fn handle_sync_region(
-        &mut self,
-        keyspace_id: Option<u32>,
+        &self,
+        start: Vec<u8>,
+        mut end: Vec<u8>,
+        limit: usize,
+        reverse: bool,
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     ) {
-        let (start, end) = if let Some(keyspace_id) = keyspace_id {
-            let mut prefix: [u8; 4] = keyspace_id.to_be_bytes();
-            prefix[0] = api_version::api_v2::TXN_KEY_PREFIX;
-            let start = prefix.to_vec();
-            let mut end = start.clone();
+        if end.is_empty() {
             end.extend_from_slice(GLOBAL_SHARD_END_KEY);
-            (start, end)
-        } else {
-            (vec![], GLOBAL_SHARD_END_KEY.to_vec())
-        };
-        let regions = self.region_map.get_regions_in_range(start, end);
+        }
+        let regions = self.region_map.scan_regions(start, end, limit, reverse);
+        let resp = self.make_sync_region_resp(regions);
+        callback(resp);
+    }
+
+    fn handle_sync_region_by_id(
+        &self,
+        region_id: u64,
+        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
+    ) {
+        let region = self.region_map.regions.get(&region_id);
+        let resp = self.make_sync_region_resp(region.into_iter().collect());
+        callback(resp);
+    }
+
+    fn make_sync_region_resp(&self, regions: Vec<&Region>) -> SyncRegionResponse {
         let mut resp_regions = Vec::with_capacity(regions.len());
         let mut resp_stats = Vec::with_capacity(regions.len());
         let mut resp_leaders = Vec::with_capacity(regions.len());
         let mut resp_buckets = Vec::with_capacity(regions.len());
+        let mut resp_down_peers: Vec<pdpb::PeersStats> = Vec::with_capacity(regions.len());
+        let mut resp_pending_peers: Vec<Peers> = Vec::with_capacity(regions.len());
         for region in regions {
             resp_regions.push(region.clone());
             // The stats is used along with region, we need to push a default one if not
             // found.
             let mut region_stat = pdpb::RegionStat::new();
+            let mut down_peers = pdpb::PeersStats::new();
+            let mut pending_peers = Peers::new();
             if let Some(stats) = self.region_peers.get(&region.id) {
                 region_stat.set_bytes_read(stats.read_bytes);
                 region_stat.set_keys_read(stats.read_keys);
                 region_stat.set_bytes_written(stats.last_region_report_written_bytes);
                 region_stat.set_keys_written(stats.last_region_report_written_keys);
+                down_peers.peers = stats.down_peers.clone().into();
+                pending_peers.peers = stats.pending_peers.clone().into();
             }
             resp_stats.push(region_stat);
+            resp_down_peers.push(down_peers);
+            resp_pending_peers.push(pending_peers);
             let leader_peer = find_peer(region, self.store_id)
                 .cloned()
                 .unwrap_or_default();
@@ -1188,7 +1268,9 @@ impl PdRunner {
         resp.set_region_leaders(resp_leaders.into());
         resp.set_region_stats(resp_stats.into());
         resp.set_buckets(resp_buckets.into());
-        callback(resp);
+        resp.set_down_peers(resp_down_peers.into());
+        resp.set_pending_peers(resp_pending_peers.into());
+        resp
     }
 
     fn handle_role_changed(&mut self, region_id: u64, role: StateRole) {
@@ -1197,6 +1279,10 @@ impl PdRunner {
             .entry(region_id)
             .or_insert_with(PeerStat::default);
         peer_stat.role = role;
+        if role != StateRole::Leader {
+            peer_stat.down_peers.clear();
+            peer_stat.pending_peers.clear();
+        }
     }
 }
 
@@ -1268,6 +1354,9 @@ impl Runnable for PdRunner {
                     let unix_secs_now = UnixSecs::now();
                     peer_stat.last_region_report_ts = unix_secs_now;
 
+                    peer_stat.down_peers = hb_task.down_peers.clone();
+                    peer_stat.pending_peers = hb_task.pending_peers.clone();
+
                     if last_report_ts.is_zero() {
                         last_report_ts = self.start_ts;
                     }
@@ -1299,7 +1388,10 @@ impl Runnable for PdRunner {
                         cpu_usage: 0,
                     },
                     hb_task.replication_status,
-                )
+                );
+                if let Some(bucket_stat) = hb_task.bucket_stat {
+                    self.handle_report_region_buckets(bucket_stat);
+                }
             }
             PdTask::StoreHeartbeat {
                 stats,
@@ -1317,14 +1409,20 @@ impl Runnable for PdRunner {
                 txn_ext,
             } => self.handle_update_max_timestamp(region_id, initial_status, txn_ext),
             PdTask::UpdateSafeTs => self.handle_update_safe_ts(),
-            PdTask::ReportBuckets(buckets) => {
-                self.handle_report_region_buckets(buckets);
-            }
             PdTask::SyncRegion {
-                keyspace_id,
+                start,
+                end,
+                limit,
+                reverse,
                 callback,
             } => {
-                self.handle_sync_region(keyspace_id, callback);
+                self.handle_sync_region(start, end, limit, reverse, callback);
+            }
+            PdTask::SyncRegionById {
+                region_id,
+                callback,
+            } => {
+                self.handle_sync_region_by_id(region_id, callback);
             }
             PdTask::RoleChanged { region_id, role } => {
                 self.handle_role_changed(region_id, role);

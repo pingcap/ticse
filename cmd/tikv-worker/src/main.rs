@@ -13,11 +13,16 @@ use std::{
 };
 
 use clap::{App, Arg, ArgMatches};
+use flate2::{write::GzEncoder, Compression};
 use grpcio::EnvBuilder;
-use http::Uri;
+use http::{
+    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
+    HeaderValue, Request, Response, Uri,
+};
 use hyper::{
     body::Buf,
     service::{make_service_fn, service_fn},
+    Body,
 };
 use kvengine::{
     dfs,
@@ -26,21 +31,30 @@ use kvengine::{
 };
 use kvproto::metapb::Store;
 use pd_client::{PdClient, RpcClient};
+use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use security::{SecurityConfig, SecurityManager};
+use slog::Level;
 use slog_global::{error, info};
-use tikv_util::{config::ReadableDuration, time::Instant};
+use tikv_util::{
+    config::ReadableDuration,
+    metrics::{dump, dump_to},
+    time::Instant,
+};
 
 use crate::{
     load_data::{handle_load_data, LoadDataManager, MAX_IN_MEM_SIZE},
-    native_br::{handle_backup, handle_restore_keyspace, NativeBrManger},
+    native_br::{NativeBrConfig, NativeBrManger},
 };
 
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
+const DEFAULT_LOG_LEVEL: Level = Level::Info;
 
 fn main() {
-    init_logger(io::stdout());
+    init_logger(io::stdout(), DEFAULT_LOG_LEVEL);
+    tikv_util::metrics::monitor_process()
+        .unwrap_or_else(|e| panic!("failed to start process monitor: {}", e));
     let matches = App::new("tikv-worker")
         .about("tikv remote worker")
         .arg(
@@ -67,6 +81,14 @@ fn main() {
                 .value_name("LOGFILE")
                 .help("Sets log file")
                 .long_help("Set the log file path. If not set, logs will output to stderr"),
+        )
+        .arg(
+            Arg::with_name("log-level")
+                .short("L")
+                .long("log-level")
+                .value_name("LOGLEVEL")
+                .help("Sets log level")
+                .long_help("Set the log level [debug,info,warn,error]"),
         )
         .arg(
             Arg::with_name("pd-endpoints")
@@ -137,12 +159,16 @@ fn main() {
         None => Config::default(),
     };
 
+    override_from_args(&mut config, &matches);
+    let log_level =
+        tikv_util::logger::get_level_by_string(&config.log_level).unwrap_or(DEFAULT_LOG_LEVEL);
     if !config.log_file.is_empty() {
         let log = tikv_util::logger::file_writer(&config.log_file, 300, 0, 0, rename_by_timestamp)
             .unwrap();
-        init_logger(log);
+        init_logger(log, log_level);
+    } else if log_level != DEFAULT_LOG_LEVEL {
+        init_logger(io::stdout(), log_level);
     }
-    override_from_args(&mut config, &matches);
     config.dfs.override_from_env();
 
     // If zstd_compression_level is not set, set it to default value
@@ -203,6 +229,7 @@ fn main() {
         pd.clone(),
         dfs.clone(),
         Some(config.data_dir),
+        config.native_br.clone(),
     ));
     let server_builder = hyper::Server::builder(incoming);
     let dfs_clone = dfs.clone();
@@ -228,8 +255,16 @@ fn main() {
                         }
                         "/analyze" => handle_remote_analysis(dfs, req).await,
                         "/load_data" => handle_load_data(load_manager, req).await,
-                        "/backups" => handle_backup(br_manager, req).await,
-                        "/restore_keyspace" => handle_restore_keyspace(br_manager, req).await,
+                        "/metrics" => handle_get_metrics(req).await,
+                        native_br::BACKUPS_API_PATH => {
+                            native_br::handle_backup(br_manager, req).await
+                        }
+                        path if path.starts_with(native_br::RESTORE_KEYSPACE_API_PATH) => {
+                            native_br::handle_restore_keyspace(br_manager, req).await
+                        }
+                        path if path.starts_with(native_br::WHITELIST_API_PATH) => {
+                            native_br::handle_native_br_whitelist(br_manager, req).await
+                        }
                         _ => Ok(hyper::Response::builder()
                             .status(404)
                             .body(hyper::Body::from("Not Found"))
@@ -263,13 +298,48 @@ fn main() {
     rx.recv().unwrap().unwrap();
 }
 
-fn init_logger<W: 'static + io::Write + Send>(writer: W) {
+fn init_logger<W: 'static + io::Write + Send>(writer: W, level: Level) {
     use slog::Drain;
     let decorator = slog_term::PlainDecorator::new(writer);
     let drain = slog_term::CompactFormat::new(decorator).build();
-    let drain = std::sync::Mutex::new(drain).fuse();
+    let drain = std::sync::Mutex::new(drain).filter_level(level).fuse();
     let logger = slog::Logger::root(drain, slog::o!());
     slog_global::set_global(logger);
+}
+
+async fn handle_get_metrics(req: Request<Body>) -> hyper::Result<Response<Body>> {
+    let gz_encoding = client_accept_gzip(&req);
+    let metrics = if gz_encoding {
+        // gzip can reduce the body size to less than 1/10.
+        let mut encoder = GzEncoder::new(vec![], Compression::default());
+        dump_to(&mut encoder, true);
+        encoder.finish().unwrap()
+    } else {
+        dump(true).into_bytes()
+    };
+    let mut resp = Response::new(metrics.into());
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_FORMAT));
+    if gz_encoding {
+        resp.headers_mut()
+            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    Ok(resp)
+}
+
+// check if the client allow return response with gzip compression
+// the following logic is port from prometheus's golang:
+// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L155-L176
+fn client_accept_gzip(req: &Request<Body>) -> bool {
+    let encoding = req
+        .headers()
+        .get(ACCEPT_ENCODING)
+        .map(|enc| enc.to_str().unwrap_or_default())
+        .unwrap_or_default();
+    encoding
+        .split(',')
+        .map(|s| s.trim())
+        .any(|s| s == "gzip" || s.starts_with("gzip;"))
 }
 
 async fn handle_remote_analysis(
@@ -399,8 +469,10 @@ pub struct Config {
     pub update_interval: ReadableDuration,
     pub dfs: DFSConfig,
     pub log_file: String,
+    pub log_level: String,
     pub data_dir: String,
     pub register: bool,
+    pub native_br: NativeBrConfig,
 }
 
 impl Default for Config {
@@ -414,8 +486,10 @@ impl Default for Config {
             update_interval: ReadableDuration::minutes(10),
             dfs: DFSConfig::default(),
             log_file: String::default(),
+            log_level: String::default(),
             data_dir: String::default(),
             register: false,
+            native_br: NativeBrConfig::default(),
         }
     }
 }
@@ -463,10 +537,18 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
     }
 
     if let Some(register) = matches.value_of("register") {
-        config.register = register == "true"
+        config.register = register == "true";
     }
 
     if let Some(dir) = matches.value_of("data-dir") {
-        config.data_dir = dir.to_string()
+        config.data_dir = dir.to_string();
+    }
+
+    if let Some(log_file) = matches.value_of("log-file") {
+        config.log_file = log_file.to_string();
+    }
+
+    if let Some(log_level) = matches.value_of("log-level") {
+        config.log_level = log_level.to_string();
     }
 }

@@ -69,7 +69,7 @@ pub(crate) enum ApplyMsg {
     PendingSplit(kvenginepb::ChangeSet),
     ApplyChangeSet(kvengine::ChangeSet),
     PrepareChangeSet(kvenginepb::ChangeSet),
-    PendingPrepareMerge(kvenginepb::Snapshot),
+    PendingPrepareMerge(kvenginepb::Snapshot, u64 /* commit index */),
     PrepareCommitMerge {
         parent_snap: kvenginepb::Snapshot,
         source: kvenginepb::ChangeSet,
@@ -103,7 +103,14 @@ pub enum StoreMsg {
         callback: Box<dyn FnOnce(Vec<RegionIdVer>) + Send>,
     },
     SyncRegion {
-        keyspace_id: Option<u32>,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+        reverse: bool,
+        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
+    },
+    SyncRegionById {
+        region_id: u64,
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     },
     ApplyResult {
@@ -117,6 +124,10 @@ pub enum StoreMsg {
     },
     CheckMerge(u64),
     Stop,
+    ApplyRestoreResult {
+        region_id: u64,
+        ver: u64,
+    },
 }
 
 #[derive(Debug)]
