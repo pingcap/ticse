@@ -95,7 +95,7 @@ impl ShardMeta {
         let range = if is_keyspace_split_shard(start, end) {
             ShardRange::new(start, end, KEYSPACE_PREFIX_LEN)
         } else {
-            parent.range.clone()
+            ShardRange::new(start, end, parent.range.inner_key_off)
         };
         Self {
             id,

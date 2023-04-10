@@ -720,8 +720,7 @@ impl EngineCore {
             self.get_engine_id(),
             snap.get_properties(),
             cs.shard_ver + 1,
-            snap.start.as_slice(),
-            snap.end.as_slice(),
+            range,
             old_shard.opt.clone(),
         );
         let snap_data = new_shard.get_data();

@@ -37,7 +37,7 @@ impl Engine {
             let range = if is_keyspace_split_shard(start_key, end_key) {
                 ShardRange::new(start_key, end_key, KEYSPACE_PREFIX_LEN)
             } else {
-                old_shard.range.clone()
+                ShardRange::new(start_key, end_key, old_shard.inner_key_off)
             };
             let mut new_shard = Shard::new(
                 self.get_engine_id(),

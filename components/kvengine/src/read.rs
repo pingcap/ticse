@@ -464,6 +464,7 @@ impl SnapAccessCore {
         snap.set_data_sequence(data_sequence);
         snap.set_start(self.get_start_key().to_vec());
         snap.set_end(self.get_end_key().to_vec());
+        snap.set_inner_key_off(self.data.range.inner_key_off as u32);
         snap.set_properties(properties);
         let mut count = 0;
         let mut overlapped_count = 0;
