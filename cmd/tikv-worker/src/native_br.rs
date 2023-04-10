@@ -669,7 +669,7 @@ impl NativeBrManger {
         backup_name: String,
     ) -> Result<bool> {
         if self.get_all_restore_task().len() >= MAX_RESTORE_CONCURRENCY {
-            return Err(Error::ReachLimit(MAX_RESTORE_CONCURRENCY));
+            return Err(Error::ReachConcurrencyLimit(MAX_RESTORE_CONCURRENCY));
         }
 
         if self.context.change_restore_state(

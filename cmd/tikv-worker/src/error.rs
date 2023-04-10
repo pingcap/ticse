@@ -33,7 +33,7 @@ pub(crate) enum Error {
     #[error("datetime parse error {0}")]
     DateTimeParseError(#[from] chrono::ParseError),
     #[error("ReachLimit {0}")]
-    ReachLimit(usize),
+    ReachConcurrencyLimit(usize),
 }
 
 impl From<dfs::Error> for Error {

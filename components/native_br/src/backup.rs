@@ -297,18 +297,15 @@ pub async fn get_all_incremental_backups(
     let prefix = "backup/";
 
     let mut reach_limit = false;
-    let mut remain_size = max_count;
     loop {
         match s3fs.list(&start_key, Some(prefix)).await {
-            Ok((mut backup_files, more, next_start_after)) => {
-                if backup_files.len() > remain_size {
-                    backup_files.truncate(remain_size);
+            Ok((backup_files, more, next_start_after)) => {
+                let mut file_keys = backup_files.into_iter().map(|f| f.key).collect::<Vec<_>>();
+                files.append(&mut file_keys);
+                if files.len() > max_count {
+                    files.truncate(max_count);
                     reach_limit = true;
                 }
-                let size = backup_files.len();
-                let mut file_keys: Vec<String> = backup_files.into_iter().map(|f| f.key).collect();
-                files.append(&mut file_keys);
-                remain_size -= size;
                 if reach_limit || !more {
                     break;
                 }
