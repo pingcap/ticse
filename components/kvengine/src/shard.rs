@@ -310,7 +310,6 @@ impl Shard {
 
     pub fn get_evenly_split_keys(&self, count: usize) -> Option<Vec<Bytes>> {
         if count <= 1 {
-            info!("invalid split count"; "count" => count, "shard" => ?self.tag());
             return None;
         }
         let data = self.get_data();
@@ -320,30 +319,21 @@ impl Shard {
             .iter()
             .max_by_key(|level| level.tables.len())?;
         if max_level.tables.len() <= 1 {
-            info!(
-                "max level {} table len {}",
-                max_level.level,
-                max_level.tables.len()
-            );
             return None;
         }
         let step = (max_level.tables.len() / count).max(1);
-        let keys: Vec<Bytes> = max_level
-            .tables
-            .iter()
-            .step_by(step)
-            .skip(1)
-            .filter_map(|tbl| {
-                (self.overlap_key(tbl.smallest())).then(|| Bytes::copy_from_slice(tbl.smallest()))
-            })
-            .collect();
-        info!(
-            "max level {} step {} keys {}",
-            max_level.level,
-            step,
-            keys.len()
-        );
-        Some(keys)
+        Some(
+            max_level
+                .tables
+                .iter()
+                .step_by(step)
+                .skip(1)
+                .filter_map(|tbl| {
+                    (self.overlap_key(tbl.smallest()))
+                        .then(|| Bytes::copy_from_slice(tbl.smallest()))
+                })
+                .collect(),
+        )
     }
 
     pub fn overlap_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
