@@ -286,7 +286,8 @@ pub async fn get_all_incremental_backups(
     start_time: Option<&NaiveTime>,
     max_count: usize,
 ) -> dfs::Result<(Vec<String>, bool)> {
-    let mut files = Vec::with_capacity(max_count);
+    let reserve_size = if max_count > 1000 { 1000 } else { max_count };
+    let mut files = Vec::with_capacity(reserve_size);
     let mut start_key = format!(
         "{}/{}",
         start_date.format(INCREMENTAL_BACKUP_FOLDER_FORMAT),
