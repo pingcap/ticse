@@ -432,8 +432,11 @@ impl FlushWorker {
                     self.shards.remove(&shard_id);
                 }
                 FlushMsg::Stop => {
-                    info!("Engine flush worker receive stop msg and stop now");
-                    return;
+                    info!(
+                        "Engine {} flush worker receive stop msg and stop now",
+                        self.engine.get_engine_id()
+                    );
+                    break;
                 }
             }
         }

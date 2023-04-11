@@ -2416,8 +2416,12 @@ impl CompactRunner {
                 CompactMsg::Clear(id_ver) => self.clear(id_ver),
 
                 CompactMsg::Stop => {
-                    info!("Engine compaction worker receive stop msg and stop now");
-                },
+                    info!(
+                        "Engine {} compaction worker receive stop msg and stop now",
+                        self.engine.get_engine_id()
+                    );
+                    break;
+                }
             }
         }
     }

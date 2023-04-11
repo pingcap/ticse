@@ -209,10 +209,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Should close engine explicitly if engine is not useful anymore but process is still running.
+    /// Should close engine explicitly if engine is not useful anymore but
+    /// process is still running.
     pub fn close(&self) {
-        info!("Close kvengine {} and stop the background worker, core ref count {}",
-            self.get_engine_id(), Arc::strong_count(&self.core));
+        info!(
+            "Close kvengine {} and stop the background worker, core ref count {}",
+            self.get_engine_id(),
+            Arc::strong_count(&self.core)
+        );
         self.compact_tx.send(CompactMsg::Stop).unwrap();
         self.flush_tx.send(FlushMsg::Stop).unwrap();
         self.free_tx.send(FreeMemMsg::Stop).unwrap();
@@ -697,7 +701,7 @@ pub fn new_blob_filename(file_id: u64) -> PathBuf {
 }
 
 pub(crate) enum FreeMemMsg {
-    /// Free CfTable 
+    /// Free CfTable
     FreeMem(CfTable),
     /// Stop the free mem background worker
     Stop,
@@ -711,7 +715,7 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
             match free_rx.recv().unwrap() {
                 FreeMemMsg::FreeMem(tbl) => {
                     tables.push(tbl);
-                },
+                }
                 FreeMemMsg::Stop => {
                     drop(tables);
                     info!("Engine free mem worker receive stop msg and stop now");

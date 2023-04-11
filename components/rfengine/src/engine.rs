@@ -105,13 +105,6 @@ impl RfEngine {
     }
 }
 
-impl Drop for RfEngine {
-    fn drop(&mut self) {
-        info!("Close rfengine {} and stop the background worker, core ref {}-{}",
-            self.get_engine_id(), Arc::strong_count(&self.core), Arc::weak_count(&self.core));
-    }
-}
-
 pub struct RfEngineCore {
     pub dir: PathBuf,
 
@@ -131,12 +124,6 @@ pub struct RfEngineCore {
 pub(crate) struct WorkerHandle {
     task_sender: Sender<Task>,
     handle: Option<JoinHandle<()>>,
-}
-
-impl Drop for RfEngineCore {
-    fn drop(&mut self) {
-        info!("Drop RfEngineCore {}", self.get_engine_id());
-    }
 }
 
 impl RfEngineCore {

@@ -398,7 +398,7 @@ impl BackupCluster {
         let shards_need_load = self.get_shards_need_flush_and_truncate(store_id);
         let raw_metas = self.take_raw_metas(store_id);
 
-        if let Some(kv_engine) = &self.kv_engine {
+        if let Some(kv_engine) = self.kv_engine.as_mut() {
             if !shards_need_load.is_empty() {
                 let mut meta_iter =
                     MetaIterator::new(kv_engine.get_engine_id(), shards_need_load, raw_metas);
@@ -427,6 +427,7 @@ impl BackupCluster {
                 &mut meta_iter,
                 recoverer,
             )?;
+
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
             // Move back after flush finished.
             let shards = mem::take(&mut self.shards);
@@ -453,7 +454,6 @@ impl BackupCluster {
             rf.stop_worker();
             drop(rf);
         }
-        
         let kv_engine = self.kv_engine.take().unwrap();
         kv_engine.close();
         drop(kv_engine);
@@ -986,7 +986,10 @@ struct MetaApplier {
 
 impl Drop for MetaApplier {
     fn drop(&mut self) {
-        info!("Meta applier is dropped, engine {}", self.engine.get_engine_id());
+        info!(
+            "Meta applier is dropped, engine {}",
+            self.engine.get_engine_id()
+        );
     }
 }
 
@@ -1076,9 +1079,13 @@ impl MetaApplier {
                     }
                 }
                 StoreMsg::Stop => {
-                    info!("Restore keyspace meta applier receive stop msg and stop now");
-                    return;
-                },
+                    info!(
+                        "Engine {} restore keyspace {} meta applier receive stop msg and stop now",
+                        self.engine.get_engine_id(),
+                        self.keyspace_id
+                    );
+                    break 'outer;
+                }
                 _ => {
                     error!("unexpected msg");
                 }
