@@ -4,7 +4,6 @@ use std::{
     cmp::min,
     collections::{vec_deque, HashMap, VecDeque},
     fmt::{self, Debug, Formatter},
-    mem,
     ops::RangeBounds,
     sync::{atomic::AtomicU64, Arc, Mutex},
     time::Duration,
@@ -1053,8 +1052,11 @@ impl Applier {
             return;
         }
 
-        if let Some(apply) = self.paused_apply_queue.try_push(self.is_paused(), apply) {
+        if !self.is_paused() && !self.paused_apply_queue.is_paused() {
             self.process_apply_msg(ctx, apply);
+            return;
+        } else if let Some(split_apply) = self.paused_apply_queue.push(self.is_paused(), apply) {
+            self.process_apply_msg(ctx, split_apply);
         }
     }
 
@@ -1912,7 +1914,17 @@ impl PausedApplyQueue {
     /// Note that even if `is_paused` is true, there may be some entries can be
     /// applied.
     pub fn is_paused(&self) -> bool {
-        !self.paused_seqs_for_restore.is_empty()
+        let is_paused = !self.paused_seqs_for_restore.is_empty();
+        if !is_paused {
+            // If queue is not empty, the entries in it would have no chance to apply.
+            // It should be caused by missing to call `resume_handle_apply` on resume.
+            debug_assert!(
+                self.queue.is_empty(),
+                "PausedApplyQueue must be empty when not paused: {:?}",
+                self.queue
+            );
+        }
+        is_paused
     }
 
     pub fn pause_for_restore(&mut self, seq: u64) {
@@ -1927,21 +1939,11 @@ impl PausedApplyQueue {
         self.paused_seqs_for_restore.pop_front()
     }
 
-    fn push(&mut self, msg: MsgApply) {
-        self.queue.push_back(msg);
-    }
-
-    /// Try to push a message to the queue.
-    /// In most cases, the message will be returned directly as the applier is
-    /// not paused.
+    /// Push would return part of msg that is not paused.
     #[inline]
-    pub fn try_push(&mut self, is_applier_paused: bool, msg: MsgApply) -> Option<MsgApply> {
-        if !is_applier_paused && !self.is_paused() && self.queue.is_empty() {
-            Some(msg)
-        } else {
-            self.push(msg);
-            self.take_next(is_applier_paused)
-        }
+    pub fn push(&mut self, is_applier_paused: bool, msg: MsgApply) -> Option<MsgApply> {
+        self.queue.push_back(msg);
+        self.take_next(is_applier_paused)
     }
 
     pub fn take_next(&mut self, is_applier_paused: bool) -> Option<MsgApply> {
@@ -1953,61 +1955,23 @@ impl PausedApplyQueue {
             // Treat message with empty entries as not paused.
             // Otherwise, this message would block following available entries.
             if front
-                .entries
-                .last()
-                .map_or(true, |last| Self::entry_should_pause(last, seq))
+                .last_raft_index()
+                .map_or(true, |idx| !Self::index_should_pause(idx, seq))
             {
                 self.queue.pop_front()
-            } else if !Self::entry_should_pause(front.entries.first().unwrap(), seq) {
+            } else if Self::index_should_pause(front.first_raft_index().unwrap(), seq) {
                 None
             } else {
-                Self::split_msg(front, seq)
+                front.split_off(seq)
             }
         } else {
             self.queue.pop_front()
         }
     }
 
-    /// Split off entries & proposals with `index < seq`, and leave the rest in
-    /// the original message.
-    fn split_msg(msg: &mut MsgApply, seq: u64) -> Option<MsgApply> {
-        let pos = msg
-            .entries
-            .iter()
-            .position(|e| !Self::entry_should_pause(e, seq))
-            .unwrap_or(msg.entries.len());
-        if pos == 0 {
-            return None;
-        }
-        let mut split_entries = msg.entries.split_off(pos);
-        mem::swap(&mut split_entries, &mut msg.entries);
-
-        let cbs_pos = msg
-            .cbs
-            .iter()
-            .position(|cb| !Self::proposal_should_pause(cb, seq))
-            .unwrap_or(msg.cbs.len());
-        let mut split_cbs = msg.cbs.split_off(cbs_pos);
-        mem::swap(&mut split_cbs, &mut msg.cbs);
-
-        Some(MsgApply {
-            _region_id: msg._region_id,
-            term: msg.term,
-            entries: split_entries,
-            new_role: msg.new_role,
-            cbs: split_cbs,
-            bucket_meta: msg.bucket_meta.clone(),
-        })
-    }
-
     #[inline]
-    fn entry_should_pause(entry: &eraftpb::Entry, pause_seq: u64) -> bool {
-        entry.get_index() < pause_seq
-    }
-
-    #[inline]
-    fn proposal_should_pause(proposal: &Proposal, pause_seq: u64) -> bool {
-        proposal.index < pause_seq
+    fn index_should_pause(raft_idx: u64, pause_seq: u64) -> bool {
+        raft_idx >= pause_seq
     }
 
     /// Drain all elements in the queue regardless of the pause state.
@@ -2197,13 +2161,13 @@ mod tests {
 
         // Test try_push
         assert!(msg_is_equal(
-            &queue.try_push(false, clone_msg(&msg1)).unwrap(),
+            &queue.push(false, clone_msg(&msg1)).unwrap(),
             &msg1
         ));
-        assert!(queue.try_push(true, clone_msg(&msg1)).is_none());
-        assert!(queue.try_push(true, clone_msg(&msg2)).is_none());
+        assert!(queue.push(true, clone_msg(&msg1)).is_none());
+        assert!(queue.push(true, clone_msg(&msg2)).is_none());
         assert!(msg_is_equal(
-            &queue.try_push(false, clone_msg(&msg3)).unwrap(),
+            &queue.push(false, clone_msg(&msg3)).unwrap(),
             &msg1
         ));
 
@@ -2223,20 +2187,20 @@ mod tests {
         assert_eq!(queue.resume_for_restore(), None);
         assert!(msg_is_equal(&queue.take_next(false).unwrap(), &msg3));
 
-        // Test split_msg
+        // Test split
         queue.pause_for_restore(11);
         assert!(msg_is_equal(
-            &queue.try_push(false, clone_msg(&msg4)).unwrap(),
+            &queue.push(false, clone_msg(&msg4)).unwrap(),
             &new_msg(&[10], &[10])
         ));
         assert!(queue.take_next(false).is_none());
-        assert!(queue.try_push(false, clone_msg(&msg5_empty)).is_none());
-        assert!(queue.try_push(false, clone_msg(&msg6)).is_none());
+        assert!(queue.push(false, clone_msg(&msg5_empty)).is_none());
+        assert!(queue.push(false, clone_msg(&msg6)).is_none());
 
         assert_eq!(queue.resume_for_restore(), Some(11));
         queue.pause_for_restore(13);
         assert!(msg_is_equal(
-            &queue.try_push(false, clone_msg(&msg7)).unwrap(),
+            &queue.push(false, clone_msg(&msg7)).unwrap(),
             &new_msg(&[11, 12], &[11, 12])
         ));
 
