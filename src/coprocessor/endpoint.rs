@@ -998,6 +998,107 @@ fn parse_request_and_remote_analyze_impl<S: 'static + Snapshot, F: KvFormat>(
     }
 }
 
+pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
+    req: coppb::Request,
+    peer: Option<String>,
+    max_handle_duration: Duration,
+    quota_limiter: Arc<QuotaLimiter>,
+    snap: S,
+) -> Result<MemoryTraceGuard<coppb::Response>> {
+    let api_version = req.get_context().get_api_version();
+    dispatch_api_version!(api_version, {
+        parse_request_and_handle_remote_cop_impl::<S, API>(
+            req,
+            peer,
+            max_handle_duration,
+            quota_limiter,
+            snap,
+        ).await
+    })
+}
+
+pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
+    mut req: coppb::Request,
+    peer: Option<String>,
+    max_handle_duration: Duration,
+    quota_limiter: Arc<QuotaLimiter>,
+    snap: S,
+) -> Result<MemoryTraceGuard<coppb::Response>> {
+    let (context, data, ranges, mut start_ts) = (
+        req.take_context(),
+        req.take_data(),
+        req.take_ranges().to_vec(),
+        req.get_start_ts(),
+    );
+    let cache_match_version = if req.get_is_cache_enabled() {
+        Some(req.get_cache_if_match_version())
+    } else {
+        None
+    };
+    let req_ctx: ReqContext;
+    match req.get_tp() {
+        REQ_TYPE_DAG => {
+            let mut dag = DagRequest::default();
+            box_try!(dag.merge_from_bytes(&data));
+            let mut table_scan = false;
+            let mut is_desc_scan = false;
+            if let Some(scan) = dag.get_executors().iter().next() {
+                table_scan = scan.get_tp() == ExecType::TypeTableScan;
+                if table_scan {
+                    is_desc_scan = scan.get_tbl_scan().get_desc();
+                } else {
+                    is_desc_scan = scan.get_idx_scan().get_desc();
+                }
+            }
+            if start_ts == 0 {
+                start_ts = dag.get_start_ts_fallback();
+            }
+            let tag = if table_scan {
+                ReqTag::select
+            } else {
+                ReqTag::index
+            };
+            req_ctx = ReqContext::new(
+                tag,
+                context,
+                ranges,
+                max_handle_duration,
+                peer,
+                Some(is_desc_scan),
+                start_ts.into(),
+                cache_match_version,
+                PerfLevel::Uninitialized,
+            );
+            let data_version = snap.ext().get_data_version();
+            let store = CloudStore::new(
+                snap,
+                start_ts,
+                req_ctx.bypass_locks.clone(),
+                !req_ctx.context.get_not_fill_cache(),
+            );
+            let paging_size = match req.get_paging_size() {
+                0 => None,
+                i => Some(i),
+            };
+            let mut handler = dag::DagHandlerBuilder::new(
+                dag,
+                req_ctx.ranges.clone(),
+                store,
+                req_ctx.deadline,
+                64,
+                false,
+                req.get_is_cache_enabled(),
+                paging_size,
+                quota_limiter,
+            )
+            .data_version(data_version)
+            .build::<F>()?;
+            return handler.handle_request().await;
+        }
+        tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
+    }
+}
+
 fn make_error_batch_response(batch_resp: &mut coppb::StoreBatchTaskResponse, e: Error) {
     warn!(
         "batch cop task error-response";
