@@ -1147,6 +1147,12 @@ impl Applier {
                     "{} paused seq of restore not match",
                     self.tag()
                 );
+                info!(
+                    "{} resume after restore applied at {:?}, next sequences to pause {:?}",
+                    self.tag(),
+                    paused_seq,
+                    self.paused_apply_queue.get_paused_restore(),
+                );
             }
             if is_initial_flush && self.paused_for_rollback_merge {
                 self.paused_for_rollback_merge = false;
@@ -1236,21 +1242,10 @@ impl Applier {
                 self.last_ingest_seq = cs.sequence;
             }
             self.paused_for_ingest = true;
+        } else if cs.has_restore_shard() {
+            self.handle_prepare_restore_shard(&cs);
         }
-        if cs.has_restore_shard() {
-            // Invalidate snapshot & lock_cache, otherwise they would be inconsistent with
-            // restored data.
-            self.snap.take();
-            self.lock_cache.clear();
 
-            self.paused_apply_queue.pause_for_restore(cs.sequence);
-            info!(
-                "{} paused for restore, paused {:?}, cs {:?}",
-                self.tag(),
-                self.paused_apply_queue.get_paused_restore(),
-                cs
-            );
-        }
         self.scheduled_change_sets
             .push_back((cs.sequence, cs.has_snapshot()));
         let engine = ctx.engine.clone();
@@ -1442,6 +1437,33 @@ impl Applier {
             }
             _ => {}
         }
+    }
+
+    /// Sequence of applying:
+    ///
+    /// 1. Preprocess restore shard
+    /// 2. Prepare restore shard, pause applying of custom logs (until seq of
+    /// restore shard)
+    /// 3. Apply custom logs before seq of restore shard
+    /// 4. Apply restore shard, resume applying of custom logs
+    /// 5. Apply custom logs after seq of restore shard
+    ///
+    /// Without the pause, apply restore shard will clear the mem-table on
+    /// different applying index with other peer, and lead to data
+    /// inconsistency.
+    fn handle_prepare_restore_shard(&mut self, cs: &kvenginepb::ChangeSet) {
+        // Invalidate snapshot & lock_cache, otherwise they would be inconsistent with
+        // restored data.
+        self.snap.take();
+        self.lock_cache.clear();
+
+        // Resume after `apply_restore_shard`. See `apply_prepared_change_set`.
+        self.paused_apply_queue.pause_for_restore(cs.sequence);
+        info!(
+            "{} pause for restore, paused sequences {:?}",
+            self.tag(),
+            self.paused_apply_queue.get_paused_restore(),
+        );
     }
 }
 
