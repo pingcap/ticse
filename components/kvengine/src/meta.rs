@@ -91,10 +91,18 @@ impl ShardMeta {
         end: &[u8],
         props: &pb::Properties,
         parent: Box<ShardMeta>,
+        enable_inner_key_offset: bool,
     ) -> Self {
-        let range = if is_keyspace_split_shard(start, end) {
+        let range = if enable_inner_key_offset && is_keyspace_split_shard(start, end) {
             ShardRange::new(start, end, KEYSPACE_PREFIX_LEN)
         } else {
+            debug!(
+                "engine new_split";
+                "shard_id" => id,
+                "start_key" => format!("{:?}", start),
+                "end_key" => format!("{:?}", end),
+                "inner_key_off" => parent.range.inner_key_off
+            );
             ShardRange::new(start, end, parent.range.inner_key_off)
         };
         Self {
@@ -589,6 +597,7 @@ impl ShardMeta {
         split: &kvenginepb::Split,
         sequence: u64,
         initial_seq: u64,
+        enable_inner_key_offset: bool,
     ) -> Vec<ShardMeta> {
         let old = self;
         let new_shards_len = split.get_new_shards().len();
@@ -606,6 +615,7 @@ impl ShardMeta {
                 end_key,
                 new_shard,
                 Box::new(old.clone()),
+                enable_inner_key_offset,
             );
             meta.engine_id = self.engine_id;
             if id == old.id {

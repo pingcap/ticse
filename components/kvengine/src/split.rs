@@ -34,9 +34,18 @@ impl Engine {
                 split.get_keys(),
                 i,
             );
-            let range = if is_keyspace_split_shard(start_key, end_key) {
+            let range = if self.core.opts.enable_inner_key_offset
+                && is_keyspace_split_shard(start_key, end_key)
+            {
                 ShardRange::new(start_key, end_key, KEYSPACE_PREFIX_LEN)
             } else {
+                debug!(
+                    "engine split";
+                    "shard_id" => old_shard.id,
+                    "start_key" => format!("{:?}", start_key),
+                    "end_key" => format!("{:?}", end_key),
+                    "inner_key_off" => old_shard.inner_key_off
+                );
                 ShardRange::new(start_key, end_key, old_shard.inner_key_off)
             };
             let mut new_shard = Shard::new(
