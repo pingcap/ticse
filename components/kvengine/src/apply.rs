@@ -222,7 +222,7 @@ impl EngineCore {
                 old_data.cfs.clone(),
             );
             shard.set_data(new_data);
-            self.free_tx.send(last).unwrap();
+            self.free_tx.send(FreeMemMsg::FreeMem(last)).unwrap();
         }
     }
 
@@ -237,7 +237,7 @@ impl EngineCore {
             let flushed =
                 version > 0 && version <= initial_flush.base_version + initial_flush.data_sequence;
             if flushed {
-                self.free_tx.send(x.clone()).unwrap();
+                self.free_tx.send(FreeMemMsg::FreeMem(x.clone())).unwrap();
             }
             !flushed
         });
@@ -432,6 +432,7 @@ impl EngineCore {
         data: &ShardData,
         cs: &ChangeSet,
         tc: &pb::TableChange,
+        del_files: &mut HashMap<u64, bool>,
     ) -> (Vec<L0Table>, [ShardCf; 3]) {
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();
@@ -454,7 +455,14 @@ impl EngineCore {
 
         for ((cf, level), (deletes, creates)) in grouped {
             if level == 0 {
-                new_l0s.retain(|l0| !deletes.contains(&l0.id()));
+                new_l0s.retain(|l0| {
+                    let is_deleted = deletes.contains(&l0.id());
+                    if is_deleted {
+                        del_files
+                            .insert(l0.id(), data.cover_full_table(l0.smallest(), l0.biggest()));
+                    }
+                    !is_deleted
+                });
                 new_l0s.extend(
                     creates
                         .clone()
@@ -465,7 +473,13 @@ impl EngineCore {
             } else {
                 let old_level = new_cfs[cf].get_level(level);
                 let mut new_level_tables = old_level.tables.as_ref().clone();
-                new_level_tables.retain(|t| !deletes.contains(&t.id()));
+                new_level_tables.retain(|t| {
+                    let is_deleted = deletes.contains(&t.id());
+                    if is_deleted {
+                        del_files.insert(t.id(), data.cover_full_table(t.smallest(), t.biggest()));
+                    }
+                    !is_deleted
+                });
                 new_level_tables.extend(
                     creates
                         .into_iter()
@@ -484,7 +498,8 @@ impl EngineCore {
         assert!(cs.has_destroy_range());
         let data = shard.get_data();
         let tc = cs.get_destroy_range();
-        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
+        let mut del_files = HashMap::new();
+        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc, &mut del_files);
 
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value());
@@ -502,11 +517,6 @@ impl EngineCore {
         let new_del_prefixes = new_data.del_prefixes.marshal();
         shard.set_data(new_data);
         shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
-        let del_files = tc
-            .get_table_deletes()
-            .iter()
-            .map(|deleted| (deleted.get_id(), true))
-            .collect();
         self.remove_dfs_files(shard, del_files);
     }
 
@@ -515,7 +525,8 @@ impl EngineCore {
         assert!(cs.has_truncate_ts());
         let data = shard.get_data();
         let tc = cs.get_truncate_ts();
-        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
+        let mut del_files = HashMap::new();
+        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc, &mut del_files);
         assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
         let mut new_truncate_ts = data.truncate_ts;
         let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
@@ -538,11 +549,6 @@ impl EngineCore {
         if new_truncate_ts.is_none() {
             shard.set_property(TRUNCATE_TS_KEY, b"");
         }
-        let del_files = tc
-            .get_table_deletes()
-            .iter()
-            .map(|deleted| (deleted.get_id(), true))
-            .collect();
         self.remove_dfs_files(shard, del_files);
     }
 
@@ -551,7 +557,8 @@ impl EngineCore {
         assert!(cs.has_trim_over_bound());
         let data = shard.get_data();
         let tc = cs.get_trim_over_bound();
-        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc);
+        let mut del_files = HashMap::new();
+        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc, &mut del_files);
         let new_data = ShardData::new(
             shard.start.clone(),
             shard.end.clone(),
@@ -565,11 +572,6 @@ impl EngineCore {
         );
         shard.set_data(new_data);
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
-        let del_files = tc
-            .get_table_deletes()
-            .iter()
-            .map(|deleted| (deleted.get_id(), true))
-            .collect();
         self.remove_dfs_files(shard, del_files);
     }
 
@@ -629,19 +631,22 @@ impl EngineCore {
         let opts = dfs::Options::new(shard.id, shard.ver);
         let runtime = fs.get_runtime();
         for (id, cover) in del_files {
+            self.set_local_file_mtime(id);
             if cover {
                 let file_len = self.local_file_len(id);
-                self.remove_local_file(id);
                 let fs_n = fs.clone();
                 runtime.spawn(async move { fs_n.remove(id, file_len, opts).await });
             }
         }
     }
 
-    fn remove_local_file(&self, file_id: u64) {
-        let local_file_path = self.local_sst_file_path(file_id);
-        if let Err(err) = std::fs::remove_file(local_file_path) {
-            error!("failed to remove local file {:?}", err);
+    // On remove local file, we need to retain the file for a while as SnapAccess
+    // hold the file may reopen it, update the mtime so local file gc worker
+    // will delay the remove.
+    fn set_local_file_mtime(&self, file_id: u64) {
+        let path = self.local_sst_file_path(file_id);
+        if let Err(err) = filetime::set_file_mtime(path, filetime::FileTime::now()) {
+            error!("failed to set local file mtime {} {:?}", file_id, err);
         }
     }
 
@@ -753,7 +758,7 @@ impl EngineCore {
 
         let mut old_mem_tbls = old_data.mem_tbls.clone();
         for mem_tbl in old_mem_tbls.drain(..) {
-            self.free_tx.send(mem_tbl).unwrap();
+            self.free_tx.send(FreeMemMsg::FreeMem(mem_tbl)).unwrap();
         }
 
         self.refresh_shard_states(&new_shard);
