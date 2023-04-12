@@ -1882,7 +1882,7 @@ pub struct ApplyMetrics {
 #[derive(Default)]
 pub(crate) struct PausedApplyQueue {
     queue: VecDeque<MsgApply>,
-    paused_for_restore: VecDeque<u64>,
+    paused_seqs_for_restore: VecDeque<u64>,
     // TODO: move Applier.paused_for_xxx to here.
 }
 
@@ -1890,22 +1890,22 @@ impl PausedApplyQueue {
     /// Note that even if `is_paused` is true, there may be some entries can be
     /// applied.
     pub fn is_paused(&self) -> bool {
-        !self.paused_for_restore.is_empty()
+        !self.paused_seqs_for_restore.is_empty()
     }
 
     pub fn pause_for_restore(&mut self, seq: u64) {
-        self.paused_for_restore.push_back(seq);
+        self.paused_seqs_for_restore.push_back(seq);
     }
 
     pub fn get_paused_restore(&self) -> (&[u64], &[u64]) {
-        self.paused_for_restore.as_slices()
+        self.paused_seqs_for_restore.as_slices()
     }
 
     pub fn resume_for_restore(&mut self) -> Option<u64> {
-        self.paused_for_restore.pop_front()
+        self.paused_seqs_for_restore.pop_front()
     }
 
-    pub fn push(&mut self, msg: MsgApply) {
+    fn push(&mut self, msg: MsgApply) {
         self.queue.push_back(msg);
     }
 
@@ -1926,13 +1926,17 @@ impl PausedApplyQueue {
         if is_applier_paused || self.queue.is_empty() {
             return None;
         }
-        if let Some(&seq) = self.paused_for_restore.front() {
+        if let Some(&seq) = self.paused_seqs_for_restore.front() {
             let front = self.queue.front_mut().unwrap();
             // Treat message with empty entries as not paused.
             // Otherwise, this message would block following available entries.
-            if front.entries.last().map_or(true, |e| e.get_index() < seq) {
+            if front
+                .entries
+                .last()
+                .map_or(true, |last| Self::entry_should_pause(last, seq))
+            {
                 self.queue.pop_front()
-            } else if front.entries.first().unwrap().get_index() < seq {
+            } else if !Self::entry_should_pause(front.entries.first().unwrap(), seq) {
                 None
             } else {
                 Self::split_msg(front, seq)
@@ -1948,7 +1952,7 @@ impl PausedApplyQueue {
         let pos = msg
             .entries
             .iter()
-            .position(|e| e.get_index() >= seq)
+            .position(|e| !Self::entry_should_pause(e, seq))
             .unwrap_or(msg.entries.len());
         if pos == 0 {
             return None;
@@ -1959,7 +1963,7 @@ impl PausedApplyQueue {
         let cbs_pos = msg
             .cbs
             .iter()
-            .position(|cb| cb.index >= seq)
+            .position(|cb| !Self::proposal_should_pause(cb, seq))
             .unwrap_or(msg.cbs.len());
         let mut split_cbs = msg.cbs.split_off(cbs_pos);
         mem::swap(&mut split_cbs, &mut msg.cbs);
@@ -1968,15 +1972,25 @@ impl PausedApplyQueue {
             _region_id: msg._region_id,
             term: msg.term,
             entries: split_entries,
-            new_role: msg.new_role.clone(),
+            new_role: msg.new_role,
             cbs: split_cbs,
             bucket_meta: msg.bucket_meta.clone(),
         })
     }
 
+    #[inline]
+    fn entry_should_pause(entry: &eraftpb::Entry, pause_seq: u64) -> bool {
+        entry.get_index() < pause_seq
+    }
+
+    #[inline]
+    fn proposal_should_pause(proposal: &Proposal, pause_seq: u64) -> bool {
+        proposal.index < pause_seq
+    }
+
     /// Drain all elements in the queue regardless of the pause state.
     /// Used on destroy only.
-    pub fn drain<R>(&mut self, range: R) -> vec_deque::Drain<MsgApply>
+    pub fn drain<R>(&mut self, range: R) -> vec_deque::Drain<'_, MsgApply>
     where
         R: RangeBounds<usize>,
     {
@@ -1984,103 +1998,234 @@ impl PausedApplyQueue {
     }
 }
 
-#[test]
-fn test_mem_table_state() {
-    // Test that
-    #[derive(Clone, Copy, Debug)]
-    struct Case {
-        size_kb: u64,
-        propose_time: Option<u64>,
-        switch_time: Option<u64>,
-        check_time: u64,
-        check_result: bool,
-    }
-    impl Case {
-        fn new(size_kb: u64) -> Self {
-            Case {
-                size_kb,
-                propose_time: None,
-                switch_time: None,
-                check_time: 0,
-                check_result: false,
+#[cfg(test)]
+mod tests {
+    use raft_proto::eraftpb::Entry;
+
+    use super::*;
+
+    #[test]
+    fn test_mem_table_state() {
+        // Test that
+        #[derive(Clone, Copy, Debug)]
+        struct Case {
+            size_kb: u64,
+            propose_time: Option<u64>,
+            switch_time: Option<u64>,
+            check_time: u64,
+            check_result: bool,
+        }
+        impl Case {
+            fn new(size_kb: u64) -> Self {
+                Case {
+                    size_kb,
+                    propose_time: None,
+                    switch_time: None,
+                    check_time: 0,
+                    check_result: false,
+                }
+            }
+
+            fn propose_at(&self, secs: u64) -> Self {
+                let mut c = *self;
+                c.propose_time = Some(secs);
+                c
+            }
+
+            fn switch_at(&self, secs: u64) -> Self {
+                let mut c = *self;
+                c.switch_time = Some(secs);
+                c
+            }
+
+            fn check_at(&self, secs: u64) -> Self {
+                let mut c = *self;
+                c.check_time = secs;
+                c
+            }
+
+            fn result(&self, b: bool) -> Self {
+                let mut c = *self;
+                c.check_result = b;
+                c
             }
         }
 
-        fn propose_at(&self, secs: u64) -> Self {
-            let mut c = *self;
-            c.propose_time = Some(secs);
-            c
-        }
-
-        fn switch_at(&self, secs: u64) -> Self {
-            let mut c = *self;
-            c.switch_time = Some(secs);
-            c
-        }
-
-        fn check_at(&self, secs: u64) -> Self {
-            let mut c = *self;
-            c.check_time = secs;
-            c
-        }
-
-        fn result(&self, b: bool) -> Self {
-            let mut c = *self;
-            c.check_result = b;
-            c
+        let cases = vec![
+            // check mem size bound
+            Case::new(0).result(false),
+            // check propose
+            Case::new(129 * 1024)
+                .propose_at(0)
+                .check_at(3)
+                .result(false),
+            Case::new(129 * 1024)
+                .propose_at(0)
+                .check_at(11)
+                .result(true),
+            // check switched
+            Case::new(32 * 1024).check_at(39).result(false),
+            Case::new(32 * 1024).check_at(41).result(true),
+            Case::new(8 * 1024)
+                .switch_at(100)
+                .check_at(259)
+                .result(false),
+            Case::new(8 * 1024)
+                .switch_at(100)
+                .check_at(261)
+                .result(true),
+            Case::new(4 * 1024).check_at(319).result(false),
+            Case::new(4 * 1024).check_at(321).result(true),
+            Case::new(2 * 1024).check_at(639).result(false),
+            Case::new(2 * 1024).check_at(641).result(true),
+            Case::new(1024).check_at(1279).result(false),
+            Case::new(1024).check_at(1281).result(true),
+            Case::new(256).check_at(5119).result(false),
+            Case::new(256).check_at(5121).result(true),
+            Case::new(64).check_at(20479).result(false),
+            Case::new(64).check_at(20481).result(true),
+            Case::new(1).check_at(23 * 60 * 60).result(false),
+            Case::new(1).check_at(25 * 60 * 60).result(true),
+        ];
+        for case in cases {
+            let mut states = MemTableState::new(case.size_kb * 1024);
+            states.proposed_time = case
+                .propose_time
+                .map(|secs| Instant::now() + Duration::from_secs(secs));
+            states.last_switch_time = case
+                .switch_time
+                .map(|secs| Instant::now() + Duration::from_secs(secs));
+            let check_time = Instant::now() + Duration::from_secs(case.check_time);
+            assert_eq!(
+                states.need_switch(check_time),
+                case.check_result,
+                "{:?}",
+                case
+            );
         }
     }
 
-    let cases = vec![
-        // check mem size bound
-        Case::new(0).result(false),
-        // check propose
-        Case::new(129 * 1024)
-            .propose_at(0)
-            .check_at(3)
-            .result(false),
-        Case::new(129 * 1024)
-            .propose_at(0)
-            .check_at(11)
-            .result(true),
-        // check switched
-        Case::new(32 * 1024).check_at(39).result(false),
-        Case::new(32 * 1024).check_at(41).result(true),
-        Case::new(8 * 1024)
-            .switch_at(100)
-            .check_at(259)
-            .result(false),
-        Case::new(8 * 1024)
-            .switch_at(100)
-            .check_at(261)
-            .result(true),
-        Case::new(4 * 1024).check_at(319).result(false),
-        Case::new(4 * 1024).check_at(321).result(true),
-        Case::new(2 * 1024).check_at(639).result(false),
-        Case::new(2 * 1024).check_at(641).result(true),
-        Case::new(1024).check_at(1279).result(false),
-        Case::new(1024).check_at(1281).result(true),
-        Case::new(256).check_at(5119).result(false),
-        Case::new(256).check_at(5121).result(true),
-        Case::new(64).check_at(20479).result(false),
-        Case::new(64).check_at(20481).result(true),
-        Case::new(1).check_at(23 * 60 * 60).result(false),
-        Case::new(1).check_at(25 * 60 * 60).result(true),
-    ];
-    for case in cases {
-        let mut states = MemTableState::new(case.size_kb * 1024);
-        states.proposed_time = case
-            .propose_time
-            .map(|secs| Instant::now() + Duration::from_secs(secs));
-        states.last_switch_time = case
-            .switch_time
-            .map(|secs| Instant::now() + Duration::from_secs(secs));
-        let check_time = Instant::now() + Duration::from_secs(case.check_time);
-        assert_eq!(
-            states.need_switch(check_time),
-            case.check_result,
-            "{:?}",
-            case
-        );
+    #[test]
+    fn test_paused_apply_queue() {
+        fn new_msg(entry_indexes: &[u64], cb_indexes: &[u64]) -> MsgApply {
+            let entries = entry_indexes
+                .iter()
+                .map(|&index| Entry {
+                    index,
+                    ..Default::default()
+                })
+                .collect();
+            let cbs = cb_indexes
+                .iter()
+                .map(|&index| Proposal {
+                    is_conf_change: false,
+                    index,
+                    term: 0,
+                    cb: Callback::None,
+                    propose_time: None,
+                    must_pass_epoch_check: false,
+                })
+                .collect();
+            MsgApply {
+                _region_id: 0,
+                term: 0,
+                entries,
+                new_role: None,
+                cbs,
+                bucket_meta: None,
+            }
+        }
+
+        fn clone_msg(msg: &MsgApply) -> MsgApply {
+            new_msg(
+                msg.entries
+                    .iter()
+                    .map(|e| e.index)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                msg.cbs
+                    .iter()
+                    .map(|cb| cb.index)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+            )
+        }
+
+        #[must_use]
+        fn msg_is_equal(msg1: &MsgApply, msg2: &MsgApply) -> bool {
+            msg1.entries == msg2.entries
+                && msg1.cbs.len() == msg2.cbs.len()
+                && msg1
+                    .cbs
+                    .iter()
+                    .zip(msg2.cbs.iter())
+                    .all(|(cb1, cb2)| cb1.index == cb2.index)
+        }
+
+        let mut queue = PausedApplyQueue::default();
+        assert!(!queue.is_paused());
+
+        let msg1 = new_msg(&[1, 2, 3], &[1, 2, 3]);
+        let msg2 = new_msg(&[4, 5, 6], &[4, 5, 6]);
+        let msg3 = new_msg(&[7, 8, 9], &[7, 8, 9]);
+        let msg4 = new_msg(&[10, 11, 12], &[10, 11, 12]);
+        let msg5_empty = new_msg(&[], &[]);
+        let msg6 = new_msg(&[13, 14, 15], &[13, 14, 15]);
+        let msg7 = new_msg(&[16, 17, 18], &[16, 17, 18]);
+
+        // Test try_push
+        assert!(msg_is_equal(
+            &queue.try_push(false, clone_msg(&msg1)).unwrap(),
+            &msg1
+        ));
+        assert!(queue.try_push(true, clone_msg(&msg1)).is_none());
+        assert!(queue.try_push(true, clone_msg(&msg2)).is_none());
+        assert!(msg_is_equal(
+            &queue.try_push(false, clone_msg(&msg3)).unwrap(),
+            &msg1
+        ));
+
+        // Test take_next with is_applier_paused=true
+        assert!(queue.take_next(true).is_none());
+        assert!(msg_is_equal(&queue.take_next(false).unwrap(), &msg2));
+
+        // Test take_next with restore paused
+        queue.pause_for_restore(1);
+        assert!(queue.take_next(true).is_none());
+        assert!(queue.take_next(false).is_none());
+
+        queue.pause_for_restore(7);
+        assert_eq!(queue.resume_for_restore(), Some(1));
+        assert!(queue.take_next(false).is_none());
+        assert_eq!(queue.resume_for_restore(), Some(7));
+        assert_eq!(queue.resume_for_restore(), None);
+        assert!(msg_is_equal(&queue.take_next(false).unwrap(), &msg3));
+
+        // Test split_msg
+        queue.pause_for_restore(11);
+        assert!(msg_is_equal(
+            &queue.try_push(false, clone_msg(&msg4)).unwrap(),
+            &new_msg(&[10], &[10])
+        ));
+        assert!(queue.take_next(false).is_none());
+        assert!(queue.try_push(false, clone_msg(&msg5_empty)).is_none());
+        assert!(queue.try_push(false, clone_msg(&msg6)).is_none());
+
+        assert_eq!(queue.resume_for_restore(), Some(11));
+        queue.pause_for_restore(13);
+        assert!(msg_is_equal(
+            &queue.try_push(false, clone_msg(&msg7)).unwrap(),
+            &new_msg(&[11, 12], &[11, 12])
+        ));
+
+        // Test empty entries
+        assert!(msg_is_equal(&queue.take_next(false).unwrap(), &msg5_empty));
+
+        // Test drain
+        let mut drained_entries = vec![];
+        for msg in queue.drain(..) {
+            drained_entries.extend(msg.entries.iter().map(|e| e.get_index()));
+        }
+        assert_eq!(drained_entries, (13..=18).collect::<Vec<_>>());
     }
 }
