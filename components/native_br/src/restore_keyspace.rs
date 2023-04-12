@@ -457,6 +457,7 @@ impl BackupCluster {
         let kv_engine = self.kv_engine.take().unwrap();
         kv_engine.close();
         drop(kv_engine);
+        // Receiver cannot get err msg even close_sender, send Stop msg instead.
         if let Some(sender) = &self.meta_sender {
             sender.send(StoreMsg::Stop).unwrap();
         }
