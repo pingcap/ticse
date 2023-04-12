@@ -458,7 +458,8 @@ impl EngineCore {
                 new_l0s.retain(|l0| {
                     let is_deleted = deletes.contains(&l0.id());
                     if is_deleted {
-                        del_files.insert(l0.id(), data.cover_full_table(l0.smallest(), l0.biggest()));
+                        del_files
+                            .insert(l0.id(), data.cover_full_table(l0.smallest(), l0.biggest()));
                     }
                     !is_deleted
                 });
