@@ -2,8 +2,10 @@
 
 use std::{
     cmp::min,
-    collections::{HashMap, VecDeque},
+    collections::{vec_deque, HashMap, VecDeque},
     fmt::{self, Debug, Formatter},
+    mem,
+    ops::RangeBounds,
     sync::{atomic::AtomicU64, Arc, Mutex},
     time::Duration,
     vec::Drain,
@@ -230,7 +232,7 @@ pub(crate) struct Applier {
 
     pub(crate) pending_split: HashMap<u64, kvenginepb::ChangeSet>,
 
-    pub(crate) paused_for_ingest_or_restore: bool,
+    pub(crate) paused_for_ingest: bool,
 
     pub(crate) prepare_merge_parent_snap:
         VecDeque<(kvenginepb::Snapshot, u64 /* commit index */)>,
@@ -243,7 +245,7 @@ pub(crate) struct Applier {
 
     pub(crate) commit_merge_source_tables: HashMap<u64, ChangeSet>,
 
-    pub(crate) paused_apply_queue: Vec<MsgApply>,
+    pub(crate) paused_apply_queue: PausedApplyQueue,
 
     // The sequence of snapshot change set can be equal to other types, so we use
     // (sequence, is_snapshot) to track.
@@ -257,7 +259,7 @@ pub(crate) struct Applier {
 
     last_property_term: u64,
 
-    last_ingest_or_restore_seq: u64,
+    last_ingest_seq: u64,
 
     buckets: Option<BucketStat>,
 }
@@ -1040,22 +1042,23 @@ impl Applier {
     }
 
     fn is_paused(&self) -> bool {
-        self.paused_for_ingest_or_restore
-            || self.paused_for_commit_merge
-            || self.paused_for_rollback_merge
+        self.paused_for_ingest || self.paused_for_commit_merge || self.paused_for_rollback_merge
     }
 
-    fn handle_apply(&mut self, ctx: &mut ApplyContext, mut apply: MsgApply) {
+    fn handle_apply(&mut self, ctx: &mut ApplyContext, apply: MsgApply) {
         if (apply.entries.is_empty() && apply.new_role.is_none())
             || self.pending_remove
             || self.stopped
         {
             return;
         }
-        if self.is_paused() {
-            self.paused_apply_queue.push(apply);
-            return;
+
+        if let Some(apply) = self.paused_apply_queue.try_push(self.is_paused(), apply) {
+            self.process_apply_msg(ctx, apply);
         }
+    }
+
+    fn process_apply_msg(&mut self, ctx: &mut ApplyContext, mut apply: MsgApply) {
         self.metrics = ApplyMetrics::default();
         if let Some(meta) = apply.bucket_meta.clone() {
             let bucket_stats = new_bucket_write_stats(&meta);
@@ -1070,6 +1073,12 @@ impl Applier {
         }
         if self.pending_remove {
             self.destroy();
+        }
+    }
+
+    fn resume_handle_apply(&mut self, ctx: &mut ApplyContext) {
+        while let Some(apply) = self.paused_apply_queue.take_next(self.is_paused()) {
+            self.process_apply_msg(ctx, apply);
         }
     }
 
@@ -1099,7 +1108,8 @@ impl Applier {
         while let Some(cs) = self.take_prepared_change_set() {
             let seq = cs.sequence;
             let cs_pb = cs.change_set.clone();
-            let is_ingest_or_restore = cs.has_ingest_files() || cs.has_restore_shard();
+            let is_ingest = cs.has_ingest_files();
+            let is_restore_shard = cs.has_restore_shard();
             let is_initial_flush = cs.has_initial_flush();
             let result = if cs.has_snapshot() {
                 self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
@@ -1126,16 +1136,23 @@ impl Applier {
                 PeerMsg::ApplyChangeSetResult(result.map(|()| cs_pb)),
             );
 
-            if is_ingest_or_restore && self.last_ingest_or_restore_seq == seq {
-                self.paused_for_ingest_or_restore = false;
+            if is_ingest && self.last_ingest_seq == seq {
+                self.paused_for_ingest = false;
+            }
+            if is_restore_shard {
+                let paused_seq = self.paused_apply_queue.resume_for_restore();
+                debug_assert_eq!(
+                    paused_seq,
+                    Some(seq),
+                    "{} paused seq of restore not match",
+                    self.tag()
+                );
             }
             if is_initial_flush && self.paused_for_rollback_merge {
                 self.paused_for_rollback_merge = false;
             }
-            if !self.is_paused() && !self.paused_apply_queue.is_empty() {
-                for apply in std::mem::take(&mut self.paused_apply_queue) {
-                    self.handle_apply(ctx, apply);
-                }
+            if !self.is_paused() {
+                self.resume_handle_apply(ctx);
             }
         }
     }
@@ -1214,17 +1231,25 @@ impl Applier {
     }
 
     fn handle_prepare_change_set(&mut self, ctx: &mut ApplyContext, cs: kvenginepb::ChangeSet) {
-        if cs.has_ingest_files() || cs.has_restore_shard() {
-            if cs.sequence > self.last_ingest_or_restore_seq {
-                self.last_ingest_or_restore_seq = cs.sequence;
+        if cs.has_ingest_files() {
+            if cs.sequence > self.last_ingest_seq {
+                self.last_ingest_seq = cs.sequence;
             }
-            self.paused_for_ingest_or_restore = true;
+            self.paused_for_ingest = true;
         }
         if cs.has_restore_shard() {
             // Invalidate snapshot & lock_cache, otherwise they would be inconsistent with
             // restored data.
             self.snap.take();
             self.lock_cache.clear();
+
+            self.paused_apply_queue.pause_for_restore(cs.sequence);
+            info!(
+                "{} paused for restore, paused {:?}, cs {:?}",
+                self.tag(),
+                self.paused_apply_queue.get_paused_restore(),
+                cs
+            );
         }
         self.scheduled_change_sets
             .push_back((cs.sequence, cs.has_snapshot()));
@@ -1320,9 +1345,7 @@ impl Applier {
             self.paused_for_commit_merge = false;
         }
         if !self.is_paused() {
-            for apply in std::mem::take(&mut self.paused_apply_queue) {
-                self.handle_apply(ctx, apply);
-            }
+            self.resume_handle_apply(ctx);
             self.apply_prepared_change_set(ctx);
         }
     }
@@ -1854,6 +1877,111 @@ pub struct ApplyMetrics {
     pub written_bytes: u64,
     pub written_keys: u64,
     pub lock_cf_written_bytes: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct PausedApplyQueue {
+    queue: VecDeque<MsgApply>,
+    paused_for_restore: VecDeque<u64>,
+    // TODO: move Applier.paused_for_xxx to here.
+}
+
+impl PausedApplyQueue {
+    /// Note that even if `is_paused` is true, there may be some entries can be
+    /// applied.
+    pub fn is_paused(&self) -> bool {
+        !self.paused_for_restore.is_empty()
+    }
+
+    pub fn pause_for_restore(&mut self, seq: u64) {
+        self.paused_for_restore.push_back(seq);
+    }
+
+    pub fn get_paused_restore(&self) -> (&[u64], &[u64]) {
+        self.paused_for_restore.as_slices()
+    }
+
+    pub fn resume_for_restore(&mut self) -> Option<u64> {
+        self.paused_for_restore.pop_front()
+    }
+
+    pub fn push(&mut self, msg: MsgApply) {
+        self.queue.push_back(msg);
+    }
+
+    /// Try to push a message to the queue.
+    /// In most cases, the message will be returned directly as the applier is
+    /// not paused.
+    #[inline]
+    pub fn try_push(&mut self, is_applier_paused: bool, msg: MsgApply) -> Option<MsgApply> {
+        if !is_applier_paused && !self.is_paused() && self.queue.is_empty() {
+            Some(msg)
+        } else {
+            self.push(msg);
+            self.take_next(is_applier_paused)
+        }
+    }
+
+    pub fn take_next(&mut self, is_applier_paused: bool) -> Option<MsgApply> {
+        if is_applier_paused || self.queue.is_empty() {
+            return None;
+        }
+        if let Some(&seq) = self.paused_for_restore.front() {
+            let front = self.queue.front_mut().unwrap();
+            // Treat message with empty entries as not paused.
+            // Otherwise, this message would block following available entries.
+            if front.entries.last().map_or(true, |e| e.get_index() < seq) {
+                self.queue.pop_front()
+            } else if front.entries.first().unwrap().get_index() < seq {
+                None
+            } else {
+                Self::split_msg(front, seq)
+            }
+        } else {
+            self.queue.pop_front()
+        }
+    }
+
+    /// Split off entries & proposals with `index < seq`, and leave the rest in
+    /// the original message.
+    fn split_msg(msg: &mut MsgApply, seq: u64) -> Option<MsgApply> {
+        let pos = msg
+            .entries
+            .iter()
+            .position(|e| e.get_index() >= seq)
+            .unwrap_or(msg.entries.len());
+        if pos == 0 {
+            return None;
+        }
+        let mut split_entries = msg.entries.split_off(pos);
+        mem::swap(&mut split_entries, &mut msg.entries);
+
+        let cbs_pos = msg
+            .cbs
+            .iter()
+            .position(|cb| cb.index >= seq)
+            .unwrap_or(msg.cbs.len());
+        let mut split_cbs = msg.cbs.split_off(cbs_pos);
+        mem::swap(&mut split_cbs, &mut msg.cbs);
+
+        Some(MsgApply {
+            _region_id: msg._region_id,
+            term: msg.term,
+            entries: split_entries,
+            new_role: msg.new_role.clone(),
+            cbs: split_cbs,
+            bucket_meta: msg.bucket_meta.clone(),
+        })
+    }
+
+    /// Drain all elements in the queue regardless of the pause state.
+    /// Used on destroy only.
+    pub fn drain<R>(&mut self, range: R) -> vec_deque::Drain<MsgApply>
+    where
+        R: RangeBounds<usize>,
+    {
+        self.queue.drain(range)
+    }
 }
 
 #[test]
