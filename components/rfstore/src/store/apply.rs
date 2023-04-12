@@ -1151,7 +1151,7 @@ impl Applier {
                     "{} resume after restore applied at {:?}, next sequences to pause {:?}",
                     self.tag(),
                     paused_seq,
-                    self.paused_apply_queue.get_paused_restore(),
+                    self.paused_apply_queue.get_restore_paused_seqs(),
                 );
             }
             if is_initial_flush && self.paused_for_rollback_merge {
@@ -1457,12 +1457,12 @@ impl Applier {
         self.snap.take();
         self.lock_cache.clear();
 
-        // Resume after `apply_restore_shard`. See `apply_prepared_change_set`.
+        // Will resume after `apply_restore_shard`. See `apply_prepared_change_set`.
         self.paused_apply_queue.pause_for_restore(cs.sequence);
         info!(
             "{} pause for restore, paused sequences {:?}",
             self.tag(),
-            self.paused_apply_queue.get_paused_restore(),
+            self.paused_apply_queue.get_restore_paused_seqs(),
         );
     }
 }
@@ -1919,7 +1919,7 @@ impl PausedApplyQueue {
         self.paused_seqs_for_restore.push_back(seq);
     }
 
-    pub fn get_paused_restore(&self) -> (&[u64], &[u64]) {
+    pub fn get_restore_paused_seqs(&self) -> (&[u64], &[u64]) {
         self.paused_seqs_for_restore.as_slices()
     }
 
