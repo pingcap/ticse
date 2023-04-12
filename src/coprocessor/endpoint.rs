@@ -825,7 +825,6 @@ impl<E: Engine> Endpoint<E> {
         &self,
         mut req: coppb::DelegateRequest,
     ) -> impl Future<Output = coppb::DelegateResponse> {
-        info!("handle_delegate_request - {:?}", req);
         let mut ranges = Vec::new();
         let key_ranges = req.take_ranges().into_vec();
         for key_range in key_ranges.clone() {
@@ -835,6 +834,7 @@ impl<E: Engine> Endpoint<E> {
             );
             ranges.push(kv_range)
         }
+
         let req_ctx = ReqContext::new(
             ReqTag::select,
             req.take_context(),
@@ -858,7 +858,7 @@ impl<E: Engine> Endpoint<E> {
                         unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
                             .await?;
                     let snap_access = snapshot.get_kvengine_snap().unwrap().clone();
-                    let change_set = snap_access.marshal(ranges.as_slice());
+                    let change_set = snap_access.marshal(ranges.as_slice(), true);
                     let cloud_store = CloudStore::new(
                         snapshot,
                         req.start_ts,

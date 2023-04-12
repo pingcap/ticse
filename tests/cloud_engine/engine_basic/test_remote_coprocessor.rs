@@ -1,11 +1,20 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::thread;
+use pd_client::PdClient;
 use kvproto::coprocessor as coppb;
 use protobuf::Message;
+use rfstore::store::RegionSnapshot;
 use serde::{Deserialize, Serialize};
 use test_cloud_server::{client::ClusterClient, ServerCluster};
-
+use tikv::coprocessor::RemoteAnalysisRequest;
+use tikv_util::{info, time::Instant};
+use kvengine::{
+    dfs,
+    dfs::{DFSConfig, Dfs, S3Fs},
+    SnapAccess,
+};
+use std::sync::Arc;
 // use tikv_util::mpsc::{self, Receiver, Sender};
 use super::*;
 use crate::alloc_node_id;
@@ -69,12 +78,13 @@ pub struct Row {
 }
 
 #[cfg(test)]
-fn create_cluster() -> ServerCluster {
+fn create_cluster<F>(update_conf: F) -> (u16, ServerCluster)
+where
+    F: Fn(u16, &mut tikv::config::TikvConfig),
+ {
     let node_id = alloc_node_id();
 
-    ServerCluster::new(vec![node_id], |_, conf| {
-        conf.rocksdb.writecf.write_buffer_size = tikv_util::config::ReadableSize::kb(256);
-    })
+    (node_id, ServerCluster::new(vec![node_id], update_conf))
 }
 
 #[cfg(test)]
@@ -100,27 +110,52 @@ fn create_ranges(start: usize, end: usize) -> Vec<coppb::KeyRange> {
     vec![range]
 }
 
+#[cfg(test)]
 fn print(rows: &Vec<Row>, change_set: &kvenginepb::ChangeSet, ctx: &kvproto::kvrpcpb::Context) {
+    info!("Number of rows: {}", rows.len());
     for row in rows {
-        println!(
+        info!(
             "{:?} => {:?}",
             std::str::from_utf8(&row.key).unwrap(),
             std::str::from_utf8(&row.value).unwrap()
         );
     }
-    println!("changeset: {:?}, ctx: {:?}", change_set, ctx);
+    info!("changeset: {:?}, ctx: {:?}", change_set, ctx);
+}
+
+#[cfg(test)]
+fn load_dfs_config() -> DFSConfig {
+    let mut dfs_config = DFSConfig::default();
+
+
+    // dfs_config.s3_endpoint = "local".to_owned();
+    dfs_config.s3_endpoint = "http://localhost:8900".to_owned();
+
+    dfs_config.prefix = "cse".to_owned();
+    dfs_config.s3_key_id = "minioadmin".to_owned();
+    dfs_config.s3_secret_key = "minioadmin".to_owned();
+    dfs_config.s3_bucket = "cse".to_owned();
+    dfs_config.s3_region = "local".to_owned();
+
+    dfs_config.zstd_compression_level = "3".to_string();
+
+    info!("using DFSConfig: {:?}", dfs_config);
+
+    dfs_config
 }
 
 #[test]
 fn test_basic() {
     test_util::init_log_for_test();
 
-    let mut cluster = create_cluster();
-    let key_ranges = create_ranges(10, 15);
+    let (_, mut cluster) = create_cluster(|_, conf| {
+        conf.rocksdb.writecf.write_buffer_size = tikv_util::config::ReadableSize::kb(256)
+    });
     let mut client = cluster.new_client();
 
     insert_rows(&mut client, 0, 100);
 
+    let key_ranges = create_ranges(10, 15);
     let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
 
     print(&rows, &change_set, &ctx);
@@ -132,7 +167,9 @@ fn test_basic() {
 fn test_lock_conflict() {
     test_util::init_log_for_test();
 
-    let mut cluster = create_cluster();
+    let (_, mut cluster) = create_cluster(|_, conf| {
+        conf.rocksdb.writecf.write_buffer_size = tikv_util::config::ReadableSize::kb(256)
+    });
 
     // let breakpoint = Breakpoint::new("kv_commit");
 
@@ -147,7 +184,6 @@ fn test_lock_conflict() {
         let _ = t.join();
     }
 
-    let key_ranges = create_ranges(50, 55);
     let mut client = cluster.new_client();
 
     // breakpoint.wait(1);
@@ -159,6 +195,7 @@ fn test_lock_conflict() {
 
     // breakpoint.resume();
 
+    let key_ranges = create_ranges(50, 55);
     let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
 
     print(&rows, &change_set, &ctx);
@@ -166,4 +203,67 @@ fn test_lock_conflict() {
     cluster.stop();
 
     Breakpoint::list();
+}
+
+#[test]
+fn test_build_cloud_store() {
+    test_util::init_log_for_test();
+
+    let dfs_config = load_dfs_config();
+
+    let (_, mut cluster) = create_cluster(|_, conf| {
+        // conf.rocksdb.writecf.write_buffer_size = tikv_util::config::ReadableSize::kb(256);
+        conf.dfs = dfs_config.clone();
+    });
+
+    let _pd_client = cluster.get_pd_client();
+    let mut client = cluster.new_client();
+
+    for i in (0..5000).step_by(1000) {
+        insert_rows(&mut client,  i, i + 1000);
+        info!("inserted {} rows", i + 1000);
+    }
+
+    let key_ranges = create_ranges(10, 20);
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
+
+    print(&rows, &change_set, &ctx);
+
+    // let engine = cluster.get_kvengine(node_id);
+
+    // let cs = kvengine::ChangeSet::new(change_set);
+    // let cs = engine.prepare_change_set(change_set, false);
+    // assert!(cs.is_ok());
+    // let shard = engine.new_shard_from_change_set(cs.unwrap());
+
+    let dfs = Arc::new(kvengine::dfs::S3Fs::new(
+        dfs_config.prefix,
+        dfs_config.s3_endpoint,
+        dfs_config.s3_key_id,
+        dfs_config.s3_secret_key,
+        dfs_config.s3_region,
+        dfs_config.s3_bucket,
+    ));
+
+    let f = async {
+        let remote_req = RemoteAnalysisRequest::default();
+        let snap_access = SnapAccess::from_change_set(dfs, change_set).await;
+        let snap = RegionSnapshot::from_snapshot(snap_access);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        std::thread::spawn(move || {
+            let result =
+                tikv::coprocessor::parse_request_and_remote_analyze::<RegionSnapshot>(remote_req, snap);
+            tx.send(result).unwrap();
+        });
+
+        match rx.await.unwrap() {
+            Ok(data) => info!("Analyze Ok: {:?}", data),
+            Err(e) => panic!("Analyze failed: {:?}!", e),
+        }
+    };
+
+    futures::executor::block_on(f);
+
+    cluster.stop();
 }

@@ -774,8 +774,6 @@ impl ClusterClient {
             let mut resp = result.unwrap();
 
             if resp.has_locked() {
-                let lock_info = resp.get_locked();
-                println!("Lockied {:?}", lock_info);
                 sleep(Duration::from_millis(100));
                 continue;
             }
