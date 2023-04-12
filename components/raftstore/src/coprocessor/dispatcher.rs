@@ -12,7 +12,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use raft::eraftpb;
-use tikv_util::{box_try, debug};
+use tikv_util::box_try;
 
 use super::{split_observer::SplitObserver, *};
 use crate::store::BucketRange;
