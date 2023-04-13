@@ -1135,9 +1135,9 @@ impl Applier {
                     ("ingest", seq)
                 } else if is_restore_shard {
                     ("restore_shard", seq)
-                } else if rollback_merge_seq.is_some() {
+                } else if let Some(rollback_merge_seq) = rollback_merge_seq {
                     self.paused_for_rollback_merge = false;
-                    ("rollback_merge", rollback_merge_seq.unwrap())
+                    ("rollback_merge", rollback_merge_seq)
                 } else {
                     unreachable!()
                 };
