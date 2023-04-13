@@ -1061,7 +1061,6 @@ impl Applier {
 
         if !self.is_paused() && !self.paused_apply_queue.is_paused() {
             self.process_apply_msg(ctx, apply);
-            return;
         } else if let Some(split_apply) = self.paused_apply_queue.push(self.is_paused(), apply) {
             self.process_apply_msg(ctx, split_apply);
         }

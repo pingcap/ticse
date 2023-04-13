@@ -269,10 +269,7 @@ fn spawn_incremental_backup(
 }
 
 fn is_backup_error_retryable(err: &Error) -> bool {
-    match err {
-        Error::TopoChanged(_) | Error::HttpError(_) => true,
-        _ => false,
-    }
+    matches!(err, Error::TopoChanged(_) | Error::HttpError(_))
 }
 
 fn check_br() {

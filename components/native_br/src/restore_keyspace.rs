@@ -1197,9 +1197,11 @@ fn restore_snapshots(
         handles.push((runtime.spawn(task), start, end));
     }
 
-    let is_error_retryable = |e: &Error| match e {
-        Error::RegionVerNotMatch { .. } | Error::RegionNotFoundOrNoLeader(_) => true,
-        _ => false,
+    let is_error_retryable = |e: &Error| {
+        matches!(
+            e,
+            Error::RegionVerNotMatch { .. } | Error::RegionNotFoundOrNoLeader(_)
+        )
     };
 
     for (h, start, end) in handles {
