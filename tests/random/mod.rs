@@ -151,6 +151,41 @@ fn test_random_merge() {
     );
 }
 
+#[test]
+fn test_random_split() {
+    test_util::init_log_for_test();
+    // use 4 nodes for easier schedule merge.
+    let nodes = vec![
+        alloc_node_id(),
+        alloc_node_id(),
+        alloc_node_id(),
+        alloc_node_id(),
+    ];
+    let bucket_size_kb = 64;
+    let update_conf_fn = |_, conf: &mut TikvConfig| {
+        conf.coprocessor.region_split_size = ReadableSize::kb(192);
+        conf.coprocessor.region_bucket_size = ReadableSize::kb(bucket_size_kb);
+        conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
+        conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
+        conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
+        conf.rfengine.target_file_size = ReadableSize::mb(1);
+        conf.rfengine.batch_compression_threshold =
+            ReadableSize::kb(rand::thread_rng().gen_range(0..2));
+        conf.enable_inner_key_offset = false;
+    };
+    let mut cluster = ServerCluster::new(nodes.clone(), update_conf_fn);
+    cluster.wait_region_replicated(&[], 3);
+    cluster.get_pd_client().disable_default_operator();
+    let region = cluster
+        .get_pd_client()
+        .get_all_regions()
+        .first()
+        .unwrap()
+        .clone();
+    let mut keys = vec![];
+}
+
 pub(crate) fn spawn_write(idx: usize, mut client: ClusterClient) -> JoinHandle<()> {
     std::thread::spawn(move || {
         // Make sure each write thread don't conflict with others.
