@@ -16,6 +16,7 @@ use futures_executor::block_on;
 use kvproto::{coprocessor as coppb, errorpb, kvrpcpb};
 use protobuf::{CodedInputStream, Message};
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
+use serde::{Deserialize, Serialize};
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::SnapshotExt;
@@ -27,7 +28,7 @@ use txn_types::Lock;
 use crate::{
     coprocessor::{
         cache::CachedRequestHandler, interceptors::*, metrics::*,
-        statistics::analyze::RemoteContext, tracker::Tracker, *,
+        statistics::analyze::RemoteContext, tracker::Tracker, Error, *,
     },
     read_pool::ReadPoolHandle,
     server::Config,
@@ -37,9 +38,15 @@ use crate::{
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
         txn::CloudStore,
-        Engine, Snapshot,
+        Engine, Scanner, Snapshot,
     },
 };
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Row {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
 
 /// Requests that need time of less than `LIGHT_TASK_THRESHOLD` is considered as
 /// light ones, which means they don't need a permit from the semaphore before
@@ -422,26 +429,30 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
+    fn add_ranges_to_snap_context(ctx: &ReqContext, snap_ctx: &mut SnapContext<'_>) {
+        // Need to pass start_ts and ranges to check memory locks for replica read
+        for r in &ctx.ranges {
+            let start_key = txn_types::Key::from_raw(r.get_start());
+            let end_key = txn_types::Key::from_raw(r.get_end());
+            let mut key_range = kvrpcpb::KeyRange::default();
+            key_range.set_start_key(start_key.into_encoded());
+            key_range.set_end_key(end_key.into_encoded());
+            snap_ctx.key_ranges.push(key_range);
+        }
+    }
+
     #[inline]
     fn async_snapshot(
         engine: &mut E,
-        ctx: &ReqContext,
+        req_ctx: &ReqContext,
     ) -> impl std::future::Future<Output = Result<E::Snap>> {
         let mut snap_ctx = SnapContext {
-            pb_ctx: &ctx.context,
-            start_ts: Some(ctx.txn_start_ts),
+            pb_ctx: &req_ctx.context,
+            start_ts: Some(req_ctx.txn_start_ts),
             ..Default::default()
         };
-        // need to pass start_ts and ranges to check memory locks for replica read
-        if need_check_locks_in_replica_read(&ctx.context) {
-            for r in &ctx.ranges {
-                let start_key = txn_types::Key::from_raw(r.get_start());
-                let end_key = txn_types::Key::from_raw(r.get_end());
-                let mut key_range = kvrpcpb::KeyRange::default();
-                key_range.set_start_key(start_key.into_encoded());
-                key_range.set_end_key(end_key.into_encoded());
-                snap_ctx.key_ranges.push(key_range);
-            }
+        if need_check_locks_in_replica_read(&req_ctx.context) {
+            Self::add_ranges_to_snap_context(req_ctx, &mut snap_ctx);
         }
         kv::snapshot(engine, snap_ctx).map_err(Error::from)
     }
@@ -702,6 +713,7 @@ impl<E: Engine> Endpoint<E> {
                 with_tls_engine(|engine| Self::async_snapshot(engine, &tracker.req_ctx))
             }
             .await?;
+
             // When snapshot is retrieved, deadline may exceed.
             tracker.on_snapshot_finished();
             tracker.req_ctx.deadline.check()?;
@@ -808,6 +820,97 @@ impl<E: Engine> Endpoint<E> {
             .or_else(|e| futures::future::ok(make_error_response(e))) // Stream<Resp, ()>
             .map(|item: std::result::Result<_, ()>| item.unwrap())
     }
+
+    pub fn handle_delegate_request(
+        &self,
+        mut req: coppb::DelegateRequest,
+    ) -> impl Future<Output = coppb::DelegateResponse> {
+        info!("handle_delegate_request - {:?}", req);
+        let mut ranges = Vec::new();
+        let key_ranges = req.take_ranges().into_vec();
+        for key_range in key_ranges.clone() {
+            let kv_range = (
+                bytes::Bytes::from(key_range.start.clone()),
+                bytes::Bytes::from(key_range.end.clone()),
+            );
+            ranges.push(kv_range)
+        }
+        let req_ctx = ReqContext::new(
+            ReqTag::select,
+            req.take_context(),
+            key_ranges,
+            self.max_handle_duration,
+            None,
+            None,
+            req.start_ts.into(),
+            None,
+            self.perf_level,
+        );
+        let check_mem_res = self.check_memory_locks(&req_ctx);
+        let priority = req_ctx.context.get_priority();
+        let task_id = req_ctx.build_task_id();
+        let res = self
+            .read_pool
+            .spawn_handle(
+                async move {
+                    check_mem_res?;
+                    let snapshot =
+                        unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
+                            .await?;
+                    let snap_access = snapshot.get_kvengine_snap().unwrap().clone();
+                    let change_set = snap_access.marshal(ranges.as_slice());
+                    let cloud_store = CloudStore::new(
+                        snapshot,
+                        req.start_ts,
+                        req_ctx.bypass_locks.clone(),
+                        !req_ctx.context.get_not_fill_cache(),
+                    );
+                    let mut scanner = cloud_store.new_memtable_iterator(
+                        req_ctx.is_desc_scan.unwrap_or(false),
+                        &req_ctx.lower_bound,
+                        &req_ctx.upper_bound,
+                    )?;
+                    let mut resp = coppb::DelegateResponse::default();
+                    let mut rows = vec![];
+
+                    loop {
+                        match scanner.next() {
+                            Ok(r) => match r {
+                                Some((k, v)) => {
+                                    rows.push(Row {
+                                        key: k.into_raw().unwrap(),
+                                        value: v,
+                                    });
+                                }
+                                None => break,
+                            },
+                            Err(e) => return Err(Error::Other(e.to_string())),
+                        }
+                    }
+
+                    let encoded =
+                        bincode::serialize(&rows).map_err(|e| Error::Other(e.to_string()))?;
+
+                    resp.set_mem_table_data(encoded);
+
+                    if let Some(change_set) = change_set {
+                        resp.set_snapshot(change_set.1);
+                    }
+
+                    Ok(resp)
+                },
+                priority,
+                task_id,
+            )
+            .map_err(|_| Error::MaxPendingTasksExceeded);
+        async move {
+            match res.await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => make_error_delegate_response(e),
+                Err(e) => make_error_delegate_response(e),
+            }
+        }
+    }
 }
 
 pub fn parse_request_and_remote_analyze<S: 'static + Snapshot>(
@@ -895,6 +998,107 @@ fn parse_request_and_remote_analyze_impl<S: 'static + Snapshot, F: KvFormat>(
     }
 }
 
+pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
+    req: coppb::Request,
+    peer: Option<String>,
+    max_handle_duration: Duration,
+    quota_limiter: Arc<QuotaLimiter>,
+    snap: S,
+) -> Result<MemoryTraceGuard<coppb::Response>> {
+    let api_version = req.get_context().get_api_version();
+    dispatch_api_version!(api_version, {
+        parse_request_and_handle_remote_cop_impl::<S, API>(
+            req,
+            peer,
+            max_handle_duration,
+            quota_limiter,
+            snap,
+        ).await
+    })
+}
+
+pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
+    mut req: coppb::Request,
+    peer: Option<String>,
+    max_handle_duration: Duration,
+    quota_limiter: Arc<QuotaLimiter>,
+    snap: S,
+) -> Result<MemoryTraceGuard<coppb::Response>> {
+    let (context, data, ranges, mut start_ts) = (
+        req.take_context(),
+        req.take_data(),
+        req.take_ranges().to_vec(),
+        req.get_start_ts(),
+    );
+    let cache_match_version = if req.get_is_cache_enabled() {
+        Some(req.get_cache_if_match_version())
+    } else {
+        None
+    };
+    let req_ctx: ReqContext;
+    match req.get_tp() {
+        REQ_TYPE_DAG => {
+            let mut dag = DagRequest::default();
+            box_try!(dag.merge_from_bytes(&data));
+            let mut table_scan = false;
+            let mut is_desc_scan = false;
+            if let Some(scan) = dag.get_executors().iter().next() {
+                table_scan = scan.get_tp() == ExecType::TypeTableScan;
+                if table_scan {
+                    is_desc_scan = scan.get_tbl_scan().get_desc();
+                } else {
+                    is_desc_scan = scan.get_idx_scan().get_desc();
+                }
+            }
+            if start_ts == 0 {
+                start_ts = dag.get_start_ts_fallback();
+            }
+            let tag = if table_scan {
+                ReqTag::select
+            } else {
+                ReqTag::index
+            };
+            req_ctx = ReqContext::new(
+                tag,
+                context,
+                ranges,
+                max_handle_duration,
+                peer,
+                Some(is_desc_scan),
+                start_ts.into(),
+                cache_match_version,
+                PerfLevel::Uninitialized,
+            );
+            let data_version = snap.ext().get_data_version();
+            let store = CloudStore::new(
+                snap,
+                start_ts,
+                req_ctx.bypass_locks.clone(),
+                !req_ctx.context.get_not_fill_cache(),
+            );
+            let paging_size = match req.get_paging_size() {
+                0 => None,
+                i => Some(i),
+            };
+            let mut handler = dag::DagHandlerBuilder::new(
+                dag,
+                req_ctx.ranges.clone(),
+                store,
+                req_ctx.deadline,
+                64,
+                false,
+                req.get_is_cache_enabled(),
+                paging_size,
+                quota_limiter,
+            )
+            .data_version(data_version)
+            .build::<F>()?;
+            return handler.handle_request().await;
+        }
+        tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
+    }
+}
+
 fn make_error_batch_response(batch_resp: &mut coppb::StoreBatchTaskResponse, e: Error) {
     warn!(
         "batch cop task error-response";
@@ -937,6 +1141,44 @@ fn make_error_response(e: Error) -> coppb::Response {
         "err" => %e
     );
     let mut resp = coppb::Response::default();
+    let tag;
+    match e {
+        Error::Region(e) => {
+            tag = storage::get_tag_from_header(&e);
+            resp.set_region_error(e);
+        }
+        Error::Locked(info) => {
+            tag = "meet_lock";
+            resp.set_locked(info);
+        }
+        Error::DeadlineExceeded => {
+            tag = "deadline_exceeded";
+            resp.set_other_error(e.to_string());
+        }
+        Error::MaxPendingTasksExceeded => {
+            tag = "max_pending_tasks_exceeded";
+            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+            server_is_busy_err.set_reason(e.to_string());
+            let mut errorpb = errorpb::Error::default();
+            errorpb.set_message(e.to_string());
+            errorpb.set_server_is_busy(server_is_busy_err);
+            resp.set_region_error(errorpb);
+        }
+        Error::Other(_) => {
+            tag = "other";
+            resp.set_other_error(e.to_string());
+        }
+    };
+    COPR_REQ_ERROR.with_label_values(&[tag]).inc();
+    resp
+}
+
+fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
+    warn!(
+        "error-response";
+        "err" => %e
+    );
+    let mut resp = coppb::DelegateResponse::default();
     let tag;
     match e {
         Error::Region(e) => {

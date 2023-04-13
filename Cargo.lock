@@ -3143,7 +3143,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-6.6-keyspace#81efb17936a6ebc6b192bd4deb4a93c878b5262a"
+source = "git+https://github.com/tidbcloud/kvproto.git?rev=5a8e60e6c2e4c7fe0ab5639b69e41e9577de4fe1#5a8e60e6c2e4c7fe0ab5639b69e41e9577de4fe1"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
@@ -6725,6 +6725,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "batch-system",
+ "bincode",
  "byteorder",
  "causal_ts",
  "cdc",
@@ -6750,6 +6751,7 @@ dependencies = [
  "hyper",
  "keys",
  "kvengine",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "libc 0.2.132",
@@ -6773,6 +6775,8 @@ dependencies = [
  "rfenginepb",
  "rfstore",
  "security",
+ "serde",
+ "serde_derive",
  "serde_json",
  "slog",
  "slog-global",
@@ -7014,6 +7018,7 @@ dependencies = [
  "async-trait",
  "backtrace",
  "batch-system",
+ "bincode",
  "byteorder",
  "bytes",
  "case_macros",
