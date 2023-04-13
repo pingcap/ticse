@@ -2065,7 +2065,9 @@ impl Peer {
         new_meta.rollback_merge(entry.index);
         new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         self.update_meta_on_version_change(ctx, &new_meta, &region, None);
-        ctx.apply_msgs.msgs.push(ApplyMsg::PrepareRollbackMerge);
+        ctx.apply_msgs
+            .msgs
+            .push(ApplyMsg::PrepareRollbackMerge(entry.index));
     }
 
     pub(crate) fn preprocess_commit_merge(
@@ -2110,6 +2112,7 @@ impl Peer {
         let apply_msg = ApplyMsg::PrepareCommitMerge {
             parent_snap,
             source,
+            commit_index: entry.index,
         };
         ctx.apply_msgs.msgs.push(apply_msg);
     }

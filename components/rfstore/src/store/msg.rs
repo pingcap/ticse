@@ -35,7 +35,10 @@ pub enum PeerMsg {
     GenerateEngineChangeSet(kvenginepb::ChangeSet),
     ApplyChangeSetResult(kvengine::Result<kvenginepb::ChangeSet>),
     PrepareChangeSetResult(kvengine::Result<kvengine::ChangeSet>),
-    PrepareCommitMergeResult(kvengine::Result<kvengine::ChangeSet>),
+    PrepareCommitMergeResult(
+        kvengine::Result<kvengine::ChangeSet>,
+        u64, // commit index
+    ),
     Persisted(PersistReady),
     TriggerTrimOverBound(TrimOverBoundParameter),
 }
@@ -73,11 +76,13 @@ pub(crate) enum ApplyMsg {
     PrepareCommitMerge {
         parent_snap: kvenginepb::Snapshot,
         source: kvenginepb::ChangeSet,
+        commit_index: u64,
     },
     ResumeCommitMerge {
         source: kvengine::ChangeSet,
+        commit_index: u64,
     },
-    PrepareRollbackMerge,
+    PrepareRollbackMerge(u64 /* commit index */),
     UnsafeDestroy {
         region_id: u64,
     },

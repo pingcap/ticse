@@ -231,8 +231,6 @@ pub(crate) struct Applier {
 
     pub(crate) pending_split: HashMap<u64, kvenginepb::ChangeSet>,
 
-    pub(crate) paused_for_ingest: bool,
-
     pub(crate) prepare_merge_parent_snap:
         VecDeque<(kvenginepb::Snapshot, u64 /* commit index */)>,
 
@@ -257,8 +255,6 @@ pub(crate) struct Applier {
     mem_table_state: Option<MemTableState>,
 
     last_property_term: u64,
-
-    last_ingest_seq: u64,
 
     buckets: Option<BucketStat>,
 }
@@ -1041,7 +1037,8 @@ impl Applier {
     }
 
     fn is_paused(&self) -> bool {
-        self.paused_for_ingest || self.paused_for_commit_merge || self.paused_for_rollback_merge
+        // self.paused_for_commit_merge || self.paused_for_rollback_merge
+        false
     }
 
     fn handle_apply(&mut self, ctx: &mut ApplyContext, apply: MsgApply) {
@@ -1054,7 +1051,6 @@ impl Applier {
 
         if !self.is_paused() && !self.paused_apply_queue.is_paused() {
             self.process_apply_msg(ctx, apply);
-            return;
         } else if let Some(split_apply) = self.paused_apply_queue.push(self.is_paused(), apply) {
             self.process_apply_msg(ctx, split_apply);
         }
@@ -1112,7 +1108,9 @@ impl Applier {
             let cs_pb = cs.change_set.clone();
             let is_ingest = cs.has_ingest_files();
             let is_restore_shard = cs.has_restore_shard();
-            let is_initial_flush = cs.has_initial_flush();
+            let initial_flush_seq = cs
+                .has_initial_flush()
+                .then(|| cs.get_initial_flush().get_data_sequence());
             let result = if cs.has_snapshot() {
                 self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
                 ctx.engine.ingest(cs, false)
@@ -1138,28 +1136,34 @@ impl Applier {
                 PeerMsg::ApplyChangeSetResult(result.map(|()| cs_pb)),
             );
 
-            if is_ingest && self.last_ingest_seq == seq {
-                self.paused_for_ingest = false;
-            }
-            if is_restore_shard {
-                let paused_seq = self.paused_apply_queue.resume_for_restore();
-                debug_assert_eq!(
-                    paused_seq,
-                    Some(seq),
-                    "{} paused seq of restore not match",
-                    self.tag()
-                );
+            if is_ingest || is_restore_shard {
+                let paused_seq = self.paused_apply_queue.resume();
                 info!(
-                    "{} resume after restore applied at {:?}, next sequences to pause {:?}",
+                    "{} ingest/restore_shard resume apply at {:?} (rest paused seqs: {:?})",
                     self.tag(),
                     paused_seq,
-                    self.paused_apply_queue.get_restore_paused_seqs(),
+                    self.paused_apply_queue.get_paused_seqs(),
                 );
+                debug_assert_eq!(paused_seq, Some(seq), "{} paused seq not match", self.tag());
+
+                self.resume_handle_apply(ctx);
             }
-            if is_initial_flush && self.paused_for_rollback_merge {
+            if initial_flush_seq.is_some() && self.paused_for_rollback_merge {
                 self.paused_for_rollback_merge = false;
-            }
-            if !self.is_paused() {
+                let paused_seq = self.paused_apply_queue.resume();
+                info!(
+                    "{} rollback merge resume apply at {:?}, initial_flush_seq {}",
+                    self.tag(),
+                    paused_seq,
+                    initial_flush_seq.unwrap(),
+                );
+                debug_assert_eq!(
+                    paused_seq,
+                    initial_flush_seq,
+                    "{} paused seq not match",
+                    self.tag()
+                );
+
                 self.resume_handle_apply(ctx);
             }
         }
@@ -1240,10 +1244,8 @@ impl Applier {
 
     fn handle_prepare_change_set(&mut self, ctx: &mut ApplyContext, cs: kvenginepb::ChangeSet) {
         if cs.has_ingest_files() {
-            if cs.sequence > self.last_ingest_seq {
-                self.last_ingest_seq = cs.sequence;
-            }
-            self.paused_for_ingest = true;
+            self.paused_apply_queue.pause(cs.sequence);
+            info!("{} ingest pause apply at {}", self.tag(), cs.sequence);
         } else if cs.has_restore_shard() {
             self.handle_prepare_restore_shard(&cs);
         }
@@ -1307,6 +1309,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         parent_snap: kvenginepb::Snapshot,
         source: kvenginepb::ChangeSet,
+        commit_index: u64,
     ) {
         self.commit_merge_parent_snaps.push_back(parent_snap);
         let is_leader = self.is_leader();
@@ -1326,32 +1329,67 @@ impl Applier {
             }
         }
         let engine = ctx.engine.clone();
+
         self.paused_for_commit_merge = true;
+        self.paused_apply_queue.pause(commit_index);
+        info!(
+            "{} commit merge pause apply at {}",
+            self.tag(),
+            commit_index
+        );
+
         let region_id = self.region_id();
         let router = ctx.router.as_ref().unwrap().clone();
         std::thread::spawn(move || {
             let res = engine.prepare_change_set(source, !is_leader);
-            router.send(region_id, PeerMsg::PrepareCommitMergeResult(res));
+            router.send(
+                region_id,
+                PeerMsg::PrepareCommitMergeResult(res, commit_index),
+            );
         });
     }
 
-    fn handle_resume_commit_merge(&mut self, ctx: &mut ApplyContext, source: ChangeSet) {
+    fn handle_resume_commit_merge(
+        &mut self,
+        ctx: &mut ApplyContext,
+        source: ChangeSet,
+        commit_index: u64,
+    ) {
         self.commit_merge_source_tables
             .insert(source.shard_id, source);
         if self.commit_merge_source_tables.len() == self.commit_merge_parent_snaps.len() {
             self.paused_for_commit_merge = false;
-        }
-        if !self.is_paused() {
+            let paused_seq = self.paused_apply_queue.resume();
+            info!(
+                "{} commit merge resume apply at {:?}",
+                self.tag(),
+                paused_seq
+            );
+            debug_assert_eq!(
+                paused_seq,
+                Some(commit_index),
+                "{} commit merge resume at wrong index",
+                self.tag()
+            );
+
             self.resume_handle_apply(ctx);
-            self.apply_prepared_change_set(ctx);
+            if !self.is_paused() {
+                self.apply_prepared_change_set(ctx);
+            }
         }
     }
 
-    fn handle_prepare_rollback_merge(&mut self, ctx: &mut ApplyContext) {
+    fn handle_prepare_rollback_merge(&mut self, ctx: &mut ApplyContext, commit_index: u64) {
         let shard = ctx.engine.get_shard(self.region_id()).unwrap();
         if !shard.get_initial_flushed() {
             // Wait for initial flush before apply rollback merge.
             self.paused_for_rollback_merge = true;
+            self.paused_apply_queue.pause(commit_index);
+            info!(
+                "{} rollback merge pause apply at {}",
+                self.tag(),
+                commit_index
+            );
         }
     }
 
@@ -1391,14 +1429,18 @@ impl Applier {
             ApplyMsg::PrepareCommitMerge {
                 parent_snap,
                 source,
+                commit_index,
             } => {
-                self.handle_prepare_commit_merge(ctx, parent_snap, source);
+                self.handle_prepare_commit_merge(ctx, parent_snap, source, commit_index);
             }
-            ApplyMsg::ResumeCommitMerge { source } => {
-                self.handle_resume_commit_merge(ctx, source);
+            ApplyMsg::ResumeCommitMerge {
+                source,
+                commit_index,
+            } => {
+                self.handle_resume_commit_merge(ctx, source, commit_index);
             }
-            ApplyMsg::PrepareRollbackMerge => {
-                self.handle_prepare_rollback_merge(ctx);
+            ApplyMsg::PrepareRollbackMerge(commit_index) => {
+                self.handle_prepare_rollback_merge(ctx, commit_index);
             }
         }
     }
@@ -1460,11 +1502,12 @@ impl Applier {
         self.lock_cache.clear();
 
         // Will resume after `apply_restore_shard`. See `apply_prepared_change_set`.
-        self.paused_apply_queue.pause_for_restore(cs.sequence);
+        self.paused_apply_queue.pause(cs.sequence);
         info!(
-            "{} pause for restore, paused sequences {:?}",
+            "{} restore pause apply at {}, all paused seqs: {:?}",
             self.tag(),
-            self.paused_apply_queue.get_restore_paused_seqs(),
+            cs.sequence,
+            self.paused_apply_queue.get_paused_seqs(),
         );
     }
 }
@@ -1906,15 +1949,14 @@ pub struct ApplyMetrics {
 #[derive(Default)]
 pub(crate) struct PausedApplyQueue {
     queue: VecDeque<MsgApply>,
-    paused_seqs_for_restore: VecDeque<u64>,
-    // TODO: move Applier.paused_for_xxx to here.
+    paused_seqs: VecDeque<u64>,
 }
 
 impl PausedApplyQueue {
     /// Note that even if `is_paused` is true, there may be some entries can be
     /// applied.
     pub fn is_paused(&self) -> bool {
-        let is_paused = !self.paused_seqs_for_restore.is_empty();
+        let is_paused = !self.paused_seqs.is_empty();
         if !is_paused {
             // If queue is not empty, the entries in it would have no chance to apply.
             // It should be caused by missing to call `resume_handle_apply` on resume.
@@ -1927,16 +1969,16 @@ impl PausedApplyQueue {
         is_paused
     }
 
-    pub fn pause_for_restore(&mut self, seq: u64) {
-        self.paused_seqs_for_restore.push_back(seq);
+    pub fn pause(&mut self, seq: u64) {
+        self.paused_seqs.push_back(seq);
     }
 
-    pub fn get_restore_paused_seqs(&self) -> (&[u64], &[u64]) {
-        self.paused_seqs_for_restore.as_slices()
+    pub fn get_paused_seqs(&self) -> (&[u64], &[u64]) {
+        self.paused_seqs.as_slices()
     }
 
-    pub fn resume_for_restore(&mut self) -> Option<u64> {
-        self.paused_seqs_for_restore.pop_front()
+    pub fn resume(&mut self) -> Option<u64> {
+        self.paused_seqs.pop_front()
     }
 
     /// Push would return part of msg that is not paused.
@@ -1950,7 +1992,7 @@ impl PausedApplyQueue {
         if is_applier_paused || self.queue.is_empty() {
             return None;
         }
-        if let Some(&seq) = self.paused_seqs_for_restore.front() {
+        if let Some(&seq) = self.paused_seqs.front() {
             let front = self.queue.front_mut().unwrap();
             // Treat message with empty entries as not paused.
             // Otherwise, this message would block following available entries.
@@ -2176,19 +2218,19 @@ mod tests {
         assert!(msg_is_equal(&queue.take_next(false).unwrap(), &msg2));
 
         // Test take_next with restore paused
-        queue.pause_for_restore(1);
+        queue.pause(1);
         assert!(queue.take_next(true).is_none());
         assert!(queue.take_next(false).is_none());
 
-        queue.pause_for_restore(7);
-        assert_eq!(queue.resume_for_restore(), Some(1));
+        queue.pause(7);
+        assert_eq!(queue.resume(), Some(1));
         assert!(queue.take_next(false).is_none());
-        assert_eq!(queue.resume_for_restore(), Some(7));
-        assert_eq!(queue.resume_for_restore(), None);
+        assert_eq!(queue.resume(), Some(7));
+        assert_eq!(queue.resume(), None);
         assert!(msg_is_equal(&queue.take_next(false).unwrap(), &msg3));
 
         // Test split
-        queue.pause_for_restore(11);
+        queue.pause(11);
         assert!(msg_is_equal(
             &queue.push(false, clone_msg(&msg4)).unwrap(),
             &new_msg(&[10], &[10])
@@ -2197,8 +2239,8 @@ mod tests {
         assert!(queue.push(false, clone_msg(&msg5_empty)).is_none());
         assert!(queue.push(false, clone_msg(&msg6)).is_none());
 
-        assert_eq!(queue.resume_for_restore(), Some(11));
-        queue.pause_for_restore(13);
+        assert_eq!(queue.resume(), Some(11));
+        queue.pause(13);
         assert!(msg_is_equal(
             &queue.push(false, clone_msg(&msg7)).unwrap(),
             &new_msg(&[11, 12], &[11, 12])
