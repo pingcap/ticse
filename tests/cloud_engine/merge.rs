@@ -143,9 +143,9 @@ fn region_split_merge_inner_key_offset(enabled: bool) {
     let pd_client = cluster.get_pd_client();
     // 1. Generate 1 keyspace region.
     // 2. Split it into 10 regions.
-    // 3. Check all regions inner_key_off is 0.
-    // 4. Merge 10 regions into 1 region.
-    // 5. Check the keyspace region's inner_key_off is 0.
+    // 3. Check all regions inner_key_off.
+    // 4. Merge 10 inner regions into 1 region.
+    // 5. Check the keyspace region's inner_key_off.
     let (ks100, ks101) = (get_keyspace_prefix(100), get_keyspace_prefix(101));
     let generate_ks100_keys = generate_keyspace_key(100);
     let split_keys = vec![ks100.clone(), ks101.clone()];
