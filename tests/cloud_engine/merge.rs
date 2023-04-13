@@ -150,24 +150,24 @@ fn region_split_merge_inner_key_offset(enabled: bool) {
     let generate_ks100_keys = generate_keyspace_key(100);
     let split_keys = vec![ks100.clone(), ks101.clone()];
     for sk in split_keys {
-        client.split(&sk.as_slice());
+        client.split(sk.as_slice());
     }
     cluster.wait_pd_region_count(3);
 
     // split keyspace inner regions
     for i in 0..10 {
         let split_key = generate_ks100_keys(i);
-        client.split(&split_key.as_slice());
+        client.split(split_key.as_slice());
     }
 
     cluster.wait_pd_region_count(13);
 
     // check inner_key_off
     let mut regions = pd_client.get_all_regions();
-    regions.sort_by(|a, b| a.get_start_key().cmp(&b.get_start_key()));
+    regions.sort_by(|a, b| a.get_start_key().cmp(b.get_start_key()));
 
     for region in &regions {
-        if is_region_belongs_to_keyspace(&region, 100) {
+        if is_region_belongs_to_keyspace(region, 100) {
             for node_id in &node_ids {
                 let kv_engine = cluster.get_kvengine(*node_id);
                 let region_id = region.get_id();
@@ -178,14 +178,11 @@ fn region_split_merge_inner_key_offset(enabled: bool) {
     }
 
     // merge inner regions
-    let mut region_count = 0;
     for region in &regions {
-        if is_region_belongs_to_keyspace(&region, 100) {
-            region_count += 1;
-
+        if is_region_belongs_to_keyspace(region, 100) {
             let start_key = region.get_start_key();
             let end_key = region.get_end_key();
-            if end_key.starts_with(&ks101.as_slice()) {
+            if end_key.starts_with(ks101.as_slice()) {
                 continue;
             }
 
@@ -204,7 +201,7 @@ fn region_split_merge_inner_key_offset(enabled: bool) {
     // check inner_key_off
     let regions = pd_client.get_all_regions();
     for region in &regions {
-        if is_region_belongs_to_keyspace(&region, 100) {
+        if is_region_belongs_to_keyspace(region, 100) {
             for node_id in &node_ids {
                 let region_id = region.get_id();
                 let kv_engine = cluster.get_kvengine(*node_id);
