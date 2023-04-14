@@ -98,7 +98,7 @@ impl CopService {
 impl Tikv for CopService {
     fn coprocessor(
         &mut self,
-        ctx: grpcio::RpcContext,
+        ctx: grpcio::RpcContext<'_>,
         req: Request,
         sink: grpcio::UnarySink<Response>,
     ) {
