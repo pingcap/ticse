@@ -1023,7 +1023,8 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
             max_handle_duration,
             quota_limiter,
             snap,
-        ).await
+        )
+        .await
     })
 }
 

@@ -1,18 +1,16 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::thread;
+use std::{sync::Arc, thread};
+
+use kvengine::{dfs::DFSConfig, SnapAccess};
 use kvproto::coprocessor as coppb;
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use serde::{Deserialize, Serialize};
 use test_cloud_server::{client::ClusterClient, ServerCluster};
 use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE};
-use tikv_util::{info};
-use kvengine::{
-    dfs::DFSConfig,
-    SnapAccess,
-};
-use std::sync::Arc;
+use tikv_util::info;
+
 // use tikv_util::mpsc::{self, Receiver, Sender};
 use crate::alloc_node_id;
 
@@ -111,14 +109,18 @@ pub struct Row {
 fn create_cluster<F>(update_conf: F) -> (u16, ServerCluster)
 where
     F: Fn(u16, &mut tikv::config::TikvConfig),
- {
+{
     let node_id = alloc_node_id();
 
     (node_id, ServerCluster::new(vec![node_id], update_conf))
 }
 
 #[cfg(test)]
-fn fetch_snapshot(client: &mut ClusterClient, start_ts: u64, key_ranges: &Vec<coppb::KeyRange>,) -> (Vec<Row>, kvenginepb::ChangeSet, kvproto::kvrpcpb::Context) {
+fn fetch_snapshot(
+    client: &mut ClusterClient,
+    start_ts: u64,
+    key_ranges: &Vec<coppb::KeyRange>,
+) -> (Vec<Row>, kvenginepb::ChangeSet, kvproto::kvrpcpb::Context) {
     // FIXME: Get rid of this copy
     let mut k_ranges = vec![];
     k_ranges.clone_from(&key_ranges);
@@ -170,7 +172,6 @@ fn print(rows: &Vec<Row>, change_set: &kvenginepb::ChangeSet, ctx: &kvproto::kvr
 fn load_dfs_config() -> DFSConfig {
     let mut dfs_config = DFSConfig::default();
 
-
     // dfs_config.s3_endpoint = "local".to_owned();
     dfs_config.s3_endpoint = "http://localhost:8900".to_owned();
 
@@ -217,7 +218,7 @@ fn test_lock_conflict() {
     // let breakpoint = Breakpoint::new("kv_commit");
 
     {
-        let  mut client = cluster.new_client();
+        let mut client = cluster.new_client();
 
         let t = thread::spawn(move || {
             insert_rows(&mut client, 0, 100);
@@ -255,7 +256,8 @@ fn test_build_cloud_store() {
     let dfs_config = load_dfs_config();
 
     let (_, mut cluster) = create_cluster(|_, conf| {
-        // conf.rocksdb.writecf.write_buffer_size = tikv_util::config::ReadableSize::kb(256);
+        // conf.rocksdb.writecf.write_buffer_size =
+        // tikv_util::config::ReadableSize::kb(256);
         conf.dfs = dfs_config.clone();
     });
 
@@ -263,7 +265,7 @@ fn test_build_cloud_store() {
     let mut client = cluster.new_client();
 
     for i in (0..5000).step_by(1000) {
-        insert_rows(&mut client,  i, i + 1000);
+        insert_rows(&mut client, i, i + 1000);
         info!("inserted {} rows", i + 1000);
     }
 
@@ -294,9 +296,7 @@ fn test_build_cloud_store() {
         req.set_context(Default::default());
         req.set_start_ts(200);
 
-        let ranges = vec![
-            t.get_record_range(10, 20),
-        ];
+        let ranges = vec![t.get_record_range(10, 20)];
 
         req.set_ranges(ranges.into());
         req.set_tp(REQ_TYPE_ANALYZE);
@@ -310,8 +310,9 @@ fn test_build_cloud_store() {
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         std::thread::spawn(move || {
-            let result =
-                tikv::coprocessor::parse_request_and_analyze::<RegionSnapshot>(req, remote_req, snap);
+            let result = tikv::coprocessor::parse_request_and_analyze::<RegionSnapshot>(
+                req, remote_req, snap,
+            );
             tx.send(result).unwrap();
         });
 

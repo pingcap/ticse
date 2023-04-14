@@ -591,7 +591,11 @@ impl SnapAccessCore {
         cs
     }
 
-    pub fn marshal(&self, ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> Option<(String, Vec<u8>)> {
+    pub fn marshal(
+        &self,
+        ranges: &[(Bytes, Bytes)],
+        ignore_locks: bool,
+    ) -> Option<(String, Vec<u8>)> {
         let cs = self.to_change_set(ranges, ignore_locks);
         if !cs.has_snapshot() {
             return None;
