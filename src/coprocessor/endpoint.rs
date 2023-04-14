@@ -834,7 +834,6 @@ impl<E: Engine> Endpoint<E> {
             );
             ranges.push(kv_range)
         }
-
         let req_ctx = ReqContext::new(
             ReqTag::select,
             req.take_context(),
@@ -919,6 +918,17 @@ pub fn parse_request_and_remote_analyze<S: 'static + Snapshot>(
 ) -> Result<Vec<u8>> {
     let mut req = coppb::Request::default();
     req.merge_from_bytes(&remote_req.req_bytes).unwrap();
+    let api_version = req.get_context().get_api_version();
+    dispatch_api_version!(api_version, {
+        parse_request_and_remote_analyze_impl::<S, API>(req, remote_req, snap)
+    })
+}
+
+pub fn parse_request_and_analyze<S: 'static + Snapshot>(
+    req: coppb::Request,
+    remote_req: RemoteAnalysisRequest,
+    snap: S,
+) -> Result<Vec<u8>> {
     let api_version = req.get_context().get_api_version();
     dispatch_api_version!(api_version, {
         parse_request_and_remote_analyze_impl::<S, API>(req, remote_req, snap)

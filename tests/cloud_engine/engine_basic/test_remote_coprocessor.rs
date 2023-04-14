@@ -1,25 +1,55 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::thread;
-use pd_client::PdClient;
 use kvproto::coprocessor as coppb;
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use serde::{Deserialize, Serialize};
 use test_cloud_server::{client::ClusterClient, ServerCluster};
-use tikv::coprocessor::RemoteAnalysisRequest;
-use tikv_util::{info, time::Instant};
+use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE};
+use tikv_util::{info};
 use kvengine::{
-    dfs,
-    dfs::{DFSConfig, Dfs, S3Fs},
+    dfs::DFSConfig,
     SnapAccess,
 };
 use std::sync::Arc;
 // use tikv_util::mpsc::{self, Receiver, Sender};
-use super::*;
 use crate::alloc_node_id;
 
 // FIXME: The break points don't work and so the test fails.
+pub struct SimpleTable(test_coprocessor::Table);
+
+// FIXME: We don't create the indexes etc. nor store in the proper table format.
+impl SimpleTable {
+    pub fn new() -> SimpleTable {
+        let k = test_coprocessor::ColumnBuilder::new()
+            .col_type(test_coprocessor::TYPE_LONG)
+            .primary_key(true)
+            .build();
+        let v = test_coprocessor::ColumnBuilder::new()
+            .col_type(test_coprocessor::TYPE_VAR_CHAR)
+            .build();
+        let table = test_coprocessor::TableBuilder::new()
+            .add_col("k", k)
+            .add_col("v", v)
+            .build();
+        SimpleTable(table)
+    }
+}
+
+impl Default for SimpleTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for SimpleTable {
+    type Target = test_coprocessor::Table;
+
+    fn deref(&self) -> &test_coprocessor::Table {
+        &self.0
+    }
+}
 
 #[cfg(test)]
 struct Breakpoint {
@@ -88,8 +118,11 @@ where
 }
 
 #[cfg(test)]
-fn fetch_snapshot(client: &mut ClusterClient, start_ts: u64, key_ranges: Vec<coppb::KeyRange>,) -> (Vec<Row>, kvenginepb::ChangeSet, kvproto::kvrpcpb::Context) {
-    match client.get_memtable_snapshot(start_ts, key_ranges) {
+fn fetch_snapshot(client: &mut ClusterClient, start_ts: u64, key_ranges: &Vec<coppb::KeyRange>,) -> (Vec<Row>, kvenginepb::ChangeSet, kvproto::kvrpcpb::Context) {
+    // FIXME: Get rid of this copy
+    let mut k_ranges = vec![];
+    k_ranges.clone_from(&key_ranges);
+    match client.get_memtable_snapshot(start_ts, k_ranges.to_vec()) {
         Ok((rows, change_set_data, ctx)) => {
             let rows: Vec<Row> = bincode::deserialize(rows.as_slice()).unwrap();
             let mut change_set = kvenginepb::ChangeSet::default();
@@ -98,6 +131,16 @@ fn fetch_snapshot(client: &mut ClusterClient, start_ts: u64, key_ranges: Vec<cop
         }
         Err(e) => panic!("get_memtable_snapshot failed: {}", e),
     }
+}
+
+#[cfg(test)]
+fn i_to_key(i: usize) -> Vec<u8> {
+    format!("key_{:03}", i).into_bytes()
+}
+
+#[cfg(test)]
+fn i_to_val(i: usize) -> Vec<u8> {
+    format!("val_{:03}", i).into_bytes().repeat(100)
 }
 
 #[cfg(test)]
@@ -156,7 +199,7 @@ fn test_basic() {
     insert_rows(&mut client, 0, 100);
 
     let key_ranges = create_ranges(10, 15);
-    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, &key_ranges);
 
     print(&rows, &change_set, &ctx);
 
@@ -196,7 +239,7 @@ fn test_lock_conflict() {
     // breakpoint.resume();
 
     let key_ranges = create_ranges(50, 55);
-    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, &key_ranges);
 
     print(&rows, &change_set, &ctx);
 
@@ -225,16 +268,9 @@ fn test_build_cloud_store() {
     }
 
     let key_ranges = create_ranges(10, 20);
-    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, &key_ranges);
 
     print(&rows, &change_set, &ctx);
-
-    // let engine = cluster.get_kvengine(node_id);
-
-    // let cs = kvengine::ChangeSet::new(change_set);
-    // let cs = engine.prepare_change_set(change_set, false);
-    // assert!(cs.is_ok());
-    // let shard = engine.new_shard_from_change_set(cs.unwrap());
 
     let dfs = Arc::new(kvengine::dfs::S3Fs::new(
         dfs_config.prefix,
@@ -246,14 +282,36 @@ fn test_build_cloud_store() {
     ));
 
     let f = async {
-        let remote_req = RemoteAnalysisRequest::default();
+        let t = SimpleTable::new();
+        let mut col_req = tipb::AnalyzeColumnsReq::default();
+        col_req.set_columns_info(t.columns_info().into());
+
+        let mut analy_req = tipb::AnalyzeReq::default();
+        analy_req.set_tp(tipb::AnalyzeType::TypeColumn);
+        analy_req.set_col_req(col_req);
+
+        let mut req = coppb::Request::default();
+        req.set_context(Default::default());
+        req.set_start_ts(200);
+
+        let ranges = vec![
+            t.get_record_range(10, 20),
+        ];
+
+        req.set_ranges(ranges.into());
+        req.set_tp(REQ_TYPE_ANALYZE);
+        req.set_data(analy_req.write_to_bytes().unwrap());
+
+        let mut remote_req = RemoteAnalysisRequest::default();
+        remote_req.req_bytes = req.get_data().to_vec();
+
         let snap_access = SnapAccess::from_change_set(dfs, change_set).await;
         let snap = RegionSnapshot::from_snapshot(snap_access);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         std::thread::spawn(move || {
             let result =
-                tikv::coprocessor::parse_request_and_remote_analyze::<RegionSnapshot>(remote_req, snap);
+                tikv::coprocessor::parse_request_and_analyze::<RegionSnapshot>(req, remote_req, snap);
             tx.send(result).unwrap();
         });
 
