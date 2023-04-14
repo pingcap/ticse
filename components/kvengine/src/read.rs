@@ -495,7 +495,7 @@ impl SnapAccessCore {
         false
     }
 
-    fn to_change_set(&self, ranges: &[(Bytes, Bytes)]) -> pb::ChangeSet {
+    fn to_change_set(&self, ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         let mut snap = pb::Snapshot::new();
         let mut properties = pb::Properties::new();
@@ -513,6 +513,15 @@ impl SnapAccessCore {
         let mut overlapped_count = 0;
         for v in &self.data.l0_tbls {
             count += 1;
+            if ignore_locks {
+                if let Some(cf) = v.get_cf(WRITE_CF) {
+                    if cf.size() == 0 {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
             let mut overlap = false;
             for (start, end) in ranges {
                 if v.has_data_in_range(start.as_ref(), end.as_ref()) {
@@ -546,6 +555,9 @@ impl SnapAccessCore {
             }
             for v in lh.tables.iter() {
                 count += 1;
+                if ignore_locks && cf == WRITE_CF && v.size() == 0 {
+                    continue;
+                }
                 let mut overlap = false;
                 for (start, end) in ranges {
                     if v.has_overlap(start.as_ref(), end.as_ref(), false) {
@@ -579,8 +591,8 @@ impl SnapAccessCore {
         cs
     }
 
-    pub fn marshal(&self, ranges: &[(Bytes, Bytes)]) -> Option<(String, Vec<u8>)> {
-        let cs = self.to_change_set(ranges);
+    pub fn marshal(&self, ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> Option<(String, Vec<u8>)> {
+        let cs = self.to_change_set(ranges, ignore_locks);
         if !cs.has_snapshot() {
             return None;
         }

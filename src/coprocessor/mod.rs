@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
+pub use endpoint::parse_request_and_analyze;
 pub use endpoint::parse_request_and_remote_analyze;
 pub use endpoint::parse_request_and_handle_remote_cop;
 use engine_traits::PerfLevel;
