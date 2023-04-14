@@ -311,7 +311,11 @@ fn test_build_cloud_store() {
 
         std::thread::spawn(move || {
             let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
-                req, None, std::time::Duration::default(), tikv_util::quota_limiter::QuotaLimiter::default().into(), snap,
+                req,
+                None,
+                std::time::Duration::default(),
+                tikv_util::quota_limiter::QuotaLimiter::default().into(),
+                snap,
             );
             let result = futures::executor::block_on(f);
             tx.send(result).unwrap();
