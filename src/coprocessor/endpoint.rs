@@ -924,6 +924,7 @@ pub fn parse_request_and_remote_analyze<S: 'static + Snapshot>(
     })
 }
 
+
 fn parse_request_and_remote_analyze_impl<S: 'static + Snapshot, F: KvFormat>(
     mut req: coppb::Request,
     remote_req: RemoteAnalysisRequest,
@@ -1094,7 +1095,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             .data_version(data_version)
             .build::<F>()?;
             return handler.handle_request().await;
-        }
+        },
         REQ_TYPE_ANALYZE => {
             let (context, data, ranges, mut start_ts) = (
                 req.take_context(),
@@ -1136,8 +1137,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 cache_match_version,
                 PerfLevel::Uninitialized,
             );
-
-            let quota_limiter = Arc::new(QuotaLimiter::default());
             let mut handler = statistics::analyze::AnalyzeContext::<_, F>::new(
                 analyze,
                 req_ctx.ranges.clone(),
