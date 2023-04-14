@@ -310,9 +310,10 @@ fn test_build_cloud_store() {
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         std::thread::spawn(move || {
-            let result = tikv::coprocessor::parse_request_and_analyze::<RegionSnapshot>(
-                req, remote_req, snap,
+            let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                req, None, std::time::Duration::default(), tikv_util::quota_limiter::QuotaLimiter::default().into(), snap,
             );
+            let result = futures::executor::block_on(f);
             tx.send(result).unwrap();
         });
 
