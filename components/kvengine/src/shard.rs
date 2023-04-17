@@ -295,10 +295,17 @@ impl Shard {
             return None;
         }
         if max_level.tables.len() == 1 {
-            return max_level.tables[0].get_suggest_split_key();
+            if let Some(key) = max_level.tables[0].get_suggest_split_key() {
+                return Some([self.key_prefix(), key.to_vec().as_slice()].concat().into());
+            }
+            return None;
         }
         let tbl_idx = max_level.tables.len() * 2 / 3;
-        Some(Bytes::copy_from_slice(max_level.tables[tbl_idx].smallest()))
+        Some(
+            [self.key_prefix(), max_level.tables[tbl_idx].smallest()]
+                .concat()
+                .into(),
+        )
     }
 
     pub fn get_evenly_split_keys(&self, count: usize) -> Option<Vec<Bytes>> {
@@ -323,7 +330,7 @@ impl Shard {
                 .skip(1)
                 .filter_map(|tbl| {
                     (self.overlap_key(tbl.smallest()))
-                        .then(|| Bytes::copy_from_slice(tbl.smallest()))
+                        .then(|| [self.key_prefix(), tbl.smallest()].concat().into())
                 })
                 .collect(),
         )
@@ -561,6 +568,13 @@ impl Shard {
             return GLOBAL_SHARD_END_KEY;
         }
         &self.end[self.inner_key_off..]
+    }
+
+    pub(crate) fn key_prefix(&self) -> &[u8] {
+        if self.inner_key_off > 0 {
+            return &self.start[0..self.inner_key_off];
+        }
+        &[]
     }
 }
 
