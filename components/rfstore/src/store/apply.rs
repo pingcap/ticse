@@ -1340,12 +1340,12 @@ impl Applier {
         self.apply_prepared_change_set(ctx);
     }
 
-    fn handle_prepare_rollback_merge(&mut self, ctx: &mut ApplyContext, commit_index: u64) {
+    fn handle_prepare_rollback_merge(&mut self, ctx: &mut ApplyContext, initial_flush_seq: u64) {
         let shard = ctx.engine.get_shard(self.region_id()).unwrap();
         if !shard.get_initial_flushed() {
             // Wait for initial flush before apply rollback merge.
             self.paused_apply_queue
-                .pause(commit_index, &format!("{} rollback merge", self.tag()));
+                .pause(initial_flush_seq, &format!("{} rollback merge", self.tag()));
         }
     }
 
@@ -1395,8 +1395,8 @@ impl Applier {
             } => {
                 self.handle_resume_commit_merge(ctx, source, commit_index);
             }
-            ApplyMsg::PrepareRollbackMerge(commit_index) => {
-                self.handle_prepare_rollback_merge(ctx, commit_index);
+            ApplyMsg::PrepareRollbackMerge(initial_flush_seq) => {
+                self.handle_prepare_rollback_merge(ctx, initial_flush_seq);
             }
         }
     }

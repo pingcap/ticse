@@ -82,7 +82,7 @@ pub(crate) enum ApplyMsg {
         source: kvengine::ChangeSet,
         commit_index: u64,
     },
-    PrepareRollbackMerge(u64 /* commit index */),
+    PrepareRollbackMerge(u64 /* initial flush sequence */),
     UnsafeDestroy {
         region_id: u64,
     },
