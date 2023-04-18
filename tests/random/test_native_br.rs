@@ -117,7 +117,11 @@ fn test_random_br() {
                 cluster.get_store_id(node_id)
             );
             cluster.stop_node(node_id);
-            info!("finish stop node {}", node_id);
+            info!(
+                "finish stop node {}, current stores {:?}",
+                node_id,
+                cluster.get_stores()
+            );
             Some(node_id)
         } else {
             None
@@ -141,9 +145,10 @@ fn test_random_br() {
             info!("start node {}", node_id);
             cluster.start_node(node_id, update_conf_fn);
             info!(
-                "finish start node {}, store_id {}",
+                "finish start node {}, store_id {}, current stores {:?}",
                 node_id,
-                cluster.get_store_id(node_id)
+                cluster.get_store_id(node_id),
+                cluster.get_stores()
             );
             NODE_RESTART_COUNTER.fetch_add(1, Ordering::SeqCst);
         }
