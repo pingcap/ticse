@@ -1087,21 +1087,7 @@ impl Applier {
             );
             return;
         }
-        let seq = cs.sequence;
         self.prepared_change_sets.insert(cs.sequence, cs);
-
-        if let Some(paused_seq) = self.paused_apply_queue.paused_sequence() {
-            if seq > paused_seq {
-                debug!(
-                    "{} apply_change_set is hold by paused, cs.sequence {}, paused_seq {}",
-                    self.tag(),
-                    seq,
-                    paused_seq,
-                );
-                return;
-            }
-        }
-
         self.apply_prepared_change_set(ctx);
     }
 
@@ -1145,8 +1131,20 @@ impl Applier {
     }
 
     fn take_prepared_change_set(&mut self) -> Option<ChangeSet> {
-        if let Some((sequence, _)) = self.scheduled_change_sets.front() {
-            if let Some(cs) = self.prepared_change_sets.remove(sequence) {
+        if let Some(&(sequence, _)) = self.scheduled_change_sets.front() {
+            if let Some(paused_seq) = self.paused_apply_queue.paused_sequence() {
+                if sequence > paused_seq {
+                    debug!(
+                        "{} prepared change set is hold by paused, sequence {}, paused_seq {}",
+                        self.tag(),
+                        sequence,
+                        paused_seq,
+                    );
+                    return None;
+                }
+            }
+
+            if let Some(cs) = self.prepared_change_sets.remove(&sequence) {
                 self.scheduled_change_sets.pop_front();
                 return Some(cs);
             }
@@ -1329,7 +1327,14 @@ impl Applier {
             .insert(source.shard_id, source);
 
         self.paused_apply_queue
-            .checked_unpause(Some(commit_index), &format!("{} commit merge", self.tag()));
+            .pick_unpause(commit_index, &format!("{} commit merge", self.tag()))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} commit merge unpause seq {} not found",
+                    self.tag(),
+                    commit_index
+                )
+            });
         self.resume_handle_apply(ctx);
         self.apply_prepared_change_set(ctx);
     }
@@ -1928,13 +1933,21 @@ impl PausedApplyQueue {
         paused_seq
     }
 
-    pub fn checked_unpause(&mut self, expected_seq: Option<u64>, label: &str) {
-        let paused_seq = self.unpause(label);
-        assert_eq!(
-            paused_seq, expected_seq,
-            "{} unpause seq not match, paused_sequences {:?}",
-            label, self.paused_sequences
-        );
+    /// Unpause by searching the expected seq in queue, and return the position
+    /// if found. Otherwise return None.
+    pub fn pick_unpause(&mut self, expected_seq: u64, label: &str) -> Option<usize> {
+        self.paused_sequences
+            .iter()
+            .position(|&seq| seq >= expected_seq)
+            .and_then(|pos| {
+                if self.paused_sequences[pos] == expected_seq {
+                    info!("{} unpause apply at {}, pos {}", label, expected_seq, pos);
+                    self.paused_sequences.remove(pos);
+                    Some(pos)
+                } else {
+                    None
+                }
+            })
     }
 
     /// Return true when the seq is un-paused.
@@ -2189,7 +2202,7 @@ mod tests {
         assert_eq!(queue.paused_sequence(), Some(1));
 
         assert!(queue.push(clone_msg(&msg1)).is_none());
-        queue.checked_unpause(Some(1), "");
+        assert_eq!(queue.pick_unpause(1, ""), Some(0));
         queue.pause(4, "");
         assert!(msg_is_equal(&queue.push(clone_msg(&msg2)).unwrap(), &msg1));
         assert!(queue.push(clone_msg(&msg3)).is_none());
@@ -2197,11 +2210,11 @@ mod tests {
         // Test take_next
         queue.pause(7, "");
         assert!(!queue.try_unpause(3, ""));
-        queue.checked_unpause(Some(4), "");
+        assert_eq!(queue.pick_unpause(4, ""), Some(0));
         assert!(msg_is_equal(&queue.take_next().unwrap(), &msg2));
         assert!(queue.take_next().is_none());
         assert!(queue.try_unpause(7, ""));
-        queue.checked_unpause(None, "");
+        assert_eq!(queue.pick_unpause(7, ""), None);
         assert!(msg_is_equal(&queue.take_next().unwrap(), &msg3));
         assert!(queue.must_not_paused());
 
@@ -2215,7 +2228,7 @@ mod tests {
         assert!(queue.push(clone_msg(&msg5_empty)).is_none());
         assert!(queue.push(clone_msg(&msg6)).is_none());
 
-        queue.checked_unpause(Some(11), "");
+        assert_eq!(queue.pick_unpause(11, ""), Some(0));
         queue.pause(13, "");
         assert!(msg_is_equal(
             &queue.push(clone_msg(&msg7)).unwrap(),
@@ -2231,5 +2244,34 @@ mod tests {
             drained_entries.extend(msg.entries.iter().map(|e| e.get_index()));
         }
         assert_eq!(drained_entries, (13..=18).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_paused_apply_queue_pick_unpause() {
+        let mut queue = PausedApplyQueue::default();
+        assert!(queue.must_not_paused());
+        assert_eq!(queue.pick_unpause(1, ""), None);
+
+        queue.pause(1, "");
+        assert_eq!(queue.pick_unpause(1, ""), Some(0));
+        assert_eq!(queue.pick_unpause(1, ""), None);
+        assert!(queue.must_not_paused());
+
+        queue.pause(2, "");
+        queue.pause(4, "");
+        queue.pause(6, "");
+        queue.pause(8, "");
+        assert_eq!(queue.pick_unpause(1, ""), None);
+        assert_eq!(queue.pick_unpause(5, ""), None);
+        assert_eq!(queue.pick_unpause(7, ""), None);
+        assert_eq!(queue.pick_unpause(4, ""), Some(1));
+        assert_eq!(queue.pick_unpause(4, ""), None);
+        assert_eq!(queue.pick_unpause(6, ""), Some(1));
+        assert_eq!(queue.pick_unpause(6, ""), None);
+        assert_eq!(queue.pick_unpause(2, ""), Some(0));
+        assert_eq!(queue.pick_unpause(2, ""), None);
+        assert_eq!(queue.pick_unpause(8, ""), Some(0));
+        assert_eq!(queue.pick_unpause(8, ""), None);
+        assert!(queue.must_not_paused());
     }
 }
