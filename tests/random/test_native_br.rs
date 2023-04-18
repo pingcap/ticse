@@ -100,6 +100,14 @@ fn test_random_br() {
 
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TIMEOUT {
+        let backup_name = match backups.lock().unwrap().choose(&mut rng) {
+            Some(name) => name.clone(),
+            None => {
+                sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+
         // TODO: restart node in another thread.
         let stop_node_id = if rng.gen_ratio(1, 5) {
             let node_id = *nodes.choose(&mut rng).unwrap();
@@ -113,14 +121,6 @@ fn test_random_br() {
             Some(node_id)
         } else {
             None
-        };
-
-        let backup_name = match backups.lock().unwrap().choose(&mut rng) {
-            Some(name) => name.clone(),
-            None => {
-                sleep(Duration::from_millis(100));
-                continue;
-            }
         };
 
         let keyspace = rng.gen_range(0..KEYSPACE_COUNT) as u32;
@@ -138,13 +138,13 @@ fn test_random_br() {
         RESTORE_COUNTER.fetch_add(1, Ordering::SeqCst);
 
         if let Some(node_id) = stop_node_id {
+            info!("start node {}", node_id);
+            cluster.start_node(node_id, update_conf_fn);
             info!(
-                "start node {}, store_id {}",
+                "finish start node {}, store_id {}",
                 node_id,
                 cluster.get_store_id(node_id)
             );
-            cluster.start_node(node_id, update_conf_fn);
-            info!("finish start node {}", node_id);
             NODE_RESTART_COUNTER.fetch_add(1, Ordering::SeqCst);
         }
     }
