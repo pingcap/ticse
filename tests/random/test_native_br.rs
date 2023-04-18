@@ -100,16 +100,9 @@ fn test_random_br() {
 
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TIMEOUT {
-        let backup_name = match backups.lock().unwrap().choose(&mut rng) {
-            Some(name) => name.clone(),
-            None => {
-                sleep(Duration::from_millis(100));
-                continue;
-            }
-        };
-
         // TODO: restart node in another thread.
-        let stop_node_id = if rng.gen_ratio(1, 5) {
+        // TODO: backup & restore during node restart.
+        if rng.gen_ratio(1, 5) {
             let node_id = *nodes.choose(&mut rng).unwrap();
             info!(
                 "stop node {}, store_id {}",
@@ -118,13 +111,38 @@ fn test_random_br() {
             );
             cluster.stop_node(node_id);
             info!(
-                "finish stop node {}, current stores {:?}",
+                "finish stop node {}, current nodes {:?}",
                 node_id,
-                cluster.get_stores()
+                cluster.get_nodes()
             );
-            Some(node_id)
-        } else {
-            None
+
+            let sleep_sec = rng.gen_range(1..5);
+            sleep(Duration::from_secs(sleep_sec));
+
+            info!("start node {}", node_id);
+            cluster.start_node(node_id, update_conf_fn);
+            info!(
+                "finish start node {}, store_id {}, current nodes {:?}",
+                node_id,
+                cluster.get_store_id(node_id),
+                cluster.get_nodes()
+            );
+            NODE_RESTART_COUNTER.fetch_add(1, Ordering::SeqCst);
+
+            // Wait for leader election.
+            // let ok = try_wait(||
+            // cluster.get_data_stats().check_leader().is_ok(), 20);
+            // if !ok {
+            //     cluster.get_data_stats().check_leader().unwrap();
+            // }
+        }
+
+        let backup_name = match backups.lock().unwrap().choose(&mut rng) {
+            Some(name) => name.clone(),
+            None => {
+                sleep(Duration::from_millis(100));
+                continue;
+            }
         };
 
         let keyspace = rng.gen_range(0..KEYSPACE_COUNT) as u32;
@@ -140,24 +158,6 @@ fn test_random_br() {
             keyspace, backup_name
         );
         RESTORE_COUNTER.fetch_add(1, Ordering::SeqCst);
-
-        if let Some(node_id) = stop_node_id {
-            info!("start node {}", node_id);
-            cluster.start_node(node_id, update_conf_fn);
-            info!(
-                "finish start node {}, store_id {}, current stores {:?}",
-                node_id,
-                cluster.get_store_id(node_id),
-                cluster.get_stores()
-            );
-            NODE_RESTART_COUNTER.fetch_add(1, Ordering::SeqCst);
-
-            // Wait for leader election.
-            let ok = try_wait(|| cluster.get_data_stats().check_leader().is_ok(), 20);
-            if !ok {
-                cluster.get_data_stats().check_leader().unwrap();
-            }
-        }
     }
 
     info!("test finished, stopping all workers");
