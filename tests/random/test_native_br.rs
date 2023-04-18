@@ -103,7 +103,11 @@ fn test_random_br() {
         // TODO: restart node in another thread.
         let stop_node_id = if rng.gen_ratio(1, 5) {
             let node_id = *nodes.choose(&mut rng).unwrap();
-            info!("stop node {}", node_id);
+            info!(
+                "stop node {}, store_id {}",
+                node_id,
+                cluster.get_store_id(node_id)
+            );
             cluster.stop_node(node_id);
             info!("finish stop node {}", node_id);
             Some(node_id)
@@ -134,7 +138,11 @@ fn test_random_br() {
         RESTORE_COUNTER.fetch_add(1, Ordering::SeqCst);
 
         if let Some(node_id) = stop_node_id {
-            info!("start node {}", node_id);
+            info!(
+                "start node {}, store_id {}",
+                node_id,
+                cluster.get_store_id(node_id)
+            );
             cluster.start_node(node_id, update_conf_fn);
             info!("finish start node {}", node_id);
             NODE_RESTART_COUNTER.fetch_add(1, Ordering::SeqCst);

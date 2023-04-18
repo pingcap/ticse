@@ -70,7 +70,11 @@ impl Scheduler {
                 region.get_peers().iter().any(|peer| peer.id == peer_id)
             },
             10,
-            "failed to add learner",
+            format!(
+                "failed to add learner, region id {}, store id {}, peer id {}",
+                region_id, store_id, peer_id
+            )
+            .as_str(),
         );
         let mut peer = Peer::new();
         peer.store_id = store_id;
@@ -88,7 +92,11 @@ impl Scheduler {
                     .any(|peer| peer.id == peer_id && peer.role == PeerRole::Voter)
             },
             10,
-            "failed to promote learner",
+            format!(
+                "failed to promote learner, region id {}, store id {}, peer id {}",
+                region_id, store_id, peer_id
+            )
+            .as_str(),
         );
         let mut old_leader = Peer::default();
         let mut to_remove = Peer::default();
@@ -109,7 +117,7 @@ impl Scheduler {
                     .unwrap_or(false)
             },
             10,
-            "failed to get target peer",
+            format!("failed to get target peer, region id {}", region_id).as_str(),
         );
         must_wait(
             || {
