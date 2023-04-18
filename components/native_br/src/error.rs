@@ -36,6 +36,8 @@ pub enum Error {
     RegionNotFoundOrNoLeader(u64 /* region id */),
     #[error("HTTP error {0}")]
     HttpError(#[from] hyper::Error),
+    #[error("Retry limit exceeded, last error {0}")]
+    RetryLimitExceeded(Box<Error>),
 }
 
 impl From<dfs::Error> for Error {

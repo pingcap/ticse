@@ -2451,7 +2451,12 @@ impl CompactRunner {
                     id_ver,
                     result,
                 })
-                .unwrap();
+                .unwrap_or_else(|err| {
+                    warn!(
+                        ":{}:{} send CompactMsg::Finish failed {:?}",
+                        id_ver.id, id_ver.ver, err
+                    );
+                });
         });
     }
 

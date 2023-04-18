@@ -151,6 +151,12 @@ fn test_random_br() {
                 cluster.get_stores()
             );
             NODE_RESTART_COUNTER.fetch_add(1, Ordering::SeqCst);
+
+            // Wait for leader election.
+            let ok = try_wait(|| cluster.get_data_stats().check_leader().is_ok(), 20);
+            if !ok {
+                cluster.get_data_stats().check_leader().unwrap();
+            }
         }
     }
 

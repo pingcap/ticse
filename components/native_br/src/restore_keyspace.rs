@@ -37,7 +37,7 @@ use crate::{
         load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files, send_request_to_store,
         RawRegion,
     },
-    error::{Error, Result},
+    error::{Error, Error::RetryLimitExceeded, Result},
     pd_control::PdControl,
     restore::{get_cluster_backup_meta, RestoreConfig},
     step,
@@ -47,6 +47,7 @@ const WORKING_PATH_PREFIX: &str = "keyspace-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
 
 const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 10;
+const RESTORE_KEYSPACE_MAX_RETRY: usize = 20;
 
 pub fn restore_keyspace_with_cfg(
     config: RestoreConfig,
@@ -127,13 +128,27 @@ pub fn restore_keyspace(
 
     let mut success_ranges = MergeRanges::default();
     let mut retry = 0;
+    let mut last_error = None;
     loop {
-        // align target regions
-        let mut target_regions = runtime.block_on(get_target_regions(
+        if retry > RESTORE_KEYSPACE_MAX_RETRY {
+            return Err(RetryLimitExceeded(Box::new(last_error.unwrap())));
+        }
+        retry += 1;
+
+        // get target regions
+        let mut target_regions = match runtime.block_on(get_target_regions(
             &pd_client,
             &keyspace_start,
             &keyspace_end,
-        ))?;
+        )) {
+            Ok(regions) => regions,
+            Err(err) => {
+                warn!("get target regions failed: {:?}, retry again", err);
+                last_error = Some(err);
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
         let target_regions_total_cnt = target_regions.len();
         if !success_ranges.is_empty() {
             target_regions.retain(|r| !success_ranges.covered(&r.raw_start, &r.raw_end));
@@ -145,6 +160,7 @@ pub fn restore_keyspace(
             target_regions_total_cnt
         );
 
+        // align target regions
         let (aligned_regions, trimmed_shards_cnt) = cluster.align_target_regions(target_regions)?;
         step!(
             "Keyspace {} align {} backup shards to {} target regions and trim {} over bound shards",
@@ -518,7 +534,7 @@ impl BackupCluster {
                     raw_meta: Some(meta),
                     raft_commit_index,
                 };
-                debug!("collect_prefix_shard: {:?}", shard);
+                info!("collect_prefix_shard: {:?}", shard);
                 prefix_shards.push(shard);
             }
         }
@@ -1263,10 +1279,13 @@ async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeS
                 return Ok(());
             }
             Err(e) => {
-                let err_msg = format!("{} request_restore_snapshot #{i} error: {:?}", tag, e);
+                let err_msg = format!(
+                    "{} request_restore_snapshot #{i} error: {:?}, region: {:?}, leader: {:?}",
+                    tag, e, region, leader
+                );
                 warn!("{}", err_msg);
                 last_err = Some(Err(box_err!(err_msg)));
-                tokio::time::sleep(Duration::from_millis(1000)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'retry;
             }
         }
