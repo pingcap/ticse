@@ -1326,15 +1326,16 @@ impl Applier {
         self.commit_merge_source_tables
             .insert(source.shard_id, source);
 
-        self.paused_apply_queue
+        if !self
+            .paused_apply_queue
             .pick_unpause(commit_index, &format!("{} commit merge", self.tag()))
-            .unwrap_or_else(|| {
-                panic!(
-                    "{} commit merge unpause seq {} not found",
-                    self.tag(),
-                    commit_index
-                )
-            });
+        {
+            panic!(
+                "{} commit merge unpause seq {} not found",
+                self.tag(),
+                commit_index
+            )
+        }
         self.resume_handle_apply(ctx);
         self.apply_prepared_change_set(ctx);
     }
@@ -1933,21 +1934,16 @@ impl PausedApplyQueue {
         paused_seq
     }
 
-    /// Unpause by searching the expected seq in queue, and return the position
-    /// if found. Otherwise return None.
-    pub fn pick_unpause(&mut self, expected_seq: u64, label: &str) -> Option<usize> {
-        self.paused_sequences
-            .iter()
-            .position(|&seq| seq >= expected_seq)
-            .and_then(|pos| {
-                if self.paused_sequences[pos] == expected_seq {
-                    info!("{} unpause apply at {}, pos {}", label, expected_seq, pos);
-                    self.paused_sequences.remove(pos);
-                    Some(pos)
-                } else {
-                    None
-                }
-            })
+    /// Unpause by picking the expected seq in queue, and return true if found.
+    /// Otherwise return false.
+    pub fn pick_unpause(&mut self, expected_seq: u64, label: &str) -> bool {
+        // `paused_sequences` must be small, so it's ok to use `contain` & `retain`.
+        let found = self.paused_sequences.contains(&expected_seq);
+        if found {
+            self.paused_sequences.retain(|&seq| seq != expected_seq);
+            info!("{} unpause apply at {}", label, expected_seq);
+        }
+        found
     }
 
     /// Return true when the seq is un-paused.
@@ -2202,7 +2198,7 @@ mod tests {
         assert_eq!(queue.paused_sequence(), Some(1));
 
         assert!(queue.push(clone_msg(&msg1)).is_none());
-        assert_eq!(queue.pick_unpause(1, ""), Some(0));
+        assert!(queue.pick_unpause(1, ""));
         queue.pause(4, "");
         assert!(msg_is_equal(&queue.push(clone_msg(&msg2)).unwrap(), &msg1));
         assert!(queue.push(clone_msg(&msg3)).is_none());
@@ -2210,11 +2206,11 @@ mod tests {
         // Test take_next
         queue.pause(7, "");
         assert!(!queue.try_unpause(3, ""));
-        assert_eq!(queue.pick_unpause(4, ""), Some(0));
+        assert!(queue.pick_unpause(4, ""));
         assert!(msg_is_equal(&queue.take_next().unwrap(), &msg2));
         assert!(queue.take_next().is_none());
         assert!(queue.try_unpause(7, ""));
-        assert_eq!(queue.pick_unpause(7, ""), None);
+        assert!(!queue.pick_unpause(7, ""));
         assert!(msg_is_equal(&queue.take_next().unwrap(), &msg3));
         assert!(queue.must_not_paused());
 
@@ -2228,7 +2224,7 @@ mod tests {
         assert!(queue.push(clone_msg(&msg5_empty)).is_none());
         assert!(queue.push(clone_msg(&msg6)).is_none());
 
-        assert_eq!(queue.pick_unpause(11, ""), Some(0));
+        assert!(queue.pick_unpause(11, ""));
         queue.pause(13, "");
         assert!(msg_is_equal(
             &queue.push(clone_msg(&msg7)).unwrap(),
@@ -2250,28 +2246,25 @@ mod tests {
     fn test_paused_apply_queue_pick_unpause() {
         let mut queue = PausedApplyQueue::default();
         assert!(queue.must_not_paused());
-        assert_eq!(queue.pick_unpause(1, ""), None);
+        assert!(!queue.pick_unpause(1, ""));
 
         queue.pause(1, "");
-        assert_eq!(queue.pick_unpause(1, ""), Some(0));
-        assert_eq!(queue.pick_unpause(1, ""), None);
+        assert!(queue.pick_unpause(1, ""));
+        assert!(!queue.pick_unpause(1, ""));
         assert!(queue.must_not_paused());
 
         queue.pause(2, "");
         queue.pause(4, "");
         queue.pause(6, "");
-        queue.pause(8, "");
-        assert_eq!(queue.pick_unpause(1, ""), None);
-        assert_eq!(queue.pick_unpause(5, ""), None);
-        assert_eq!(queue.pick_unpause(7, ""), None);
-        assert_eq!(queue.pick_unpause(4, ""), Some(1));
-        assert_eq!(queue.pick_unpause(4, ""), None);
-        assert_eq!(queue.pick_unpause(6, ""), Some(1));
-        assert_eq!(queue.pick_unpause(6, ""), None);
-        assert_eq!(queue.pick_unpause(2, ""), Some(0));
-        assert_eq!(queue.pick_unpause(2, ""), None);
-        assert_eq!(queue.pick_unpause(8, ""), Some(0));
-        assert_eq!(queue.pick_unpause(8, ""), None);
+        assert!(!queue.pick_unpause(1, ""));
+        assert!(!queue.pick_unpause(5, ""));
+        assert!(!queue.pick_unpause(7, ""));
+        assert!(queue.pick_unpause(4, ""));
+        assert!(!queue.pick_unpause(4, ""));
+        assert!(queue.pick_unpause(6, ""));
+        assert!(!queue.pick_unpause(6, ""));
+        assert!(queue.pick_unpause(2, ""));
+        assert!(!queue.pick_unpause(2, ""));
         assert!(queue.must_not_paused());
     }
 }
