@@ -595,9 +595,7 @@ impl EngineCore {
             let shard = self.get_shard(cs.shard_id).unwrap();
             store_bool(&shard.compacting, false);
             // Notify the compaction runner otherwise the shard can't be compacted any more.
-            self.compact_tx
-                .send(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)))
-                .unwrap();
+            self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
             self.refresh_shard_states(&shard);
         }
     }
