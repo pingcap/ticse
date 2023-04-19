@@ -10,7 +10,7 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard, RwLock,
+        Arc, Mutex, MutexGuard,
     },
     thread,
     time::Duration,
@@ -114,7 +114,7 @@ impl Engine {
             free_tx,
             loaded: AtomicBool::new(false),
             file_locks,
-            shutting_down: RwLock::new(false),
+            shutting_down: AtomicBool::new(false),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -221,8 +221,7 @@ impl Engine {
             self.get_engine_id(),
             Arc::strong_count(&self.core)
         );
-        let mut shutting_down = self.shutting_down.write().unwrap();
-        *shutting_down = true;
+        self.shutting_down.store(true, Ordering::Release);
         self.compact_tx.send(CompactMsg::Stop).unwrap();
         self.flush_tx.send(FlushMsg::Stop).unwrap();
         self.free_tx.send(FreeMemMsg::Stop).unwrap();
@@ -245,7 +244,7 @@ pub struct EngineCore {
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
-    pub(crate) shutting_down: RwLock<bool>,
+    pub(crate) shutting_down: AtomicBool,
 }
 
 impl Drop for EngineCore {
@@ -640,39 +639,36 @@ impl EngineCore {
     }
 
     pub(crate) fn send_compact_msg(&self, msg: CompactMsg) {
-        let shutting_down = self.shutting_down.read().unwrap();
-        if *shutting_down {
+        if let Err(e) = self.compact_tx.send(msg) {
+            assert!(self.shutting_down.load(Ordering::Acquire));
             info!(
-                "Engine {} is shutting down, cannot send compact msg",
-                self.get_engine_id()
+                "Engine {} is shutting down, cannot send compact msg {:?}",
+                self.get_engine_id(),
+                e
             );
-            return;
         }
-        self.compact_tx.send(msg).unwrap();
     }
 
     pub(crate) fn send_flush_msg(&self, msg: FlushMsg) {
-        let shutting_down = self.shutting_down.read().unwrap();
-        if *shutting_down {
+        if let Err(e) = self.flush_tx.send(msg) {
+            assert!(self.shutting_down.load(Ordering::Acquire));
             info!(
-                "Engine {} is shutting down, cannot send flush msg",
-                self.get_engine_id()
+                "Engine {} is shutting down, cannot send flush msg {:?}",
+                self.get_engine_id(),
+                e
             );
-            return;
         }
-        self.flush_tx.send(msg).unwrap();
     }
 
     pub(crate) fn send_free_mem_msg(&self, msg: FreeMemMsg) {
-        let shutting_down = self.shutting_down.read().unwrap();
-        if *shutting_down {
+        if let Err(e) = self.free_tx.send(msg) {
+            assert!(self.shutting_down.load(Ordering::Acquire));
             info!(
-                "Engine {} is shutting down, cannot send free mem msg",
-                self.get_engine_id()
+                "Engine {} is shutting down, cannot send free mem msg {:?}",
+                self.get_engine_id(),
+                e
             );
-            return;
         }
-        self.free_tx.send(msg).unwrap();
     }
 }
 
