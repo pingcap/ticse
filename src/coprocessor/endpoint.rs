@@ -158,7 +158,10 @@ impl<E: Engine> Endpoint<E> {
         self.remote_ctx = Some(remote_ctx);
     }
 
-    fn check_memory_locks(concurrency_manager: &ConcurrencyManager, req_ctx: &ReqContext) -> Result<()> {
+    fn check_memory_locks(
+        concurrency_manager: &ConcurrencyManager,
+        req_ctx: &ReqContext,
+    ) -> Result<()> {
         let start_ts = req_ctx.txn_start_ts;
         if !req_ctx.context.get_stale_read() {
             concurrency_manager.update_max_ts(start_ts);
@@ -1094,7 +1097,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             .data_version(data_version)
             .build::<F>()?;
             return handler.handle_request().await;
-        },
+        }
         REQ_TYPE_ANALYZE => {
             let (context, data, ranges, mut start_ts) = (
                 req.take_context(),
@@ -1107,12 +1110,15 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             } else {
                 None
             };
-            let mut input = CodedInputStream::from_bytes(&data);
-            input.set_recursion_limit(1000);
-            let mut analyze = AnalyzeReq::default();
-            match analyze.merge_from(&mut input) {
-                Ok(_) => (),
-                Err(e) => return Err(Error::Other(e.to_string())),
+            let analyze = {
+                let mut input = CodedInputStream::from_bytes(&data);
+                input.set_recursion_limit(1000);
+                let mut analyze = AnalyzeReq::default();
+                match analyze.merge_from(&mut input) {
+                    Ok(_) => (),
+                    Err(e) => return Err(Error::Other(e.to_string())),
+                };
+                analyze
             };
             if start_ts == 0 {
                 start_ts = analyze.get_start_ts_fallback();
@@ -1147,10 +1153,13 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             return handler.handle_request().await;
         }
         REQ_TYPE_CHECKSUM => {
-            let mut input = CodedInputStream::from_bytes(&data);
-            input.set_recursion_limit(1000);
-            let mut checksum = ChecksumRequest::default();
-            box_try!(checksum.merge_from(&mut input));
+            let checksum = {
+                let mut input = CodedInputStream::from_bytes(&data);
+                input.set_recursion_limit(1000);
+                let mut checksum = ChecksumRequest::default();
+                box_try!(checksum.merge_from(&mut input));
+                checksum
+            };
             let table_scan = checksum.get_scan_on() == ChecksumScanOn::Table;
             if start_ts == 0 {
                 start_ts = checksum.get_start_ts_fallback();
@@ -1177,12 +1186,13 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tracker.req_info.start_ts = start_ts;
             });
             let mut handler = checksum::ChecksumContext::new(
-                    checksum,
-                    req_ctx.ranges.clone(),
-                    start_ts,
-                    snap,
-                    &req_ctx,
-                ).unwrap();
+                checksum,
+                req_ctx.ranges.clone(),
+                start_ts,
+                snap,
+                &req_ctx,
+            )
+            .unwrap();
             return handler.handle_request().await;
         }
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),

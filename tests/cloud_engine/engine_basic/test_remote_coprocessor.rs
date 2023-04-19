@@ -123,7 +123,7 @@ fn fetch_snapshot(
 ) -> (Vec<Row>, kvenginepb::ChangeSet, kvproto::kvrpcpb::Context) {
     // FIXME: Get rid of this copy
     let mut k_ranges = vec![];
-    k_ranges.clone_from(&key_ranges);
+    k_ranges.clone_from(key_ranges);
     match client.get_memtable_snapshot(start_ts, k_ranges.to_vec()) {
         Ok((rows, change_set_data, ctx)) => {
             let rows: Vec<Row> = bincode::deserialize(rows.as_slice()).unwrap();
