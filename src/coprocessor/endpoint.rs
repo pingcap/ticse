@@ -158,17 +158,17 @@ impl<E: Engine> Endpoint<E> {
         self.remote_ctx = Some(remote_ctx);
     }
 
-    fn check_memory_locks(&self, req_ctx: &ReqContext) -> Result<()> {
+    fn check_memory_locks(concurrency_manager: &ConcurrencyManager, req_ctx: &ReqContext) -> Result<()> {
         let start_ts = req_ctx.txn_start_ts;
         if !req_ctx.context.get_stale_read() {
-            self.concurrency_manager.update_max_ts(start_ts);
+            concurrency_manager.update_max_ts(start_ts);
         }
         if need_check_locks(req_ctx.context.get_isolation_level()) {
             let begin_instant = Instant::now();
             for range in &req_ctx.ranges {
                 let start_key = txn_types::Key::from_raw_maybe_unbounded(range.get_start());
                 let end_key = txn_types::Key::from_raw_maybe_unbounded(range.get_end());
-                self.concurrency_manager
+                concurrency_manager
                     .read_range_check(start_key.as_ref(), end_key.as_ref(), |key, lock| {
                         Lock::check_ts_conflict(
                             Cow::Borrowed(lock),
@@ -279,7 +279,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                self.check_memory_locks(&req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let quota_limiter = self.quota_limiter.clone();
@@ -343,7 +343,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                self.check_memory_locks(&req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let quota_limiter = self.quota_limiter.clone();
                 let remote_req = RemoteAnalysisRequest {
@@ -400,7 +400,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                self.check_memory_locks(&req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 builder = Box::new(move |snap, req_ctx| {
                     checksum::ChecksumContext::new(
@@ -845,7 +845,7 @@ impl<E: Engine> Endpoint<E> {
             None,
             self.perf_level,
         );
-        let check_mem_res = self.check_memory_locks(&req_ctx);
+        let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
         let task_id = req_ctx.build_task_id();
         let res = self
@@ -923,7 +923,6 @@ pub fn parse_request_and_remote_analyze<S: 'static + Snapshot>(
         parse_request_and_remote_analyze_impl::<S, API>(req, remote_req, snap)
     })
 }
-
 
 fn parse_request_and_remote_analyze_impl<S: 'static + Snapshot, F: KvFormat>(
     mut req: coppb::Request,
@@ -1118,14 +1117,12 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             if start_ts == 0 {
                 start_ts = analyze.get_start_ts_fallback();
             }
-
             let tag = match analyze.get_tp() {
                 AnalyzeType::TypeIndex | AnalyzeType::TypeCommonHandle => ReqTag::analyze_index,
                 AnalyzeType::TypeColumn | AnalyzeType::TypeMixed => ReqTag::analyze_table,
                 AnalyzeType::TypeFullSampling => ReqTag::analyze_full_sampling,
                 AnalyzeType::TypeSampleIndex => unimplemented!(),
             };
-
             req_ctx = ReqContext::new(
                 tag,
                 context,
@@ -1147,6 +1144,45 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 None,
             )
             .unwrap();
+            return handler.handle_request().await;
+        }
+        REQ_TYPE_CHECKSUM => {
+            let mut input = CodedInputStream::from_bytes(&data);
+            input.set_recursion_limit(1000);
+            let mut checksum = ChecksumRequest::default();
+            box_try!(checksum.merge_from(&mut input));
+            let table_scan = checksum.get_scan_on() == ChecksumScanOn::Table;
+            if start_ts == 0 {
+                start_ts = checksum.get_start_ts_fallback();
+            }
+            let tag = if table_scan {
+                ReqTag::checksum_table
+            } else {
+                ReqTag::checksum_index
+            };
+            req_ctx = ReqContext::new(
+                tag,
+                context,
+                ranges,
+                max_handle_duration,
+                peer,
+                None,
+                start_ts.into(),
+                cache_match_version,
+                // FIXME: How do we set this?
+                PerfLevel::Uninitialized,
+            );
+            with_tls_tracker(|tracker| {
+                tracker.req_info.request_type = RequestType::CoprocessorChecksum;
+                tracker.req_info.start_ts = start_ts;
+            });
+            let mut handler = checksum::ChecksumContext::new(
+                    checksum,
+                    req_ctx.ranges.clone(),
+                    start_ts,
+                    snap,
+                    &req_ctx,
+                ).unwrap();
             return handler.handle_request().await;
         }
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),

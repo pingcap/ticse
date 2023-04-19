@@ -8,7 +8,7 @@ use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use serde::{Deserialize, Serialize};
 use test_cloud_server::{client::ClusterClient, ServerCluster};
-use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE};
+use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM};
 use tikv_util::info;
 
 // use tikv_util::mpsc::{self, Receiver, Sender};
@@ -305,7 +305,7 @@ fn test_build_cloud_store() {
         let mut remote_req = RemoteAnalysisRequest::default();
         remote_req.req_bytes = req.get_data().to_vec();
 
-        let snap_access = SnapAccess::from_change_set(dfs, change_set).await;
+        let snap_access = SnapAccess::from_change_set(dfs.clone(), change_set.clone()).await;
         let snap = RegionSnapshot::from_snapshot(snap_access);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
@@ -324,6 +324,43 @@ fn test_build_cloud_store() {
         match rx.await.unwrap() {
             Ok(data) => info!("Analyze Ok: {:?}", data),
             Err(e) => panic!("Analyze failed: {:?}!", e),
+        }
+    };
+
+    futures::executor::block_on(f);
+
+    let f = async {
+        let t = SimpleTable::new();
+        let checksum = tipb::ChecksumRequest::default();
+        let mut req = coppb::Request::default();
+        req.set_context(ctx);
+        req.set_start_ts(200);
+
+        let ranges = vec![t.get_record_range(10, 20)];
+
+        req.set_ranges(ranges.into());
+        req.set_tp(REQ_TYPE_CHECKSUM);
+        req.set_data(checksum.write_to_bytes().unwrap());
+
+        let snap_access = SnapAccess::from_change_set(dfs.clone(), change_set.clone()).await;
+        let snap = RegionSnapshot::from_snapshot(snap_access);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        std::thread::spawn(move || {
+            let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                req,
+                None,
+                std::time::Duration::default(),
+                tikv_util::quota_limiter::QuotaLimiter::default().into(),
+                snap,
+            );
+            let result = futures::executor::block_on(f);
+            tx.send(result).unwrap();
+        });
+
+        match rx.await.unwrap() {
+            Ok(data) => info!("Checksum Ok: {:?}", data),
+            Err(e) => panic!("Checksum failed: {:?}!", e),
         }
     };
 
