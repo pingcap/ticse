@@ -8,7 +8,7 @@ use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use serde::{Deserialize, Serialize};
 use test_cloud_server::{client::ClusterClient, ServerCluster};
-use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM};
+use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::info;
 
 // use tikv_util::mpsc::{self, Receiver, Sender};
@@ -361,6 +361,51 @@ fn test_build_cloud_store() {
         match rx.await.unwrap() {
             Ok(data) => info!("Checksum Ok: {:?}", data),
             Err(e) => panic!("Checksum failed: {:?}!", e),
+        }
+    };
+
+    futures::executor::block_on(f);
+
+    // FIXME: Copied from endpoint.rs:test_stack_guard
+    use tipb::{Executor, Expr};
+
+    let f = async {
+        let req = {
+            let mut expr = Expr::default();
+            for _ in 0..101 {
+                let mut e = Expr::default();
+                e.mut_children().push(expr);
+                expr = e;
+            }
+            let mut e = Executor::default();
+            e.mut_selection().mut_conditions().push(expr);
+            let mut dag = tipb::DagRequest::default();
+            dag.mut_executors().push(e);
+            let mut req = coppb::Request::default();
+            req.set_tp(REQ_TYPE_DAG);
+            req.set_data(dag.write_to_bytes().unwrap());
+            req
+        };
+
+        let snap_access = SnapAccess::from_change_set(dfs.clone(), change_set.clone()).await;
+        let snap = RegionSnapshot::from_snapshot(snap_access);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        std::thread::spawn(move || {
+            let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                req,
+                None,
+                std::time::Duration::default(),
+                tikv_util::quota_limiter::QuotaLimiter::default().into(),
+                snap,
+            );
+            let result = futures::executor::block_on(f);
+            tx.send(result).unwrap();
+        });
+
+        match rx.await.unwrap() {
+            Ok(data) => panic!("DAG Ok: {:?}", data),
+            Err(e) => info!("DAG failed: {}", e),
         }
     };
 
