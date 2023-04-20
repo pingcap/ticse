@@ -613,7 +613,7 @@ impl<E: Engine> Endpoint<E> {
     // prepare all the requests and schedule them into the read pool, then
     // collect all the responses and convert them into the `StoreBatchResponse`
     // type.
-    pub fn process_batch_tasks(
+    fn process_batch_tasks(
         &self,
         req: &mut coppb::Request,
         peer: &Option<String>,

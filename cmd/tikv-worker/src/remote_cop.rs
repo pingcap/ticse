@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use protobuf::Message;
 use futures::{FutureExt, TryFutureExt};
 use grpcio::{ChannelBuilder, EnvBuilder, Environment, RpcStatus, RpcStatusCode, ServerBuilder};
 use kvengine::dfs::Dfs;
@@ -111,13 +112,14 @@ impl Tikv for CopService {
         let max_handle_duration = self.cfg.max_handle_duration.clone();
         let quota_limit = self.quota_limiter.clone();
         let peer = Some(ctx.peer());
+        let dfs = self.dfs.clone();
         let future = async move {
             let resp = client
                 .delegate_coprocessor_async(&delegate_req)
                 .unwrap()
                 .await
                 .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
-            let snapshot = construct_snapshot(resp).await;
+            let snapshot = construct_snapshot(dfs, resp).await;
             parse_request_and_handle_remote_cop(
                 req,
                 peer,
@@ -140,7 +142,7 @@ impl Tikv for CopService {
             }
             Ok(())
         }
-        .map_err(|e: grpcio::Error| {
+        .map_err(|e: grpcio::Error| {:warn!()
             warn!("remote cop failed";
                 "request" => "coprocessor",
                 "err" => ?e
@@ -176,6 +178,9 @@ impl CopService {
     }
 }
 
-async fn construct_snapshot(_resp: DelegateResponse) -> RegionSnapshot {
-    todo!()
+async fn construct_snapshot<'a>(dfs: Arc<dyn Dfs>, mut resp: DelegateResponse) -> RegionSnapshot {
+    let mut change_set = kvenginepb::ChangeSet::default();
+    change_set.merge_from_bytes(resp.take_snapshot().as_mut_slice()).unwrap();
+    let snap_access = kvengine::SnapAccess::from_change_set(dfs, change_set).await;
+    RegionSnapshot::from_snapshot(snap_access)
 }
