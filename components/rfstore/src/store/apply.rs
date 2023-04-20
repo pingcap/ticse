@@ -1116,36 +1116,6 @@ impl Applier {
                 ),
             }
 
-            // if let Err(err) = result {
-            //     error!(
-            //         "{} failed to apply change set to kvengine, err {:?}, change set
-            // {:?}",         self.tag(),
-            //         err,
-            //         cs_pb
-            //     );
-            // } else {
-            //     self.handle_apply_change_set_result(ctx, cs_pb, &mut exec_results);
-            // }
-
-            // let router = ctx.router.as_ref().unwrap();
-            // if result.is_ok() && cs_pb.has_restore_shard() {
-            //     debug_assert_eq!(
-            //         self.region.get_region_epoch().get_version(),
-            //         cs_pb.shard_ver
-            //     );
-            //     self.region
-            //         .mut_region_epoch()
-            //         .set_version(cs_pb.shard_ver + 1);
-            //     router.send_store(StoreMsg::ApplyRestoreResult {
-            //         region_id: self.region_id(),
-            //         ver: cs_pb.shard_ver,
-            //     });
-            // }
-            // router.send(
-            //     self.region_id(),
-            //     PeerMsg::ApplyChangeSetResult(result.map(|()| cs_pb)),
-            // );
-
             if self
                 .paused_apply_queue
                 .try_unpause(seq, &format!("{} {}", self.tag(), label))

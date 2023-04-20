@@ -386,8 +386,8 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         if self.peer.is_applying_snapshot() {
-            info!(
-                "{} is applying snapshot, skip apply results {:?}",
+            debug!(
+                "{} applying snapshot, skip handle apply results {:?}",
                 self.peer.tag(),
                 res.results
             );
@@ -1408,53 +1408,19 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_apply_snapshot_result(&mut self, change: kvenginepb::ChangeSet) {
         let tag = self.peer.tag();
-        // if let Err(err) = result {
-        //     error!(
-        //         "region failed to apply change set";
-        //         "err" => ?err,
-        //         "region" => tag,
-        //     );
-        //     return;
-        // }
-        // let change = result.unwrap();
-        // let expected_shard_ver = if change.has_restore_shard() {
-        //     // Restore shard will increase shard version by 1.
-        //     change.shard_ver + 1
-        // } else {
-        //     change.shard_ver
-        // };
-        // if expected_shard_ver
-        //     != self
-        //         .peer
-        //         .get_preprocessed_region()
-        //         .get_region_epoch()
-        //         .get_version()
-        // {
-        //     error!("change set version not match change {:?}", &change; "region" =>
-        // tag);     // The peer can't change until applying snapshot finished,
-        // so applying snapshot     // should always succeed.
-        //     assert!(!change.has_snapshot(), "{:?}", change);
-        //     return;
-        // }
-
         debug_assert!(change.has_snapshot(), "{}", tag);
-        if change.shard_ver
-            != self
-                .peer
+        assert_eq!(
+            change.shard_ver,
+            self.peer
                 .get_preprocessed_region()
                 .get_region_epoch()
-                .get_version()
-        {
-            // The peer can't change until applying snapshot finished, so applying snapshot
-            // should always succeed.
-            panic!(
-                "{} snapshot change set version not match, region {:?}, is_applying_snapshot {}, cs {:?}",
-                tag,
-                self.peer.get_preprocessed_region(),
-                self.peer.get_store().is_applying_snapshot(),
-                change
-            );
-        }
+                .get_version(),
+            "{} snapshot change set version not match, region {:?}, is_applying_snapshot {}, cs {:?}",
+            tag,
+            self.peer.get_preprocessed_region(),
+            self.peer.get_store().is_applying_snapshot(),
+            change
+        );
 
         if self.peer.mut_store().is_applying_snapshot() {
             self.peer.mut_store().snap_state = SnapState::Relax;
@@ -1482,35 +1448,6 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
     }
-
-    // fn on_apply_snapshot_result(&mut self, change: &kvenginepb::ChangeSet) {
-    //     let tag = self.peer.tag();
-    //     if self.peer.mut_store().is_applying_snapshot() {
-    //         self.peer.mut_store().snap_state = SnapState::Relax;
-    //         // After applying a snapshot, merge is rollbacked implicitly.
-    //         self.peer.clear_merge_in_mem_data();
-    //         let apply_state =
-    // RaftApplyState::from_snapshot(change.get_snapshot());         let
-    // apply_result = MsgApplyResult {             peer_id: self.peer.peer_id(),
-    //             results: VecDeque::new(),
-    //             apply_state,
-    //             metrics: ApplyMetrics::default(),
-    //             bucket_stat: None,
-    //         };
-    //         info!(
-    //             "{} apply snapshot finished, snapshot index {}",
-    //             tag, apply_state.applied_index
-    //         );
-    //         self.fsm.peer.post_apply(self.ctx, &apply_result);
-    //         let on_apply_snapshot_msgs =
-    //             std::mem::take(&mut
-    // self.peer.mut_store().on_apply_snapshot_msgs);         for msg in
-    // on_apply_snapshot_msgs {             if let Err(err) =
-    // self.ctx.global.trans.send(msg) {                 error!("failed to send
-    // on apply snapshot msg {:?}", err);             }
-    //         }
-    //     }
-    // }
 
     fn on_persisted(&mut self, ready: PersistReady) {
         if ready.peer_id != self.fsm.peer_id() {

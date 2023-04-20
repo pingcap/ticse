@@ -727,9 +727,6 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 apply_region = self.on_apply_result(region_id, peer_id);
             }
-            // StoreMsg::ApplyRestoreResult { region_id, ver } => {
-            //     self.on_restore_shard_result(region_id, ver);
-            // }
             StoreMsg::DependentsEmpty(region_id) => {
                 self.on_dependents_empty(region_id);
             }
@@ -1831,28 +1828,20 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_apply_change_set_result(&mut self, cs: kvenginepb::ChangeSet) {
-        let region_id = cs.shard_id;
-        let peer = match self.ctx.peers.get(&region_id) {
+        let peer = match self.ctx.peers.get(&cs.shard_id) {
             Some(peer) => peer,
             None => return,
         };
         let peer_fsm = peer.peer_fsm.lock().unwrap();
-        let tag = peer_fsm.peer.tag();
-
-        // let expected_shard_ver = if cs.has_restore_shard() {
-        //     // Restore shard will increase shard version by 1.
-        //     cs.shard_ver + 1
-        // } else {
-        //     cs.shard_ver
-        // };
         if cs.shard_ver != peer_fsm.peer.region().get_region_epoch().get_version() {
-            error!("{} change set version not match: {:?}", tag, cs);
-            // The peer can't change until applying snapshot finished, so applying snapshot
-            // should always succeed.
-            // assert!(!change.has_snapshot(), "{:?}", change);
+            error!(
+                "{} change set version not match, region {:?}, cs {:?}",
+                peer_fsm.peer.tag(),
+                peer_fsm.peer.region(),
+                cs
+            );
             return;
         }
-
         drop(peer_fsm);
 
         if cs.has_restore_shard() {
