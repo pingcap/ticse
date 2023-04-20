@@ -2444,19 +2444,11 @@ impl CompactRunner {
         std::thread::spawn(move || {
             tikv_util::set_current_region(id_ver.id);
             let result = Box::new(engine.compact(id_ver));
-            engine
-                .compact_tx
-                .send(CompactMsg::Finish {
-                    task_id,
-                    id_ver,
-                    result,
-                })
-                .unwrap_or_else(|err| {
-                    warn!(
-                        ":{}:{} send CompactMsg::Finish failed {:?}",
-                        id_ver.id, id_ver.ver, err
-                    );
-                });
+            engine.send_compact_msg(CompactMsg::Finish {
+                task_id,
+                id_ver,
+                result,
+            });
         });
     }
 
