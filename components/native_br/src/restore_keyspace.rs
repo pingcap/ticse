@@ -117,6 +117,7 @@ pub fn restore_keyspace(
     // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
     let flush_cnt = cluster.flush_shards()?;
     step!("Keyspace {keyspace_id} flush {flush_cnt} shards");
+    cluster.verify_shards()?;
 
     let truncate_ts_cnt = cluster.truncate_backup_ts()?;
     step!(
@@ -590,7 +591,13 @@ impl BackupCluster {
                 .insert(store_id, shards_need_truncate);
         }
 
-        self.verify_shards()
+        if let Err(err) = self.verify_shards() {
+            warn!(
+                "Keyspace {} BackupCluster.verify_shards failed: {:?}. Check again after flush",
+                self.keyspace_id, err
+            );
+        }
+        Ok(())
     }
 
     // Should be called after load_shard.
@@ -682,7 +689,7 @@ impl BackupCluster {
         Ok((leader_shards, sorted_shards))
     }
 
-    fn verify_shards(&self) -> Result<()> {
+    pub fn verify_shards(&self) -> Result<()> {
         let (start, end) = ApiV2::get_txn_keyspace_range(self.keyspace_id);
         if self.sorted_shards.is_empty() {
             return Err(box_err!("no shard"));
