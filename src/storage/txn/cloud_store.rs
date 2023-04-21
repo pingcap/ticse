@@ -369,6 +369,12 @@ impl CloudStoreScanner {
             continue;
         }
     }
+
+    pub fn next_with_user_meta(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
+        Ok(self
+            .next_inner()?
+            .map(|(key, user_meta, val)| (key, user_meta, val)))
+    }
 }
 
 impl super::Scanner for CloudStoreScanner {

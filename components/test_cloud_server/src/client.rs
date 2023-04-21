@@ -725,10 +725,10 @@ impl ClusterClient {
 
     pub fn get_memtable_snapshot(
         &mut self,
+        req_ctx: Option<kvproto::kvrpcpb::Context>,
         start_ts: u64,
         ranges: Vec<coppb::KeyRange>,
     ) -> Result<(Vec<u8>, Vec<u8>, Context)> {
-        // FIXME: Make it work with a single range first.
         assert!(ranges.len() == 1);
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
@@ -747,6 +747,9 @@ impl ClusterClient {
             req.mut_ranges().push(range);
         }
 
+        if let Some(req_ctx) = req_ctx {
+            req.set_context(req_ctx);
+        }
         req.set_start_ts(start_ts);
         req.mut_context().set_isolation_level(IsolationLevel::Si);
 

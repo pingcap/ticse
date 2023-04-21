@@ -16,13 +16,12 @@ use protobuf::Message;
 use crate::{
     table::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
-        memtable::{CfTable, Hint},
+        memtable::{CfTable, Hint, WriteBatch},
         sstable::{InMemFile, L0Table, SsTable},
         table,
     },
     *,
 };
-
 pub struct Item<'a> {
     val: table::Value,
     pub path: AccessPath,
@@ -75,7 +74,16 @@ impl SnapAccess {
     }
 
     pub async fn from_change_set(dfs: Arc<dyn dfs::Dfs>, change_set: pb::ChangeSet) -> Self {
-        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set).await);
+        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, None).await);
+        Self { core }
+    }
+
+    pub async fn from_change_set_and_memtable_data(
+        dfs: Arc<dyn dfs::Dfs>,
+        change_set: pb::ChangeSet,
+        wb: &mut WriteBatch,
+    ) -> Self {
+        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, Some(wb)).await);
         Self { core }
     }
 }
@@ -123,9 +131,17 @@ impl SnapAccessCore {
         }
     }
 
-    pub async fn from_change_set(dfs: Arc<dyn dfs::Dfs>, change_set: pb::ChangeSet) -> Self {
+    pub async fn from_change_set(
+        dfs: Arc<dyn dfs::Dfs>,
+        change_set: pb::ChangeSet,
+        wb: Option<&mut WriteBatch>,
+    ) -> Self {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
+        let mem_tbls = vec![CfTable::new()];
+        if let Some(wb) = wb {
+            mem_tbls[0].get_cf(WRITE_CF).put_batch(wb, None, WRITE_CF);
+        }
         if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             for l0 in snap.get_l0_creates() {
@@ -185,7 +201,7 @@ impl SnapAccessCore {
             old_data.del_prefixes.clone(),
             old_data.truncate_ts,
             old_data.trim_over_bound,
-            vec![CfTable::new()],
+            mem_tbls,
             l0s,
             Arc::new(blob_tbls),
             scfs,

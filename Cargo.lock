@@ -6552,6 +6552,8 @@ dependencies = [
  "rfengine",
  "rfstore",
  "security",
+ "serde",
+ "serde_derive",
  "slog",
  "slog-global",
  "tempfile",
@@ -7331,6 +7333,7 @@ name = "tikv-worker"
 version = "0.1.0"
 dependencies = [
  "api_version",
+ "bincode",
  "bytes",
  "chrono",
  "clap 2.33.0",

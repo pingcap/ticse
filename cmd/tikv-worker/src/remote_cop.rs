@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use protobuf::Message;
 use futures::{FutureExt, TryFutureExt};
 use grpcio::{ChannelBuilder, EnvBuilder, Environment, RpcStatus, RpcStatusCode, ServerBuilder};
 use kvengine::dfs::Dfs;
@@ -17,6 +16,7 @@ use kvproto::{
     tikvpb::{create_tikv, Tikv, TikvClient},
 };
 use pd_client::PdClient;
+use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use tikv::coprocessor::parse_request_and_handle_remote_cop;
 use tikv_util::{quota_limiter::QuotaLimiter, thd_name, warn};
@@ -53,7 +53,7 @@ impl RemoteCopServer {
         let addr = SocketAddr::from_str(&cfg.addr).unwrap();
         let ip = format!("{}", addr.ip());
         let cop_service = CopService::new(pd, dfs, env.clone(), cfg);
-        let sb = ServerBuilder::new(env.clone())
+        let sb = ServerBuilder::new(env)
             .channel_args(channel_args)
             .register_service(create_tikv(cop_service))
             .bind(ip, addr.port());
@@ -109,7 +109,7 @@ impl Tikv for CopService {
         delegate_req.set_context(req.get_context().clone());
         delegate_req.set_ranges(req.get_ranges().to_vec().into());
         delegate_req.set_start_ts(req.get_start_ts());
-        let max_handle_duration = self.cfg.max_handle_duration.clone();
+        let max_handle_duration = self.cfg.max_handle_duration;
         let quota_limit = self.quota_limiter.clone();
         let peer = Some(ctx.peer());
         let dfs = self.dfs.clone();
@@ -142,7 +142,7 @@ impl Tikv for CopService {
             }
             Ok(())
         }
-        .map_err(|e: grpcio::Error| {:warn!()
+        .map_err(|e: grpcio::Error| {
             warn!("remote cop failed";
                 "request" => "coprocessor",
                 "err" => ?e
@@ -179,8 +179,25 @@ impl CopService {
 }
 
 async fn construct_snapshot<'a>(dfs: Arc<dyn Dfs>, mut resp: DelegateResponse) -> RegionSnapshot {
+    // FIXME: Instead of crashing on unwrap(), perhaps we should fail the request, print an error
+    // to the log and get the client to try the server directly.
+    let rows: Vec<kvengine::table::Row> =
+        bincode::deserialize(resp.take_mem_table_data().as_slice()).unwrap();
+    let mut wb = kvengine::table::memtable::WriteBatch::new();
+    for row in rows {
+        wb.put(
+            &row.key,
+            0,
+            &row.user_meta.to_array(),
+            0,
+            &row.value
+        );
+    }
     let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(resp.take_snapshot().as_mut_slice()).unwrap();
-    let snap_access = kvengine::SnapAccess::from_change_set(dfs, change_set).await;
+    change_set
+        .merge_from_bytes(resp.take_snapshot().as_mut_slice())
+        .unwrap();
+    let snap_access =
+        kvengine::SnapAccess::from_change_set_and_memtable_data(dfs, change_set, &mut wb).await;
     RegionSnapshot::from_snapshot(snap_access)
 }

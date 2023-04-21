@@ -146,7 +146,9 @@ impl Engine {
         let data = shard.get_data();
         let mem_tbl = data.get_writable_mem_table();
         for cf in 0..NUM_CFS {
-            mem_tbl.get_cf(cf).put_batch(wb.get_cf_mut(cf), &snap, cf);
+            mem_tbl
+                .get_cf(cf)
+                .put_batch(wb.get_cf_mut(cf), Some(&snap), cf);
         }
         for (k, v) in std::mem::take(&mut wb.properties) {
             if k == DEL_PREFIXES_KEY {

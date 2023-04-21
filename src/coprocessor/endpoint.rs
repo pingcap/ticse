@@ -16,7 +16,6 @@ use futures_executor::block_on;
 use kvproto::{coprocessor as coppb, errorpb, kvrpcpb};
 use protobuf::{CodedInputStream, Message};
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
-use serde::{Deserialize, Serialize};
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::SnapshotExt;
@@ -38,15 +37,9 @@ use crate::{
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
         txn::CloudStore,
-        Engine, Scanner, Snapshot,
+        Engine, Snapshot,
     },
 };
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Row {
-    pub key: Vec<u8>,
-    pub value: Vec<u8>,
-}
 
 /// Requests that need time of less than `LIGHT_TASK_THRESHOLD` is considered as
 /// light ones, which means they don't need a permit from the semaphore before
@@ -876,11 +869,12 @@ impl<E: Engine> Endpoint<E> {
                     let mut rows = vec![];
 
                     loop {
-                        match scanner.next() {
+                        match scanner.next_with_user_meta() {
                             Ok(r) => match r {
-                                Some((k, v)) => {
-                                    rows.push(Row {
+                                Some((k, user_meta, v)) => {
+                                    rows.push(kvengine::table::Row {
                                         key: k.into_raw().unwrap(),
+                                        user_meta,
                                         value: v,
                                     });
                                 }

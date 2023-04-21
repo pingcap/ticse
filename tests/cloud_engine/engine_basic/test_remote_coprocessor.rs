@@ -2,11 +2,10 @@
 
 use std::{sync::Arc, thread};
 
-use kvengine::{dfs::DFSConfig, SnapAccess};
+use kvengine::{dfs::DFSConfig, table::Row, SnapAccess};
 use kvproto::coprocessor as coppb;
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
-use serde::{Deserialize, Serialize};
 use test_cloud_server::{client::ClusterClient, ServerCluster};
 use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::info;
@@ -98,13 +97,6 @@ fn insert_rows(client: &mut ClusterClient, start: usize, end: usize) {
     client.put_kv(start..end, i_to_key, i_to_val);
 }
 
-// FIXME: This should be defined in a common file
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Row {
-    pub key: Vec<u8>,
-    pub value: Vec<u8>,
-}
-
 #[cfg(test)]
 fn create_cluster<F>(update_conf: F) -> (u16, ServerCluster)
 where
@@ -124,7 +116,7 @@ fn fetch_snapshot(
     // FIXME: Get rid of this copy
     let mut k_ranges = vec![];
     k_ranges.clone_from(key_ranges);
-    match client.get_memtable_snapshot(start_ts, k_ranges.to_vec()) {
+    match client.get_memtable_snapshot(None, start_ts, k_ranges.to_vec()) {
         Ok((rows, change_set_data, ctx)) => {
             let rows: Vec<Row> = bincode::deserialize(rows.as_slice()).unwrap();
             let mut change_set = kvenginepb::ChangeSet::default();
@@ -160,8 +152,9 @@ fn print(rows: &Vec<Row>, change_set: &kvenginepb::ChangeSet, ctx: &kvproto::kvr
     info!("Number of rows: {}", rows.len());
     for row in rows {
         info!(
-            "{:?} => {:?}",
+            "{:?} : {:?} => {:?}",
             std::str::from_utf8(&row.key).unwrap(),
+            row.user_meta,
             std::str::from_utf8(&row.value).unwrap()
         );
     }
