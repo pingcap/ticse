@@ -8,7 +8,7 @@ use std::{
     fmt, mem,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::{mpsc::SyncSender, Arc, RwLock},
     thread,
     time::Duration,
 };
@@ -21,6 +21,7 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardStats, ShardTag};
 use kvenginepb as pb;
+use kvproto::metapb::Store;
 use pd_client::PdClient;
 use protobuf::Message;
 use rfengine::RfEngine;
@@ -34,8 +35,8 @@ use tokio::runtime::Runtime;
 
 use crate::{
     common::{
-        load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files, send_request_to_store,
-        RawRegion,
+        get_all_tiflash_stores, load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files,
+        send_request_to_store, RawRegion,
     },
     error::{Error, Result},
     pd_control::PdControl,
@@ -47,6 +48,16 @@ const WORKING_PATH_PREFIX: &str = "keyspace-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
 
 const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 10;
+const WAIT_TIFLASH_REMOVE_REPLICA_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_WAIT_TIFLASH_REMOVE_REPLICA_CNT: usize = 30;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct TiFlashSycnRegionResp {
+    pub count: u64,
+    pub regions: Vec<u64>,
+}
 
 pub fn restore_keyspace_with_cfg(
     config: RestoreConfig,
@@ -65,6 +76,13 @@ pub fn restore_keyspace_with_cfg(
     };
     step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
 
+    if let Err(e) = runtime.block_on(remove_tiflash_replia_of_keyspace(keyspace_id, &pd_control)) {
+        error!("Fail to remove tiflash replica {:?}", e);
+        return Err(e);
+    }
+    wait_tiflash_replica_removed(&pd_client, keyspace_id, runtime)?;
+    step!("Removed keyspace {keyspace_name} tiflash replica");
+
     restore_keyspace(
         keyspace_id,
         backup_name,
@@ -73,6 +91,91 @@ pub fn restore_keyspace_with_cfg(
         pd_client,
         runtime,
     )
+}
+
+async fn get_tiflash_keyspace_status(
+    keyspace_id: u32,
+    store: Store,
+    tx: SyncSender<Result<(u64, TiFlashSycnRegionResp)>>,
+) {
+    let uri = Uri::from_str(&format!(
+        "http://{}//sync-region/keyspace/{}",
+        &store.status_address, keyspace_id
+    ))
+    .unwrap();
+    let req = Request::get(uri).body(Body::empty()).unwrap();
+    match send_request_to_store(req, &store).await {
+        Ok(resp) => {
+            let resp: TiFlashSycnRegionResp = serde_json::from_slice(&resp).unwrap();
+            tx.send(Ok((store.id, resp))).unwrap()
+        }
+        Err(e) => tx.send(Err(e)).unwrap(),
+    }
+}
+
+fn wait_tiflash_replica_removed(
+    pd_client: &Arc<dyn PdClient>,
+    keyspace_id: u32,
+    runtime: &Runtime,
+) -> Result<()> {
+    let mut stores: HashMap<u64, Store> = get_all_tiflash_stores(pd_client.as_ref())?
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect();
+    for _ in 0..MAX_WAIT_TIFLASH_REMOVE_REPLICA_CNT {
+        // wait a while for tiflash to remove replica
+        std::thread::sleep(WAIT_TIFLASH_REMOVE_REPLICA_INTERVAL);
+
+        let cnt = stores.len();
+        let (tx, rx) = std::sync::mpsc::sync_channel(cnt);
+        for (_, store) in stores.clone() {
+            runtime.spawn(get_tiflash_keyspace_status(keyspace_id, store, tx.clone()));
+        }
+        let mut last_err = None;
+        for _ in 0..cnt {
+            match rx.recv().unwrap() {
+                Ok((store_id, resp)) => {
+                    if resp.count == 0 {
+                        stores.remove(&store_id);
+                        info!("Store {:?} finish", store_id)
+                    } else {
+                        info!(
+                            "Store {:?} still working on removing replica, resp {:?}",
+                            store_id, resp
+                        )
+                    }
+                }
+                Err(err) => {
+                    error!("Query tiflash store keyspace status error, {:?}", err);
+                    last_err = Some(err);
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+        if stores.is_empty() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+async fn remove_tiflash_replia_of_keyspace(keyspace_id: u32, pd_control: &PdControl) -> Result<()> {
+    let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+    let (hex_start, hex_end) = (hex::encode(keyspace_start), hex::encode(keyspace_end));
+    let tiflash_rule_group = pd_control.get_tiflash_placement_rule_group().await?;
+    if let Some(rule_group) = tiflash_rule_group {
+        for rule in rule_group.rules {
+            if hex_start <= rule.start_key && hex_end >= rule.end_key {
+                pd_control
+                    .remove_tiflash_placement_rule_by_id(&rule.id)
+                    .await?;
+                info!("remove tiflash rule {:?} succeed", rule);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn restore_keyspace(

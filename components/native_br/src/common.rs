@@ -42,6 +42,19 @@ pub fn get_all_stores_except_tiflash(pd_client: &dyn PdClient) -> Result<Vec<Sto
         .collect())
 }
 
+pub fn get_all_tiflash_stores(pd_client: &dyn PdClient) -> Result<Vec<Store>> {
+    Ok(pd_client
+        .get_all_stores(true)?
+        .into_iter()
+        .filter(|s| {
+            s.get_labels().iter().any(|l| {
+                // only "tiflash" storage node.
+                l.key.to_lowercase() == "engine" && l.value.to_lowercase() == "tiflash"
+            })
+        })
+        .collect())
+}
+
 pub async fn send_request_to_store(req: Request<Body>, store: &Store) -> Result<Bytes> {
     let client = hyper::Client::new();
     let resp = client.request(req).await;
