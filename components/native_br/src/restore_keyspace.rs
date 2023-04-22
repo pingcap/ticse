@@ -99,17 +99,20 @@ async fn get_tiflash_keyspace_status(
     tx: SyncSender<Result<(u64, TiFlashSycnRegionResp)>>,
 ) {
     let uri = Uri::from_str(&format!(
-        "http://{}//sync-region/keyspace/{}",
+        "http://{}/tiflash/sync-region/keyspace/{}",
         &store.status_address, keyspace_id
     ))
     .unwrap();
-    let req = Request::get(uri).body(Body::empty()).unwrap();
+    let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
     match send_request_to_store(req, &store).await {
         Ok(resp) => {
             let resp: TiFlashSycnRegionResp = serde_json::from_slice(&resp).unwrap();
             tx.send(Ok((store.id, resp))).unwrap()
         }
-        Err(e) => tx.send(Err(e)).unwrap(),
+        Err(e) => {
+            error!("fail to get tiflash keysapce status {uri}, err {:?}", e);
+            tx.send(Err(e)).unwrap()
+        }
     }
 }
 
@@ -137,16 +140,22 @@ fn wait_tiflash_replica_removed(
                 Ok((store_id, resp)) => {
                     if resp.count == 0 {
                         stores.remove(&store_id);
-                        info!("Store {:?} finish", store_id)
+                        info!(
+                            "Tiflash store {} removed the keyspace {} replica",
+                            store_id, keyspace_id
+                        );
                     } else {
                         info!(
-                            "Store {:?} still working on removing replica, resp {:?}",
-                            store_id, resp
+                            "Tiflash store {} is removing keyspace {} replica, resp {:?}",
+                            store_id, keyspace_id, resp
                         )
                     }
                 }
                 Err(err) => {
-                    error!("Query tiflash store keyspace status error, {:?}", err);
+                    error!(
+                        "Query tiflash keyspace {keyspace_id} status error, {:?}",
+                        err
+                    );
                     last_err = Some(err);
                 }
             }
@@ -166,7 +175,10 @@ async fn remove_tiflash_replia_of_keyspace(keyspace_id: u32, pd_control: &PdCont
     let (hex_start, hex_end) = (hex::encode(keyspace_start), hex::encode(keyspace_end));
     let tiflash_rule_group = pd_control.get_tiflash_placement_rule_group().await?;
     if let Some(rule_group) = tiflash_rule_group {
-        for rule in rule_group.rules {
+        if rule_group.rules.is_none() {
+            return Ok(());
+        }
+        for rule in rule_group.rules.unwrap() {
             if hex_start <= rule.start_key && hex_end >= rule.end_key {
                 pd_control
                     .remove_tiflash_placement_rule_by_id(&rule.id)

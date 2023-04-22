@@ -23,7 +23,7 @@ pub struct RuleGroup {
     pub group_id: String,
     pub group_index: i64,
     pub group_override: bool,
-    pub rules: Vec<Rule>,
+    pub rules: Option<Vec<Rule>>,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
