@@ -39,12 +39,10 @@ async fn get_tiflash_keyspace_status(
     let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
     match send_request_to_store(req, &store).await {
         Ok(resp) => Ok(serde_json::from_slice(&resp).unwrap()),
-        Err(e) => {
-            Err(box_err!(
-                "Fail to get tiflash keyspace {keyspace_id} status {uri}, err {:?}",
-                e
-            ))
-        }
+        Err(e) => Err(box_err!(
+            "Fail to get tiflash keyspace {keyspace_id} status {uri}, err {:?}",
+            e
+        )),
     }
 }
 
@@ -62,16 +60,17 @@ async fn wait_tiflash_replica_removed(
         // wait a while for tiflash replica to be removed.
         std::thread::sleep(WAIT_TIFLASH_REMOVE_REPLICA_INTERVAL);
 
-        let mut all_resp = HashMap::new();
-        for (_, store) in stores.clone() {
-            all_resp.insert(
-                store.id,
-                get_tiflash_keyspace_status(keyspace_id, store).await,
-            );
+        let mut handles = Vec::with_capacity(stores.len());
+        for (id, store) in stores.clone() {
+            handles.push(async move {
+                get_tiflash_keyspace_status(keyspace_id, store)
+                    .await
+                    .map(|r| (id, r))
+            })
         }
-        for (store_id, store_resp) in all_resp {
+        for store_resp in futures::future::join_all(handles).await {
             match store_resp {
-                Ok(resp) => {
+                Ok((store_id, resp)) => {
                     if resp.count == 0 {
                         stores.remove(&store_id);
                         info!(
