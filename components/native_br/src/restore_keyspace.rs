@@ -77,7 +77,7 @@ pub fn restore_keyspace_with_cfg(
     step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
 
     if let Err(e) = runtime.block_on(remove_tiflash_replia_of_keyspace(keyspace_id, &pd_control)) {
-        error!("Fail to remove tiflash replica {:?}", e);
+        error!("Keyspace {keyspace_id} remove tiflash replica err {:?}", e);
         return Err(e);
     }
     wait_tiflash_replica_removed(&pd_client, keyspace_id, runtime)?;
@@ -110,7 +110,10 @@ async fn get_tiflash_keyspace_status(
             tx.send(Ok((store.id, resp))).unwrap()
         }
         Err(e) => {
-            error!("fail to get tiflash keysapce status {uri}, err {:?}", e);
+            error!(
+                "Fail to get tiflash keyspace {keyspace_id} status {uri}, err {:?}",
+                e
+            );
             tx.send(Err(e)).unwrap()
         }
     }
@@ -126,7 +129,7 @@ fn wait_tiflash_replica_removed(
         .map(|s| (s.id, s))
         .collect();
     for _ in 0..MAX_WAIT_TIFLASH_REMOVE_REPLICA_CNT {
-        // wait a while for tiflash to remove replica
+        // wait a while for tiflash replica to be removed.
         std::thread::sleep(WAIT_TIFLASH_REMOVE_REPLICA_INTERVAL);
 
         let cnt = stores.len();

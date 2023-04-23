@@ -39,11 +39,6 @@ pub struct Rule {
     pub role: String,
     pub is_witness: bool,
     pub count: u32,
-    // pub label_constraints: Vec<RuleLabelConstraint>,
-    // // TODO: location_labels
-    // // TODO: isolation_level
-    // pub version: u64,
-    // pub create_timestamp: u64,
 }
 
 /// PdControl provides access to HTTP APIs of PD, which are not included in gRPC
@@ -79,14 +74,14 @@ impl PdControl {
 
     async fn request_pd_restful(
         &self,
-        query: String,
+        path: String,
         method: Method,
         body_data: Option<Vec<u8>>,
     ) -> Result<Bytes> {
         let client = hyper::Client::new();
         let mut err = None;
         for endpoint in &self.endpoints {
-            let uri = endpoint.join(&query).unwrap();
+            let uri = endpoint.join(&path).unwrap();
             let uri = Uri::from_str(uri.as_str()).unwrap();
             let req = Request::builder()
                 .method(method.clone())
@@ -129,8 +124,8 @@ impl PdControl {
     }
 
     pub async fn get_tiflash_placement_rule_group(&self) -> Result<Option<RuleGroup>> {
-        let query = format!("{PD_PLACEMENT_RULE_GROUP_PATH}/{TIFLASH_GROUP}");
-        match self.request_pd_restful(query, Method::GET, None).await {
+        let path = format!("{PD_PLACEMENT_RULE_GROUP_PATH}/{TIFLASH_GROUP}");
+        match self.request_pd_restful(path, Method::GET, None).await {
             Ok(resp) => {
                 let tiflash_rule_group = serde_json::from_slice(&resp)?;
                 debug!("get tiflash rule group: {:?}", tiflash_rule_group);
@@ -141,8 +136,8 @@ impl PdControl {
     }
 
     pub async fn remove_tiflash_placement_rule_by_id(&self, rule_id: &str) -> Result<()> {
-        let query = format!("{PD_PLACEMENT_RULE_PATH}/{TIFLASH_GROUP}/{rule_id}");
-        match self.request_pd_restful(query, Method::DELETE, None).await {
+        let path = format!("{PD_PLACEMENT_RULE_PATH}/{TIFLASH_GROUP}/{rule_id}");
+        match self.request_pd_restful(path, Method::DELETE, None).await {
             Ok(_) => {
                 debug!("delete tiflash rule {}-{}", TIFLASH_GROUP, rule_id);
                 Ok(())
