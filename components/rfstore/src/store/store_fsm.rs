@@ -8,7 +8,7 @@ use std::{
     },
     sync::{
         atomic::{AtomicU64, Ordering::SeqCst},
-        Arc, MutexGuard,
+        Arc,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -1668,8 +1668,8 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::RollbackMerge { region, commit } => {
                         self.on_rollback_merge(region, commit);
                     }
-                    ExecResult::ApplyChangeSet { cs } => {
-                        self.on_apply_change_set_result(cs);
+                    ExecResult::RestoreShard { cs } => {
+                        self.on_restore_shard_result(cs);
                     }
                 }
             }
@@ -1827,34 +1827,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
-    fn on_apply_change_set_result(&mut self, cs: kvenginepb::ChangeSet) {
-        let peer = match self.ctx.peers.get(&cs.shard_id) {
-            Some(peer) => peer,
-            None => return,
-        };
-        let peer_fsm_cp = peer.peer_fsm.clone();
-        let peer_fsm = peer_fsm_cp.lock().unwrap();
-        if cs.shard_ver != peer_fsm.peer.region().get_region_epoch().get_version() {
-            error!(
-                "{} change set version not match, region {:?}, cs {:?}",
-                peer_fsm.peer.tag(),
-                peer_fsm.peer.region(),
-                cs
-            );
-            return;
-        }
-
-        if cs.has_restore_shard() {
-            self.on_restore_shard_result(peer_fsm, cs);
-        }
-    }
-
-    fn on_restore_shard_result(
-        &mut self,
-        mut peer_fsm: MutexGuard<'_, PeerFsm>,
-        cs: kvenginepb::ChangeSet,
-    ) {
-        let tag = peer_fsm.peer.tag();
+    fn on_restore_shard_result(&mut self, cs: kvenginepb::ChangeSet) {
         let region_id = cs.shard_id;
         let ver = cs.shard_ver;
 
@@ -1864,6 +1837,13 @@ impl<'a> StoreMsgHandler<'a> {
         };
         region.mut_region_epoch().set_version(ver + 1);
 
+        let peer = match self.ctx.peers.get(&region.id) {
+            Some(peer) => peer,
+            None => return,
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+
+        let tag = peer_fsm.peer.tag();
         info!(
             "{} store_fsm::on_restore_shard_result: set region {:?}",
             tag, region
