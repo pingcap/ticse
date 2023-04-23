@@ -40,10 +40,6 @@ async fn get_tiflash_keyspace_status(
     match send_request_to_store(req, &store).await {
         Ok(resp) => Ok(serde_json::from_slice(&resp).unwrap()),
         Err(e) => {
-            error!(
-                "Fail to get tiflash keyspace {keyspace_id} status {uri}, err {:?}",
-                e
-            );
             Err(box_err!(
                 "Fail to get tiflash keyspace {keyspace_id} status {uri}, err {:?}",
                 e
