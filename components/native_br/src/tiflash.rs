@@ -11,7 +11,7 @@ use slog_global::{error, info};
 use tikv_util::{box_err, time::Instant};
 
 use crate::{
-    common::{get_all_tiflash_stores, send_request_to_store},
+    common::{get_tiflash_storage_stores, send_request_to_store},
     error::{Error, Result},
     pd_control::PdControl,
 };
@@ -56,7 +56,7 @@ async fn wait_tiflash_replica_removed(
     pd_client: &Arc<dyn PdClient>,
     keyspace_id: u32,
 ) -> Result<()> {
-    let mut stores: HashMap<u64, Store> = get_all_tiflash_stores(pd_client.as_ref())?
+    let mut stores: HashMap<u64, Store> = get_tiflash_storage_stores(pd_client.as_ref())?
         .into_iter()
         .map(|s| (s.id, s))
         .collect();
