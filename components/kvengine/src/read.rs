@@ -721,7 +721,7 @@ impl Iterator {
         if key.len() <= self.data.inner_key_off {
             self.inner.rewind();
         } else {
-            self.inner.seek(&key[self.data.inner_key_off..])
+            self.inner.seek(&key[self.data.inner_key_off..]);
         }
         self.parse_item();
     }
