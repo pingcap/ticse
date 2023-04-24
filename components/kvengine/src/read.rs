@@ -396,15 +396,15 @@ impl SnapAccessCore {
     }
 
     pub fn get_start_key(&self) -> &[u8] {
-        self.data.start.chunk()
+        self.data.outer_start.chunk()
     }
 
     pub fn get_end_key(&self) -> &[u8] {
-        self.data.end.chunk()
+        self.data.outer_end.chunk()
     }
 
     pub fn clone_end_key(&self) -> Bytes {
-        self.data.end.clone()
+        self.data.outer_end.clone()
     }
 
     pub fn get_tag(&self) -> ShardTag {
@@ -462,8 +462,8 @@ impl SnapAccessCore {
             self.meta_seq
         };
         snap.set_data_sequence(data_sequence);
-        snap.set_start(self.get_start_key().to_vec());
-        snap.set_end(self.get_end_key().to_vec());
+        snap.set_outer_start(self.get_start_key().to_vec());
+        snap.set_outer_end(self.get_end_key().to_vec());
         snap.set_inner_key_off(self.data.range.inner_key_off as u32);
         snap.set_properties(properties);
         let mut count = 0;

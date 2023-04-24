@@ -565,8 +565,8 @@ impl ShardMeta {
 
     fn apply_restore_shard(&mut self, cs: &pb::ChangeSet) {
         assert!(cs.has_restore_shard());
-        assert_eq!(self.range.start, cs.get_restore_shard().start);
-        assert_eq!(self.range.end, cs.get_restore_shard().end);
+        assert_eq!(self.range.outer_start, cs.get_restore_shard().outer_start);
+        assert_eq!(self.range.outer_end, cs.get_restore_shard().outer_end);
         info!(
             "{} apply_restore_shard in meta: current ver:{}, seq:{}, base_ver:{}, data_seq:{}",
             self.tag(),
@@ -604,8 +604,12 @@ impl ShardMeta {
         let mut new_shards = Vec::with_capacity(new_shards_len);
         let new_ver = old.ver + new_shards_len as u64 - 1;
         for i in 0..new_shards_len {
-            let (start_key, end_key) =
-                get_splitting_start_end(&old.range.start, &old.range.end, split.get_keys(), i);
+            let (start_key, end_key) = get_splitting_start_end(
+                &old.range.outer_start,
+                &old.range.outer_end,
+                split.get_keys(),
+                i,
+            );
             let new_shard = &split.get_new_shards()[i];
             let id = new_shard.get_shard_id();
             let mut meta = ShardMeta::new_split(
@@ -649,8 +653,8 @@ impl ShardMeta {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let mut snap = pb::Snapshot::new();
-        snap.set_start(self.range.start.to_vec());
-        snap.set_end(self.range.end.to_vec());
+        snap.set_outer_start(self.range.outer_start.to_vec());
+        snap.set_outer_end(self.range.outer_end.to_vec());
         snap.set_inner_key_off(self.range.inner_key_off as u32);
         snap.set_properties(self.properties.to_pb(self.id));
         snap.set_base_version(self.base_version);
@@ -788,10 +792,10 @@ impl ShardMeta {
         for (&id, source_file) in &source.files {
             self.files.insert(id, source_file.clone());
         }
-        if self.range.end == source.range.start {
-            self.range.end = source.range.end.clone();
+        if self.range.outer_end == source.range.outer_start {
+            self.range.outer_end = source.range.outer_end.clone();
         } else {
-            self.range.start = source.range.start.clone();
+            self.range.outer_start = source.range.outer_start.clone();
         }
         self.ver = max(self.ver, source.ver) + 1;
         let source_mem_tbl_version = source.base_version + source.seq;
@@ -869,7 +873,7 @@ mod tests {
         for level in 0..=3 {
             let mut cs = new_change_set(1, 1);
             let snap = cs.mut_snapshot();
-            snap.set_end(GLOBAL_SHARD_END_KEY.to_vec());
+            snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
             snap.set_max_ts(100);
             let mut id = 0;
             let mut make_table = |level: u32, smallest: &str, biggest: &str| {

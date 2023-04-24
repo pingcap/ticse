@@ -352,8 +352,8 @@ impl super::Shard {
         ShardStats {
             id: self.id,
             ver: self.ver,
-            start: self.start.clone(),
-            end: self.end.clone(),
+            start: self.outer_start.clone(),
+            end: self.outer_end.clone(),
             inner_key_off: self.inner_key_off,
             active: self.is_active(),
             compacting: load_bool(&self.compacting),

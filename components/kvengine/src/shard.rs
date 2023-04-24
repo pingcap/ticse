@@ -560,19 +560,19 @@ impl Shard {
     }
 
     pub(crate) fn inner_start(&self) -> &[u8] {
-        &self.start[self.inner_key_off..]
+        &self.outer_start[self.inner_key_off..]
     }
 
     pub(crate) fn inner_end(&self) -> &[u8] {
-        if self.inner_key_off == self.end.len() {
+        if self.inner_key_off == self.outer_end.len() {
             return GLOBAL_SHARD_END_KEY;
         }
-        &self.end[self.inner_key_off..]
+        &self.outer_end[self.inner_key_off..]
     }
 
     pub(crate) fn key_prefix(&self) -> &[u8] {
         if self.inner_key_off > 0 {
-            return &self.start[0..self.inner_key_off];
+            return &self.outer_start[0..self.inner_key_off];
         }
         &[]
     }
@@ -767,7 +767,7 @@ impl ShardDataCore {
     }
 
     pub(crate) fn cover_full_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
-        self.start <= smallest && biggest < self.end
+        self.inner_start() <= smallest && biggest < self.inner_end()
     }
 
     pub fn all_presisted(&self) -> bool {
@@ -797,12 +797,12 @@ impl ShardDataCore {
                 let skl = mem_tbl.get_cf(cf);
                 let mut iter = skl.new_iterator(false);
                 iter.rewind();
-                if iter.valid() && iter.key() < self.start {
+                if iter.valid() && iter.key() < self.inner_start() {
                     return true;
                 }
                 let mut rev_iter = skl.new_iterator(true);
                 rev_iter.rewind();
-                if iter.valid() && iter.key() >= self.end {
+                if iter.valid() && iter.key() >= self.inner_end() {
                     return true;
                 }
             }
@@ -812,14 +812,14 @@ impl ShardDataCore {
 
     pub(crate) fn has_file_over_bound_data(&self) -> bool {
         for l0 in &self.l0_tbls {
-            if l0.smallest() < self.start || l0.biggest() >= self.end {
+            if l0.smallest() < self.inner_start() || l0.biggest() >= self.inner_end() {
                 return true;
             }
         }
         for cf in 0..NUM_CFS {
             let scf = &self.cfs[cf];
             for level in &scf.levels {
-                if level.has_over_bound_data(self.start.chunk(), self.end.chunk()) {
+                if level.has_over_bound_data(self.inner_start().chunk(), self.inner_end().chunk()) {
                     return true;
                 }
             }
@@ -1336,41 +1336,41 @@ pub(crate) fn need_update_truncate_ts(cur: Option<TruncateTs>, new: TruncateTs) 
 
 #[derive(Clone, Default)]
 pub struct ShardRange {
-    pub start: Bytes,
-    pub end: Bytes,
+    pub outer_start: Bytes,
+    pub outer_end: Bytes,
     pub inner_key_off: usize,
 }
 
 impl ShardRange {
-    pub fn new(start: &[u8], end: &[u8], inner_key_off: usize) -> Self {
+    pub fn new(outer_start: &[u8], outer_end: &[u8], inner_key_off: usize) -> Self {
         Self {
-            start: Bytes::from(start.to_vec()),
-            end: Bytes::from(end.to_vec()),
+            outer_start: Bytes::from(outer_start.to_vec()),
+            outer_end: Bytes::from(outer_end.to_vec()),
             inner_key_off,
         }
     }
 
     pub(crate) fn from_snap(snap: &kvenginepb::Snapshot) -> Self {
         Self::new(
-            snap.get_start(),
-            snap.get_end(),
+            snap.get_outer_start(),
+            snap.get_outer_end(),
             snap.inner_key_off as usize,
         )
     }
 
     pub(crate) fn inner_start(&self) -> &[u8] {
-        &self.start[self.inner_key_off..]
+        &self.outer_start[self.inner_key_off..]
     }
 
     pub(crate) fn inner_end(&self) -> &[u8] {
-        if self.inner_key_off == self.end.len() {
+        if self.inner_key_off == self.outer_end.len() {
             return GLOBAL_SHARD_END_KEY;
         }
-        &self.end[self.inner_key_off..]
+        &self.outer_end[self.inner_key_off..]
     }
 
     pub(crate) fn prefix(&self) -> &[u8] {
-        &self.start[..self.inner_key_off]
+        &self.outer_start[..self.inner_key_off]
     }
 }
 

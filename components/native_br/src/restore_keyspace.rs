@@ -248,11 +248,11 @@ impl BackupShard {
     }
 
     pub fn start(&self) -> &[u8] {
-        &self.meta.range.start
+        &self.meta.range.outer_start
     }
 
     pub fn end(&self) -> &[u8] {
-        &self.meta.range.end
+        &self.meta.range.outer_end
     }
 
     pub fn table_version(&self) -> u64 {
@@ -489,7 +489,7 @@ impl BackupCluster {
             assert_eq!(region_id, meta.shard_id);
 
             let snap = meta.get_snapshot();
-            if snap.get_start().starts_with(prefix) {
+            if snap.get_outer_start().starts_with(prefix) {
                 let raft_last_index = rf.get_last_index(peer_id);
                 let need_flush_mem_table = raft_last_index.map_or(false, |last_idx| {
                     assert!(last_idx >= snap.get_data_sequence());
@@ -1175,8 +1175,8 @@ fn restore_snapshots(
     let mut handles = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
         let pd_client = pd_client.clone();
-        let start = snap.get_restore_shard().get_start().to_vec();
-        let end = snap.get_restore_shard().get_end().to_vec();
+        let start = snap.get_restore_shard().get_outer_start().to_vec();
+        let end = snap.get_restore_shard().get_outer_end().to_vec();
         let task = async move { request_restore_snapshot(pd_client, &snap).await };
         handles.push((runtime.spawn(task), start, end));
     }

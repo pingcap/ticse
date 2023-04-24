@@ -181,8 +181,8 @@ impl Engine {
         );
         let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
         let initial_flush = cs.mut_initial_flush();
-        initial_flush.set_start(task.start.to_vec());
-        initial_flush.set_end(task.end.to_vec());
+        initial_flush.set_outer_start(task.start.to_vec());
+        initial_flush.set_outer_end(task.end.to_vec());
         initial_flush.set_base_version(flush.base_version);
         initial_flush.set_data_sequence(flush.data_sequence);
         initial_flush.set_max_ts(max_ts);

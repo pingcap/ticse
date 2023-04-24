@@ -705,8 +705,8 @@ impl EngineCore {
         // TODO: skip duplicated.
 
         let snap = cs.get_restore_shard();
-        assert_eq!(old_shard.start, snap.start);
-        assert_eq!(old_shard.end, snap.end);
+        assert_eq!(old_shard.outer_start, snap.outer_start);
+        assert_eq!(old_shard.outer_end, snap.outer_end);
 
         self.flush_tx.send(FlushMsg::Clear(old_shard.id)).unwrap();
         self.compact_tx

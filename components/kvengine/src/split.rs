@@ -29,8 +29,8 @@ impl Engine {
         let new_ver = old_shard.ver + new_shard_props.len() as u64 - 1;
         for i in 0..=split.keys.len() {
             let (start_key, end_key) = get_splitting_start_end(
-                old_shard.start.chunk(),
-                old_shard.end.chunk(),
+                old_shard.outer_start.chunk(),
+                old_shard.outer_end.chunk(),
                 split.get_keys(),
                 i,
             );
@@ -105,8 +105,8 @@ impl Engine {
                 }
             }
             let new_del_prefixes = old_data.del_prefixes.build_split(
-                &new_shard.start,
-                &new_shard.end,
+                &new_shard.outer_start,
+                &new_shard.outer_end,
                 new_shard.inner_key_off,
             );
             let new_data = ShardData::new(
@@ -142,8 +142,8 @@ impl Engine {
             info!(
                 "split new shard {}, start {:x}, end {:x}, all files {:?}",
                 shard.tag(),
-                shard.start,
-                shard.end,
+                shard.outer_start,
+                shard.outer_end,
                 all_files
             );
         }
@@ -228,8 +228,14 @@ impl Engine {
         self.prepare_update_shard_version(&old_shard, sequence);
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
         let source_snap = source.get_snapshot();
-        new_shard.range.start = min(old_shard.start.clone(), source_snap.start.clone().into());
-        new_shard.range.end = max(old_shard.end.clone(), source_snap.end.clone().into());
+        new_shard.range.outer_start = min(
+            old_shard.outer_start.clone(),
+            source_snap.outer_start.clone().into(),
+        );
+        new_shard.range.outer_end = max(
+            old_shard.outer_end.clone(),
+            source_snap.outer_end.clone().into(),
+        );
         new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         // make sure the new mem-table version is greater than source.
         let source_mem_tbl_version = source_snap.base_version + source.sequence;
@@ -294,8 +300,8 @@ impl Engine {
         info!(
             "merged new shard {}, start {:x}, end {:x}, all files {:?}",
             new_shard.tag(),
-            new_shard.start,
-            new_shard.end,
+            new_shard.outer_start,
+            new_shard.outer_end,
             all_files
         );
         self.refresh_shard_states(&new_shard);

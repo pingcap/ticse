@@ -275,8 +275,8 @@ pub struct CompactionRequest {
     pub engine_id: u64,
     pub shard_id: u64,
     pub shard_ver: u64,
-    pub start: Vec<u8>,
-    pub end: Vec<u8>,
+    pub outer_start: Vec<u8>,
+    pub outer_end: Vec<u8>,
     pub inner_key_off: usize,
 
     /// If `destroy_range` is true, `in_place_compact_files` will be compacted
@@ -316,14 +316,14 @@ pub struct CompactionRequest {
 
 impl CompactionRequest {
     pub fn inner_start(&self) -> &[u8] {
-        &self.start[self.inner_key_off..]
+        &self.outer_start[self.inner_key_off..]
     }
 
     pub fn inner_end(&self) -> &[u8] {
-        if self.inner_key_off == self.end.len() {
+        if self.inner_key_off == self.outer_end.len() {
             return GLOBAL_SHARD_END_KEY;
         }
-        &self.end[self.inner_key_off..]
+        &self.outer_end[self.inner_key_off..]
     }
 }
 
@@ -431,8 +431,8 @@ impl Engine {
             shard.engine_id,
             shard.id,
             shard.ver,
-            shard.start.to_vec(),
-            shard.end.to_vec(),
+            shard.outer_start.to_vec(),
+            shard.outer_end.to_vec(),
             shard.inner_key_off,
             cf,
             level,
@@ -449,8 +449,8 @@ impl Engine {
             meta.engine_id,
             meta.id,
             meta.ver,
-            meta.range.start.to_vec(),
-            meta.range.end.to_vec(),
+            meta.range.outer_start.to_vec(),
+            meta.range.outer_end.to_vec(),
             meta.range.inner_key_off,
             cf,
             level,
@@ -462,8 +462,8 @@ impl Engine {
         engine_id: u64,
         shard_id: u64,
         shard_ver: u64,
-        start: Vec<u8>,
-        end: Vec<u8>,
+        outer_start: Vec<u8>,
+        outer_end: Vec<u8>,
         inner_key_off: usize,
         cf: isize,
         level: usize,
@@ -472,8 +472,8 @@ impl Engine {
             engine_id,
             shard_id,
             shard_ver,
-            start,
-            end,
+            outer_start,
+            outer_end,
             inner_key_off,
             destroy_range: false,
             del_prefixes: vec![],
@@ -827,15 +827,16 @@ impl Engine {
             store_bool(&shard.compacting, false);
             return None;
         }
-        let upper_level_candidates = if upper_level.has_over_bound_data(&shard.start, &shard.end) {
-            if upper_level.tables.first().unwrap().smallest() < shard.start {
-                Arc::new(vec![upper_level.tables.first().unwrap().clone()])
+        let upper_level_candidates =
+            if upper_level.has_over_bound_data(shard.inner_start(), shard.inner_end()) {
+                if upper_level.tables.first().unwrap().smallest() < shard.inner_start() {
+                    Arc::new(vec![upper_level.tables.first().unwrap().clone()])
+                } else {
+                    Arc::new(vec![upper_level.tables.last().unwrap().clone()])
+                }
             } else {
-                Arc::new(vec![upper_level.tables.last().unwrap().clone()])
-            }
-        } else {
-            upper_level.tables.clone()
-        };
+                upper_level.tables.clone()
+            };
 
         let sum_tbl_size = |tbls: &[sstable::SsTable]| tbls.iter().map(|tbl| tbl.size()).sum();
 
@@ -2060,7 +2061,7 @@ fn major_compact_for_cf(
     id_idx: usize,
     ret: &mut pb::MajorCompaction,
 ) -> Result<usize> {
-    iter.seek(&req.start);
+    iter.seek(req.inner_start());
     let mut last_key = BytesMut::new();
     let mut skip_key = BytesMut::new();
     if id_idx + 2 >= req.file_ids.len() {
@@ -2093,7 +2094,7 @@ fn major_compact_for_cf(
     );
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut cnt = 0;
-    while iter.valid() && iter.key() < req.end.as_slice() {
+    while iter.valid() && iter.key() < req.inner_end() {
         let mut val = iter.value();
         let key = iter.key();
         // See if we need to skip this key.
