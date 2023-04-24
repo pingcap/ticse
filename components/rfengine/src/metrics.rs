@@ -77,7 +77,7 @@ lazy_static! {
     )
     .unwrap();
     pub static ref ENGINE_FILE_GC_SIZE_HISTOGRAM: HistogramVec = register_histogram_vec!(
-        "raft_log_file_gc_size",
+        "raft_engine_log_file_gc_size",
         "Bucketed histogram of raft log gc file size",
         &["status"],
         exponential_buckets(16.0, 2.0, 20).unwrap()
