@@ -556,8 +556,7 @@ fn test_lost_tombstone_issue() {
     cf_builder.add_table(new_table(12, 50, 150, 102, true), 2);
     cf_builder.add_table(new_table(13, 120, 200, 103, false), 1);
     let data = ShardData::new(
-        shard.start.clone(),
-        shard.end.clone(),
+        shard.range.clone(),
         DeletePrefixes::default(),
         None,
         false,
