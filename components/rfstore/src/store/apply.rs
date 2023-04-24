@@ -755,7 +755,6 @@ impl Applier {
 
         RF_PEER_ADMIN_CMD_HISTOGRAM
             .change_peer
-            .all
             .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             resp,
@@ -792,7 +791,6 @@ impl Applier {
         resp.mut_change_peer().set_region(region.clone());
         RF_PEER_ADMIN_CMD_HISTOGRAM
             .change_peer_v2
-            .all
             .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             resp,
@@ -877,7 +875,6 @@ impl Applier {
         let result = ApplyResult::Res(ExecResult::SplitRegion { regions });
         RF_PEER_ADMIN_CMD_HISTOGRAM
             .batch_split
-            .all
             .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((resp, result))
     }
@@ -913,7 +910,6 @@ impl Applier {
         epoch.conf_ver += 1;
         RF_PEER_ADMIN_CMD_HISTOGRAM
             .prepare_merge
-            .all
             .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             AdminResponse::default(),
@@ -941,7 +937,6 @@ impl Applier {
         let commit = request.get_rollback_merge().commit;
         RF_PEER_ADMIN_CMD_HISTOGRAM
             .rollback_merge
-            .all
             .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             AdminResponse::default(),
@@ -973,7 +968,6 @@ impl Applier {
         let region = new_merged_region(&source, &self.region);
         RF_PEER_ADMIN_CMD_HISTOGRAM
             .commit_merge
-            .all
             .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             AdminResponse::default(),

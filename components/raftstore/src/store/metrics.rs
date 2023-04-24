@@ -129,7 +129,6 @@ make_auto_flush_static_metric! {
 
     pub struct RfAdminCmdVec : LocalHistogram {
         "type" => RfAdminCmdType,
-        "status" => AdminCmdStatus,
     }
 
 
@@ -459,7 +458,7 @@ lazy_static! {
         register_histogram_vec!(
             "tikv_rfstore_admin_cmd",
             "Total number of admin cmd processed.",
-            &["type", "status"],
+            &["type"],
             exponential_buckets(0.00001, 2.0, 26).unwrap(),
         ).unwrap();
     pub static ref RF_PEER_ADMIN_CMD_HISTOGRAM: RfAdminCmdVec =
