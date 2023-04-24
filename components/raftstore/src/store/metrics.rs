@@ -41,7 +41,7 @@ make_auto_flush_static_metric! {
     pub label_enum RfAdminCmdType {
         change_peer,
         change_peer_v2,
-        batch_split : "batch-split",
+        batch_split,
         prepare_merge,
         rollback_merge,
         commit_merge,
