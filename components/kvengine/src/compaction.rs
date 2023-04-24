@@ -275,7 +275,10 @@ pub struct CompactionRequest {
     pub engine_id: u64,
     pub shard_id: u64,
     pub shard_ver: u64,
+
+    #[serde(rename = "start")]
     pub outer_start: Vec<u8>,
+    #[serde(rename = "end")]
     pub outer_end: Vec<u8>,
     pub inner_key_off: usize,
 
