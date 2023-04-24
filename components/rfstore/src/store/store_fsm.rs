@@ -1668,8 +1668,8 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::RollbackMerge { region, commit } => {
                         self.on_rollback_merge(region, commit);
                     }
-                    ExecResult::ApplyChangeSet { cs } => {
-                        self.on_apply_change_set_result(cs);
+                    ExecResult::RestoreShard { cs } => {
+                        self.on_restore_shard_result(cs);
                     }
                 }
             }
@@ -1824,28 +1824,6 @@ impl<'a> StoreMsgHandler<'a> {
                 "commit_index" => commit,
             );
             peer_fsm.peer.heartbeat_pd(self.ctx);
-        }
-    }
-
-    fn on_apply_change_set_result(&mut self, cs: kvenginepb::ChangeSet) {
-        let peer = match self.ctx.peers.get(&cs.shard_id) {
-            Some(peer) => peer,
-            None => return,
-        };
-        let peer_fsm = peer.peer_fsm.lock().unwrap();
-        if cs.shard_ver != peer_fsm.peer.region().get_region_epoch().get_version() {
-            error!(
-                "{} change set version not match, region {:?}, cs {:?}",
-                peer_fsm.peer.tag(),
-                peer_fsm.peer.region(),
-                cs
-            );
-            return;
-        }
-        drop(peer_fsm);
-
-        if cs.has_restore_shard() {
-            self.on_restore_shard_result(cs);
         }
     }
 

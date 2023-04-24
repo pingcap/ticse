@@ -158,7 +158,7 @@ pub enum ExecResult {
     PrepareMerge { region: Region },
     CommitMerge { region: Region, source: Region },
     RollbackMerge { region: Region, commit: u64 },
-    ApplyChangeSet { cs: kvenginepb::ChangeSet },
+    RestoreShard { cs: kvenginepb::ChangeSet },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -640,7 +640,7 @@ impl Applier {
                 ExecResult::RollbackMerge { region, .. } => {
                     self.region = region.clone();
                 }
-                ExecResult::ApplyChangeSet { .. } => unreachable!(),
+                ExecResult::RestoreShard { .. } => unreachable!(),
             }
         }
         // TODO: if we have exec_result, maybe we should return this callback too. Outer
@@ -1148,16 +1148,11 @@ impl Applier {
 
             let router = ctx.router.as_ref().unwrap();
             router.send(self.region_id(), PeerMsg::ApplySnapshotResult(cs));
-
-            return;
-        }
-
-        if cs.has_restore_shard() {
+        } else if cs.has_restore_shard() {
             debug_assert_eq!(self.region.get_region_epoch().get_version(), cs.shard_ver);
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
+            exec_results.push_back(ExecResult::RestoreShard { cs });
         }
-
-        exec_results.push_back(ExecResult::ApplyChangeSet { cs });
     }
 
     fn take_prepared_change_set(&mut self) -> Option<ChangeSet> {
@@ -1355,6 +1350,17 @@ impl Applier {
         source: ChangeSet,
         commit_index: u64,
     ) {
+        // Resume commit merge would be stale after restore snapshot.
+        if self.apply_state.applied_index >= commit_index {
+            info!(
+                "{} ignore stale resume commit merge, applied_index {}, commit_index {}",
+                self.tag(),
+                self.apply_state.applied_index,
+                commit_index
+            );
+            return;
+        }
+
         self.commit_merge_source_tables
             .insert(source.shard_id, source);
 
