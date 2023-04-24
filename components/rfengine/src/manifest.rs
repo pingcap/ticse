@@ -18,9 +18,7 @@ use bytes::{Buf, BufMut};
 use protobuf::Message;
 use tikv_util::{error, info, warn};
 
-use crate::{
-    metrics::ENGINE_FILE_GC_SIZE_HISTOGRAM, raft_log_file_name, PeerMeta, TRUNCATE_ALL_INDEX,
-};
+use crate::{metrics::RFENGINE_RLOG_GC_SIZE, raft_log_file_name, PeerMeta, TRUNCATE_ALL_INDEX};
 
 const REWRITE_DIFF: u32 = 10;
 
@@ -242,7 +240,7 @@ impl Manifest {
                             "{}:{} failed to remove rlog file {:?}, {:?}",
                             engine_id, region_id, filename, err
                         );
-                        ENGINE_FILE_GC_SIZE_HISTOGRAM
+                        RFENGINE_RLOG_GC_SIZE
                             .with_label_values(&["error"])
                             .observe(file_size as f64);
                     } else {
@@ -250,7 +248,7 @@ impl Manifest {
                             "{}:{} remove rlog file {:?}",
                             engine_id, region_id, filename
                         );
-                        ENGINE_FILE_GC_SIZE_HISTOGRAM
+                        RFENGINE_RLOG_GC_SIZE
                             .with_label_values(&["success"])
                             .observe(file_size as f64);
                     }
