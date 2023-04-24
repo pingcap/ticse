@@ -83,5 +83,4 @@ lazy_static! {
         exponential_buckets(16.0, 2.0, 20).unwrap()
     )
     .unwrap();
-
 }
