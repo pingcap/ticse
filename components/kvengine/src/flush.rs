@@ -383,6 +383,9 @@ pub(crate) enum FlushMsg {
     /// inactive. Then all the previous tasks will be discarded.
     /// This simplifies the logic, avoid race condition.
     Clear(u64),
+
+    /// Stop background flush thread.
+    Stop,
 }
 
 // FlushManager manages the flush tasks, make them concurrent and ensure the
@@ -428,6 +431,13 @@ impl FlushWorker {
                 FlushMsg::Clear(shard_id) => {
                     self.shards.remove(&shard_id);
                 }
+                FlushMsg::Stop => {
+                    info!(
+                        "Engine {} flush worker receive stop msg and stop now",
+                        self.engine.get_engine_id()
+                    );
+                    break;
+                }
             }
         }
     }
@@ -443,20 +453,18 @@ impl FlushWorker {
         std::thread::spawn(move || {
             let table_version = task.table_version();
             let id_ver = task.id_ver;
+            tikv_util::set_current_region(id_ver.id);
             let res = if task.normal.is_some() {
                 engine.flush_normal(task)
             } else {
                 engine.flush_initial(task)
             };
-            engine
-                .flush_tx
-                .send(FlushMsg::Result(FlushResult {
-                    id_ver,
-                    table_version,
-                    term,
-                    res,
-                }))
-                .unwrap();
+            engine.send_flush_msg(FlushMsg::Result(FlushResult {
+                id_ver,
+                table_version,
+                term,
+                res,
+            }));
         });
     }
 }
