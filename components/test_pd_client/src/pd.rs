@@ -1720,6 +1720,16 @@ impl PdClient for TestPdClient {
         Box::pin(ok(resp))
     }
 
+    fn split_regions(&self, keys: Vec<Vec<u8>>) -> PdFuture<()> {
+        let op = Operator::SplitRegion {
+            region_epoch: region.take_region_epoch(),
+            policy,
+            keys,
+        };
+        self.schedule_operator(region.get_id(), op);
+        Box::pin(ok(()))
+    }
+
     fn store_heartbeat(
         &self,
         stats: pdpb::StoreStats,
