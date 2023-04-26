@@ -2,6 +2,7 @@
 
 use std::{cmp::max, collections::HashMap, iter::Iterator};
 
+use api_version::api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use protobuf::Message;
@@ -93,7 +94,7 @@ impl ShardMeta {
         parent: Box<ShardMeta>,
         enable_inner_key_offset: bool,
     ) -> Self {
-        let range = if enable_inner_key_offset && is_keyspace_split_shard(start, end) {
+        let range = if enable_inner_key_offset && is_whole_keyspace_range(start, end) {
             ShardRange::new(start, end, KEYSPACE_PREFIX_LEN)
         } else {
             debug!(
@@ -792,6 +793,8 @@ impl ShardMeta {
         for (&id, source_file) in &source.files {
             self.files.insert(id, source_file.clone());
         }
+
+        debug_assert_eq!(self.range.inner_key_off, source.range.inner_key_off);
         if self.range.outer_end == source.range.outer_start {
             self.range.outer_end = source.range.outer_end.clone();
         } else {

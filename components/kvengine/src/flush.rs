@@ -49,14 +49,11 @@ impl FlushTask {
     }
 
     pub(crate) fn inner_start(&self) -> &[u8] {
-        &self.range.outer_start[self.range.inner_key_off..]
+        self.range.inner_start()
     }
 
     pub(crate) fn inner_end(&self) -> &[u8] {
-        if self.range.inner_key_off == self.range.outer_end.len() {
-            return GLOBAL_SHARD_END_KEY;
-        }
-        &self.range.outer_end[self.range.inner_key_off..]
+        self.range.inner_end()
     }
 
     pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Self {

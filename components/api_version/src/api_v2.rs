@@ -327,6 +327,15 @@ fn decode_raw_key_timestamp(encoded_key: &Key, with_ts: bool) -> Result<Option<T
     Ok(ts)
 }
 
+#[inline]
+pub fn is_whole_keyspace_range(mut start: &[u8], mut end: &[u8]) -> bool {
+    start.len() == KEYSPACE_PREFIX_LEN
+        && end.len() == KEYSPACE_PREFIX_LEN
+        && start[0] == TXN_KEY_PREFIX
+        && end[0] == TXN_KEY_PREFIX
+        && start.get_u32() + 1 == end.get_u32()
+}
+
 #[cfg(test)]
 mod tests {
     use txn_types::{Key, TimeStamp};

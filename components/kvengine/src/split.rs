@@ -9,6 +9,7 @@ use std::{
     },
 };
 
+use api_version::api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN};
 use bytes::Buf;
 use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
@@ -35,7 +36,7 @@ impl Engine {
                 i,
             );
             let range = if self.core.opts.enable_inner_key_offset
-                && is_keyspace_split_shard(start_key, end_key)
+                && is_whole_keyspace_range(start_key, end_key)
             {
                 ShardRange::new(start_key, end_key, KEYSPACE_PREFIX_LEN)
             } else {

@@ -139,13 +139,7 @@ impl Engine {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
         });
-        if shard.inner_key_off > 0 {
-            for cf in &mut wb.cf_batches {
-                for entry in &mut cf.entries {
-                    entry.trim_to_inner_key(shard.inner_key_off);
-                }
-            }
-        }
+
         let version = shard.get_base_version() + wb.sequence;
         self.update_write_batch_version(wb, version);
         let data = shard.get_data();

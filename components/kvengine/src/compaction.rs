@@ -434,9 +434,7 @@ impl Engine {
             shard.engine_id,
             shard.id,
             shard.ver,
-            shard.outer_start.to_vec(),
-            shard.outer_end.to_vec(),
-            shard.inner_key_off,
+            shard.range.clone(),
             cf,
             level,
         )
@@ -452,9 +450,7 @@ impl Engine {
             meta.engine_id,
             meta.id,
             meta.ver,
-            meta.range.outer_start.to_vec(),
-            meta.range.outer_end.to_vec(),
-            meta.range.inner_key_off,
+            meta.range.clone(),
             cf,
             level,
         )
@@ -465,9 +461,7 @@ impl Engine {
         engine_id: u64,
         shard_id: u64,
         shard_ver: u64,
-        outer_start: Vec<u8>,
-        outer_end: Vec<u8>,
-        inner_key_off: usize,
+        range: ShardRange,
         cf: isize,
         level: usize,
     ) -> CompactionRequest {
@@ -475,9 +469,9 @@ impl Engine {
             engine_id,
             shard_id,
             shard_ver,
-            outer_start,
-            outer_end,
-            inner_key_off,
+            outer_start: range.outer_start.to_vec(),
+            outer_end: range.outer_end.to_vec(),
+            inner_key_off: range.inner_key_off,
             destroy_range: false,
             del_prefixes: vec![],
             in_place_compact_files: vec![],
@@ -515,7 +509,7 @@ impl Engine {
                 deletes.push(delete);
             } else if data
                 .del_prefixes
-                .delete_ranges()
+                .inner_delete_ranges()
                 .any(|(start, end)| t.has_data_in_range(start, end))
             {
                 overlaps.push((t.id(), 0, -1));
@@ -531,7 +525,7 @@ impl Engine {
                     deletes.push(delete);
                 } else if data
                     .del_prefixes
-                    .delete_ranges()
+                    .inner_delete_ranges()
                     .any(|(start, end)| t.has_overlap(start, end, false))
                 {
                     overlaps.push((t.id(), lh.level as u32, cf as i32));
@@ -1681,8 +1675,7 @@ fn compact_destroy_range(
 
     let mut deletes = vec![];
     let mut creates = vec![];
-    let mut del_prefixes = DeletePrefixes::unmarshal(&req.del_prefixes, req.inner_key_off);
-    del_prefixes.inner_key_off = req.inner_key_off;
+    let del_prefixes = DeletePrefixes::unmarshal(&req.del_prefixes, req.inner_key_off);
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     for (&(id, level, cf), &new_id) in req.in_place_compact_files.iter().zip(req.file_ids.iter()) {
         let file = files.remove(&id).unwrap();

@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::{mapref::entry::Entry, DashMap};
 use file_system::IoRateLimiter;
 use fslock;
@@ -754,15 +754,4 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
         drop(tables);
         thread::sleep(Duration::from_secs(5));
     }
-}
-
-pub const KEYSPACE_HEAD: u8 = b'x';
-pub const KEYSPACE_PREFIX_LEN: usize = 4;
-
-pub fn is_keyspace_split_shard(mut start: &[u8], mut end: &[u8]) -> bool {
-    start.len() == KEYSPACE_PREFIX_LEN
-        && end.len() == KEYSPACE_PREFIX_LEN
-        && start[0] == KEYSPACE_HEAD
-        && end[0] == KEYSPACE_HEAD
-        && start.get_u32() + 1 == end.get_u32()
 }

@@ -777,7 +777,7 @@ impl ShardDataCore {
     pub fn writable_mem_table_has_data_in_deleted_prefix(&self) -> bool {
         let mem_tbl = self.get_writable_mem_table();
         self.del_prefixes
-            .delete_ranges()
+            .inner_delete_ranges()
             .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
     }
 
@@ -786,7 +786,7 @@ impl ShardDataCore {
             // No memtable contains data covered by deleted prefixes.
             && !self.mem_tbls.iter().any(|mem_tbl| {
                 self.del_prefixes
-                    .delete_ranges()
+                    .inner_delete_ranges()
                     .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
             })
     }
@@ -1183,6 +1183,8 @@ impl DeletePrefixes {
     }
 
     pub fn merge(&self, prefix: &[u8], inner_key_off: usize) -> Self {
+        debug_assert_eq!(inner_key_off, self.inner_key_off);
+
         let mut new_prefixes = vec![];
         for old_prefix in &self.prefixes {
             if prefix.starts_with(old_prefix) {
@@ -1258,29 +1260,29 @@ impl DeletePrefixes {
         }
     }
 
-    pub(crate) fn cover_prefix(&self, prefix: &[u8]) -> bool {
+    pub(crate) fn cover_prefix(&self, inner_prefix: &[u8]) -> bool {
         let inner_key_off = self.inner_key_off;
         self.prefixes.iter().any(|p| {
             if inner_key_off >= p.len() {
                 return true;
             }
             let inner_p = &p[inner_key_off..];
-            prefix.starts_with(inner_p)
+            inner_prefix.starts_with(inner_p)
         })
     }
 
-    pub(crate) fn cover_range(&self, start: &[u8], end: &[u8]) -> bool {
+    pub(crate) fn cover_range(&self, inner_start: &[u8], inner_end: &[u8]) -> bool {
         let inner_key_off = self.inner_key_off;
         self.prefixes.iter().any(|p| {
             if inner_key_off >= p.len() {
                 return true;
             }
             let inner_p = &p[inner_key_off..];
-            start.starts_with(inner_p) && end.starts_with(inner_p)
+            inner_start.starts_with(inner_p) && inner_end.starts_with(inner_p)
         })
     }
 
-    pub(crate) fn delete_ranges(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+    pub(crate) fn inner_delete_ranges(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         let inner_key_off = self.inner_key_off;
         self.prefixes
             .iter()
@@ -1384,9 +1386,9 @@ mod tests {
             assert_eq!(del_prefix.prefixes.len(), del_prefix.prefixes_nexts.len());
             assert_eq!(
                 del_prefix.prefixes.len(),
-                del_prefix.delete_ranges().count()
+                del_prefix.inner_delete_ranges().count()
             );
-            assert!(del_prefix.delete_ranges().all(|(p, p_n)| {
+            assert!(del_prefix.inner_delete_ranges().all(|(p, p_n)| {
                 let mut p_c = p.to_vec();
                 tidb_query_common::util::convert_to_prefix_next(&mut p_c);
                 p_c == p_n

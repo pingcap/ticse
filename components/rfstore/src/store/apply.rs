@@ -13,7 +13,8 @@ use std::{
 use bytes::Buf;
 use fail::fail_point;
 use kvengine::{
-    mvcc, ChangeSet, Engine, SnapAccess, UserMeta, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE,
+    mvcc, ChangeSet, Engine, IdVer, ShardTag, SnapAccess, UserMeta, TRIM_OVER_BOUND,
+    TRIM_OVER_BOUND_ENABLE,
 };
 use kvproto::{
     metapb,
@@ -478,8 +479,14 @@ impl Applier {
         ctx: &mut ApplyContext,
         cl: &CustomRaftLog<'_>,
     ) -> Result<(RaftCmdResponse, ApplyResult)> {
-        let wb = ctx.wb.get_engine_wb(self.region.get_id());
+        let shard_id = self.region.get_id();
+        let wb = ctx.wb.get_engine_wb(shard_id);
         let engine = &ctx.engine;
+        let shard = engine.get_shard(shard_id).unwrap_or_else(|| {
+            let tag = ShardTag::new(self.peer.store_id, IdVer::new(shard_id, 0));
+            panic!("{} unable to get shard", tag);
+        });
+        let inner_key_off = shard.inner_key_off;
         let log_index = ctx.exec_log_index;
         wb.set_sequence(log_index);
         if ctx.exec_log_term != self.last_property_term {
@@ -489,17 +496,21 @@ impl Applier {
         let timer = Instant::now();
         match cl.get_type() {
             TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+                let k = &k[inner_key_off..];
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
                 self.record_write_stat(k, v);
                 self.lock_cache.insert(k.to_vec(), v.to_vec());
             }),
             TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
+                let k = &k[inner_key_off..];
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
             }),
             TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
+                let k = &k[inner_key_off..];
                 self.commit_lock(engine, wb, k, commit_ts, log_index);
             }),
             TYPE_ONE_PC => cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+                let k = &k[inner_key_off..];
                 self.record_write_stat(k, v);
                 let user_meta = mvcc::UserMeta::new(start_ts, commit_ts).to_array();
                 if is_extra {
@@ -513,10 +524,12 @@ impl Applier {
                 }
             }),
             TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
+                let k = &k[inner_key_off..];
                 self.rollback(wb, k, start_ts, del_lock);
             }),
             TYPE_PESSIMISTIC_ROLLBACK => {
                 cl.iterate_del_lock(|k| {
+                    let k = &k[inner_key_off..];
                     wb.delete(mvcc::LOCK_CF, k, 0);
                 });
             }
@@ -527,8 +540,8 @@ impl Applier {
                 }
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                TYPE_COMMIT => self.commit_lock(engine, wb, k, ts, log_index),
-                TYPE_ROLLBACK => self.rollback(wb, k, ts, del_lock),
+                TYPE_COMMIT => self.commit_lock(engine, wb, &k[inner_key_off..], ts, log_index),
+                TYPE_ROLLBACK => self.rollback(wb, &k[inner_key_off..], ts, del_lock),
                 _ => unreachable!("unexpected custom log type: {:?}", tp),
             }),
             TYPE_SWITCH_MEM_TABLE => {

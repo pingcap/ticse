@@ -11,7 +11,10 @@ use tikv_util::{
     store::{find_peer, new_learner_peer},
 };
 
-use crate::alloc_node_id;
+use crate::{
+    alloc_node_id, generate_keyspace_key, get_keyspace_prefix, i_to_key, i_to_val,
+    is_region_belongs_to_keyspace,
+};
 
 #[test]
 fn test_region_merge() {
@@ -219,38 +222,4 @@ fn region_split_merge_inner_key_offset(enabled: bool) {
     }
     client.verify_data_with_ref_store();
     cluster.stop();
-}
-
-fn i_to_key(i: usize) -> Vec<u8> {
-    format!("key_{:03}", i).into_bytes()
-}
-
-fn i_to_val(i: usize) -> Vec<u8> {
-    format!("val_{:03}", i).into_bytes().repeat(3)
-}
-
-fn get_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
-    let mut prefix = keyspace_id.to_be_bytes();
-    prefix[0] = b'x';
-    prefix.to_vec()
-}
-
-fn generate_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
-    move |i: usize| -> Vec<u8> {
-        let mut key = get_keyspace_prefix(keyspace_id);
-        key.extend(i_to_key(i));
-        key
-    }
-}
-
-fn is_region_belongs_to_keyspace(region: &kvproto::metapb::Region, keyspace_id: u32) -> bool {
-    let keyspace_prefix = get_keyspace_prefix(keyspace_id);
-    let keypsace_next_prefix = get_keyspace_prefix(keyspace_id + 1);
-    let start_key = region.get_start_key();
-    let end_key = region.get_end_key();
-    if start_key.is_empty() || end_key.is_empty() {
-        return false;
-    }
-    start_key.starts_with(&keyspace_prefix)
-        && (end_key.starts_with(&keyspace_prefix) || end_key == keypsace_next_prefix.as_slice())
 }

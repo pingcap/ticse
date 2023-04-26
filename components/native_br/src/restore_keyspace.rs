@@ -263,7 +263,6 @@ impl BackupShard {
 #[derive(Debug, PartialEq)]
 struct AlignedRegion {
     target_region: RawRegion,
-    inner_key_off: usize,
     backup_shards_id: Vec<u64>,
 }
 
@@ -481,6 +480,7 @@ impl BackupCluster {
     fn collect_prefix_shards(store_id: u64, rf: &RfEngine, prefix: &[u8]) -> Vec<BackupShard> {
         let region_peers = rf.get_region_peer_map();
         let mut prefix_shards = vec![];
+        let mut last_inner_key_off = None;
         for (region_id, peer_id) in region_peers {
             if region_id == 0 {
                 continue;
@@ -499,6 +499,11 @@ impl BackupCluster {
 
             let snap = meta.get_snapshot();
             if snap.get_outer_start().starts_with(prefix) {
+                if let Some(x) = last_inner_key_off {
+                    assert_eq!(x, snap.inner_key_off)
+                }
+                last_inner_key_off = Some(snap.inner_key_off);
+
                 let raft_last_index = rf.get_last_index(peer_id);
                 let need_flush_mem_table = raft_last_index.map_or(false, |last_idx| {
                     assert!(last_idx >= snap.get_data_sequence());
@@ -806,12 +811,6 @@ impl BackupCluster {
     ) -> Vec<AlignedRegion> {
         let mut aligned_regions = Vec::with_capacity(sorted_target_regions.len());
         let mut idx = 0;
-        let inner_key_off = backup_shards
-            .get(sorted_backup_shards_id.first().unwrap())
-            .unwrap()
-            .meta
-            .range
-            .inner_key_off;
 
         let key_in_shard =
             |key: &[u8], shard: &BackupShard| key >= shard.start() && key < shard.end();
@@ -836,7 +835,6 @@ impl BackupCluster {
             aligned_regions.push(AlignedRegion {
                 target_region,
                 backup_shards_id: aligned_shards_id,
-                inner_key_off,
             });
         }
 
@@ -862,6 +860,12 @@ impl BackupCluster {
     ) -> (Vec<ShardMeta>, usize /* number of sstables */) {
         let mut sstables_cnt = 0;
         let mut target_shards = Vec::with_capacity(aligned_regions.len());
+        let inner_key_off = self
+            .get_shard(*self.sorted_shards.first().unwrap())
+            .unwrap()
+            .meta
+            .range
+            .inner_key_off;
         for region in aligned_regions {
             let mut meta = ShardMeta::default();
             meta.id = region.target_region.id;
@@ -869,7 +873,7 @@ impl BackupCluster {
             meta.range = ShardRange::new(
                 region.target_region.get_start_key(),
                 region.target_region.get_end_key(),
-                region.inner_key_off,
+                inner_key_off,
             );
 
             for shard_id in region.backup_shards_id {
@@ -1560,7 +1564,6 @@ mod tests {
                 expected.push(AlignedRegion {
                     target_region,
                     backup_shards_id: expected_regions_id[i].clone(),
-                    inner_key_off: 0,
                 });
             }
 
