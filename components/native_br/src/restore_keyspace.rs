@@ -100,6 +100,10 @@ pub fn restore_keyspace(
         keyspace_end
     );
     let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
+    info!(
+        "Keyspace {} cluster backup meta: {:?}",
+        keyspace_id, cluster_backup
+    );
     let mut cluster = BackupCluster::new(
         &cluster_backup,
         working_path,
