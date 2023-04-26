@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, thread};
 
-use kvengine::{dfs::DFSConfig, table::Row, SnapAccess};
+use kvengine::{dfs::DFSConfig, SnapAccess, table::Row};
 use kvproto::coprocessor as coppb;
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
@@ -97,6 +97,7 @@ fn insert_rows(client: &mut ClusterClient, start: usize, end: usize) {
     client.put_kv(start..end, i_to_key, i_to_val);
 }
 
+
 #[cfg(test)]
 fn create_cluster<F>(update_conf: F) -> (u16, ServerCluster)
 where
@@ -166,7 +167,7 @@ fn load_dfs_config() -> DFSConfig {
     let mut dfs_config = DFSConfig::default();
 
     // dfs_config.s3_endpoint = "local".to_owned();
-    dfs_config.s3_endpoint = "http://localhost:8900".to_owned();
+    dfs_config.s3_endpoint = "http://192.168.1.2:8900".to_owned();
 
     dfs_config.prefix = "cse".to_owned();
     dfs_config.s3_key_id = "minioadmin".to_owned();
@@ -399,6 +400,41 @@ fn test_build_cloud_store() {
         match rx.await.unwrap() {
             Ok(data) => panic!("DAG Ok: {:?}", data),
             Err(e) => info!("DAG failed: {}", e),
+        }
+    };
+
+    futures::executor::block_on(f);
+
+    // FIXME: Copied from endpoint.rs:test_outdated_request
+    let f = async {
+        let req = {
+            let t = SimpleTable::new();
+            let dag = test_coprocessor::DagSelect::from(&t)
+                .group_by(&[&t["v"]])
+                .output_offsets(Some(vec![0]))
+                .build();
+            dag
+        };
+
+        let snap_access = SnapAccess::from_change_set(dfs.clone(), change_set.clone()).await;
+        let snap = RegionSnapshot::from_snapshot(snap_access);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        std::thread::spawn(move || {
+            let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                req,
+                None,
+                std::time::Duration::default(),
+                tikv_util::quota_limiter::QuotaLimiter::default().into(),
+                snap,
+            );
+            let result = futures::executor::block_on(f);
+            tx.send(result).unwrap();
+        });
+
+        match rx.await.unwrap() {
+            Ok(data) => info!("DAG-select Ok: {:?}", data),
+            Err(e) => panic!("DAG-select failed: {}", e),
         }
     };
 
