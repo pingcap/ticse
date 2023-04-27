@@ -199,6 +199,25 @@ impl ClusterClient {
     // self.kv_prewrite(mutations.clone(), start_key, start_ts);
     // }
 
+    pub fn put_table_rows(&mut self, mutations: &Vec<Mutation>, pk: &Vec<u8>) -> Result<()> {
+        let start_ts = self.get_ts();
+        let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
+        let put_time = Instant::now();
+        self.kv_prewrite(mutations.clone(), pk.to_vec(), start_ts);
+        let commit_ts = self.get_ts();
+        self.kv_commit(keys, start_ts, commit_ts);
+        let first = mutations.first().unwrap();
+        self.verify_key_value(
+            first.get_key(),
+            first.get_value(),
+            put_time,
+            &RequestOptions::default(),
+        )?;
+        self.put_kv_in_ref_store(mutations.to_vec());
+        self.set_max_ts(commit_ts.into_inner());
+        Ok(())
+    }
+
     pub fn put_kv<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G)
     where
         F: Fn(usize) -> Vec<u8>,

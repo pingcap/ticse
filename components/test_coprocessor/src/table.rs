@@ -12,11 +12,11 @@ use super::*;
 #[derive(Clone)]
 pub struct Table {
     pub id: i64,
-    pub(crate) handle_id: i64,
+    pub handle_id: i64,
     pub(crate) columns: Vec<(String, Column)>,
     pub(crate) column_index_by_id: BTreeMap<i64, usize>,
     pub(crate) column_index_by_name: BTreeMap<String, usize>,
-    pub(crate) idxs: BTreeMap<i64, Vec<i64>>,
+    pub idxs: BTreeMap<i64, Vec<i64>>,
 }
 
 fn normalize_column_name(name: impl std::borrow::Borrow<str>) -> String {

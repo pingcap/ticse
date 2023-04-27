@@ -1,12 +1,14 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, thread};
+use std::{sync::Arc, thread, collections::BTreeMap};
 
-use kvengine::{dfs::DFSConfig, SnapAccess, table::Row};
+use kvengine::{dfs::DFSConfig, SnapAccess, table::table::{Row}};
 use kvproto::coprocessor as coppb;
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use test_cloud_server::{client::ClusterClient, ServerCluster};
+use test_coprocessor::next_id;
+use tidb_query_datatype::{codec::Datum, expr::EvalContext};
 use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::info;
 
@@ -112,17 +114,11 @@ where
 fn fetch_snapshot(
     client: &mut ClusterClient,
     start_ts: u64,
-    key_ranges: &Vec<coppb::KeyRange>,
-) -> (Vec<Row>, kvenginepb::ChangeSet, kvproto::kvrpcpb::Context) {
-    // FIXME: Get rid of this copy
-    let mut k_ranges = vec![];
-    k_ranges.clone_from(key_ranges);
-    match client.get_memtable_snapshot(None, start_ts, k_ranges.to_vec()) {
-        Ok((rows, change_set_data, ctx)) => {
-            let rows: Vec<Row> = bincode::deserialize(rows.as_slice()).unwrap();
-            let mut change_set = kvenginepb::ChangeSet::default();
-            change_set.merge_from_bytes(&change_set_data).unwrap();
-            (rows, change_set, ctx)
+    key_ranges: coppb::KeyRange,
+) -> (Vec<u8>, Vec<u8>, kvproto::kvrpcpb::Context) {
+    match client.get_memtable_snapshot(None, start_ts, vec![key_ranges]) {
+        Ok((row_data, change_set_data, ctx)) => {
+            (row_data, change_set_data, ctx)
         }
         Err(e) => panic!("get_memtable_snapshot failed: {}", e),
     }
@@ -139,17 +135,21 @@ fn i_to_val(i: usize) -> Vec<u8> {
 }
 
 #[cfg(test)]
-fn create_ranges(start: usize, end: usize) -> Vec<coppb::KeyRange> {
+fn create_ranges(start: usize, end: usize) -> coppb::KeyRange {
     let mut range = coppb::KeyRange::default();
 
     range.set_start(i_to_key(start).to_vec());
     range.set_end(i_to_key(end).to_vec());
 
-    vec![range]
+    range
 }
 
 #[cfg(test)]
-fn print(rows: &Vec<Row>, change_set: &kvenginepb::ChangeSet, ctx: &kvproto::kvrpcpb::Context) {
+fn print(row_data: &Vec<u8>, change_set_data: &Vec<u8>, ctx: &kvproto::kvrpcpb::Context) {
+    let rows: Vec<Row> = bincode::deserialize(row_data.as_slice()).unwrap();
+    let mut change_set = kvenginepb::ChangeSet::default();
+    change_set.merge_from_bytes(&change_set_data).unwrap();
+
     info!("Number of rows: {}", rows.len());
     for row in rows {
         info!(
@@ -194,7 +194,7 @@ fn test_basic() {
     insert_rows(&mut client, 0, 100);
 
     let key_ranges = create_ranges(10, 15);
-    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, &key_ranges);
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
 
     print(&rows, &change_set, &ctx);
 
@@ -234,7 +234,7 @@ fn test_lock_conflict() {
     // breakpoint.resume();
 
     let key_ranges = create_ranges(50, 55);
-    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, &key_ranges);
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
 
     print(&rows, &change_set, &ctx);
 
@@ -264,7 +264,7 @@ fn test_build_cloud_store() {
     }
 
     let key_ranges = create_ranges(10, 20);
-    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, &key_ranges);
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
 
     print(&rows, &change_set, &ctx);
 
@@ -299,8 +299,8 @@ fn test_build_cloud_store() {
         let mut remote_req = RemoteAnalysisRequest::default();
         remote_req.req_bytes = req.get_data().to_vec();
 
-        let snap_access = SnapAccess::from_change_set(dfs.clone(), change_set.clone()).await;
-        let snap = RegionSnapshot::from_snapshot(snap_access);
+        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
+        let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         std::thread::spawn(move || {
@@ -336,8 +336,8 @@ fn test_build_cloud_store() {
         req.set_tp(REQ_TYPE_CHECKSUM);
         req.set_data(checksum.write_to_bytes().unwrap());
 
-        let snap_access = SnapAccess::from_change_set(dfs.clone(), change_set.clone()).await;
-        let snap = RegionSnapshot::from_snapshot(snap_access);
+        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
+        let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         std::thread::spawn(move || {
@@ -381,8 +381,8 @@ fn test_build_cloud_store() {
             req
         };
 
-        let snap_access = SnapAccess::from_change_set(dfs.clone(), change_set.clone()).await;
-        let snap = RegionSnapshot::from_snapshot(snap_access);
+        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
+        let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         std::thread::spawn(move || {
@@ -405,20 +405,149 @@ fn test_build_cloud_store() {
 
     futures::executor::block_on(f);
 
-    // FIXME: Copied from endpoint.rs:test_outdated_request
+    cluster.stop();
+}
+
+#[cfg(test)]
+fn print_simple_table_rows(row_data: &Vec<u8>, change_set_data: &Vec<u8>, ctx: &kvproto::kvrpcpb::Context) {
+    let rows: Vec<Row> = bincode::deserialize(row_data.as_slice()).unwrap();
+    let mut change_set = kvenginepb::ChangeSet::default();
+    change_set.merge_from_bytes(change_set_data).unwrap();
+
+    info!("Number of rows: {}", rows.len());
+    for row in rows {
+        info!(
+            "{:?} : {:?} => {:?}",
+            row.key,
+            row.user_meta,
+            std::str::from_utf8(&row.value).unwrap()
+        );
+    }
+    info!("changeset: {:?}, ctx: {:?}", change_set, ctx);
+}
+
+pub struct Insert<'a> {
+    client: &'a mut ClusterClient,
+    table: &'a test_coprocessor::Table,
+    values: BTreeMap<i64, Datum>,
+}
+
+impl<'a> Insert<'a> {
+    pub fn new(client: &'a mut ClusterClient, table: &'a test_coprocessor::Table) -> Self {
+        Self {
+            client,
+            table: &table,
+            values: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn set(mut self, col: &test_coprocessor::Column, value: tidb_query_datatype::codec::Datum) -> Self {
+        assert!(self.table.column_by_id(col.id).is_some());
+        self.values.insert(col.id, value);
+        self
+    }
+
+    pub fn execute(self) -> i64 {
+        let handle = self
+            .values
+            .get(&self.table.handle_id)
+            .cloned()
+            .unwrap_or_else(|| Datum::I64(next_id()));
+
+        let key = tidb_query_datatype::codec::table::encode_row_key(self.table.id, handle.i64());
+        let keys: Vec<_> = self.values.keys().cloned().collect();
+        let values: Vec<_> = self.values.values().cloned().collect();
+        let value = tidb_query_datatype::codec::table::encode_row(&mut EvalContext::default(), values, &keys).unwrap();
+        let mut mutations = vec![];
+        let mut m = kvproto::kvrpcpb::Mutation::default();
+
+        m.set_op(kvproto::kvrpcpb::Op::Put);
+        m.set_key(key.to_vec());
+        m.set_value(value.to_vec());
+
+        mutations.push(m);
+
+        for (&id, idxs) in &self.table.idxs {
+            let mut v: Vec<_> = idxs.iter().map(|id| self.values[id].clone()).collect();
+
+            v.push(handle.clone());
+
+            let encoded = tidb_query_datatype::codec::datum::encode_key(&mut EvalContext::default(), &v).unwrap();
+            let idx_key = tidb_query_datatype::codec::table::encode_index_seek_key(self.table.id, id, &encoded);
+            let mut m = kvproto::kvrpcpb::Mutation::default();
+
+            m.set_op(kvproto::kvrpcpb::Op::Put);
+            m.set_key(idx_key.to_vec());
+            m.set_value(vec![0]);
+
+            mutations.push(m);
+
+        }
+
+        let pk = key;
+        let _ = self.client.put_table_rows(&mutations, &pk);
+        handle.i64()
+    }
+}
+
+#[test]
+fn test_select_scan() {
+    test_util::init_log_for_test();
+
+    let vals = vec![
+        (1, Some("v:0")),
+        (2, Some("v:4")),
+        (3, Some("v:5")),
+        (4, Some("v:3")),
+        (5, Some("v:1")),
+    ];
+
+    let dfs_config = load_dfs_config();
+
+    let (_, mut cluster) = create_cluster(|_, conf| {
+        // conf.rocksdb.writecf.write_buffer_size =
+        // tikv_util::config::ReadableSize::kb(256);
+        conf.dfs = dfs_config.clone();
+    });
+
+    let _pd_client = cluster.get_pd_client();
+    let mut client = cluster.new_client();
+    let tbl = SimpleTable::new();
+
+    for (k, v) in vals {
+        let inserter = Insert::new(&mut client, &tbl);
+
+        inserter.set(&tbl["k"], Datum::I64(k))
+            .set(&tbl["v"], v.map(str::as_bytes).into())
+            .execute();
+    }
+
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, tbl.get_record_range_all());
+
+    print_simple_table_rows(&rows, &change_set, &ctx);
+
+    let dfs = Arc::new(kvengine::dfs::S3Fs::new(
+        dfs_config.prefix,
+        dfs_config.s3_endpoint,
+        dfs_config.s3_key_id,
+        dfs_config.s3_secret_key,
+        dfs_config.s3_region,
+        dfs_config.s3_bucket,
+    ));
+
     let f = async {
+        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
+        let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
         let req = {
-            let t = SimpleTable::new();
-            let dag = test_coprocessor::DagSelect::from(&t)
-                .group_by(&[&t["v"]])
+            let dag = test_coprocessor::DagSelect::from(&tbl)
+                .group_by(&[&tbl["v"]])
                 .output_offsets(Some(vec![0]))
                 .build();
             dag
         };
-
-        let snap_access = SnapAccess::from_change_set(dfs.clone(), change_set.clone()).await;
-        let snap = RegionSnapshot::from_snapshot(snap_access);
-        let (tx, rx) = tokio::sync::oneshot::channel();
 
         std::thread::spawn(move || {
             let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(

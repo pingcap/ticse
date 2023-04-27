@@ -86,6 +86,28 @@ impl SnapAccess {
         let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, Some(wb)).await);
         Self { core }
     }
+    
+    pub async fn construct_snapshot<'a>(dfs: Arc<dyn dfs::Dfs>, mem_table_data: &Vec<u8>, snapshot: &[u8]) -> Self {
+        // FIXME: Instead of crashing on unwrap(), perhaps we should fail the request, print an error
+        // to the log and get the client to try the server directly.
+        let rows: Vec<table::Row> =
+            bincode::deserialize(mem_table_data.as_slice()).unwrap();
+        let mut wb = crate::table::memtable::WriteBatch::new();
+        for row in rows {
+            wb.put(
+                &row.key,
+                0,
+                &row.user_meta.to_array(),
+                0,
+                &row.value
+            );
+        }
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set
+            .merge_from_bytes(snapshot)
+            .unwrap();
+        Self::from_change_set_and_memtable_data(dfs, change_set, &mut wb).await
+    }
 }
 
 impl Deref for SnapAccess {
@@ -141,6 +163,7 @@ impl SnapAccessCore {
         let mem_tbls = vec![CfTable::new()];
         if let Some(wb) = wb {
             mem_tbls[0].get_cf(WRITE_CF).put_batch(wb, None, WRITE_CF);
+            ids.insert(0, 0);
         }
         if cs.has_snapshot() {
             let snap = cs.get_snapshot();
@@ -159,28 +182,36 @@ impl SnapAccessCore {
         let opts = dfs::Options::new(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
         for (&id, &level) in &ids {
-            let fs = dfs.clone();
             let tx = result_tx.clone();
-            runtime.spawn(async move {
-                let res = fs.read_file(id, opts).await;
-                tx.send(res.map(|data| (id, level, data))).await.unwrap();
-            });
+            if id != 0 {
+                let fs = dfs.clone();
+                runtime.spawn(async move {
+                    let res = fs.read_file(id, opts).await;
+                    tx.send(res.map(|data| (id, level, Some(data)))).await.unwrap();
+                });
+            } else {
+                tx.send(Ok((id, 0, None))).await.unwrap();
+            }
             msg_count += 1;
         }
         let mut errors = vec![];
         for _ in 0..msg_count {
             match result_rx.recv().await.unwrap() {
                 Ok((id, level, data)) => {
-                    let file = InMemFile::new(id, data);
-                    if is_blob_file(level) {
-                        let blob_table = BlobTable::new(Arc::new(file)).unwrap();
-                        cs.blob_tables.insert(id, blob_table);
-                    } else if level == 0 {
-                        let l0_table = L0Table::new(Arc::new(file), None, true).unwrap();
-                        cs.l0_tables.insert(id, l0_table);
+                    if id == 0 {
+                        assert_eq!(data, None);
                     } else {
-                        let ln_table = SsTable::new(Arc::new(file), None, level == 1).unwrap();
-                        cs.ln_tables.insert(id, ln_table);
+                        let file = InMemFile::new(id, data.unwrap());
+                        if is_blob_file(level) {
+                            let blob_table = BlobTable::new(Arc::new(file)).unwrap();
+                            cs.blob_tables.insert(id, blob_table);
+                        } else if level == 0 {
+                            let l0_table = L0Table::new(Arc::new(file), None, true).unwrap();
+                            cs.l0_tables.insert(id, l0_table);
+                        } else {
+                            let ln_table = SsTable::new(Arc::new(file), None, level == 1).unwrap();
+                            cs.ln_tables.insert(id, ln_table);
+                        }
                     }
                 }
                 Err(err) => {
@@ -850,3 +881,4 @@ impl Iterator {
         }
     }
 }
+

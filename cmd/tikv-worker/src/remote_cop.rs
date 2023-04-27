@@ -12,12 +12,10 @@ use futures::{FutureExt, TryFutureExt};
 use grpcio::{ChannelBuilder, EnvBuilder, Environment, RpcStatus, RpcStatusCode, ServerBuilder};
 use kvengine::dfs::Dfs;
 use kvproto::{
-    coprocessor::{DelegateRequest, DelegateResponse, Request, Response},
+    coprocessor::{DelegateRequest, Request, Response},
     tikvpb::{create_tikv, Tikv, TikvClient},
 };
 use pd_client::PdClient;
-use protobuf::Message;
-use rfstore::store::RegionSnapshot;
 use tikv::coprocessor::parse_request_and_handle_remote_cop;
 use tikv_util::{quota_limiter::QuotaLimiter, thd_name, warn};
 
@@ -114,12 +112,13 @@ impl Tikv for CopService {
         let peer = Some(ctx.peer());
         let dfs = self.dfs.clone();
         let future = async move {
-            let resp = client
+            let mut resp = client
                 .delegate_coprocessor_async(&delegate_req)
                 .unwrap()
                 .await
                 .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
-            let snapshot = construct_snapshot(dfs, resp).await;
+            let snap_access = kvengine::SnapAccess::construct_snapshot(dfs, &resp.take_mem_table_data(), &resp.take_snapshot()).await;
+            let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
             parse_request_and_handle_remote_cop(
                 req,
                 peer,
@@ -178,26 +177,3 @@ impl CopService {
     }
 }
 
-async fn construct_snapshot<'a>(dfs: Arc<dyn Dfs>, mut resp: DelegateResponse) -> RegionSnapshot {
-    // FIXME: Instead of crashing on unwrap(), perhaps we should fail the request, print an error
-    // to the log and get the client to try the server directly.
-    let rows: Vec<kvengine::table::Row> =
-        bincode::deserialize(resp.take_mem_table_data().as_slice()).unwrap();
-    let mut wb = kvengine::table::memtable::WriteBatch::new();
-    for row in rows {
-        wb.put(
-            &row.key,
-            0,
-            &row.user_meta.to_array(),
-            0,
-            &row.value
-        );
-    }
-    let mut change_set = kvenginepb::ChangeSet::default();
-    change_set
-        .merge_from_bytes(resp.take_snapshot().as_mut_slice())
-        .unwrap();
-    let snap_access =
-        kvengine::SnapAccess::from_change_set_and_memtable_data(dfs, change_set, &mut wb).await;
-    RegionSnapshot::from_snapshot(snap_access)
-}
