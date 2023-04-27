@@ -610,12 +610,19 @@ impl SnapAccessCore {
 
     pub fn has_data_in_prefix<'a>(&'a self, mut prefix: &'a [u8]) -> bool {
         let shard_prefix = self.data.prefix();
-        if !prefix.starts_with(shard_prefix) {
-            if !shard_prefix.starts_with(prefix) {
+
+        let min_off = std::cmp::min(prefix.len(), self.data.inner_key_off);
+        if min_off > 0 {
+            if prefix[0..min_off] != shard_prefix[0..min_off] {
                 return false;
             }
-            prefix = shard_prefix;
+            if prefix.len() < self.data.inner_key_off {
+                // If prefix is less than inner_key_off, the data in shard always have
+                // `shard_prefix`, just update prefix to shard_prefix.
+                prefix = shard_prefix;
+            }
         }
+
         let inner_prefix = &prefix[self.data.inner_key_off..];
         if self.data.del_prefixes.cover_prefix(inner_prefix) {
             return false;
