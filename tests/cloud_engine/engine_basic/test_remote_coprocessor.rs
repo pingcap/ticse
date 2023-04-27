@@ -142,10 +142,10 @@ fn create_ranges(start: usize, end: usize) -> coppb::KeyRange {
 }
 
 #[cfg(test)]
-fn print(row_data: &Vec<u8>, change_set_data: &Vec<u8>, ctx: &kvproto::kvrpcpb::Context) {
+fn print(row_data: &Vec<u8>, change_set_data: &[u8], ctx: &kvproto::kvrpcpb::Context) {
     let rows: Vec<Row> = bincode::deserialize(row_data.as_slice()).unwrap();
     let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(&change_set_data).unwrap();
+    change_set.merge_from_bytes(change_set_data).unwrap();
 
     info!("Number of rows: {}", rows.len());
     for row in rows {
@@ -363,7 +363,7 @@ fn test_build_cloud_store() {
 #[cfg(test)]
 fn print_simple_table_rows(
     row_data: &Vec<u8>,
-    change_set_data: &Vec<u8>,
+    change_set_data: &[u8],
     ctx: &kvproto::kvrpcpb::Context,
 ) {
     let rows: Vec<Row> = bincode::deserialize(row_data.as_slice()).unwrap();
@@ -392,7 +392,7 @@ impl<'a> Insert<'a> {
     pub fn new(client: &'a mut ClusterClient, table: &'a test_coprocessor::Table) -> Self {
         Self {
             client,
-            table: &table,
+            table,
             values: BTreeMap::new(),
         }
     }
@@ -604,11 +604,10 @@ fn test_select_scan() {
         let (tx, rx) = tokio::sync::oneshot::channel();
 
         let req = {
-            let dag = test_coprocessor::DagSelect::from(&tbl)
+            test_coprocessor::DagSelect::from(&tbl)
                 .group_by(&[&tbl["v"]])
                 .output_offsets(Some(vec![0]))
-                .build();
-            dag
+                .build()
         };
 
         std::thread::spawn(move || {
