@@ -1183,7 +1183,9 @@ impl DeletePrefixes {
     }
 
     pub fn merge(&self, prefix: &[u8], inner_key_off: usize) -> Self {
-        debug_assert_eq!(inner_key_off, self.inner_key_off);
+        if !self.is_empty() {
+            debug_assert_eq!(inner_key_off, self.inner_key_off);
+        }
 
         let mut new_prefixes = vec![];
         for old_prefix in &self.prefixes {
@@ -1382,110 +1384,133 @@ mod tests {
 
     #[test]
     fn test_delete_prefix() {
-        let assert_prefix_invariant = |del_prefix: &DeletePrefixes| {
-            assert_eq!(del_prefix.prefixes.len(), del_prefix.prefixes_nexts.len());
-            assert_eq!(
-                del_prefix.prefixes.len(),
-                del_prefix.inner_delete_ranges().count()
+        for inner_key_off in [0, 4] {
+            let assert_prefix_invariant = |del_prefix: &DeletePrefixes| {
+                assert_eq!(del_prefix.prefixes.len(), del_prefix.prefixes_nexts.len());
+                assert_eq!(
+                    del_prefix.prefixes.len(),
+                    del_prefix.inner_delete_ranges().count()
+                );
+                assert!(del_prefix.inner_delete_ranges().all(|(p, p_n)| {
+                    let mut p_c = p.to_vec();
+                    tidb_query_common::util::convert_to_prefix_next(&mut p_c);
+                    p_c == p_n
+                }));
+            };
+
+            let mut del_prefix = DeletePrefixes::default();
+            assert_prefix_invariant(&del_prefix);
+            assert!(del_prefix.is_empty());
+            del_prefix = del_prefix.merge("0000101".as_bytes(), inner_key_off);
+            assert!(!del_prefix.is_empty());
+            assert_eq!(del_prefix.prefixes.len(), 1);
+            assert_prefix_invariant(&del_prefix);
+            for prefix in ["00001010", "0000101"] {
+                let inner_prefix = &prefix.as_bytes()[inner_key_off..];
+                assert!(del_prefix.cover_prefix(inner_prefix));
+            }
+            for prefix in ["000010", "0000103"] {
+                let inner_prefix = &prefix.as_bytes()[inner_key_off..];
+                assert!(!del_prefix.cover_prefix(inner_prefix));
+            }
+
+            del_prefix = del_prefix.merge("0000105".as_bytes(), inner_key_off);
+            assert_prefix_invariant(&del_prefix);
+            let bin = del_prefix.marshal();
+            del_prefix = DeletePrefixes::unmarshal(&bin, inner_key_off);
+            assert_prefix_invariant(&del_prefix);
+            assert_eq!(del_prefix.prefixes.len(), 2);
+            for prefix in ["00001010", "0000101", "00001050", "0000105"] {
+                let inner_prefix = &prefix.as_bytes()[inner_key_off..];
+                assert!(del_prefix.cover_prefix(inner_prefix));
+            }
+            for prefix in ["000010", "0000103"] {
+                let inner_prefix = &prefix.as_bytes()[inner_key_off..];
+                assert!(!del_prefix.cover_prefix(inner_prefix));
+            }
+
+            del_prefix = del_prefix.merge("000010".as_bytes(), inner_key_off);
+            assert_prefix_invariant(&del_prefix);
+            assert_eq!(del_prefix.prefixes.len(), 1);
+            for prefix in ["000010", "0000101", "0000103", "0000104"] {
+                let inner_prefix = &prefix.as_bytes()[inner_key_off..];
+                assert!(del_prefix.cover_prefix(inner_prefix));
+            }
+            for prefix in ["00001", "000011"] {
+                let inner_prefix = &prefix.as_bytes()[inner_key_off..];
+                assert!(!del_prefix.cover_prefix(inner_prefix));
+            }
+
+            del_prefix = DeletePrefixes::default();
+            del_prefix = del_prefix.merge("0000101".as_bytes(), inner_key_off);
+            del_prefix = del_prefix.merge("0000102".as_bytes(), inner_key_off);
+            assert_prefix_invariant(&del_prefix);
+            for (start, end) in [("0000101", "00001011"), ("0000102", "00001022")] {
+                let inner_start = &start.as_bytes()[inner_key_off..];
+                let inner_end = &end.as_bytes()[inner_key_off..];
+                assert!(del_prefix.cover_range(inner_start, inner_end));
+            }
+            for (start, end) in [
+                ("000099", "0000100"),
+                ("0000101", "0000102"),
+                ("0000102", "0000103"),
+            ] {
+                let inner_start = &start.as_bytes()[inner_key_off..];
+                let inner_end = &end.as_bytes()[inner_key_off..];
+                assert!(!del_prefix.cover_range(inner_start, inner_end));
+            }
+
+            del_prefix = DeletePrefixes::default();
+            del_prefix = del_prefix.merge("0000101".as_bytes(), inner_key_off);
+            del_prefix = del_prefix.merge("00001033".as_bytes(), inner_key_off);
+            del_prefix = del_prefix.merge("00001055".as_bytes(), inner_key_off);
+            del_prefix = del_prefix.merge("0000107".as_bytes(), inner_key_off);
+            assert_prefix_invariant(&del_prefix);
+
+            let split_del_range =
+                del_prefix.build_split("00001033".as_bytes(), "00001055".as_bytes(), inner_key_off);
+            assert_prefix_invariant(&split_del_range);
+            assert_eq!(split_del_range.prefixes.len(), 1);
+            assert_eq!(&split_del_range.prefixes[0], "00001033".as_bytes());
+
+            let split_del_range =
+                del_prefix.build_split("00001034".as_bytes(), "00001055".as_bytes(), inner_key_off);
+            assert_prefix_invariant(&split_del_range);
+            assert_eq!(split_del_range.prefixes.len(), 0);
+
+            let split_del_range = del_prefix.build_split(
+                "000010334".as_bytes(),
+                "000010555".as_bytes(),
+                inner_key_off,
             );
-            assert!(del_prefix.inner_delete_ranges().all(|(p, p_n)| {
-                let mut p_c = p.to_vec();
-                tidb_query_common::util::convert_to_prefix_next(&mut p_c);
-                p_c == p_n
-            }));
-        };
+            assert_prefix_invariant(&split_del_range);
+            assert_eq!(split_del_range.prefixes.len(), 2);
+            assert_eq!(&split_del_range.prefixes[0], "00001033".as_bytes());
+            assert_eq!(&split_del_range.prefixes[1], "00001055".as_bytes());
 
-        let mut del_prefix = DeletePrefixes::default();
-        assert_prefix_invariant(&del_prefix);
-        assert!(del_prefix.is_empty());
-        del_prefix = del_prefix.merge("101".as_bytes(), 0);
-        assert!(!del_prefix.is_empty());
-        assert_eq!(del_prefix.prefixes.len(), 1);
-        assert_prefix_invariant(&del_prefix);
-        for prefix in ["1010", "101"] {
-            assert!(del_prefix.cover_prefix(prefix.as_bytes()));
+            del_prefix = DeletePrefixes::default()
+                .merge("0000100".as_bytes(), inner_key_off)
+                .merge("0000200".as_bytes(), inner_key_off)
+                .merge("0000300".as_bytes(), inner_key_off);
+            assert_prefix_invariant(&del_prefix);
+            del_prefix = del_prefix
+                .split(&DeletePrefixes::default().merge("0000100".as_bytes(), inner_key_off));
+            assert_prefix_invariant(&del_prefix);
+            assert_eq!(del_prefix.prefixes.len(), 2);
+            assert!(!del_prefix.cover_prefix(&"0000100".as_bytes()[inner_key_off..]));
+            assert!(del_prefix.cover_prefix(&"0000200".as_bytes()[inner_key_off..]));
+            assert!(del_prefix.cover_prefix(&"0000300".as_bytes()[inner_key_off..]));
+            del_prefix = del_prefix.split(
+                &DeletePrefixes::default()
+                    .merge("0000200".as_bytes(), inner_key_off)
+                    .merge("0000300".as_bytes(), inner_key_off),
+            );
+            assert_prefix_invariant(&del_prefix);
+            assert_eq!(del_prefix.prefixes.len(), 0);
+            assert!(!del_prefix.cover_prefix(&"0000100".as_bytes()[inner_key_off..]));
+            assert!(!del_prefix.cover_prefix(&"0000200".as_bytes()[inner_key_off..]));
+            assert!(!del_prefix.cover_prefix(&"0000300".as_bytes()[inner_key_off..]));
         }
-        for prefix in ["10", "103"] {
-            assert!(!del_prefix.cover_prefix(prefix.as_bytes()));
-        }
-
-        del_prefix = del_prefix.merge("105".as_bytes(), 0);
-        assert_prefix_invariant(&del_prefix);
-        let bin = del_prefix.marshal();
-        del_prefix = DeletePrefixes::unmarshal(&bin, 0);
-        assert_prefix_invariant(&del_prefix);
-        assert_eq!(del_prefix.prefixes.len(), 2);
-        for prefix in ["1010", "101", "1050", "105"] {
-            assert!(del_prefix.cover_prefix(prefix.as_bytes()));
-        }
-        for prefix in ["10", "103"] {
-            assert!(!del_prefix.cover_prefix(prefix.as_bytes()));
-        }
-
-        del_prefix = del_prefix.merge("10".as_bytes(), 0);
-        assert_prefix_invariant(&del_prefix);
-        assert_eq!(del_prefix.prefixes.len(), 1);
-        for prefix in ["10", "101", "103", "104"] {
-            assert!(del_prefix.cover_prefix(prefix.as_bytes()));
-        }
-        for prefix in ["1", "11"] {
-            assert!(!del_prefix.cover_prefix(prefix.as_bytes()));
-        }
-
-        del_prefix = DeletePrefixes::default();
-        del_prefix = del_prefix.merge("101".as_bytes(), 0);
-        del_prefix = del_prefix.merge("102".as_bytes(), 0);
-        assert_prefix_invariant(&del_prefix);
-        for (start, end) in [("101", "1011"), ("102", "1022")] {
-            assert!(del_prefix.cover_range(start.as_bytes(), end.as_bytes()));
-        }
-        for (start, end) in [("99", "100"), ("101", "102"), ("102", "103")] {
-            assert!(!del_prefix.cover_range(start.as_bytes(), end.as_bytes()));
-        }
-
-        del_prefix = DeletePrefixes::default();
-        del_prefix = del_prefix.merge("101".as_bytes(), 0);
-        del_prefix = del_prefix.merge("1033".as_bytes(), 0);
-        del_prefix = del_prefix.merge("1055".as_bytes(), 0);
-        del_prefix = del_prefix.merge("107".as_bytes(), 0);
-        assert_prefix_invariant(&del_prefix);
-
-        let split_del_range = del_prefix.build_split("1033".as_bytes(), "1055".as_bytes(), 0);
-        assert_prefix_invariant(&split_del_range);
-        assert_eq!(split_del_range.prefixes.len(), 1);
-        assert_eq!(&split_del_range.prefixes[0], "1033".as_bytes());
-
-        let split_del_range = del_prefix.build_split("1034".as_bytes(), "1055".as_bytes(), 0);
-        assert_prefix_invariant(&split_del_range);
-        assert_eq!(split_del_range.prefixes.len(), 0);
-
-        let split_del_range = del_prefix.build_split("10334".as_bytes(), "10555".as_bytes(), 0);
-        assert_prefix_invariant(&split_del_range);
-        assert_eq!(split_del_range.prefixes.len(), 2);
-        assert_eq!(&split_del_range.prefixes[0], "1033".as_bytes());
-        assert_eq!(&split_del_range.prefixes[1], "1055".as_bytes());
-
-        del_prefix = DeletePrefixes::default()
-            .merge("100".as_bytes(), 0)
-            .merge("200".as_bytes(), 0)
-            .merge("300".as_bytes(), 0);
-        assert_prefix_invariant(&del_prefix);
-        del_prefix = del_prefix.split(&DeletePrefixes::default().merge("100".as_bytes(), 0));
-        assert_prefix_invariant(&del_prefix);
-        assert_eq!(del_prefix.prefixes.len(), 2);
-        assert!(!del_prefix.cover_prefix("100".as_bytes()));
-        assert!(del_prefix.cover_prefix("200".as_bytes()));
-        assert!(del_prefix.cover_prefix("300".as_bytes()));
-        del_prefix = del_prefix.split(
-            &DeletePrefixes::default()
-                .merge("200".as_bytes(), 0)
-                .merge("300".as_bytes(), 0),
-        );
-        assert_prefix_invariant(&del_prefix);
-        assert_eq!(del_prefix.prefixes.len(), 0);
-        assert!(!del_prefix.cover_prefix("100".as_bytes()));
-        assert!(!del_prefix.cover_prefix("200".as_bytes()));
-        assert!(!del_prefix.cover_prefix("300".as_bytes()));
     }
 
     #[test]

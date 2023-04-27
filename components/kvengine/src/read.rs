@@ -616,15 +616,16 @@ impl SnapAccessCore {
             }
             prefix = shard_prefix;
         }
-        if self.data.del_prefixes.cover_prefix(prefix) {
+        let inner_prefix = &prefix[self.data.inner_key_off..];
+        if self.data.del_prefixes.cover_prefix(inner_prefix) {
             return false;
         }
         let mut it = self.new_iterator(0, false, false, Some(u64::MAX), true);
-        it.seek(prefix);
+        it.seek(inner_prefix);
         if !it.valid() {
             return false;
         }
-        it.key().starts_with(prefix)
+        it.key().starts_with(inner_prefix)
     }
 }
 
