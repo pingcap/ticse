@@ -8,6 +8,7 @@ edition = "2021"
 bytes = "1.0"
 chrono = "0.4"
 clap = { version = "3.2", features = ["derive"] }
+flate2 = { version = "1.0", default-features = false, features = ["zlib"] }
 hex = "0.4"
 http = "0.2.8"
 hyper = "0.14"
@@ -16,6 +17,7 @@ kvenginepb = { workspace = true }
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
 native_br = { workspace = true }
 pd_client = { workspace = true }
+prometheus = { version = "0.13", features = ["nightly"] }
 protobuf = "2.8"
 rfengine = { workspace = true }
 rfstore = { workspace = true }

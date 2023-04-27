@@ -6,6 +6,7 @@ extern crate serde_derive;
 pub mod backup;
 pub mod common;
 pub mod error;
+mod metrics;
 pub mod pd_control;
 pub mod restore;
 pub mod restore_keyspace;

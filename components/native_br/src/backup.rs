@@ -15,6 +15,7 @@ use regex::Regex;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use security::SecurityConfig;
 use slog_global::{error, info, warn};
+use tikv_util::time::Instant;
 
 use crate::{
     common::{
@@ -22,6 +23,7 @@ use crate::{
         send_request_to_store,
     },
     error::Error,
+    metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
 };
 
 const MAX_BATCH_GET_CNT: i64 = 1024;
@@ -62,9 +64,15 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
             cluster_backup_meta.clone(),
         ) {
             Ok(meta) => {
+                NATIVE_BR_COUNTER_VEC
+                    .with_label_values(&["native_backup_succeed"])
+                    .inc();
                 cluster_backup_meta = Some(meta);
             }
             Err(e) => {
+                NATIVE_BR_COUNTER_VEC
+                    .with_label_values(&["native_backup_fail"])
+                    .inc();
                 // For other errors, retry incremental backup later.
                 if need_full_backup(&e) {
                     warn!("Incremental backup fails {:?}, fallback to full backup", e);
@@ -118,6 +126,7 @@ pub fn backup_cluster_with_ts(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<ClusterBackupMeta> {
+    let ob_start_time = Instant::now();
     let stores = get_all_stores_except_tiflash(pd_client)?;
     let cluster_id = pd_client.get_cluster_id()?;
 
@@ -202,6 +211,9 @@ pub fn backup_cluster_with_ts(
         .block_on(s3fs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
         .unwrap();
     info!("finished build backup file {}", backup_key);
+    NATIVE_BR_HISTOGRAM_VEC
+        .with_label_values(&["native_backup"])
+        .observe(ob_start_time.saturating_elapsed_secs());
     Ok(cluster_backup_meta)
 }
 

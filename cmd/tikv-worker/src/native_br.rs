@@ -17,12 +17,13 @@ use native_br::{
 use pd_client::PdClient;
 use security::SecurityConfig;
 use serde::Deserialize;
-use tikv_util::{debug, error, info, HandyRwLock};
+use tikv_util::{debug, error, info, time::Instant, HandyRwLock};
 use tokio::runtime::Runtime;
 
 use crate::{
     common::{get_u64_param, make_json_response, make_response},
     error::Error,
+    metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -68,6 +69,7 @@ pub(crate) async fn handle_backup(
     }
     match *req.method() {
         Method::GET => {
+            let ob_start_time = Instant::now();
             let last_backup_time = query_pairs.get("last_backup_time").and_then(|s| {
                 NaiveDateTime::parse_from_str(s, JSON_TIME_FORMAT)
                     .ok()
@@ -103,12 +105,20 @@ pub(crate) async fn handle_backup(
                         items: backups.into_iter().map(Into::into).collect(),
                         has_more,
                     };
+                    NATIVE_BR_HISTOGRAM_VEC
+                        .with_label_values(&["list_backup"])
+                        .observe(ob_start_time.saturating_elapsed_secs());
                     Ok(make_json_response(StatusCode::OK, &resp))
                 }
-                Err(e) => Ok(make_response(
-                    StatusCode::NOT_FOUND,
-                    format!("Backups not found: {:?}", e),
-                )),
+                Err(e) => {
+                    NATIVE_BR_COUNTER_VEC
+                        .with_label_values(&["list_backup_fail"])
+                        .inc();
+                    Ok(make_response(
+                        StatusCode::NOT_FOUND,
+                        format!("Backups not found: {:?}", e),
+                    ))
+                }
             }
         }
         _ => Ok(make_response(StatusCode::BAD_REQUEST, "Invalid method")),
@@ -125,6 +135,9 @@ pub(crate) async fn handle_restore_keyspace(
     match get_u64_param(&query_pairs, "cluster_id") {
         Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
         _ => {
+            NATIVE_BR_COUNTER_VEC
+                .with_label_values(&["restore_bad_request"])
+                .inc();
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
                 "Cluster ID mismatch",
@@ -144,12 +157,18 @@ pub(crate) async fn handle_restore_keyspace(
     let restore_id = match sub_path.parse::<u64>() {
         Ok(id) => id,
         Err(_) => {
+            NATIVE_BR_COUNTER_VEC
+                .with_label_values(&["restore_bad_request"])
+                .inc();
             return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid restore id"));
         }
     };
 
     let keyspace = query_pairs.get("keyspace");
     if keyspace.is_none() {
+        NATIVE_BR_COUNTER_VEC
+            .with_label_values(&["restore_bad_request"])
+            .inc();
         return Ok(make_response(
             StatusCode::BAD_REQUEST,
             "Keyspace name is none",
@@ -169,9 +188,13 @@ pub(crate) async fn handle_restore_keyspace(
                 "{} request to GET restore_keyspace, restore_id {}",
                 keyspace, restore_id
             );
+            NATIVE_BR_COUNTER_VEC
+                .with_label_values(&["get_restore"])
+                .inc();
             handle_restore_status(&manager, restore_id, &keyspace)
         }
         Method::PUT => {
+            let ob_start_time = Instant::now();
             let backup_id = match get_u64_param(&query_pairs, "backup_id") {
                 Some(id) => id,
                 None => {
@@ -187,6 +210,9 @@ pub(crate) async fn handle_restore_keyspace(
                 .unwrap_or_default();
             let backup = IncrementalBackupFile::from_id(backup_id);
             if backup_name != backup.created_at().format(BACKUP_NAME_FORMAT).to_string() {
+                NATIVE_BR_COUNTER_VEC
+                    .with_label_values(&["restore_bad_request"])
+                    .inc();
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
                     "Backup ID & name mismatch",
@@ -197,6 +223,9 @@ pub(crate) async fn handle_restore_keyspace(
                 "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace, restore_id, backup
             );
+            NATIVE_BR_COUNTER_VEC
+                .with_label_values(&["trigger_restore"])
+                .inc();
             match manager.restore_keyspace(restore_id, keyspace.clone(), backup.name().to_string())
             {
                 Ok(true) => {
@@ -211,6 +240,9 @@ pub(crate) async fn handle_restore_keyspace(
                         id: restore_id,
                         keyspace,
                     };
+                    NATIVE_BR_HISTOGRAM_VEC
+                        .with_label_values(&["trigger_restore"])
+                        .observe(ob_start_time.saturating_elapsed_secs());
                     Ok(make_json_response(StatusCode::CREATED, &resp))
                 }
                 Ok(false) => {
@@ -218,6 +250,9 @@ pub(crate) async fn handle_restore_keyspace(
                         "{} restore keyspace ignored, restore_id {}, backup {:?}",
                         keyspace, restore_id, backup
                     );
+                    NATIVE_BR_COUNTER_VEC
+                        .with_label_values(&["restore_ignore"])
+                        .inc();
                     // Return current status when `restore_keyspace` request is ignored.
                     handle_restore_status(&manager, restore_id, &keyspace)
                 }
@@ -226,6 +261,9 @@ pub(crate) async fn handle_restore_keyspace(
                         "{} restore keyspace conflict, restore_id {}, backup {:?}, conflict restore_id {}",
                         keyspace, restore_id, backup, conflict_restore_id,
                     );
+                    NATIVE_BR_COUNTER_VEC
+                        .with_label_values(&["restore_conflict"])
+                        .inc();
                     let resp = RestoreConflictResponse {
                         keyspace,
                         id: restore_id,
@@ -238,6 +276,9 @@ pub(crate) async fn handle_restore_keyspace(
                         "{} restore keyspace error, restore_id {}, backup {:?}, error {:?}",
                         keyspace, restore_id, backup, e
                     );
+                    NATIVE_BR_COUNTER_VEC
+                        .with_label_values(&["restore_err"])
+                        .inc();
                     handle_error(e)
                 }
             }
@@ -247,6 +288,9 @@ pub(crate) async fn handle_restore_keyspace(
                 "{} request to DELETE restore_keyspace, restore_id {}",
                 keyspace, restore_id
             );
+            NATIVE_BR_COUNTER_VEC
+                .with_label_values(&["delete_restore"])
+                .inc();
             match manager.delete_restore(restore_id, &keyspace) {
                 Ok(Some(true)) => {
                     info!(
@@ -260,6 +304,9 @@ pub(crate) async fn handle_restore_keyspace(
                         "{} delete restore keyspace task ignored, restore_id {}",
                         keyspace, restore_id
                     );
+                    NATIVE_BR_COUNTER_VEC
+                        .with_label_values(&["restore_delete_conflict"])
+                        .inc();
                     Ok(make_response(
                         StatusCode::CONFLICT,
                         "Restore task is not in final state",
@@ -270,6 +317,9 @@ pub(crate) async fn handle_restore_keyspace(
                         "{} delete restore keyspace task not found, restore_id {}",
                         keyspace, restore_id
                     );
+                    NATIVE_BR_COUNTER_VEC
+                        .with_label_values(&["restore_delete_not_found"])
+                        .inc();
                     Ok(make_response(
                         StatusCode::NOT_FOUND,
                         format!("Restore task not found: {}", restore_id),
@@ -280,6 +330,9 @@ pub(crate) async fn handle_restore_keyspace(
                         "{} delete restore keyspace task error, restore_id {}, error {:?}",
                         keyspace, restore_id, err
                     );
+                    NATIVE_BR_COUNTER_VEC
+                        .with_label_values(&["restore_delete_error"])
+                        .inc();
                     handle_error(err)
                 }
             }

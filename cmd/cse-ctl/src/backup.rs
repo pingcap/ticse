@@ -3,7 +3,21 @@
 use std::{path::PathBuf, time::Duration};
 
 use clap::Args;
+use flate2::{write::GzEncoder, Compression};
+use http::{
+    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
+    HeaderValue, Request, Response,
+};
+use hyper::{
+    service::{make_service_fn, service_fn},
+    Body,
+};
 use native_br::backup::{execute_full_backup, execute_incremental_backup, BackupConfig};
+use prometheus::TEXT_FORMAT;
+use tikv_util::{
+    error,
+    metrics::{dump, dump_to},
+};
 
 const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
 
@@ -12,6 +26,9 @@ pub struct BackupArgs {
     /// The path of the config file.
     #[clap(long, default_value = "")]
     pub config: PathBuf,
+    /// Address for http server.
+    #[clap(long)]
+    pub addr: String,
     /// The name of the backup file, if empty, a system generated name will be
     /// used.
     #[clap(long, default_value_t = String::new())]
@@ -42,12 +59,90 @@ pub struct BackupArgs {
 }
 
 pub fn execute_backup(args: BackupArgs) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    start_http_server(&args.addr, &runtime);
     let config: BackupConfig = get_backup_config_from_args(&args);
     if args.incremental {
         execute_incremental_backup(config, args.name, Duration::from_secs(args.interval))
     } else {
         execute_full_backup(config, args.name)
     }
+}
+
+fn start_http_server(addr: &str, runtime: &tokio::runtime::Runtime) {
+    let addr = addr.parse().expect("Unable to parse socket address");
+    let incoming = {
+        let _enter = runtime.enter();
+        hyper::server::conn::AddrIncoming::bind(&addr)
+    }
+    .unwrap();
+    let server_builder = hyper::Server::builder(incoming);
+    let server = server_builder.serve(make_service_fn(move |_| {
+        async move {
+            // Create a status service.
+            Ok::<_, hyper::Error>(service_fn(
+                move |req: hyper::Request<hyper::Body>| async move {
+                    let path = req.uri().path().to_owned();
+                    match path.as_ref() {
+                        "/healthz" => Ok(hyper::Response::builder()
+                            .status(200)
+                            .body(hyper::Body::from("ok"))
+                            .unwrap()),
+                        "/metrics" => handle_get_metrics(req).await,
+                        _ => Ok(hyper::Response::builder()
+                            .status(404)
+                            .body(hyper::Body::from("Path Not Found"))
+                            .unwrap()),
+                    }
+                },
+            ))
+        }
+    }));
+
+    runtime.spawn(async move {
+        if let Err(e) = server.await {
+            error!("fail to start http server {:?}", e);
+        }
+    });
+}
+
+async fn handle_get_metrics(req: Request<Body>) -> hyper::Result<Response<Body>> {
+    let gz_encoding = client_accept_gzip(&req);
+    let metrics = if gz_encoding {
+        // gzip can reduce the body size to less than 1/10.
+        let mut encoder = GzEncoder::new(vec![], Compression::default());
+        dump_to(&mut encoder, true);
+        encoder.finish().unwrap()
+    } else {
+        dump(true).into_bytes()
+    };
+    let mut resp = Response::new(metrics.into());
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_FORMAT));
+    if gz_encoding {
+        resp.headers_mut()
+            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    Ok(resp)
+}
+
+// check if the client allow return response with gzip compression
+// the following logic is port from prometheus's golang:
+// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L155-L176
+fn client_accept_gzip(req: &Request<Body>) -> bool {
+    let encoding = req
+        .headers()
+        .get(ACCEPT_ENCODING)
+        .map(|enc| enc.to_str().unwrap_or_default())
+        .unwrap_or_default();
+    encoding
+        .split(',')
+        .map(|s| s.trim())
+        .any(|s| s == "gzip" || s.starts_with("gzip;"))
 }
 
 fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
