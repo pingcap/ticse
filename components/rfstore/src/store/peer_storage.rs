@@ -433,7 +433,6 @@ impl PeerStorage {
         // and has not applied snapshot yet, so skip persistent hard state.
         if self.is_initialized() {
             if let Some(hs) = ready.hs() {
-                info!("{} set hardstate {:?}", self.tag(), hs);
                 self.raft_state.set_hard_state(hs);
             }
             self.raft_state.last_preprocessed_index = last_preprocessed_index;

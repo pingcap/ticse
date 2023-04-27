@@ -111,8 +111,8 @@ pub fn restore_keyspace(
         keyspace_end
     );
     let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
-    info!(
-        "Keyspace {} cluster backup meta: {:?}",
+    debug!(
+        "Keyspace {} get cluster backup meta: {:?}",
         keyspace_id, cluster_backup
     );
     let mut cluster = BackupCluster::new(
@@ -132,7 +132,6 @@ pub fn restore_keyspace(
     // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
     let flush_cnt = cluster.flush_shards()?;
     step!("Keyspace {keyspace_id} flush {flush_cnt} shards");
-    cluster.verify_shards()?;
 
     let truncate_ts_cnt = cluster.truncate_backup_ts()?;
     step!(
@@ -487,6 +486,7 @@ impl BackupCluster {
             drop(rf);
         }
         if let Some(kv_engine) = self.kv_engine.take() {
+            // `self.kv_engine` will be None when `BackupCluster` fail to initialize.
             kv_engine.close();
             drop(kv_engine);
         }
@@ -553,7 +553,7 @@ impl BackupCluster {
                     raw_meta: Some(meta),
                     raft_progress,
                 };
-                info!("collect_prefix_shard: {:?}", shard);
+                debug!("collect_prefix_shard: {:?}", shard);
                 prefix_shards.push(shard);
             }
         }
@@ -609,13 +609,7 @@ impl BackupCluster {
                 .insert(store_id, shards_need_truncate);
         }
 
-        if let Err(err) = self.verify_shards() {
-            warn!(
-                "Keyspace {} BackupCluster.verify_shards failed: {:?}. Check again after flush",
-                self.keyspace_id, err
-            );
-        }
-        Ok(())
+        self.verify_shards()
     }
 
     // Should be called after load_shard.
@@ -707,7 +701,7 @@ impl BackupCluster {
         Ok((leader_shards, sorted_shards))
     }
 
-    pub fn verify_shards(&self) -> Result<()> {
+    fn verify_shards(&self) -> Result<()> {
         let (start, end) = ApiV2::get_txn_keyspace_range(self.keyspace_id);
         if self.sorted_shards.is_empty() {
             return Err(box_err!("no shard"));
@@ -1238,9 +1232,9 @@ fn restore_snapshots(
         handles.push((runtime.spawn(task), start, end));
     }
 
-    let is_error_retryable = |e: &Error| {
+    let is_error_retryable = |err: &Error| {
         matches!(
-            e,
+            err,
             Error::RegionVerNotMatch { .. } | Error::RegionNotFoundOrNoLeader(_)
         )
     };

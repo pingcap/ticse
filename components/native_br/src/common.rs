@@ -67,7 +67,10 @@ pub async fn send_request_to_store(req: Request<Body>, store: &Store) -> Result<
     let client = hyper::Client::new();
     let resp = client.request(req).await;
     if let Err(err) = resp {
-        error!("send request to store failed {:?} {:?}", store, err);
+        error!(
+            "send request to store failed, store {:?}, err {:?}",
+            store, err
+        );
         return Err(err.into());
     }
     let resp = resp.unwrap();

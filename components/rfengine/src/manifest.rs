@@ -123,7 +123,6 @@ impl Manifest {
             self.offset += length as u64 + 8;
             let mut change_set = rfenginepb::ChangeSet::new();
             change_set.merge_from_bytes(change_set_data).unwrap();
-            info!("rfengine.manifest.init {:?}", change_set);
             self.apply_change_set(&change_set)?;
             file_data = &file_data[length..];
         }

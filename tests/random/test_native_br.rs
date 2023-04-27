@@ -101,7 +101,7 @@ fn test_random_br() {
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TIMEOUT {
         // TODO: restart node in another thread.
-        // TODO: backup & restore during node restart.
+        // TODO: backup & restore when node is down.
         if rng.gen_ratio(1, 5) {
             let node_id = *nodes.choose(&mut rng).unwrap();
             info!(
@@ -129,7 +129,7 @@ fn test_random_br() {
             );
             NODE_RESTART_COUNTER.fetch_add(1, Ordering::SeqCst);
 
-            // Wait for leader election.
+            // TODO: Wait for leader election before another restart
             // let ok = try_wait(||
             // cluster.get_data_stats().check_leader().is_ok(), 20);
             // if !ok {

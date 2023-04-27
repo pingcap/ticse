@@ -621,7 +621,6 @@ pub fn restore(
         .iter()
         .find(|x| x.store_id == store_id)
         .expect("store not found");
-    info!("rfengine.restore, store_meta {:?}", store_meta);
     maybe_create_wal_files(dir).unwrap();
     let wal_chunks = store_meta.get_wal_chunks();
     if !wal_chunks.is_empty() {
@@ -773,7 +772,6 @@ impl PeerData {
             self.truncated_idx = truncated_index;
         }
         for (key, val) in &batch.states {
-            info!("{} apply wal, key {:?}, val {:?}", self.peer_id, key, val);
             if val.is_empty() {
                 self.states.remove(key.chunk());
             } else {
