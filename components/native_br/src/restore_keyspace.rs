@@ -37,16 +37,18 @@ use crate::{
         load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files, send_request_to_store,
         RawRegion,
     },
-    error::{Error, Result},
+    error::{Error, Error::RetryLimitExceeded, Result},
     pd_control::PdControl,
     restore::{get_cluster_backup_meta, RestoreConfig},
     step,
+    tiflash::remove_tiflash_replia_of_keyspace,
 };
 
 const WORKING_PATH_PREFIX: &str = "keyspace-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
 
 const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 10;
+const RESTORE_KEYSPACE_MAX_RETRY: usize = 20;
 
 pub fn restore_keyspace_with_cfg(
     config: RestoreConfig,
@@ -64,6 +66,16 @@ pub fn restore_keyspace_with_cfg(
         keyspace.id
     };
     step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
+
+    if let Err(e) = runtime.block_on(remove_tiflash_replia_of_keyspace(
+        keyspace_id,
+        &pd_control,
+        &pd_client,
+    )) {
+        error!("Keyspace {keyspace_id} remove tiflash replica err {:?}", e);
+        return Err(e);
+    }
+    step!("Removed keyspace {keyspace_name} tiflash replica");
 
     restore_keyspace(
         keyspace_id,
@@ -99,6 +111,10 @@ pub fn restore_keyspace(
         keyspace_end
     );
     let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
+    debug!(
+        "Keyspace {} get cluster backup meta: {:?}",
+        keyspace_id, cluster_backup
+    );
     let mut cluster = BackupCluster::new(
         &cluster_backup,
         working_path,
@@ -127,13 +143,27 @@ pub fn restore_keyspace(
 
     let mut success_ranges = MergeRanges::default();
     let mut retry = 0;
+    let mut last_error = None;
     loop {
-        // align target regions
-        let mut target_regions = runtime.block_on(get_target_regions(
+        if retry > RESTORE_KEYSPACE_MAX_RETRY {
+            return Err(RetryLimitExceeded(Box::new(last_error.unwrap())));
+        }
+        retry += 1;
+
+        // get target regions
+        let mut target_regions = match runtime.block_on(get_target_regions(
             &pd_client,
             &keyspace_start,
             &keyspace_end,
-        ))?;
+        )) {
+            Ok(regions) => regions,
+            Err(err) => {
+                warn!("get target regions failed: {:?}, retry again", err);
+                last_error = Some(err);
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
         let target_regions_total_cnt = target_regions.len();
         if !success_ranges.is_empty() {
             target_regions.retain(|r| !success_ranges.covered(&r.raw_start, &r.raw_end));
@@ -145,6 +175,7 @@ pub fn restore_keyspace(
             target_regions_total_cnt
         );
 
+        // align target regions
         let (aligned_regions, trimmed_shards_cnt) = cluster.align_target_regions(target_regions)?;
         step!(
             "Keyspace {} align {} backup shards to {} target regions and trim {} over bound shards",
@@ -207,7 +238,7 @@ struct BackupShard {
     pub need_flush: bool,
     pub meta: ShardMeta,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
-    raft_commit_index: u64,
+    raft_progress: (u64 /* commit_index */, u64 /* preprocess_index */),
 }
 
 impl fmt::Debug for BackupShard {
@@ -220,7 +251,7 @@ impl fmt::Debug for BackupShard {
             .field("need_flush", &self.need_flush)
             .field("meta", &self.meta.to_change_set())
             .field("raw_meta", &self.raw_meta)
-            .field("raft_commit_index", &self.raft_commit_index)
+            .field("raft_progress", &self.raft_progress)
             .finish()
     }
 }
@@ -234,7 +265,7 @@ impl PartialEq for BackupShard {
             && self.need_flush == other.need_flush
             && self.meta.to_change_set() == other.meta.to_change_set()
             && self.raw_meta == other.raw_meta
-            && self.raft_commit_index == other.raft_commit_index
+            && self.raft_progress == other.raft_progress
     }
 }
 
@@ -454,9 +485,11 @@ impl BackupCluster {
             rf.stop_worker();
             drop(rf);
         }
-        let kv_engine = self.kv_engine.take().unwrap();
-        kv_engine.close();
-        drop(kv_engine);
+        if let Some(kv_engine) = self.kv_engine.take() {
+            // `self.kv_engine` will be None when `BackupCluster` fail to initialize.
+            kv_engine.close();
+            drop(kv_engine);
+        }
         // Receiver cannot get err msg even close_sender, send Stop msg instead.
         if let Some(sender) = &self.meta_sender {
             sender.send(StoreMsg::Stop).unwrap();
@@ -506,7 +539,10 @@ impl BackupCluster {
                 let need_initial_flush = meta.has_parent();
 
                 let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
-                let raft_commit_index = raft_state.get_hard_state().commit;
+                let raft_progress = (
+                    raft_state.get_hard_state().commit,
+                    raft_state.get_last_preprocessed_index(),
+                );
 
                 let shard = BackupShard {
                     region_id,
@@ -515,7 +551,7 @@ impl BackupCluster {
                     need_flush: need_flush_mem_table || need_initial_flush,
                     meta: ShardMeta::new(rf.get_engine_id(), &meta),
                     raw_meta: Some(meta),
-                    raft_commit_index,
+                    raft_progress,
                 };
                 debug!("collect_prefix_shard: {:?}", shard);
                 prefix_shards.push(shard);
@@ -600,7 +636,7 @@ impl BackupCluster {
             leader_shards
                 .entry(shard.region_id)
                 .and_modify(|old: &mut BackupShard| {
-                    if shard.raft_commit_index > old.raft_commit_index {
+                    if shard.raft_progress > old.raft_progress {
                         std::mem::swap(old, &mut shard);
                     }
                 })
@@ -1196,10 +1232,17 @@ fn restore_snapshots(
         handles.push((runtime.spawn(task), start, end));
     }
 
+    let is_error_retryable = |err: &Error| {
+        matches!(
+            err,
+            Error::RegionVerNotMatch { .. } | Error::RegionNotFoundOrNoLeader(_)
+        )
+    };
+
     for (h, start, end) in handles {
         match runtime.block_on(h).unwrap() {
             Ok(()) => success_ranges.insert(start, end),
-            Err(e @ Error::RegionVerNotMatch { .. }) => {
+            Err(e) if is_error_retryable(&e) => {
                 info!(
                     "Keyspace {} request_restore_snapshot error: {:?}, retry in next loop",
                     keyspace_id, e
@@ -1219,15 +1262,15 @@ fn restore_snapshots(
 
 async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeSet) -> Result<()> {
     let post_data = Cow::from(cs.write_to_bytes().unwrap());
-    let mut err = None;
+    let mut last_err = None;
     'retry: for i in 0..REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT {
         let (region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
             Some((region, leader)) => (region, leader),
             None => {
-                let err_msg = format!("no leader of region {}", cs.shard_id);
-                warn!("{}", err_msg);
-                err = box_err!(err_msg);
-                tokio::time::sleep(Duration::from_millis(1000)).await;
+                let e = Err(Error::RegionNotFoundOrNoLeader(cs.shard_id));
+                warn!("{}:{}: {:?}", cs.shard_id, cs.shard_ver, e);
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(200)).await;
                 continue 'retry;
             }
         };
@@ -1255,15 +1298,18 @@ async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeS
                 return Ok(());
             }
             Err(e) => {
-                let err_msg = format!("{} request_restore_snapshot #{i} error: {:?}", tag, e);
+                let err_msg = format!(
+                    "{} request_restore_snapshot #{i} error: {:?}, region: {:?}, leader: {:?}",
+                    tag, e, region, leader
+                );
                 warn!("{}", err_msg);
-                err = box_err!(err_msg);
-                tokio::time::sleep(Duration::from_millis(1000)).await;
+                last_err = Some(Err(box_err!(err_msg)));
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'retry;
             }
         }
     }
-    Err(Error::Other(err.expect("there must be error")))
+    last_err.expect("there must be error")
 }
 
 /// MergeRanges is used to record the successful ranges to reduce unnecessary
@@ -1378,7 +1424,7 @@ mod tests {
             shard.meta.end = tuple.3.as_bytes().to_vec();
             // Use `ver` as raft log index, assume that the newer ver, the faster raft
             // progress.
-            shard.raft_commit_index = shard.ver();
+            shard.raft_progress = (shard.ver(), shard.ver());
             shard
         };
 

@@ -40,7 +40,7 @@ use raftstore::store::{
 use tikv_util::{
     box_err, debug, error, info,
     store::{find_peer, find_peer_mut, remove_peer},
-    time::Instant,
+    time::{duration_to_sec, Instant},
     warn,
 };
 use time::Timespec;
@@ -158,6 +158,7 @@ pub enum ExecResult {
     PrepareMerge { region: Region },
     CommitMerge { region: Region, source: Region },
     RollbackMerge { region: Region, commit: u64 },
+    RestoreShard { cs: kvenginepb::ChangeSet },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -632,6 +633,7 @@ impl Applier {
                 ExecResult::RollbackMerge { region, .. } => {
                     self.region = region.clone();
                 }
+                ExecResult::RestoreShard { .. } => unreachable!(),
             }
         }
         // TODO: if we have exec_result, maybe we should return this callback too. Outer
@@ -717,6 +719,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         request: &AdminRequest,
     ) -> Result<(AdminResponse, ApplyResult)> {
+        let star_time = Instant::now();
         assert!(request.has_change_peer());
         let request = request.get_change_peer();
         let change_type = request.get_change_type();
@@ -750,6 +753,9 @@ impl Applier {
         let mut resp = AdminResponse::default();
         resp.mut_change_peer().set_region(region.clone());
 
+        RF_PEER_ADMIN_CMD_HISTOGRAM
+            .change_peer
+            .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             resp,
             ApplyResult::Res(ExecResult::ChangePeer(ChangePeer {
@@ -767,6 +773,7 @@ impl Applier {
         request: &AdminRequest,
     ) -> Result<(AdminResponse, ApplyResult)> {
         assert!(request.has_change_peer_v2());
+        let star_time = Instant::now();
         let changes = request.get_change_peer_v2().get_change_peers().to_vec();
 
         info!(
@@ -782,6 +789,9 @@ impl Applier {
 
         let mut resp = AdminResponse::default();
         resp.mut_change_peer().set_region(region.clone());
+        RF_PEER_ADMIN_CMD_HISTOGRAM
+            .change_peer_v2
+            .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             resp,
             ApplyResult::Res(ExecResult::ChangePeer(ChangePeer {
@@ -834,6 +844,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         request: &AdminRequest,
     ) -> Result<(AdminResponse, ApplyResult)> {
+        let star_time = Instant::now();
         // Write the engine before run finish split, or we will get shard not match
         // error.
         let cs = self.pending_split.remove(&ctx.exec_log_index);
@@ -862,6 +873,9 @@ impl Applier {
         splits.set_regions(RepeatedField::from(regions.clone()));
         resp.set_splits(splits);
         let result = ApplyResult::Res(ExecResult::SplitRegion { regions });
+        RF_PEER_ADMIN_CMD_HISTOGRAM
+            .batch_split
+            .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((resp, result))
     }
 
@@ -875,7 +889,7 @@ impl Applier {
             self.tag(),
             ctx.exec_log_index,
         );
-
+        let star_time = Instant::now();
         let (parent_snap, commit_index) = self.prepare_merge_parent_snap.pop_front().unwrap();
         debug_assert_eq!(
             commit_index,
@@ -894,6 +908,9 @@ impl Applier {
         let epoch = region.mut_region_epoch();
         epoch.version += 1;
         epoch.conf_ver += 1;
+        RF_PEER_ADMIN_CMD_HISTOGRAM
+            .prepare_merge
+            .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             AdminResponse::default(),
             ApplyResult::Res(ExecResult::PrepareMerge { region }),
@@ -908,6 +925,7 @@ impl Applier {
         fail_point!("on_follower_exec_rollback_merge", !self.is_leader(), |_| {
             unimplemented!()
         });
+        let star_time = Instant::now();
         ctx.engine.rollback_merge(
             self.region_id(),
             self.region.get_region_epoch().version,
@@ -917,6 +935,9 @@ impl Applier {
         let epoch = region.mut_region_epoch();
         epoch.version += 1;
         let commit = request.get_rollback_merge().commit;
+        RF_PEER_ADMIN_CMD_HISTOGRAM
+            .rollback_merge
+            .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             AdminResponse::default(),
             ApplyResult::Res(ExecResult::RollbackMerge { region, commit }),
@@ -928,6 +949,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         request: &AdminRequest,
     ) -> Result<(AdminResponse, ApplyResult)> {
+        let star_time = Instant::now();
         let parent_snap = self.commit_merge_parent_snaps.pop_front().unwrap();
         let source_id = request.get_commit_merge().get_source().get_id();
         let source_tables = self
@@ -944,6 +966,9 @@ impl Applier {
         )?;
         let source = request.get_commit_merge().get_source().clone();
         let region = new_merged_region(&source, &self.region);
+        RF_PEER_ADMIN_CMD_HISTOGRAM
+            .commit_merge
+            .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             AdminResponse::default(),
             ApplyResult::Res(ExecResult::CommitMerge { region, source }),
@@ -1092,6 +1117,7 @@ impl Applier {
     }
 
     fn apply_prepared_change_set(&mut self, ctx: &mut ApplyContext) {
+        let mut exec_results = VecDeque::<ExecResult>::new();
         while let Some(cs) = self.take_prepared_change_set() {
             let seq = cs.sequence;
             let label = change_set_label(&cs.change_set);
@@ -1102,24 +1128,16 @@ impl Applier {
             } else {
                 ctx.engine.apply_change_set(cs)
             };
-            let router = ctx.router.as_ref().unwrap();
-            if result.is_ok() && cs_pb.has_restore_shard() {
-                debug_assert_eq!(
-                    self.region.get_region_epoch().get_version(),
-                    cs_pb.shard_ver
-                );
-                self.region
-                    .mut_region_epoch()
-                    .set_version(cs_pb.shard_ver + 1);
-                router.send_store(StoreMsg::ApplyRestoreResult {
-                    region_id: self.region_id(),
-                    ver: cs_pb.shard_ver,
-                });
+
+            match result {
+                Ok(()) => self.handle_apply_change_set_result(ctx, cs_pb, &mut exec_results),
+                Err(err) => warn!(
+                    "{} failed to apply change set to kvengine, err {:?}, change set {:?}",
+                    self.tag(),
+                    err,
+                    cs_pb
+                ),
             }
-            router.send(
-                self.region_id(),
-                PeerMsg::ApplyChangeSetResult(result.map(|()| cs_pb)),
-            );
 
             if self
                 .paused_apply_queue
@@ -1127,6 +1145,29 @@ impl Applier {
             {
                 self.resume_handle_apply(ctx);
             }
+        }
+        if !exec_results.is_empty() {
+            ctx.finish_for(self, exec_results);
+        }
+    }
+
+    fn handle_apply_change_set_result(
+        &mut self,
+        ctx: &mut ApplyContext,
+        cs: kvenginepb::ChangeSet,
+        exec_results: &mut VecDeque<ExecResult>,
+    ) {
+        if cs.has_snapshot() {
+            if !exec_results.is_empty() {
+                ctx.finish_for(self, std::mem::take(exec_results));
+            }
+
+            let router = ctx.router.as_ref().unwrap();
+            router.send(self.region_id(), PeerMsg::ApplySnapshotResult(cs));
+        } else if cs.has_restore_shard() {
+            debug_assert_eq!(self.region.get_region_epoch().get_version(), cs.shard_ver);
+            self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
+            exec_results.push_back(ExecResult::RestoreShard { cs });
         }
     }
 
@@ -1325,6 +1366,17 @@ impl Applier {
         source: ChangeSet,
         commit_index: u64,
     ) {
+        // Resume commit merge would be stale after restore snapshot.
+        if self.apply_state.applied_index >= commit_index {
+            info!(
+                "{} ignore stale resume commit merge, applied_index {}, commit_index {}",
+                self.tag(),
+                self.apply_state.applied_index,
+                commit_index
+            );
+            return;
+        }
+
         self.commit_merge_source_tables
             .insert(source.shard_id, source);
 
