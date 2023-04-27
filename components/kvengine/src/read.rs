@@ -86,26 +86,22 @@ impl SnapAccess {
         let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, Some(wb)).await);
         Self { core }
     }
-    
-    pub async fn construct_snapshot<'a>(dfs: Arc<dyn dfs::Dfs>, mem_table_data: &Vec<u8>, snapshot: &[u8]) -> Self {
-        // FIXME: Instead of crashing on unwrap(), perhaps we should fail the request, print an error
-        // to the log and get the client to try the server directly.
-        let rows: Vec<table::Row> =
-            bincode::deserialize(mem_table_data.as_slice()).unwrap();
+
+    pub async fn construct_snapshot<'a>(
+        dfs: Arc<dyn dfs::Dfs>,
+        mem_table_data: &Vec<u8>,
+        snapshot: &[u8],
+    ) -> Self {
+        // FIXME: Instead of crashing on unwrap(), perhaps we should fail the request,
+        // print an error to the log and get the client to try the server
+        // directly.
+        let rows: Vec<table::Row> = bincode::deserialize(mem_table_data.as_slice()).unwrap();
         let mut wb = crate::table::memtable::WriteBatch::new();
         for row in rows {
-            wb.put(
-                &row.key,
-                0,
-                &row.user_meta.to_array(),
-                0,
-                &row.value
-            );
+            wb.put(&row.key, 0, &row.user_meta.to_array(), 0, &row.value);
         }
         let mut change_set = kvenginepb::ChangeSet::default();
-        change_set
-            .merge_from_bytes(snapshot)
-            .unwrap();
+        change_set.merge_from_bytes(snapshot).unwrap();
         Self::from_change_set_and_memtable_data(dfs, change_set, &mut wb).await
     }
 }
@@ -187,7 +183,9 @@ impl SnapAccessCore {
                 let fs = dfs.clone();
                 runtime.spawn(async move {
                     let res = fs.read_file(id, opts).await;
-                    tx.send(res.map(|data| (id, level, Some(data)))).await.unwrap();
+                    tx.send(res.map(|data| (id, level, Some(data))))
+                        .await
+                        .unwrap();
                 });
             } else {
                 tx.send(Ok((id, 0, None))).await.unwrap();
@@ -881,4 +879,3 @@ impl Iterator {
         }
     }
 }
-

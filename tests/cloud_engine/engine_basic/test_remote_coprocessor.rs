@@ -1,8 +1,8 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, thread, collections::BTreeMap};
+use std::{collections::BTreeMap, sync::Arc, thread};
 
-use kvengine::{dfs::DFSConfig, SnapAccess, table::table::{Row}};
+use kvengine::{dfs::DFSConfig, table::table::Row, SnapAccess};
 use kvproto::coprocessor as coppb;
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
@@ -99,7 +99,6 @@ fn insert_rows(client: &mut ClusterClient, start: usize, end: usize) {
     client.put_kv(start..end, i_to_key, i_to_val);
 }
 
-
 #[cfg(test)]
 fn create_cluster<F>(update_conf: F) -> (u16, ServerCluster)
 where
@@ -117,9 +116,7 @@ fn fetch_snapshot(
     key_ranges: coppb::KeyRange,
 ) -> (Vec<u8>, Vec<u8>, kvproto::kvrpcpb::Context) {
     match client.get_memtable_snapshot(None, start_ts, vec![key_ranges]) {
-        Ok((row_data, change_set_data, ctx)) => {
-            (row_data, change_set_data, ctx)
-        }
+        Ok((row_data, change_set_data, ctx)) => (row_data, change_set_data, ctx),
         Err(e) => panic!("get_memtable_snapshot failed: {}", e),
     }
 }
@@ -360,12 +357,15 @@ fn test_build_cloud_store() {
 
     futures::executor::block_on(f);
 
-
     cluster.stop();
 }
 
 #[cfg(test)]
-fn print_simple_table_rows(row_data: &Vec<u8>, change_set_data: &Vec<u8>, ctx: &kvproto::kvrpcpb::Context) {
+fn print_simple_table_rows(
+    row_data: &Vec<u8>,
+    change_set_data: &Vec<u8>,
+    ctx: &kvproto::kvrpcpb::Context,
+) {
     let rows: Vec<Row> = bincode::deserialize(row_data.as_slice()).unwrap();
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(change_set_data).unwrap();
@@ -398,7 +398,11 @@ impl<'a> Insert<'a> {
     }
 
     #[must_use]
-    pub fn set(mut self, col: &test_coprocessor::Column, value: tidb_query_datatype::codec::Datum) -> Self {
+    pub fn set(
+        mut self,
+        col: &test_coprocessor::Column,
+        value: tidb_query_datatype::codec::Datum,
+    ) -> Self {
         assert!(self.table.column_by_id(col.id).is_some());
         self.values.insert(col.id, value);
         self
@@ -414,7 +418,12 @@ impl<'a> Insert<'a> {
         let key = tidb_query_datatype::codec::table::encode_row_key(self.table.id, handle.i64());
         let keys: Vec<_> = self.values.keys().cloned().collect();
         let values: Vec<_> = self.values.values().cloned().collect();
-        let value = tidb_query_datatype::codec::table::encode_row(&mut EvalContext::default(), values, &keys).unwrap();
+        let value = tidb_query_datatype::codec::table::encode_row(
+            &mut EvalContext::default(),
+            values,
+            &keys,
+        )
+        .unwrap();
         let mut mutations = vec![];
         let mut m = kvproto::kvrpcpb::Mutation::default();
 
@@ -429,8 +438,14 @@ impl<'a> Insert<'a> {
 
             v.push(handle.clone());
 
-            let encoded = tidb_query_datatype::codec::datum::encode_key(&mut EvalContext::default(), &v).unwrap();
-            let idx_key = tidb_query_datatype::codec::table::encode_index_seek_key(self.table.id, id, &encoded);
+            let encoded =
+                tidb_query_datatype::codec::datum::encode_key(&mut EvalContext::default(), &v)
+                    .unwrap();
+            let idx_key = tidb_query_datatype::codec::table::encode_index_seek_key(
+                self.table.id,
+                id,
+                &encoded,
+            );
             let mut m = kvproto::kvrpcpb::Mutation::default();
 
             m.set_op(kvproto::kvrpcpb::Op::Put);
@@ -438,7 +453,6 @@ impl<'a> Insert<'a> {
             m.set_value(vec![0]);
 
             mutations.push(m);
-
         }
 
         let pk = key;
@@ -446,7 +460,6 @@ impl<'a> Insert<'a> {
         handle.i64()
     }
 }
-
 
 #[test]
 fn test_stack_guard() {
@@ -475,7 +488,8 @@ fn test_stack_guard() {
     for (k, v) in vals {
         let inserter = Insert::new(&mut client, &tbl);
 
-        inserter.set(&tbl["k"], Datum::I64(k))
+        inserter
+            .set(&tbl["k"], Datum::I64(k))
             .set(&tbl["v"], v.map(str::as_bytes).into())
             .execute();
     }
@@ -565,7 +579,8 @@ fn test_select_scan() {
     for (k, v) in vals {
         let inserter = Insert::new(&mut client, &tbl);
 
-        inserter.set(&tbl["k"], Datum::I64(k))
+        inserter
+            .set(&tbl["k"], Datum::I64(k))
             .set(&tbl["v"], v.map(str::as_bytes).into())
             .execute();
     }
