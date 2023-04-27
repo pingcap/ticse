@@ -24,8 +24,6 @@ use crate::{
 };
 
 fn main() {
-    tikv_util::metrics::monitor_process()
-        .unwrap_or_else(|e| panic!("failed to start process monitor: {}", e));
     init_logger();
     let x: Cli = Cli::parse();
     match x.command {

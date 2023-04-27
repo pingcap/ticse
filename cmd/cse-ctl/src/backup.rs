@@ -59,6 +59,8 @@ pub struct BackupArgs {
 }
 
 pub fn execute_backup(args: BackupArgs) {
+    tikv_util::metrics::monitor_process()
+        .unwrap_or_else(|e| panic!("failed to start process monitor: {}", e));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
