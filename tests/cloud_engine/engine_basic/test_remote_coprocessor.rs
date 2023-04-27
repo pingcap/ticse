@@ -11,8 +11,8 @@ use test_coprocessor::next_id;
 use tidb_query_datatype::{codec::Datum, expr::EvalContext};
 use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::info;
+use tipb::{Executor, Expr};
 
-// use tikv_util::mpsc::{self, Receiver, Sender};
 use crate::alloc_node_id;
 
 // FIXME: The break points don't work and so the test fails.
@@ -360,50 +360,6 @@ fn test_build_cloud_store() {
 
     futures::executor::block_on(f);
 
-    // FIXME: Copied from endpoint.rs:test_stack_guard
-    use tipb::{Executor, Expr};
-
-    let f = async {
-        let req = {
-            let mut expr = Expr::default();
-            for _ in 0..101 {
-                let mut e = Expr::default();
-                e.mut_children().push(expr);
-                expr = e;
-            }
-            let mut e = Executor::default();
-            e.mut_selection().mut_conditions().push(expr);
-            let mut dag = tipb::DagRequest::default();
-            dag.mut_executors().push(e);
-            let mut req = coppb::Request::default();
-            req.set_tp(REQ_TYPE_DAG);
-            req.set_data(dag.write_to_bytes().unwrap());
-            req
-        };
-
-        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
-        let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-
-        std::thread::spawn(move || {
-            let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
-                req,
-                None,
-                std::time::Duration::default(),
-                tikv_util::quota_limiter::QuotaLimiter::default().into(),
-                snap,
-            );
-            let result = futures::executor::block_on(f);
-            tx.send(result).unwrap();
-        });
-
-        match rx.await.unwrap() {
-            Ok(data) => panic!("DAG Ok: {:?}", data),
-            Err(e) => info!("DAG failed: {}", e),
-        }
-    };
-
-    futures::executor::block_on(f);
 
     cluster.stop();
 }
@@ -489,6 +445,97 @@ impl<'a> Insert<'a> {
         let _ = self.client.put_table_rows(&mutations, &pk);
         handle.i64()
     }
+}
+
+
+#[test]
+fn test_stack_guard() {
+    test_util::init_log_for_test();
+
+    let vals = vec![
+        (1, Some("v:0")),
+        (2, Some("v:4")),
+        (3, Some("v:5")),
+        (4, Some("v:3")),
+        (5, Some("v:1")),
+    ];
+
+    let dfs_config = load_dfs_config();
+
+    let (_, mut cluster) = create_cluster(|_, conf| {
+        // conf.rocksdb.writecf.write_buffer_size =
+        // tikv_util::config::ReadableSize::kb(256);
+        conf.dfs = dfs_config.clone();
+    });
+
+    let _pd_client = cluster.get_pd_client();
+    let mut client = cluster.new_client();
+    let tbl = SimpleTable::new();
+
+    for (k, v) in vals {
+        let inserter = Insert::new(&mut client, &tbl);
+
+        inserter.set(&tbl["k"], Datum::I64(k))
+            .set(&tbl["v"], v.map(str::as_bytes).into())
+            .execute();
+    }
+
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, tbl.get_record_range_all());
+
+    print_simple_table_rows(&rows, &change_set, &ctx);
+
+    let dfs = Arc::new(kvengine::dfs::S3Fs::new(
+        dfs_config.prefix,
+        dfs_config.s3_endpoint,
+        dfs_config.s3_key_id,
+        dfs_config.s3_secret_key,
+        dfs_config.s3_region,
+        dfs_config.s3_bucket,
+    ));
+
+    let f = async {
+        let req = {
+            let mut expr = Expr::default();
+            for _ in 0..101 {
+                let mut e = Expr::default();
+                e.mut_children().push(expr);
+                expr = e;
+            }
+            let mut e = Executor::default();
+            e.mut_selection().mut_conditions().push(expr);
+            let mut dag = tipb::DagRequest::default();
+            dag.mut_executors().push(e);
+            let mut req = coppb::Request::default();
+            req.set_tp(REQ_TYPE_DAG);
+            req.set_data(dag.write_to_bytes().unwrap());
+            req
+        };
+
+        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
+        let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        std::thread::spawn(move || {
+            let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                req,
+                None,
+                std::time::Duration::default(),
+                tikv_util::quota_limiter::QuotaLimiter::default().into(),
+                snap,
+            );
+            let result = futures::executor::block_on(f);
+            tx.send(result).unwrap();
+        });
+
+        match rx.await.unwrap() {
+            Ok(data) => panic!("DAG Ok: {:?}", data),
+            Err(e) => info!("DAG failed: {}", e),
+        }
+    };
+
+    futures::executor::block_on(f);
+
+    cluster.stop();
 }
 
 #[test]

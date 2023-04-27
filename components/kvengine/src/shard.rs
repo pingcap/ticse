@@ -722,20 +722,6 @@ impl ShardDataCore {
         (total_size, total_entries, total_kv_size, max_ts)
     }
 
-    // Return (total_size, total_blob_size).
-    // pub(crate) fn get_blob_total_size(&self) -> u64 {
-    // let mut total_size = 0u64;
-    //
-    // self.blob_tbls.iter().for_each(|blob_tbl| {
-    // if self.cover_full_table(blob_tbl.smallest_key(), blob_tbl.biggest_key()) {
-    // total_size += blob_tbl.size();
-    // } else {
-    // total_size += blob_tbl.size() / 2;
-    // };
-    // });
-    // total_size
-    // }
-
     pub(crate) fn get_level_total_size(&self, level: &LevelHandler) -> u64 {
         let (total_size, ..) = self.get_level_stats(level);
         total_size
