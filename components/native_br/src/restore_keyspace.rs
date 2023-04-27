@@ -480,7 +480,7 @@ impl BackupCluster {
     fn collect_prefix_shards(store_id: u64, rf: &RfEngine, prefix: &[u8]) -> Vec<BackupShard> {
         let region_peers = rf.get_region_peer_map();
         let mut prefix_shards = vec![];
-        let mut last_inner_key_off = None;
+        let mut first_inner_key_off = None;
         for (region_id, peer_id) in region_peers {
             if region_id == 0 {
                 continue;
@@ -499,10 +499,11 @@ impl BackupCluster {
 
             let snap = meta.get_snapshot();
             if snap.get_outer_start().starts_with(prefix) {
-                if let Some(x) = last_inner_key_off {
+                if let Some(x) = first_inner_key_off {
                     assert_eq!(x, snap.inner_key_off)
+                } else {
+                    first_inner_key_off = Some(snap.inner_key_off);
                 }
-                last_inner_key_off = Some(snap.inner_key_off);
 
                 let raft_last_index = rf.get_last_index(peer_id);
                 let need_flush_mem_table = raft_last_index.map_or(false, |last_idx| {
