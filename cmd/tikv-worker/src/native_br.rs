@@ -579,6 +579,9 @@ impl BrContext {
                 NATIVE_BR_COUNTER_VEC
                     .with_label_values(&["restore_keyspace_succeed"])
                     .inc();
+                NATIVE_BR_HISTOGRAM_VEC
+                    .with_label_values(&["restore_keyspace"])
+                    .observe(ob_start_time.saturating_elapsed_secs());
                 self.change_restore_state(restore_id, &keyspace_name, RestoreState::Succeed, None)
             }
             Err(err) => {
@@ -597,9 +600,6 @@ impl BrContext {
                 )
             }
         };
-        NATIVE_BR_HISTOGRAM_VEC
-            .with_label_values(&["restore_keyspace"])
-            .observe(ob_start_time.saturating_elapsed_secs());
         Ok(())
     }
 }
