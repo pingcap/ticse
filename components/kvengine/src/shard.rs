@@ -125,7 +125,12 @@ impl Shard {
         shard
     }
 
-    pub fn new_for_ingest(engine_id: u64, cs: &pb::ChangeSet, opt: Arc<Options>) -> Self {
+    pub fn new_for_ingest(
+        engine_id: u64,
+        cs: &pb::ChangeSet,
+        opt: Arc<Options>,
+        _mem_tbls: Option<&[memtable::CfTable]>,
+    ) -> Self {
         let snap = cs.get_snapshot();
         let mut shard = Self::new(
             engine_id,

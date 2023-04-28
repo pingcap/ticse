@@ -157,10 +157,16 @@ impl SnapAccessCore {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
         let mem_tbls = vec![CfTable::new()];
-        if let Some(wb) = wb {
-            mem_tbls[0].get_cf(WRITE_CF).put_batch(wb, None, WRITE_CF);
+        // FIXME: Iterate over all memtables
+        let (start, end) = if let Some(wb) = wb {
+            let mem_tbl = mem_tbls[0].get_cf(WRITE_CF);
+            mem_tbl.put_batch(wb, None, WRITE_CF);
             ids.insert(0, 0);
-        }
+            (mem_tbl.get_smallest_key(), mem_tbl.get_biggest_key())
+        } else {
+            (vec![], vec![])
+        };
+        info!("mem_tbl: {:?}, {:?}", start, end);
         if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             for l0 in snap.get_l0_creates() {
@@ -221,12 +227,31 @@ impl SnapAccessCore {
         if !errors.is_empty() {
             panic!("errors is not empty");
         }
-        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()));
+        let mut shard =
+            Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), Some(&mem_tbls));
+        let start = if shard.start.len() > 0 {
+            if shard.start < start {
+                shard.start.to_vec()
+            } else {
+                start
+            }
+        } else {
+            start
+        };
+        let end = if shard.end.len() > 0 {
+            if end >= shard.end {
+                end
+            } else {
+                shard.end.to_vec()
+            }
+        } else {
+            end
+        };
         let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs);
         let old_data = shard.get_data();
         let data = ShardData::new(
-            shard.start.clone(),
-            shard.end.clone(),
+            start.into(),
+            end.into(),
             old_data.del_prefixes.clone(),
             old_data.truncate_ts,
             old_data.trim_over_bound,

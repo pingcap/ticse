@@ -199,6 +199,22 @@ impl SkipList {
             reversed,
         }
     }
+
+    pub fn get_smallest_key(&self) -> Vec<u8> {
+        assert!(!self.is_empty());
+        let mut iter = self.new_iterator(false);
+        iter.seek_to_first();
+        assert!(iter.valid());
+        iter.key().to_vec()
+    }
+
+    pub fn get_biggest_key(&self) -> Vec<u8> {
+        assert!(!self.is_empty());
+        let mut iter = self.new_iterator(false);
+        iter.seek_to_last();
+        assert!(iter.valid());
+        iter.key().to_vec()
+    }
 }
 
 pub struct SkipListCore {

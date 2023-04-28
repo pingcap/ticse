@@ -853,7 +853,6 @@ impl<E: Engine> Endpoint<E> {
                         unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
                             .await?;
                     let snap_access = snapshot.get_kvengine_snap().unwrap().clone();
-                    let change_set = snap_access.marshal(ranges.as_slice(), true);
                     let cloud_store = CloudStore::new(
                         snapshot,
                         req.start_ts,
@@ -865,9 +864,8 @@ impl<E: Engine> Endpoint<E> {
                         &req_ctx.lower_bound,
                         &req_ctx.upper_bound,
                     )?;
-                    let mut resp = coppb::DelegateResponse::default();
                     let mut rows = vec![];
-
+                    let mut resp = coppb::DelegateResponse::default();
                     loop {
                         match scanner.next_with_user_meta() {
                             Ok(r) => match r {
@@ -889,8 +887,11 @@ impl<E: Engine> Endpoint<E> {
 
                     resp.set_mem_table_data(encoded);
 
-                    if let Some(change_set) = change_set {
+                    if let Some(change_set) = snap_access.marshal(ranges.as_slice(), true) {
+                        info!("change_set: {:?}", change_set);
                         resp.set_snapshot(change_set.1);
+                    } else {
+                        info!("change_set: null");
                     }
 
                     Ok(resp)
@@ -1246,6 +1247,7 @@ fn make_error_response(e: Error) -> coppb::Response {
             resp.set_locked(info);
         }
         Error::DeadlineExceeded => {
+            tikv_util::info!("DeadlineExceeded");
             tag = "deadline_exceeded";
             resp.set_other_error(e.to_string());
         }

@@ -476,8 +476,6 @@ fn test_stack_guard() {
     let dfs_config = load_dfs_config();
 
     let (_, mut cluster) = create_cluster(|_, conf| {
-        // conf.rocksdb.writecf.write_buffer_size =
-        // tikv_util::config::ReadableSize::kb(256);
         conf.dfs = dfs_config.clone();
     });
 
@@ -553,26 +551,25 @@ fn test_stack_guard() {
 }
 
 #[test]
-fn test_select_scan() {
+fn test_select_range_scan() {
     test_util::init_log_for_test();
 
     let vals = vec![
-        (1, Some("v:0")),
-        (2, Some("v:4")),
-        (3, Some("v:5")),
-        (4, Some("v:3")),
-        (5, Some("v:1")),
+        (1, Some("v:1")),
+        (2, Some("v:2")),
+        (3, Some("v:3")),
+        (4, Some("v:4")),
+        (5, Some("v:5")),
+        (6, Some("v:6")),
     ];
 
     let dfs_config = load_dfs_config();
 
     let (_, mut cluster) = create_cluster(|_, conf| {
-        // conf.rocksdb.writecf.write_buffer_size =
-        // tikv_util::config::ReadableSize::kb(256);
         conf.dfs = dfs_config.clone();
     });
 
-    let _pd_client = cluster.get_pd_client();
+    // let pd_client = cluster.get_pd_client();
     let mut client = cluster.new_client();
     let tbl = SimpleTable::new();
 
@@ -585,7 +582,8 @@ fn test_select_scan() {
             .execute();
     }
 
-    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, tbl.get_record_range_all());
+    let select_key_range = tbl.get_record_range(2, 5);
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, select_key_range.clone());
 
     print_simple_table_rows(&rows, &change_set, &ctx);
 
@@ -598,23 +596,27 @@ fn test_select_scan() {
         dfs_config.s3_bucket,
     ));
 
+    let select_key_range = tbl.get_record_range(2, 4);
+
+    let req = {
+        test_coprocessor::DagSelect::from(&tbl)
+            .output_offsets(Some(vec![0, 1]))
+            .key_ranges(vec![select_key_range])
+            .build_with_start_ts(client.get_ts())
+    };
+
+    info!("Request: {:?}", req);
+
     let f = async {
         let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
         let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
-        let req = {
-            test_coprocessor::DagSelect::from(&tbl)
-                .group_by(&[&tbl["v"]])
-                .output_offsets(Some(vec![0]))
-                .build()
-        };
-
         std::thread::spawn(move || {
             let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
                 req,
                 None,
-                std::time::Duration::default(),
+                std::time::Duration::new(1, 0),
                 tikv_util::quota_limiter::QuotaLimiter::default().into(),
                 snap,
             );
@@ -623,7 +625,7 @@ fn test_select_scan() {
         });
 
         match rx.await.unwrap() {
-            Ok(data) => info!("DAG-select Ok: {:?}", data),
+            Ok(mut data) => info!("DAG-select Ok: {:?}", data.consume()),
             Err(e) => panic!("DAG-select failed: {}", e),
         }
     };

@@ -179,7 +179,7 @@ fn test_region_error_in_scan() {
 
     fail::cfg("region_snapshot_seek", "return()").unwrap();
     let req = DagSelect::from(&product).build_with(ctx, &[0]);
-    let resp = handle_request(&endpoint, req);
+    resp = handle_request(&endpoint, req);
 
     assert!(
         resp.get_region_error()

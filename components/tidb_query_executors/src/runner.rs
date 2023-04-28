@@ -461,6 +461,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 sample.add_cpu_time(cpu_time);
                 res?
             };
+
             if chunk.has_rows_data() {
                 sample.add_read_bytes(chunk.get_rows_data().len());
             }
@@ -516,6 +517,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
                 sel_resp.set_warnings(warnings.warnings.into());
                 sel_resp.set_warning_count(warnings.warning_cnt as i64);
+                tikv_util::info!("+++ {:?}, {:?}", sel_resp, range);
                 return Ok((sel_resp, range));
             }
 
@@ -591,7 +593,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         self.deadline.check()?;
 
         let mut result = self.out_most_executor.next_batch(batch_size).await;
-
         let is_drained = result.is_drained?;
 
         if !result.logical_rows.is_empty() {
