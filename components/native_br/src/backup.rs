@@ -80,6 +80,9 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
                     match backup_cluster(config.clone(), false, name.clone(), &pd_client, None) {
                         Ok(meta) => cluster_backup_meta = Some(meta),
                         Err(e) => {
+                            NATIVE_BR_COUNTER_VEC
+                                .with_label_values(&["native_full_backup_fail"])
+                                .inc();
                             error!("Full backup still fail {:?}", e);
                             return;
                         }

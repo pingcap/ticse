@@ -166,6 +166,7 @@ impl Worker {
     fn full_backup(&mut self, task: BackupTask) {
         let engine_id = self.manifest.get_engine_id();
         info!("{}: start backup task", engine_id);
+        let ob_start_time = Instant::now();
         let wal_epoch = self.manifest.epoch_id + 1;
         let mut objects = vec![];
         let mut backup_meta = StoreBackupMeta::default();
@@ -173,6 +174,9 @@ impl Worker {
         match self.backup_wal(&mut backup_meta, wal_epoch, 0, task.file_off) {
             Ok(mut objs) => objects.append(&mut objs),
             Err(e) => {
+                RFENGINE_BACKUP_COUNTER
+                    .with_label_values(&["full_fail"])
+                    .inc();
                 (task.callback)(Err(format!("backup wal failed {:?}", e)));
                 return;
             }
@@ -181,6 +185,9 @@ impl Worker {
         match self.backup_raft_log_files(&manifest, &mut backup_meta) {
             Ok(obj) => objects.push(obj),
             Err(e) => {
+                RFENGINE_BACKUP_COUNTER
+                    .with_label_values(&["full_fail"])
+                    .inc();
                 (task.callback)(Err(format!("backup raft log failed {:?}", e)));
                 return;
             }
@@ -197,9 +204,18 @@ impl Worker {
         // compaction.
         thread::spawn(move || {
             if let Err(err) = task.object_storage.put_objects(objects) {
+                RFENGINE_BACKUP_COUNTER
+                    .with_label_values(&["full_fail"])
+                    .inc();
                 (task.callback)(Err(err));
                 return;
             }
+            RFENGINE_BACKUP_COUNTER
+                .with_label_values(&["full_success"])
+                .inc();
+            RFENGINE_BACKUP_DURATION_HISTOGRAM
+                .with_label_values(&["full"])
+                .observe(ob_start_time.saturating_elapsed_secs());
             (task.callback)(Ok(backup_meta));
         });
     }
@@ -342,7 +358,9 @@ impl Worker {
             return self.full_backup(task);
         }
         if task.file_off < task.config.start_offset {
-            RFENGINE_BACKUP_COUNTER.with_label_values(&["fail"]).inc();
+            RFENGINE_BACKUP_COUNTER
+                .with_label_values(&["incr_fail"])
+                .inc();
             return (task.callback)(Err(format!(
                 "WAL offset invalid, current {}, given start {}",
                 task.file_off, task.config.start_offset
@@ -364,7 +382,9 @@ impl Worker {
         ) {
             Ok(mut objs) => objects.append(&mut objs),
             Err(e) => {
-                RFENGINE_BACKUP_COUNTER.with_label_values(&["fail"]).inc();
+                RFENGINE_BACKUP_COUNTER
+                    .with_label_values(&["incr_fail"])
+                    .inc();
                 return (task.callback)(Err(format!("Backup WAL failed {:?}", e)));
             }
         }
@@ -378,11 +398,13 @@ impl Worker {
         // compaction.
         thread::spawn(move || {
             if let Err(err) = task.object_storage.put_objects(objects) {
-                RFENGINE_BACKUP_COUNTER.with_label_values(&["fail"]).inc();
+                RFENGINE_BACKUP_COUNTER
+                    .with_label_values(&["incr_fail"])
+                    .inc();
                 return (task.callback)(Err(err));
             }
             RFENGINE_BACKUP_COUNTER
-                .with_label_values(&["success"])
+                .with_label_values(&["incr_success"])
                 .inc();
             RFENGINE_BACKUP_DURATION_HISTOGRAM
                 .with_label_values(&["incremental"])
