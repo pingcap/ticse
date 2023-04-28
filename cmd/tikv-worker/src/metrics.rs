@@ -15,7 +15,7 @@ lazy_static! {
 
     pub static ref NATIVE_BR_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_native_br_counter",
-        "Bucketed histogram of native br counter",
+        "The counter of native br operations",
         &["type"],
     )
     .unwrap();

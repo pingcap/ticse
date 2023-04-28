@@ -3707,7 +3707,6 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "pd_client",
- "prometheus",
  "protobuf",
  "regex",
  "rfengine",
