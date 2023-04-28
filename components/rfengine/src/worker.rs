@@ -27,7 +27,13 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{mpsc::Receiver, time::Instant};
 
-use crate::{log_batch::RaftLogBlock, manifest::Manifest, write_batch::PeerBatch, *};
+use crate::{
+    log_batch::RaftLogBlock,
+    manifest::Manifest,
+    metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
+    write_batch::PeerBatch,
+    *,
+};
 
 const MAX_WAL_CHUNK_SIZE: u64 = 128 * 1024 * 1024;
 pub(crate) struct Worker {
@@ -336,6 +342,7 @@ impl Worker {
             return self.full_backup(task);
         }
         if task.file_off < task.config.start_offset {
+            RFENGINE_BACKUP_COUNTER.with_label_values(&["fail"]).inc();
             return (task.callback)(Err(format!(
                 "WAL offset invalid, current {}, given start {}",
                 task.file_off, task.config.start_offset
@@ -345,6 +352,7 @@ impl Worker {
             "Engine {} start incremental backup task, epoch {}",
             engine_id, wal_epoch
         );
+        let ob_start_time = Instant::now();
         let mut backup_meta = StoreBackupMeta::default();
         backup_meta.set_store_id(engine_id);
         let mut objects = vec![];
@@ -356,6 +364,7 @@ impl Worker {
         ) {
             Ok(mut objs) => objects.append(&mut objs),
             Err(e) => {
+                RFENGINE_BACKUP_COUNTER.with_label_values(&["fail"]).inc();
                 return (task.callback)(Err(format!("Backup WAL failed {:?}", e)));
             }
         }
@@ -369,8 +378,15 @@ impl Worker {
         // compaction.
         thread::spawn(move || {
             if let Err(err) = task.object_storage.put_objects(objects) {
+                RFENGINE_BACKUP_COUNTER.with_label_values(&["fail"]).inc();
                 return (task.callback)(Err(err));
             }
+            RFENGINE_BACKUP_COUNTER
+                .with_label_values(&["success"])
+                .inc();
+            RFENGINE_BACKUP_DURATION_HISTOGRAM
+                .with_label_values(&["incremental"])
+                .observe(ob_start_time.saturating_elapsed_secs());
             (task.callback)(Ok(backup_meta));
         });
     }
