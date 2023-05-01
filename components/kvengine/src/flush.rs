@@ -250,7 +250,6 @@ impl Engine {
         external_link.fid = self.id_allocator.alloc_id(1).unwrap().pop().unwrap();
         let mut blob_builder = BlobTableBuilder::new(
             external_link.fid,
-            0,
             sstable::NO_COMPRESSION,
             0,
             self.opts.min_blob_size,

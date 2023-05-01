@@ -1156,6 +1156,7 @@ pub struct Compaction {
     pub top_deletes: ::std::vec::Vec<u64>,
     pub bottom_deletes: ::std::vec::Vec<u64>,
     pub conflicted: bool,
+    pub blob_tables: ::protobuf::RepeatedField<BlobCreate>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1291,11 +1292,41 @@ impl Compaction {
     pub fn set_conflicted(&mut self, v: bool) {
         self.conflicted = v;
     }
+
+    // repeated .enginepb.BlobCreate blobTables = 7;
+
+
+    pub fn get_blob_tables(&self) -> &[BlobCreate] {
+        &self.blob_tables
+    }
+    pub fn clear_blob_tables(&mut self) {
+        self.blob_tables.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_blob_tables(&mut self, v: ::protobuf::RepeatedField<BlobCreate>) {
+        self.blob_tables = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_blob_tables(&mut self) -> &mut ::protobuf::RepeatedField<BlobCreate> {
+        &mut self.blob_tables
+    }
+
+    // Take field
+    pub fn take_blob_tables(&mut self) -> ::protobuf::RepeatedField<BlobCreate> {
+        ::std::mem::replace(&mut self.blob_tables, ::protobuf::RepeatedField::new())
+    }
 }
 
 impl ::protobuf::Message for Compaction {
     fn is_initialized(&self) -> bool {
         for v in &self.table_creates {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        for v in &self.blob_tables {
             if !v.is_initialized() {
                 return false;
             }
@@ -1337,6 +1368,9 @@ impl ::protobuf::Message for Compaction {
                     let tmp = is.read_bool()?;
                     self.conflicted = tmp;
                 },
+                7 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.blob_tables)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -1368,6 +1402,10 @@ impl ::protobuf::Message for Compaction {
         if self.conflicted != false {
             my_size += 2;
         }
+        for value in &self.blob_tables {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -1394,6 +1432,11 @@ impl ::protobuf::Message for Compaction {
         if self.conflicted != false {
             os.write_bool(6, self.conflicted)?;
         }
+        for v in &self.blob_tables {
+            os.write_tag(7, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -1466,6 +1509,11 @@ impl ::protobuf::Message for Compaction {
                     |m: &Compaction| { &m.conflicted },
                     |m: &mut Compaction| { &mut m.conflicted },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<BlobCreate>>(
+                    "blobTables",
+                    |m: &Compaction| { &m.blob_tables },
+                    |m: &mut Compaction| { &mut m.blob_tables },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<Compaction>(
                     "Compaction",
                     fields,
@@ -1494,6 +1542,7 @@ impl ::protobuf::Clear for Compaction {
         self.top_deletes.clear();
         self.bottom_deletes.clear();
         self.conflicted = false;
+        self.blob_tables.clear();
         self.unknown_fields.clear();
     }
 }
@@ -1509,6 +1558,7 @@ impl ::protobuf::PbPrint for Compaction {
         ::protobuf::PbPrint::fmt(&self.top_deletes, "top_deletes", buf);
         ::protobuf::PbPrint::fmt(&self.bottom_deletes, "bottom_deletes", buf);
         ::protobuf::PbPrint::fmt(&self.conflicted, "conflicted", buf);
+        ::protobuf::PbPrint::fmt(&self.blob_tables, "blob_tables", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1525,6 +1575,7 @@ impl ::std::fmt::Debug for Compaction {
         ::protobuf::PbPrint::fmt(&self.top_deletes, "top_deletes", &mut s);
         ::protobuf::PbPrint::fmt(&self.bottom_deletes, "bottom_deletes", &mut s);
         ::protobuf::PbPrint::fmt(&self.conflicted, "conflicted", &mut s);
+        ::protobuf::PbPrint::fmt(&self.blob_tables, "blob_tables", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -5073,25 +5124,26 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     bleChangeB\0\x120\n\x0ftrim_over_bound\x18\x14\x20\x01(\x0b2\x15.enginep\
     b.TableChangeB\0\x12+\n\rrestore_shard\x18\x15\x20\x01(\x0b2\x12.enginep\
     b.SnapshotB\0\x125\n\x10major_compaction\x18\x16\x20\x01(\x0b2\x19.engin\
-    epb.MajorCompactionB\0:\0\"\xa1\x01\n\nCompaction\x12\x0c\n\x02cf\x18\
+    epb.MajorCompactionB\0:\0\"\xcd\x01\n\nCompaction\x12\x0c\n\x02cf\x18\
     \x01\x20\x01(\x05B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12-\n\x0c\
     tableCreates\x18\x03\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x14\n\
     \ntopDeletes\x18\x04\x20\x03(\x04B\0\x12\x17\n\rbottomDeletes\x18\x05\
-    \x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x06\x20\x01(\x08B\0:\0\"\xa1\
-    \x01\n\x0fMajorCompaction\x12.\n\rsstableChange\x18\x01\x20\x01(\x0b2\
-    \x15.enginepb.TableChangeB\0\x12-\n\rnewBlobTables\x18\x02\x20\x03(\x0b2\
-    \x14.enginepb.BlobCreateB\0\x12\x17\n\roldBlobTables\x18\x03\x20\x03(\
-    \x04B\0\x12\x14\n\nconflicted\x18\x04\x20\x01(\x08B\0:\0\"\xae\x01\n\x05\
-    Flush\x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.enginepb.L0CreateB\0\
-    \x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\
-    \x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\x06max_ts\x18\x05\
-    \x20\x01(\x04B\0\x12*\n\nBlobCreate\x18\x04\x20\x01(\x0b2\x14.enginepb.B\
-    lobCreateB\0:\0\"\xc4\x02\n\x08Snapshot\x12\x15\n\x0bouter_start\x18\x01\
-    \x20\x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\x0cB\0\x12*\n\npr\
-    operties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12'\n\tl0Crea\
-    tes\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreate\
-    s\x18\x06\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x15\n\x0bbaseVer\
-    sion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_sequence\x18\x08\x20\x01(\
+    \x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x06\x20\x01(\x08B\0\x12*\n\nb\
+    lobTables\x18\x07\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0:\0\"\xa1\x01\
+    \n\x0fMajorCompaction\x12.\n\rsstableChange\x18\x01\x20\x01(\x0b2\x15.en\
+    ginepb.TableChangeB\0\x12-\n\rnewBlobTables\x18\x02\x20\x03(\x0b2\x14.en\
+    ginepb.BlobCreateB\0\x12\x17\n\roldBlobTables\x18\x03\x20\x03(\x04B\0\
+    \x12\x14\n\nconflicted\x18\x04\x20\x01(\x08B\0:\0\"\xae\x01\n\x05Flush\
+    \x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.enginepb.L0CreateB\0\x12*\
+    \n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\x11\
+    \n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\x06max_ts\x18\x05\x20\
+    \x01(\x04B\0\x12*\n\nBlobCreate\x18\x04\x20\x01(\x0b2\x14.enginepb.BlobC\
+    reateB\0:\0\"\xc4\x02\n\x08Snapshot\x12\x15\n\x0bouter_start\x18\x01\x20\
+    \x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\x0cB\0\x12*\n\nproper\
+    ties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12'\n\tl0Creates\
+    \x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreates\
+    \x18\x06\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x15\n\x0bbaseVers\
+    ion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_sequence\x18\x08\x20\x01(\
     \x04B\0\x12+\n\x0bBlobCreates\x18\t\x20\x03(\x0b2\x14.enginepb.BlobCreat\
     eB\0\x12\x10\n\x06max_ts\x18\n\x20\x01(\x04B\0\x12\x17\n\rinner_key_off\
     \x18\x0b\x20\x01(\rB\0:\0\"A\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\
