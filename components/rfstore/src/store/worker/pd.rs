@@ -1090,6 +1090,7 @@ impl PdRunner {
                 Ok(ts) => {
                     // kv.update_managed_safe_ts(ts);
                     // raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.set(ts as i64);
+                    kv.update_managed_safe_ts_v2(ksID, ts);
                     info!("update safe ts v2 {}", ts);
                 }
                 Err(err) => {
