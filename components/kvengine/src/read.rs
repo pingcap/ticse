@@ -229,7 +229,7 @@ impl SnapAccessCore {
         }
         let mut shard =
             Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), Some(&mem_tbls));
-        let start = if shard.start.len() > 0 {
+        let start = if !shard.start.is_empty() {
             if shard.start < start {
                 shard.start.to_vec()
             } else {
@@ -238,7 +238,7 @@ impl SnapAccessCore {
         } else {
             start
         };
-        let end = if shard.end.len() > 0 {
+        let end = if !shard.end.is_empty() {
             if end >= shard.end {
                 end
             } else {

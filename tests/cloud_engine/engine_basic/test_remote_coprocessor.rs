@@ -583,7 +583,7 @@ fn test_select_range_scan() {
     }
 
     let select_key_range = tbl.get_record_range(2, 5);
-    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, select_key_range.clone());
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, select_key_range);
 
     print_simple_table_rows(&rows, &change_set, &ctx);
 
@@ -624,9 +624,16 @@ fn test_select_range_scan() {
             tx.send(result).unwrap();
         });
 
-        match rx.await.unwrap() {
-            Ok(mut data) => info!("DAG-select Ok: {:?}", data.consume()),
+        let cop_resp = match rx.await.unwrap() {
+            Ok(mut data) => data.consume(),
             Err(e) => panic!("DAG-select failed: {}", e),
+        };
+        info!("DAG-select Ok: cop_resp: {:?}", cop_resp.get_data());
+        let mut resp = tipb::SelectResponse::default();
+        resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+        let splitter = test_coprocessor::DagChunkSpliter::new(resp.take_chunks().into(), 2);
+        for r in splitter {
+            info!("-------- r: {:?}", r);
         }
     };
 
