@@ -5,7 +5,7 @@
 #[allow(unused_extern_crates)]
 extern crate tikv_alloc;
 
-mod client;
+pub mod client;
 mod client_v2;
 mod feature_gate;
 pub mod metrics;
@@ -448,6 +448,10 @@ pub trait PdClient: Send + Sync {
     }
 
     fn get_gc_safe_point(&self) -> PdFuture<u64> {
+        unimplemented!();
+    }
+
+    fn get_gc_safe_point_v2(&self, keyspace_id:u32) -> PdFuture<u64> {
         unimplemented!();
     }
 

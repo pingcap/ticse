@@ -1077,6 +1077,27 @@ impl PdRunner {
             }
         };
         self.remote.spawn(f);
+
+        self.handle_update_safe_ts_v2();
+    }
+
+    fn handle_update_safe_ts_v2(&mut self) {
+        let pd_client = self.pd_client.clone();
+        let kv = self.kv.clone();
+        let f = async move {
+            let ksID=1;
+            match pd_client.get_gc_safe_point_v2(ksID).await {
+                Ok(ts) => {
+                    // kv.update_managed_safe_ts(ts);
+                    // raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.set(ts as i64);
+                    info!("update safe ts v2 {}", ts);
+                }
+                Err(err) => {
+                    warn!("failed to update safe ts v2 {:?}", err);
+                }
+            }
+        };
+        self.remote.spawn(f);
     }
 
     fn handle_report_region_buckets(&mut self, region_buckets: BucketStat) {

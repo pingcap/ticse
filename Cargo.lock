@@ -3057,6 +3057,7 @@ dependencies = [
 name = "kvengine"
 version = "0.0.1"
 dependencies = [
+ "api_version",
  "async-trait",
  "aws",
  "bincode",
@@ -3084,6 +3085,7 @@ dependencies = [
  "lz4",
  "moka",
  "num_cpus",
+ "pd_client",
  "prometheus",
  "prometheus-static-metric",
  "protobuf",
@@ -3123,7 +3125,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-6.6-keyspace#65b26afea318be73cda3f251552ca7705a898536"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=yunwei/keyspace-gc-safepoint#ede8ef250f4f421acfe1afae4f18997b3d8934ef"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
@@ -4169,6 +4171,7 @@ name = "pd_client"
 version = "0.1.0"
 dependencies = [
  "collections",
+ "dashmap 5.1.0",
  "error_code",
  "fail 0.5.0",
  "futures 0.3.15",

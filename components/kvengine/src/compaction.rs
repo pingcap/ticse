@@ -15,6 +15,8 @@ use kvenginepb as pb;
 use protobuf::Message;
 use slog_global::error;
 use tikv_util::mpsc;
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN,ApiV2,KeyMode,KvFormat};
+use pd_client;
 
 use crate::{
     dfs,
@@ -480,6 +482,12 @@ impl Engine {
             }
             break;
         }
+    }
+
+    pub fn update_managed_safe_ts_v2(&self,keyspace_id:u32, ts: u64) {
+        info!("[test-yjy]update_managed_safe_ts_v2 ksid:{};ts{}",keyspace_id,ts);
+        let ks_sp_map=pd_client::client::ks_safepoint.clone();
+        ks_sp_map.insert(keyspace_id, ts);
     }
 
     pub(crate) fn run_compaction(&self, compact_rx: mpsc::Receiver<CompactMsg>) {
@@ -1222,6 +1230,37 @@ impl CompactL0Helper {
             // Only consider the versions which are below the safeTS, otherwise, we might end up discarding the
             // only valid version for a running transaction.
             let val = iter.value();
+            
+
+            let mut is_apiv2_key=false;
+
+            info!("[test-yjy]compaction build_one key:{:?}",log_wrappers::Value::key(key));
+            
+            if key[0]==b'x' && key.len()>=KEYSPACE_PREFIX_LEN {
+                is_apiv2_key=true;
+                info!("[test-yjy] it's api v2 key");
+            }
+
+            if is_apiv2_key {
+                // todo: get safepoint by keyspace
+                let keyspace_id = ApiV2::get_keyspace_id(key);
+                info!("[test-yjy]compaction build_one keyspace_id:{:?}",keyspace_id);
+                let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
+                info!("[test-yjy]compaction build_one keyspace_id:{}",keyspace_id_u32);
+                let ks_sp_map=pd_client::client::ks_safepoint.clone();
+                info!("[test-yjy]compaction build_one ks_sp_map.size:{}",ks_sp_map.clone().len());
+                let keyspace_sp_ts=ks_sp_map.get(&keyspace_id_u32);
+
+                let mut ks_sp_ts=0 as u64;
+                match keyspace_sp_ts{
+                    None => ks_sp_ts=0,  
+                    Some(ks2sp) => ks_sp_ts=*ks2sp.value(), 
+                }
+
+                info!("[test-yjy]compaction build_one keyspace_id:{},gc safepoint:{}",keyspace_id_u32,ks_sp_ts);
+            }
+            
+
             if val.version <= self.safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the rest of the versions.
                 self.skip_key.clear();
