@@ -883,6 +883,7 @@ impl PdClient for RpcClient {
 
         let mut req = pdpb::GetGcSafePointV2Request::default();
         req.set_header(self.header());
+        req.set_keyspace_id(keyspace_id);
 
         let executor = move |client: &Client, req: pdpb::GetGcSafePointV2Request| {
             let handler = {
