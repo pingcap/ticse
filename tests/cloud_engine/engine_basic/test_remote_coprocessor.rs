@@ -26,28 +26,40 @@ use tipb::{Executor, Expr};
 use crate::alloc_node_id;
 
 // FIXME: The break points don't work and so the test fails.
-pub struct SimpleTable(test_coprocessor::Table);
+pub struct ProductTable(test_coprocessor::Table);
 
 // FIXME: We don't create the indexes etc. nor store in the proper table format.
-impl SimpleTable {
-    pub fn new() -> SimpleTable {
-        let k = ColumnBuilder::new()
+impl ProductTable {
+    pub fn new() -> ProductTable {
+        let id = ColumnBuilder::new()
             .col_type(TYPE_LONG)
             .primary_key(true)
             .build();
-        let v = ColumnBuilder::new().col_type(TYPE_VAR_CHAR).build();
-        let table = TableBuilder::new().add_col("k", k).add_col("v", v).build();
-        SimpleTable(table)
+        let idx_id = next_id();
+        let name = ColumnBuilder::new()
+            .col_type(TYPE_VAR_CHAR)
+            .index_key(idx_id)
+            .build();
+        let count = ColumnBuilder::new()
+            .col_type(TYPE_LONG)
+            .index_key(idx_id)
+            .build();
+        let table = TableBuilder::new()
+            .add_col("id", id)
+            .add_col("name", name)
+            .add_col("count", count)
+            .build();
+        ProductTable(table)
     }
 }
 
-impl Default for SimpleTable {
+impl Default for ProductTable {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl std::ops::Deref for SimpleTable {
+impl std::ops::Deref for ProductTable {
     type Target = Table;
 
     fn deref(&self) -> &Table {
@@ -280,7 +292,7 @@ fn test_build_cloud_store() {
     ));
 
     let f = async {
-        let t = SimpleTable::new();
+        let t = ProductTable::new();
         let mut col_req = tipb::AnalyzeColumnsReq::default();
         col_req.set_columns_info(t.columns_info().into());
 
@@ -326,7 +338,7 @@ fn test_build_cloud_store() {
     futures::executor::block_on(f);
 
     let f = async {
-        let t = SimpleTable::new();
+        let t = ProductTable::new();
         let checksum = tipb::ChecksumRequest::default();
         let mut req = coppb::Request::default();
         req.set_context(ctx);
@@ -466,12 +478,12 @@ impl<'a> Insert<'a> {
 fn test_stack_guard() {
     test_util::init_log_for_test();
 
-    let vals = vec![
-        (1, Some("v:0")),
-        (2, Some("v:4")),
-        (3, Some("v:5")),
-        (4, Some("v:3")),
-        (5, Some("v:1")),
+    let rows = vec![
+        (1, Some("v:0"), 1),
+        (2, Some("v:4"), 1),
+        (3, Some("v:5"), 1),
+        (4, Some("v:3"), 1),
+        (5, Some("v:1"), 1),
     ];
 
     let dfs_config = load_dfs_config();
@@ -482,14 +494,15 @@ fn test_stack_guard() {
 
     let _pd_client = cluster.get_pd_client();
     let mut client = cluster.new_client();
-    let tbl = SimpleTable::new();
+    let tbl = ProductTable::new();
 
-    for (k, v) in vals {
+    for (k, v, c) in rows {
         let inserter = Insert::new(&mut client, &tbl);
 
         inserter
-            .set(&tbl["k"], Datum::I64(k))
-            .set(&tbl["v"], v.map(str::as_bytes).into())
+            .set(&tbl["id"], Datum::I64(k))
+            .set(&tbl["name"], v.map(str::as_bytes).into())
+            .set(&tbl["count"], Datum::I64(c))
             .execute();
     }
 
@@ -555,18 +568,18 @@ fn test_stack_guard() {
 fn test_select_range_scan() {
     test_util::init_log_for_test();
 
-    let vals = vec![
-        (1, Some("v:1")),
-        (2, Some("v:2")),
-        (3, Some("v:3")),
-        (4, Some("v:4")),
-        (5, Some("v:5")),
-        (6, Some("v:6")),
+    let rows = vec![
+        (1, Some("v:1"), 1),
+        (2, Some("v:2"), 1),
+        (3, Some("v:3"), 1),
+        (4, Some("v:4"), 1),
+        (5, Some("v:5"), 1),
+        (6, Some("v:6"), 1),
     ];
 
-    let mut dag_test = DAGTest::new(SimpleTable::new());
+    let mut dag_test = DAGTest::new(ProductTable::new());
 
-    dag_test.insert(vals);
+    dag_test.insert(rows);
 
     let select_key_range = dag_test.get_key_range(2, 5);
     let (memtable_rows, cs, ctx) = dag_test.fetch_snapshot(100, select_key_range);
@@ -574,7 +587,7 @@ fn test_select_range_scan() {
 
     let req = {
         DagSelect::from(&dag_test.table)
-            .output_offsets(Some(vec![0, 1]))
+            .output_offsets(Some(vec![0, 1, 2]))
             .key_ranges(vec![select_key_range])
             .build_with_start_ts(dag_test.client.get_ts())
     };
@@ -582,7 +595,7 @@ fn test_select_range_scan() {
     let cop_resp = dag_test.execute(&ctx, memtable_rows, cs, req);
     let mut resp = tipb::SelectResponse::default();
     resp.merge_from_bytes(cop_resp.get_data()).unwrap();
-    let splitter = DagChunkSpliter::new(resp.take_chunks().into(), 2);
+    let splitter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
 
     for r in splitter {
         info!("{:?}", r);
@@ -594,14 +607,14 @@ fn test_select_range_scan() {
 #[cfg(test)]
 struct DAGTest {
     dfs_cfg: DFSConfig,
-    pub table: SimpleTable,
+    pub table: ProductTable,
     cluster: ServerCluster,
     pub client: ClusterClient,
 }
 
 #[cfg(test)]
 impl DAGTest {
-    pub fn new(table: SimpleTable) -> Self {
+    pub fn new(table: ProductTable) -> Self {
         let dfs_cfg = Self::load_dfs_config();
         let (_, cluster) = Self::create_cluster(|_, conf| {
             conf.dfs = dfs_cfg.clone();
@@ -635,13 +648,14 @@ impl DAGTest {
         dfs_config
     }
 
-    pub fn insert(&mut self, rows: Vec<(u64, Option<&str>)>) {
-        for (k, v) in rows {
+    pub fn insert(&mut self, rows: Vec<(u64, Option<&str>, u64)>) {
+        for (k, v, c) in rows {
             let inserter = Insert::new(&mut self.client, &self.table);
 
             inserter
-                .set(&self.table["k"], Datum::U64(k))
-                .set(&self.table["v"], v.map(str::as_bytes).into())
+                .set(&self.table["id"], Datum::U64(k))
+                .set(&self.table["name"], v.map(str::as_bytes).into())
+                .set(&self.table["count"], Datum::U64(c))
                 .execute();
         }
     }
