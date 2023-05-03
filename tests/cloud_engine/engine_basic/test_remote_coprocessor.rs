@@ -2,12 +2,22 @@
 
 use std::{collections::BTreeMap, sync::Arc, thread};
 
-use kvengine::{dfs::DFSConfig, table::table::Row, SnapAccess};
-use kvproto::coprocessor as coppb;
+use kvengine::{
+    dfs::{DFSConfig, S3Fs},
+    table::table::Row,
+    SnapAccess,
+};
+use kvproto::{
+    coprocessor::{self as coppb, Request},
+    kvrpcpb::Context,
+};
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use test_cloud_server::{client::ClusterClient, ServerCluster};
-use test_coprocessor::next_id;
+use test_coprocessor::{
+    next_id, Column, ColumnBuilder, DagChunkSpliter, DagSelect, Table, TableBuilder, TYPE_LONG,
+    TYPE_VAR_CHAR,
+};
 use tidb_query_datatype::{codec::Datum, expr::EvalContext};
 use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::info;
@@ -21,17 +31,12 @@ pub struct SimpleTable(test_coprocessor::Table);
 // FIXME: We don't create the indexes etc. nor store in the proper table format.
 impl SimpleTable {
     pub fn new() -> SimpleTable {
-        let k = test_coprocessor::ColumnBuilder::new()
-            .col_type(test_coprocessor::TYPE_LONG)
+        let k = ColumnBuilder::new()
+            .col_type(TYPE_LONG)
             .primary_key(true)
             .build();
-        let v = test_coprocessor::ColumnBuilder::new()
-            .col_type(test_coprocessor::TYPE_VAR_CHAR)
-            .build();
-        let table = test_coprocessor::TableBuilder::new()
-            .add_col("k", k)
-            .add_col("v", v)
-            .build();
+        let v = ColumnBuilder::new().col_type(TYPE_VAR_CHAR).build();
+        let table = TableBuilder::new().add_col("k", k).add_col("v", v).build();
         SimpleTable(table)
     }
 }
@@ -43,9 +48,9 @@ impl Default for SimpleTable {
 }
 
 impl std::ops::Deref for SimpleTable {
-    type Target = test_coprocessor::Table;
+    type Target = Table;
 
-    fn deref(&self) -> &test_coprocessor::Table {
+    fn deref(&self) -> &Table {
         &self.0
     }
 }
@@ -384,12 +389,12 @@ fn print_simple_table_rows(
 
 pub struct Insert<'a> {
     client: &'a mut ClusterClient,
-    table: &'a test_coprocessor::Table,
+    table: &'a Table,
     values: BTreeMap<i64, Datum>,
 }
 
 impl<'a> Insert<'a> {
-    pub fn new(client: &'a mut ClusterClient, table: &'a test_coprocessor::Table) -> Self {
+    pub fn new(client: &'a mut ClusterClient, table: &'a Table) -> Self {
         Self {
             client,
             table,
@@ -398,11 +403,7 @@ impl<'a> Insert<'a> {
     }
 
     #[must_use]
-    pub fn set(
-        mut self,
-        col: &test_coprocessor::Column,
-        value: tidb_query_datatype::codec::Datum,
-    ) -> Self {
+    pub fn set(mut self, col: &Column, value: tidb_query_datatype::codec::Datum) -> Self {
         assert!(self.table.column_by_id(col.id).is_some());
         self.values.insert(col.id, value);
         self
@@ -563,76 +564,159 @@ fn test_select_range_scan() {
         (6, Some("v:6")),
     ];
 
-    let dfs_config = load_dfs_config();
+    let mut dag_test = DAGTest::new(SimpleTable::new());
 
-    let (_, mut cluster) = create_cluster(|_, conf| {
-        conf.dfs = dfs_config.clone();
-    });
+    dag_test.insert(vals);
 
-    // let pd_client = cluster.get_pd_client();
-    let mut client = cluster.new_client();
-    let tbl = SimpleTable::new();
-
-    for (k, v) in vals {
-        let inserter = Insert::new(&mut client, &tbl);
-
-        inserter
-            .set(&tbl["k"], Datum::I64(k))
-            .set(&tbl["v"], v.map(str::as_bytes).into())
-            .execute();
-    }
-
-    let select_key_range = tbl.get_record_range(2, 5);
-    let (rows, change_set, _ctx) = fetch_snapshot(&mut client, 100, select_key_range);
-
-    let dfs = Arc::new(kvengine::dfs::S3Fs::new(
-        dfs_config.prefix,
-        dfs_config.s3_endpoint,
-        dfs_config.s3_key_id,
-        dfs_config.s3_secret_key,
-        dfs_config.s3_region,
-        dfs_config.s3_bucket,
-    ));
-
-    let select_key_range = tbl.get_record_range(2, 4);
+    let select_key_range = dag_test.get_key_range(2, 5);
+    let (memtable_rows, cs, ctx) = dag_test.fetch_snapshot(100, select_key_range);
+    let select_key_range = dag_test.get_key_range(2, 4);
 
     let req = {
-        test_coprocessor::DagSelect::from(&tbl)
+        DagSelect::from(&dag_test.table)
             .output_offsets(Some(vec![0, 1]))
             .key_ranges(vec![select_key_range])
-            .build_with_start_ts(client.get_ts())
+            .build_with_start_ts(dag_test.client.get_ts())
     };
 
-    let f = async {
-        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
-        let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
-        let (tx, rx) = tokio::sync::oneshot::channel();
+    let cop_resp = dag_test.execute(&ctx, memtable_rows, cs, req);
+    let mut resp = tipb::SelectResponse::default();
+    resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+    let splitter = DagChunkSpliter::new(resp.take_chunks().into(), 2);
 
-        std::thread::spawn(move || {
-            let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
-                req,
-                None,
-                std::time::Duration::new(1, 0),
-                tikv_util::quota_limiter::QuotaLimiter::default().into(),
-                snap,
-            );
-            let result = futures::executor::block_on(f);
-            tx.send(result).unwrap();
+    for r in splitter {
+        info!("{:?}", r);
+    }
+
+    dag_test.shutdown();
+}
+
+#[cfg(test)]
+struct DAGTest {
+    dfs_cfg: DFSConfig,
+    pub table: SimpleTable,
+    cluster: ServerCluster,
+    pub client: ClusterClient,
+}
+
+#[cfg(test)]
+impl DAGTest {
+    pub fn new(table: SimpleTable) -> Self {
+        let dfs_cfg = Self::load_dfs_config();
+        let (_, cluster) = Self::create_cluster(|_, conf| {
+            conf.dfs = dfs_cfg.clone();
         });
+        let client = cluster.new_client();
 
-        let cop_resp = match rx.await.unwrap() {
-            Ok(mut data) => data.consume(),
-            Err(e) => panic!("DAG-select failed: {}", e),
-        };
-        let mut resp = tipb::SelectResponse::default();
-        resp.merge_from_bytes(cop_resp.get_data()).unwrap();
-        let splitter = test_coprocessor::DagChunkSpliter::new(resp.take_chunks().into(), 2);
-        for r in splitter {
-            info!("{:?}", r);
+        Self {
+            dfs_cfg,
+            table,
+            cluster,
+            client,
         }
-    };
+    }
 
-    futures::executor::block_on(f);
+    fn load_dfs_config() -> DFSConfig {
+        let mut dfs_config = DFSConfig::default();
 
-    cluster.stop();
+        // dfs_config.s3_endpoint = "local".to_owned();
+        dfs_config.s3_endpoint = "http://192.168.1.2:8900".to_owned();
+
+        dfs_config.prefix = "cse".to_owned();
+        dfs_config.s3_key_id = "minioadmin".to_owned();
+        dfs_config.s3_secret_key = "minioadmin".to_owned();
+        dfs_config.s3_bucket = "cse".to_owned();
+        dfs_config.s3_region = "local".to_owned();
+
+        dfs_config.zstd_compression_level = "3".to_string();
+
+        info!("using DFSConfig: {:?}", dfs_config);
+
+        dfs_config
+    }
+
+    pub fn insert(&mut self, rows: Vec<(u64, Option<&str>)>) {
+        for (k, v) in rows {
+            let inserter = Insert::new(&mut self.client, &self.table);
+
+            inserter
+                .set(&self.table["k"], Datum::U64(k))
+                .set(&self.table["v"], v.map(str::as_bytes).into())
+                .execute();
+        }
+    }
+
+    pub fn get_key_range(&self, start: i64, end: i64) -> coppb::KeyRange {
+        self.table.get_record_range(start, end)
+    }
+
+    fn create_cluster<F>(update_conf: F) -> (u16, ServerCluster)
+    where
+        F: Fn(u16, &mut tikv::config::TikvConfig),
+    {
+        let node_id = alloc_node_id();
+
+        (node_id, ServerCluster::new(vec![node_id], update_conf))
+    }
+
+    fn fetch_snapshot(
+        &mut self,
+        start_ts: u64,
+        key_ranges: coppb::KeyRange,
+    ) -> (Vec<u8>, Vec<u8>, kvproto::kvrpcpb::Context) {
+        match self
+            .client
+            .get_memtable_snapshot(None, start_ts, vec![key_ranges])
+        {
+            Ok((row_data, cs_data, ctx)) => (row_data, cs_data, ctx),
+            Err(e) => panic!("get_memtable_snapshot failed: {}", e),
+        }
+    }
+
+    pub fn get_dfs(&self) -> Arc<S3Fs> {
+        Arc::new(kvengine::dfs::S3Fs::new(
+            self.dfs_cfg.prefix.clone(),
+            self.dfs_cfg.s3_endpoint.clone(),
+            self.dfs_cfg.s3_key_id.clone(),
+            self.dfs_cfg.s3_secret_key.clone(),
+            self.dfs_cfg.s3_region.clone(),
+            self.dfs_cfg.s3_bucket.clone(),
+        ))
+    }
+
+    pub fn execute(
+        &self,
+        _ctx: &Context,
+        rows: Vec<u8>,
+        cs: Vec<u8>,
+        req: Request,
+    ) -> coppb::Response {
+        let f = async {
+            let snap_access = SnapAccess::construct_snapshot(self.get_dfs(), &rows, &cs).await;
+            let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+
+            std::thread::spawn(move || {
+                let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                    req,
+                    None,
+                    std::time::Duration::new(1, 0),
+                    tikv_util::quota_limiter::QuotaLimiter::default().into(),
+                    snap,
+                );
+                let result = futures::executor::block_on(f);
+                tx.send(result).unwrap();
+            });
+
+            match rx.await.unwrap() {
+                Ok(mut data) => data.consume(),
+                Err(e) => panic!("DAG-select failed: {}", e),
+            }
+        };
+        futures::executor::block_on(f)
+    }
+
+    fn shutdown(&mut self) {
+        self.cluster.stop();
+    }
 }
