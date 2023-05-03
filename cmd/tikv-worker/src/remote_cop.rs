@@ -104,8 +104,11 @@ impl Tikv for CopService {
         let store_id = req.get_context().get_peer().get_store_id();
         let client = self.get_client(store_id);
         let mut delegate_req = DelegateRequest::new();
+        let key_ranges = req.get_ranges().to_vec(); 
+        assert!(key_ranges.len() == 1);
+        let (smallest_key, biggest_key) = (key_ranges[0].start.clone(), key_ranges[0].end.clone());
         delegate_req.set_context(req.get_context().clone());
-        delegate_req.set_ranges(req.get_ranges().to_vec().into());
+        delegate_req.set_ranges(key_ranges.into());
         delegate_req.set_start_ts(req.get_start_ts());
         let max_handle_duration = self.cfg.max_handle_duration;
         let quota_limit = self.quota_limiter.clone();
@@ -119,6 +122,8 @@ impl Tikv for CopService {
                 .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
             let snap_access = kvengine::SnapAccess::construct_snapshot(
                 dfs,
+                smallest_key,
+                biggest_key,
                 &resp.take_mem_table_data(),
                 &resp.take_snapshot(),
             )

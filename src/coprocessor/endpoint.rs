@@ -888,10 +888,7 @@ impl<E: Engine> Endpoint<E> {
                     resp.set_mem_table_data(encoded);
 
                     if let Some(change_set) = snap_access.marshal(ranges.as_slice(), true) {
-                        info!("change_set: {:?}", change_set);
                         resp.set_snapshot(change_set.1);
-                    } else {
-                        info!("change_set: null");
                     }
 
                     Ok(resp)

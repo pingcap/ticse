@@ -1,16 +1,13 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, sync::Arc, thread};
+use std::{collections::BTreeMap, sync::Arc, thread, cmp};
 
 use kvengine::{
     dfs::{DFSConfig, S3Fs},
     table::table::Row,
     SnapAccess,
 };
-use kvproto::{
-    coprocessor::{self as coppb, Request},
-    kvrpcpb::Context,
-};
+use kvproto::coprocessor::{self as coppb, Request};
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use test_cloud_server::{client::ClusterClient, ServerCluster};
@@ -23,7 +20,7 @@ use tidb_query_datatype::{
     expr::EvalContext,
 };
 use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
-use tikv_util::info;
+use tikv_util::{info, quota_limiter::QuotaLimiter, config::ReadableSize};
 use tipb::{Chunk, Executor, Expr};
 
 use crate::alloc_node_id;
@@ -269,7 +266,7 @@ fn test_lock_conflict() {
 }
 
 #[test]
-fn test_build_cloud_store() {
+fn test_analyze_and_checksum() {
     test_util::init_log_for_test();
 
     let dfs_config = load_dfs_config();
@@ -288,8 +285,8 @@ fn test_build_cloud_store() {
         info!("inserted {} rows", i + 1000);
     }
 
-    let key_ranges = create_ranges(10, 20);
-    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
+    let key_range = create_ranges(10, 20);
+    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_range);
 
     print(&rows, &change_set, &ctx);
 
@@ -315,16 +312,24 @@ fn test_build_cloud_store() {
         req.set_context(Default::default());
         req.set_start_ts(200);
 
-        let ranges = vec![t.get_record_range(10, 20)];
+        let key_ranges = vec![t.get_record_range(10, 20)];
+        let (smallest_key, biggest_key) = (key_ranges[0].start.clone(), key_ranges[0].end.clone());
 
-        req.set_ranges(ranges.into());
+        req.set_ranges(key_ranges.into());
         req.set_tp(REQ_TYPE_ANALYZE);
         req.set_data(analy_req.write_to_bytes().unwrap());
 
         let mut remote_req = RemoteAnalysisRequest::default();
         remote_req.req_bytes = req.get_data().to_vec();
 
-        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
+        let snap_access = SnapAccess::construct_snapshot(
+            dfs.clone(),
+            smallest_key,
+            biggest_key,
+            &rows,
+            &change_set,
+        )
+        .await;
         let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
@@ -333,7 +338,7 @@ fn test_build_cloud_store() {
                 req,
                 None,
                 std::time::Duration::default(),
-                tikv_util::quota_limiter::QuotaLimiter::default().into(),
+                QuotaLimiter::default().into(),
                 snap,
             );
             let result = futures::executor::block_on(f);
@@ -355,13 +360,21 @@ fn test_build_cloud_store() {
         req.set_context(ctx);
         req.set_start_ts(200);
 
-        let ranges = vec![t.get_record_range(10, 20)];
+        let key_ranges = vec![t.get_record_range(20, 30)];
+        let (smallest_key, biggest_key) = (key_ranges[0].start.clone(), key_ranges[0].end.clone());
 
-        req.set_ranges(ranges.into());
+        req.set_ranges(key_ranges.into());
         req.set_tp(REQ_TYPE_CHECKSUM);
         req.set_data(checksum.write_to_bytes().unwrap());
 
-        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
+        let snap_access = SnapAccess::construct_snapshot(
+            dfs.clone(),
+            smallest_key,
+            biggest_key,
+            &rows,
+            &change_set,
+        )
+        .await;
         let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
@@ -370,7 +383,7 @@ fn test_build_cloud_store() {
                 req,
                 None,
                 std::time::Duration::default(),
-                tikv_util::quota_limiter::QuotaLimiter::default().into(),
+                QuotaLimiter::default().into(),
                 snap,
             );
             let result = futures::executor::block_on(f);
@@ -491,12 +504,12 @@ fn test_stack_guard() {
         (5, Some("v:1"), 1),
     ];
 
-    let mut dag_test = DAGTest::new(ProductTable::new());
+    let mut dag_test = DagTest::new(ProductTable::new());
 
     dag_test.insert(&rows);
 
     let select_key_range = dag_test.get_key_range_all();
-    let (memtable_rows, cs, ctx) = dag_test.fetch_snapshot(100, select_key_range);
+    let snapshot = dag_test.fetch_snapshot(100, vec![select_key_range]);
 
     let req = {
         let mut expr = Expr::default();
@@ -515,7 +528,8 @@ fn test_stack_guard() {
         req
     };
 
-    match dag_test.execute(&ctx, memtable_rows, cs, req) {
+    let quota_limiter = Arc::new(QuotaLimiter::default());
+    match dag_test.execute(snapshot, quota_limiter, req) {
         Ok(_) => panic!("Should fail"),
         Err(e) => info!("E: {}", e),
     }
@@ -524,11 +538,11 @@ fn test_stack_guard() {
 }
 
 #[test]
-fn test_select_range_scan() {
+fn test_select_all_scan() {
     test_util::init_log_for_test();
 
     let rows = vec![
-        (1, Some("v:1"), 1 as i64),
+        (1, Some("v:1"), 1),
         (2, Some("v:2"), 1),
         (3, Some("v:3"), 1),
         (4, Some("v:4"), 1),
@@ -536,33 +550,48 @@ fn test_select_range_scan() {
         (6, Some("v:6"), 1),
     ];
 
-    let mut dag_test = DAGTest::new(ProductTable::new());
+    let mut dag_test = DagTest::new(ProductTable::new());
 
     dag_test.insert(&rows);
 
-    let select_key_range = dag_test.get_key_range(2, 5);
-    let (memtable_rows, cs, ctx) = dag_test.fetch_snapshot(100, select_key_range);
-    let select_key_range = dag_test.get_key_range(2, 4);
+    let select_key_range = dag_test.get_key_range_all();
+    let snapshot = dag_test.fetch_snapshot(100, vec![select_key_range]);
 
     let req = {
         DagSelect::from(&dag_test.table)
             .output_offsets(Some(vec![0, 1, 2]))
-            .key_ranges(vec![select_key_range])
+            .key_ranges(vec![dag_test.get_key_range_all()])
             .build_with_start_ts(dag_test.client.get_ts())
     };
 
-    let cop_resp = match dag_test.execute(&ctx, memtable_rows, cs, req) {
+    let quota_limiter = Arc::new(QuotaLimiter::default());
+    quota_limiter.set_read_bandwidth_limit(ReadableSize::kb(1), true);
+
+    let cop_resp = match dag_test.execute(snapshot, quota_limiter.clone(), req) {
         Ok(resp) => resp,
         Err(e) => panic!("{}", e),
     };
 
     let mut resp = tipb::SelectResponse::default();
     resp.merge_from_bytes(cop_resp.get_data()).unwrap();
-    let splitter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
 
-    for r in splitter {
-        info!("{:?}", r);
+    let mut total_chunk_size = 0;
+    for chunk in resp.get_chunks() {
+        total_chunk_size += chunk.get_rows_data().len();
     }
+
+    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
+    for (row, (id, name, cnt)) in spliter.zip(rows) {
+        let name_datum = name.map(|s| s.as_bytes()).into();
+        let expected_encoded = datum::encode_value(
+            &mut EvalContext::default(),
+            &[Datum::I64(id), name_datum, cnt.into()],
+        )
+        .unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
+        assert_eq!(result_encoded, &*expected_encoded);
+    }
+    assert_eq!(quota_limiter.total_read_bytes_consumed(true), total_chunk_size); // the consume_sample is called due to read bytes quota
 
     dag_test.shutdown();
 }
@@ -579,7 +608,7 @@ fn test_batch_row_limit() {
     ];
     let batch_row_limit = 3;
     let chunk_datum_limit = batch_row_limit * 3; // we have 3 fields.
-    let mut dag_test = DAGTest::new(ProductTable::new());
+    let mut dag_test = DagTest::new(ProductTable::new());
 
     dag_test.insert(&rows);
 
@@ -588,9 +617,9 @@ fn test_batch_row_limit() {
 
     let req = DagSelect::from(&dag_test.table).build();
     let select_key_range = dag_test.get_key_range_all();
-    let (memtable_rows, cs, ctx) = dag_test.fetch_snapshot(100, select_key_range);
-
-    let cop_resp = match dag_test.execute(&ctx, memtable_rows, cs, req) {
+    let snapshot = dag_test.fetch_snapshot(100, vec![select_key_range]);
+    let quota_limiter = Arc::new(QuotaLimiter::default());
+    let cop_resp = match dag_test.execute(snapshot, quota_limiter, req) {
         Ok(resp) => resp,
         Err(e) => panic!("{}", e),
     };
@@ -615,9 +644,32 @@ fn test_batch_row_limit() {
 
     dag_test.shutdown();
 }
-
 #[cfg(test)]
-struct DAGTest {
+struct DagTestSnapshot {
+    key_ranges: Vec<coppb::KeyRange>,
+    memtable_rows: Vec<u8>,
+    cs: Vec<u8>,
+    _ctx: kvproto::kvrpcpb::Context,
+}
+
+impl DagTestSnapshot {
+    pub fn get_smallest_biggest_key(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut smallest_key = vec![];
+        let mut biggest_key = vec![];
+
+        for key_range in &self.key_ranges {
+            if smallest_key.is_empty() || smallest_key > key_range.start {
+                smallest_key = key_range.start.clone();
+            }
+            if biggest_key.is_empty() || biggest_key > key_range.end {
+                biggest_key = key_range.end.clone();
+            }
+        }
+        (smallest_key, biggest_key)
+    }
+}
+#[cfg(test)]
+struct DagTest {
     dfs_cfg: DFSConfig,
     pub table: ProductTable,
     cluster: ServerCluster,
@@ -625,7 +677,7 @@ struct DAGTest {
 }
 
 #[cfg(test)]
-impl DAGTest {
+impl DagTest {
     pub fn new(table: ProductTable) -> Self {
         let dfs_cfg = Self::load_dfs_config();
         let (_, cluster) = Self::create_cluster(|_, conf| {
@@ -692,13 +744,18 @@ impl DAGTest {
     fn fetch_snapshot(
         &mut self,
         start_ts: u64,
-        key_ranges: coppb::KeyRange,
-    ) -> (Vec<u8>, Vec<u8>, kvproto::kvrpcpb::Context) {
+        key_ranges: Vec<coppb::KeyRange>,
+    ) -> DagTestSnapshot {
         match self
             .client
-            .get_memtable_snapshot(None, start_ts, vec![key_ranges])
+            .get_memtable_snapshot(None, start_ts, key_ranges.clone())
         {
-            Ok((row_data, cs_data, ctx)) => (row_data, cs_data, ctx),
+            Ok((memtable_rows, cs, ctx)) => DagTestSnapshot {
+                key_ranges,
+                memtable_rows,
+                cs,
+                _ctx: ctx,
+            },
             Err(e) => panic!("get_memtable_snapshot failed: {}", e),
         }
     }
@@ -716,13 +773,21 @@ impl DAGTest {
 
     pub fn execute(
         &self,
-        _ctx: &Context,
-        rows: Vec<u8>,
-        cs: Vec<u8>,
+        snapshot: DagTestSnapshot,
+        quota_limiter: Arc<QuotaLimiter>,
         req: Request,
     ) -> Result<coppb::Response, tikv::coprocessor::Error> {
+        let (smallest_key, biggest_key) = snapshot.get_smallest_biggest_key();
+
         let f = async {
-            let snap_access = SnapAccess::construct_snapshot(self.get_dfs(), &rows, &cs).await;
+            let snap_access = SnapAccess::construct_snapshot(
+                self.get_dfs(),
+                smallest_key,
+                biggest_key,
+                &snapshot.memtable_rows,
+                &snapshot.cs,
+            )
+            .await;
             let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
             let (tx, rx) = tokio::sync::oneshot::channel();
 
@@ -731,7 +796,7 @@ impl DAGTest {
                     req,
                     None,
                     std::time::Duration::new(1, 0),
-                    tikv_util::quota_limiter::QuotaLimiter::default().into(),
+                    quota_limiter,
                     snap,
                 );
                 let result = futures::executor::block_on(f);

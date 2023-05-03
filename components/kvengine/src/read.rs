@@ -74,21 +74,35 @@ impl SnapAccess {
     }
 
     pub async fn from_change_set(dfs: Arc<dyn dfs::Dfs>, change_set: pb::ChangeSet) -> Self {
-        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, None).await);
+        let core =
+            Arc::new(SnapAccessCore::from_change_set(dfs, None, None, change_set, None).await);
         Self { core }
     }
 
     pub async fn from_change_set_and_memtable_data(
         dfs: Arc<dyn dfs::Dfs>,
+        smallest_key: Vec<u8>,
+        biggest_key: Vec<u8>,
         change_set: pb::ChangeSet,
         wb: &mut WriteBatch,
     ) -> Self {
-        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, Some(wb)).await);
+        let core = Arc::new(
+            SnapAccessCore::from_change_set(
+                dfs,
+                Some(smallest_key),
+                Some(biggest_key),
+                change_set,
+                Some(wb),
+            )
+            .await,
+        );
         Self { core }
     }
 
     pub async fn construct_snapshot<'a>(
         dfs: Arc<dyn dfs::Dfs>,
+        smallest_key: Vec<u8>,
+        biggest_key: Vec<u8>,
         mem_table_data: &Vec<u8>,
         snapshot: &[u8],
     ) -> Self {
@@ -102,7 +116,8 @@ impl SnapAccess {
         }
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
-        Self::from_change_set_and_memtable_data(dfs, change_set, &mut wb).await
+        Self::from_change_set_and_memtable_data(dfs, smallest_key, biggest_key, change_set, &mut wb)
+            .await
     }
 }
 
@@ -151,6 +166,8 @@ impl SnapAccessCore {
 
     pub async fn from_change_set(
         dfs: Arc<dyn dfs::Dfs>,
+        smallest_key: Option<Vec<u8>>,
+        biggest_key: Option<Vec<u8>>,
         change_set: pb::ChangeSet,
         wb: Option<&mut WriteBatch>,
     ) -> Self {
@@ -161,12 +178,13 @@ impl SnapAccessCore {
         let (start, end) = if let Some(wb) = wb {
             let mem_tbl = mem_tbls[0].get_cf(WRITE_CF);
             mem_tbl.put_batch(wb, None, WRITE_CF);
+            // Insert a dummy record, that should be ignored, so that we
+            // don't have to fiddle too much with the code below.
             ids.insert(0, 0);
-            (mem_tbl.get_smallest_key(), mem_tbl.get_biggest_key())
+            (smallest_key.unwrap(), biggest_key.unwrap())
         } else {
             (vec![], vec![])
         };
-        info!("mem_tbl: {:?}, {:?}", start, end);
         if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             for l0 in snap.get_l0_creates() {
