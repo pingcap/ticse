@@ -156,7 +156,6 @@ fn handle_qe_response(
             if let Some(v) = data_version {
                 resp.set_cache_last_version(v);
             }
-            info!("resp: {:?}", resp);
             Ok(resp)
         }
         Err(err) => match *err.0 {

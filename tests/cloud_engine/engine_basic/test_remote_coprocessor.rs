@@ -583,9 +583,7 @@ fn test_select_range_scan() {
     }
 
     let select_key_range = tbl.get_record_range(2, 5);
-    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, select_key_range);
-
-    print_simple_table_rows(&rows, &change_set, &ctx);
+    let (rows, change_set, _ctx) = fetch_snapshot(&mut client, 100, select_key_range);
 
     let dfs = Arc::new(kvengine::dfs::S3Fs::new(
         dfs_config.prefix,
@@ -604,8 +602,6 @@ fn test_select_range_scan() {
             .key_ranges(vec![select_key_range])
             .build_with_start_ts(client.get_ts())
     };
-
-    info!("Request: {:?}", req);
 
     let f = async {
         let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
@@ -628,12 +624,11 @@ fn test_select_range_scan() {
             Ok(mut data) => data.consume(),
             Err(e) => panic!("DAG-select failed: {}", e),
         };
-        info!("DAG-select Ok: cop_resp: {:?}", cop_resp.get_data());
         let mut resp = tipb::SelectResponse::default();
         resp.merge_from_bytes(cop_resp.get_data()).unwrap();
         let splitter = test_coprocessor::DagChunkSpliter::new(resp.take_chunks().into(), 2);
         for r in splitter {
-            info!("-------- r: {:?}", r);
+            info!("{:?}", r);
         }
     };
 

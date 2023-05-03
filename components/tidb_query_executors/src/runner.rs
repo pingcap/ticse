@@ -517,7 +517,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
                 sel_resp.set_warnings(warnings.warnings.into());
                 sel_resp.set_warning_count(warnings.warning_cnt as i64);
-                tikv_util::info!("+++ {:?}, {:?}", sel_resp, range);
                 return Ok((sel_resp, range));
             }
 
