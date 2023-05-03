@@ -18,10 +18,13 @@ use test_coprocessor::{
     next_id, Column, ColumnBuilder, DagChunkSpliter, DagSelect, Table, TableBuilder, TYPE_LONG,
     TYPE_VAR_CHAR,
 };
-use tidb_query_datatype::{codec::Datum, expr::EvalContext};
+use tidb_query_datatype::{
+    codec::{datum, Datum},
+    expr::EvalContext,
+};
 use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::info;
-use tipb::{Executor, Expr};
+use tipb::{Chunk, Executor, Expr};
 
 use crate::alloc_node_id;
 
@@ -108,6 +111,14 @@ impl Breakpoint {
         for (failpoint, __) in fail::list() {
             println!("failpoint: {}", failpoint);
         }
+    }
+}
+
+fn check_chunk_datum_count(chunks: &[Chunk], datum_limit: usize) {
+    let mut iter = chunks.iter();
+    let res = iter.any(|x| datum::decode(&mut x.get_rows_data()).unwrap().len() != datum_limit);
+    if res {
+        assert!(iter.next().is_none());
     }
 }
 
@@ -378,11 +389,7 @@ fn test_build_cloud_store() {
 }
 
 #[cfg(test)]
-fn print_simple_table_rows(
-    row_data: &Vec<u8>,
-    change_set_data: &[u8],
-    ctx: &kvproto::kvrpcpb::Context,
-) {
+fn print_rows(row_data: &Vec<u8>, change_set_data: &[u8], ctx: &kvproto::kvrpcpb::Context) {
     let rows: Vec<Row> = bincode::deserialize(row_data.as_slice()).unwrap();
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(change_set_data).unwrap();
@@ -451,9 +458,7 @@ impl<'a> Insert<'a> {
 
             v.push(handle.clone());
 
-            let encoded =
-                tidb_query_datatype::codec::datum::encode_key(&mut EvalContext::default(), &v)
-                    .unwrap();
+            let encoded = datum::encode_key(&mut EvalContext::default(), &v).unwrap();
             let idx_key = tidb_query_datatype::codec::table::encode_index_seek_key(
                 self.table.id,
                 id,
@@ -486,82 +491,36 @@ fn test_stack_guard() {
         (5, Some("v:1"), 1),
     ];
 
-    let dfs_config = load_dfs_config();
+    let mut dag_test = DAGTest::new(ProductTable::new());
 
-    let (_, mut cluster) = create_cluster(|_, conf| {
-        conf.dfs = dfs_config.clone();
-    });
+    dag_test.insert(&rows);
 
-    let _pd_client = cluster.get_pd_client();
-    let mut client = cluster.new_client();
-    let tbl = ProductTable::new();
+    let select_key_range = dag_test.get_key_range_all();
+    let (memtable_rows, cs, ctx) = dag_test.fetch_snapshot(100, select_key_range);
 
-    for (k, v, c) in rows {
-        let inserter = Insert::new(&mut client, &tbl);
-
-        inserter
-            .set(&tbl["id"], Datum::I64(k))
-            .set(&tbl["name"], v.map(str::as_bytes).into())
-            .set(&tbl["count"], Datum::I64(c))
-            .execute();
-    }
-
-    let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, tbl.get_record_range_all());
-
-    print_simple_table_rows(&rows, &change_set, &ctx);
-
-    let dfs = Arc::new(kvengine::dfs::S3Fs::new(
-        dfs_config.prefix,
-        dfs_config.s3_endpoint,
-        dfs_config.s3_key_id,
-        dfs_config.s3_secret_key,
-        dfs_config.s3_region,
-        dfs_config.s3_bucket,
-    ));
-
-    let f = async {
-        let req = {
-            let mut expr = Expr::default();
-            for _ in 0..101 {
-                let mut e = Expr::default();
-                e.mut_children().push(expr);
-                expr = e;
-            }
-            let mut e = Executor::default();
-            e.mut_selection().mut_conditions().push(expr);
-            let mut dag = tipb::DagRequest::default();
-            dag.mut_executors().push(e);
-            let mut req = coppb::Request::default();
-            req.set_tp(REQ_TYPE_DAG);
-            req.set_data(dag.write_to_bytes().unwrap());
-            req
-        };
-
-        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
-        let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-
-        std::thread::spawn(move || {
-            let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
-                req,
-                None,
-                std::time::Duration::default(),
-                tikv_util::quota_limiter::QuotaLimiter::default().into(),
-                snap,
-            );
-            let result = futures::executor::block_on(f);
-            tx.send(result).unwrap();
-        });
-
-        match rx.await.unwrap() {
-            Ok(data) => panic!("DAG Ok: {:?}", data),
-            Err(e) => info!("DAG failed: {}", e),
+    let req = {
+        let mut expr = Expr::default();
+        for _ in 0..101 {
+            let mut e = Expr::default();
+            e.mut_children().push(expr);
+            expr = e;
         }
+        let mut e = Executor::default();
+        e.mut_selection().mut_conditions().push(expr);
+        let mut dag = tipb::DagRequest::default();
+        dag.mut_executors().push(e);
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DAG);
+        req.set_data(dag.write_to_bytes().unwrap());
+        req
     };
 
-    futures::executor::block_on(f);
+    match dag_test.execute(&ctx, memtable_rows, cs, req) {
+        Ok(_) => panic!("Should fail"),
+        Err(e) => info!("E: {}", e),
+    }
 
-    cluster.stop();
+    dag_test.shutdown();
 }
 
 #[test]
@@ -569,7 +528,7 @@ fn test_select_range_scan() {
     test_util::init_log_for_test();
 
     let rows = vec![
-        (1, Some("v:1"), 1),
+        (1, Some("v:1"), 1 as i64),
         (2, Some("v:2"), 1),
         (3, Some("v:3"), 1),
         (4, Some("v:4"), 1),
@@ -579,7 +538,7 @@ fn test_select_range_scan() {
 
     let mut dag_test = DAGTest::new(ProductTable::new());
 
-    dag_test.insert(rows);
+    dag_test.insert(&rows);
 
     let select_key_range = dag_test.get_key_range(2, 5);
     let (memtable_rows, cs, ctx) = dag_test.fetch_snapshot(100, select_key_range);
@@ -592,13 +551,66 @@ fn test_select_range_scan() {
             .build_with_start_ts(dag_test.client.get_ts())
     };
 
-    let cop_resp = dag_test.execute(&ctx, memtable_rows, cs, req);
+    let cop_resp = match dag_test.execute(&ctx, memtable_rows, cs, req) {
+        Ok(resp) => resp,
+        Err(e) => panic!("{}", e),
+    };
+
     let mut resp = tipb::SelectResponse::default();
     resp.merge_from_bytes(cop_resp.get_data()).unwrap();
     let splitter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
 
     for r in splitter {
         info!("{:?}", r);
+    }
+
+    dag_test.shutdown();
+}
+
+#[test]
+fn test_batch_row_limit() {
+    test_util::init_log_for_test();
+
+    let rows = vec![
+        (1, Some("name:0"), 2),
+        (2, Some("name:4"), 3),
+        (4, Some("name:3"), 1),
+        (5, Some("name:1"), 4),
+    ];
+    let batch_row_limit = 3;
+    let chunk_datum_limit = batch_row_limit * 3; // we have 3 fields.
+    let mut dag_test = DAGTest::new(ProductTable::new());
+
+    dag_test.insert(&rows);
+
+    // let mut cfg = Config::default();
+    // cfg.end_point_batch_row_limit = batch_row_limit;
+
+    let req = DagSelect::from(&dag_test.table).build();
+    let select_key_range = dag_test.get_key_range_all();
+    let (memtable_rows, cs, ctx) = dag_test.fetch_snapshot(100, select_key_range);
+
+    let cop_resp = match dag_test.execute(&ctx, memtable_rows, cs, req) {
+        Ok(resp) => resp,
+        Err(e) => panic!("{}", e),
+    };
+
+    let mut resp = tipb::SelectResponse::default();
+
+    check_chunk_datum_count(resp.get_chunks(), chunk_datum_limit);
+    resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+
+    let splitter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
+
+    for (row, (id, name, count)) in splitter.zip(rows) {
+        let name_datum = name.map(|s| s.as_bytes()).into();
+        let expected_encoded = datum::encode_value(
+            &mut EvalContext::default(),
+            &[Datum::I64(id), name_datum, count.into()],
+        )
+        .unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
+        assert_eq!(result_encoded, &*expected_encoded);
     }
 
     dag_test.shutdown();
@@ -648,20 +660,24 @@ impl DAGTest {
         dfs_config
     }
 
-    pub fn insert(&mut self, rows: Vec<(u64, Option<&str>, u64)>) {
+    pub fn insert(&mut self, rows: &Vec<(i64, Option<&str>, i64)>) {
         for (k, v, c) in rows {
             let inserter = Insert::new(&mut self.client, &self.table);
 
             inserter
-                .set(&self.table["id"], Datum::U64(k))
+                .set(&self.table["id"], Datum::I64(*k))
                 .set(&self.table["name"], v.map(str::as_bytes).into())
-                .set(&self.table["count"], Datum::U64(c))
+                .set(&self.table["count"], Datum::I64(*c))
                 .execute();
         }
     }
 
     pub fn get_key_range(&self, start: i64, end: i64) -> coppb::KeyRange {
         self.table.get_record_range(start, end)
+    }
+
+    pub fn get_key_range_all(&self) -> coppb::KeyRange {
+        self.table.get_record_range_all()
     }
 
     fn create_cluster<F>(update_conf: F) -> (u16, ServerCluster)
@@ -704,7 +720,7 @@ impl DAGTest {
         rows: Vec<u8>,
         cs: Vec<u8>,
         req: Request,
-    ) -> coppb::Response {
+    ) -> Result<coppb::Response, tikv::coprocessor::Error> {
         let f = async {
             let snap_access = SnapAccess::construct_snapshot(self.get_dfs(), &rows, &cs).await;
             let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
@@ -723,8 +739,8 @@ impl DAGTest {
             });
 
             match rx.await.unwrap() {
-                Ok(mut data) => data.consume(),
-                Err(e) => panic!("DAG-select failed: {}", e),
+                Ok(mut data) => Ok(data.consume()),
+                Err(e) => Err(e),
             }
         };
         futures::executor::block_on(f)
