@@ -557,7 +557,7 @@ fn test_lost_tombstone_issue() {
     cf_builder.add_table(new_table(13, 120, 200, 103, false), 1);
     let data = ShardData::new(
         shard.range.clone(),
-        DeletePrefixes::default(),
+        DeletePrefixes::new_with_inner_key_off(0),
         None,
         false,
         vec![CfTable::new()],

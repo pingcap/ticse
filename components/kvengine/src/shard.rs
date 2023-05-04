@@ -1138,7 +1138,7 @@ pub fn get_splitting_start_end<'a: 'b, 'b>(
     (start_key, end_key)
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DeletePrefixes {
     pub(crate) prefixes: Vec<Vec<u8>>,
     // prefixes_nexts are prefix-next keys of prefixes, i.e., [prefixes[i], prefixes_nexts[i]) is

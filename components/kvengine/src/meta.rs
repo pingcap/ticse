@@ -207,7 +207,7 @@ impl ShardMeta {
                         .properties
                         .get(DEL_PREFIXES_KEY)
                         .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
-                        .unwrap_or_default()
+                        .unwrap()
                         .merge(prefix)
                         .marshal(),
                 );

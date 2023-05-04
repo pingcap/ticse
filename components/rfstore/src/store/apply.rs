@@ -478,8 +478,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         cl: &CustomRaftLog<'_>,
     ) -> Result<(RaftCmdResponse, ApplyResult)> {
-        let shard_id = self.region.get_id();
-        let wb = ctx.wb.get_engine_wb(shard_id);
+        let wb = ctx.wb.get_engine_wb(self.region.get_id());
         let engine = &ctx.engine;
         let log_index = ctx.exec_log_index;
         wb.set_sequence(log_index);
