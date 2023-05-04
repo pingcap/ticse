@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, sync::Arc, thread, cmp};
+use std::{cmp, collections::BTreeMap, sync::Arc, thread};
 
 use kvengine::{
     dfs::{DFSConfig, S3Fs},
@@ -20,10 +20,24 @@ use tidb_query_datatype::{
     expr::EvalContext,
 };
 use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
-use tikv_util::{info, quota_limiter::QuotaLimiter, config::ReadableSize};
+use tikv_util::{config::ReadableSize, info, quota_limiter::QuotaLimiter};
 use tipb::{Chunk, Executor, Expr};
 
 use crate::alloc_node_id;
+
+// sort_by sorts the `$v`(a vector of `Vec<Datum>`) by the $index elements in
+/// `Vec<Datum>`
+macro_rules! sort_by {
+    ($v:ident, $index:expr, $t:ident) => {
+        $v.sort_by(|a, b| match (&a[$index], &b[$index]) {
+            (Datum::Null, Datum::Null) => std::cmp::Ordering::Equal,
+            (Datum::$t(a), Datum::$t(b)) => a.cmp(&b),
+            (Datum::Null, _) => std::cmp::Ordering::Less,
+            (_, Datum::Null) => std::cmp::Ordering::Greater,
+            _ => unreachable!(),
+        });
+    };
+}
 
 // FIXME: The break points don't work and so the test fails.
 pub struct ProductTable(test_coprocessor::Table);
@@ -401,24 +415,6 @@ fn test_analyze_and_checksum() {
     cluster.stop();
 }
 
-#[cfg(test)]
-fn print_rows(row_data: &Vec<u8>, change_set_data: &[u8], ctx: &kvproto::kvrpcpb::Context) {
-    let rows: Vec<Row> = bincode::deserialize(row_data.as_slice()).unwrap();
-    let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(change_set_data).unwrap();
-
-    info!("Number of rows: {}", rows.len());
-    for row in rows {
-        info!(
-            "{:?} : {:?} => {:?}",
-            row.key,
-            row.user_meta,
-            std::str::from_utf8(&row.value).unwrap()
-        );
-    }
-    info!("changeset: {:?}, ctx: {:?}", change_set, ctx);
-}
-
 pub struct Insert<'a> {
     client: &'a mut ClusterClient,
     table: &'a Table,
@@ -591,7 +587,10 @@ fn test_select_all_scan() {
         let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
         assert_eq!(result_encoded, &*expected_encoded);
     }
-    assert_eq!(quota_limiter.total_read_bytes_consumed(true), total_chunk_size); // the consume_sample is called due to read bytes quota
+    assert_eq!(
+        quota_limiter.total_read_bytes_consumed(true),
+        total_chunk_size
+    ); // the consume_sample is called due to read bytes quota
 
     dag_test.shutdown();
 }
@@ -644,6 +643,110 @@ fn test_batch_row_limit() {
 
     dag_test.shutdown();
 }
+
+// FIXME: Relies on: parse_and_handle_unary_request
+// #[test]
+// fn test_scan_detail() {
+// test_util::init_log_for_test();
+
+// let rows = vec![
+// (1, Some("name:0"), 2),
+// (2, Some("name:4"), 3),
+// (4, Some("name:3"), 1),
+// (5, Some("name:1"), 4),
+// ];
+
+// let mut dag_test = DagTest::new(ProductTable::new());
+
+// dag_test.insert(&rows);
+
+// let mut cfg = Config::default();
+// cfg.end_point_batch_row_limit = 50;
+
+// let reqs = vec![
+// DagSelect::from(&dag_test.table).build(),
+// DagSelect::from_index(&dag_test.table, &dag_test.table["name"]).build(),
+// ];
+
+// for mut req in reqs {
+// req.mut_context().set_record_scan_stat(true);
+// req.mut_context().set_record_time_stat(true);
+
+// let select_key_range = dag_test.get_key_range_all();
+// let snapshot = dag_test.fetch_snapshot(100, vec![select_key_range]);
+
+// snapshot.print_to_info();
+
+// let quota_limiter = Arc::new(QuotaLimiter::default());
+// FIXME: This will not work, we need to call: parse_and_handle_unary_request
+// let cop_resp = match dag_test.execute(snapshot, quota_limiter, req) {
+// Ok(resp) => resp,
+// Err(e) => panic!("{}", e),
+// };
+
+// assert!(cop_resp.get_exec_details().has_time_detail());
+// let scan_detail = cop_resp.get_exec_details().get_scan_detail();
+// Values would occur in data cf are inlined in write cf.
+// assert_eq!(scan_detail.get_write().get_total(), 5);
+// assert_eq!(scan_detail.get_write().get_processed(), 4);
+// assert_eq!(scan_detail.get_lock().get_total(), 1);
+
+// assert!(cop_resp.get_exec_details_v2().has_time_detail());
+// let scan_detail_v2 = cop_resp.get_exec_details_v2().get_scan_detail_v2();
+// assert_eq!(scan_detail_v2.get_total_versions(), 5);
+// assert_eq!(scan_detail_v2.get_processed_versions(), 4);
+// assert!(scan_detail_v2.get_processed_versions_size() > 0);
+// }
+// }
+
+#[test]
+fn test_group_by() {
+    test_util::init_log_for_test();
+
+    let rows = vec![
+        (1, Some("name:0"), 2),
+        (2, Some("name:2"), 3),
+        (4, Some("name:0"), 1),
+        (5, Some("name:1"), 4),
+    ];
+
+    let mut dag_test = DagTest::new(ProductTable::new());
+
+    dag_test.insert(&rows);
+
+    // for dag
+    let req = DagSelect::from(&dag_test.table)
+        .group_by(&[&dag_test.table["name"]])
+        .output_offsets(Some(vec![0]))
+        .build();
+
+    let select_key_range = dag_test.get_key_range_all();
+    let snapshot = dag_test.fetch_snapshot(100, vec![select_key_range]);
+    let quota_limiter = Arc::new(QuotaLimiter::default());
+    let cop_resp = match dag_test.execute(snapshot, quota_limiter, req) {
+        Ok(resp) => resp,
+        Err(e) => panic!("{}", e),
+    };
+
+    let mut resp = tipb::SelectResponse::default();
+    resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+
+    // should only have name:0, name:2 and name:1
+    let mut row_count = 0;
+    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 1);
+    let mut results = spliter.collect::<Vec<Vec<Datum>>>();
+    sort_by!(results, 0, Bytes);
+    for (row, name) in results.iter().zip(&[b"name:0", b"name:1", b"name:2"]) {
+        let expected_encoded =
+            datum::encode_value(&mut EvalContext::default(), &[Datum::Bytes(name.to_vec())])
+                .unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), row).unwrap();
+        assert_eq!(result_encoded, &*expected_encoded);
+        row_count += 1;
+    }
+    assert_eq!(row_count, 3);
+}
+
 #[cfg(test)]
 struct DagTestSnapshot {
     key_ranges: Vec<coppb::KeyRange>,
@@ -667,7 +770,28 @@ impl DagTestSnapshot {
         }
         (smallest_key, biggest_key)
     }
+
+    fn print_to_info(&self) {
+        let rows: Vec<Row> = bincode::deserialize(self.memtable_rows.as_slice()).unwrap();
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.merge_from_bytes(&self.cs).unwrap();
+        info!(
+            "changeset: {:?}, ctx: {:?}, rows.len: {}",
+            self.cs,
+            self._ctx,
+            rows.len()
+        );
+        for row in rows {
+            info!(
+                "{:?} : {:?} => {:?}",
+                row.key,
+                row.user_meta,
+                std::str::from_utf8(&row.value).unwrap()
+            );
+        }
+    }
 }
+
 #[cfg(test)]
 struct DagTest {
     dfs_cfg: DFSConfig,
