@@ -3072,6 +3072,7 @@ dependencies = [
 name = "kvengine"
 version = "0.0.1"
 dependencies = [
+ "api_version",
  "async-trait",
  "aws",
  "bincode",
@@ -7349,6 +7350,7 @@ dependencies = [
  "kvengine",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
  "native_br",
  "pd_client",
  "prometheus",
