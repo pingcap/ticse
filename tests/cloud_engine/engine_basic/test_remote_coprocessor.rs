@@ -745,9 +745,283 @@ fn test_group_by() {
         row_count += 1;
     }
     assert_eq!(row_count, 3);
+
+    dag_test.shutdown();
+}
+
+#[test]
+fn test_aggr_count() {
+    test_util::init_log_for_test();
+
+    let rows = vec![
+        (1, Some("name:0"), 2),
+        (2, Some("name:3"), 3),
+        (4, Some("name:0"), 1),
+        (5, Some("name:5"), 4),
+        (6, Some("name:5"), 4),
+        (7, None, 4),
+    ];
+
+    let mut dag_test = DagTest::new(ProductTable::new());
+
+    dag_test.insert(&rows);
+
+    let exp = vec![
+        (Datum::Null, 1),
+        (Datum::Bytes(b"name:0".to_vec()), 2),
+        (Datum::Bytes(b"name:3".to_vec()), 1),
+        (Datum::Bytes(b"name:5".to_vec()), 2),
+    ];
+
+    // for dag
+    let req = DagSelect::from(&dag_test.table)
+        .count(&dag_test.table["count"])
+        .group_by(&[&dag_test.table["name"]])
+        .output_offsets(Some(vec![0, 1]))
+        .build();
+
+    let select_key_range = dag_test.get_key_range_all();
+    let snapshot = dag_test.fetch_snapshot(100, vec![select_key_range]);
+    let quota_limiter = Arc::new(QuotaLimiter::default());
+    let cop_resp = match dag_test.execute(snapshot.clone(), quota_limiter.clone(), req) {
+        Ok(resp) => resp,
+        Err(e) => panic!("{}", e),
+    };
+
+    let mut resp = tipb::SelectResponse::default();
+    resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+
+    let mut row_count = 0;
+    let exp_len = exp.len();
+    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 2);
+    let mut results = spliter.collect::<Vec<Vec<Datum>>>();
+    sort_by!(results, 1, Bytes);
+    for (row, (name, cnt)) in results.iter().zip(exp) {
+        let expected_datum = vec![Datum::U64(cnt), name];
+        let expected_encoded =
+            datum::encode_value(&mut EvalContext::default(), &expected_datum).unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), row).unwrap();
+        assert_eq!(&*result_encoded, &*expected_encoded);
+        row_count += 1;
+    }
+    assert_eq!(row_count, exp_len);
+
+    let exp = vec![
+        (vec![Datum::Null, Datum::I64(4)], 1),
+        (vec![Datum::Bytes(b"name:0".to_vec()), Datum::I64(1)], 1),
+        (vec![Datum::Bytes(b"name:0".to_vec()), Datum::I64(2)], 1),
+        (vec![Datum::Bytes(b"name:3".to_vec()), Datum::I64(3)], 1),
+        (vec![Datum::Bytes(b"name:5".to_vec()), Datum::I64(4)], 2),
+    ];
+
+    // for dag
+    let req = DagSelect::from(&dag_test.table)
+        .count(&dag_test.table["id"])
+        .group_by(&[&dag_test.table["name"], &dag_test.table["count"]])
+        .build();
+
+    let cop_resp = match dag_test.execute(snapshot, quota_limiter, req) {
+        Ok(resp) => resp,
+        Err(e) => panic!("{}", e),
+    };
+
+    let mut resp = tipb::SelectResponse::default();
+    resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+
+    let mut row_count = 0;
+    let exp_len = exp.len();
+    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
+    let mut results = spliter.collect::<Vec<Vec<Datum>>>();
+    sort_by!(results, 1, Bytes);
+    for (row, (gk_data, cnt)) in results.iter().zip(exp) {
+        let mut expected_datum = vec![Datum::U64(cnt)];
+        expected_datum.extend_from_slice(gk_data.as_slice());
+        let expected_encoded =
+            datum::encode_value(&mut EvalContext::default(), &expected_datum).unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), row).unwrap();
+        assert_eq!(&*result_encoded, &*expected_encoded);
+        row_count += 1;
+    }
+    assert_eq!(row_count, exp_len);
+
+    dag_test.shutdown();
+}
+
+#[test]
+fn test_aggr_first() {
+    test_util::init_log_for_test();
+
+    let rows = vec![
+        (1, Some("name:0"), 2),
+        (2, Some("name:3"), 3),
+        (3, Some("name:5"), 3),
+        (4, Some("name:0"), 1),
+        (5, Some("name:5"), 4),
+        (6, Some("name:5"), 4),
+        (7, None, 4),
+        (8, None, 5),
+        (9, Some("name:5"), 5),
+        (10, None, 6),
+    ];
+
+    let mut dag_test = DagTest::new(ProductTable::new());
+
+    dag_test.insert(&rows);
+
+    let exp = vec![
+        (Datum::Null, 7),
+        (Datum::Bytes(b"name:0".to_vec()), 1),
+        (Datum::Bytes(b"name:3".to_vec()), 2),
+        (Datum::Bytes(b"name:5".to_vec()), 3),
+    ];
+
+    // for dag
+    let req = DagSelect::from(&dag_test.table)
+        .first(&dag_test.table["id"])
+        .group_by(&[&dag_test.table["name"]])
+        .output_offsets(Some(vec![0, 1]))
+        .build();
+
+    let select_key_range = dag_test.get_key_range_all();
+    let snapshot = dag_test.fetch_snapshot(100, vec![select_key_range]);
+    let quota_limiter = Arc::new(QuotaLimiter::default());
+    let cop_resp = match dag_test.execute(snapshot.clone(), quota_limiter.clone(), req) {
+        Ok(resp) => resp,
+        Err(e) => panic!("{}", e),
+    };
+
+    let mut resp = tipb::SelectResponse::default();
+    resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+
+    let mut row_count = 0;
+    let exp_len = exp.len();
+    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 2);
+    let mut results = spliter.collect::<Vec<Vec<Datum>>>();
+    sort_by!(results, 1, Bytes);
+    for (row, (name, id)) in results.iter().zip(exp) {
+        let expected_datum = vec![Datum::I64(id), name];
+        let expected_encoded =
+            datum::encode_value(&mut EvalContext::default(), &expected_datum).unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), row).unwrap();
+        assert_eq!(&*result_encoded, &*expected_encoded);
+        row_count += 1;
+    }
+    assert_eq!(row_count, exp_len);
+
+    let exp = vec![
+        (5, Datum::Null),
+        (6, Datum::Null),
+        (2, Datum::Bytes(b"name:0".to_vec())),
+        (1, Datum::Bytes(b"name:0".to_vec())),
+        (3, Datum::Bytes(b"name:3".to_vec())),
+        (4, Datum::Bytes(b"name:5".to_vec())),
+    ];
+
+    // for dag
+    let req = DagSelect::from(&dag_test.table)
+        .first(&dag_test.table["name"])
+        .group_by(&[&dag_test.table["count"]])
+        .output_offsets(Some(vec![0, 1]))
+        .build();
+
+    let quota_limiter = Arc::new(QuotaLimiter::default());
+    let cop_resp = match dag_test.execute(snapshot.clone(), quota_limiter.clone(), req) {
+        Ok(resp) => resp,
+        Err(e) => panic!("{}", e),
+    };
+
+    let mut resp = tipb::SelectResponse::default();
+    resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+
+    let mut row_count = 0;
+    let exp_len = exp.len();
+    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 2);
+    let mut results = spliter.collect::<Vec<Vec<Datum>>>();
+    sort_by!(results, 0, Bytes);
+    for (row, (count, name)) in results.iter().zip(exp) {
+        let expected_datum = vec![name, Datum::I64(count)];
+        let expected_encoded =
+            datum::encode_value(&mut EvalContext::default(), &expected_datum).unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), row).unwrap();
+        assert_eq!(&*result_encoded, &*expected_encoded);
+        row_count += 1;
+    }
+    assert_eq!(row_count, exp_len);
+
+    dag_test.shutdown();
+}
+
+#[test]
+fn test_aggr_avg() {
+    test_util::init_log_for_test();
+
+    let rows = vec![
+        (1, Some("name:0"), 2),
+        (2, Some("name:3"), 3),
+        (4, Some("name:0"), 1),
+        (5, Some("name:5"), 4),
+        (6, Some("name:5"), 4),
+        (7, None, 4),
+    ];
+
+    let mut dag_test = DagTest::new(ProductTable::new());
+
+    dag_test.insert(&rows);
+
+    {
+        let table = &dag_test.table;
+        Insert::new(&mut dag_test.client, &dag_test.table)
+            .set(&table["id"], Datum::I64(8))
+            .set(&table["name"], Datum::Bytes(b"name:4".to_vec()))
+            .set(&table["count"], Datum::Null)
+            .execute();
+    }
+
+    let exp = vec![
+        (Datum::Null, (Datum::Dec(4.into()), 1)),
+        (Datum::Bytes(b"name:0".to_vec()), (Datum::Dec(3.into()), 2)),
+        (Datum::Bytes(b"name:3".to_vec()), (Datum::Dec(3.into()), 1)),
+        (Datum::Bytes(b"name:4".to_vec()), (Datum::Null, 0)),
+        (Datum::Bytes(b"name:5".to_vec()), (Datum::Dec(8.into()), 2)),
+    ];
+
+    // for dag
+    let req = DagSelect::from(&dag_test.table)
+        .avg(&dag_test.table["count"])
+        .group_by(&[&dag_test.table["name"]])
+        .build();
+
+    let select_key_range = dag_test.get_key_range_all();
+    let snapshot = dag_test.fetch_snapshot(100, vec![select_key_range]);
+    let quota_limiter = Arc::new(QuotaLimiter::default());
+    let cop_resp = match dag_test.execute(snapshot.clone(), quota_limiter.clone(), req) {
+        Ok(resp) => resp,
+        Err(e) => panic!("{}", e),
+    };
+
+    let mut resp = tipb::SelectResponse::default();
+    resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+
+    let mut row_count = 0;
+    let exp_len = exp.len();
+    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
+    let mut results = spliter.collect::<Vec<Vec<Datum>>>();
+    sort_by!(results, 2, Bytes);
+    for (row, (name, (sum, cnt))) in results.iter().zip(exp) {
+        let expected_datum = vec![Datum::U64(cnt), sum, name];
+        let expected_encoded =
+            datum::encode_value(&mut EvalContext::default(), &expected_datum).unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), row).unwrap();
+        assert_eq!(&*result_encoded, &*expected_encoded);
+        row_count += 1;
+    }
+    assert_eq!(row_count, exp_len);
+
+    dag_test.shutdown();
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone)]
 struct DagTestSnapshot {
     key_ranges: Vec<coppb::KeyRange>,
     memtable_rows: Vec<u8>,
@@ -836,14 +1110,17 @@ impl DagTest {
         dfs_config
     }
 
-    pub fn insert(&mut self, rows: &Vec<(i64, Option<&str>, i64)>) {
-        for (k, v, c) in rows {
-            let inserter = Insert::new(&mut self.client, &self.table);
+    pub fn get_inserter(&mut self) -> Insert {
+        Insert::new(&mut self.client, &self.table)
+    }
 
-            inserter
-                .set(&self.table["id"], Datum::I64(*k))
-                .set(&self.table["name"], v.map(str::as_bytes).into())
-                .set(&self.table["count"], Datum::I64(*c))
+    pub fn insert(&mut self, rows: &Vec<(i64, Option<&str>, i64)>) {
+        let table = &self.table;
+        for (k, v, c) in rows {
+            Insert::new(&mut self.client, &self.table)
+                .set(&table["id"], Datum::I64(*k))
+                .set(&table["name"], v.map(str::as_bytes).into())
+                .set(&table["count"], Datum::I64(*c))
                 .execute();
         }
     }
