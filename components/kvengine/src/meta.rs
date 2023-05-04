@@ -1053,7 +1053,16 @@ mod tests {
 
     #[test]
     fn test_table_overlap() {
-        let range = ShardRange::new(&[10], &[20], 0);
+        test_table_overlap_helper(false);
+        test_table_overlap_helper(true);
+    }
+
+    fn test_table_overlap_helper(enable_inner_key_off: bool) {
+        let range = if enable_inner_key_off {
+            ShardRange::new(&[1, 2, 3, 4, 10], &[1, 2, 3, 4, 20], 4)
+        } else {
+            ShardRange::new(&[10], &[20], 0)
+        };
         let meta = ShardMeta {
             range,
             ..Default::default()
