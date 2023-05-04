@@ -18,9 +18,11 @@ use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
     Engine, Shard, ShardMeta, SnapAccess, UserMeta,
 };
+use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
 use native_br::{
     common::create_pd_client, restore::get_cluster_backup_meta, restore_keyspace::BackupCluster,
 };
+use protobuf::Message;
 use schema::schema::DbInfo;
 use security::SecurityConfig;
 use tidb_query_datatype::codec::{
@@ -51,7 +53,7 @@ pub struct CheckTableArgs {
     #[clap(long)]
     pub backup_name: String,
     /// The keyspace id to check table.
-    #[clap(long)]
+    #[clap(long, default_value_t = 0)]
     pub keyspace_id: u32,
     #[clap(long, default_value_t = 0)]
     pub segments: usize,
@@ -71,6 +73,7 @@ pub struct CheckTableConfig {
     pub keyspace_ids: Vec<u32>,
     pub segment_count: usize,
     pub timestamp: u64,
+    pub all: bool,
 }
 
 impl CheckTableConfig {
@@ -119,8 +122,24 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         dfs_cfg.s3_region,
         dfs_cfg.s3_bucket,
     ));
-    let &keyspace_id = config.keyspace_ids.first().unwrap();
     let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
+    let keyspace_ids = if config.all {
+        let mut all_keyspace_ids = vec![];
+        for (k, v) in &cluster_backup.keyspace_meta {
+            let key_str = String::from_utf8_lossy(k);
+            if key_str.contains("/keyspaces/meta/") {
+                let mut keyspace_meta = KeyspaceMeta::default();
+                let res = keyspace_meta.merge_from_bytes(v);
+                if res.is_ok() && keyspace_meta.state == KeyspaceState::Enabled {
+                    all_keyspace_ids.push(keyspace_meta.id);
+                }
+            }
+        }
+        all_keyspace_ids
+    } else {
+        config.keyspace_ids.clone()
+    };
+    let keyspace_id = keyspace_ids[0];
     let mut cluster = BackupCluster::new(
         &cluster_backup,
         PathBuf::from(&config.data_dir),
@@ -134,7 +153,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     } else {
         cluster_backup.backup_ts
     };
-    for &keyspace_id in &config.keyspace_ids {
+    for keyspace_id in keyspace_ids {
         cluster
             .reset_keyspace(&cluster_backup, keyspace_id)
             .unwrap();

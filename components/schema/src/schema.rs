@@ -120,7 +120,7 @@ pub struct FieldType {
     pub collate: String,
     pub elems: Option<Vec<String>>, // replace `()` with the appropriate type
     pub elems_is_binary_lit: Option<Vec<bool>>, // replace `()` with the appropriate type
-    pub array: bool,
+    pub array: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
