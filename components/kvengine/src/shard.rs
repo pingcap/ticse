@@ -188,6 +188,9 @@ impl Shard {
             }
             false
         });
+
+        size += data.get_total_blob_size();
+
         store_u64(&self.estimated_size, size);
         store_u64(&self.estimated_entries, entries);
         store_u64(&self.max_ts, max_ts);
@@ -318,9 +321,10 @@ impl Shard {
             .levels
             .iter()
             .max_by_key(|level| level.tables.len())?;
-        if max_level.tables.len() <= 1 {
+        if max_level.tables.len() <= count {
             return None;
         }
+
         let step = (max_level.tables.len() / count).max(1);
         Some(
             max_level
@@ -722,19 +726,18 @@ impl ShardDataCore {
         (total_size, total_entries, total_kv_size, max_ts)
     }
 
-    // Return (total_size, total_blob_size).
-    // pub(crate) fn get_blob_total_size(&self) -> u64 {
-    // let mut total_size = 0u64;
-    //
-    // self.blob_tbls.iter().for_each(|blob_tbl| {
-    // if self.cover_full_table(blob_tbl.smallest_key(), blob_tbl.biggest_key()) {
-    // total_size += blob_tbl.size();
-    // } else {
-    // total_size += blob_tbl.size() / 2;
-    // };
-    // });
-    // total_size
-    // }
+    pub(crate) fn get_total_blob_size(&self) -> u64 {
+        let mut total_size = 0u64;
+
+        self.blob_tbl_map.iter().for_each(|(_, blob_tbl)| {
+            if self.cover_full_table(blob_tbl.smallest_key(), blob_tbl.biggest_key()) {
+                total_size += blob_tbl.size();
+            } else {
+                total_size += blob_tbl.size() / 2;
+            };
+        });
+        total_size
+    }
 
     pub(crate) fn get_level_total_size(&self, level: &LevelHandler) -> u64 {
         let (total_size, ..) = self.get_level_stats(level);

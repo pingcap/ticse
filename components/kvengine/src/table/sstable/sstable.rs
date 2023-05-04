@@ -465,6 +465,25 @@ impl SsTableCore {
         Some(split_key.freeze())
     }
 
+    pub fn get_evenly_split_keys(&self, num_splits: usize) -> Vec<Bytes> {
+        let idx = self.load_index();
+        let num_blocks = idx.num_blocks();
+        if num_blocks <= num_splits {
+            return vec![];
+        }
+        let mut split_keys = Vec::with_capacity(num_splits);
+        let mut block_idx = num_blocks / num_splits;
+        for _ in 0..num_splits {
+            let diff_key = idx.block_diff_key(block_idx);
+            let mut split_key = BytesMut::new();
+            split_key.extend_from_slice(idx.common_prefix.chunk());
+            split_key.extend_from_slice(diff_key);
+            split_keys.push(split_key.freeze());
+            block_idx += num_blocks / num_splits;
+        }
+        split_keys
+    }
+
     pub fn compression_type(&self) -> u8 {
         self.footer.compression_type
     }
