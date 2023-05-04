@@ -283,18 +283,20 @@ impl SnapAccessCore {
         if version == 0 {
             version = u64::MAX;
         }
-        let key = &key[self.data.inner_key_off..];
+
+        debug_assert_eq!(self.data.prefix(), &key[..self.data.inner_key_off]);
+        let inner_key = &key[self.data.inner_key_off..];
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
         item.val = self.get_value(
             cf,
-            key,
+            inner_key,
             version,
             &mut item.path,
             item.owned_val.as_mut().unwrap(),
         );
         if item.val.is_external_link() {
-            item.owned_blob = Some(self.fetch_blob(key, &item.val));
+            item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
         item
@@ -303,7 +305,7 @@ impl SnapAccessCore {
     fn get_value(
         &self,
         cf: usize,
-        key: &[u8],
+        inner_key: &[u8],
         version: u64,
         path: &mut AccessPath,
         out_val_owner: &mut Vec<u8>,
@@ -313,9 +315,9 @@ impl SnapAccessCore {
             let v = if i == 0 && cf == 0 {
                 // only use hint for the first mem-table and cf 0.
                 let mut hint = self.get_hint.lock().unwrap();
-                tbl.get_with_hint(key, version, &mut hint)
+                tbl.get_with_hint(inner_key, version, &mut hint)
             } else {
-                tbl.get(key, version)
+                tbl.get(inner_key, version)
             };
             path.mem_table += 1;
             if v.is_valid() {
@@ -324,10 +326,10 @@ impl SnapAccessCore {
                 return table::Value::decode(out_val_owner.as_slice());
             }
         }
-        let key_hash = farmhash::fingerprint64(key);
+        let key_hash = farmhash::fingerprint64(inner_key);
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let v = tbl.get(key, version, key_hash, out_val_owner, 0);
+                let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
                     return v;
@@ -336,7 +338,7 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let v = lh.get(key, version, key_hash, out_val_owner);
+            let v = lh.get(inner_key, version, key_hash, out_val_owner);
             path.ln += 1;
             if v.is_valid() {
                 return v;
@@ -562,12 +564,12 @@ impl SnapAccessCore {
     }
 
     pub fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
-        let key = &key[self.data.inner_key_off..];
+        let inner_key = &key[self.data.inner_key_off..];
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
-        item.val = self.get_newer_val(cf, key, version, item.owned_val.as_mut().unwrap());
+        item.val = self.get_newer_val(cf, inner_key, version, item.owned_val.as_mut().unwrap());
         if item.val.is_external_link() {
-            item.owned_blob = Some(self.fetch_blob(key, &item.val));
+            item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
         item
@@ -576,14 +578,14 @@ impl SnapAccessCore {
     fn get_newer_val(
         &self,
         cf: usize,
-        key: &[u8],
+        inner_key: &[u8],
         version: u64,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
-        let key_hash = farmhash::fingerprint64(key);
+        let key_hash = farmhash::fingerprint64(inner_key);
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
-            let v = tbl.get_newer(key, version);
+            let v = tbl.get_newer(inner_key, version);
             if v.is_valid() {
                 out_val_owner.resize(v.encoded_size(), 0);
                 v.encode(out_val_owner.as_mut_slice());
@@ -592,7 +594,7 @@ impl SnapAccessCore {
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let v = tbl.get_newer(key, version, key_hash, out_val_owner, 0);
+                let v = tbl.get_newer(inner_key, version, key_hash, out_val_owner, 0);
                 if v.is_valid() {
                     return v;
                 }
@@ -600,7 +602,7 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let v = lh.get_newer(key, version, key_hash, out_val_owner);
+            let v = lh.get_newer(inner_key, version, key_hash, out_val_owner);
             if v.is_valid() {
                 return v;
             }
