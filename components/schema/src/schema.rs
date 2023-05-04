@@ -1,11 +1,11 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DBInfo {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbInfo {
     #[serde(rename = "id")]
     pub id: i64,
     #[serde(rename = "db_name")]
-    pub name: CIStr,
+    pub name: CiStr,
     pub charset: String,
     pub collate: String,
     #[serde(skip)]
@@ -13,18 +13,18 @@ pub struct DBInfo {
     pub state: SchemaState,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CIStr {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiStr {
     #[serde(rename = "O")]
     pub o: String,
     #[serde(rename = "L")]
     pub l: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableInfo {
     pub id: i64,
-    pub name: CIStr,
+    pub name: CiStr,
     pub charset: String,
     pub collate: String,
     pub cols: Vec<ColumnInfo>,
@@ -56,10 +56,10 @@ pub struct TableInfo {
 }
 
 // ColumnInfo provides meta data describing of a table column.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnInfo {
     pub id: i64,
-    pub name: CIStr,
+    pub name: CiStr,
     pub offset: i64,
     pub origin_default: Option<String>,
     pub origin_default_bit: Option<Vec<u8>>,
@@ -85,11 +85,11 @@ pub struct ColumnInfo {
     pub version: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexInfo {
     pub id: i64,
-    pub idx_name: CIStr,
-    pub tbl_name: CIStr,
+    pub idx_name: CiStr,
+    pub tbl_name: CiStr,
     pub idx_cols: Vec<IndexColumn>,
     pub state: SchemaState,
     pub is_unique: bool,
@@ -99,9 +99,9 @@ pub struct IndexInfo {
     pub mv_index: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexColumn {
-    pub name: CIStr,
+    pub name: CiStr,
     pub offset: isize,
     // Length of prefix when using column prefix
     // for indexing;
@@ -109,7 +109,7 @@ pub struct IndexColumn {
     pub length: isize,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct FieldType {
     pub tp: i64,
@@ -123,19 +123,19 @@ pub struct FieldType {
     pub array: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchemaState(u8);
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartitionType(usize);
 
 // PartitionInfo provides table partition info.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartitionInfo {
     #[serde(rename = "type")]
     pub type_: PartitionType,
     pub expr: String,
-    pub columns: Vec<CIStr>,
+    pub columns: Vec<CiStr>,
     // User may already create table with partition but table partition is not
     // yet supported back then. When Enable is true, write/read need use tid
     // rather than pid.
@@ -150,17 +150,17 @@ pub struct PartitionInfo {
 }
 
 // PartitionState is the state of the partition.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartitionState {
     pub id: i64,
     pub state: SchemaState,
 }
 
 // PartitionDefinition defines a single partition.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartitionDefinition {
     pub id: i64,
-    pub name: CIStr,
+    pub name: CiStr,
     pub less_than: Vec<String>,
     pub in_values: Vec<Vec<String>>,
     pub comment: Option<String>,

@@ -1008,7 +1008,11 @@ impl BackupCluster {
             .collect()
     }
 
-    pub fn reset_keyspace(&mut self, cluster_meta: &ClusterBackupMeta, keyspace_id: u32) -> Result<()> {
+    pub fn reset_keyspace(
+        &mut self,
+        cluster_meta: &ClusterBackupMeta,
+        keyspace_id: u32,
+    ) -> Result<()> {
         let (keyspace_prefix, _) = ApiV2::get_txn_keyspace_range(keyspace_id);
         self.keyspace_id = keyspace_id;
         self.keyspace_prefix = keyspace_prefix;

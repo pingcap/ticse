@@ -4,8 +4,9 @@ use std::{
     collections::HashMap,
     fmt::{Display, Formatter},
     fs,
-    io::Write,
-    path::PathBuf,
+    fs::File,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -20,7 +21,7 @@ use kvengine::{
 use native_br::{
     common::create_pd_client, restore::get_cluster_backup_meta, restore_keyspace::BackupCluster,
 };
-use schema::schema::DBInfo;
+use schema::schema::DbInfo;
 use security::SecurityConfig;
 use tidb_query_datatype::codec::{
     datum,
@@ -54,6 +55,8 @@ pub struct CheckTableArgs {
     pub keyspace_id: u32,
     #[clap(long, default_value_t = 0)]
     pub segments: usize,
+    #[clap(long, default_value_t = 0)]
+    pub timestamp: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -67,6 +70,7 @@ pub struct CheckTableConfig {
     pub backup_name: String,
     pub keyspace_ids: Vec<u32>,
     pub segment_count: usize,
+    pub timestamp: u64,
 }
 
 impl CheckTableConfig {
@@ -88,6 +92,9 @@ impl CheckTableConfig {
         }
         if args.segments != 0 {
             config.segment_count = args.segments;
+        }
+        if args.timestamp != 0 {
+            config.timestamp = args.timestamp;
         }
         if config.segment_count == 0 {
             config.segment_count = 1;
@@ -117,15 +124,16 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     let mut cluster = BackupCluster::new(
         &cluster_backup,
         PathBuf::from(&config.data_dir),
-        pd_client.clone(),
+        pd_client,
         s3fs.clone(),
         keyspace_id,
     )
     .unwrap();
-    let backup_ts = txn_types::TimeStamp::new(cluster_backup.backup_ts);
-    // use a 10 minutes older ts to avoid check lock conflict.
-    let physical = backup_ts.physical() - 10 * 60 * 1000;
-    let check_table_ts = txn_types::TimeStamp::compose(physical, 1).into_inner();
+    let check_table_ts = if config.timestamp > 0 {
+        config.timestamp
+    } else {
+        cluster_backup.backup_ts
+    };
     for &keyspace_id in &config.keyspace_ids {
         cluster
             .reset_keyspace(&cluster_backup, keyspace_id)
@@ -153,12 +161,13 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
 #[derive(Debug)]
 struct CheckTableTask {
     is_common_handle: bool,
+    table_name: String,
     table_id: i64,
     partition_id: Option<i64>,
     indices: Vec<(i64, usize)>,
 }
 
-fn create_check_table_tasks(dbs: &[DBInfo]) -> Vec<CheckTableTask> {
+fn create_check_table_tasks(dbs: &[DbInfo]) -> Vec<CheckTableTask> {
     let mut tasks = vec![];
     for db in dbs {
         for tbl in &db.tables {
@@ -166,11 +175,20 @@ fn create_check_table_tasks(dbs: &[DBInfo]) -> Vec<CheckTableTask> {
                 continue;
             }
             let idx_infos = tbl.index_info.as_ref().unwrap();
-            let indices: Vec<(i64, usize)> =
-                idx_infos.iter().map(|x| (x.id, x.idx_cols.len())).collect();
+            let mut indices = vec![];
+            for idx_info in idx_infos {
+                if (tbl.is_common_handle || tbl.pk_is_handle) && idx_info.is_primary {
+                    continue;
+                }
+                indices.push((idx_info.id, idx_info.idx_cols.len()));
+            }
+            if indices.is_empty() {
+                continue;
+            }
             if let Some(partition) = &tbl.partition {
                 for partition_def in &partition.definitions {
                     tasks.push(CheckTableTask {
+                        table_name: tbl.name.o.clone(),
                         table_id: tbl.id,
                         is_common_handle: tbl.is_common_handle,
                         partition_id: Some(partition_def.id),
@@ -179,6 +197,7 @@ fn create_check_table_tasks(dbs: &[DBInfo]) -> Vec<CheckTableTask> {
                 }
             } else {
                 tasks.push(CheckTableTask {
+                    table_name: tbl.name.o.clone(),
                     table_id: tbl.id,
                     is_common_handle: tbl.is_common_handle,
                     partition_id: None,
@@ -202,7 +221,8 @@ fn run_task(
     row_start.extend_from_slice(&encode_row_key(table_id, i64::MIN));
     let mut row_end = keyspace.to_vec();
     row_end.extend_from_slice(&encode_row_key(table_id, i64::MAX));
-    let table_path = table_path(&PathBuf::from(&cfg.data_dir), keyspace_id, table_id);
+    let data_dir_path = PathBuf::from(&cfg.data_dir);
+    let table_path = table_path(&data_dir_path, keyspace_id, table_id);
     for (idx_id, num_cols) in &task.indices {
         let mut idx_start = keyspace.to_vec();
         idx_start.extend_from_slice(&encode_index_seek_key(table_id, *idx_id, &[]));
@@ -235,25 +255,56 @@ fn run_task(
     info!("table {} row count {}", table_id, row_count);
     let checker = TableChecker::new(table_path.clone(), cfg.segment_count, task);
     let (invalid_rows, invalid_indices) = checker.check();
-    info!(
-        "invalid rows {}, invalid indices {}",
+    fs::remove_dir_all(&table_path).unwrap();
+    if invalid_rows.len() + invalid_indices.len() == 0 {
+        info!("table {} {} check ok", task.table_name, task.table_id);
+        return;
+    }
+    error!(
+        "keyspace {} table {} {} invalid rows {}, invalid indices {}",
+        keyspace_id,
+        task.table_name,
+        task.table_id,
         invalid_rows.len(),
         invalid_indices.len()
     );
+    let invalid_path = invalid_path(&data_dir_path, keyspace_id);
+    fs::create_dir_all(&invalid_path).unwrap();
+    let row_file_path = invalid_path.join(format!("{}.row", table_id));
+    let row_file = File::create(row_file_path).unwrap();
+    let mut row_writer = BufWriter::new(row_file);
     for (handle, meta) in invalid_rows {
-        error!("table {} invalid_row {} {:?}", table_id, handle, meta);
-    }
-    for (idx_id, index_meta) in invalid_indices {
-        error!(
-            "table {} invalid_index {} {:?}",
-            table_id, idx_id, index_meta
+        let row_str = format!(
+            "{}|{:?}|{}|{}\n",
+            handle, meta.idx_ids, meta.user_meta.start_ts, meta.user_meta.commit_ts
         );
+        row_writer.write_all(row_str.as_bytes()).unwrap();
     }
-    fs::remove_dir_all(&table_path).unwrap();
+    row_writer.flush().unwrap();
+    let idx_file_path = invalid_path.join(format!("{}.idx", table_id));
+    let idx_file = File::create(idx_file_path).unwrap();
+    let mut idx_writer = BufWriter::new(idx_file);
+    for (idx_id, index_meta) in invalid_indices {
+        let idx_str = format!(
+            "{}|{}|{}|{}|{}|{}\n",
+            idx_id,
+            index_meta.handle,
+            hex::encode(&index_meta.idx_val_in_key),
+            index_meta.unique,
+            index_meta.user_meta.start_ts,
+            index_meta.user_meta.commit_ts,
+        );
+        idx_writer.write_all(idx_str.as_bytes()).unwrap();
+    }
+    idx_writer.flush().unwrap();
 }
 
-fn table_path(dir: &PathBuf, keyspace_id: u32, table_id: i64) -> PathBuf {
-    dir.join(format!("{}/{}", keyspace_id, table_id))
+fn table_path(dir: &Path, keyspace_id: u32, table_id: i64) -> PathBuf {
+    dir.join(format!("check/{}/{}", keyspace_id, table_id))
+}
+
+fn invalid_path(dir: &Path, keyspace_id: u32) -> PathBuf {
+    dir.join(format!("invalid/{}", keyspace_id))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -453,7 +504,7 @@ impl BackupReader {
                 key_buf.extend_from_slice(it.key());
                 let um = UserMeta::from_slice(it.user_meta());
                 let val = it.val();
-                if !f(&key_buf, um, val) {
+                if !val.is_empty() && !f(&key_buf, um, val) {
                     return Ok(());
                 }
                 it.next();
@@ -469,12 +520,12 @@ pub(crate) struct NoopRecoverHandler {}
 
 impl kvengine::RecoverHandler for NoopRecoverHandler {
     fn recover(&self, _: &Engine, _: &Arc<Shard>, _: &ShardMeta) -> kvengine::Result<()> {
-        return Ok(());
+        Ok(())
     }
 }
 
 #[async_trait]
-impl schema::KVScanner for BackupReader {
+impl schema::KvScanner for BackupReader {
     async fn scan(&self, start: &[u8], end: &[u8]) -> Result<Vec<KvPair>, String> {
         let mut pairs = vec![];
         self.iterate(start, end, |key, _, val| {
@@ -535,7 +586,7 @@ impl SegmentWriter {
     fn write_idx(&mut self, handle: Handle, um: UserMeta, idx_val_in_key: &[u8], unique: bool) {
         self.write_handle_user_meta(handle, um);
         self.buf.put_u16(idx_val_in_key.len() as u16);
-        self.buf.extend_from_slice(&idx_val_in_key);
+        self.buf.extend_from_slice(idx_val_in_key);
         self.buf.put_u8(unique as u8);
         self.cnt += 1;
         self.maybe_flush();
@@ -622,7 +673,7 @@ impl TableChecker {
         for &idx_id in &self.idx_ids {
             self.iterate_shard_idx_meta(shard_id, idx_id, |idx_meta| {
                 if let Some(row_meta) = row_metas.get_mut(&idx_meta.handle) {
-                    row_meta.idx_ids.push(idx_id as i16);
+                    row_meta.idx_ids.push(idx_id);
                 } else {
                     invalid_indices.push((idx_id, idx_meta));
                 }
@@ -695,10 +746,10 @@ impl TableChecker {
     }
 }
 
-fn row_file_path(table_path: &PathBuf, seg_id: usize) -> PathBuf {
+fn row_file_path(table_path: &Path, seg_id: usize) -> PathBuf {
     table_path.join(format!("{}.row", seg_id))
 }
 
-fn idx_file_path(table_path: &PathBuf, seg_id: usize, idx_id: i16) -> PathBuf {
+fn idx_file_path(table_path: &Path, seg_id: usize, idx_id: i16) -> PathBuf {
     table_path.join(format!("{}.idx_{}", seg_id, idx_id))
 }

@@ -2,9 +2,8 @@
 
 #[macro_use]
 extern crate serde_derive;
-extern crate core;
 
 mod load;
 pub mod schema;
 
-pub use load::{load_schema, KVScanner};
+pub use load::{load_schema, KvScanner};
