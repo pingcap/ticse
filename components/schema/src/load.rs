@@ -8,10 +8,10 @@ use tikv_util::{
         bytes::{decode_bytes, encode_bytes},
         number::NumberEncoder,
     },
-    info,
+    info, warn,
 };
 
-use crate::schema::{DbInfo, TableInfo};
+use crate::schema::{DbInfo, TableInfo, STATE_PUBLIC};
 
 const M_DBS: &[u8] = b"mDBs";
 const M_TABLE_PREFIX: &[u8] = b"Table";
@@ -36,7 +36,9 @@ pub async fn load_schema(
     let mut dbs = vec![];
     for (_key, value) in pairs {
         let db: DbInfo = serde_json::from_slice(value.as_slice()).unwrap();
-        dbs.push(db);
+        if db.state == STATE_PUBLIC {
+            dbs.push(db);
+        }
     }
     for db in &mut dbs {
         let start_key = db_tables_start_key(keyspace, db.id);
@@ -52,11 +54,13 @@ pub async fn load_schema(
             let res: serde_json::Result<TableInfo> = serde_json::from_slice(&value);
             match res {
                 Ok(tbl) => {
-                    db.tables.push(tbl);
+                    if tbl.state == STATE_PUBLIC {
+                        db.tables.push(tbl);
+                    }
                 }
                 Err(err) => {
                     let val_str = String::from_utf8_lossy(&value);
-                    info!("invalid key {:?}, val {} err {:?}", key, val_str, err);
+                    warn!("invalid key {:?}, val {} err {:?}", key, val_str, err);
                 }
             }
         }

@@ -23,7 +23,7 @@ use native_br::{
     common::create_pd_client, restore::get_cluster_backup_meta, restore_keyspace::BackupCluster,
 };
 use protobuf::Message;
-use schema::schema::DbInfo;
+use schema::schema::{DbInfo, STATE_PUBLIC};
 use security::SecurityConfig;
 use tidb_query_datatype::codec::{
     datum,
@@ -190,7 +190,9 @@ fn create_check_table_tasks(dbs: &[DbInfo]) -> Vec<CheckTableTask> {
                 if (tbl.is_common_handle || tbl.pk_is_handle) && idx_info.is_primary {
                     continue;
                 }
-                indices.push((idx_info.id, idx_info.idx_cols.len()));
+                if idx_info.state == STATE_PUBLIC {
+                    indices.push((idx_info.id, idx_info.idx_cols.len()));
+                }
             }
             if indices.is_empty() {
                 continue;

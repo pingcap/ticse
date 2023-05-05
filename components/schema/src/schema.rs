@@ -21,13 +21,15 @@ pub struct CiStr {
     pub l: String,
 }
 
+pub const STATE_PUBLIC: SchemaState = SchemaState(5);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableInfo {
     pub id: i64,
     pub name: CiStr,
     pub charset: String,
     pub collate: String,
-    pub cols: Vec<ColumnInfo>,
+    pub cols: Option<Vec<ColumnInfo>>,
     pub index_info: Option<Vec<IndexInfo>>,
     pub state: SchemaState,
     pub pk_is_handle: bool,
@@ -96,7 +98,7 @@ pub struct IndexInfo {
     pub is_primary: bool,
     pub is_invisible: bool,
     pub is_global: bool,
-    pub mv_index: bool,
+    pub mv_index: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,7 +125,7 @@ pub struct FieldType {
     pub array: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchemaState(u8);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,10 +144,10 @@ pub struct PartitionInfo {
     pub enable: bool,
     pub definitions: Vec<PartitionDefinition>,
     // AddingDefinitions is filled when adding a partition that is in the mid state.
-    pub adding_definitions: Vec<PartitionDefinition>,
+    pub adding_definitions: Option<Vec<PartitionDefinition>>,
     // DroppingDefinitions is filled when dropping a partition that is in the mid state.
-    pub dropping_definitions: Vec<PartitionDefinition>,
-    pub states: Vec<PartitionState>,
+    pub dropping_definitions: Option<Vec<PartitionDefinition>>,
+    pub states: Option<Vec<PartitionState>>,
     pub num: u64,
 }
 
@@ -161,7 +163,7 @@ pub struct PartitionState {
 pub struct PartitionDefinition {
     pub id: i64,
     pub name: CiStr,
-    pub less_than: Vec<String>,
-    pub in_values: Vec<Vec<String>>,
+    pub less_than: Option<Vec<String>>,
+    pub in_values: Option<Vec<Vec<String>>>,
     pub comment: Option<String>,
 }
