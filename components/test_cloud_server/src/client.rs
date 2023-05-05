@@ -209,7 +209,11 @@ impl ClusterClient {
     // self.kv_prewrite(mutations.clone(), start_key, start_ts);
     // }
 
-    pub fn put_table_rows_commit(&mut self, start_ts: TimeStamp, mutations: &[Mutation]) -> Result<()> {
+    pub fn put_table_rows_commit(
+        &mut self,
+        start_ts: TimeStamp,
+        mutations: &[Mutation],
+    ) -> Result<()> {
         let put_time = Instant::now();
         let commit_ts = self.get_ts();
         let first = mutations.first().unwrap().clone();

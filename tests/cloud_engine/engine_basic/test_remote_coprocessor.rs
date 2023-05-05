@@ -1,19 +1,26 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{{collections::{HashMap, BTreeMap}}, sync::Arc, thread};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    thread,
+};
 
 use kvengine::{
     dfs::{DFSConfig, S3Fs},
     table::table::Row,
     SnapAccess,
 };
-use kvproto::{coprocessor::{self as coppb, Request}, kvrpcpb::Mutation};
+use kvproto::{
+    coprocessor::{self as coppb, Request},
+    kvrpcpb::{Context, Mutation},
+};
 use protobuf::Message;
 use rfstore::store::RegionSnapshot;
 use test_cloud_server::{client::ClusterClient, ServerCluster};
 use test_coprocessor::{
-    next_id, Column, ColumnBuilder, DagChunkSpliter, DagSelect, Table, TableBuilder, TYPE_LONG,
-    TYPE_VAR_CHAR, offset_for_column
+    next_id, offset_for_column, Column, ColumnBuilder, DagChunkSpliter, DagSelect, Table,
+    TableBuilder, TYPE_LONG, TYPE_VAR_CHAR,
 };
 use tidb_query_datatype::{
     codec::{datum, table, Datum},
@@ -21,13 +28,10 @@ use tidb_query_datatype::{
 };
 use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::{config::ReadableSize, info, quota_limiter::QuotaLimiter};
-
 use tipb::{
-    AnalyzeColumnsReq, AnalyzeReq, AnalyzeType, ChecksumRequest, Chunk, Expr, ExprType,
-    ScalarFuncSig, SelectResponse, Executor
+    AnalyzeColumnsReq, AnalyzeReq, AnalyzeType, ChecksumRequest, Chunk, Executor, Expr, ExprType,
+    ScalarFuncSig, SelectResponse,
 };
-
-use kvproto::kvrpcpb::Context;
 
 use crate::alloc_node_id;
 
@@ -423,7 +427,6 @@ fn test_analyze_and_checksum() {
 
     cluster.stop();
 }
-
 
 #[test]
 fn test_stack_guard() {
@@ -1784,8 +1787,9 @@ fn test_index_aggr_extre() {
 // FIXME: Error - Unable to decode column reference offset from the request
 #[test]
 fn test_where() {
-    use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
-    use tidb_query_datatype::codec::row::v2::encoder_for_test::ScalarValueEncoder;
+    use tidb_query_datatype::{
+        codec::row::v2::encoder_for_test::ScalarValueEncoder, FieldTypeAccessor, FieldTypeTp,
+    };
 
     let data = vec![
         (1, Some("name:0"), 2),
@@ -1853,8 +1857,9 @@ fn test_where() {
 // FIXME: Unable to decode column reference offset from the request
 #[test]
 fn test_handle_truncate() {
-    use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
-    use tidb_query_datatype::codec::row::v2::encoder_for_test::ScalarValueEncoder;
+    use tidb_query_datatype::{
+        codec::row::v2::encoder_for_test::ScalarValueEncoder, FieldTypeAccessor, FieldTypeTp,
+    };
 
     let data = vec![
         (1, Some("name:0"), 2),
@@ -2077,40 +2082,39 @@ fn test_output_offsets() {
 
 // FIXME: This is a unary test, not implemented yet
 //#[test]
-//fn test_key_is_locked_for_primary() {
-    //let data = vec![
-        //(1, Some("name:0"), 2),
-        //(2, Some("name:4"), 3),
-        //(4, Some("name:3"), 1),
-        //(5, Some("name:1"), 4),
-    //];
+// fn test_key_is_locked_for_primary() {
+// let data = vec![
+//(1, Some("name:0"), 2),
+//(2, Some("name:4"), 3),
+//(4, Some("name:3"), 1),
+//(5, Some("name:1"), 4),
+//];
 
-    //let product = ProductTable::new();
-    //let (closures, mut endpoint) = init_data_with_no_commit(&product, &data);
+// let product = ProductTable::new();
+// let (closures, mut endpoint) = init_data_with_no_commit(&product, &data);
 //
-    //let req = DagSelect::from(&product).build();
-    //let resp = handle_request(&mut endpoint, req);
-    //assert!(resp.get_data().is_empty(), "{:?}", resp);
-    //assert!(resp.has_locked(), "{:?}", resp);
+// let req = DagSelect::from(&product).build();
+// let resp = handle_request(&mut endpoint, req);
+// assert!(resp.get_data().is_empty(), "{:?}", resp);
+// assert!(resp.has_locked(), "{:?}", resp);
 //}
 
 // FIXME: This is a unary test, not implemented yet
 //#[test]
-//fn test_key_is_locked_for_index() {
-    //let data = vec![
-        //(1, Some("name:0"), 2),
-        //(2, Some("name:4"), 3),
-        //(4, Some("name:3"), 1),
-        //(5, Some("name:1"), 4),
-    //];
-//
-    //let product = ProductTable::new();
-    //let (closures, mut endpoint) = init_data_with_no_commit(&product, &data);
+// fn test_key_is_locked_for_index() {
+// let data = vec![
+//(1, Some("name:0"), 2),
+//(2, Some("name:4"), 3),
+//(4, Some("name:3"), 1),
+//(5, Some("name:1"), 4),
+//];
+// let product = ProductTable::new();
+// let (closures, mut endpoint) = init_data_with_no_commit(&product, &data);
 
-    //let req = DagSelect::from_index(&product, &product["name"]).build();
-    //let resp = handle_request(&mut endpoint, req);
-    //assert!(resp.get_data().is_empty(), "{:?}", resp);
-    //assert!(resp.has_locked(), "{:?}", resp);
+// let req = DagSelect::from_index(&product, &product["name"]).build();
+// let resp = handle_request(&mut endpoint, req);
+// assert!(resp.get_data().is_empty(), "{:?}", resp);
+// assert!(resp.has_locked(), "{:?}", resp);
 //}
 
 #[test]
@@ -2128,6 +2132,66 @@ fn test_output_counts() {
     let req = DagSelect::from(&product).build();
     let resp = handle_select(&mut endpoint, req);
     assert_eq!(resp.get_output_counts(), &[data.len() as i64]);
+}
+
+// FIXME: Unknown issue
+#[test]
+fn test_rc_read() {
+    let data = vec![
+        (1, Some("name:1"), 1), // no lock
+        (2, Some("name:2"), 2), // no lock
+        (3, Some("name:3"), 3), // update lock
+        (4, Some("name:4"), 4), // delete lock
+    ];
+
+    let product = ProductTable::new();
+    let dag_test = init_with_data(&product, &data);
+    let expected_data = vec![
+        (1, Some("name:1"), 1),
+        (2, Some("name:22"), 2),
+        (3, Some("name:3"), 3),
+        (4, Some("name:4"), 4),
+    ];
+
+    // uncommitted lock to be ignored
+    let (_prewrites0, _dag_test0) = init_data_with_no_commit(&product, &[(3, Some("name:33"), 3)]);
+
+    // committed lock to be read
+    let mut dag_test1 = init_with_data(&product, &expected_data[1..2]);
+
+    // delete and lock row 3
+    Delete::new(&mut dag_test1.client, dag_test1.table).execute(
+        data[3].0,
+        vec![
+            data[3].0.into(),
+            data[3].1.map(|s| s.as_bytes()).into(),
+            data[3].2.into(),
+        ],
+    );
+
+    let mut ctx = Context::default();
+    ctx.set_isolation_level(kvproto::kvrpcpb::IsolationLevel::Rc);
+    let ranges = vec![product.get_record_range(1, 4)];
+
+    let mut req = DagSelect::from(&product).build_with(ctx.clone(), &[0]);
+    req.set_start_ts(u64::MAX - 1);
+    req.set_ranges(ranges.into());
+
+    let mut resp = handle_select(&mut dag_test1, req);
+    let mut row_count = 0;
+    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
+    for (row, (id, name, cnt)) in spliter.zip(expected_data.clone()) {
+        let name_datum = name.map(|s| s.as_bytes()).into();
+        let expected_encoded = datum::encode_value(
+            &mut EvalContext::default(),
+            &[Datum::I64(id), name_datum, cnt.into()],
+        )
+        .unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
+        assert_eq!(result_encoded, &*expected_encoded);
+        row_count += 1;
+    }
+    assert_eq!(row_count, expected_data.len());
 }
 
 pub struct Insert<'a> {
@@ -2189,7 +2253,8 @@ impl<'a> Insert<'a> {
         }
 
         let start_ts = self.client.get_ts();
-        self.client.kv_prewrite(mutations.to_owned(), key.to_vec(), start_ts);
+        self.client
+            .kv_prewrite(mutations.to_owned(), key.to_vec(), start_ts);
         (start_ts, mutations, handle.i64())
     }
 
@@ -2340,7 +2405,10 @@ impl<'a> DagTest<'a> {
         dfs_config
     }
 
-    pub fn insert_prewrite(&mut self, rows: &[(i64, std::option::Option<&str>, i64)]) -> Vec<(txn_types::TimeStamp, Vec<Mutation>)> {
+    pub fn insert_prewrite(
+        &mut self,
+        rows: &[(i64, std::option::Option<&str>, i64)],
+    ) -> Vec<(txn_types::TimeStamp, Vec<Mutation>)> {
         let mut prewrites = vec![];
         let table = &self.table;
         for (k, v, c) in rows {
@@ -2387,7 +2455,9 @@ impl<'a> DagTest<'a> {
         start_ts: u64,
         key_ranges: Vec<coppb::KeyRange>,
     ) -> DagTestSnapshot {
-        match self.client.get_memtable_snapshot(None, start_ts, key_ranges.clone())
+        match self
+            .client
+            .get_memtable_snapshot(None, start_ts, key_ranges.clone())
         {
             Ok((memtable_rows, cs, ctx)) => DagTestSnapshot {
                 key_ranges,
@@ -2472,17 +2542,17 @@ impl<'a> DagTest<'a> {
     }
 }
 
-fn handle_request(dag_test: &mut DagTest, req: Request) -> kvproto::coprocessor::Response {
+fn handle_request(dag_test: &mut DagTest<'_>, req: Request) -> kvproto::coprocessor::Response {
     dag_test.execute_select_all_generic(req)
 }
 
-fn handle_select(dag_test: &mut DagTest, req: Request) -> tipb::SelectResponse {
+fn handle_select(dag_test: &mut DagTest<'_>, req: Request) -> tipb::SelectResponse {
     dag_test.select_all(req)
 }
 
 fn init_data_with_no_commit<'a>(
     tbl: &'a ProductTable,
-    vals: &[(i64, Option<&str>, i64)]
+    vals: &[(i64, Option<&str>, i64)],
 ) -> (Vec<(txn_types::TimeStamp, Vec<Mutation>)>, DagTest<'a>) {
     test_util::init_log_for_test();
     let mut dag_test = DagTest::new(tbl);
@@ -2490,10 +2560,7 @@ fn init_data_with_no_commit<'a>(
     (prewrites, dag_test)
 }
 
-fn init_with_data<'a>(
-    tbl: &'a ProductTable,
-    vals: &[(i64, Option<&str>, i64)],
-) -> DagTest<'a> {
+fn init_with_data<'a>(tbl: &'a ProductTable, vals: &[(i64, Option<&str>, i64)]) -> DagTest<'a> {
     test_util::init_log_for_test();
     let mut dag_test = DagTest::new(tbl);
     dag_test.insert(vals);
