@@ -151,7 +151,7 @@ pub fn restore_keyspace(
         retry += 1;
 
         // get target regions
-        let mut target_regions = match runtime.block_on(get_target_regions(
+        let mut target_regions = match runtime.block_on(get_range_regions(
             &pd_client,
             &keyspace_start,
             &keyspace_end,
@@ -288,14 +288,27 @@ pub fn restore_new_keyspace(
         cluster.backup_ts
     );
 
+    let enc_target_start = Key::from_raw(target_keyspace_start.as_slice()).into_encoded();
+    let enc_target_end = Key::from_raw(target_keyspace_end.as_slice()).into_encoded();
+
     let mut success_ranges = MergeRanges::default();
     let mut retry = 0;
     loop {
         // Assume that the target region is not exists, and split the target region same
         // as source regions. Split an empty region for target keyspace.
-        let keyspace_split_keys = vec![target_keyspace_start.clone(), target_keyspace_end.clone()];
+        let keyspace_split_keys = vec![enc_target_start.clone(), enc_target_end.clone()];
         // TODO: retry
-        runtime.block_on(pd_client.split_regions(keyspace_split_keys))?;
+        step!(
+            "Keyspace {} split target region, split keys {}",
+            keyspace_tag,
+            format!("{:?}", keyspace_split_keys)
+        );
+        runtime.block_on(pd_client.split_regions(keyspace_split_keys.clone()))?;
+        step!(
+            "Keyspace {} split target region complete, split keys {}",
+            keyspace_tag,
+            format!("{:?}", keyspace_split_keys)
+        );
 
         let mut target_regions = runtime.block_on(get_range_regions(
             &pd_client,
@@ -317,6 +330,11 @@ pub fn restore_new_keyspace(
         // Get target keyspace split keys recording to source keyspace regions.
         let target_inner_split_keys = cluster.get_source_region_split_keys(&target_keyspace_start);
         if !target_inner_split_keys.is_empty() {
+            step!(
+                "Keyspace {} split target regions, split keys {}",
+                keyspace_tag,
+                format!("{:?}", target_inner_split_keys)
+            );
             runtime.block_on(pd_client.split_regions(target_inner_split_keys))?;
         }
 
@@ -1034,15 +1052,20 @@ impl BackupCluster {
 
     pub fn get_source_region_split_keys(&self, keyspace_prefix: &[u8]) -> Vec<Vec<u8>> {
         let mut split_keys = Vec::with_capacity(self.sorted_shards.len());
+        let enc_keyspace_prefix = Key::from_raw(keyspace_prefix).into_encoded();
         for shard_id in &self.sorted_shards {
             let shard = self.get_shard(*shard_id).unwrap();
             let mut split_key = keyspace_prefix.to_vec();
             let inner_start = shard.meta.range.inner_start();
-            // Skip the keyspace start
             if inner_start.is_empty() {
                 continue;
             }
             split_key.extend_from_slice(inner_start);
+
+            // Skip the keyspace bound key.
+            if split_key.as_slice() == enc_keyspace_prefix.as_slice() {
+                continue;
+            }
             split_keys.push(split_key);
         }
         split_keys

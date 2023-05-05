@@ -146,7 +146,6 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
                 "restore keyspace {} from backup {} success",
                 keyspace, backup_name
             );
-            RESTORE_COUNTER.fetch_add(1, Ordering::SeqCst);
         }
     }
 

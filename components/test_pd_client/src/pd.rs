@@ -1721,12 +1721,27 @@ impl PdClient for TestPdClient {
     }
 
     fn split_regions(&self, keys: Vec<Vec<u8>>) -> PdFuture<()> {
-        let op = Operator::SplitRegion {
-            region_epoch: region.take_region_epoch(),
-            policy,
-            keys,
-        };
-        self.schedule_operator(region.get_id(), op);
+        let mut region_map = HashMap::default();
+
+        // Group split keys by region.
+        for key in keys {
+            let region = self.get_region(&key).unwrap();
+            match region_map.entry(region.get_id()) {
+                HashMapEntry::Occupied(mut e) => {
+                    let v: &mut Vec<Vec<u8>> = e.get_mut();
+                    v.push(key);
+                }
+                HashMapEntry::Vacant(e) => {
+                    e.insert(vec![key]);
+                }
+            }
+        }
+
+        for (_region_id, keys) in region_map.into_iter() {
+            let region = self.get_region(&keys[0]).unwrap();
+            self.must_split_region(region, CheckPolicy::Usekey, keys);
+        }
+
         Box::pin(ok(()))
     }
 
