@@ -255,7 +255,10 @@ impl SnapAccessCore {
         if shard.range.outer_end.is_empty() || shard_range.outer_end > shard.range.outer_end {
             shard.range.outer_end = shard_range.outer_end;
         }
-        info!("shard.range: {:?}, {:?}, {}", shard.range.outer_start, shard.range.outer_end, shard.range.inner_key_off);
+        info!(
+            "shard.range: {:?}, {:?}, {}",
+            shard.range.outer_start, shard.range.outer_end, shard.range.inner_key_off
+        );
         let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs);
         let old_data = shard.get_data();
         let data = ShardData::new(
@@ -352,7 +355,7 @@ impl SnapAccessCore {
             bound: None,
             bound_include: false,
             blob_prefetcher: None,
-            data: self.data.clone()
+            data: self.data.clone(),
         }
     }
 

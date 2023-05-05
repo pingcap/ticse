@@ -13,7 +13,7 @@ use super::*;
 pub struct Table {
     pub id: i64,
     pub handle_id: i64,
-    pub(crate) columns: Vec<(String, Column)>,
+    pub columns: Vec<(String, Column)>,
     pub(crate) column_index_by_id: BTreeMap<i64, usize>,
     pub(crate) column_index_by_name: BTreeMap<String, usize>,
     pub idxs: BTreeMap<i64, Vec<i64>>,
