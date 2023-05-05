@@ -18,9 +18,7 @@ use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
     Engine, Shard, ShardMeta, SnapAccess, UserMeta,
 };
-use kvproto::{
-    keyspacepb::{KeyspaceMeta, KeyspaceState},
-};
+use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
 use native_br::{
     common::create_pd_client, restore::get_cluster_backup_meta, restore_keyspace::BackupCluster,
 };
