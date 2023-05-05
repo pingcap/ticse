@@ -18,7 +18,9 @@ use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
     Engine, Shard, ShardMeta, SnapAccess, UserMeta,
 };
-use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
+use kvproto::{
+    keyspacepb::{KeyspaceMeta, KeyspaceState},
+};
 use native_br::{
     common::create_pd_client, restore::get_cluster_backup_meta, restore_keyspace::BackupCluster,
 };
@@ -149,10 +151,9 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
             .reset_keyspace(&cluster_backup, keyspace_id)
             .unwrap();
         let kv = cluster.get_kvengine();
-        let shards = cluster.get_shard_metas();
+        let shards = cluster.get_shard_metas_before_flush();
         let backup_reader = Arc::new(BackupReader::new(check_table_ts, kv, shards, s3fs.clone()));
-        let mut keyspace_prefix = keyspace_id.to_be_bytes();
-        keyspace_prefix[0] = b'x';
+        let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let dbs = block_on(schema::load_schema(backup_reader.clone(), &keyspace_prefix)).unwrap();
         let tasks = create_check_table_tasks(&dbs);
         for task in tasks {

@@ -326,6 +326,7 @@ pub struct BackupCluster {
     meta_applier: Option<Arc<MetaApplier>>,
 
     meta_sender: Option<mpsc::Sender<StoreMsg>>,
+    // new members need to check if need to clear in reset_keyspace.
 }
 
 impl Drop for BackupCluster {
@@ -765,7 +766,7 @@ impl BackupCluster {
         self.sorted_shards.len()
     }
 
-    pub fn get_shard_metas(&self) -> Vec<ShardMeta> {
+    pub fn get_shard_metas_before_flush(&self) -> Vec<ShardMeta> {
         let mut shards = Vec::with_capacity(self.sorted_shards.len());
         let guard = self.meta_applier.as_ref().unwrap().shards.read().unwrap();
         let backup_shards = guard.as_ref().unwrap();
