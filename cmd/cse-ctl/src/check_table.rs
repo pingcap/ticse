@@ -486,6 +486,7 @@ impl BackupReader {
         let snap = runtime.block_on(SnapAccess::from_change_set(
             self.s3fs.clone(),
             meta.to_change_set(),
+            false,
         ));
         let mut guard = self.snap_cache.lock().unwrap();
         *guard = Some(snap.clone());
