@@ -56,8 +56,6 @@ pub struct CheckTableArgs {
     #[clap(long, default_value_t = 0)]
     pub keyspace_id: u32,
     #[clap(long, default_value_t = 0)]
-    pub segments: usize,
-    #[clap(long, default_value_t = 0)]
     pub timestamp: u64,
 }
 
@@ -71,7 +69,6 @@ pub struct CheckTableConfig {
     pub data_dir: String,
     pub backup_name: String,
     pub keyspace_ids: Vec<u32>,
-    pub segment_count: usize,
     pub timestamp: u64,
     pub all: bool,
 }
@@ -93,14 +90,8 @@ impl CheckTableConfig {
         if args.keyspace_id != 0 && !config.keyspace_ids.contains(&args.keyspace_id) {
             config.keyspace_ids.push(args.keyspace_id);
         }
-        if args.segments != 0 {
-            config.segment_count = args.segments;
-        }
         if args.timestamp != 0 {
             config.timestamp = args.timestamp;
-        }
-        if config.segment_count == 0 {
-            config.segment_count = 1;
         }
         config.dfs.override_from_env();
         if config.data_dir.is_empty() {
@@ -204,6 +195,8 @@ fn create_check_table_tasks(dbs: &[DbInfo]) -> Vec<CheckTableTask> {
             if indices.is_empty() {
                 continue;
             }
+            // sort the indices by id to increase the hit rate of the shard cache.
+            indices.sort_by(|a, b| a.0.cmp(&b.0));
             if let Some(partition) = &tbl.partition {
                 for partition_def in &partition.definitions {
                     tasks.push(CheckTableTask {
@@ -225,6 +218,8 @@ fn create_check_table_tasks(dbs: &[DbInfo]) -> Vec<CheckTableTask> {
             }
         }
     }
+    // sort the tasks by table_id to increase the hit rate of the shard cache.
+    tasks.sort_by(|a, b| a.table_id.cmp(&b.table_id));
     tasks
 }
 
@@ -240,6 +235,8 @@ fn run_task(
     row_start.extend_from_slice(&encode_row_key(table_id, i64::MIN));
     let mut row_end = keyspace.to_vec();
     row_end.extend_from_slice(&encode_row_key(table_id, i64::MAX));
+    let shard_count = reader.shard_count(&row_start, &row_end);
+    let segment_count = std::cmp::min(shard_count, 1024);
     let data_dir_path = PathBuf::from(&cfg.data_dir);
     let table_path = table_path(&data_dir_path, keyspace_id, table_id);
     for (idx_id, num_cols) in &task.indices {
@@ -256,7 +253,7 @@ fn run_task(
                 &table_path,
                 *idx_id,
                 *num_cols,
-                cfg.segment_count,
+                segment_count,
             )
             .unwrap();
         info!("table {} index {} count {}", table_id, idx_id, idx_count);
@@ -268,11 +265,11 @@ fn run_task(
             &row_end,
             task.is_common_handle,
             &table_path,
-            cfg.segment_count,
+            segment_count,
         )
         .unwrap();
     info!("table {} row count {}", table_id, row_count);
-    let checker = TableChecker::new(table_path.clone(), cfg.segment_count, task);
+    let checker = TableChecker::new(table_path.clone(), segment_count, task);
     let (invalid_rows, invalid_indices) = checker.check();
     fs::remove_dir_all(&table_path).unwrap();
     if invalid_rows.len() + invalid_indices.len() == 0 {
@@ -436,9 +433,9 @@ impl BackupReader {
         end: &[u8],
         common_handle: bool,
         table_path: &PathBuf,
-        shard_count: usize,
+        segment_count: usize,
     ) -> Result<usize, String> {
-        let mut meta_writer = MetaWriter::new(table_path, shard_count, None);
+        let mut meta_writer = MetaWriter::new(table_path, segment_count, None);
         self.iterate(start, end, |key, user_meta, _| -> bool {
             let handle =
                 Handle::parse_from_row_key(&key[keyspace_len + PREFIX_LEN..], common_handle);
@@ -457,9 +454,9 @@ impl BackupReader {
         table_path: &PathBuf,
         idx_id: i64,
         num_cols: usize,
-        shard_count: usize,
+        segment_count: usize,
     ) -> Result<usize, String> {
-        let mut meta_writer = MetaWriter::new(table_path, shard_count, Some(idx_id));
+        let mut meta_writer = MetaWriter::new(table_path, segment_count, Some(idx_id));
         self.iterate(start, end, |key, user_meta, val| -> bool {
             let idx_cols_data = &key[keyspace_len + PREFIX_LEN + ID_LEN..];
             let mut buf = idx_cols_data;
@@ -503,13 +500,13 @@ impl BackupReader {
         let mut seek_key = start;
         let idx = self
             .metas
-            .binary_search_by(|a| a.end.as_slice().cmp(start))
+            .binary_search_by(|a| a.range.outer_end.chunk().cmp(start))
             .unwrap_or_else(|e| e);
         for meta in &self.metas[idx..] {
-            if meta.end.as_slice() == start {
+            if meta.range.outer_end.chunk() == start {
                 continue;
             }
-            if meta.start.as_slice() >= end {
+            if meta.range.outer_start.chunk() >= end {
                 return Ok(());
             }
             let snap = self.get_snap(meta);
@@ -528,9 +525,27 @@ impl BackupReader {
                 }
                 it.next();
             }
-            seek_key = &meta.end;
+            seek_key = meta.range.outer_end.chunk();
         }
         Ok(())
+    }
+
+    fn shard_count(&self, start: &[u8], end: &[u8]) -> usize {
+        let idx = self
+            .metas
+            .binary_search_by(|a| a.range.outer_end.chunk().cmp(start))
+            .unwrap_or_else(|e| e);
+        let mut count = 0;
+        for meta in &self.metas[idx..] {
+            if meta.range.outer_end.chunk() == start {
+                continue;
+            }
+            if meta.range.outer_start.chunk() >= end {
+                break;
+            }
+            count += 1;
+        }
+        count
     }
 }
 
@@ -653,13 +668,13 @@ impl MetaWriter {
 
 struct TableChecker {
     table_path: PathBuf,
-    shard_count: usize,
+    segment_count: usize,
     idx_ids: Vec<i16>,
     common_handle: bool,
 }
 
 impl TableChecker {
-    fn new(table_path: PathBuf, shard_count: usize, task: &CheckTableTask) -> Self {
+    fn new(table_path: PathBuf, segment_count: usize, task: &CheckTableTask) -> Self {
         let idx_ids = task
             .indices
             .iter()
@@ -668,7 +683,7 @@ impl TableChecker {
         let common_handle = task.is_common_handle;
         Self {
             table_path,
-            shard_count,
+            segment_count,
             idx_ids,
             common_handle,
         }
@@ -677,20 +692,23 @@ impl TableChecker {
     fn check(mut self) -> (Vec<(Handle, RowMeta)>, Vec<(i16, IndexMeta)>) {
         let mut invalid_rows = vec![];
         let mut invalid_indices = vec![];
-        for shard_id in 0..self.shard_count {
-            let (shard_invalid_rows, shard_invalid_indices) = self.check_shard(shard_id);
-            invalid_rows.extend_from_slice(&shard_invalid_rows);
-            invalid_indices.extend_from_slice(&shard_invalid_indices);
+        for segment_id in 0..self.segment_count {
+            let (segment_invalid_rows, segment_invalid_indices) = self.check_segment(segment_id);
+            invalid_rows.extend_from_slice(&segment_invalid_rows);
+            invalid_indices.extend_from_slice(&segment_invalid_indices);
         }
         (invalid_rows, invalid_indices)
     }
 
-    fn check_shard(&mut self, shard_id: usize) -> (Vec<(Handle, RowMeta)>, Vec<(i16, IndexMeta)>) {
+    fn check_segment(
+        &mut self,
+        segment_id: usize,
+    ) -> (Vec<(Handle, RowMeta)>, Vec<(i16, IndexMeta)>) {
         let mut invalid_rows = vec![];
         let mut invalid_indices = vec![];
-        let mut row_metas = self.load_shard_row_meta(shard_id);
+        let mut row_metas = self.load_segment_row_meta(segment_id);
         for &idx_id in &self.idx_ids {
-            self.iterate_shard_idx_meta(shard_id, idx_id, |idx_meta| {
+            self.iterate_segment_idx_meta(segment_id, idx_id, |idx_meta| {
                 if let Some(row_meta) = row_metas.get_mut(&idx_meta.handle) {
                     row_meta.idx_ids.push(idx_id);
                 } else {
@@ -706,8 +724,8 @@ impl TableChecker {
         (invalid_rows, invalid_indices)
     }
 
-    fn load_shard_row_meta(&self, shard_id: usize) -> HashMap<Handle, RowMeta> {
-        let row_file = row_file_path(&self.table_path, shard_id);
+    fn load_segment_row_meta(&self, segment_id: usize) -> HashMap<Handle, RowMeta> {
+        let row_file = row_file_path(&self.table_path, segment_id);
         let data = fs::read(row_file).unwrap();
         let mut count_buf = &data[data.len() - 8..];
         let count = count_buf.get_u64() as usize;
@@ -726,7 +744,7 @@ impl TableChecker {
         row_metas
     }
 
-    fn iterate_shard_idx_meta<F>(&self, seg_id: usize, idx_id: i16, mut f: F)
+    fn iterate_segment_idx_meta<F>(&self, seg_id: usize, idx_id: i16, mut f: F)
     where
         F: FnMut(IndexMeta),
     {
