@@ -482,7 +482,9 @@ impl BackupReader {
         }
         let cached = self.snap_cache.lock().unwrap().clone();
         if let Some(snap) = cached {
-            return snap;
+            if snap.get_id() == meta.id {
+                return snap;
+            }
         }
         let runtime = self.s3fs.get_runtime();
         let snap = runtime.block_on(SnapAccess::from_change_set(
