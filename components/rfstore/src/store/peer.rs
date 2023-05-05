@@ -1380,11 +1380,23 @@ impl Peer {
         if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id) {
             let estimated_size = shard.get_estimated_size();
             let bucket_size = ctx.cfg.region_bucket_size.0;
-            let size_diff = estimated_size.abs_diff(self.last_bucket_split_region_size);
-            if size_diff < bucket_size && self.buckets.is_some() {
+            let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
+            // let size_diff =
+            // expected_bucket_count.abs_diff(self.last_bucket_split_region_size);
+            // if size_diff < bucket_size && self.buckets.is_some() {
+            //     return;
+            // }
+            if expected_bucket_count == self.last_bucket_split_region_size && self.buckets.is_some()
+            {
                 return;
             }
-            let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
+            info!(
+                "region split into buckets";
+                "estimated_size" => estimated_size,
+                "bucket_size" => bucket_size,
+                "expected_bucket_count" => expected_bucket_count,
+                "region_id" => self.region_id,
+            );
             let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
             if let Some(keys) = shard.get_evenly_split_keys(expected_bucket_count as usize) {
                 bucket_keys.extend(
@@ -1400,7 +1412,7 @@ impl Peer {
             let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
             self.bucket_version = bucket_stat.meta.version;
             self.buckets = Some(bucket_stat);
-            self.last_bucket_split_region_size = estimated_size;
+            self.last_bucket_split_region_size = expected_bucket_count;
             if let Some(mut reader) = ctx.global.readers.get_mut(&self.region_id) {
                 reader.update(ReadProgress::RegionBuckets(
                     self.buckets.as_ref().unwrap().meta.clone(),

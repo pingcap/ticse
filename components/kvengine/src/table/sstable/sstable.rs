@@ -9,6 +9,7 @@ use std::{
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
+use lz4::block;
 use moka::sync::SegmentedCache;
 use xorf::{BinaryFuse8, Filter};
 
@@ -465,23 +466,19 @@ impl SsTableCore {
         Some(split_key.freeze())
     }
 
-    pub fn get_evenly_split_keys(&self, num_splits: usize) -> Vec<Bytes> {
-        let idx = self.load_index();
-        let num_blocks = idx.num_blocks();
-        if num_blocks <= num_splits {
-            return vec![];
+    pub fn get_block_key(&self, idx: Option<Arc<Index>>, block_idx: usize) -> Option<Bytes> {
+        let idx = match idx {
+            Some(idx) => idx,
+            None => self.load_index(),
+        };
+        if block_idx >= idx.num_blocks() {
+            return None;
         }
-        let mut split_keys = Vec::with_capacity(num_splits);
-        let mut block_idx = num_blocks / num_splits;
-        for _ in 0..num_splits {
-            let diff_key = idx.block_diff_key(block_idx);
-            let mut split_key = BytesMut::new();
-            split_key.extend_from_slice(idx.common_prefix.chunk());
-            split_key.extend_from_slice(diff_key);
-            split_keys.push(split_key.freeze());
-            block_idx += num_blocks / num_splits;
-        }
-        split_keys
+        let diff_key = idx.block_diff_key(block_idx);
+        let mut key = BytesMut::new();
+        key.extend_from_slice(idx.common_prefix.chunk());
+        key.extend_from_slice(diff_key);
+        Some(key.freeze())
     }
 
     pub fn compression_type(&self) -> u8 {
