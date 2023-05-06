@@ -910,6 +910,16 @@ impl PdClient for RpcClient {
             .execute()
     }
 
+    fn watch_keyspace_gc_safepoint(
+        &self,
+    ) -> Result<grpcio::ClientSStreamReceiver<pdpb::WatchGcSafePointV2Response>> {
+        use kvproto::pdpb::WatchGcSafePointV2Request;
+        let req = WatchGcSafePointV2Request::default();
+        sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, _| {
+            client.watch_gc_safe_point_v2(&req)
+        })
+    }
+
 
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         self.get_store_and_stats(store_id).map_ok(|x| x.1).boxed()

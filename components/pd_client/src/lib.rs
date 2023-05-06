@@ -22,7 +22,7 @@ use kvproto::{
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
-use pdpb::{QueryStats, WatchGlobalConfigResponse};
+use pdpb::{QueryStats, WatchGlobalConfigResponse, WatchGcSafePointV2Response};
 use tikv_util::time::{Instant, UnixSecs};
 use txn_types::TimeStamp;
 
@@ -259,6 +259,11 @@ pub trait PdClient: Send + Sync {
 
     /// Watching change of GlobalConfig
     fn watch_global_config(&self) -> Result<ClientSStreamReceiver<WatchGlobalConfigResponse>> {
+        unimplemented!();
+    }
+
+    /// Watching keyspace safepoint
+    fn watch_keyspace_gc_safepoint(&self) -> Result<ClientSStreamReceiver<WatchGcSafePointV2Response>> {
         unimplemented!();
     }
 

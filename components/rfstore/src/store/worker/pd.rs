@@ -14,13 +14,14 @@ use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CfNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
-use futures::{compat::Future01CompatExt, FutureExt};
+use futures::{compat::Future01CompatExt, FutureExt,StreamExt};
 use kvengine::GLOBAL_SHARD_END_KEY;
 use kvproto::{
     metapb,
     metapb::Region,
     pdpb,
     pdpb::SyncRegionResponse,
+    pdpb::EventType,
     raft_cmdpb::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, RaftCmdRequest,
         SplitRequest,
@@ -1099,6 +1100,40 @@ impl PdRunner {
             }
         };
         self.remote.spawn(f);
+    }
+    
+
+    async fn handle_watch_ks_gc_safepoint(&mut self) {
+        let pd_client = self.pd_client.clone();
+        let kv = self.kv.clone();
+        match pd_client.watch_keyspace_gc_safepoint(){
+                        Ok(mut stream) => {
+                            while let Some(grpc_response) = stream.next().await {
+                                match grpc_response {
+                                    Ok(r) => {
+                                        r.get_events().iter()
+                                        .for_each(|item| match item.get_type() {
+                                            EventType::Put => {
+                                                let ksID = item.get_keyspace_id();
+                                                let ts=item.get_safe_point();
+                                                info!("[test-yjy]watch update safe ts v2 !!!! ksID:{},ts:{}", ksID,ts);
+                                                kv.update_managed_safe_ts_v2(ksID, ts);
+                                            },
+                                            EventType::Delete => {
+                                                // TODO: remove from map
+                                            }
+                                        });
+                                    },
+                                    Err(err) => {
+
+                                    }
+                                }
+                            }
+                        },
+                        Err(err) => {
+
+                        }
+                    }
     }
 
     fn handle_report_region_buckets(&mut self, region_buckets: BucketStat) {
