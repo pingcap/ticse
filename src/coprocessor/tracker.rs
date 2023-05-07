@@ -336,6 +336,17 @@ impl<E: Engine> Tracker<E> {
             false
         };
 
+        let ctx0 = self.req_ctx.context.clone();
+        info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx0.get_region_id(),
+            "peer" => ?ctx0.get_peer().get_id(),
+            "request_source" => ?ctx0.get_request_source(),
+            "start_key" => ?Key::from_raw(start_key).as_encoded(),
+            "end_key" => ?Key::from_raw(end_key).as_encoded(),
+            "write_read_bytes" => ?total_storage_stats.write.flow_stats.read_bytes,
+            "write_read_keys" => ?total_storage_stats.write.flow_stats.read_keys,
+            "data_read_bytes" => ?total_storage_stats.data.flow_stats.read_bytes,
+            "data_read_keys" => ?total_storage_stats.data.flow_stats.read_keys,
+        );
         tls_collect_query(
             region_id,
             peer,

@@ -606,6 +606,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let res = self.read_pool.spawn_handle(
             async move {
                 let stage_scheduled_ts = Instant::now();
+                info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                    "peer" => ?ctx.get_peer().get_id(), 
+                    "request_source" => ?ctx.get_request_source(),
+                    "key" => ?key.as_encoded(),
+                );
                 tls_collect_query(
                     ctx.get_region_id(),
                     ctx.get_peer(),
@@ -662,6 +667,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         })
                     });
                     metrics::tls_collect_scan_details(CMD, &statistics);
+                    info!("[TESTLOG] tls_collect_read_flow"; "region_id" => ?ctx.get_region_id(), 
+                        "peer" => ?ctx.get_peer().get_id(), 
+                        "request_source" => ?ctx.get_request_source(),
+                        "write_read_bytes" => ?statistics.write.flow_stats.read_bytes,
+                        "write_read_keys" => ?statistics.write.flow_stats.read_keys, 
+                        "data_read_bytes" => ?statistics.data.flow_stats.read_bytes,
+                        "data_read_keys" => ?statistics.data.flow_stats.read_keys, 
+                    );
                     metrics::tls_collect_read_flow(
                         ctx.get_region_id(),
                         Some(key.as_encoded()),
@@ -778,6 +791,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let peer = ctx.get_peer();
 
                     let key = Key::from_raw(req.get_key());
+                    info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                        "peer" => peer.get_id(), 
+                        "request_source" => ?source,
+                        "key" => ?key.as_encoded(),
+                    );
                     tls_collect_query(
                         region_id,
                         peer,
@@ -881,6 +899,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                 Ok(mut point_getter) => {
                                     let v = point_getter.get(&key);
                                     let stat = point_getter.take_statistics();
+                                    info!("[TESTLOG] tls_collect_read_flow"; "region_id" => region_id,
+                                        "write_read_bytes" => ?stat.write.flow_stats.read_bytes,
+                                        "write_read_keys" => ?stat.write.flow_stats.read_keys, 
+                                        "data_read_bytes" => ?stat.data.flow_stats.read_bytes,
+                                        "data_read_keys" => ?stat.data.flow_stats.read_keys, 
+                                    );
                                     metrics::tls_collect_read_flow(
                                         region_id,
                                         Some(key.as_encoded()),
@@ -960,6 +984,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 for key in &keys {
                     key_ranges.push(build_key_range(key.as_encoded(), key.as_encoded(), false));
                 }
+                info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                    "peer" => ?ctx.get_peer().get_id(), 
+                    "request_source" => ?ctx.get_request_source(),
+                );
                 tls_collect_query_batch(
                     ctx.get_region_id(),
                     ctx.get_peer(),
@@ -1017,6 +1045,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     .zip(keys)
                                     .enumerate()
                                     .filter(|&(i, (ref v, ref k))| {
+                                        info!("[TESTLOG] tls_collect_read_flow"; "region_id" => ?ctx.get_region_id(), 
+                                            "peer" => ?ctx.get_peer().get_id(), 
+                                            "request_source" => ?ctx.get_request_source(),
+                                            "write_read_bytes" => ?statistics[i].write.flow_stats.read_bytes,
+                                            "write_read_keys" => ?statistics[i].write.flow_stats.read_keys, 
+                                            "data_read_bytes" => ?statistics[i].data.flow_stats.read_bytes,
+                                            "data_read_keys" => ?statistics[i].data.flow_stats.read_keys, 
+                                        );
                                         metrics::tls_collect_read_flow(
                                             ctx.get_region_id(),
                                             Some(k.as_encoded()),
@@ -1233,6 +1269,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                     let statistics = scanner.take_statistics();
                     metrics::tls_collect_scan_details(CMD, &statistics);
+                    /*
+                        info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                            "peer" => ?ctx.get_peer().get_id(), 
+                            "request_source" => ?ctx.get_request_source(),
+                            "write_read_bytes" => ?s.write.flow_stats.read_bytes,
+                            "write_read_keys" => ?s.write.flow_stats.read_keys, 
+                            "data_read_bytes" => ?s.data.flow_stats.read_bytes,
+                            "data_read_keys" => ?s.data.flow_stats.read_keys, 
+                        );
+                    */
                     metrics::tls_collect_read_flow(
                         ctx.get_region_id(),
                         Some(key_range.get_start_key()),
@@ -1387,6 +1433,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     }
 
                     metrics::tls_collect_scan_details(CMD, &statistics);
+                    /*
+                        info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                            "peer" => ?ctx.get_peer().get_id(), 
+                            "request_source" => ?ctx.get_request_source(),
+                            "write_read_bytes" => ?s.write.flow_stats.read_bytes,
+                            "write_read_keys" => ?s.write.flow_stats.read_keys, 
+                            "data_read_bytes" => ?s.data.flow_stats.read_bytes,
+                            "data_read_keys" => ?s.data.flow_stats.read_keys, 
+                        );
+                    */
                     metrics::tls_collect_read_flow(
                         ctx.get_region_id(),
                         start_key.as_ref().map(|key| key.as_encoded().as_slice()),
@@ -1610,6 +1666,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let key = F::encode_raw_key_owned(key, None);
                     // Keys pass to `tls_collect_query` should be encoded, to get correct keys for
                     // region split.
+                    info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                        "peer" => ?ctx.get_peer().get_id(), 
+                        "request_source" => ?ctx.get_request_source(),
+                        "key" => ?key.as_encoded(),
+                    );
                     tls_collect_query(
                         ctx.get_region_id(),
                         ctx.get_peer(),
@@ -1622,6 +1683,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         .raw_get_key_value(cf, &key, &mut stats)
                         .map_err(Error::from);
                     KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
+                    info!("[TESTLOG] tls_collect_raed_flow"; "region_id" => ?ctx.get_region_id(), 
+                        "peer" => ?ctx.get_peer().get_id(), 
+                        "request_source" => ?ctx.get_request_source(),
+                        "write_read_bytes" => ?stats.write.flow_stats.read_bytes,
+                        "write_read_keys" => ?stats.write.flow_stats.read_keys, 
+                        "data_read_bytes" => ?stats.data.flow_stats.read_bytes,
+                        "data_read_keys" => ?stats.data.flow_stats.read_keys, 
+                    );
                     tls_collect_read_flow(
                         ctx.get_region_id(),
                         Some(key.as_encoded()),
@@ -1701,6 +1770,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     // Keys pass to `tls_collect_query` should be encoded, to get correct keys for
                     // region split. Don't place in loop of `snaps`, otherwise `snap.wait` may run
                     // in another thread, and cause the `thread-local` statistics unstable for test.
+                    info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                        "peer" => ?ctx.get_peer().get_id(), 
+                        "request_source" => ?ctx.get_request_source(),
+                        "key" => ?key.as_encoded(),
+                    );
                     tls_collect_query(
                         ctx.get_region_id(),
                         ctx.get_peer(),
@@ -1736,6 +1810,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                             .map_err(Error::from),
                                         begin_instant,
                                         ctx.take_request_source(),
+                                    );
+                                    info!("[TESTLOG] tls_collect_read_flow"; "region_id" => ?ctx.get_region_id(), 
+                                        "peer" => ?ctx.get_peer().get_id(), 
+                                        "request_source" => ?ctx.get_request_source(),
+                                        "write_read_bytes" => ?stats.write.flow_stats.read_bytes,
+                                        "write_read_keys" => ?stats.write.flow_stats.read_keys, 
+                                        "data_read_bytes" => ?stats.data.flow_stats.read_bytes,
+                                        "data_read_keys" => ?stats.data.flow_stats.read_keys, 
                                     );
                                     tls_collect_read_flow(
                                         ctx.get_region_id(),
@@ -1826,6 +1908,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             let k = F::encode_raw_key_owned(k, None);
                             let mut s = Statistics::default();
                             let v = store.raw_get_key_value(cf, &k, &mut s).map_err(Error::from);
+                            info!("[TESTLOG] tls_collect_read_flow"; "region_id" => ?ctx.get_region_id(), 
+                                "peer" => ?ctx.get_peer().get_id(), 
+                                "request_source" => ?ctx.get_request_source(),
+                                "write_read_bytes" => ?s.write.flow_stats.read_bytes,
+                                "write_read_keys" => ?s.write.flow_stats.read_keys, 
+                                "data_read_bytes" => ?s.data.flow_stats.read_bytes,
+                                "data_read_keys" => ?s.data.flow_stats.read_keys, 
+                            );
                             tls_collect_read_flow(
                                 ctx.get_region_id(),
                                 Some(k.as_encoded()),
@@ -1847,6 +1937,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         })
                         .collect();
 
+                    info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                        "peer" => ?ctx.get_peer().get_id(), 
+                        "request_source" => ?ctx.get_request_source(),
+                    );
                     tls_collect_query_batch(
                         ctx.get_region_id(),
                         ctx.get_peer(),
@@ -2358,6 +2452,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     })
                     .map_err(Error::from);
 
+                    /*
+                        info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                            "peer" => ?ctx.get_peer().get_id(), 
+                            "request_source" => ?ctx.get_request_source(),
+                            "write_read_bytes" => ?s.write.flow_stats.read_bytes,
+                            "write_read_keys" => ?s.write.flow_stats.read_keys, 
+                            "data_read_bytes" => ?s.data.flow_stats.read_bytes,
+                            "data_read_keys" => ?s.data.flow_stats.read_keys, 
+                        );
+                    */
                     metrics::tls_collect_read_flow(
                         ctx.get_region_id(),
                         Some(start_key.as_encoded()),
@@ -2505,6 +2609,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             end_key.as_ref().map(|k| k.as_encoded()).unwrap_or(&vec![]),
                             reverse_scan,
                         ));
+                        /*
+                            info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                                "peer" => ?ctx.get_peer().get_id(), 
+                                "request_source" => ?ctx.get_request_source(),
+                                "write_read_bytes" => ?s.write.flow_stats.read_bytes,
+                                "write_read_keys" => ?s.write.flow_stats.read_keys, 
+                                "data_read_bytes" => ?s.data.flow_stats.read_bytes,
+                                "data_read_keys" => ?s.data.flow_stats.read_keys, 
+                            );
+                        */
                         metrics::tls_collect_read_flow(
                             ctx.get_region_id(),
                             Some(start_key.as_encoded()),
@@ -2586,6 +2700,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let key = F::encode_raw_key_owned(key, None);
                     // Keys pass to `tls_collect_query` should be encoded, to get correct keys for
                     // region split.
+                    info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                        "peer" => ?ctx.get_peer().get_id(), 
+                        "request_source" => ?ctx.get_request_source(),
+                        "key" => ?key.as_encoded(),
+                    );
                     tls_collect_query(
                         ctx.get_region_id(),
                         ctx.get_peer(),
@@ -2598,6 +2717,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         .raw_get_key_ttl(cf, &key, &mut stats)
                         .map_err(Error::from);
                     KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
+                    info!("[TESTLOG] tls_collect_read_flow"; "region_id" => ?ctx.get_region_id(), 
+                        "peer" => ?ctx.get_peer().get_id(), 
+                        "request_source" => ?ctx.get_request_source(),
+                        "write_read_bytes" => ?stats.write.flow_stats.read_bytes,
+                        "write_read_keys" => ?stats.write.flow_stats.read_keys, 
+                        "data_read_bytes" => ?stats.data.flow_stats.read_bytes,
+                        "data_read_keys" => ?stats.data.flow_stats.read_keys, 
+                    );
                     tls_collect_read_flow(
                         ctx.get_region_id(),
                         Some(key.as_encoded()),
@@ -2775,6 +2902,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .await
                     .map_err(Error::from);
                 stats.iter().zip(ranges.iter()).for_each(|(stats, range)| {
+                    /*
+                            info!("[TESTLOG] tls_collect_query"; "region_id" => ?ctx.get_region_id(), 
+                                "peer" => ?ctx.get_peer().get_id(), 
+                                "request_source" => ?ctx.get_request_source(),
+                                "write_read_bytes" => ?s.write.flow_stats.read_bytes,
+                                "write_read_keys" => ?s.write.flow_stats.read_keys, 
+                                "data_read_bytes" => ?s.data.flow_stats.read_bytes,
+                                "data_read_keys" => ?s.data.flow_stats.read_keys, 
+                            );
+                    */
                     tls_collect_read_flow(
                         ctx.get_region_id(),
                         Some(range.get_start_key()),
