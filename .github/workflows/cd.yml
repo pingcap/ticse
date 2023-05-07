@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - cloud-engine
+  pull_request:
+    branches: 
+      - cloud-engine
+
   workflow_dispatch:
     inputs:
       overwrite_gcr:
