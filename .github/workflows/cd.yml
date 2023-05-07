@@ -66,7 +66,7 @@ jobs:
     name: Sync image to GCR
     runs-on: arm64
     needs: [ "multi-arch" ]
-    if: ${{ inputs.overwrite_gcr || github.ref == 'refs/heads/cloud-engine' }}
+    # if: ${{ inputs.overwrite_gcr || github.ref == 'refs/heads/cloud-engine' }}
     env:
       GCR_IMAGE: xexplorersun/tikv-cse:v6.6.0
       # Additional tag to label the image with the commit SHA.
