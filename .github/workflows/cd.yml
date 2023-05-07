@@ -78,5 +78,5 @@ jobs:
           chmod +x regctl-linux-arm64
       - name: Sync Image
         run: |
-          ./regctl-linux-arm64 image copy xexplorersun/tikv:cse-${{ github.sha }} ${{ env.GCR_IMAGE }} -v info
+          # ./regctl-linux-arm64 image copy xexplorersun/tikv:cse-${{ github.sha }} ${{ env.GCR_IMAGE }} -v info
           ./regctl-linux-arm64 image copy xexplorersun/tikv:cse-${{ github.sha }} ${{ env.ADDITIONAL_TAG }} -v info
