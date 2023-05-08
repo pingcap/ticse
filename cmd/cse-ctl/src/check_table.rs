@@ -118,7 +118,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     let keyspace_ids = if config.all {
         let mut all_keyspace_ids = vec![];
         let skip_keyspace_ids: HashSet<u32> =
-            HashSet::from_iter(config.skip_keyspace_ids.iter().map(|id| *id));
+            HashSet::from_iter(config.skip_keyspace_ids.iter().copied());
         for (k, v) in &cluster_backup.keyspace_meta {
             let key_str = String::from_utf8_lossy(k);
             if key_str.contains("/keyspaces/meta/") {
