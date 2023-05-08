@@ -321,19 +321,22 @@ pub fn restore_new_keyspace(
             target_regions.retain(|r| !success_ranges.covered(&r.raw_start, &r.raw_end));
         }
         step!(
-            "Keyspace {} target regions: {} ({} in total)",
+            "Keyspace {} target regions: {:?} ({} in total)",
             keyspace_tag,
-            target_regions.len(),
+            target_regions,
             target_regions_total_cnt
         );
 
         // Get target keyspace split keys recording to source keyspace regions.
-        let target_inner_split_keys = cluster.get_source_region_split_keys(&target_keyspace_start);
+        let (target_inner_split_keys, old_shard_ids) =
+            cluster.get_source_region_split_keys(&target_keyspace_start);
         if !target_inner_split_keys.is_empty() {
             step!(
-                "Keyspace {} split target regions, split keys {}",
+                "Keyspace {} split target regions, split keys {}, shard_ids {:?}, all shard {}",
                 keyspace_tag,
-                format!("{:?}", target_inner_split_keys)
+                format!("{:?}", target_inner_split_keys),
+                old_shard_ids.clone(),
+                cluster.shards_count()
             );
             runtime.block_on(pd_client.split_regions(target_inner_split_keys))?;
         }
@@ -345,7 +348,8 @@ pub fn restore_new_keyspace(
         ))?;
 
         // gather SSTables and update meta for target keyspace regions
-        let (target_shards, sstables_cnt) = cluster.gather_sstables_for_keyspace(target_regions);
+        let (target_shards, sstables_cnt) =
+            cluster.gather_sstables_for_keyspace(target_regions, old_shard_ids);
         step!(
             "Keyspace {} gather {} SSTables for {} target regions",
             keyspace_tag,
@@ -1050,25 +1054,30 @@ impl BackupCluster {
         Ok((aligned_regions, trimmed_shards_cnt))
     }
 
-    pub fn get_source_region_split_keys(&self, keyspace_prefix: &[u8]) -> Vec<Vec<u8>> {
+    pub fn get_source_region_split_keys(&self, keyspace_prefix: &[u8]) -> (Vec<Vec<u8>>, Vec<u64>) {
         let mut split_keys = Vec::with_capacity(self.sorted_shards.len());
-        let enc_keyspace_prefix = Key::from_raw(keyspace_prefix).into_encoded();
+        let mut old_shard_ids = Vec::with_capacity(self.sorted_shards.len());
         for shard_id in &self.sorted_shards {
             let shard = self.get_shard(*shard_id).unwrap();
+            step!(
+                "get_source_region_split_keys, shard_id: {} start key {:?} end key {:?}",
+                shard_id,
+                shard.start().to_vec(),
+                shard.end().to_vec()
+            );
             let mut split_key = keyspace_prefix.to_vec();
             let inner_start = shard.meta.range.inner_start();
+
+            old_shard_ids.push(*shard_id);
+            // Skip the keyspace bound key.
             if inner_start.is_empty() {
                 continue;
             }
             split_key.extend_from_slice(inner_start);
 
-            // Skip the keyspace bound key.
-            if split_key.as_slice() == enc_keyspace_prefix.as_slice() {
-                continue;
-            }
-            split_keys.push(split_key);
+            split_keys.push(Key::from_raw(split_key.as_slice()).into_encoded());
         }
-        split_keys
+        (split_keys, old_shard_ids)
     }
 
     pub fn gather_sstables(
@@ -1120,6 +1129,7 @@ impl BackupCluster {
     pub fn gather_sstables_for_keyspace(
         &self,
         target_regions: Vec<RawRegion>,
+        old_shard_ids: Vec<u64>,
     ) -> (Vec<ShardMeta>, usize /* number of sstables */) {
         let mut sstables_cnt = 0;
         let mut target_shards = Vec::with_capacity(target_regions.len());
@@ -1137,8 +1147,7 @@ impl BackupCluster {
             meta.range =
                 ShardRange::new(region.get_start_key(), region.get_end_key(), inner_key_off);
 
-            let source_shard_id = self.sorted_shards[idx];
-            let shard = self.get_shard(source_shard_id).unwrap();
+            let shard = self.get_shard(old_shard_ids[idx]).unwrap();
             for (&file_id, file_meta) in shard.meta.all_files() {
                 if meta.overlap_table(file_meta.smallest.as_ref(), file_meta.biggest.as_ref()) {
                     meta.add_file(
@@ -1432,13 +1441,15 @@ fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegio
     let last_region = regions.last().unwrap();
     if first_region.get_start_key() != start_key {
         return Err(box_err!(
-            "unexpected start key of first region: {:?}",
-            first_region
+            "unexpected start key of first region: {:?}, start_key: {:?}",
+            first_region,
+            start_key.to_vec()
         ));
     } else if last_region.get_end_key() != end_key {
         return Err(box_err!(
-            "unexpected end key of last region: {:?}",
-            last_region
+            "unexpected end key of last region: {:?}, end_key: {:?}",
+            last_region,
+            end_key.to_vec()
         ));
     }
 

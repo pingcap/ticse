@@ -121,7 +121,8 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
 
         let keyspace = rng.gen_range(0..KEYSPACE_COUNT) as u32;
         if restore_to_new {
-            let target_keyspace = keyspace + 10000;
+            let delta = rng.gen_range(5000..100000);
+            let target_keyspace = keyspace + delta;
             do_restore_new_keyspace(
                 &mut cluster,
                 &runtime,

@@ -1726,6 +1726,10 @@ impl PdClient for TestPdClient {
         // Group split keys by region.
         for key in keys {
             let region = self.get_region(&key).unwrap();
+            // if key is already the boundary of the region, skip.
+            if key.as_slice() == region.get_start_key() {
+                continue;
+            }
             match region_map.entry(region.get_id()) {
                 HashMapEntry::Occupied(mut e) => {
                     let v: &mut Vec<Vec<u8>> = e.get_mut();
