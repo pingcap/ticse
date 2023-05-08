@@ -3,6 +3,8 @@
 mod batch;
 mod kv;
 mod sst_service;
+mod keyspace_service;
 
 pub use kv::Service as KvService;
 pub use sst_service::ImportSstService;
+pub use keyspace_service::KeyspaceManagerService;

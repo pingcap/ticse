@@ -1,0 +1,61 @@
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{collections::HashSet, sync::Arc, time::Duration};
+
+use futures::{compat::Future01CompatExt, StreamExt};
+use kvproto::{pdpb::EventType, resource_manager::ResourceGroup};
+use pd_client::{Error as PdError, PdClient, RpcClient};
+use tikv_util::{error, timer::GLOBAL_TIMER_HANDLE};
+
+#[derive(Clone)]
+pub struct KeyspaceManagerService {
+    pd_client: Arc<dyn PdClient>,
+}
+
+impl KeyspaceManagerService {
+    /// Constructs a new `Service` with `KeyspaceManagerService` and a `RpcClient`
+    pub fn new(
+        pd_client: Arc<dyn PdClient>,
+    ) -> KeyspaceManagerService {
+        KeyspaceManagerService {
+            pd_client,
+        }
+    }
+}
+
+impl KeyspaceManagerService {
+    pub async fn watch_resource_groups(&mut self) {
+        let pd_client = self.pd_client.clone();
+        match pd_client.watch_keyspace_gc_safepoint(){
+                        Ok(mut stream) => {
+                            while let Some(grpc_response) = stream.next().await {
+                                match grpc_response {
+                                    Ok(r) => {
+                                        info!("[test-yjy]watch update safe ts v2 !!!! OK");
+                                        r.get_events().iter()
+                                        .for_each(|item| match item.get_type() {
+                                            EventType::Put => {
+                                                let ksID = item.get_keyspace_id();
+                                                let ts=item.get_safe_point();
+                                                info!("[test-yjy]watch update safe ts v2 !!!! ksID:{},ts:{}", ksID,ts);
+                                                pd_client.update_keyspace_safe_ts_v2(ksID, ts);
+                                            },
+                                            EventType::Delete => {
+                                                let ksID = item.get_keyspace_id();
+                                                // TODO: remove from map
+                                                info!("[test-yjy]todo watch delete safe ts v2 !!!! ksID:{}", ksID);
+                                            }
+                                        });
+                                    },
+                                    Err(err) => {
+                                        error!("[test-yjy]failed handle_watch_ks_gc_safepoint 01 {:?}", err);
+                                    }
+                                }
+                            }
+                        },
+                        Err(err) => {
+                            error!("[test-yjy]failed handle_watch_ks_gc_safepoint 02 {:?}", err);
+                        }
+                    }
+    }
+}

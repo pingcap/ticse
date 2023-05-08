@@ -920,6 +920,12 @@ impl PdClient for RpcClient {
         })
     }
 
+    fn update_keyspace_safe_ts_v2(&self,keyspace_id:u32, ts: u64) {
+        info!("[test-yjy]update_keyspace_safe_ts_v2 ksid:{};ts{}",keyspace_id,ts);
+        let ks_sp_map=ks_safepoint.clone();
+        ks_sp_map.insert(keyspace_id, ts);
+    }
+
 
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         self.get_store_and_stats(store_id).map_ok(|x| x.1).boxed()

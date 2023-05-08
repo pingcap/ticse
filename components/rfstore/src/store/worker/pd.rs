@@ -1086,12 +1086,12 @@ impl PdRunner {
         let pd_client = self.pd_client.clone();
         let kv = self.kv.clone();
         let f = async move {
-            let ksID=1;
-            match pd_client.get_gc_safe_point_v2(ksID).await {
+            let keyspace_id=1;
+            match pd_client.get_gc_safe_point_v2(keyspace_id).await {
                 Ok(ts) => {
                     // kv.update_managed_safe_ts(ts);
                     // raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.set(ts as i64);
-                    kv.update_managed_safe_ts_v2(ksID, ts);
+                    pd_client.update_keyspace_safe_ts_v2(keyspace_id, ts);
                     info!("update safe ts v2 {}", ts);
                 }
                 Err(err) => {
@@ -1100,40 +1100,6 @@ impl PdRunner {
             }
         };
         self.remote.spawn(f);
-    }
-    
-
-    async fn handle_watch_ks_gc_safepoint(&mut self) {
-        let pd_client = self.pd_client.clone();
-        let kv = self.kv.clone();
-        match pd_client.watch_keyspace_gc_safepoint(){
-                        Ok(mut stream) => {
-                            while let Some(grpc_response) = stream.next().await {
-                                match grpc_response {
-                                    Ok(r) => {
-                                        r.get_events().iter()
-                                        .for_each(|item| match item.get_type() {
-                                            EventType::Put => {
-                                                let ksID = item.get_keyspace_id();
-                                                let ts=item.get_safe_point();
-                                                info!("[test-yjy]watch update safe ts v2 !!!! ksID:{},ts:{}", ksID,ts);
-                                                kv.update_managed_safe_ts_v2(ksID, ts);
-                                            },
-                                            EventType::Delete => {
-                                                // TODO: remove from map
-                                            }
-                                        });
-                                    },
-                                    Err(err) => {
-
-                                    }
-                                }
-                            }
-                        },
-                        Err(err) => {
-
-                        }
-                    }
     }
 
     fn handle_report_region_buckets(&mut self, region_buckets: BucketStat) {

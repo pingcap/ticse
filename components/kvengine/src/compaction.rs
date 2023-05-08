@@ -484,12 +484,6 @@ impl Engine {
         }
     }
 
-    pub fn update_managed_safe_ts_v2(&self,keyspace_id:u32, ts: u64) {
-        info!("[test-yjy]update_managed_safe_ts_v2 ksid:{};ts{}",keyspace_id,ts);
-        let ks_sp_map=pd_client::client::ks_safepoint.clone();
-        ks_sp_map.insert(keyspace_id, ts);
-    }
-
     pub(crate) fn run_compaction(&self, compact_rx: mpsc::Receiver<CompactMsg>) {
         let mut runner = CompactRunner::new(self.clone(), compact_rx);
         runner.run();

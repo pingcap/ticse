@@ -267,6 +267,10 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
+    fn update_keyspace_safe_ts_v2(&self,keyspace_id:u32, ts: u64){
+        unimplemented!();
+    }
+
     /// Returns the cluster ID.
     fn get_cluster_id(&self) -> Result<u64> {
         unimplemented!();

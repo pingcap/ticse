@@ -383,6 +383,13 @@ impl Worker {
         });
     }
 
+    pub fn spawn_async_task<F>(&self, f: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.remote.spawn(f);
+    }
+
     pub fn spawn_interval_async_task<F, Fut>(&self, interval: Duration, mut func: F)
     where
         Fut: Future<Output = ()> + Send + 'static,
