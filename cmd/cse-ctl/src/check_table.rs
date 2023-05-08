@@ -117,7 +117,8 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
     let keyspace_ids = if config.all {
         let mut all_keyspace_ids = vec![];
-        let mut skip_keyspace_ids = HashSet::from_iter(config.skip_keyspace_ids.iter());
+        let skip_keyspace_ids: HashSet<u32> =
+            HashSet::from_iter(config.skip_keyspace_ids.iter().map(|id| *id));
         for (k, v) in &cluster_backup.keyspace_meta {
             let key_str = String::from_utf8_lossy(k);
             if key_str.contains("/keyspaces/meta/") {
