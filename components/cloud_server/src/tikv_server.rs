@@ -318,7 +318,8 @@ impl TikvServer {
         let mut keyspace_service =
                 KeyspaceManagerService::new( self.pd_client.clone());
                 self.background_worker.spawn_async_task(async move {
-                    keyspace_service.watch_keyspace_gc_safepoint().await;
+//                    keyspace_service.watch_keyspace_gc_safepoint().await;
+                      keyspace_service.watch_global_config().await;
                     });
     }
 
