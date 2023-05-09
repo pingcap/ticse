@@ -707,11 +707,17 @@ impl LoadTaskWorker {
             );
             match result {
                 Err(e) => {
-                    error!("{} split and scatter failed {:?}", self.task_ctx.start_ts, e);
+                    error!(
+                        "{} split and scatter failed {:?}",
+                        self.task_ctx.start_ts, e
+                    );
                     if retry >= MAX_RETRY_TIMES {
                         return Err(Error::PdError(e));
                     }
-                    std::thread::sleep(std::cmp::max(MAX_SLEEP_DURATION, 2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION));
+                    std::thread::sleep(std::cmp::max(
+                        MAX_SLEEP_DURATION,
+                        2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION,
+                    ));
                 }
                 Ok(_) => {
                     break;
