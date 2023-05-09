@@ -151,7 +151,7 @@ pub fn restore_keyspace(
         retry += 1;
 
         // get target regions
-        let mut target_regions = match runtime.block_on(get_range_regions(
+        let mut target_regions = match runtime.block_on(get_target_regions(
             &pd_client,
             &keyspace_start,
             &keyspace_end,
@@ -296,34 +296,45 @@ pub fn restore_new_keyspace(
     loop {
         // Assume that the target region is not exists, and split the target region same
         // as source regions. Split an empty region for target keyspace.
-        let keyspace_split_keys = vec![enc_target_start.clone(), enc_target_end.clone()];
+        let mut keyspace_split_keys = vec![enc_target_start.clone(), enc_target_end.clone()];
         // TODO: retry
         step!(
             "Keyspace {} split target region, split keys {}",
             keyspace_tag,
-            format!("{:?}", keyspace_split_keys)
+            format!("{:?}", &keyspace_split_keys)
         );
+
+        // Filter out already splitted regions boundary
+        cluster.filter_out_split_keys(&mut keyspace_split_keys);
         runtime.block_on(pd_client.split_regions(keyspace_split_keys.clone()))?;
         step!(
-            "Keyspace {} split target region complete, split keys {}",
+            "Keyspace {} split target region complete, filtered split keys {}",
             keyspace_tag,
             format!("{:?}", keyspace_split_keys)
         );
 
-        let mut target_regions = runtime.block_on(get_range_regions(
+        let mut target_regions = runtime.block_on(get_target_regions(
             &pd_client,
             &target_keyspace_start,
             &target_keyspace_end,
         ))?;
+
+        assert_eq!(
+            target_regions.len(),
+            1,
+            "target keyspace region not empty {:?}",
+            target_regions
+        );
 
         let target_regions_total_cnt = target_regions.len();
         if !success_ranges.is_empty() {
             target_regions.retain(|r| !success_ranges.covered(&r.raw_start, &r.raw_end));
         }
         step!(
-            "Keyspace {} target regions: {:?} ({} in total)",
+            "Keyspace {} target regions: {:?} ({}/{} in total)",
             keyspace_tag,
             target_regions,
+            target_regions.len(),
             target_regions_total_cnt
         );
 
@@ -341,7 +352,7 @@ pub fn restore_new_keyspace(
             runtime.block_on(pd_client.split_regions(target_inner_split_keys))?;
         }
 
-        let target_regions = runtime.block_on(get_range_regions(
+        let target_regions = runtime.block_on(get_target_regions(
             &pd_client,
             &target_keyspace_start,
             &target_keyspace_end,
@@ -1069,7 +1080,7 @@ impl BackupCluster {
             let inner_start = shard.meta.range.inner_start();
 
             old_shard_ids.push(*shard_id);
-            // Skip the keyspace bound key.
+            // Skip the keyspace boundary key.
             if inner_start.is_empty() {
                 continue;
             }
@@ -1077,6 +1088,29 @@ impl BackupCluster {
 
             split_keys.push(Key::from_raw(split_key.as_slice()).into_encoded());
         }
+
+        assert_eq!(
+            split_keys.len() + 1,
+            old_shard_ids.len(),
+            "split_key {} and shard_ids {} number not match",
+            split_keys.len(),
+            old_shard_ids.len()
+        );
+
+        // Filter out the already splitted keys.
+        let mut filtered_idx = vec![];
+        for (idx, key) in split_keys.iter().enumerate() {
+            let region = self.pd_client.get_region(key.as_slice()).unwrap();
+            if key.as_slice() == region.get_start_key() {
+                filtered_idx.push(idx);
+            }
+        }
+
+        for idx in filtered_idx.into_iter().rev() {
+            split_keys.remove(idx);
+            old_shard_ids.remove(idx + 1);
+        }
+
         (split_keys, old_shard_ids)
     }
 
@@ -1260,6 +1294,14 @@ impl BackupCluster {
             })
             .collect()
     }
+
+    pub fn filter_out_split_keys(&self, split_keys: &mut Vec<Vec<u8>>) {
+        split_keys.retain(|key| {
+            let region = self.pd_client.get_region(key.as_slice()).unwrap();
+            // if key is already the boundary of the region, skip.
+            key.as_slice() != region.get_start_key()
+        });
+    }
 }
 
 struct MetaApplier {
@@ -1411,7 +1453,7 @@ impl kvengine::MetaIterator for MetaIterator {
     }
 }
 
-async fn get_range_regions(
+async fn get_target_regions(
     pd_client: &Arc<dyn PdClient>,
     start_key: &[u8],
     end_key: &[u8],
