@@ -11,8 +11,10 @@ use http::{Method, StatusCode};
 use hyper::{Body, Response};
 use kvengine::dfs::S3Fs;
 use native_br::{
-    backup, backup::IncrementalBackupFile, restore::RestoreConfig,
-    restore_keyspace::restore_keyspace_with_cfg,
+    backup,
+    backup::IncrementalBackupFile,
+    restore::RestoreConfig,
+    restore_keyspace::{restore_keyspace_with_cfg, restore_new_keyspace_with_cfg},
 };
 use pd_client::PdClient;
 use security::SecurityConfig;
@@ -32,10 +34,10 @@ const MAX_RESTORE_CONCURRENCY: usize = 20;
 const MAX_BACKUP_COUNT_PER_PAGE: usize = 1000; // Same with dfs list.
 const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
 const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
-
 pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
 pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
 pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
+pub(crate) const DATA_BRANCHING_API_PATH: &str = "/api/v1/data_branching/";
 
 /// Backup and restore keyspace API:
 ///
@@ -51,6 +53,12 @@ pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
 /// 3. whitelist
 ///   * GET    /api/v1/native_br/whitelist/?cluster_id=%d
 ///   * GET    /api/v1/native_br/whitelist/<keyspace>?cluster_id=%d
+/// 4. data branching:
+///   * PUT    /api/v1/data_branching/<restore_id>?cluster_id=%d&keyspace=%s&
+///     backup_id=%d&backup_name=%s&target_keyspace=%s
+///   * GET    /api/v1/data_branching/<restore_id>?cluster_id=%d&keyspace=%s
+///   * DELETE /api/v1/data_branching/<restore_id>?cluster_id=%d&keyspace=%s
+///   * GET    /api/v1/data_branching/?cluster_id=%d
 
 pub(crate) async fn handle_backup(
     manager: Arc<NativeBrManger>,
@@ -207,8 +215,12 @@ pub(crate) async fn handle_restore_keyspace(
                 "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace, restore_id, backup
             );
-            match manager.restore_keyspace(restore_id, keyspace.clone(), backup.name().to_string())
-            {
+            match manager.restore_keyspace(
+                restore_id,
+                keyspace.clone(),
+                None,
+                backup.name().to_string(),
+            ) {
                 Ok(true) => {
                     info!(
                         "{} restore keyspace started, restore_id {}, backup {:?}",
@@ -298,9 +310,208 @@ pub(crate) async fn handle_restore_keyspace(
     }
 }
 
+pub(crate) async fn handle_data_branching(
+    manager: Arc<NativeBrManger>,
+    req: hyper::Request<hyper::Body>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let query = req.uri().query().unwrap_or("");
+    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+
+    match get_u64_param(&query_pairs, "cluster_id") {
+        Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
+        _ => {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Cluster ID mismatch",
+            ));
+        }
+    }
+
+    let sub_path = req
+        .uri()
+        .path()
+        .strip_prefix(DATA_BRANCHING_API_PATH)
+        .unwrap();
+    if sub_path.is_empty() && *req.method() == Method::GET {
+        return handle_get_all_data_branching_tasks(&manager);
+    }
+
+    let restore_id = match sub_path.parse::<u64>() {
+        Ok(id) => id,
+        Err(_) => {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid restore id"));
+        }
+    };
+
+    let keyspace = query_pairs.get("keyspace");
+    if keyspace.is_none() {
+        return Ok(make_response(
+            StatusCode::BAD_REQUEST,
+            "Keyspace name is none",
+        ));
+    }
+    let keyspace = keyspace.unwrap().to_string();
+    if !manager.is_keyspace_allowed(&keyspace) {
+        return Ok(make_response(
+            StatusCode::FORBIDDEN,
+            format!("Keyspace {} is not in whitelist", keyspace),
+        ));
+    }
+
+    let target_keyspace = query_pairs.get("target_keyspace");
+    if target_keyspace.is_none() {
+        return Ok(make_response(
+            StatusCode::BAD_REQUEST,
+            "Target keyspace name is none",
+        ));
+    }
+    let target_keyspace = target_keyspace.unwrap().to_string();
+
+    let keyspace_tag = format!("{}->{}", keyspace, target_keyspace);
+
+    match *req.method() {
+        Method::GET => {
+            debug!(
+                "{} request to GET data_branching, restore_id {}",
+                keyspace_tag, restore_id
+            );
+            handle_restore_status(&manager, restore_id, &target_keyspace)
+        }
+        Method::PUT => {
+            let backup_id = match get_u64_param(&query_pairs, "backup_id") {
+                Some(id) => id,
+                None => {
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        "Backup ID is invalid",
+                    ));
+                }
+            };
+            let backup_name = query_pairs
+                .get("backup_name")
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let backup = IncrementalBackupFile::from_id(backup_id);
+            if backup_name != backup.created_at().format(BACKUP_NAME_FORMAT).to_string() {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    "Backup ID & name mismatch",
+                ));
+            }
+
+            debug!(
+                "{} request to PUT data_branching, restore_id {}, backup {:?}",
+                keyspace_tag, restore_id, backup
+            );
+            match manager.restore_keyspace(
+                restore_id,
+                keyspace.clone(),
+                Some(target_keyspace.clone()),
+                backup.name().to_string(),
+            ) {
+                Ok(true) => {
+                    info!(
+                        "{} data_branchingm restore keyspace started, restore_id {}, backup {:?}",
+                        keyspace_tag, restore_id, backup
+                    );
+                    let resp = RestoreProgressResponse {
+                        status: RestoreState::Pending,
+                        error: String::new(),
+                        duration: 0,
+                        id: restore_id,
+                        keyspace,
+                    };
+                    Ok(make_json_response(StatusCode::CREATED, &resp))
+                }
+                Ok(false) => {
+                    info!(
+                        "{} data_branching restore keyspace ignored, restore_id {}, backup {:?}",
+                        keyspace_tag, restore_id, backup
+                    );
+                    // Return current status when `restore_keyspace` request is ignored.
+                    handle_restore_status(&manager, restore_id, &target_keyspace)
+                }
+                Err(Error::RestoreKeyspaceTaskConflict(conflict_restore_id)) => {
+                    info!(
+                        "{} data branching restore keyspace conflict, restore_id {}, backup {:?}, conflict restore_id {}",
+                        keyspace_tag, restore_id, backup, conflict_restore_id,
+                    );
+                    let resp = RestoreConflictResponse {
+                        keyspace,
+                        id: restore_id,
+                        conflict_restore_id,
+                    };
+                    Ok(make_json_response(StatusCode::CONFLICT, &resp))
+                }
+                Err(e) => {
+                    error!(
+                        "{} data_branching restore keyspace error, restore_id {}, backup {:?}, error {:?}",
+                        keyspace_tag, restore_id, backup, e
+                    );
+                    handle_error(e)
+                }
+            }
+        }
+        Method::DELETE => {
+            debug!(
+                "{} request to DELETE data_branching, restore_id {}",
+                keyspace, restore_id
+            );
+            match manager.delete_restore(restore_id, &keyspace) {
+                Ok(Some(true)) => {
+                    info!(
+                        "{} data_branching restore keyspace task deleted, restore_id {}",
+                        keyspace_tag, restore_id
+                    );
+                    Ok(make_response(StatusCode::OK, "Restore task deleted"))
+                }
+                Ok(Some(false)) => {
+                    info!(
+                        "{} data_branching delete restore keyspace task ignored, restore_id {}",
+                        keyspace_tag, restore_id
+                    );
+                    Ok(make_response(
+                        StatusCode::CONFLICT,
+                        "Restore task is not in final state",
+                    ))
+                }
+                Ok(None) => {
+                    info!(
+                        "{} data_branching delete restore keyspace task not found, restore_id {}",
+                        keyspace_tag, restore_id
+                    );
+                    Ok(make_response(
+                        StatusCode::NOT_FOUND,
+                        format!("Restore task not found: {}", restore_id),
+                    ))
+                }
+                Err(err) => {
+                    error!(
+                        "{} data_branching delete restore keyspace task error, restore_id {}, error {:?}",
+                        keyspace_tag, restore_id, err
+                    );
+                    handle_error(err)
+                }
+            }
+        }
+        _ => Ok(make_response(StatusCode::BAD_REQUEST, "Invalid method")),
+    }
+}
+
 fn handle_get_all_restore_task(manager: &Arc<NativeBrManger>) -> hyper::Result<Response<Body>> {
     let resp_vec: Vec<RestoreProgressResponse> = manager
         .get_all_restore_task()
+        .into_iter()
+        .map(|(id, task)| RestoreProgressResponse::from_restore_status(id, task))
+        .collect();
+    Ok(make_json_response(StatusCode::OK, &resp_vec))
+}
+
+fn handle_get_all_data_branching_tasks(
+    manager: &Arc<NativeBrManger>,
+) -> hyper::Result<Response<Body>> {
+    let resp_vec: Vec<RestoreProgressResponse> = manager
+        .get_all_data_branching_tasks()
         .into_iter()
         .map(|(id, task)| RestoreProgressResponse::from_restore_status(id, task))
         .collect();
@@ -481,6 +692,7 @@ pub(crate) struct RestoreTask {
     error: String,
     start: DateTime<Utc>,
     end: Option<DateTime<Utc>>,
+    inplace_task: bool,
 }
 
 type TasksMap = HashMap<u64 /* restore_id */, RestoreTask>;
@@ -506,6 +718,7 @@ impl BrContext {
         keyspace_name: &str,
         new_state: RestoreState,
         err: Option<Error>,
+        inplace_task: bool,
     ) -> Result<bool> {
         let new_task = |tasks: &mut TasksMap| -> Result<()> {
             let mut keyspaces = self.keyspace_tasks.write().unwrap();
@@ -521,6 +734,7 @@ impl BrContext {
                     error: String::new(),
                     start: Utc::now(),
                     end: None,
+                    inplace_task,
                 },
             );
             Ok(())
@@ -557,49 +771,134 @@ impl BrContext {
         &self,
         restore_id: u64,
         keyspace_name: String,
+        target_keyspace_name: Option<String>,
         backup_name: String,
     ) -> Result<()> {
         let ob_start_time = Instant::now();
-        self.change_restore_state(restore_id, &keyspace_name, RestoreState::Running, None)?;
+        let keyspace = if let Some(k) = target_keyspace_name.clone() {
+            k
+        } else {
+            keyspace_name.clone()
+        };
+
+        let inplace_task = if target_keyspace_name.is_none() {
+            true
+        } else {
+            false
+        };
+
+        self.change_restore_state(
+            restore_id,
+            &keyspace,
+            RestoreState::Running,
+            None,
+            inplace_task,
+        )?;
         let config = RestoreConfig {
             pd: self.pd.clone(),
             security: self.security.clone(),
             ..Default::default()
         };
-        let _ = match restore_keyspace_with_cfg(
-            config,
-            &keyspace_name,
-            &backup_name,
-            self.working_path.as_deref(),
-            self.s3fs.clone(),
-            self.pd_client.clone(),
-            &self.runtime,
-        ) {
-            Ok(()) => {
-                NATIVE_BR_COUNTER_VEC
-                    .with_label_values(&["restore_keyspace_succeed"])
-                    .inc();
-                NATIVE_BR_HISTOGRAM_VEC
-                    .with_label_values(&["restore_keyspace"])
-                    .observe(ob_start_time.saturating_elapsed_secs());
-                self.change_restore_state(restore_id, &keyspace_name, RestoreState::Succeed, None)
-            }
-            Err(err) => {
-                error!(
-                    "{} restore_keyspace error, restore_id {}, error {:?}",
-                    keyspace_name, restore_id, err
-                );
+
+        if inplace_task {
+            let res = match restore_keyspace_with_cfg(
+                config,
+                &keyspace_name,
+                &backup_name,
+                self.working_path.as_deref(),
+                self.s3fs.clone(),
+                self.pd_client.clone(),
+                &self.runtime,
+            ) {
+                Ok(()) => {
+                    NATIVE_BR_COUNTER_VEC
+                        .with_label_values(&["restore_keyspace_succeed"])
+                        .inc();
+                    NATIVE_BR_HISTOGRAM_VEC
+                        .with_label_values(&["restore_keyspace"])
+                        .observe(ob_start_time.saturating_elapsed_secs());
+                    self.change_restore_state(
+                        restore_id,
+                        &keyspace,
+                        RestoreState::Succeed,
+                        None,
+                        true,
+                    )
+                }
+                Err(err) => {
+                    error!(
+                        "{} restore_keyspace error, restore_id {}, error {:?}",
+                        keyspace_name, restore_id, err
+                    );
+                    NATIVE_BR_COUNTER_VEC
+                        .with_label_values(&["restore_keyspace_fail"])
+                        .inc();
+                    self.change_restore_state(
+                        restore_id,
+                        &keyspace,
+                        RestoreState::Error,
+                        Some(err.into()),
+                        true,
+                    )
+                }
+            };
+            if let Err(e) = res {
                 NATIVE_BR_COUNTER_VEC
                     .with_label_values(&["restore_keyspace_fail"])
                     .inc();
-                self.change_restore_state(
-                    restore_id,
-                    &keyspace_name,
-                    RestoreState::Error,
-                    Some(err.into()),
-                )
+                return Err(e);
             }
-        };
+        } else {
+            let target_keyspace_name = target_keyspace_name.unwrap();
+            let res = match restore_new_keyspace_with_cfg(
+                config,
+                &keyspace_name,
+                &target_keyspace_name,
+                &backup_name,
+                self.working_path.as_deref(),
+                self.s3fs.clone(),
+                self.pd_client.clone(),
+                &self.runtime,
+            ) {
+                Ok(()) => {
+                    NATIVE_BR_COUNTER_VEC
+                        .with_label_values(&["data_branching_succeed"])
+                        .inc();
+                    NATIVE_BR_HISTOGRAM_VEC
+                        .with_label_values(&["data_branching_keyspace"])
+                        .observe(ob_start_time.saturating_elapsed_secs());
+                    self.change_restore_state(
+                        restore_id,
+                        &keyspace,
+                        RestoreState::Succeed,
+                        None,
+                        true,
+                    )
+                }
+                Err(err) => {
+                    error!(
+                        "{} data_branching target keyspace {} error, restore_id {}, error {:?}",
+                        keyspace_name, target_keyspace_name, restore_id, err
+                    );
+                    NATIVE_BR_COUNTER_VEC
+                        .with_label_values(&["data_branching_fail"])
+                        .inc();
+                    self.change_restore_state(
+                        restore_id,
+                        &keyspace,
+                        RestoreState::Error,
+                        Some(err.into()),
+                        true,
+                    )
+                }
+            };
+            if let Err(e) = res {
+                NATIVE_BR_COUNTER_VEC
+                    .with_label_values(&["data_branching_fail"])
+                    .inc();
+                return Err(e);
+            }
+        }
         Ok(())
     }
 }
@@ -697,20 +996,41 @@ impl NativeBrManger {
         &self,
         restore_id: u64,
         keyspace_name: String,
+        target_keyspace_name: Option<String>,
         backup_name: String,
     ) -> Result<bool> {
         if self.get_all_restore_task().len() >= MAX_RESTORE_CONCURRENCY {
             return Err(Error::ReachConcurrencyLimit(MAX_RESTORE_CONCURRENCY));
         }
 
+        let inplace_task = if target_keyspace_name.is_none() {
+            true
+        } else {
+            false
+        };
+
+        let keyspace = if let Some(k) = target_keyspace_name.clone() {
+            k
+        } else {
+            keyspace_name.clone()
+        };
+
         if self.context.change_restore_state(
             restore_id,
-            &keyspace_name,
+            &keyspace,
             RestoreState::Init,
             None,
+            inplace_task,
         )? {
             let context = self.context.clone();
-            thread::spawn(move || context.restore_keyspace(restore_id, keyspace_name, backup_name));
+            thread::spawn(move || {
+                context.restore_keyspace(
+                    restore_id,
+                    keyspace_name,
+                    target_keyspace_name,
+                    backup_name,
+                )
+            });
             Ok(true)
         } else {
             Ok(false)
@@ -733,7 +1053,20 @@ impl NativeBrManger {
 
     /// Return all restore tasks in memory.
     fn get_all_restore_task(&self) -> HashMap<u64, RestoreTask> {
-        self.context.restore_tasks.rl().clone()
+        let all_tasks = self.context.restore_tasks.rl().clone();
+        all_tasks
+            .into_iter()
+            .filter(|(_, task)| task.inplace_task)
+            .collect()
+    }
+
+    /// Return all data branching restore tasks in memory.
+    fn get_all_data_branching_tasks(&self) -> HashMap<u64, RestoreTask> {
+        let all_tasks = self.context.restore_tasks.rl().clone();
+        all_tasks
+            .into_iter()
+            .filter(|(_, task)| task.inplace_task)
+            .collect::<HashMap<u64, RestoreTask>>()
     }
 
     /// Return:

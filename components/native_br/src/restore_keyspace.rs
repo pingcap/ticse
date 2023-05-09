@@ -87,6 +87,43 @@ pub fn restore_keyspace_with_cfg(
     )
 }
 
+pub fn restore_new_keyspace_with_cfg(
+    config: RestoreConfig,
+    keyspace_name: &str,
+    target_keyspace_name: &str,
+    backup_name: &str,
+    working_path: Option<&str>,
+    s3fs: Arc<S3Fs>,
+    pd_client: Arc<dyn PdClient>,
+    runtime: &Runtime,
+) -> Result<()> {
+    let pd_control = PdControl::new(config.pd.clone(), config.security)?;
+    let keyspace_id = {
+        let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
+        assert_eq!(keyspace_name, keyspace.name);
+        keyspace.id
+    };
+    step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
+
+    let target_keyspace_id = {
+        let target_keyspace =
+            runtime.block_on(pd_control.get_keyspace_by_name(target_keyspace_name))?;
+        assert_eq!(target_keyspace_name, target_keyspace.name);
+        target_keyspace.id
+    };
+    step!("Target keyspace name {target_keyspace_name}'s id is {target_keyspace_id}");
+
+    restore_new_keyspace(
+        keyspace_id,
+        target_keyspace_id,
+        backup_name,
+        working_path,
+        s3fs,
+        pd_client,
+        runtime,
+    )
+}
+
 pub fn restore_keyspace(
     keyspace_id: u32,
     backup_name: &str,
