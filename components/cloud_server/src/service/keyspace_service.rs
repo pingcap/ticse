@@ -53,6 +53,7 @@ impl KeyspaceManagerService {
                             error!("[test-yjy]watch_global_config 02 {:?}", err);
                         }
                     }
+                    info!("[test-yjy] watch_global_config !!!! DONE");       
     }
 
 
@@ -89,5 +90,6 @@ impl KeyspaceManagerService {
                             error!("[test-yjy]failed handle_watch_ks_gc_safepoint 02 {:?}", err);
                         }
                     }
+                    info!("[test-yjy] watch_keyspace_gc_safepoint !!!! DONE"); 
     }
 }
