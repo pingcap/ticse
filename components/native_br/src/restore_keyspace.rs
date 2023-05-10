@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use cloud_server::TikvServer;
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{Request, Uri};
@@ -1137,6 +1137,11 @@ impl BackupCluster {
             let mut split_key = keyspace_prefix.to_vec();
             let inner_start = shard.meta.range.inner_start();
 
+            assert_eq!(
+                inner_start, KEYSPACE_PREFIX_LEN,
+                "inner key offset must be enabled for source region"
+            );
+
             old_shard_ids.push(*shard_id);
             // Skip the keyspace boundary key.
             if inner_start.is_empty() {
@@ -1150,7 +1155,7 @@ impl BackupCluster {
         assert_eq!(
             split_keys.len() + 1,
             old_shard_ids.len(),
-            "split_key {} and shard_ids {} number not match",
+            "split_key {} + 1 and shard_ids {} number not match",
             split_keys.len(),
             old_shard_ids.len()
         );
