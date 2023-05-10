@@ -1138,7 +1138,7 @@ impl BackupCluster {
             let inner_start = shard.meta.range.inner_start();
 
             assert_eq!(
-                inner_start, KEYSPACE_PREFIX_LEN,
+                shard.meta.range.inner_key_off, KEYSPACE_PREFIX_LEN,
                 "inner key offset must be enabled for source region"
             );
 
