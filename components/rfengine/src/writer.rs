@@ -371,6 +371,13 @@ impl WalWriter {
         Ok((data_len, rotated))
     }
 
+    pub(crate) fn write_batch(&mut self, wb: &WriteBatch) -> Result<(usize, bool)> {
+        for peer_batch in wb.peers.values() {
+            self.append_region_data(peer_batch);
+        }
+        self.flush()
+    }
+
     fn format_v1(&mut self) {
         unsafe {
             self.buf.ensure_space(self.batch_buf.len());

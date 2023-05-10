@@ -1,15 +1,15 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fs, path::Path};
+use std::{fs, fs::File, io, os::unix::fs::FileExt, path::Path};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Buf;
 use tikv_util::info;
 
-use crate::{log_batch::RaftLogOp, manifest::Manifest, *};
+use crate::{log_batch::RaftLogOp, manifest::Manifest, write_batch::PeerBatch, *};
 
 impl RfEngineCore {
-    pub(crate) fn load(&mut self, manifest: &Manifest) -> Result<()> {
+    pub(crate) fn load(&mut self, manifest: &Manifest) -> Result<(u32, u64)> {
         for (&peer_id, peer_meta) in &manifest.peers {
             let peer_ref = self.get_or_init_peer_data(peer_id, peer_meta.region_id);
             let mut peer_data = peer_ref.write().unwrap();
@@ -27,10 +27,10 @@ impl RfEngineCore {
         }
         let mut epoch_id = manifest.epoch_id + 1;
         let mut wal_offset = 0;
-        if wal_exists(self.dir.as_path(), epoch_id) {
+        if wal_exists(self.wal_dir(), epoch_id) {
             wal_offset = self.load_wal_file(epoch_id)?;
         }
-        while wal_exists(self.dir.as_path(), epoch_id + 1) {
+        while wal_exists(self.wal_dir(), epoch_id + 1) {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
             epoch_id += 1;
             wal_offset = self.load_wal_file(epoch_id)?;
@@ -45,12 +45,13 @@ impl RfEngineCore {
                 Err(e) => return Err(e),
             };
         }
-        writer.open_file(epoch_id, wal_offset)
+        writer.open_file(epoch_id, wal_offset)?;
+        Ok((epoch_id, wal_offset))
     }
 
     pub(crate) fn get_wal_header(&self, mut epoch_id: u32) -> Result<WalHeader> {
         loop {
-            match check_wal_header(self.dir.as_path(), epoch_id) {
+            match check_wal_header(self.wal_dir(), epoch_id) {
                 Ok(wal_header) => {
                     return Ok(wal_header);
                 }
@@ -65,11 +66,31 @@ impl RfEngineCore {
     pub(crate) fn load_wal_file(&mut self, epoch_id: u32) -> Result<u64> {
         info!("load wal {}", epoch_id);
         let mut it = WalIterator::new(self.dir.clone(), epoch_id, None);
-        it.iterate(|new_data| {
+        let iter_fn = |new_data: PeerBatch| {
             let peer_ref = self.get_or_init_peer_data(new_data.peer_id, new_data.meta.region_id);
             let mut peer_data = peer_ref.write().unwrap();
             let _ = peer_data.apply(&new_data);
-        })?;
+        };
+        it.iterate(iter_fn, 0)?;
+        if let Some(sync_dir) = self.wal_sync_dir.as_ref() {
+            // The wal file in wal_sync_dir may have more data than the wal files default
+            // wal dir, we iterate from the end offset
+            let mut sync_it = WalIterator::new(sync_dir.clone(), epoch_id, None);
+            let async_dir = self.dir.as_path();
+            let async_offset = it.offset;
+            sync_it.iterate(iter_fn, async_offset)?;
+            if sync_it.offset > async_offset {
+                // The wal_sync_dir has more data, copy the extra data to the default wal dir.
+                catch_up_async_wal_file(
+                    epoch_id,
+                    async_dir,
+                    async_offset,
+                    sync_dir.as_path(),
+                    sync_it.offset,
+                )?;
+                return Ok(sync_it.offset);
+            }
+        }
         Ok(it.offset)
     }
 
@@ -115,4 +136,26 @@ impl RfEngineCore {
 
 pub(crate) fn wal_exists(dir: &Path, epoch_id: u32) -> bool {
     check_wal_header(dir, epoch_id).is_ok()
+}
+
+pub(crate) fn catch_up_async_wal_file(
+    epoch_id: u32,
+    async_dir: &Path,
+    async_offset: u64,
+    sync_dir: &Path,
+    sync_offset: u64,
+) -> io::Result<()> {
+    assert!(sync_offset >= async_offset);
+    if sync_offset == async_offset {
+        return Ok(());
+    }
+    let sync_wal = wal_file_name(sync_dir, epoch_id);
+    let sync_wal_file = File::open(sync_wal).unwrap();
+    let extra_data_len = (sync_offset - async_offset) as usize;
+    let mut extra_data = vec![0; extra_data_len];
+    sync_wal_file.read_exact_at(&mut extra_data, async_offset)?;
+    let async_wal = wal_file_name(async_dir, epoch_id);
+    let async_wal_file = File::options().write(true).open(async_wal.as_path())?;
+    async_wal_file.write_all_at(&extra_data, async_offset)?;
+    async_wal_file.sync_data()
 }
