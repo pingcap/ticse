@@ -25,7 +25,7 @@ use kvengine::{
     UserMeta,
 };
 use kvproto::metapb;
-use pd_client::{PdClient, RegionInfo};
+use pd_client::PdClient;
 use protobuf::Message;
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -734,20 +734,16 @@ impl LoadTaskWorker {
             .await;
         match regions {
             Ok(regions) => {
-                for mut region in regions {
-                    let leader = region.take_leader();
-                    let region = region.take_region();
-                    let region_id = region.get_id();
-                    let result = self
-                        .ctx
-                        .pd
-                        .scatter_region(RegionInfo::new(region, Some(leader)));
-                    if let Err(err) = result {
-                        error!(
-                            "{} scatter region {} failed {:?}",
-                            self.task_ctx.start_ts, region_id, err
-                        );
-                    }
+                let regions_id = regions
+                    .iter()
+                    .map(|r| r.get_region().get_id())
+                    .collect::<Vec<_>>();
+                let result = self.ctx.pd.scatter_regions_by_id(regions_id);
+                if let Err(err) = result {
+                    error!(
+                        "{} scatter regions failed {:?}",
+                        self.task_ctx.start_ts, err
+                    );
                 }
             }
             Err(err) => {
