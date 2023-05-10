@@ -781,11 +781,7 @@ impl BrContext {
             keyspace_name.clone()
         };
 
-        let inplace_task = if target_keyspace_name.is_none() {
-            true
-        } else {
-            false
-        };
+        let inplace_task = target_keyspace_name.is_none();
 
         self.change_restore_state(
             restore_id,
@@ -1003,11 +999,7 @@ impl NativeBrManger {
             return Err(Error::ReachConcurrencyLimit(MAX_RESTORE_CONCURRENCY));
         }
 
-        let inplace_task = if target_keyspace_name.is_none() {
-            true
-        } else {
-            false
-        };
+        let inplace_task = target_keyspace_name.is_none();
 
         let keyspace = if let Some(k) = target_keyspace_name.clone() {
             k
