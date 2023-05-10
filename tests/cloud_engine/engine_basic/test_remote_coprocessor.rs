@@ -1598,7 +1598,7 @@ fn test_index_aggr_sum() {
 
 #[test]
 fn test_index_aggr_extre() {
-    let data = vec![
+    let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
         (4, Some("name:0"), 1),
@@ -1608,7 +1608,7 @@ fn test_index_aggr_extre() {
     ];
 
     let product = ProductTable::new();
-    let mut dag_test = init_with_data(&product, &data);
+    let mut dag_test = init_with_data(&product, &rows);
 
     for &(id, name) in &[(8, b"name:5"), (9, b"name:6")] {
         Insert::new(&mut dag_test.client, &product)
@@ -1664,7 +1664,7 @@ fn test_index_aggr_extre() {
 fn test_where() {
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 
-    let data = vec![
+    let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:4"), 3),
         (4, Some("name:3"), 1),
@@ -1672,7 +1672,7 @@ fn test_where() {
     ];
 
     let product = ProductTable::new();
-    let mut endpoint = init_with_data(&product, &data);
+    let mut endpoint = init_with_data(&product, &rows);
     let cols = product.columns_info();
     let cond = {
         let mut col = Expr::default();
@@ -1715,7 +1715,7 @@ fn test_where() {
     let mut resp = handle_select(&mut endpoint, req, None);
     let mut spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     let row = spliter.next().unwrap();
-    let (id, name, cnt) = data[2];
+    let (id, name, cnt) = rows[2];
     let name_datum = name.map(|s| s.as_bytes()).into();
     let expected_encoded = datum::encode_value(
         &mut EvalContext::default(),
@@ -1731,7 +1731,7 @@ fn test_where() {
 fn test_handle_truncate() {
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 
-    let data = vec![
+    let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:4"), 3),
         (4, Some("name:3"), 1),
@@ -1739,7 +1739,7 @@ fn test_handle_truncate() {
     ];
 
     let product = ProductTable::new();
-    let mut endpoint = init_with_data(&product, &data);
+    let mut endpoint = init_with_data(&product, &rows);
     let cols = product.columns_info();
     let cases = vec![
         {
@@ -1861,7 +1861,7 @@ fn test_handle_truncate() {
         // check data
         let mut spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
         let row = spliter.next().unwrap();
-        let (id, name, cnt) = data[2];
+        let (id, name, cnt) = rows[2];
         let name_datum = name.map(|s| s.as_bytes()).into();
         let expected_encoded = datum::encode_value(
             &mut EvalContext::default(),
@@ -1882,7 +1882,7 @@ fn test_handle_truncate() {
 
 #[test]
 fn test_default_val() {
-    let mut data = vec![
+    let mut rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
         (4, Some("name:0"), 1),
@@ -1904,8 +1904,8 @@ fn test_default_val() {
         .build();
     tbl.id = product.id;
 
-    let mut endpoint = init_with_data(&product, &data);
-    let expect: Vec<_> = data.drain(..5).collect();
+    let mut endpoint = init_with_data(&product, &rows);
+    let expect: Vec<_> = rows.drain(..5).collect();
     let req = DagSelect::from(&tbl).limit(5).build();
     let mut resp = handle_select(&mut endpoint, req, None);
     let mut row_count = 0;
@@ -1926,7 +1926,7 @@ fn test_default_val() {
 
 #[test]
 fn test_output_offsets() {
-    let data = vec![
+    let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:4"), 3),
         (4, Some("name:3"), 1),
@@ -1934,14 +1934,14 @@ fn test_output_offsets() {
     ];
 
     let product = ProductTable::new();
-    let mut endpoint = init_with_data(&product, &data);
+    let mut endpoint = init_with_data(&product, &rows);
 
     let req = DagSelect::from(&product)
         .output_offsets(Some(vec![1]))
         .build();
     let mut resp = handle_select(&mut endpoint, req, None);
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 1);
-    for (row, (_, name, _)) in spliter.zip(data) {
+    for (row, (_, name, _)) in spliter.zip(rows) {
         let name_datum = name.map(|s| s.as_bytes()).into();
         let expected_encoded =
             datum::encode_value(&mut EvalContext::default(), &[name_datum]).unwrap();
@@ -1952,7 +1952,7 @@ fn test_output_offsets() {
 
 #[test]
 fn test_output_counts() {
-    let data = vec![
+    let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:4"), 3),
         (4, Some("name:3"), 1),
@@ -1960,17 +1960,17 @@ fn test_output_counts() {
     ];
 
     let product = ProductTable::new();
-    let mut endpoint = init_with_data(&product, &data);
+    let mut endpoint = init_with_data(&product, &rows);
 
     let req = DagSelect::from(&product).build();
     let resp = handle_select(&mut endpoint, req, None);
-    assert_eq!(resp.get_output_counts(), &[data.len() as i64]);
+    assert_eq!(resp.get_output_counts(), &[rows.len() as i64]);
 }
 
 // FIXME: Unknown issue
 #[test]
 fn test_rc_read() {
-    let data = vec![
+    let rows = vec![
         (1, Some("name:1"), 1), // no lock
         (2, Some("name:2"), 2), // no lock
         (3, Some("name:3"), 3), // update lock
@@ -1978,8 +1978,8 @@ fn test_rc_read() {
     ];
 
     let product = ProductTable::new();
-    let _ = init_with_data(&product, &data);
-    let expected_data = vec![
+    let _ = init_with_data(&product, &rows);
+    let expected_rows = vec![
         (1, Some("name:1"), 1),
         (2, Some("name:22"), 2),
         (3, Some("name:3"), 3),
@@ -1990,15 +1990,15 @@ fn test_rc_read() {
     let (_prewrites0, _dag_test0) = init_data_with_no_commit(&product, &[(3, Some("name:33"), 3)]);
 
     // committed lock to be read
-    let mut dag_test1 = init_with_data(&product, &expected_data[1..2]);
+    let mut dag_test1 = init_with_data(&product, &expected_rows[1..2]);
 
     // delete and lock row 3
     Delete::new(&mut dag_test1.client, dag_test1.table).execute(
-        data[3].0,
+        rows[3].0,
         vec![
-            data[3].0.into(),
-            data[3].1.map(|s| s.as_bytes()).into(),
-            data[3].2.into(),
+            rows[3].0.into(),
+            rows[3].1.map(|s| s.as_bytes()).into(),
+            rows[3].2.into(),
         ],
     );
 
@@ -2013,7 +2013,7 @@ fn test_rc_read() {
     let mut resp = handle_select(&mut dag_test1, req, None);
     let mut row_count = 0;
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
-    for (row, (id, name, cnt)) in spliter.zip(expected_data.clone()) {
+    for (row, (id, name, cnt)) in spliter.zip(expected_rows.clone()) {
         let name_datum = name.map(|s| s.as_bytes()).into();
         let expected_encoded = datum::encode_value(
             &mut EvalContext::default(),
@@ -2024,7 +2024,7 @@ fn test_rc_read() {
         assert_eq!(result_encoded, &*expected_encoded);
         row_count += 1;
     }
-    assert_eq!(row_count, expected_data.len());
+    assert_eq!(row_count, expected_rows.len());
 }
 
 pub struct Insert<'a> {
