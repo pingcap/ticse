@@ -915,8 +915,6 @@ impl PdClient for RpcClient {
     ) -> Result<grpcio::ClientSStreamReceiver<pdpb::WatchGcSafePointV2Response>> {
         use kvproto::pdpb::WatchGcSafePointV2Request;
         let req = WatchGcSafePointV2Request::default();
-        // let mut req = WatchGcSafePointV2Request::default();
-        // req.mut_header().set_cluster_id(self.cluster_id);
         sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, _| {
             client.watch_gc_safe_point_v2(&req)
         })
