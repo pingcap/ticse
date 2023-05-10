@@ -6733,6 +6733,7 @@ dependencies = [
  "byteorder",
  "causal_ts",
  "cdc",
+ "codec",
  "collections",
  "concurrency_manager",
  "crc64fast",

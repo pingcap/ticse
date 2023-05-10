@@ -6,6 +6,7 @@ use std::{
     thread,
 };
 
+use codec::prelude::NumberEncoder;
 use kvengine::{
     dfs::{DFSConfig, S3Fs},
     table::table::Row,
@@ -1659,12 +1660,9 @@ fn test_index_aggr_extre() {
     assert_eq!(row_count, exp_len);
 }
 
-// FIXME: Error - Unable to decode column reference offset from the request
 #[test]
 fn test_where() {
-    use tidb_query_datatype::{
-        codec::row::v2::encoder_for_test::ScalarValueEncoder, FieldTypeAccessor, FieldTypeTp,
-    };
+    use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 
     let data = vec![
         (1, Some("name:0"), 2),
@@ -1680,7 +1678,7 @@ fn test_where() {
         let mut col = Expr::default();
         col.set_tp(tipb::ExprType::ColumnRef);
         let count_offset = test_coprocessor::offset_for_column(&cols, product["count"].id);
-        col.mut_val().encode_i64(count_offset).unwrap();
+        col.mut_val().write_i64(count_offset).unwrap();
         col.mut_field_type()
             .as_mut_accessor()
             .set_tp(FieldTypeTp::LongLong);
@@ -1729,12 +1727,9 @@ fn test_where() {
     assert_eq!(spliter.next().is_none(), true);
 }
 
-// FIXME: Unable to decode column reference offset from the request
 #[test]
 fn test_handle_truncate() {
-    use tidb_query_datatype::{
-        codec::row::v2::encoder_for_test::ScalarValueEncoder, FieldTypeAccessor, FieldTypeTp,
-    };
+    use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 
     let data = vec![
         (1, Some("name:0"), 2),
@@ -1755,7 +1750,7 @@ fn test_handle_truncate() {
                 .as_mut_accessor()
                 .set_tp(FieldTypeTp::LongLong);
             let count_offset = offset_for_column(&cols, product["count"].id);
-            col.mut_val().encode_i64(count_offset).unwrap();
+            col.mut_val().write_i64(count_offset).unwrap();
 
             // "2x" will be truncated.
             let mut value = Expr::default();
@@ -1794,7 +1789,7 @@ fn test_handle_truncate() {
                 .set_tp(FieldTypeTp::LongLong);
             col_id.set_tp(ExprType::ColumnRef);
             let id_offset = offset_for_column(&cols, product["id"].id);
-            col_id.mut_val().encode_i64(id_offset).unwrap();
+            col_id.mut_val().write_i64(id_offset).unwrap();
 
             // "3x" will be truncated.
             let mut value = Expr::default();
@@ -1822,7 +1817,7 @@ fn test_handle_truncate() {
                 .set_tp(FieldTypeTp::LongLong);
             col_count.set_tp(ExprType::ColumnRef);
             let count_offset = offset_for_column(&cols, product["count"].id);
-            col_count.mut_val().encode_i64(count_offset).unwrap();
+            col_count.mut_val().write_i64(count_offset).unwrap();
 
             // "3x" + count
             let mut plus = Expr::default();
@@ -2234,7 +2229,7 @@ impl<'a> DagTest<'a> {
         let mut prewrites = vec![];
         let table = &self.table;
         for (k, v, c) in rows {
-            let (start_ts, mutations, _) = Insert::new(&mut self.client, &self.table)
+            let (start_ts, mutations, _) = Insert::new(&mut self.client, self.table)
                 .set(&table["id"], Datum::I64(*k))
                 .set(&table["name"], v.map(str::as_bytes).into())
                 .set(&table["count"], Datum::I64(*c))
@@ -2247,7 +2242,7 @@ impl<'a> DagTest<'a> {
     pub fn insert(&mut self, rows: &[(i64, std::option::Option<&str>, i64)]) {
         let table = &self.table;
         for (k, v, c) in rows {
-            Insert::new(&mut self.client, &self.table)
+            Insert::new(&mut self.client, self.table)
                 .set(&table["id"], Datum::I64(*k))
                 .set(&table["name"], v.map(str::as_bytes).into())
                 .set(&table["count"], Datum::I64(*c))
@@ -2280,7 +2275,7 @@ impl<'a> DagTest<'a> {
         let dag_test_snapshot =
             match self
                 .client
-                .get_memtable_snapshot(None, start_ts, key_ranges.clone())
+                .get_memtable_snapshot(None, start_ts, key_ranges)
             {
                 Ok((memtable_rows, cs, ctx)) => DagTestSnapshot {
                     memtable_rows,
@@ -2305,7 +2300,7 @@ impl<'a> DagTest<'a> {
         };
         let snapshot = self.fetch_snapshot(100, vec![select_key_range]);
         let quota_limiter = Arc::new(QuotaLimiter::default());
-        match self.execute(snapshot.clone(), quota_limiter.clone(), req) {
+        match self.execute(snapshot, quota_limiter, req) {
             Ok(resp) => resp,
             Err(e) => panic!("{}", e),
         }
