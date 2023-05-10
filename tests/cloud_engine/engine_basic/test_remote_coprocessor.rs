@@ -28,10 +28,7 @@ use tidb_query_datatype::{
 };
 use tikv::coprocessor::{RemoteAnalysisRequest, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::{config::ReadableSize, info, quota_limiter::QuotaLimiter};
-use tipb::{
-    AnalyzeColumnsReq, AnalyzeReq, AnalyzeType, ChecksumRequest, Chunk, Executor, Expr, ExprType,
-    ScalarFuncSig, SelectResponse,
-};
+use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 
 use crate::alloc_node_id;
 
@@ -55,7 +52,6 @@ macro_rules! sort_by {
 // FIXME: The break points don't work and so the test fails.
 pub struct ProductTable(test_coprocessor::Table);
 
-// FIXME: We don't create the indexes etc. nor store in the proper table format.
 impl ProductTable {
     pub fn new() -> ProductTable {
         let id = ColumnBuilder::new()
@@ -76,6 +72,7 @@ impl ProductTable {
             .add_col("name", name)
             .add_col("count", count)
             .build();
+        info!("idx_id: {}", idx_id);
         ProductTable(table)
     }
 }
@@ -340,7 +337,6 @@ fn test_analyze_and_checksum() {
         req.set_start_ts(200);
 
         let key_ranges = vec![t.get_record_range(10, 20)];
-        let (smallest_key, biggest_key) = (key_ranges[0].start.clone(), key_ranges[0].end.clone());
 
         req.set_ranges(key_ranges.into());
         req.set_tp(REQ_TYPE_ANALYZE);
@@ -349,14 +345,7 @@ fn test_analyze_and_checksum() {
         let mut remote_req = RemoteAnalysisRequest::default();
         remote_req.req_bytes = req.get_data().to_vec();
 
-        let snap_access = SnapAccess::construct_snapshot(
-            dfs.clone(),
-            smallest_key,
-            biggest_key,
-            &rows,
-            &change_set,
-        )
-        .await;
+        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
         let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
@@ -388,20 +377,12 @@ fn test_analyze_and_checksum() {
         req.set_start_ts(200);
 
         let key_ranges = vec![t.get_record_range(20, 30)];
-        let (smallest_key, biggest_key) = (key_ranges[0].start.clone(), key_ranges[0].end.clone());
 
         req.set_ranges(key_ranges.into());
         req.set_tp(REQ_TYPE_CHECKSUM);
         req.set_data(checksum.write_to_bytes().unwrap());
 
-        let snap_access = SnapAccess::construct_snapshot(
-            dfs.clone(),
-            smallest_key,
-            biggest_key,
-            &rows,
-            &change_set,
-        )
-        .await;
+        let snap_access = SnapAccess::construct_snapshot(dfs.clone(), &rows, &change_set).await;
         let snap = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
         let (tx, rx) = tokio::sync::oneshot::channel();
 
@@ -559,7 +540,7 @@ fn test_batch_row_limit() {
 
     let req = DagSelect::from(&product).build();
 
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
 
     check_chunk_datum_count(resp.get_chunks(), chunk_datum_limit);
 
@@ -578,62 +559,6 @@ fn test_batch_row_limit() {
 
     dag_test.shutdown();
 }
-
-// FIXME: Relies on: parse_and_handle_unary_request
-// #[test]
-// fn test_scan_detail() {
-// test_util::init_log_for_test();
-
-// let rows = vec![
-// (1, Some("name:0"), 2),
-// (2, Some("name:4"), 3),
-// (4, Some("name:3"), 1),
-// (5, Some("name:1"), 4),
-// ];
-
-// let product = ProductTable::new();
-// let mut dag_test = DagTest::new(&product);
-
-// dag_test.insert(&rows);
-
-// let mut cfg = Config::default();
-// cfg.end_point_batch_row_limit = 50;
-
-// let reqs = vec![
-// DagSelect::from(&product).build(),
-// DagSelect::from_index(&product, &product["name"]).build(),
-// ];
-
-// for mut req in reqs {
-// req.mut_context().set_record_scan_stat(true);
-// req.mut_context().set_record_time_stat(true);
-
-// let select_key_range = dag_test.get_key_range_all();
-// let snapshot = dag_test.fetch_snapshot(100, vec![select_key_range]);
-
-// snapshot.print_to_info();
-
-// let quota_limiter = Arc::new(QuotaLimiter::default());
-// FIXME: This will not work, we need to call: parse_and_handle_unary_request
-// let cop_resp = match dag_test.execute(snapshot, quota_limiter, req) {
-// Ok(resp) => resp,
-// Err(e) => panic!("{}", e),
-// };
-
-// assert!(cop_resp.get_exec_details().has_time_detail());
-// let scan_detail = cop_resp.get_exec_details().get_scan_detail();
-// Values would occur in data cf are inlined in write cf.
-// assert_eq!(scan_detail.get_write().get_total(), 5);
-// assert_eq!(scan_detail.get_write().get_processed(), 4);
-// assert_eq!(scan_detail.get_lock().get_total(), 1);
-
-// assert!(cop_resp.get_exec_details_v2().has_time_detail());
-// let scan_detail_v2 = cop_resp.get_exec_details_v2().get_scan_detail_v2();
-// assert_eq!(scan_detail_v2.get_total_versions(), 5);
-// assert_eq!(scan_detail_v2.get_processed_versions(), 4);
-// assert!(scan_detail_v2.get_processed_versions_size() > 0);
-// }
-// }
 
 #[test]
 fn test_group_by() {
@@ -657,7 +582,7 @@ fn test_group_by() {
         .output_offsets(Some(vec![0]))
         .build();
 
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
 
     // should only have name:0, name:2 and name:1
     let mut row_count = 0;
@@ -709,7 +634,7 @@ fn test_aggr_count() {
         .output_offsets(Some(vec![0, 1]))
         .build();
 
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
 
     let mut row_count = 0;
     let exp_len = exp.len();
@@ -740,7 +665,7 @@ fn test_aggr_count() {
         .group_by(&[&product["name"], &product["count"]])
         .build();
 
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
 
     let mut row_count = 0;
     let exp_len = exp.len();
@@ -797,7 +722,7 @@ fn test_aggr_first() {
         .output_offsets(Some(vec![0, 1]))
         .build();
 
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
 
     let mut row_count = 0;
     let exp_len = exp.len();
@@ -830,7 +755,7 @@ fn test_aggr_first() {
         .output_offsets(Some(vec![0, 1]))
         .build();
 
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
 
     let mut row_count = 0;
     let exp_len = exp.len();
@@ -888,7 +813,7 @@ fn test_aggr_avg() {
         .group_by(&[&product["name"]])
         .build();
 
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
 
     let mut row_count = 0;
     let exp_len = exp.len();
@@ -938,7 +863,7 @@ fn test_aggr_sum() {
         .group_by(&[&product["name"]])
         .output_offsets(Some(vec![0, 1]))
         .build();
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
     let mut row_count = 0;
     let exp_len = exp.len();
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 2);
@@ -1008,7 +933,7 @@ fn test_aggr_extra() {
         .group_by(&[&product["name"]])
         .build();
 
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
 
     let mut row_count = 0;
     let exp_len = exp.len();
@@ -1088,7 +1013,7 @@ fn test_aggr_bit_ops() {
         .group_by(&[&product["name"]])
         .output_offsets(Some(vec![0, 1, 2, 3]))
         .build();
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
     let mut row_count = 0;
     let exp_len = exp.len();
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 4);
@@ -1138,7 +1063,7 @@ fn test_order_by_column() {
         .order_by(&product["name"], false)
         .limit(5)
         .build();
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
     let mut row_count = 0;
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     for (row, (id, name, cnt)) in spliter.zip(exp) {
@@ -1146,50 +1071,6 @@ fn test_order_by_column() {
         let expected_encoded = datum::encode_value(
             &mut EvalContext::default(),
             &[i64::from(id).into(), name_datum, i64::from(cnt).into()],
-        )
-        .unwrap();
-        let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
-        assert_eq!(&*result_encoded, &*expected_encoded);
-        row_count += 1;
-    }
-    assert_eq!(row_count, 5);
-}
-
-// FIXME: Range error
-#[test]
-fn test_order_by_pk_with_select_from_index() {
-    test_util::init_log_for_test();
-
-    let mut rows = vec![
-        (8, Some("name:0"), 2),
-        (7, Some("name:3"), 3),
-        (6, Some("name:0"), 1),
-        (5, Some("name:6"), 4),
-        (4, Some("name:5"), 4),
-        (3, Some("name:4"), 4),
-        (2, None, 4),
-    ];
-
-    let product = ProductTable::new();
-    let mut dag_test = DagTest::new(&product);
-
-    dag_test.insert(&rows);
-
-    let expect: Vec<_> = rows.drain(..5).collect();
-
-    // for dag
-    let req = DagSelect::from_index(&product, &product["name"])
-        .order_by(&product["id"], true)
-        .limit(5)
-        .build();
-    let mut resp = dag_test.select_all(req);
-    let mut row_count = 0;
-    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
-    for (row, (id, name, cnt)) in spliter.zip(expect) {
-        let name_datum = name.map(|s| s.as_bytes()).into();
-        let expected_encoded = datum::encode_value(
-            &mut EvalContext::default(),
-            &[name_datum, cnt.into(), id.into()],
         )
         .unwrap();
         let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
@@ -1220,7 +1101,7 @@ fn test_limit() {
     let expect: Vec<_> = rows.drain(..5).collect();
     // for dag
     let req = DagSelect::from(&product).limit(5).build();
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
     let mut row_count = 0;
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     for (row, (id, name, cnt)) in spliter.zip(expect) {
@@ -1263,7 +1144,7 @@ fn test_reverse() {
         .limit(5)
         .order_by(&product["id"], true)
         .build();
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
     let mut row_count = 0;
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     for (row, (id, name, cnt)) in spliter.zip(expect) {
@@ -1273,79 +1154,6 @@ fn test_reverse() {
             &[id.into(), name_datum, cnt.into()],
         )
         .unwrap();
-        let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
-        assert_eq!(&*result_encoded, &*expected_encoded);
-        row_count += 1;
-    }
-    assert_eq!(row_count, 5);
-}
-
-// FIXME: Range error
-#[test]
-fn test_index() {
-    test_util::init_log_for_test();
-
-    let rows = vec![
-        (1, Some("name:0"), 2),
-        (2, Some("name:3"), 3),
-        (4, Some("name:0"), 1),
-        (5, Some("name:5"), 4),
-        (6, Some("name:5"), 4),
-        (7, None, 4),
-    ];
-
-    let product = ProductTable::new();
-    let mut dag_test = DagTest::new(&product);
-    dag_test.insert(&rows);
-
-    // for dag
-    let req = DagSelect::from_index(&product, &product["id"]).build();
-    let mut resp = dag_test.select_all(req);
-    let mut row_count = 0;
-    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 1);
-    for (row, (id, ..)) in spliter.zip(rows) {
-        let expected_encoded =
-            datum::encode_value(&mut EvalContext::default(), &[id.into()]).unwrap();
-        let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
-        assert_eq!(&*result_encoded, &*expected_encoded);
-        row_count += 1;
-    }
-    assert_eq!(row_count, 6);
-}
-
-// FIXME: Range error
-#[test]
-fn test_index_reverse_limit() {
-    test_util::init_log_for_test();
-
-    let mut rows = vec![
-        (1, Some("name:0"), 2),
-        (2, Some("name:3"), 3),
-        (4, Some("name:0"), 1),
-        (5, Some("name:5"), 4),
-        (6, Some("name:5"), 4),
-        (7, None, 4),
-    ];
-
-    let product = ProductTable::new();
-    let mut dag_test = DagTest::new(&product);
-    dag_test.insert(&rows);
-
-    rows.reverse();
-    let expect: Vec<_> = rows.drain(..5).collect();
-
-    // for dag
-    let req = DagSelect::from_index(&product, &product["id"])
-        .limit(5)
-        .order_by(&product["id"], true)
-        .build();
-
-    let mut resp = dag_test.select_all(req);
-    let mut row_count = 0;
-    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 1);
-    for (row, (id, ..)) in spliter.zip(expect) {
-        let expected_encoded =
-            datum::encode_value(&mut EvalContext::default(), &[id.into()]).unwrap();
         let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
         assert_eq!(&*result_encoded, &*expected_encoded);
         row_count += 1;
@@ -1374,7 +1182,7 @@ fn test_limit_oom() {
     let req = DagSelect::from_index(&product, &product["id"])
         .limit(100000000)
         .build();
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, None);
     let mut row_count = 0;
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 1);
     for (row, (id, ..)) in spliter.zip(rows) {
@@ -1387,50 +1195,120 @@ fn test_limit_oom() {
     assert_eq!(row_count, 6);
 }
 
-// #[test]
-// fn test_del_select() {
-// let mut rows = vec![
-// (1, Some("name:0"), 2),
-// (2, Some("name:3"), 3),
-// (4, Some("name:0"), 1),
-// (5, Some("name:5"), 4),
-// (6, Some("name:5"), 4),
-// (7, None, 4),
-// ];
-//
-// let product = ProductTable::new();
-// let mut dag_test = DagTest::new(&product);
-// dag_test.insert(&rows);
-//
-// let (id, name, cnt) = rows.remove(3);
-// let name_datum = name.map(|s| s.as_bytes()).into();
+#[test]
+fn test_order_by_pk_with_select_from_index() {
+    test_util::init_log_for_test();
 
-// Delete::new(&mut dag_test.client, &product)
-// .execute(id, vec![id.into(), name_datum, cnt.into()]);
+    let mut rows = vec![
+        (8, Some("name:0"), 2),
+        (7, Some("name:3"), 3),
+        (6, Some("name:0"), 1),
+        (5, Some("name:6"), 4),
+        (4, Some("name:5"), 4),
+        (3, Some("name:4"), 4),
+        (2, None, 4),
+    ];
 
-// for dag
-// let mut req = DagSelect::from_index(&product, &product["id"]).build();
-// req.mut_context().set_record_scan_stat(true);
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
 
-// let resp = dag_test.execute_select_all_generic(req);
-// let mut sel_resp = tipb::SelectResponse::default();
-// sel_resp.merge_from_bytes(resp.get_data()).unwrap();
+    dag_test.insert(&rows);
 
-// let spliter = DagChunkSpliter::new(sel_resp.take_chunks().into(), 1);
-// let mut row_count = 0;
-// for _ in spliter {
-// row_count += 1;
-// }
-// assert_eq!(row_count, 5);
+    let expect: Vec<_> = rows.drain(..5).collect();
 
-// assert!(resp.get_exec_details_v2().has_time_detail());
-// let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
-// assert_eq!(scan_detail_v2.get_total_versions(), 8);
-// assert_eq!(scan_detail_v2.get_processed_versions(), 5);
-// assert!(scan_detail_v2.get_processed_versions_size() > 0);
-// }
+    // for dag
+    let req = DagSelect::from_index(&product, &product["name"])
+        .order_by(&product["id"], true)
+        .limit(5)
+        .build();
+    let mut resp = dag_test.select_all(req, Some(product["name"].index));
+    let mut row_count = 0;
+    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
+    for (row, (id, name, cnt)) in spliter.zip(expect) {
+        let name_datum = name.map(|s| s.as_bytes()).into();
+        let expected_encoded = datum::encode_value(
+            &mut EvalContext::default(),
+            &[name_datum, cnt.into(), id.into()],
+        )
+        .unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
+        assert_eq!(&*result_encoded, &*expected_encoded);
+        row_count += 1;
+    }
+    assert_eq!(row_count, 5);
+}
 
-// FIXME: RangeError
+#[test]
+fn test_index() {
+    test_util::init_log_for_test();
+
+    let rows = vec![
+        (1, Some("name:0"), 2),
+        (2, Some("name:3"), 3),
+        (4, Some("name:0"), 1),
+        (5, Some("name:5"), 4),
+        (6, Some("name:5"), 4),
+        (7, None, 4),
+    ];
+
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.insert(&rows);
+
+    // for dag
+    let req = DagSelect::from_index(&product, &product["id"]).build();
+    let mut resp = dag_test.select_all(req, Some(product["id"].index));
+    let mut row_count = 0;
+    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 1);
+    for (row, (id, ..)) in spliter.zip(rows) {
+        let expected_encoded =
+            datum::encode_value(&mut EvalContext::default(), &[id.into()]).unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
+        assert_eq!(&*result_encoded, &*expected_encoded);
+        row_count += 1;
+    }
+    assert_eq!(row_count, 6);
+}
+
+#[test]
+fn test_index_reverse_limit() {
+    test_util::init_log_for_test();
+
+    let mut rows = vec![
+        (1, Some("name:0"), 2),
+        (2, Some("name:3"), 3),
+        (4, Some("name:0"), 1),
+        (5, Some("name:5"), 4),
+        (6, Some("name:5"), 4),
+        (7, None, 4),
+    ];
+
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.insert(&rows);
+
+    rows.reverse();
+    let expect: Vec<_> = rows.drain(..5).collect();
+
+    // for dag
+    let req = DagSelect::from_index(&product, &product["id"])
+        .limit(5)
+        .order_by(&product["id"], true)
+        .build();
+
+    let mut resp = dag_test.select_all(req, Some(product["id"].index));
+    let mut row_count = 0;
+    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 1);
+    for (row, (id, ..)) in spliter.zip(expect) {
+        let expected_encoded =
+            datum::encode_value(&mut EvalContext::default(), &[id.into()]).unwrap();
+        let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
+        assert_eq!(&*result_encoded, &*expected_encoded);
+        row_count += 1;
+    }
+    assert_eq!(row_count, 5);
+}
+
 #[test]
 fn test_index_group_by() {
     test_util::init_log_for_test();
@@ -1452,7 +1330,7 @@ fn test_index_group_by() {
         .output_offsets(Some(vec![0]))
         .build();
 
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, Some(product["name"].index));
 
     // should only have name:0, name:2 and name:1
     let mut row_count = 0;
@@ -1470,7 +1348,6 @@ fn test_index_group_by() {
     assert_eq!(row_count, 3);
 }
 
-// FIXME: RangeError
 #[test]
 fn test_index_aggr_count() {
     test_util::init_log_for_test();
@@ -1494,7 +1371,7 @@ fn test_index_aggr_count() {
         .count(&product["id"])
         .output_offsets(Some(vec![0]))
         .build();
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, Some(product["name"].index));
     let mut spliter = DagChunkSpliter::new(resp.take_chunks().into(), 1);
     let expected_encoded = datum::encode_value(
         &mut EvalContext::default(),
@@ -1520,7 +1397,7 @@ fn test_index_aggr_count() {
         .group_by(&[&product["name"]])
         .output_offsets(Some(vec![0, 1]))
         .build();
-    resp = dag_test.select_all(req);
+    resp = dag_test.select_all(req, Some(product["name"].index));
     let mut row_count = 0;
     let exp_len = exp.len();
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 2);
@@ -1547,7 +1424,7 @@ fn test_index_aggr_count() {
         .count(&product["id"])
         .group_by(&[&product["name"], &product["count"]])
         .build();
-    resp = dag_test.select_all(req);
+    resp = dag_test.select_all(req, Some(product["name"].index));
     let mut row_count = 0;
     let exp_len = exp.len();
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
@@ -1565,7 +1442,6 @@ fn test_index_aggr_count() {
     assert_eq!(row_count, exp_len);
 }
 
-// FIXME: RangeError
 #[test]
 fn test_index_aggr_first() {
     test_util::init_log_for_test();
@@ -1596,7 +1472,7 @@ fn test_index_aggr_first() {
         .group_by(&[&product["name"]])
         .output_offsets(Some(vec![0, 1]))
         .build();
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, Some(product["name"].index));
     let mut row_count = 0;
     let exp_len = exp.len();
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 2);
@@ -1619,7 +1495,6 @@ fn test_index_aggr_first() {
     assert_eq!(row_count, exp_len);
 }
 
-// FIXME: Range error
 #[test]
 fn test_index_aggr_avg() {
     test_util::init_log_for_test();
@@ -1656,7 +1531,7 @@ fn test_index_aggr_avg() {
         .avg(&product["count"])
         .group_by(&[&product["name"]])
         .build();
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, Some(product["name"].index));
     let mut row_count = 0;
     let exp_len = exp.len();
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
@@ -1703,7 +1578,7 @@ fn test_index_aggr_sum() {
         .group_by(&[&product["name"]])
         .output_offsets(Some(vec![0, 1]))
         .build();
-    let mut resp = dag_test.select_all(req);
+    let mut resp = dag_test.select_all(req, Some(product["name"].index));
     let mut row_count = 0;
     let exp_len = exp.len();
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 2);
@@ -1767,7 +1642,7 @@ fn test_index_aggr_extre() {
         .min(&product["count"])
         .group_by(&[&product["name"]])
         .build();
-    let mut resp = handle_select(&mut dag_test, req);
+    let mut resp = handle_select(&mut dag_test, req, Some(product["name"].id));
     let mut row_count = 0;
     let exp_len = exp.len();
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
@@ -1839,7 +1714,7 @@ fn test_where() {
     };
 
     let req = DagSelect::from(&product).where_expr(cond).build();
-    let mut resp = handle_select(&mut endpoint, req);
+    let mut resp = handle_select(&mut endpoint, req, None);
     let mut spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     let row = spliter.next().unwrap();
     let (id, name, cnt) = data[2];
@@ -1977,7 +1852,7 @@ fn test_handle_truncate() {
         let req = DagSelect::from(&product)
             .where_expr(cond.clone())
             .build_with(Context::default(), &[FLAG_IGNORE_TRUNCATE]);
-        let resp = handle_select(&mut endpoint, req);
+        let resp = handle_select(&mut endpoint, req, None);
         assert!(!resp.has_error());
         assert!(resp.get_warnings().is_empty());
 
@@ -1985,7 +1860,7 @@ fn test_handle_truncate() {
         let req = DagSelect::from(&product)
             .where_expr(cond.clone())
             .build_with(Context::default(), &[FLAG_TRUNCATE_AS_WARNING]);
-        let mut resp = handle_select(&mut endpoint, req);
+        let mut resp = handle_select(&mut endpoint, req, None);
         assert!(!resp.has_error());
         assert!(!resp.get_warnings().is_empty());
         // check data
@@ -2004,7 +1879,7 @@ fn test_handle_truncate() {
 
         // Do NOT ignore truncate error.
         let req = DagSelect::from(&product).where_expr(cond.clone()).build();
-        let resp = handle_select(&mut endpoint, req);
+        let resp = handle_select(&mut endpoint, req, None);
         assert!(resp.has_error());
         assert!(resp.get_warnings().is_empty());
     }
@@ -2037,7 +1912,7 @@ fn test_default_val() {
     let mut endpoint = init_with_data(&product, &data);
     let expect: Vec<_> = data.drain(..5).collect();
     let req = DagSelect::from(&tbl).limit(5).build();
-    let mut resp = handle_select(&mut endpoint, req);
+    let mut resp = handle_select(&mut endpoint, req, None);
     let mut row_count = 0;
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 4);
     for (row, (id, name, cnt)) in spliter.zip(expect) {
@@ -2069,7 +1944,7 @@ fn test_output_offsets() {
     let req = DagSelect::from(&product)
         .output_offsets(Some(vec![1]))
         .build();
-    let mut resp = handle_select(&mut endpoint, req);
+    let mut resp = handle_select(&mut endpoint, req, None);
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 1);
     for (row, (_, name, _)) in spliter.zip(data) {
         let name_datum = name.map(|s| s.as_bytes()).into();
@@ -2079,43 +1954,6 @@ fn test_output_offsets() {
         assert_eq!(&*result_encoded, &*expected_encoded);
     }
 }
-
-// FIXME: This is a unary test, not implemented yet
-//#[test]
-// fn test_key_is_locked_for_primary() {
-// let data = vec![
-//(1, Some("name:0"), 2),
-//(2, Some("name:4"), 3),
-//(4, Some("name:3"), 1),
-//(5, Some("name:1"), 4),
-//];
-
-// let product = ProductTable::new();
-// let (closures, mut endpoint) = init_data_with_no_commit(&product, &data);
-//
-// let req = DagSelect::from(&product).build();
-// let resp = handle_request(&mut endpoint, req);
-// assert!(resp.get_data().is_empty(), "{:?}", resp);
-// assert!(resp.has_locked(), "{:?}", resp);
-//}
-
-// FIXME: This is a unary test, not implemented yet
-//#[test]
-// fn test_key_is_locked_for_index() {
-// let data = vec![
-//(1, Some("name:0"), 2),
-//(2, Some("name:4"), 3),
-//(4, Some("name:3"), 1),
-//(5, Some("name:1"), 4),
-//];
-// let product = ProductTable::new();
-// let (closures, mut endpoint) = init_data_with_no_commit(&product, &data);
-
-// let req = DagSelect::from_index(&product, &product["name"]).build();
-// let resp = handle_request(&mut endpoint, req);
-// assert!(resp.get_data().is_empty(), "{:?}", resp);
-// assert!(resp.has_locked(), "{:?}", resp);
-//}
 
 #[test]
 fn test_output_counts() {
@@ -2130,7 +1968,7 @@ fn test_output_counts() {
     let mut endpoint = init_with_data(&product, &data);
 
     let req = DagSelect::from(&product).build();
-    let resp = handle_select(&mut endpoint, req);
+    let resp = handle_select(&mut endpoint, req, None);
     assert_eq!(resp.get_output_counts(), &[data.len() as i64]);
 }
 
@@ -2145,7 +1983,7 @@ fn test_rc_read() {
     ];
 
     let product = ProductTable::new();
-    let dag_test = init_with_data(&product, &data);
+    let _ = init_with_data(&product, &data);
     let expected_data = vec![
         (1, Some("name:1"), 1),
         (2, Some("name:22"), 2),
@@ -2177,7 +2015,7 @@ fn test_rc_read() {
     req.set_start_ts(u64::MAX - 1);
     req.set_ranges(ranges.into());
 
-    let mut resp = handle_select(&mut dag_test1, req);
+    let mut resp = handle_select(&mut dag_test1, req, None);
     let mut row_count = 0;
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     for (row, (id, name, cnt)) in spliter.zip(expected_data.clone()) {
@@ -2260,7 +2098,7 @@ impl<'a> Insert<'a> {
 
     fn execute(mut self) -> i64 {
         let (start_ts, mutations, handle) = self.prewrite();
-        self.client.put_table_rows_commit(start_ts, &mutations);
+        let _ = self.client.put_table_rows_commit(start_ts, &mutations);
         handle
     }
 }
@@ -2318,28 +2156,12 @@ impl<'a> Delete<'a> {
 #[cfg(test)]
 #[derive(Debug, Clone)]
 struct DagTestSnapshot {
-    key_ranges: Vec<coppb::KeyRange>,
     memtable_rows: Vec<u8>,
     cs: Vec<u8>,
     _ctx: kvproto::kvrpcpb::Context,
 }
 
 impl DagTestSnapshot {
-    pub fn get_smallest_biggest_key(&self) -> (Vec<u8>, Vec<u8>) {
-        let mut smallest_key = vec![];
-        let mut biggest_key = vec![];
-
-        for key_range in &self.key_ranges {
-            if smallest_key.is_empty() || smallest_key > key_range.start {
-                smallest_key = key_range.start.clone();
-            }
-            if biggest_key.is_empty() || biggest_key > key_range.end {
-                biggest_key = key_range.end.clone();
-            }
-        }
-        (smallest_key, biggest_key)
-    }
-
     fn print_to_info(&self) {
         let rows: Vec<Row> = bincode::deserialize(self.memtable_rows.as_slice()).unwrap();
         let mut change_set = kvenginepb::ChangeSet::default();
@@ -2433,12 +2255,12 @@ impl<'a> DagTest<'a> {
         }
     }
 
-    pub fn get_key_range(&self, start: i64, end: i64) -> coppb::KeyRange {
-        self.table.get_record_range(start, end)
-    }
-
     pub fn get_key_range_all(&self) -> coppb::KeyRange {
         self.table.get_record_range_all()
+    }
+
+    pub fn get_index_key_range_all(&self, index_id: i64) -> coppb::KeyRange {
+        self.table.get_index_range_all(index_id)
     }
 
     fn create_cluster<F>(update_conf: F) -> (u16, ServerCluster)
@@ -2455,22 +2277,32 @@ impl<'a> DagTest<'a> {
         start_ts: u64,
         key_ranges: Vec<coppb::KeyRange>,
     ) -> DagTestSnapshot {
-        match self
-            .client
-            .get_memtable_snapshot(None, start_ts, key_ranges.clone())
-        {
-            Ok((memtable_rows, cs, ctx)) => DagTestSnapshot {
-                key_ranges,
-                memtable_rows,
-                cs,
-                _ctx: ctx,
-            },
-            Err(e) => panic!("get_memtable_snapshot failed: {}", e),
-        }
+        let dag_test_snapshot =
+            match self
+                .client
+                .get_memtable_snapshot(None, start_ts, key_ranges.clone())
+            {
+                Ok((memtable_rows, cs, ctx)) => DagTestSnapshot {
+                    memtable_rows,
+                    cs,
+                    _ctx: ctx,
+                },
+                Err(e) => panic!("get_memtable_snapshot failed: {}", e),
+            };
+        // dag_test_snapshot.print_to_info();
+        dag_test_snapshot
     }
 
-    fn execute_select_all_generic(&mut self, req: Request) -> kvproto::coprocessor::Response {
-        let select_key_range = self.get_key_range_all();
+    fn execute_select_all_generic(
+        &mut self,
+        req: Request,
+        index_id: Option<i64>,
+    ) -> kvproto::coprocessor::Response {
+        let select_key_range = if let Some(index_id) = index_id {
+            self.get_index_key_range_all(index_id)
+        } else {
+            self.get_key_range_all()
+        };
         let snapshot = self.fetch_snapshot(100, vec![select_key_range]);
         let quota_limiter = Arc::new(QuotaLimiter::default());
         match self.execute(snapshot.clone(), quota_limiter.clone(), req) {
@@ -2479,8 +2311,8 @@ impl<'a> DagTest<'a> {
         }
     }
 
-    fn select_all(&mut self, req: Request) -> tipb::SelectResponse {
-        let cop_resp = self.execute_select_all_generic(req);
+    fn select_all(&mut self, req: Request, index_id: Option<i64>) -> tipb::SelectResponse {
+        let cop_resp = self.execute_select_all_generic(req, index_id);
         let mut resp = tipb::SelectResponse::default();
         resp.merge_from_bytes(cop_resp.get_data()).unwrap();
         resp
@@ -2503,13 +2335,9 @@ impl<'a> DagTest<'a> {
         quota_limiter: Arc<QuotaLimiter>,
         req: Request,
     ) -> Result<coppb::Response, tikv::coprocessor::Error> {
-        let (smallest_key, biggest_key) = snapshot.get_smallest_biggest_key();
-
         let f = async {
             let snap_access = SnapAccess::construct_snapshot(
                 self.get_dfs(),
-                smallest_key,
-                biggest_key,
                 &snapshot.memtable_rows,
                 &snapshot.cs,
             )
@@ -2542,12 +2370,12 @@ impl<'a> DagTest<'a> {
     }
 }
 
-fn handle_request(dag_test: &mut DagTest<'_>, req: Request) -> kvproto::coprocessor::Response {
-    dag_test.execute_select_all_generic(req)
-}
-
-fn handle_select(dag_test: &mut DagTest<'_>, req: Request) -> tipb::SelectResponse {
-    dag_test.select_all(req)
+fn handle_select(
+    dag_test: &mut DagTest<'_>,
+    req: Request,
+    index_id: Option<i64>,
+) -> tipb::SelectResponse {
+    dag_test.select_all(req, index_id)
 }
 
 fn init_data_with_no_commit<'a>(

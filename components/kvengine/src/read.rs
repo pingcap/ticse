@@ -74,35 +74,21 @@ impl SnapAccess {
     }
 
     pub async fn from_change_set(dfs: Arc<dyn dfs::Dfs>, change_set: pb::ChangeSet) -> Self {
-        let core =
-            Arc::new(SnapAccessCore::from_change_set(dfs, None, None, change_set, None).await);
+        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, None).await);
         Self { core }
     }
 
     pub async fn from_change_set_and_memtable_data(
         dfs: Arc<dyn dfs::Dfs>,
-        smallest_key: Vec<u8>,
-        biggest_key: Vec<u8>,
         change_set: pb::ChangeSet,
         wb: &mut WriteBatch,
     ) -> Self {
-        let core = Arc::new(
-            SnapAccessCore::from_change_set(
-                dfs,
-                Some(smallest_key),
-                Some(biggest_key),
-                change_set,
-                Some(wb),
-            )
-            .await,
-        );
+        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, Some(wb)).await);
         Self { core }
     }
 
     pub async fn construct_snapshot<'a>(
         dfs: Arc<dyn dfs::Dfs>,
-        smallest_key: Vec<u8>,
-        biggest_key: Vec<u8>,
         mem_table_data: &Vec<u8>,
         snapshot: &[u8],
     ) -> Self {
@@ -116,8 +102,7 @@ impl SnapAccess {
         }
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
-        Self::from_change_set_and_memtable_data(dfs, smallest_key, biggest_key, change_set, &mut wb)
-            .await
+        Self::from_change_set_and_memtable_data(dfs, change_set, &mut wb).await
     }
 }
 
@@ -166,8 +151,6 @@ impl SnapAccessCore {
 
     pub async fn from_change_set(
         dfs: Arc<dyn dfs::Dfs>,
-        smallest_key: Option<Vec<u8>>,
-        biggest_key: Option<Vec<u8>>,
         change_set: pb::ChangeSet,
         wb: Option<&mut WriteBatch>,
     ) -> Self {
@@ -175,17 +158,13 @@ impl SnapAccessCore {
         let mut ids = HashMap::new();
         let mem_tbls = vec![CfTable::new()];
         // FIXME: Iterate over all memtables
-        let shard_range = if let Some(wb) = wb {
+        if let Some(wb) = wb {
             let mem_tbl = mem_tbls[0].get_cf(WRITE_CF);
             mem_tbl.put_batch(wb, None, WRITE_CF);
             // Insert a dummy record, that should be ignored, so that we
             // don't have to fiddle too much with the code below.
             ids.insert(0, 0);
-            // FIXME: What do we do about the offset?
-            ShardRange::new(&smallest_key.unwrap(), &biggest_key.unwrap(), 0)
-        } else {
-            ShardRange::new(&vec![], &vec![], 0)
-        };
+        }
         if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             for l0 in snap.get_l0_creates() {
@@ -248,17 +227,7 @@ impl SnapAccessCore {
         }
         let mut shard =
             Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), Some(&mem_tbls));
-        // FIXME: What do we do about the offset?
-        if shard.range.outer_start.is_empty() || shard_range.outer_start < shard.range.outer_start {
-            shard.range.outer_start = shard_range.outer_start;
-        }
-        if shard.range.outer_end.is_empty() || shard_range.outer_end > shard.range.outer_end {
-            shard.range.outer_end = shard_range.outer_end;
-        }
-        info!(
-            "shard.range: {:?}, {:?}, {}",
-            shard.range.outer_start, shard.range.outer_end, shard.range.inner_key_off
-        );
+
         let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs);
         let old_data = shard.get_data();
         let data = ShardData::new(
@@ -343,7 +312,6 @@ impl SnapAccessCore {
         reversed: bool,
         all_versions: bool,
         read_ts: Option<u64>,
-        fill_cache: bool,
     ) -> Iterator {
         Iterator {
             all_versions,
@@ -351,7 +319,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(cf, read_ts),
             key: BytesMut::new(),
             val: table::Value::new(),
-            inner: self.new_mem_table_iterator(cf, reversed, fill_cache),
+            inner: self.new_mem_table_iterator(cf, reversed),
             bound: None,
             bound_include: false,
             blob_prefetcher: None,
@@ -500,20 +468,10 @@ impl SnapAccessCore {
         table::new_merge_iterator(iters, reversed)
     }
 
-    pub fn new_mem_table_iterator(
-        &self,
-        cf: usize,
-        reversed: bool,
-        fill_cache: bool,
-    ) -> Box<dyn table::Iterator> {
+    pub fn new_mem_table_iterator(&self, cf: usize, reversed: bool) -> Box<dyn table::Iterator> {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         for mem_tbl in &self.data.mem_tbls {
             iters.push(Box::new(mem_tbl.get_cf(cf).new_iterator(reversed)));
-        }
-        for l0 in &self.data.l0_tbls {
-            if let Some(tbl) = &l0.get_cf(cf) {
-                iters.push(tbl.new_iterator(reversed, fill_cache));
-            }
         }
         table::new_merge_iterator(iters, reversed)
     }

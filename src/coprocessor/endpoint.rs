@@ -1244,7 +1244,6 @@ fn make_error_response(e: Error) -> coppb::Response {
             resp.set_locked(info);
         }
         Error::DeadlineExceeded => {
-            tikv_util::info!("DeadlineExceeded");
             tag = "deadline_exceeded";
             resp.set_other_error(e.to_string());
         }
