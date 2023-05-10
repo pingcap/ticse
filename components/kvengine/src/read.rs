@@ -73,8 +73,8 @@ impl SnapAccess {
         Self { core }
     }
 
-    pub async fn from_change_set(dfs: Arc<dyn dfs::Dfs>, change_set: pb::ChangeSet) -> Self {
-        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, None).await);
+    pub async fn from_change_set(dfs: Arc<dyn dfs::Dfs>, change_set: pb::ChangeSet, ignore_lock: bool) -> Self {
+        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, None, ignore_lock).await);
         Self { core }
     }
 
@@ -83,7 +83,7 @@ impl SnapAccess {
         change_set: pb::ChangeSet,
         wb: &mut WriteBatch,
     ) -> Self {
-        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, Some(wb)).await);
+        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, Some(wb), true).await);
         Self { core }
     }
 
@@ -149,11 +149,7 @@ impl SnapAccessCore {
         }
     }
 
-    pub async fn from_change_set(
-        dfs: Arc<dyn dfs::Dfs>,
-        change_set: pb::ChangeSet,
-        wb: Option<&mut WriteBatch>,
-    ) -> Self {
+    pub async fn from_change_set(dfs: Arc<dyn dfs::Dfs>, change_set: pb::ChangeSet, wb: Option<&mut WriteBatch>, ignore_lock: bool) -> Self {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
         let mem_tbls = vec![CfTable::new()];
@@ -177,43 +173,42 @@ impl SnapAccessCore {
                 ids.insert(blob.id, BLOB_LEVEL);
             }
         }
-        let (result_tx, mut result_rx) = tokio::sync::mpsc::channel(ids.len());
+        let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::new(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
         for (&id, &level) in &ids {
             let tx = result_tx.clone();
-            if id != 0 {
+            if id == 0 {
+                tx.send(Ok((0, 0, None))).unwrap();
+            } else {
                 let fs = dfs.clone();
+                let tx = result_tx.clone();
                 runtime.spawn(async move {
                     let res = fs.read_file(id, opts).await;
-                    tx.send(res.map(|data| (id, level, Some(data))))
-                        .await
-                        .unwrap();
+                    tx.send(res.map(|data| (id, level, Some(data)))).unwrap();
                 });
-            } else {
-                tx.send(Ok((id, 0, None))).await.unwrap();
+                msg_count += 1;
             }
-            msg_count += 1;
         }
         let mut errors = vec![];
         for _ in 0..msg_count {
             match result_rx.recv().await.unwrap() {
-                Ok((id, level, data)) => {
-                    if id == 0 {
-                        assert_eq!(data, None);
+                Ok((id, _, None)) => {
+                    assert_eq!(id, 0);
+                },
+                Ok((id, level, Some(data))) => {
+                    assert!(id != 0);
+                    let file = InMemFile::new(id, data);
+                    if is_blob_file(level) {
+                        let blob_table = BlobTable::new(Arc::new(file)).unwrap();
+                        cs.blob_tables.insert(id, blob_table);
+                    } else if level == 0 {
+                        let l0_table = L0Table::new(Arc::new(file), None, ignore_lock).unwrap();
+                        cs.l0_tables.insert(id, l0_table);
                     } else {
-                        let file = InMemFile::new(id, data.unwrap());
-                        if is_blob_file(level) {
-                            let blob_table = BlobTable::new(Arc::new(file)).unwrap();
-                            cs.blob_tables.insert(id, blob_table);
-                        } else if level == 0 {
-                            let l0_table = L0Table::new(Arc::new(file), None, true).unwrap();
-                            cs.l0_tables.insert(id, l0_table);
-                        } else {
-                            let ln_table = SsTable::new(Arc::new(file), None, level == 1).unwrap();
-                            cs.ln_tables.insert(id, ln_table);
-                        }
+                        let ln_table = SsTable::new(Arc::new(file), None, level == 1).unwrap();
+                        cs.ln_tables.insert(id, ln_table);
                     }
                 }
                 Err(err) => {
