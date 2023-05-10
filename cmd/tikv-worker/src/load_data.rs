@@ -25,7 +25,7 @@ use kvengine::{
     UserMeta,
 };
 use kvproto::metapb;
-use pd_client::PdClient;
+use pd_client::{PdClient, RegionInfo};
 use protobuf::Message;
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -45,7 +45,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
 
 const SST_FILE_SIZE: usize = 16 * 1024 * 1024;
-const REGION_SIZE: usize = 1024 * 1024 * 1024;
+const REGION_SIZE: usize = 1024 * 1024 * 1024; // 1GB
 const COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const BLOCK_SIZE: usize = 64 * 1024;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
@@ -682,8 +682,8 @@ impl LoadTaskWorker {
         Ok(buf)
     }
 
-    fn split_and_scatter_regions(&mut self, split_keys: &[Vec<u8>]) -> Result<()> {
-        info!("{} start split and scatter", self.task_ctx.start_ts);
+    fn split_regions(&self, split_keys: &[Vec<u8>]) -> Result<()> {
+        info!("{} start split", self.task_ctx.start_ts);
         let mut retry = 0;
         let mut split_keys = split_keys.to_owned();
         loop {
@@ -700,17 +700,13 @@ impl LoadTaskWorker {
                 break;
             }
 
-            let result = self.ctx.runtime.block_on(
-                self.ctx
-                    .pd
-                    .split_and_scatter_regions(unprocessed_keys.clone()),
-            );
+            let result = self
+                .ctx
+                .runtime
+                .block_on(self.ctx.pd.split_regions(unprocessed_keys.clone()));
             match result {
                 Err(e) => {
-                    error!(
-                        "{} split and scatter failed {:?}",
-                        self.task_ctx.start_ts, e
-                    );
+                    error!("{} split failed {:?}", self.task_ctx.start_ts, e);
                     if retry >= MAX_RETRY_TIMES {
                         return Err(Error::PdError(e));
                     }
@@ -726,8 +722,38 @@ impl LoadTaskWorker {
             split_keys = unprocessed_keys.clone();
             retry += 1;
         }
-        info!("{} finish split and scatter", self.task_ctx.start_ts);
+        info!("{} finish split", self.task_ctx.start_ts);
         Ok(())
+    }
+
+    async fn scatter_regions(&self, start_key: Vec<u8>, end_key: Vec<u8>) {
+        let regions = self
+            .ctx
+            .pd
+            .scan_regions(start_key, end_key, usize::MAX)
+            .await;
+        match regions {
+            Ok(regions) => {
+                for mut region in regions {
+                    let leader = region.take_leader();
+                    let region = region.take_region();
+                    let region_id = region.get_id();
+                    let result = self
+                        .ctx
+                        .pd
+                        .scatter_region(RegionInfo::new(region, Some(leader)));
+                    if let Err(err) = result {
+                        error!(
+                            "{} scatter region {} failed {:?}",
+                            self.task_ctx.start_ts, region_id, err
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                error!("{} scan regions failed {:?}", self.task_ctx.start_ts, err);
+            }
+        }
     }
 
     fn ingest(&mut self, mut sst_metas: Vec<SstMeta>) -> Result<()> {
@@ -737,7 +763,7 @@ impl LoadTaskWorker {
         info!("{} start ingest", self.task_ctx.start_ts);
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
         let coarse_split_keys = gen_split_keys(&sst_metas, COARSE_SPLIT_SIZE);
-        self.split_and_scatter_regions(&coarse_split_keys)?;
+        self.split_regions(&coarse_split_keys)?;
         for i in 0..coarse_split_keys.len() {
             let start_key = coarse_split_keys[i].clone();
             let end_key = if i + 1 == coarse_split_keys.len() {
@@ -750,6 +776,11 @@ impl LoadTaskWorker {
             let group_ssts = get_ssts_in_range(&sst_metas, &start_key, &end_key);
             self.ingest_group(group_ssts)?;
         }
+        let start_key = sst_metas.first().unwrap().encoded_smallest.clone();
+        let end_key = sst_metas.last().unwrap().encoded_biggest.clone();
+        self.ctx
+            .runtime
+            .block_on(self.scatter_regions(start_key, end_key));
         self.scheduler.set_finished();
         info!("{} finished ingest", self.task_ctx.start_ts);
         Ok(())
@@ -757,9 +788,7 @@ impl LoadTaskWorker {
 
     fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
         let split_keys = gen_split_keys(&sst_metas, REGION_SIZE);
-        self.ctx
-            .runtime
-            .block_on(self.ctx.pd.split_regions(split_keys))?;
+        self.split_regions(&split_keys)?;
         let first_key = sst_metas.first().unwrap().encoded_smallest.clone();
         let mut last_key = sst_metas.last().unwrap().encoded_biggest.clone();
         last_key.push(0);
