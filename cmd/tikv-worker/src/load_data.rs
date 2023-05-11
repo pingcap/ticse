@@ -725,6 +725,8 @@ impl LoadTaskWorker {
             split_keys = unprocessed_keys.clone();
             retry += 1;
         }
+        new_regions_id.sort();
+        new_regions_id.dedup();
         info!(
             "{} finish split, new regions_id {:?}",
             self.task_ctx.start_ts, new_regions_id
