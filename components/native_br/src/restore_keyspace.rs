@@ -37,7 +37,11 @@ use crate::{
         load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files, send_request_to_store,
         RawRegion,
     },
-    error::{Error, Error::RetryLimitExceeded, Result},
+    error::{
+        Error,
+        Error::{KeyspaceInnerKeyOffNotEnabled, RetryLimitExceeded},
+        Result,
+    },
     pd_control::PdControl,
     restore::{get_cluster_backup_meta, RestoreConfig},
     step,
@@ -325,6 +329,12 @@ pub fn restore_new_keyspace(
         cluster.backup_ts
     );
 
+    // Check if the backup enable inner_key_offset.
+    if !cluster.is_inner_key_off_enabled() {
+        step!("Keyspace {} inner_key_offset not enabled", keyspace_tag);
+        return Err(KeyspaceInnerKeyOffNotEnabled(source_keyspace));
+    }
+
     let enc_target_start = Key::from_raw(target_keyspace_start.as_slice()).into_encoded();
     let enc_target_end = Key::from_raw(target_keyspace_end.as_slice()).into_encoded();
 
@@ -334,7 +344,6 @@ pub fn restore_new_keyspace(
         // Assume that the target region is not exists, and split the target region same
         // as source regions. Split an empty region for target keyspace.
         let mut keyspace_split_keys = vec![enc_target_start.clone(), enc_target_end.clone()];
-        // TODO: retry
         step!(
             "Keyspace {} split target region, split keys {}",
             keyspace_tag,
@@ -350,33 +359,8 @@ pub fn restore_new_keyspace(
             format!("{:?}", keyspace_split_keys)
         );
 
-        let mut target_regions = runtime.block_on(get_target_regions(
-            &pd_client,
-            &target_keyspace_start,
-            &target_keyspace_end,
-        ))?;
-
-        assert_eq!(
-            target_regions.len(),
-            1,
-            "target keyspace region not empty {:?}",
-            target_regions
-        );
-
-        let target_regions_total_cnt = target_regions.len();
-        if !success_ranges.is_empty() {
-            target_regions.retain(|r| !success_ranges.covered(&r.raw_start, &r.raw_end));
-        }
-        step!(
-            "Keyspace {} target regions: {:?} ({}/{} in total)",
-            keyspace_tag,
-            target_regions,
-            target_regions.len(),
-            target_regions_total_cnt
-        );
-
-        // Get target keyspace split keys recording to source keyspace regions.
-        let (target_inner_split_keys, old_shard_ids) =
+        // Get target keyspace split keys according to source keyspace regions.
+        let (target_inner_split_keys, mut old_shard_ids) =
             cluster.get_source_region_split_keys(&target_keyspace_start);
         if !target_inner_split_keys.is_empty() {
             step!(
@@ -389,11 +373,34 @@ pub fn restore_new_keyspace(
             runtime.block_on(pd_client.split_regions(target_inner_split_keys))?;
         }
 
-        let target_regions = runtime.block_on(get_target_regions(
+        let mut target_regions = runtime.block_on(get_target_regions(
             &pd_client,
             &target_keyspace_start,
             &target_keyspace_end,
         ))?;
+
+        assert_eq!(
+            target_regions.len(),
+            cluster.shards_count(),
+            "target keyspace shards count not match with source keyspace shards count"
+        );
+
+        let target_regions_zip_shard_ids =
+            std::iter::zip(target_regions.clone(), old_shard_ids.clone());
+
+        let target_regions_total_cnt = target_regions.len();
+        if !success_ranges.is_empty() {
+            (target_regions, old_shard_ids) = target_regions_zip_shard_ids
+                .filter(|(r, _)| !success_ranges.covered(&r.raw_start, &r.raw_end))
+                .unzip();
+        }
+        step!(
+            "Keyspace {} target regions: {:?} ({}/{} in total)",
+            keyspace_tag,
+            target_regions,
+            target_regions.len(),
+            target_regions_total_cnt
+        );
 
         // gather SSTables and update meta for target keyspace regions
         let (target_shards, sstables_cnt) =
@@ -975,6 +982,10 @@ impl BackupCluster {
 
     pub fn shards_count(&self) -> usize {
         self.sorted_shards.len()
+    }
+
+    pub fn is_inner_key_off_enabled(&self) -> bool {
+        self.get_sorted_shard(0).meta.range.inner_key_off != 0
     }
 
     pub fn get_shard_metas_before_flush(&self) -> Vec<ShardMeta> {

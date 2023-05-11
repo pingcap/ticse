@@ -419,7 +419,7 @@ pub(crate) async fn handle_data_branching(
                         error: String::new(),
                         duration: 0,
                         id: restore_id,
-                        keyspace,
+                        keyspace: target_keyspace,
                     };
                     Ok(make_json_response(StatusCode::CREATED, &resp))
                 }
@@ -437,7 +437,7 @@ pub(crate) async fn handle_data_branching(
                         keyspace_tag, restore_id, backup, conflict_restore_id,
                     );
                     let resp = RestoreConflictResponse {
-                        keyspace,
+                        keyspace: target_keyspace,
                         id: restore_id,
                         conflict_restore_id,
                     };
@@ -455,9 +455,9 @@ pub(crate) async fn handle_data_branching(
         Method::DELETE => {
             debug!(
                 "{} request to DELETE data_branching, restore_id {}",
-                keyspace, restore_id
+                keyspace_tag, restore_id
             );
-            match manager.delete_restore(restore_id, &keyspace) {
+            match manager.delete_restore(restore_id, &target_keyspace) {
                 Ok(Some(true)) => {
                     info!(
                         "{} data_branching restore keyspace task deleted, restore_id {}",
@@ -1057,7 +1057,7 @@ impl NativeBrManger {
         let all_tasks = self.context.restore_tasks.rl().clone();
         all_tasks
             .into_iter()
-            .filter(|(_, task)| task.inplace_task)
+            .filter(|(_, task)| !task.inplace_task)
             .collect::<HashMap<u64, RestoreTask>>()
     }
 
