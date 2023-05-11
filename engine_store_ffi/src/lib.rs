@@ -89,7 +89,7 @@ impl RaftStoreProxy {
         key_manager: Option<Arc<DataKeyManager>>,
         read_index_client: Option<Box<dyn read_index_helper::ReadIndex>>,
         kv_engine: std::sync::RwLock<Option<TiFlashEngine>>,
-        dfs: Arc<dyn kvengine::dfs::DFS>,
+        dfs: Arc<dyn kvengine::dfs::Dfs>,
     ) -> Self {
         RaftStoreProxy {
             status,
