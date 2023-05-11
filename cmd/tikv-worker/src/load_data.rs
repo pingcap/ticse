@@ -725,7 +725,10 @@ impl LoadTaskWorker {
             split_keys = unprocessed_keys.clone();
             retry += 1;
         }
-        info!("{} finish split, new regions_id {:?}", self.task_ctx.start_ts, new_regions_id);
+        info!(
+            "{} finish split, new regions_id {:?}",
+            self.task_ctx.start_ts, new_regions_id
+        );
         Ok(new_regions_id)
     }
 
@@ -751,7 +754,10 @@ impl LoadTaskWorker {
         }
         let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
         if let Err(err) = result {
-            error!("{} scatter regions failed {:?}", self.task_ctx.start_ts, err);
+            error!(
+                "{} scatter regions failed {:?}",
+                self.task_ctx.start_ts, err
+            );
         }
         self.scheduler.set_finished();
         info!("{} finished ingest", self.task_ctx.start_ts);
