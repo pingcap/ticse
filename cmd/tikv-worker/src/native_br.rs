@@ -45,6 +45,8 @@ pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
 /// 2. restore keyspace:
 ///   * PUT    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s&
 ///     backup_id=%d&backup_name=%s
+///   * PUT    /api/v1/restore_keyspace/pitr/<restore_id>?cluster_id=%d&
+///     keyspace=%s& time=<JSON_TIME_FORMAT>
 ///   * GET    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * DELETE /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * GET    /api/v1/restore_keyspace/?cluster_id=%d

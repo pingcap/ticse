@@ -20,6 +20,7 @@ use regex::Regex;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use security::SecurityConfig;
 use slog_global::{error, info, warn};
+use tikv::storage::mvcc::TimeStamp;
 use tikv_util::timer::GLOBAL_TIMER_HANDLE;
 
 use crate::{
@@ -38,6 +39,8 @@ const PD_KEY_SPACE_META_PATH: [&str; 4] = [
     "rules/",
     "tso/keyspace_groups/membership/",
 ];
+const BACKUP_GC_SERVICE_NAME: &str = "native_br";
+const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(60 * 60); // 1 hour
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -116,6 +119,20 @@ fn backup_cluster(
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<ClusterBackupMeta> {
     let backup_ts = block_on(pd_client.get_tso())?.into_inner();
+    if incremental {
+        if let Err(e) = block_on(pd_client.update_service_safe_point(
+            BACKUP_GC_SERVICE_NAME.to_string(),
+            TimeStamp::from(backup_ts),
+            BACKUP_SERVICE_SAFEPOINT_TTL,
+        )) {
+            error!(
+                "fail to update gc service safepoint, backup ts {backup_ts}, err {:?}",
+                e
+            );
+            return Err(Error::PdError(e));
+        }
+    }
+
     backup_cluster_with_ts(
         config,
         incremental,
