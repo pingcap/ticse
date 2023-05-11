@@ -405,7 +405,7 @@ pub(crate) async fn handle_data_branching(
             );
             match manager.restore_keyspace(
                 restore_id,
-                keyspace.clone(),
+                keyspace,
                 Some(target_keyspace.clone()),
                 backup.name().to_string(),
             ) {
