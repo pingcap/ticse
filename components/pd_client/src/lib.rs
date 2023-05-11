@@ -505,7 +505,7 @@ pub trait PdClient: Send + Sync {
     }
 
     /// tikv-worker uses this to load data.
-    fn split_regions(&self, _keys: Vec<Vec<u8>>) -> PdFuture<()> {
+    fn split_regions(&self, _keys: Vec<Vec<u8>>) -> PdFuture<Vec<u64>> {
         unimplemented!();
     }
 

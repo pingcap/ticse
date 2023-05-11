@@ -682,16 +682,18 @@ impl LoadTaskWorker {
         Ok(buf)
     }
 
-    fn split_regions(&self, split_keys: &[Vec<u8>]) -> Result<()> {
+    fn split_regions(&self, split_keys: &[Vec<u8>]) -> Result<Vec<u64>> {
         info!("{} start split", self.task_ctx.start_ts);
         let mut retry = 0;
         let mut split_keys = split_keys.to_owned();
+        let mut new_regions_id = Vec::with_capacity(split_keys.len());
         loop {
             let mut unprocessed_keys = Vec::with_capacity(split_keys.len());
             for split_key in &split_keys {
                 let region = self.ctx.pd.get_region(split_key)?;
                 let start_key = region.get_start_key();
                 if start_key == split_key {
+                    new_regions_id.push(region.get_id());
                     continue;
                 }
                 unprocessed_keys.push(split_key.clone());
@@ -715,41 +717,16 @@ impl LoadTaskWorker {
                         2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION,
                     ));
                 }
-                Ok(_) => {
+                Ok(regions_id) => {
+                    new_regions_id.extend_from_slice(&regions_id);
                     break;
                 }
             }
             split_keys = unprocessed_keys.clone();
             retry += 1;
         }
-        info!("{} finish split", self.task_ctx.start_ts);
-        Ok(())
-    }
-
-    async fn scatter_regions(&self, start_key: Vec<u8>, end_key: Vec<u8>) {
-        let regions = self
-            .ctx
-            .pd
-            .scan_regions(start_key, end_key, usize::MAX)
-            .await;
-        match regions {
-            Ok(regions) => {
-                let regions_id = regions
-                    .iter()
-                    .map(|r| r.get_region().get_id())
-                    .collect::<Vec<_>>();
-                let result = self.ctx.pd.scatter_regions_by_id(regions_id);
-                if let Err(err) = result {
-                    error!(
-                        "{} scatter regions failed {:?}",
-                        self.task_ctx.start_ts, err
-                    );
-                }
-            }
-            Err(err) => {
-                error!("{} scan regions failed {:?}", self.task_ctx.start_ts, err);
-            }
-        }
+        info!("{} finish split, new regions_id {:?}", self.task_ctx.start_ts, new_regions_id);
+        Ok(new_regions_id)
     }
 
     fn ingest(&mut self, mut sst_metas: Vec<SstMeta>) -> Result<()> {
@@ -759,7 +736,7 @@ impl LoadTaskWorker {
         info!("{} start ingest", self.task_ctx.start_ts);
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
         let coarse_split_keys = gen_split_keys(&sst_metas, COARSE_SPLIT_SIZE);
-        self.split_regions(&coarse_split_keys)?;
+        let new_regions_id = self.split_regions(&coarse_split_keys)?;
         for i in 0..coarse_split_keys.len() {
             let start_key = coarse_split_keys[i].clone();
             let end_key = if i + 1 == coarse_split_keys.len() {
@@ -772,11 +749,10 @@ impl LoadTaskWorker {
             let group_ssts = get_ssts_in_range(&sst_metas, &start_key, &end_key);
             self.ingest_group(group_ssts)?;
         }
-        let start_key = sst_metas.first().unwrap().encoded_smallest.clone();
-        let end_key = sst_metas.last().unwrap().encoded_biggest.clone();
-        self.ctx
-            .runtime
-            .block_on(self.scatter_regions(start_key, end_key));
+        let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
+        if let Err(err) = result {
+            error!("{} scatter regions failed {:?}", self.task_ctx.start_ts, err);
+        }
         self.scheduler.set_finished();
         info!("{} finished ingest", self.task_ctx.start_ts);
         Ok(())
