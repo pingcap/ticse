@@ -198,8 +198,8 @@ impl SnapAccessCore {
                     let res = fs.read_file(id, opts).await;
                     tx.send(res.map(|data| (id, level, Some(data)))).unwrap();
                 });
-                msg_count += 1;
             }
+            msg_count += 1;
         }
         let mut errors = vec![];
         for _ in 0..msg_count {
