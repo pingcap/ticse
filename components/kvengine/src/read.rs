@@ -73,8 +73,13 @@ impl SnapAccess {
         Self { core }
     }
 
-    pub async fn from_change_set(dfs: Arc<dyn dfs::Dfs>, change_set: pb::ChangeSet, ignore_lock: bool) -> Self {
-        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, None, ignore_lock).await);
+    pub async fn from_change_set(
+        dfs: Arc<dyn dfs::Dfs>,
+        change_set: pb::ChangeSet,
+        ignore_lock: bool,
+    ) -> Self {
+        let core =
+            Arc::new(SnapAccessCore::from_change_set(dfs, change_set, None, ignore_lock).await);
         Self { core }
     }
 
@@ -149,7 +154,12 @@ impl SnapAccessCore {
         }
     }
 
-    pub async fn from_change_set(dfs: Arc<dyn dfs::Dfs>, change_set: pb::ChangeSet, wb: Option<&mut WriteBatch>, ignore_lock: bool) -> Self {
+    pub async fn from_change_set(
+        dfs: Arc<dyn dfs::Dfs>,
+        change_set: pb::ChangeSet,
+        wb: Option<&mut WriteBatch>,
+        ignore_lock: bool,
+    ) -> Self {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
         let mem_tbls = vec![CfTable::new()];
@@ -196,7 +206,7 @@ impl SnapAccessCore {
             match result_rx.recv().await.unwrap() {
                 Ok((id, _, None)) => {
                     assert_eq!(id, 0);
-                },
+                }
                 Ok((id, level, Some(data))) => {
                     assert!(id != 0);
                     let file = InMemFile::new(id, data);

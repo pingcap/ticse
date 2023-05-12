@@ -1,10 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-    thread,
-};
+use std::{collections::BTreeMap, sync::Arc, thread};
 
 use codec::prelude::NumberEncoder;
 use kvengine::{
@@ -425,7 +421,7 @@ fn test_stack_guard() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     let req = {
         let mut expr = Expr::default();
@@ -471,7 +467,7 @@ fn test_select_all_scan() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     let select_key_range = dag_test.get_key_range_all();
     let snapshot = dag_test.fetch_snapshot(100, vec![select_key_range]);
@@ -534,7 +530,7 @@ fn test_batch_row_limit() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     // let mut cfg = Config::default();
     // cfg.end_point_batch_row_limit = batch_row_limit;
@@ -575,7 +571,7 @@ fn test_group_by() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     // for dag
     let req = DagSelect::from(&product)
@@ -619,7 +615,7 @@ fn test_aggr_count() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     let exp = vec![
         (Datum::Null, 1),
@@ -707,7 +703,7 @@ fn test_aggr_first() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     let exp = vec![
         (Datum::Null, 7),
@@ -792,13 +788,22 @@ fn test_aggr_avg() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
-    Insert::new(&mut dag_test.client, &product)
-        .set(&product["id"], Datum::I64(8))
-        .set(&product["name"], Datum::Bytes(b"name:4".to_vec()))
-        .set(&product["count"], Datum::Null)
-        .execute();
+    let mut row_cache = dag_test.get_row_cache();
+
+    let mut container = BTreeMap::<i64, Datum>::new();
+    let _ = row_cache
+        .add_col(&mut container, &product["id"], Datum::I64(8))
+        .add_col(
+            &mut container,
+            &product["name"],
+            Datum::Bytes(b"name:4".to_vec()),
+        )
+        .add_col(&mut container, &product["count"], Datum::Null)
+        .push(container);
+
+    Txn::auto_commit(dag_test.get_inserter(), row_cache);
 
     let exp = vec![
         (Datum::Null, (Datum::Dec(4.into()), 1)),
@@ -850,7 +855,7 @@ fn test_aggr_sum() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     let exp = vec![
         (Datum::Null, 4),
@@ -897,15 +902,29 @@ fn test_aggr_extra() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
+
+    let mut txn = Txn::new();
+    let mut row_cache = dag_test.get_row_cache();
+
+    txn.begin(dag_test.get_start_ts());
 
     for &(id, name) in &[(8, b"name:5"), (9, b"name:6")] {
-        Insert::new(&mut dag_test.client, &product)
-            .set(&product["id"], Datum::I64(id))
-            .set(&product["name"], Datum::Bytes(name.to_vec()))
-            .set(&product["count"], Datum::Null)
-            .execute();
+        let mut container = row_cache.container();
+
+        let _ = row_cache
+            .add_col(&mut container, &product["id"], Datum::I64(id))
+            .add_col(
+                &mut container,
+                &product["name"],
+                Datum::Bytes(name.to_vec()),
+            )
+            .add_col(&mut container, &product["count"], Datum::Null)
+            .push(container);
     }
+
+    txn.prewrite(dag_test.get_inserter(), row_cache);
+    txn.commit();
 
     let exp = vec![
         (Datum::Null, Datum::I64(4), Datum::I64(4)),
@@ -968,15 +987,29 @@ fn test_aggr_bit_ops() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
+
+    let mut txn = Txn::new();
+    let mut row_cache = dag_test.get_row_cache();
+
+    txn.begin(dag_test.get_start_ts());
 
     for &(id, name) in &[(8, b"name:5"), (9, b"name:6")] {
-        Insert::new(&mut dag_test.client, &product)
-            .set(&product["id"], Datum::I64(id))
-            .set(&product["name"], Datum::Bytes(name.to_vec()))
-            .set(&product["count"], Datum::Null)
-            .execute();
+        let mut container = row_cache.container();
+
+        let _ = row_cache
+            .add_col(&mut container, &product["id"], Datum::I64(id))
+            .add_col(
+                &mut container,
+                &product["name"],
+                Datum::Bytes(name.to_vec()),
+            )
+            .add_col(&mut container, &product["count"], Datum::Null)
+            .push(container);
     }
+
+    txn.prewrite(dag_test.get_inserter(), row_cache);
+    txn.commit();
 
     let exp = vec![
         (Datum::Null, Datum::I64(4), Datum::I64(4), Datum::I64(4)),
@@ -1048,7 +1081,7 @@ fn test_order_by_column() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     let exp = vec![
         (8, None, 4),
@@ -1097,7 +1130,7 @@ fn test_limit() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     let expect: Vec<_> = rows.drain(..5).collect();
     // for dag
@@ -1134,7 +1167,7 @@ fn test_reverse() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     rows.reverse();
 
@@ -1177,7 +1210,7 @@ fn test_limit_oom() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     // for dag
     let req = DagSelect::from_index(&product, &product["id"])
@@ -1213,7 +1246,7 @@ fn test_order_by_pk_with_select_from_index() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     let expect: Vec<_> = rows.drain(..5).collect();
 
@@ -1254,7 +1287,7 @@ fn test_index() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     // for dag
     let req = DagSelect::from_index(&product, &product["id"]).build();
@@ -1286,7 +1319,7 @@ fn test_index_reverse_limit() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     rows.reverse();
     let expect: Vec<_> = rows.drain(..5).collect();
@@ -1323,7 +1356,7 @@ fn test_index_group_by() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     // for dag
     let req = DagSelect::from_index(&product, &product["name"])
@@ -1365,7 +1398,7 @@ fn test_index_aggr_count() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     // for dag
     let req = DagSelect::from_index(&product, &product["name"])
@@ -1459,7 +1492,7 @@ fn test_index_aggr_first() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     let exp = vec![
         (Datum::Null, 7),
@@ -1512,13 +1545,26 @@ fn test_index_aggr_avg() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
-    Insert::new(&mut dag_test.client, &product)
-        .set(&product["id"], Datum::I64(8))
-        .set(&product["name"], Datum::Bytes(b"name:4".to_vec()))
-        .set(&product["count"], Datum::Null)
-        .execute();
+    let mut txn = Txn::new();
+    let mut row_cache = dag_test.get_row_cache();
+    let mut container = row_cache.container();
+
+    txn.begin(dag_test.get_start_ts());
+
+    let _ = row_cache
+        .add_col(&mut container, &product["id"], Datum::I64(8))
+        .add_col(
+            &mut container,
+            &product["name"],
+            Datum::Bytes(b"name:4".to_vec()),
+        )
+        .add_col(&mut container, &product["count"], Datum::Null)
+        .push(container);
+
+    txn.prewrite(dag_test.get_inserter(), row_cache);
+    txn.commit();
 
     let exp = vec![
         (Datum::Null, (Datum::Dec(4.into()), 1)),
@@ -1565,7 +1611,7 @@ fn test_index_aggr_sum() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
 
-    dag_test.insert(&rows);
+    dag_test.insert_and_commit(&rows);
 
     let exp = vec![
         (Datum::Null, 4),
@@ -1610,13 +1656,27 @@ fn test_index_aggr_extre() {
     let product = ProductTable::new();
     let mut dag_test = init_with_data(&product, &rows);
 
+    let mut txn = Txn::new();
+    let mut row_cache = dag_test.get_row_cache();
+
+    txn.begin(dag_test.get_start_ts());
+
     for &(id, name) in &[(8, b"name:5"), (9, b"name:6")] {
-        Insert::new(&mut dag_test.client, &product)
-            .set(&product["id"], Datum::I64(id))
-            .set(&product["name"], Datum::Bytes(name.to_vec()))
-            .set(&product["count"], Datum::Null)
-            .execute();
+        let mut container = row_cache.container();
+
+        let _ = row_cache
+            .add_col(&mut container, &product["id"], Datum::I64(id))
+            .add_col(
+                &mut container,
+                &product["name"],
+                Datum::Bytes(name.to_vec()),
+            )
+            .add_col(&mut container, &product["count"], Datum::Null)
+            .push(container);
     }
+
+    txn.prewrite(dag_test.get_inserter(), row_cache);
+    txn.commit();
 
     let exp = vec![
         (Datum::Null, Datum::I64(4), Datum::I64(4)),
@@ -1970,6 +2030,8 @@ fn test_output_counts() {
 // FIXME: Unknown issue
 #[test]
 fn test_rc_read() {
+    test_util::init_log_for_test();
+
     let rows = vec![
         (1, Some("name:1"), 1), // no lock
         (2, Some("name:2"), 2), // no lock
@@ -1978,7 +2040,9 @@ fn test_rc_read() {
     ];
 
     let product = ProductTable::new();
-    let _ = init_with_data(&product, &rows);
+    let mut dag_test = DagTest::new(&product);
+    dag_test.insert_and_commit(&rows);
+
     let expected_rows = vec![
         (1, Some("name:1"), 1),
         (2, Some("name:22"), 2),
@@ -1986,21 +2050,30 @@ fn test_rc_read() {
         (4, Some("name:4"), 4),
     ];
 
-    // uncommitted lock to be ignored
-    let (_prewrites0, _dag_test0) = init_data_with_no_commit(&product, &[(3, Some("name:33"), 3)]);
+    // Uncommitted lock to be ignored
+    let mut open_txn = Txn::new();
 
-    // committed lock to be read
-    let mut dag_test1 = init_with_data(&product, &expected_rows[1..2]);
+    open_txn.begin(dag_test.get_start_ts());
 
-    // delete and lock row 3
-    Delete::new(&mut dag_test1.client, dag_test1.table).execute(
-        rows[3].0,
-        vec![
-            rows[3].0.into(),
-            rows[3].1.map(|s| s.as_bytes()).into(),
-            rows[3].2.into(),
-        ],
-    );
+    {
+        let mut row_cache = dag_test.get_row_cache();
+        row_cache.add_row(&(3, Some("name:33"), 3));
+        open_txn.prewrite(dag_test.get_inserter(), row_cache);
+    }
+
+    // Committed lock to be read
+    dag_test.insert_and_commit(&expected_rows[1..2]);
+
+    // Delete and lock row 3
+    let mut del_open_txn = Txn::new();
+
+    del_open_txn.begin(dag_test.get_start_ts());
+
+    {
+        let mut row_cache = dag_test.get_row_cache();
+        row_cache.add_row(&(rows[3].0.into(), rows[3].1, rows[3].2.into()));
+        del_open_txn.prewrite(dag_test.get_deleter(), row_cache);
+    }
 
     let mut ctx = Context::default();
     ctx.set_isolation_level(kvproto::kvrpcpb::IsolationLevel::Rc);
@@ -2010,10 +2083,11 @@ fn test_rc_read() {
     req.set_start_ts(u64::MAX - 1);
     req.set_ranges(ranges.into());
 
-    let mut resp = handle_select(&mut dag_test1, req, None);
+    let mut resp = handle_select(&mut dag_test, req, None);
     let mut row_count = 0;
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
     for (row, (id, name, cnt)) in spliter.zip(expected_rows.clone()) {
+        info!("row: {:?} - {}, {:?},{}", row, id, name, cnt);
         let name_datum = name.map(|s| s.as_bytes()).into();
         let expected_encoded = datum::encode_value(
             &mut EvalContext::default(),
@@ -2027,124 +2101,205 @@ fn test_rc_read() {
     assert_eq!(row_count, expected_rows.len());
 }
 
-pub struct Insert<'a> {
-    client: &'a mut ClusterClient,
-    table: &'a Table,
-    values: BTreeMap<i64, Datum>,
-}
+#[cfg(test)]
+struct RowCache<'a>(&'a Table, Vec<BTreeMap<i64, Datum>>);
 
-impl<'a> Insert<'a> {
-    pub fn new(client: &'a mut ClusterClient, table: &'a Table) -> Self {
-        Self {
-            client,
-            table,
-            values: BTreeMap::new(),
-        }
+impl<'a> RowCache<'a> {
+    pub fn new(table: &'a Table) -> Self {
+        Self(table, vec![])
     }
 
     #[must_use]
-    pub fn set(mut self, col: &Column, value: tidb_query_datatype::codec::Datum) -> Self {
-        assert!(self.table.column_by_id(col.id).is_some());
-        self.values.insert(col.id, value);
+    fn push(&mut self, container: BTreeMap<i64, Datum>) {
+        self.rows().push(container);
+    }
+
+    #[must_use]
+    fn add_col(
+        &mut self,
+        container: &mut BTreeMap<i64, Datum>,
+        col: &Column,
+        value: Datum,
+    ) -> &mut Self {
+        assert!(self.table().column_by_id(col.id).is_some());
+        container.insert(col.id, value);
         self
     }
 
-    fn prewrite(&mut self) -> (txn_types::TimeStamp, Vec<Mutation>, i64) {
-        let handle = self
-            .values
-            .get(&self.table.handle_id)
-            .cloned()
-            .unwrap_or_else(|| Datum::I64(next_id()));
+    pub fn add_row(&mut self, row: &(i64, Option<&str>, i64)) -> &mut Self {
+        let table = self.0;
+        let mut container = self.container();
 
-        let key = table::encode_row_key(self.table.id, handle.i64());
-        let keys: Vec<_> = self.values.keys().cloned().collect();
-        let values: Vec<_> = self.values.values().cloned().collect();
-        let value = table::encode_row(&mut EvalContext::default(), values, &keys).unwrap();
-        let mut mutations = vec![];
-        let mut m = Mutation::default();
+        let _ = self
+            .add_col(&mut container, &table["id"], Datum::I64(row.0))
+            .add_col(
+                &mut container,
+                &table["name"],
+                row.1.map(str::as_bytes).into(),
+            )
+            .add_col(&mut container, &table["count"], Datum::I64(row.2))
+            .push(container);
+        self
+    }
 
-        m.set_op(kvproto::kvrpcpb::Op::Put);
-        m.set_key(key.to_vec());
-        m.set_value(value.to_vec());
+    pub fn add_rows(&mut self, rows: &[(i64, Option<&str>, i64)]) -> &Self {
+        for row in rows {
+            self.add_row(row);
+        }
+        self
+    }
 
-        mutations.push(m);
+    #[must_use]
+    fn container(&self) -> BTreeMap<i64, Datum> {
+        BTreeMap::<i64, Datum>::new()
+    }
 
-        for (&id, idxs) in &self.table.idxs {
-            let mut v: Vec<_> = idxs.iter().map(|id| self.values[id].clone()).collect();
+    #[must_use]
+    fn table(&self) -> &'a Table {
+        self.0
+    }
 
-            v.push(handle.clone());
+    #[must_use]
+    fn rows(&mut self) -> &mut Vec<BTreeMap<i64, Datum>> {
+        &mut self.1
+    }
+}
 
-            let encoded = datum::encode_key(&mut EvalContext::default(), &v).unwrap();
-            let idx_key = table::encode_index_seek_key(self.table.id, id, &encoded);
+#[cfg(test)]
+pub struct Insert<'a> {
+    client: &'a mut ClusterClient,
+}
+
+impl<'a> Insert<'a> {
+    pub fn new(client: &'a mut ClusterClient) -> Self {
+        Self { client }
+    }
+
+    fn prewrite(
+        &mut self,
+        start_ts: txn_types::TimeStamp,
+        mut row_cache: RowCache,
+    ) -> Vec<Mutation> {
+        let mut total_mutations = vec![];
+        let table = row_cache.table();
+
+        for row in row_cache.rows() {
+            let handle = row
+                .get(&table.handle_id)
+                .cloned()
+                .unwrap_or_else(|| Datum::I64(next_id()));
+
+            let key = table::encode_row_key(table.id, handle.i64());
+            let keys: Vec<_> = row.keys().cloned().collect();
+            let values: Vec<_> = row.values().cloned().collect();
+            let value = table::encode_row(&mut EvalContext::default(), values, &keys).unwrap();
+            let mut mutations = vec![];
             let mut m = Mutation::default();
 
             m.set_op(kvproto::kvrpcpb::Op::Put);
-            m.set_key(idx_key.to_vec());
-            m.set_value(vec![0]);
+            m.set_key(key.to_vec());
+            m.set_value(value.to_vec());
 
             mutations.push(m);
+
+            for (&id, idxs) in &table.idxs {
+                let mut v: Vec<_> = idxs.iter().map(|id| row[id].clone()).collect();
+
+                v.push(handle.clone());
+
+                let encoded = datum::encode_key(&mut EvalContext::default(), &v).unwrap();
+                let idx_key = table::encode_index_seek_key(table.id, id, &encoded);
+                let mut m = Mutation::default();
+
+                m.set_op(kvproto::kvrpcpb::Op::Put);
+                m.set_key(idx_key.to_vec());
+                m.set_value(vec![0]);
+
+                mutations.push(m);
+            }
+
+            total_mutations.extend(mutations.to_owned());
+            self.client.kv_prewrite(mutations, key.to_vec(), start_ts);
         }
 
-        let start_ts = self.client.get_ts();
-        self.client
-            .kv_prewrite(mutations.to_owned(), key.to_vec(), start_ts);
-        (start_ts, mutations, handle.i64())
+        total_mutations
     }
 
-    fn execute(mut self) -> i64 {
-        let (start_ts, mutations, handle) = self.prewrite();
+    fn execute(mut self, row_cache: RowCache) {
+        let start_ts = self.client.get_ts();
+        let mutations = self.prewrite(start_ts, row_cache);
         let _ = self.client.put_table_rows_commit(start_ts, &mutations);
-        handle
+    }
+
+    pub fn commit(&mut self, start_ts: txn_types::TimeStamp, mutations: &Vec<Mutation>) {
+        let _ = self.client.put_table_rows_commit(start_ts, &mutations);
     }
 }
 
 #[cfg(test)]
 pub struct Delete<'a> {
     client: &'a mut ClusterClient,
-    table: &'a Table,
 }
 
 #[cfg(test)]
 impl<'a> Delete<'a> {
-    pub fn new(client: &'a mut ClusterClient, table: &'a Table) -> Self {
-        Delete { client, table }
+    pub fn new(client: &'a mut ClusterClient) -> Self {
+        Self { client }
     }
 
-    pub fn execute(&mut self, id: i64, row: Vec<Datum>) {
-        let values: HashMap<_, _> = self
-            .table
-            .columns
-            .iter()
-            .map(|(_, col)| col.id)
-            .zip(row)
-            .collect();
+    fn prewrite(
+        &mut self,
+        start_ts: txn_types::TimeStamp,
+        mut row_cache: RowCache,
+    ) -> Vec<Mutation> {
+        let mut total_mutations = vec![];
+        let table = row_cache.table();
 
-        let key = table::encode_row_key(self.table.id, id);
-        let mut mutations = vec![];
-        let mut m = Mutation::default();
+        for row in row_cache.rows() {
+            let handle = row
+                .get(&table.handle_id)
+                .cloned()
+                .unwrap_or_else(|| Datum::I64(next_id()));
 
-        m.set_op(kvproto::kvrpcpb::Op::Del);
-        m.set_key(key.to_vec());
-        mutations.push(m);
-
-        for (&idx_id, idx_cols) in &self.table.idxs {
-            let mut v: Vec<_> = idx_cols.iter().map(|id| values[id].clone()).collect();
-
-            v.push(Datum::I64(id));
-
-            let encoded = datum::encode_key(&mut EvalContext::default(), &v).unwrap();
-            let idx_key = table::encode_index_seek_key(self.table.id, idx_id, &encoded);
-
+            let key = table::encode_row_key(table.id, handle.i64());
+            let mut mutations = vec![];
             let mut m = Mutation::default();
 
             m.set_op(kvproto::kvrpcpb::Op::Del);
-            m.set_key(idx_key.to_vec());
-
+            m.set_key(key.to_vec());
             mutations.push(m);
+
+            for (&id, idx_cols) in &table.idxs {
+                let mut v: Vec<_> = idx_cols.iter().map(|id| row[id].clone()).collect();
+
+                v.push(handle.clone());
+
+                let encoded = datum::encode_key(&mut EvalContext::default(), &v).unwrap();
+                let idx_key = table::encode_index_seek_key(table.id, id, &encoded);
+                let mut mutations = vec![];
+                let mut m = Mutation::default();
+
+                m.set_op(kvproto::kvrpcpb::Op::Del);
+                m.set_key(idx_key.to_vec());
+
+                mutations.push(m);
+            }
+
+            total_mutations.extend(mutations.to_owned());
+            self.client.kv_prewrite(mutations, key.to_vec(), start_ts);
         }
 
-        let pk = key;
-        self.client.del_table_rows(&mutations, &pk);
+        total_mutations
+    }
+
+    fn execute(&mut self, row_cache: RowCache) {
+        let start_ts = self.client.get_ts();
+        let mutations = self.prewrite(start_ts, row_cache);
+        let _ = self.client.del_table_rows_commit(start_ts, &mutations);
+    }
+
+    pub fn commit(&mut self, start_ts: txn_types::TimeStamp, mutations: &Vec<Mutation>) {
+        let _ = self.client.del_table_rows_commit(start_ts, &mutations);
     }
 }
 
@@ -2179,6 +2334,97 @@ impl DagTestSnapshot {
 }
 
 #[cfg(test)]
+enum Dml<'a> {
+    Ins(Insert<'a>),
+    Del(Delete<'a>),
+    Empty,
+}
+
+#[cfg(test)]
+impl<'a> Default for Dml<'a> {
+    fn default() -> Self {
+        Dml::Empty
+    }
+}
+
+#[cfg(test)]
+struct Txn<'a> {
+    started: bool,
+    committed: bool,
+    start_ts: txn_types::TimeStamp,
+    prewrites: Vec<(Dml<'a>, Vec<Mutation>)>,
+}
+
+#[cfg(test)]
+impl<'a> Txn<'a> {
+    fn new() -> Self {
+        Self {
+            started: false,
+            committed: false,
+            start_ts: txn_types::TimeStamp::default(),
+            prewrites: vec![],
+        }
+    }
+
+    /// For auto-commit
+    fn auto_commit(dml: Dml, row_cache: RowCache) {
+        match dml {
+            Dml::Ins(inserter) => {
+                inserter.execute(row_cache);
+            }
+            Dml::Del(mut deleter) => {
+                deleter.execute(row_cache);
+            }
+            Dml::Empty => panic!("Dml can't be Empty"),
+        }
+    }
+
+    fn begin(&mut self, start_ts: txn_types::TimeStamp) -> &Self {
+        assert!(!self.started);
+        self.started = true;
+        self.start_ts = start_ts;
+        self
+    }
+
+    fn prewrite_execute(&self, dml: &mut Dml<'a>, row_cache: RowCache) -> Vec<Mutation> {
+        match dml {
+            Dml::Ins(inserter) => inserter.prewrite(self.start_ts, row_cache),
+            Dml::Del(deleter) => deleter.prewrite(self.start_ts, row_cache),
+            Dml::Empty => panic!("Dml can't be Empty"),
+        }
+    }
+
+    fn prewrite(&mut self, mut dml: Dml<'a>, row_cache: RowCache) {
+        assert!(self.started);
+        assert!(!self.committed);
+        let r = self.prewrite_execute(&mut dml, row_cache);
+        self.prewrites.push((dml, r));
+    }
+
+    fn commit(&mut self) {
+        assert!(self.started);
+        assert!(!self.committed);
+
+        if self.prewrites.is_empty() {
+            return;
+        }
+
+        for (dml, mutations) in &mut self.prewrites {
+            match dml {
+                Dml::Ins(inserter) => {
+                    inserter.commit(self.start_ts, &mutations);
+                }
+                Dml::Del(deleter) => {
+                    deleter.commit(self.start_ts, &mutations);
+                }
+                Dml::Empty => panic!("Dml can't be Empty"),
+            }
+        }
+        self.committed = true;
+    }
+}
+
+#[cfg(test)]
 struct DagTest<'a> {
     dfs_cfg: DFSConfig,
     pub table: &'a ProductTable,
@@ -2190,9 +2436,11 @@ struct DagTest<'a> {
 impl<'a> DagTest<'a> {
     pub fn new(table: &'a ProductTable) -> Self {
         let dfs_cfg = Self::load_dfs_config();
+
         let (_, cluster) = Self::create_cluster(|_, conf| {
             conf.dfs = dfs_cfg.clone();
         });
+
         let client = cluster.new_client();
 
         Self {
@@ -2222,32 +2470,20 @@ impl<'a> DagTest<'a> {
         dfs_config
     }
 
-    pub fn insert_prewrite(
-        &mut self,
-        rows: &[(i64, std::option::Option<&str>, i64)],
-    ) -> Vec<(txn_types::TimeStamp, Vec<Mutation>)> {
-        let mut prewrites = vec![];
-        let table = &self.table;
-        for (k, v, c) in rows {
-            let (start_ts, mutations, _) = Insert::new(&mut self.client, self.table)
-                .set(&table["id"], Datum::I64(*k))
-                .set(&table["name"], v.map(str::as_bytes).into())
-                .set(&table["count"], Datum::I64(*c))
-                .prewrite();
-            prewrites.push((start_ts, mutations.to_owned()));
-        }
-        prewrites
+    pub fn get_start_ts(&self) -> txn_types::TimeStamp {
+        self.client.get_ts()
     }
 
-    pub fn insert(&mut self, rows: &[(i64, std::option::Option<&str>, i64)]) {
-        let table = &self.table;
-        for (k, v, c) in rows {
-            Insert::new(&mut self.client, self.table)
-                .set(&table["id"], Datum::I64(*k))
-                .set(&table["name"], v.map(str::as_bytes).into())
-                .set(&table["count"], Datum::I64(*c))
-                .execute();
-        }
+    fn get_inserter(&mut self) -> Dml {
+        Dml::Ins(Insert::new(&mut self.client))
+    }
+
+    fn get_deleter(&mut self) -> Dml {
+        Dml::Del(Delete::new(&mut self.client))
+    }
+
+    fn get_row_cache(&self) -> RowCache<'a> {
+        RowCache::new(self.table)
     }
 
     pub fn get_key_range_all(&self) -> coppb::KeyRange {
@@ -2267,23 +2503,28 @@ impl<'a> DagTest<'a> {
         (node_id, ServerCluster::new(vec![node_id], update_conf))
     }
 
+    pub fn insert_and_commit(&mut self, rows: &[(i64, Option<&str>, i64)]) {
+        let mut row_cache = self.get_row_cache();
+        row_cache.add_rows(rows);
+        Txn::auto_commit(self.get_inserter(), row_cache);
+    }
+
     fn fetch_snapshot(
         &mut self,
         start_ts: u64,
         key_ranges: Vec<coppb::KeyRange>,
     ) -> DagTestSnapshot {
-        let dag_test_snapshot =
-            match self
-                .client
-                .get_memtable_snapshot(None, start_ts, key_ranges)
-            {
-                Ok((memtable_rows, cs, ctx)) => DagTestSnapshot {
-                    memtable_rows,
-                    cs,
-                    _ctx: ctx,
-                },
-                Err(e) => panic!("get_memtable_snapshot failed: {}", e),
-            };
+        let dag_test_snapshot = match self
+            .client
+            .get_memtable_snapshot(None, start_ts, key_ranges)
+        {
+            Ok((memtable_rows, cs, ctx)) => DagTestSnapshot {
+                memtable_rows,
+                cs,
+                _ctx: ctx,
+            },
+            Err(e) => panic!("get_memtable_snapshot failed: {}", e),
+        };
         // dag_test_snapshot.print_to_info();
         dag_test_snapshot
     }
@@ -2373,19 +2614,9 @@ fn handle_select(
     dag_test.select_all(req, index_id)
 }
 
-fn init_data_with_no_commit<'a>(
-    tbl: &'a ProductTable,
-    vals: &[(i64, Option<&str>, i64)],
-) -> (Vec<(txn_types::TimeStamp, Vec<Mutation>)>, DagTest<'a>) {
+fn init_with_data<'a>(tbl: &'a ProductTable, rows: &[(i64, Option<&str>, i64)]) -> DagTest<'a> {
     test_util::init_log_for_test();
     let mut dag_test = DagTest::new(tbl);
-    let prewrites = dag_test.insert_prewrite(vals);
-    (prewrites, dag_test)
-}
-
-fn init_with_data<'a>(tbl: &'a ProductTable, vals: &[(i64, Option<&str>, i64)]) -> DagTest<'a> {
-    test_util::init_log_for_test();
-    let mut dag_test = DagTest::new(tbl);
-    dag_test.insert(vals);
+    dag_test.insert_and_commit(rows);
     dag_test
 }

@@ -151,11 +151,9 @@ impl ClusterClient {
         block_on(self.pd_client.get_tso()).unwrap()
     }
 
-    pub fn del_table_rows(&mut self, mutations: &[Mutation], pk: &[u8]) {
-        let start_ts = self.get_ts();
-        let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
-        self.kv_prewrite(mutations.to_owned(), pk.to_vec(), start_ts);
+    pub fn del_table_rows_commit(&mut self, start_ts: TimeStamp, mutations: &[Mutation]) {
         let commit_ts = self.get_ts();
+        let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
         self.kv_commit(keys, start_ts, commit_ts);
         self.del_kv_in_ref_store(mutations.to_vec());
         self.set_max_ts(commit_ts.into_inner());
@@ -189,25 +187,6 @@ impl ClusterClient {
             ref_store.remove(m.get_key());
         }
     }
-
-    // pub fn put_kv_no_commit<F, G>(&mut self, rng: Range<usize>, gen_key: F,
-    // gen_val: G) where
-    // F: Fn(usize) -> Vec<u8>,
-    // G: Fn(usize) -> Vec<u8>,
-    // {
-    // let start_key = gen_key(rng.start);
-    // let start_ts = self.get_ts();
-    //
-    // let mut mutations = vec![];
-    // for i in rng {
-    // let mut m = Mutation::default();
-    // m.set_op(Op::Put);
-    // m.set_key(gen_key(i));
-    // m.set_value(gen_val(i));
-    // mutations.push(m)
-    // }
-    // self.kv_prewrite(mutations.clone(), start_key, start_ts);
-    // }
 
     pub fn put_table_rows_commit(
         &mut self,
