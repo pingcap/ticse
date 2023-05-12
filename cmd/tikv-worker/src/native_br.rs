@@ -389,6 +389,137 @@ pub(crate) async fn handle_native_br_whitelist(
     }
 }
 
+async fn handle_pitr_keyspace(
+    manager: Arc<NativeBrManger>,
+    req: hyper::Request<hyper::Body>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let query = req.uri().query().unwrap_or("");
+    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+
+    match get_u64_param(&query_pairs, "cluster_id") {
+        Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
+        _ => {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Cluster ID mismatch",
+            ));
+        }
+    }
+
+    let sub_path = req
+        .uri()
+        .path()
+        .strip_prefix(RESTORE_KEYSPACE_API_PATH)
+        .unwrap();
+    if sub_path.is_empty() && *req.method() == Method::GET {
+        return handle_get_all_restore_task(&manager);
+    }
+
+    let restore_id = match sub_path.parse::<u64>() {
+        Ok(id) => id,
+        Err(_) => {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid restore id"));
+        }
+    };
+
+    let keyspace = query_pairs.get("keyspace");
+    if keyspace.is_none() {
+        return Ok(make_response(
+            StatusCode::BAD_REQUEST,
+            "Keyspace name is none",
+        ));
+    }
+    let keyspace = keyspace.unwrap().to_string();
+    if !manager.is_keyspace_allowed(&keyspace) {
+        return Ok(make_response(
+            StatusCode::FORBIDDEN,
+            format!("Keyspace {} is not in whitelist", keyspace),
+        ));
+    }
+
+    match *req.method() {
+        Method::GET => {
+            debug!(
+                "{} request to GET restore_keyspace, restore_id {}",
+                keyspace, restore_id
+            );
+            handle_restore_status(&manager, restore_id, &keyspace)
+        }
+        Method::PUT => {
+            let backup_id = match get_u64_param(&query_pairs, "backup_id") {
+                Some(id) => id,
+                None => {
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        "Backup ID is invalid",
+                    ));
+                }
+            };
+            let backup_name = query_pairs
+                .get("backup_name")
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let backup = IncrementalBackupFile::from_id(backup_id);
+            if backup_name != backup.created_at().format(BACKUP_NAME_FORMAT).to_string() {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    "Backup ID & name mismatch",
+                ));
+            }
+
+            debug!(
+                "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
+                keyspace, restore_id, backup
+            );
+            match manager.restore_keyspace(restore_id, keyspace.clone(), backup.name().to_string())
+            {
+                Ok(true) => {
+                    info!(
+                        "{} restore keyspace started, restore_id {}, backup {:?}",
+                        keyspace, restore_id, backup
+                    );
+                    let resp = RestoreProgressResponse {
+                        status: RestoreState::Pending,
+                        error: String::new(),
+                        duration: 0,
+                        id: restore_id,
+                        keyspace,
+                    };
+                    Ok(make_json_response(StatusCode::CREATED, &resp))
+                }
+                Ok(false) => {
+                    info!(
+                        "{} restore keyspace ignored, restore_id {}, backup {:?}",
+                        keyspace, restore_id, backup
+                    );
+                    // Return current status when `restore_keyspace` request is ignored.
+                    handle_restore_status(&manager, restore_id, &keyspace)
+                }
+                Err(Error::RestoreKeyspaceTaskConflict(conflict_restore_id)) => {
+                    info!(
+                        "{} restore keyspace conflict, restore_id {}, backup {:?}, conflict restore_id {}",
+                        keyspace, restore_id, backup, conflict_restore_id,
+                    );
+                    let resp = RestoreConflictResponse {
+                        keyspace,
+                        id: restore_id,
+                        conflict_restore_id,
+                    };
+                    Ok(make_json_response(StatusCode::CONFLICT, &resp))
+                }
+                Err(e) => {
+                    error!(
+                        "{} restore keyspace error, restore_id {}, backup {:?}, error {:?}",
+                        keyspace, restore_id, backup, e
+                    );
+                    handle_error(e)
+                }
+            }
+        }
+        _ => Ok(make_response(StatusCode::BAD_REQUEST, "Invalid method")),
+    }
+}
+
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 struct BackupItem {
