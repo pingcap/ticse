@@ -109,7 +109,6 @@ impl Worker {
             |region_batch| {
                 batch.merge_peer(region_batch);
             },
-            0,
         )?;
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);

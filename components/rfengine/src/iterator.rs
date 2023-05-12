@@ -41,11 +41,10 @@ impl WalIterator {
         }
     }
 
-    pub(crate) fn iterate<F>(&mut self, mut f: F, offset: u64) -> Result<()>
+    pub(crate) fn iterate<F>(&mut self, mut f: F) -> Result<()>
     where
         F: FnMut(PeerBatch),
     {
-        self.offset = offset;
         let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
         let fd = file_system::File::open_with_limiter(filename, self.rate_limiter.clone())?;
         let mut buf_reader = BufReader::new(fd);
