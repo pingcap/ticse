@@ -63,15 +63,11 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
         return;
     }
     let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let first = if duration.as_secs() % interval.as_secs() == 0 {
-        Instant::now()
-    } else {
-        let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
-        Instant::now()
-            .checked_add(Duration::from_secs(gap))
-            .unwrap()
-    };
-    let mut interval = GLOBAL_TIMER_HANDLE.interval(first, interval).compat();
+    let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
+    let start_time = Instant::now()
+        .checked_add(Duration::from_secs(gap))
+        .unwrap();
+    let mut interval = GLOBAL_TIMER_HANDLE.interval(start_time, interval).compat();
     let pd_client = create_pd_client(&config.security, &config.pd);
     let mut cluster_backup_meta = None;
     while let Some(Ok(_)) = block_on(interval.next()) {
