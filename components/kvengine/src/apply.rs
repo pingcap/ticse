@@ -82,14 +82,20 @@ pub(crate) fn create_snapshot_tables(
 
     if !blob_creates.is_empty() {
         for blob_create in blob_creates {
-            let blob_tbl = tables.blob_tables.get(&blob_create.id).unwrap();
-            blob_tbl_map.insert(blob_create.id, blob_tbl.clone());
+            if let Some(blob_tbl) = tables.blob_tables.get(&blob_create.id) {
+                // Table will not exist if it's not necessary to load it from DFS. Should only
+                // happen in restoration.
+                blob_tbl_map.insert(blob_create.id, blob_tbl.clone());
+            }
         }
     };
     let mut l0_tbls = vec![];
     for l0_create in snap.get_l0_creates() {
-        let l0_tbl = tables.l0_tables.get(&l0_create.id).unwrap().clone();
-        l0_tbls.push(l0_tbl);
+        if let Some(l0_tbl) = tables.l0_tables.get(&l0_create.id) {
+            // Table will not exist if it's not necessary to load it from DFS. Should only
+            // happen in restoration.
+            l0_tbls.push(l0_tbl.clone());
+        }
     }
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
 
@@ -99,9 +105,12 @@ pub(crate) fn create_snapshot_tables(
         scf_builders.push(scf);
     }
     for table_create in snap.get_table_creates() {
-        let tbl = tables.ln_tables.get(&table_create.id).unwrap().clone();
-        let scf = &mut scf_builders.as_mut_slice()[table_create.cf as usize];
-        scf.add_table(tbl, table_create.level as usize);
+        if let Some(tbl) = tables.ln_tables.get(&table_create.id) {
+            // Table will not exist if it's not necessary to load it from DFS. Should only
+            // happen in restoration.
+            let scf = &mut scf_builders.as_mut_slice()[table_create.cf as usize];
+            scf.add_table(tbl.clone(), table_create.level as usize);
+        }
     }
     let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
     for cf in 0..NUM_CFS {

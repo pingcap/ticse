@@ -59,6 +59,11 @@ impl Debug for Engine {
 
 const FILE_LOCK_SLOTS: usize = 1024;
 
+/// LoadTableFilterFn is used to filter tables which are not necessary to load
+/// from DFS to local disks during restoration.
+pub type LoadTableFilterFn =
+    Arc<dyn Fn(u64 /* shard_id */, u32 /* level */, i32 /* cf */) -> bool + Send + Sync + 'static>;
+
 impl Engine {
     pub fn open(
         fs: Arc<dyn dfs::Dfs>,
@@ -122,7 +127,7 @@ impl Engine {
         };
         let metas = en.read_meta(meta_iter)?;
         info!("engine load {} shards", metas.len());
-        en.load_shards(metas, recoverer)?;
+        en.load_shards(metas, recoverer, None)?;
         en.loaded.store(true, Ordering::Relaxed);
         let flush_en = en.clone();
         thread::Builder::new()
@@ -152,7 +157,16 @@ impl Engine {
         &self,
         metas: HashMap<u64, ShardMeta>,
         recoverer: impl RecoverHandler + 'static,
+        load_table_filter: Option<(
+            LoadTableFilterFn, // for normal tables
+            LoadTableFilterFn, // for parent tables
+        )>,
     ) -> Result<()> {
+        let (normal_table_filter, parent_table_filter) = load_table_filter
+            .map_or((None, None), |(normal, parent)| {
+                (Some(normal), Some(parent))
+            });
+
         let mut parents = HashMap::new();
         for meta in metas.values() {
             if let Some(parent) = &meta.parent {
@@ -160,7 +174,8 @@ impl Engine {
                 if !parents.contains_key(&id_ver) {
                     info!("load parent of {}", meta.tag());
                     tikv_util::set_current_region(id_ver.id);
-                    let parent_shard = Arc::new(self.load_parent_shard(parent)?);
+                    let parent_shard =
+                        Arc::new(self.load_parent_shard(parent, parent_table_filter.clone())?);
 
                     // Ingest the parent shard before recovery, as recoverer depends on the shard
                     // existing in kvengine.
@@ -197,9 +212,12 @@ impl Engine {
                     .cloned()
                     .unwrap()
             });
+            let normal_table_filter = normal_table_filter.clone();
             std::thread::spawn(move || {
                 tikv_util::set_current_region(meta.id);
-                let shard = engine.load_and_ingest_shard(&meta).unwrap();
+                let shard = engine
+                    .load_and_ingest_shard(&meta, normal_table_filter)
+                    .unwrap();
                 if let Some(parent) = parent_shard {
                     shard.add_parent_mem_tbls(parent)
                 }
@@ -274,14 +292,18 @@ impl EngineCore {
     }
 
     /// Load shard from meta and ingest to the engine.
-    fn load_and_ingest_shard(&self, meta: &ShardMeta) -> Result<Arc<Shard>> {
+    fn load_and_ingest_shard(
+        &self,
+        meta: &ShardMeta,
+        table_filter: Option<LoadTableFilterFn>,
+    ) -> Result<Arc<Shard>> {
         if let Some(shard) = self.get_shard(meta.id) {
             if shard.ver == meta.ver {
                 return Ok(shard);
             }
         }
         info!("load and ingest shard {}", meta.tag());
-        let change_set = self.prepare_change_set(meta.to_change_set(), false)?;
+        let change_set = self.prepare_change_set(meta.to_change_set(), false, table_filter)?;
         self.ingest(change_set, false)?;
         let shard = self.get_shard(meta.id);
         Ok(shard.unwrap())
@@ -289,9 +311,13 @@ impl EngineCore {
 
     /// Load parent shard for recovery.
     /// The shard is not ingested to the engine.
-    fn load_parent_shard(&self, meta: &ShardMeta) -> Result<Shard> {
+    fn load_parent_shard(
+        &self,
+        meta: &ShardMeta,
+        table_filter: Option<LoadTableFilterFn>,
+    ) -> Result<Shard> {
         info!("load parent shard {}", meta.tag());
-        let change_set = self.prepare_change_set(meta.to_change_set(), false)?;
+        let change_set = self.prepare_change_set(meta.to_change_set(), false, table_filter)?;
         let shard = self.new_shard_from_change_set(change_set);
         shard.refresh_states();
         Ok(shard)
