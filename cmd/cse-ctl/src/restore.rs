@@ -8,7 +8,7 @@ use native_br::{
     common::{create_pd_client, now},
     restore,
     restore::{restore_pd, restore_tikv, RestoreConfig},
-    restore_keyspace::{restore_keyspace_with_cfg, restore_new_keyspace_with_cfg},
+    restore_keyspace::restore_keyspace_with_cfg,
     step, step_error,
 };
 use pd_client::PdClient;
@@ -148,28 +148,16 @@ fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> native_br::Resul
         .build()
         .unwrap();
 
-    if args.target_keyspace_name.is_none() {
-        restore_keyspace_with_cfg(
-            config,
-            &args.keyspace_name,
-            &args.name,
-            args.working_path.as_deref(),
-            Arc::new(s3fs),
-            pd_client,
-            &runtime,
-        )
-    } else {
-        restore_new_keyspace_with_cfg(
-            config,
-            &args.keyspace_name,
-            args.target_keyspace_name.as_ref().unwrap(),
-            &args.name,
-            args.working_path.as_deref(),
-            Arc::new(s3fs),
-            pd_client,
-            &runtime,
-        )
-    }
+    restore_keyspace_with_cfg(
+        config,
+        &args.keyspace_name,
+        args.target_keyspace_name.as_deref(),
+        &args.name,
+        args.working_path.as_deref(),
+        Arc::new(s3fs),
+        pd_client,
+        &runtime,
+    )
 }
 
 fn get_restore_pd_config_from_args(args: &RestorePdArgs) -> RestoreConfig {

@@ -57,6 +57,7 @@ const RESTORE_KEYSPACE_MAX_RETRY: usize = 20;
 pub fn restore_keyspace_with_cfg(
     config: RestoreConfig,
     keyspace_name: &str,
+    target_keyspace_name: Option<&str>,
     backup_name: &str,
     working_path: Option<&str>,
     s3fs: Arc<S3Fs>,
@@ -71,53 +72,30 @@ pub fn restore_keyspace_with_cfg(
     };
     step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
 
-    if let Err(e) = runtime.block_on(remove_tiflash_replia_of_keyspace(
-        keyspace_id,
-        &pd_control,
-        &pd_client,
-    )) {
-        error!("Keyspace {keyspace_id} remove tiflash replica err {:?}", e);
-        return Err(e);
-    }
-    step!("Removed keyspace {keyspace_name} tiflash replica");
+    let target_keyspace_id = if target_keyspace_name.is_some() {
+        let target_keyspace_name = target_keyspace_name.unwrap();
+        let target_id = {
+            let target_keyspace =
+                runtime.block_on(pd_control.get_keyspace_by_name(target_keyspace_name))?;
+            assert_eq!(target_keyspace_name, target_keyspace.name);
+            target_keyspace.id
+        };
+        step!("Target keyspace name {target_keyspace_name}'s id is {target_id}");
+        Some(target_id)
+    } else {
+        if let Err(e) = runtime.block_on(remove_tiflash_replia_of_keyspace(
+            keyspace_id,
+            &pd_control,
+            &pd_client,
+        )) {
+            error!("Keyspace {keyspace_id} remove tiflash replica err {:?}", e);
+            return Err(e);
+        }
+        step!("Removed keyspace {keyspace_name} tiflash replica");
+        None
+    };
 
     restore_keyspace(
-        keyspace_id,
-        backup_name,
-        working_path,
-        s3fs,
-        pd_client,
-        runtime,
-    )
-}
-
-pub fn restore_new_keyspace_with_cfg(
-    config: RestoreConfig,
-    keyspace_name: &str,
-    target_keyspace_name: &str,
-    backup_name: &str,
-    working_path: Option<&str>,
-    s3fs: Arc<S3Fs>,
-    pd_client: Arc<dyn PdClient>,
-    runtime: &Runtime,
-) -> Result<()> {
-    let pd_control = PdControl::new(config.pd.clone(), config.security)?;
-    let keyspace_id = {
-        let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
-        assert_eq!(keyspace_name, keyspace.name);
-        keyspace.id
-    };
-    step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
-
-    let target_keyspace_id = {
-        let target_keyspace =
-            runtime.block_on(pd_control.get_keyspace_by_name(target_keyspace_name))?;
-        assert_eq!(target_keyspace_name, target_keyspace.name);
-        target_keyspace.id
-    };
-    step!("Target keyspace name {target_keyspace_name}'s id is {target_keyspace_id}");
-
-    restore_new_keyspace(
         keyspace_id,
         target_keyspace_id,
         backup_name,
@@ -130,6 +108,7 @@ pub fn restore_new_keyspace_with_cfg(
 
 pub fn restore_keyspace(
     keyspace_id: u32,
+    target_keyspace_id: Option<u32>,
     backup_name: &str,
     working_path: Option<&str>,
     s3fs: Arc<S3Fs>,
@@ -143,13 +122,29 @@ pub fn restore_keyspace(
     .unwrap();
     let working_path = working_dir.path().to_path_buf();
 
+    let inplace_restore = target_keyspace_id.is_none();
+
     let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
-    step!(
-        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?})",
+    let (mut target_keyspace_start, mut target_keyspace_end) = (vec![], vec![]);
+    if !inplace_restore {
+        (target_keyspace_start, target_keyspace_end) =
+            ApiV2::get_txn_keyspace_range(target_keyspace_id.unwrap());
+    }
+
+    let keyspace_tag = format!(
+        "{}->{}",
         keyspace_id,
+        target_keyspace_id.unwrap_or(keyspace_id)
+    );
+
+    step!(
+        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?}], target_range[{:?},{:?}]",
+        keyspace_tag,
         backup_name,
         keyspace_start,
-        keyspace_end
+        keyspace_end,
+        target_keyspace_start,
+        target_keyspace_end
     );
     let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
     debug!(
@@ -165,7 +160,7 @@ pub fn restore_keyspace(
     )?;
     step!(
         "Keyspace {} restore {} shards from backup",
-        keyspace_id,
+        keyspace_tag,
         cluster.shards_count()
     );
 
@@ -182,6 +177,20 @@ pub fn restore_keyspace(
         cluster.backup_ts
     );
 
+    // Check if the backup enable inner_key_offset.
+    if !inplace_restore && !cluster.is_inner_key_off_enabled() {
+        step!("Keyspace {} inner_key_offset not enabled", keyspace_tag);
+        return Err(KeyspaceInnerKeyOffNotEnabled(keyspace_id));
+    }
+
+    let (mut enc_target_start, mut enc_target_end) = (vec![], vec![]);
+    if !inplace_restore {
+        (enc_target_start, enc_target_end) = (
+            Key::from_raw(target_keyspace_start.as_slice()).into_encoded(),
+            Key::from_raw(target_keyspace_end.as_slice()).into_encoded(),
+        );
+    }
+
     let mut success_ranges = MergeRanges::default();
     let mut retry = 0;
     let mut last_error = None;
@@ -191,66 +200,147 @@ pub fn restore_keyspace(
         }
         retry += 1;
 
-        // get target regions
-        let mut target_regions = match runtime.block_on(get_target_regions(
-            &pd_client,
-            &keyspace_start,
-            &keyspace_end,
-        )) {
-            Ok(regions) => regions,
-            Err(err) => {
-                warn!("get target regions failed: {:?}, retry again", err);
-                last_error = Some(err);
-                thread::sleep(Duration::from_millis(200));
-                continue;
+        let target_shards;
+        let sstables_cnt;
+
+        if !inplace_restore {
+            // Assume that the target region is not exists, and split the target region same
+            // as source regions. Split an empty region for target keyspace.
+            let mut keyspace_split_keys = vec![enc_target_start.clone(), enc_target_end.clone()];
+            step!(
+                "Keyspace {} split target region, split keys {}",
+                keyspace_tag,
+                format!("{:?}", &keyspace_split_keys)
+            );
+
+            // Filter out already splitted regions boundary
+            cluster.filter_out_split_keys(&mut keyspace_split_keys);
+            runtime.block_on(pd_client.split_regions(keyspace_split_keys.clone()))?;
+            step!(
+                "Keyspace {} split target region complete, filtered split keys {}",
+                keyspace_tag,
+                format!("{:?}", keyspace_split_keys)
+            );
+
+            // Get target keyspace split keys according to source keyspace regions.
+            let (target_inner_split_keys, mut old_shard_ids) =
+                cluster.get_source_region_split_keys(&target_keyspace_start);
+            if !target_inner_split_keys.is_empty() {
+                step!(
+                    "Keyspace {} split target regions, split keys {}, shard_ids {:?}, all shard {}",
+                    keyspace_tag,
+                    format!("{:?}", target_inner_split_keys),
+                    old_shard_ids.clone(),
+                    cluster.shards_count()
+                );
+                runtime.block_on(pd_client.split_regions(target_inner_split_keys))?;
             }
-        };
-        let target_regions_total_cnt = target_regions.len();
-        if !success_ranges.is_empty() {
-            target_regions.retain(|r| !success_ranges.covered(&r.raw_start, &r.raw_end));
+
+            let mut target_regions = runtime.block_on(get_target_regions(
+                &pd_client,
+                &target_keyspace_start,
+                &target_keyspace_end,
+            ))?;
+
+            assert_eq!(
+                target_regions.len(),
+                cluster.shards_count(),
+                "target keyspace shards count not match with source keyspace shards count"
+            );
+
+            let target_regions_zip_shard_ids =
+                std::iter::zip(target_regions.clone(), old_shard_ids.clone());
+
+            let target_regions_total_cnt = target_regions.len();
+            if !success_ranges.is_empty() {
+                (target_regions, old_shard_ids) = target_regions_zip_shard_ids
+                    .filter(|(r, _)| !success_ranges.covered(&r.raw_start, &r.raw_end))
+                    .unzip();
+            }
+            step!(
+                "Keyspace {} target regions: {:?} ({}/{} in total)",
+                keyspace_tag,
+                target_regions,
+                target_regions.len(),
+                target_regions_total_cnt
+            );
+
+            // gather SSTables and update meta for target keyspace regions
+            (target_shards, sstables_cnt) =
+                cluster.gather_sstables_for_keyspace(target_regions, old_shard_ids);
+            step!(
+                "Keyspace {} gather {} SSTables for {} target regions",
+                keyspace_tag,
+                sstables_cnt,
+                target_shards.len(),
+            );
+        } else {
+            let mut target_regions = match runtime.block_on(get_target_regions(
+                &pd_client,
+                &keyspace_start,
+                &keyspace_end,
+            )) {
+                Ok(regions) => regions,
+                Err(err) => {
+                    warn!("get target regions failed: {:?}, retry again", err);
+                    last_error = Some(err);
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            };
+            let target_regions_total_cnt = target_regions.len();
+            if !success_ranges.is_empty() {
+                target_regions.retain(|r| !success_ranges.covered(&r.raw_start, &r.raw_end));
+            }
+            step!(
+                "Keyspace {} target regions: {} ({} in total)",
+                keyspace_tag,
+                target_regions.len(),
+                target_regions_total_cnt
+            );
+
+            // align target regions
+            let (aligned_regions, trimmed_shards_cnt) =
+                cluster.align_target_regions(target_regions)?;
+            step!(
+                "Keyspace {} align {} backup shards to {} target regions and trim {} over bound shards",
+                keyspace_tag,
+                cluster.shards_count(),
+                aligned_regions.len(),
+                trimmed_shards_cnt
+            );
+
+            // gather SSTables for target regions
+            (target_shards, sstables_cnt) = cluster.gather_sstables(aligned_regions);
+            step!(
+                "Keyspace {} gather {} SSTables for {} target regions",
+                keyspace_tag,
+                sstables_cnt,
+                target_shards.len(),
+            );
         }
-        step!(
-            "Keyspace {} target regions: {} ({} in total)",
-            keyspace_id,
-            target_regions.len(),
-            target_regions_total_cnt
-        );
-
-        // align target regions
-        let (aligned_regions, trimmed_shards_cnt) = cluster.align_target_regions(target_regions)?;
-        step!(
-            "Keyspace {} align {} backup shards to {} target regions and trim {} over bound shards",
-            keyspace_id,
-            cluster.shards_count(),
-            aligned_regions.len(),
-            trimmed_shards_cnt
-        );
-
-        // gather SSTables for target regions
-        let (target_shards, sstables_cnt) = cluster.gather_sstables(aligned_regions);
-        step!(
-            "Keyspace {} gather {} SSTables for {} target regions",
-            keyspace_id,
-            sstables_cnt,
-            target_shards.len(),
-        );
 
         let snapshots = cluster.generate_snapshots(target_shards);
         let snapshots_count = snapshots.len();
         restore_snapshots(
-            keyspace_id,
+            target_keyspace_id.unwrap_or(keyspace_id),
             runtime,
             pd_client.clone(),
             snapshots,
             &mut success_ranges,
         )?;
-        step!("Keyspace {keyspace_id} restore {snapshots_count} regions");
+        step!("Keyspace {keyspace_tag} restore {snapshots_count} regions");
 
-        if success_ranges.covered(&keyspace_start, &keyspace_end) {
+        let (covered_start, covered_end) = if inplace_restore {
+            (&keyspace_start, &keyspace_end)
+        } else {
+            (&target_keyspace_start, &target_keyspace_end)
+        };
+
+        if success_ranges.covered(covered_start, covered_end) {
             break;
         } else {
-            retry += 1;
-            step!("Keyspace {keyspace_id} restore retry {retry}");
+            step!("Keyspace {keyspace_tag} restore retry {retry}");
         }
     }
 
@@ -265,183 +355,6 @@ pub fn restore_keyspace(
         }
         Ok(file_cnt) => {
             step!("Keyspace {keyspace_id} retain {file_cnt} files successfully");
-        }
-    }
-
-    Ok(())
-}
-
-pub fn restore_new_keyspace(
-    source_keyspace: u32,
-    target_keyspace: u32,
-    backup_name: &str,
-    working_path: Option<&str>,
-    s3fs: Arc<S3Fs>,
-    pd_client: Arc<dyn PdClient>,
-    runtime: &Runtime,
-) -> Result<()> {
-    let working_dir = match working_path {
-        Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
-        None => TempDir::new(WORKING_PATH_PREFIX),
-    }
-    .unwrap();
-    let working_path = working_dir.path().to_path_buf();
-
-    let keyspace_tag = format!("{}->{}", source_keyspace, target_keyspace);
-
-    let (source_keyspace_start, source_keyspace_end) =
-        ApiV2::get_txn_keyspace_range(source_keyspace);
-    let (target_keyspace_start, target_keyspace_end) =
-        ApiV2::get_txn_keyspace_range(target_keyspace);
-    step!(
-        "Start restore keyspace {} with backup <{}>, source range:[{:?},{:?}], target range[{:?},{:?}]",
-        keyspace_tag,
-        backup_name,
-        source_keyspace_start,
-        source_keyspace_end,
-        target_keyspace_start,
-        target_keyspace_end
-    );
-    let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
-    let mut cluster = BackupCluster::new(
-        &cluster_backup,
-        working_path,
-        pd_client.clone(),
-        s3fs.clone(),
-        source_keyspace,
-    )?;
-    step!(
-        "Keyspace {} restore {} shards from backup",
-        keyspace_tag,
-        cluster.shards_count()
-    );
-
-    // trigger initial flush & flush mem-table to S3
-    // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
-    let flush_cnt = cluster.flush_shards()?;
-    step!("Keyspace {} flush {} shards", keyspace_tag, flush_cnt);
-
-    let truncate_ts_cnt = cluster.truncate_backup_ts()?;
-    step!(
-        "Keyspace {} truncate {} shards to ts {}",
-        keyspace_tag,
-        truncate_ts_cnt,
-        cluster.backup_ts
-    );
-
-    // Check if the backup enable inner_key_offset.
-    if !cluster.is_inner_key_off_enabled() {
-        step!("Keyspace {} inner_key_offset not enabled", keyspace_tag);
-        return Err(KeyspaceInnerKeyOffNotEnabled(source_keyspace));
-    }
-
-    let enc_target_start = Key::from_raw(target_keyspace_start.as_slice()).into_encoded();
-    let enc_target_end = Key::from_raw(target_keyspace_end.as_slice()).into_encoded();
-
-    let mut success_ranges = MergeRanges::default();
-    let mut retry = 0;
-    loop {
-        // Assume that the target region is not exists, and split the target region same
-        // as source regions. Split an empty region for target keyspace.
-        let mut keyspace_split_keys = vec![enc_target_start.clone(), enc_target_end.clone()];
-        step!(
-            "Keyspace {} split target region, split keys {}",
-            keyspace_tag,
-            format!("{:?}", &keyspace_split_keys)
-        );
-
-        // Filter out already splitted regions boundary
-        cluster.filter_out_split_keys(&mut keyspace_split_keys);
-        runtime.block_on(pd_client.split_regions(keyspace_split_keys.clone()))?;
-        step!(
-            "Keyspace {} split target region complete, filtered split keys {}",
-            keyspace_tag,
-            format!("{:?}", keyspace_split_keys)
-        );
-
-        // Get target keyspace split keys according to source keyspace regions.
-        let (target_inner_split_keys, mut old_shard_ids) =
-            cluster.get_source_region_split_keys(&target_keyspace_start);
-        if !target_inner_split_keys.is_empty() {
-            step!(
-                "Keyspace {} split target regions, split keys {}, shard_ids {:?}, all shard {}",
-                keyspace_tag,
-                format!("{:?}", target_inner_split_keys),
-                old_shard_ids.clone(),
-                cluster.shards_count()
-            );
-            runtime.block_on(pd_client.split_regions(target_inner_split_keys))?;
-        }
-
-        let mut target_regions = runtime.block_on(get_target_regions(
-            &pd_client,
-            &target_keyspace_start,
-            &target_keyspace_end,
-        ))?;
-
-        assert_eq!(
-            target_regions.len(),
-            cluster.shards_count(),
-            "target keyspace shards count not match with source keyspace shards count"
-        );
-
-        let target_regions_zip_shard_ids =
-            std::iter::zip(target_regions.clone(), old_shard_ids.clone());
-
-        let target_regions_total_cnt = target_regions.len();
-        if !success_ranges.is_empty() {
-            (target_regions, old_shard_ids) = target_regions_zip_shard_ids
-                .filter(|(r, _)| !success_ranges.covered(&r.raw_start, &r.raw_end))
-                .unzip();
-        }
-        step!(
-            "Keyspace {} target regions: {:?} ({}/{} in total)",
-            keyspace_tag,
-            target_regions,
-            target_regions.len(),
-            target_regions_total_cnt
-        );
-
-        // gather SSTables and update meta for target keyspace regions
-        let (target_shards, sstables_cnt) =
-            cluster.gather_sstables_for_keyspace(target_regions, old_shard_ids);
-        step!(
-            "Keyspace {} gather {} SSTables for {} target regions",
-            keyspace_tag,
-            sstables_cnt,
-            target_shards.len(),
-        );
-
-        let snapshots = cluster.generate_snapshots(target_shards);
-        let snapshots_count = snapshots.len();
-        restore_snapshots(
-            target_keyspace,
-            runtime,
-            pd_client.clone(),
-            snapshots,
-            &mut success_ranges,
-        )?;
-        step!("Keyspace {keyspace_tag} restore {snapshots_count} regions");
-
-        if success_ranges.covered(&target_keyspace_start, &target_keyspace_end) {
-            break;
-        } else {
-            retry += 1;
-            step!("Keyspace {keyspace_tag} restore retry {retry}");
-        }
-    }
-
-    let files = cluster.get_all_shard_files();
-    match retain_sst_files(files, &s3fs) {
-        Err(e) => {
-            return Err(box_err!(
-                "Keyspace {} fail to retain restored sst files in s3, {:?}",
-                keyspace_tag,
-                e
-            ));
-        }
-        Ok(file_cnt) => {
-            step!("Keyspace {keyspace_tag} retain {file_cnt} files successfully");
         }
     }
 

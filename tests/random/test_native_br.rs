@@ -120,34 +120,27 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
         };
 
         let keyspace = rng.gen_range(0..KEYSPACE_COUNT) as u32;
-        if restore_to_new {
+        let target_keyspace = if restore_to_new {
             let delta = rng.gen_range(5000..100000);
-            let target_keyspace = keyspace + delta;
-            do_restore_new_keyspace(
-                &mut cluster,
-                &runtime,
-                dfs_config.clone(),
-                keyspace,
-                target_keyspace,
-                &backup_name,
-            );
-            info!(
-                "restore keyspace {} from backup {} of keyspace {} success",
-                target_keyspace, backup_name, keyspace
-            );
+            Some(keyspace + delta)
         } else {
-            do_restore_keyspace(
-                &mut cluster,
-                &runtime,
-                dfs_config.clone(),
-                keyspace,
-                &backup_name,
-            );
-            info!(
-                "restore keyspace {} from backup {} success",
-                keyspace, backup_name
-            );
-        }
+            None
+        };
+
+        do_restore_keyspace(
+            &mut cluster,
+            &runtime,
+            dfs_config.clone(),
+            keyspace,
+            target_keyspace,
+            &backup_name,
+        );
+        info!(
+            "restore keyspace {}->{} from backup {} success",
+            keyspace,
+            target_keyspace.unwrap_or(keyspace),
+            backup_name,
+        );
     }
 
     info!("test finished, stopping all workers");
@@ -193,6 +186,7 @@ fn do_restore_keyspace(
     runtime: &Runtime,
     dfs_config: DFSConfig,
     keyspace: u32,
+    target_keyspace: Option<u32>,
     backup_name: &str,
 ) {
     let s3fs = Arc::new(S3Fs::new(
@@ -205,33 +199,6 @@ fn do_restore_keyspace(
     ));
     restore_keyspace::restore_keyspace(
         keyspace,
-        backup_name,
-        None,
-        s3fs,
-        cluster.get_pd_client(),
-        runtime,
-    )
-    .unwrap();
-}
-
-fn do_restore_new_keyspace(
-    cluster: &mut ServerCluster,
-    runtime: &Runtime,
-    dfs_config: DFSConfig,
-    source_keyspace: u32,
-    target_keyspace: u32,
-    backup_name: &str,
-) {
-    let s3fs = Arc::new(S3Fs::new(
-        dfs_config.prefix,
-        dfs_config.s3_endpoint,
-        dfs_config.s3_key_id,
-        dfs_config.s3_secret_key,
-        dfs_config.s3_region,
-        dfs_config.s3_bucket,
-    ));
-    restore_keyspace::restore_new_keyspace(
-        source_keyspace,
         target_keyspace,
         backup_name,
         None,
