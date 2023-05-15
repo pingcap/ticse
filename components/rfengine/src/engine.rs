@@ -144,6 +144,7 @@ impl RfEngineCore {
             wal_size,
             compression_threshold,
             compacted_epoch.clone(),
+            false,
         );
         let mut en = Self {
             dir: dir.to_owned(),
@@ -158,7 +159,7 @@ impl RfEngineCore {
             }),
             engine_id,
         };
-        let (epoch_id, wal_offset) = en.load(&manifest)?;
+        let async_offset = en.load(&manifest)?;
         {
             let async_wal_writer = if cfg.wal_sync_dir.is_some() {
                 let mut async_wal_writer = WalWriter::new(
@@ -166,8 +167,9 @@ impl RfEngineCore {
                     wal_size,
                     compression_threshold,
                     compacted_epoch.clone(),
+                    true,
                 );
-                async_wal_writer.open_file(epoch_id, wal_offset)?;
+                async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
                 Some(async_wal_writer)
             } else {
                 None
@@ -238,11 +240,11 @@ impl RfEngineCore {
         let mut writer = self.writer.lock().unwrap();
         let epoch_id = writer.epoch_id;
         let (size, rotated) = writer.write_batch(&wb)?;
-        if self.wal_sync_dir.is_some() {
-            self.task_sender.send(Task::Write(wb)).unwrap();
-        }
         if rotated {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
+        }
+        if self.wal_sync_dir.is_some() {
+            self.task_sender.send(Task::Write(wb)).unwrap();
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(size)

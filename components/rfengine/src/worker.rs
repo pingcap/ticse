@@ -75,6 +75,10 @@ impl Worker {
         while let Ok(task) = self.task_rx.recv() {
             match task {
                 Task::Rotate { epoch_id } => {
+                    if let Some(async_writer) = self.async_wal_writer.as_mut() {
+                        assert_eq!(async_writer.epoch_id, epoch_id);
+                        async_writer.rotate().unwrap();
+                    }
                     if let Err(err) = self.compact(epoch_id) {
                         let engine_id = self.manifest.get_engine_id();
                         error!(
@@ -105,11 +109,11 @@ impl Worker {
         let timer = Instant::now_coarse();
         let mut batch = WriteBatch::default();
         let mut it = WalIterator::new(self.dir.clone(), epoch_id, Some(self.rate_limiter.clone()));
-        it.iterate(
-            |region_batch| {
+        it.iterate_batch(|data| {
+            WalIterator::iterate_peer_batch(data, |region_batch| {
                 batch.merge_peer(region_batch);
-            },
-        )?;
+            });
+        })?;
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);
         let mut generated_files = 0;
@@ -803,6 +807,7 @@ mod tests {
             wal_size,
             1024,
             AtomicU32::new(cs.epoch_id + 1).into(),
+            false,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.
