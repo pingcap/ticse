@@ -526,8 +526,8 @@ impl BackupCluster {
         config.storage.data_dir = store_path.to_str().unwrap().to_string();
         config.raft_store.raftdb_path = rf_engine_path.to_str().unwrap().to_string();
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
-        config.rocksdb.max_background_jobs = 2;
-        config.rocksdb.max_sub_compactions = 1;
+        config.rocksdb.max_background_jobs = 0; // disable compaction as not all SST tables are loaded
+        config.rocksdb.max_sub_compactions = 0;
 
         TikvServer::init_config(config).get_current()
     }

@@ -136,13 +136,17 @@ impl Engine {
                 flush_en.run_flush_worker(flush_rx);
             })
             .unwrap();
-        let compact_en = en.clone();
-        thread::Builder::new()
-            .name("compaction".to_string())
-            .spawn_wrapper(move || {
-                compact_en.run_compaction(compact_rx);
-            })
-            .unwrap();
+        if opts.num_compactors > 0 {
+            let compact_en = en.clone();
+            thread::Builder::new()
+                .name("compaction".to_string())
+                .spawn_wrapper(move || {
+                    compact_en.run_compaction(compact_rx);
+                })
+                .unwrap();
+        } else {
+            warn!("compaction is disabled");
+        }
         thread::Builder::new()
             .name("free_mem".to_string())
             .spawn_wrapper(move || {
@@ -240,7 +244,9 @@ impl Engine {
             Arc::strong_count(&self.core)
         );
         self.shutting_down.store(true, Ordering::Release);
-        self.compact_tx.send(CompactMsg::Stop).unwrap();
+        if self.opts.num_compactors > 0 {
+            self.compact_tx.send(CompactMsg::Stop).unwrap();
+        }
         self.flush_tx.send(FlushMsg::Stop).unwrap();
         self.free_tx.send(FreeMemMsg::Stop).unwrap();
     }
@@ -664,6 +670,9 @@ impl EngineCore {
     }
 
     pub(crate) fn send_compact_msg(&self, msg: CompactMsg) {
+        if self.opts.num_compactors == 0 {
+            return;
+        }
         if let Err(e) = self.compact_tx.send(msg) {
             assert!(self.shutting_down.load(Ordering::Acquire));
             info!(

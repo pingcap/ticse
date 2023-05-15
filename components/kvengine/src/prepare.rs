@@ -91,14 +91,14 @@ impl EngineCore {
         }
 
         if let Some(table_filter) = table_filter {
-            debug!(
+            info!(
                 "[{}:{}] is preparing change set (before table filter)", cs.shard_id, cs.shard_ver;
                 "ids" => ?ids,
             );
             ids.retain(|&_id, &mut (level, cf)| table_filter(shard_id, level, cf));
         }
 
-        debug!(
+        info!(
             "[{}:{}] is preparing change set, loading file by ids", cs.shard_id, cs.shard_ver;
             "ids" => ?ids,
         );

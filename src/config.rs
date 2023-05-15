@@ -1230,18 +1230,16 @@ impl DbConfig {
         // according to the cpu quota * 10. Notice 10 is only an estimate, not an
         // empirical value.
         let limit = SysQuota::cpu_cores_quota() as i32 * 10;
-        if self.max_background_jobs <= 0 || self.max_background_jobs > limit {
+        if self.max_background_jobs > limit {
             return Err(format!(
-                "max_background_jobs should be greater than 0 and less than or equal to {:?}",
+                "max_background_jobs should be less than or equal to {:?}",
                 limit,
             )
             .into());
         }
-        if self.max_sub_compactions == 0
-            || self.max_sub_compactions as i32 > self.max_background_jobs
-        {
+        if self.max_sub_compactions as i32 > self.max_background_jobs {
             return Err(format!(
-                "max_sub_compactions should be greater than 0 and less than or equal to {:?}",
+                "max_sub_compactions should be less than or equal to {:?}",
                 self.max_background_jobs,
             )
             .into());
