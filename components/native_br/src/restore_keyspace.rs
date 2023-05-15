@@ -72,8 +72,7 @@ pub fn restore_keyspace_with_cfg(
     };
     step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
 
-    let target_keyspace_id = if target_keyspace_name.is_some() {
-        let target_keyspace_name = target_keyspace_name.unwrap();
+    let target_keyspace_id = if let Some(target_keyspace_name) = target_keyspace_name {
         let target_id = {
             let target_keyspace =
                 runtime.block_on(pd_control.get_keyspace_by_name(target_keyspace_name))?;
