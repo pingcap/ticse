@@ -29,11 +29,14 @@ use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 
 use crate::alloc_node_id;
 
+#[cfg(test)]
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
+#[cfg(test)]
 const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
 
 // sort_by sorts the `$v`(a vector of `Vec<Datum>`) by the $index elements in
 /// `Vec<Datum>`
+#[cfg(test)]
 macro_rules! sort_by {
     ($v:ident, $index:expr, $t:ident) => {
         $v.sort_by(|a, b| match (&a[$index], &b[$index]) {
@@ -47,8 +50,10 @@ macro_rules! sort_by {
 }
 
 // FIXME: The break points don't work and so the test fails.
+#[cfg(test)]
 pub struct ProductTable(test_coprocessor::Table);
 
+#[cfg(test)]
 impl ProductTable {
     pub fn new() -> ProductTable {
         let id = ColumnBuilder::new()
@@ -74,12 +79,14 @@ impl ProductTable {
     }
 }
 
+#[cfg(test)]
 impl Default for ProductTable {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl std::ops::Deref for ProductTable {
     type Target = Table;
 
@@ -89,49 +96,6 @@ impl std::ops::Deref for ProductTable {
 }
 
 #[cfg(test)]
-struct Breakpoint {
-    // tx: Sender<()>,
-    // rx: Receiver<()>,
-}
-
-#[cfg(test)]
-impl Breakpoint {
-    // pub fn new(name: &str) -> Self {
-    // assert!(fail::has_failpoints());
-    // let (tx_0, rx_0) = mpsc::bounded::<()>(1);
-    // let (tx_1, rx_1) = mpsc::bounded::<()>(1);
-
-    // let breakpoint = {
-    // move || {
-    // let _ = tx_0.send(());
-    // let _ = rx_1.recv();
-    // }
-    // };
-
-    // fail::cfg_callback(name, breakpoint).unwrap();
-
-    // Self { tx: tx_1, rx: rx_0 }
-    // }
-
-    // pub fn wait(&self, timeout_in_secs: u64) {
-    // FIXME: This times out and crashes because the failpoints don't work for some
-    // reason.
-    // self.rx
-    // .recv_timeout(Duration::from_secs(timeout_in_secs))
-    // .unwrap();
-    // }
-
-    // pub fn resume(&self) {
-    // let _ = self.tx.send(());
-    // }
-
-    fn list() {
-        for (failpoint, __) in fail::list() {
-            println!("failpoint: {}", failpoint);
-        }
-    }
-}
-
 fn check_chunk_datum_count(chunks: &[Chunk], datum_limit: usize) {
     let mut iter = chunks.iter();
     let res = iter.any(|x| datum::decode(&mut x.get_rows_data()).unwrap().len() != datum_limit);
@@ -252,8 +216,6 @@ fn test_lock_conflict() {
         conf.rocksdb.writecf.write_buffer_size = tikv_util::config::ReadableSize::kb(256)
     });
 
-    // let breakpoint = Breakpoint::new("kv_commit");
-
     {
         let mut client = cluster.new_client();
 
@@ -266,24 +228,12 @@ fn test_lock_conflict() {
     }
 
     let mut client = cluster.new_client();
-
-    // breakpoint.wait(1);
-
-    // match client.get_memtable_snapshot(100, ranges.clone()) {
-    // Ok((..)) => panic!("Should not succeed"),
-    // Err(e) => println!("get_memtable_snapshot failed: {}", e),
-    // }
-
-    // breakpoint.resume();
-
     let key_ranges = create_ranges(50, 55);
     let (rows, change_set, ctx) = fetch_snapshot(&mut client, 100, key_ranges);
 
     print(&rows, &change_set, &ctx);
 
     cluster.stop();
-
-    Breakpoint::list();
 }
 
 #[test]
