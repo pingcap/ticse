@@ -44,6 +44,11 @@ impl TableMeta {
     pub fn level(&self) -> u32 {
         self.level as u32
     }
+
+    #[inline]
+    pub fn has_locks(&self) -> bool {
+        self.level == 0 || self.cf == LOCK_CF as i8
+    }
 }
 
 pub struct ChangeSet {

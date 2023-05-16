@@ -19,7 +19,7 @@ use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
 use itertools::Itertools;
-use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, LOCK_CF};
+use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag};
 use kvenginepb as pb;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -476,7 +476,7 @@ impl BackupCluster {
 
             // Load the following tables from DFS:
             // 1. Tables of shards need truncate, to get the `max_ts`.
-            // 2. L0 & LOCK_CF tables of all shards, to get the locks to handle commit
+            // 2. Tables has locks (L0 & LOCK_CF) to replay commit requests.
             // requests.
             let shard_need_truncate: HashSet<u64> = HashSet::from_iter(
                 self.shards_need_truncate
@@ -486,13 +486,12 @@ impl BackupCluster {
                     .copied(),
             );
             let normal_table_filter = move |shard_id: u64, tb: kvengine::TableMeta| -> bool {
-                shard_need_truncate.contains(&shard_id)
-                    || tb.level() == 0
-                    || tb.cf() == LOCK_CF as i32
+                shard_need_truncate.contains(&shard_id) || tb.has_locks()
             };
 
-            // Only memtable is needed for parent shards.
-            let parent_table_filter = |_shard_id: u64, _tb: kvengine::TableMeta| -> bool { false };
+            // Recovery of parent shards needs locks to replay commit requests.
+            let parent_table_filter =
+                |_shard_id: u64, tb: kvengine::TableMeta| -> bool { tb.has_locks() };
 
             kv_engine.load_shards(
                 metas,
