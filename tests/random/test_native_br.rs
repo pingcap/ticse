@@ -263,7 +263,7 @@ fn spawn_incremental_backup(
             idx += 1;
             let backup_name = format!("backup_{}", idx);
             let backup_ts = client.get_ts().into_inner();
-            let backup_meta = match backup::backup_cluster_with_ts(
+            let (_, backup_meta) = match backup::backup_cluster_with_ts(
                 backup_config.clone(),
                 last_backup_meta.is_some(),
                 backup_name.clone(),

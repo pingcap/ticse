@@ -15,7 +15,6 @@ use native_br::{
     restore_keyspace::restore_keyspace_with_cfg,
 };
 use pd_client::PdClient;
-use security::SecurityConfig;
 use serde::Deserialize;
 use tikv_util::{debug, error, info, time::Instant, HandyRwLock};
 use tokio::runtime::Runtime;
@@ -24,6 +23,7 @@ use crate::{
     common::{get_u64_param, make_json_response, make_response},
     error::Error,
     metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
+    Config,
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -35,6 +35,7 @@ const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 
 pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
 pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
+pub(crate) const PITR_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/pitr/";
 pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
 
 /// Backup and restore keyspace API:
@@ -131,6 +132,10 @@ pub(crate) async fn handle_restore_keyspace(
     manager: Arc<NativeBrManger>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
+    if req.uri().path().starts_with(PITR_KEYSPACE_API_PATH) {
+        return handle_pitr_keyspace(manager, req).await;
+    }
+
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
@@ -372,7 +377,7 @@ pub(crate) async fn handle_native_br_whitelist(
                 // Get all whitelist, for debug use only.
                 Ok(make_json_response(
                     StatusCode::OK,
-                    &manager.config.read().unwrap().whitelist,
+                    &manager.config.read().unwrap().native_br.whitelist,
                 ))
             } else {
                 let resp = WhitelistResponse {
@@ -411,10 +416,6 @@ async fn handle_pitr_keyspace(
         .path()
         .strip_prefix(RESTORE_KEYSPACE_API_PATH)
         .unwrap();
-    if sub_path.is_empty() && *req.method() == Method::GET {
-        return handle_get_all_restore_task(&manager);
-    }
-
     let restore_id = match sub_path.parse::<u64>() {
         Ok(id) => id,
         Err(_) => {
@@ -438,35 +439,19 @@ async fn handle_pitr_keyspace(
     }
 
     match *req.method() {
-        Method::GET => {
-            debug!(
-                "{} request to GET restore_keyspace, restore_id {}",
-                keyspace, restore_id
-            );
-            handle_restore_status(&manager, restore_id, &keyspace)
-        }
         Method::PUT => {
-            let backup_id = match get_u64_param(&query_pairs, "backup_id") {
-                Some(id) => id,
-                None => {
-                    return Ok(make_response(
-                        StatusCode::BAD_REQUEST,
-                        "Backup ID is invalid",
-                    ));
-                }
-            };
-            let backup_name = query_pairs
-                .get("backup_name")
+            let ts = query_pairs
+                .get("time")
                 .map(|s| s.to_string())
                 .unwrap_or_default();
-            let backup = IncrementalBackupFile::from_id(backup_id);
-            if backup_name != backup.created_at().format(BACKUP_NAME_FORMAT).to_string() {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    "Backup ID & name mismatch",
+            let backup = manager.get_next_backup_after_ts(&ts).await;
+            if backup.is_err() {
+                return Ok(make_json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Get backup file err {:?}", backup.unwrap_err()),
                 ));
             }
-
+            let backup = backup.unwrap();
             debug!(
                 "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace, restore_id, backup
@@ -621,8 +606,6 @@ type TasksMap = HashMap<u64 /* restore_id */, RestoreTask>;
 type KeyspacesMap = HashMap<String /* keyspace */, u64 /* restore_id */>;
 
 pub(crate) struct BrContext {
-    pub pd: pd_client::Config,
-    pub security: SecurityConfig,
     pub pd_client: Arc<dyn PdClient>,
     pub working_path: Option<String>,
     pub s3fs: Arc<S3Fs>,
@@ -688,17 +671,13 @@ impl BrContext {
 
     fn restore_keyspace(
         &self,
+        config: RestoreConfig,
         restore_id: u64,
         keyspace_name: String,
         backup_name: String,
     ) -> Result<()> {
         let ob_start_time = Instant::now();
         self.change_restore_state(restore_id, &keyspace_name, RestoreState::Running, None)?;
-        let config = RestoreConfig {
-            pd: self.pd.clone(),
-            security: self.security.clone(),
-            ..Default::default()
-        };
         let _ = match restore_keyspace_with_cfg(
             config,
             &keyspace_name,
@@ -760,23 +739,19 @@ pub struct NativeBrConfig {
 
 pub(crate) struct NativeBrManger {
     pub context: Arc<BrContext>,
-    pub config: RwLock<NativeBrConfig>,
+    pub config: RwLock<Config>,
 }
 
 impl NativeBrManger {
     pub(crate) fn new(
         runtime: Arc<Runtime>,
-        pd: pd_client::Config,
-        security: SecurityConfig,
         pd_client: Arc<dyn PdClient>,
         s3fs: Arc<S3Fs>,
         working_path: Option<String>,
-        config: NativeBrConfig,
+        config: Config,
     ) -> Self {
         Self {
             context: Arc::new(BrContext {
-                pd,
-                security,
                 pd_client,
                 s3fs,
                 working_path,
@@ -788,14 +763,14 @@ impl NativeBrManger {
         }
     }
 
-    pub(crate) fn update_config(&self, config: NativeBrConfig) {
+    pub(crate) fn update_native_br_config(&self, config: NativeBrConfig) {
         let mut ori_config = self.config.write().unwrap();
-        if *ori_config != config {
+        if ori_config.native_br != config {
             info!(
                 "Update native br config from {:?} to {:?}",
-                *ori_config, config
+                ori_config.native_br, config
             );
-            *ori_config = config;
+            ori_config.native_br = config;
         }
     }
 
@@ -843,7 +818,10 @@ impl NativeBrManger {
             None,
         )? {
             let context = self.context.clone();
-            thread::spawn(move || context.restore_keyspace(restore_id, keyspace_name, backup_name));
+            let restore_config = self.config.read().unwrap().to_restore_config();
+            thread::spawn(move || {
+                context.restore_keyspace(restore_config, restore_id, keyspace_name, backup_name)
+            });
             Ok(true)
         } else {
             Ok(false)
@@ -890,7 +868,37 @@ impl NativeBrManger {
     }
 
     fn is_keyspace_allowed(&self, keyspace: &String) -> bool {
-        self.config.read().unwrap().whitelist.is_allowed(keyspace)
+        self.config
+            .read()
+            .unwrap()
+            .native_br
+            .whitelist
+            .is_allowed(keyspace)
+    }
+
+    async fn get_next_backup_after_ts(&self, ts: &str) -> Result<IncrementalBackupFile> {
+        let start_backup_ts = NaiveDateTime::parse_from_str(ts, JSON_TIME_FORMAT)
+            .map(|t| DateTime::<Utc>::from_utc(t, Utc))?;
+        let (backup_files, _) = self.list_backups(&start_backup_ts, 1).await?;
+        if backup_files.is_empty() {
+            // trigger a new backup
+            let backup_config = self.config.read().unwrap().to_backup_config();
+            match backup::backup_cluster(
+                backup_config,
+                false,
+                "".to_string(),
+                self.context.pd_client.as_ref(),
+                None,
+            ) {
+                Ok((backup, _)) => Ok(IncrementalBackupFile::try_from_full_path(&backup).unwrap()),
+                Err(e) => {
+                    error!("Backup fail before pitr keyspace {:?}", e);
+                    Err(Error::NativeBackupRestoreError(e))
+                }
+            }
+        } else {
+            Ok(backup_files.first().unwrap().to_owned())
+        }
     }
 }
 

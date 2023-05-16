@@ -175,7 +175,7 @@ fn test_restore_keyspace_impl(
         case_name,
     );
     step!("verify before backup ok");
-    let backup_meta = backup::backup_cluster_with_ts(
+    let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
         false,
         backup_name.clone(),

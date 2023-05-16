@@ -81,7 +81,7 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
             &pd_client,
             cluster_backup_meta.clone(),
         ) {
-            Ok(meta) => {
+            Ok((_, meta)) => {
                 cluster_backup_meta = Some(meta);
             }
             Err(e) => {
@@ -90,7 +90,7 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
                     warn!("Incremental backup fails {:?}, fallback to full backup", e);
                     // If incremental backup fails, restart full backup automatically.
                     match backup_cluster(config.clone(), false, name.clone(), &pd_client, None) {
-                        Ok(meta) => cluster_backup_meta = Some(meta),
+                        Ok((_, meta)) => cluster_backup_meta = Some(meta),
                         Err(e) => {
                             error!("Full backup still fail {:?}", e);
                             return;
@@ -111,13 +111,13 @@ pub fn execute_full_backup(config: BackupConfig, name: String) {
     }
 }
 
-fn backup_cluster(
+pub fn backup_cluster(
     config: BackupConfig,
     incremental: bool,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
-) -> Result<ClusterBackupMeta> {
+) -> Result<(String, ClusterBackupMeta)> {
     let backup_ts = block_on(pd_client.get_tso())?.into_inner();
     if incremental {
         if let Err(e) = block_on(pd_client.update_service_safe_point(
@@ -150,7 +150,7 @@ pub fn backup_cluster_with_ts(
     pd_client: &dyn PdClient,
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
-) -> Result<ClusterBackupMeta> {
+) -> Result<(String, ClusterBackupMeta)> {
     let stores = get_all_stores_except_tiflash(pd_client)?;
     let cluster_id = pd_client.get_cluster_id()?;
 
@@ -235,7 +235,7 @@ pub fn backup_cluster_with_ts(
         .block_on(s3fs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
         .unwrap();
     info!("finished build backup file {}", backup_key);
-    Ok(cluster_backup_meta)
+    Ok((backup_key, cluster_backup_meta))
 }
 
 async fn backup_store(
