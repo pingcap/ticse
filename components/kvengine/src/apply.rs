@@ -21,11 +21,38 @@ use crate::{
     *,
 };
 
+#[derive(Clone, Copy, Debug)]
+pub struct TableMeta {
+    pub cf: i8,
+    pub level: u8,
+}
+
+impl TableMeta {
+    pub fn new(cf: i32, level: u32) -> Self {
+        Self {
+            cf: cf as i8,
+            level: level as u8,
+        }
+    }
+
+    #[inline]
+    pub fn cf(&self) -> i32 {
+        self.cf as i32
+    }
+
+    #[inline]
+    pub fn level(&self) -> u32 {
+        self.level as u32
+    }
+}
+
 pub struct ChangeSet {
     pub change_set: kvenginepb::ChangeSet,
     pub l0_tables: HashMap<u64, L0Table>,
     pub ln_tables: HashMap<u64, SsTable>,
     pub blob_tables: HashMap<u64, BlobTable>,
+    /// Tables that are not loaded into local disks.
+    pub unloaded_tables: HashMap<u64, TableMeta>,
 }
 
 impl Deref for ChangeSet {
@@ -49,6 +76,7 @@ impl ChangeSet {
             l0_tables: HashMap::new(),
             ln_tables: HashMap::new(),
             blob_tables: HashMap::new(),
+            unloaded_tables: HashMap::new(),
         }
     }
 
@@ -226,6 +254,7 @@ impl EngineCore {
                 new_l0_tbls,
                 Arc::new(new_blob_tbl_map),
                 old_data.cfs.clone(),
+                old_data.unloaded_tbls.clone(),
             );
             shard.set_data(new_data);
             self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
@@ -256,6 +285,7 @@ impl EngineCore {
             l0s,
             Arc::new(blob_tbl_map),
             scfs,
+            data.unloaded_tbls.clone(),
         );
         shard.set_data(new_data);
         store_bool(&shard.initial_flushed, true);
@@ -327,6 +357,7 @@ impl EngineCore {
             new_l0s,
             Arc::new(new_blob_tbl_map),
             new_cfs,
+            data.unloaded_tbls.clone(),
         );
         shard.set_data(new_data);
         self.remove_dfs_files(shard, del_files);
@@ -425,6 +456,7 @@ impl EngineCore {
             new_l0s,
             Arc::new(new_blob_tbl_map),
             new_cfs,
+            data.unloaded_tbls.clone(),
         );
         shard.set_data(new_data);
         self.remove_dfs_files(shard, del_file_is_subrange);
@@ -515,6 +547,7 @@ impl EngineCore {
             new_l0s,
             data.blob_tbl_map.clone(),
             new_cfs,
+            data.unloaded_tbls.clone(),
         );
         let new_del_prefixes = new_data.del_prefixes.marshal();
         shard.set_data(new_data);
@@ -545,6 +578,7 @@ impl EngineCore {
             new_l0s,
             data.blob_tbl_map.clone(),
             new_cfs,
+            data.unloaded_tbls.clone(),
         );
         shard.set_data(new_data);
         if new_truncate_ts.is_none() {
@@ -569,6 +603,7 @@ impl EngineCore {
             new_l0s,
             data.blob_tbl_map.clone(),
             new_cfs,
+            data.unloaded_tbls.clone(),
         );
         shard.set_data(new_data);
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
@@ -704,6 +739,7 @@ impl EngineCore {
             new_l0s,
             Arc::new(new_blob_tbl_map),
             new_cfs,
+            old_data.unloaded_tbls.clone(),
         );
         shard.set_data(new_data);
         Ok(())
@@ -742,6 +778,7 @@ impl EngineCore {
             l0_tbls,
             Arc::new(blob_tbl_map),
             cfs,
+            snap_data.unloaded_tbls.clone(),
         );
         new_shard.set_data(new_data);
         new_shard.set_active(old_shard.is_active());

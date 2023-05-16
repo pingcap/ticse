@@ -196,6 +196,7 @@ impl SnapAccessCore {
             l0s,
             Arc::new(blob_tbls),
             scfs,
+            HashMap::new(),
         );
         shard.id = cs.shard_id;
         shard.set_data(data);
@@ -643,6 +644,10 @@ impl SnapAccessCore {
             return false;
         }
         it.key().starts_with(inner_prefix)
+    }
+
+    pub fn has_unloaded_tables(&self) -> bool {
+        !self.data.unloaded_tbls.is_empty()
     }
 }
 

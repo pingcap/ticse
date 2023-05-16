@@ -485,12 +485,14 @@ impl BackupCluster {
                     .iter()
                     .copied(),
             );
-            let normal_table_filter = move |shard_id: u64, level: u32, cf: i32| -> bool {
-                shard_need_truncate.contains(&shard_id) || level == 0 || cf == LOCK_CF as i32
+            let normal_table_filter = move |shard_id: u64, tb: kvengine::TableMeta| -> bool {
+                shard_need_truncate.contains(&shard_id)
+                    || tb.level() == 0
+                    || tb.cf() == LOCK_CF as i32
             };
 
             // Only memtable is needed for parent shards.
-            let parent_table_filter = |_shard_id: u64, _level: u32, _cf: i32| -> bool { false };
+            let parent_table_filter = |_shard_id: u64, _tb: kvengine::TableMeta| -> bool { false };
 
             kv_engine.load_shards(
                 metas,

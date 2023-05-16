@@ -378,6 +378,22 @@ impl Applier {
             return item.get_value().to_vec();
         }
         // TODO: investigate why there is duplicated commit.
+        if snap.has_unloaded_tables() {
+            // Currently only WRITE_CF data would be unloaded.
+            // TODO: save which data is unloaded.
+            kv.load_unloaded_tables(snap.get_id(), snap.get_version(), false).unwrap_or_else(|err| {
+                panic!(
+                    "{} failed to load unloaded tables, snap_write_sequence: {}, snap_files: {:?}, log_index:{}, err:{:?}",
+                    snap.get_tag(),
+                    snap.get_write_sequence(),
+                    snap.get_all_files(),
+                    log_index,
+                    err,
+                );
+            });
+            snap = kv.get_snap_access(region_id).unwrap();
+            self.snap = Some(snap.clone());
+        }
         let item = snap.get(mvcc::WRITE_CF, key, u64::MAX);
         let old_commit_ts = if item.user_meta_len() == 0 {
             0

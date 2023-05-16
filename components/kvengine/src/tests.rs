@@ -564,6 +564,7 @@ fn test_lost_tombstone_issue() {
         vec![],
         Arc::new(HashMap::default()),
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
+        HashMap::new(),
     );
     shard.set_data(data);
     let pri = CompactionPriority::L1Plus {

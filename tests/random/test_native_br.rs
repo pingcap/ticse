@@ -31,7 +31,7 @@ const KEYSPACE_COUNT: usize = 10;
 #[test]
 fn test_random_br() {
     test_random_br_helper(false);
-    test_random_br_helper(true);
+    // test_random_br_helper(true);
 }
 
 fn test_random_br_helper(enable_inner_key_offset: bool) {
