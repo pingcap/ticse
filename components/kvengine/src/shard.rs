@@ -321,7 +321,6 @@ impl Shard {
             .levels
             .iter()
             .max_by_key(|level| level.tables.len())?;
-        info!("region buckets, max_level: {}", max_level.tables.len());
         if max_level.tables.len() <= 1 {
             return None;
         }
