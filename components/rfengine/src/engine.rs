@@ -136,11 +136,6 @@ impl RfEngineCore {
         init_wal_files(dir, wal_sync_dir.as_ref())?;
         let engine_id = Arc::new(AtomicU64::new(0));
         let manifest = Manifest::open(dir, engine_id.clone())?;
-        if manifest.has_wal_sync_dir && cfg.wal_sync_dir.is_none() {
-            return Err(Error::Open(
-                "wal_sync_dir is not configured but has been previously used".into(),
-            ));
-        }
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let compacted_epoch = Arc::new(AtomicU32::new(manifest.epoch_id));
         let wal_dir = wal_sync_dir.as_deref().unwrap_or(dir);
