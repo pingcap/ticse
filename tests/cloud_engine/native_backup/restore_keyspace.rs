@@ -255,6 +255,7 @@ fn test_restore_keyspace_impl(
         s3fs,
         cluster.get_pd_client(),
         runtime,
+        None,
     )
     .unwrap();
     step!("restore done");

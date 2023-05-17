@@ -58,6 +58,7 @@ pub fn restore_keyspace_with_cfg(
     s3fs: Arc<S3Fs>,
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
+    truncate_ts: Option<u64>,
 ) -> Result<()> {
     let pd_control = PdControl::new(config.pd.clone(), config.security)?;
     let keyspace_id = {
@@ -84,6 +85,7 @@ pub fn restore_keyspace_with_cfg(
         s3fs,
         pd_client,
         runtime,
+        truncate_ts,
     )
 }
 
@@ -94,6 +96,7 @@ pub fn restore_keyspace(
     s3fs: Arc<S3Fs>,
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
+    truncate_ts: Option<u64>,
 ) -> Result<()> {
     let working_dir = match working_path {
         Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
@@ -115,12 +118,16 @@ pub fn restore_keyspace(
         "Keyspace {} get cluster backup meta: {:?}",
         keyspace_id, cluster_backup
     );
+    if truncate_ts.is_some() {
+        check_backup_meta_ts(&cluster_backup, truncate_ts.unwrap())?;
+    }
     let mut cluster = BackupCluster::new(
         &cluster_backup,
         working_path,
         pd_client.clone(),
         s3fs.clone(),
         keyspace_id,
+        truncate_ts.unwrap_or(cluster_backup.backup_ts),
     )?;
     step!(
         "Keyspace {} restore {} shards from backup",
@@ -133,12 +140,12 @@ pub fn restore_keyspace(
     let flush_cnt = cluster.flush_shards()?;
     step!("Keyspace {keyspace_id} flush {flush_cnt} shards");
 
-    let truncate_ts_cnt = cluster.truncate_backup_ts()?;
+    let truncate_ts_cnt = cluster.truncate_ts()?;
     step!(
         "Keyspace {} truncate {} shards to ts {}",
         keyspace_id,
         truncate_ts_cnt,
-        cluster.backup_ts
+        cluster.trucnate_ts
     );
 
     let mut success_ranges = MergeRanges::default();
@@ -230,6 +237,17 @@ pub fn restore_keyspace(
     Ok(())
 }
 
+fn check_backup_meta_ts(meta: &ClusterBackupMeta, trucnate_ts: u64) -> Result<()> {
+    if trucnate_ts < meta.safe_ts || trucnate_ts > meta.backup_ts {
+        return Err(Error::PitrTsError(
+            trucnate_ts,
+            meta.safe_ts,
+            meta.backup_ts,
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Default, Clone)]
 pub struct BackupShard {
     pub region_id: u64,
@@ -303,7 +321,7 @@ pub struct BackupCluster {
     dfs: Arc<S3Fs>,
     keyspace_id: u32,
     keyspace_prefix: Vec<u8>,
-    backup_ts: u64,
+    trucnate_ts: u64,
 
     // store_id -> rf_engine.
     raft_engines: HashMap<u64, RfEngine>,
@@ -342,6 +360,7 @@ impl BackupCluster {
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<S3Fs>,
         keyspace_id: u32,
+        trucnate_ts: u64,
     ) -> Result<BackupCluster> {
         let (keyspace_prefix, _) = ApiV2::get_txn_keyspace_range(keyspace_id);
         let mut cluster = Self {
@@ -350,7 +369,7 @@ impl BackupCluster {
             dfs,
             keyspace_id,
             keyspace_prefix,
-            backup_ts: cluster_meta.backup_ts,
+            trucnate_ts,
             shards: Default::default(),
             raw_metas: Default::default(),
             raft_engines: Default::default(),
@@ -615,7 +634,7 @@ impl BackupCluster {
             self.shards_need_flush.insert(store_id, shards_need_flush);
             let shards_need_truncate = shards
                 .iter()
-                .filter(|&&id| self.get_shard(id).unwrap().meta.max_ts >= self.backup_ts)
+                .filter(|&&id| self.get_shard(id).unwrap().meta.max_ts >= self.trucnate_ts)
                 .copied()
                 .collect();
             self.shards_need_truncate
@@ -848,13 +867,13 @@ impl BackupCluster {
         Err(box_err!("wait_for_mem_table_flush timeout"))
     }
 
-    fn truncate_backup_ts(&mut self) -> Result<usize> {
+    fn truncate_ts(&mut self) -> Result<usize> {
         let mut truncate_cnt = 0_usize;
         let stores_id: Vec<u64> = self.get_all_stores_id().collect();
         for store_id in stores_id {
             let shards_need_truncate = self.get_shards_need_flush_and_truncate(store_id);
             for id in shards_need_truncate {
-                truncate_cnt += self.truncate_ts(id)? as usize;
+                truncate_cnt += self.truncate_shard_ts(id)? as usize;
             }
         }
         Ok(truncate_cnt)
@@ -958,7 +977,7 @@ impl BackupCluster {
         (target_shards, sstables_cnt)
     }
 
-    fn truncate_ts(&mut self, shard_id: u64) -> Result<bool /* has_truncate_ts */> {
+    fn truncate_shard_ts(&mut self, shard_id: u64) -> Result<bool /* has_truncate_ts */> {
         let shard_meta = &self.get_shard(shard_id).unwrap().meta;
         let kvengine = self.kv_engine.as_ref().unwrap();
         let shard = kvengine
@@ -966,7 +985,7 @@ impl BackupCluster {
             .expect("Could not find shard with meta");
         let keyspace_id = self.keyspace_id;
         let res_cs = kvengine
-            .truncate_with_ts(&shard, self.backup_ts.into())?
+            .truncate_with_ts(&shard, self.trucnate_ts.into())?
             .unwrap();
         if res_cs.has_truncate_ts() {
             let shard = self.get_shard_mut(shard_id).unwrap();

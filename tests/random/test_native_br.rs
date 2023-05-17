@@ -237,6 +237,7 @@ fn do_restore_keyspace(
         s3fs,
         cluster.get_pd_client(),
         runtime,
+        None,
     )
     .unwrap();
 }

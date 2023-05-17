@@ -153,6 +153,7 @@ fn execute_restore_keyspace_impl(args: &RestoreKeyspaceArgs) -> native_br::Resul
         Arc::new(s3fs),
         pd_client,
         &runtime,
+        None,
     )
 }
 

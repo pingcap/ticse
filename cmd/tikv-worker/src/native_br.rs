@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
     thread,
@@ -133,9 +134,54 @@ pub(crate) async fn handle_restore_keyspace(
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     if req.uri().path().starts_with(PITR_KEYSPACE_API_PATH) {
-        return handle_pitr_keyspace(manager, req).await;
+        handle_restore_keyspace_impl(manager, req, RestoreType::Pitr).await
+    } else {
+        handle_restore_keyspace_impl(manager, req, RestoreType::Normal).await
     }
+}
 
+async fn get_backup_from_query(
+    manager: &Arc<NativeBrManger>,
+    query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+    restore_type: RestoreType,
+) -> Result<(IncrementalBackupFile, Option<u64>)> {
+    match restore_type {
+        RestoreType::Normal => {
+            let backup_id = match get_u64_param(query_pairs, "backup_id") {
+                Some(id) => id,
+                None => {
+                    return Err(Error::CheckError("Backup ID is invalid".to_string()));
+                }
+            };
+            let backup_name = query_pairs
+                .get("backup_name")
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let backup = IncrementalBackupFile::from_id(backup_id);
+            if backup_name != backup.created_at().format(BACKUP_NAME_FORMAT).to_string() {
+                return Err(Error::CheckError("Backup ID is invalid".to_string()));
+            }
+            Ok((backup, None))
+        }
+        RestoreType::Pitr => {
+            let ts = query_pairs
+                .get("time")
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let utc_time = NaiveDateTime::parse_from_str(&ts, JSON_TIME_FORMAT)
+                .map(|t| DateTime::<Utc>::from_utc(t, Utc))?;
+            let tso = utc_time.timestamp() as u64;
+            let backup = manager.get_next_backup_after_ts(&utc_time).await?;
+            Ok((backup, Some(tso)))
+        }
+    }
+}
+
+async fn handle_restore_keyspace_impl(
+    manager: Arc<NativeBrManger>,
+    req: hyper::Request<hyper::Body>,
+    restore_type: RestoreType,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
@@ -149,13 +195,13 @@ pub(crate) async fn handle_restore_keyspace(
         }
     }
 
-    let sub_path = req
-        .uri()
-        .path()
-        .strip_prefix(RESTORE_KEYSPACE_API_PATH)
-        .unwrap();
+    let prefix = match restore_type {
+        RestoreType::Normal => RESTORE_KEYSPACE_API_PATH,
+        RestoreType::Pitr => PITR_KEYSPACE_API_PATH,
+    };
+    let sub_path = req.uri().path().strip_prefix(prefix).unwrap();
     if sub_path.is_empty() && *req.method() == Method::GET {
-        return handle_get_all_restore_task(&manager);
+        return handle_get_all_restore_task(&manager, restore_type);
     }
 
     let restore_id = match sub_path.parse::<u64>() {
@@ -189,33 +235,25 @@ pub(crate) async fn handle_restore_keyspace(
             handle_restore_status(&manager, restore_id, &keyspace)
         }
         Method::PUT => {
-            let backup_id = match get_u64_param(&query_pairs, "backup_id") {
-                Some(id) => id,
-                None => {
-                    return Ok(make_response(
-                        StatusCode::BAD_REQUEST,
-                        "Backup ID is invalid",
-                    ));
-                }
-            };
-            let backup_name = query_pairs
-                .get("backup_name")
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let backup = IncrementalBackupFile::from_id(backup_id);
-            if backup_name != backup.created_at().format(BACKUP_NAME_FORMAT).to_string() {
+            let backup = get_backup_from_query(&manager, &query_pairs, restore_type).await;
+            if backup.is_err() {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    "Backup ID & name mismatch",
+                    format!("Fail to get backup {:?}", backup.unwrap_err()),
                 ));
             }
-
+            let (backup, ts) = backup.unwrap();
             debug!(
                 "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace, restore_id, backup
             );
-            match manager.restore_keyspace(restore_id, keyspace.clone(), backup.name().to_string())
-            {
+            match manager.restore_keyspace(
+                restore_id,
+                keyspace.clone(),
+                backup.name().to_string(),
+                restore_type,
+                ts,
+            ) {
                 Ok(true) => {
                     info!(
                         "{} restore keyspace started, restore_id {}, backup {:?}",
@@ -227,6 +265,7 @@ pub(crate) async fn handle_restore_keyspace(
                         duration: 0,
                         id: restore_id,
                         keyspace,
+                        restore_type,
                     };
                     Ok(make_json_response(StatusCode::CREATED, &resp))
                 }
@@ -305,10 +344,14 @@ pub(crate) async fn handle_restore_keyspace(
     }
 }
 
-fn handle_get_all_restore_task(manager: &Arc<NativeBrManger>) -> hyper::Result<Response<Body>> {
+fn handle_get_all_restore_task(
+    manager: &Arc<NativeBrManger>,
+    restore_type: RestoreType,
+) -> hyper::Result<Response<Body>> {
     let resp_vec: Vec<RestoreProgressResponse> = manager
         .get_all_restore_task()
         .into_iter()
+        .filter(|(_, task)| task.restore_type == restore_type)
         .map(|(id, task)| RestoreProgressResponse::from_restore_status(id, task))
         .collect();
     Ok(make_json_response(StatusCode::OK, &resp_vec))
@@ -394,117 +437,6 @@ pub(crate) async fn handle_native_br_whitelist(
     }
 }
 
-async fn handle_pitr_keyspace(
-    manager: Arc<NativeBrManger>,
-    req: hyper::Request<hyper::Body>,
-) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let query = req.uri().query().unwrap_or("");
-    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-
-    match get_u64_param(&query_pairs, "cluster_id") {
-        Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
-        _ => {
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "Cluster ID mismatch",
-            ));
-        }
-    }
-
-    let sub_path = req
-        .uri()
-        .path()
-        .strip_prefix(RESTORE_KEYSPACE_API_PATH)
-        .unwrap();
-    let restore_id = match sub_path.parse::<u64>() {
-        Ok(id) => id,
-        Err(_) => {
-            return Ok(make_response(StatusCode::BAD_REQUEST, "Invalid restore id"));
-        }
-    };
-
-    let keyspace = query_pairs.get("keyspace");
-    if keyspace.is_none() {
-        return Ok(make_response(
-            StatusCode::BAD_REQUEST,
-            "Keyspace name is none",
-        ));
-    }
-    let keyspace = keyspace.unwrap().to_string();
-    if !manager.is_keyspace_allowed(&keyspace) {
-        return Ok(make_response(
-            StatusCode::FORBIDDEN,
-            format!("Keyspace {} is not in whitelist", keyspace),
-        ));
-    }
-
-    match *req.method() {
-        Method::PUT => {
-            let ts = query_pairs
-                .get("time")
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let backup = manager.get_next_backup_after_ts(&ts).await;
-            if backup.is_err() {
-                return Ok(make_json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("Get backup file err {:?}", backup.unwrap_err()),
-                ));
-            }
-            let backup = backup.unwrap();
-            debug!(
-                "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
-                keyspace, restore_id, backup
-            );
-            match manager.restore_keyspace(restore_id, keyspace.clone(), backup.name().to_string())
-            {
-                Ok(true) => {
-                    info!(
-                        "{} restore keyspace started, restore_id {}, backup {:?}",
-                        keyspace, restore_id, backup
-                    );
-                    let resp = RestoreProgressResponse {
-                        status: RestoreState::Pending,
-                        error: String::new(),
-                        duration: 0,
-                        id: restore_id,
-                        keyspace,
-                    };
-                    Ok(make_json_response(StatusCode::CREATED, &resp))
-                }
-                Ok(false) => {
-                    info!(
-                        "{} restore keyspace ignored, restore_id {}, backup {:?}",
-                        keyspace, restore_id, backup
-                    );
-                    // Return current status when `restore_keyspace` request is ignored.
-                    handle_restore_status(&manager, restore_id, &keyspace)
-                }
-                Err(Error::RestoreKeyspaceTaskConflict(conflict_restore_id)) => {
-                    info!(
-                        "{} restore keyspace conflict, restore_id {}, backup {:?}, conflict restore_id {}",
-                        keyspace, restore_id, backup, conflict_restore_id,
-                    );
-                    let resp = RestoreConflictResponse {
-                        keyspace,
-                        id: restore_id,
-                        conflict_restore_id,
-                    };
-                    Ok(make_json_response(StatusCode::CONFLICT, &resp))
-                }
-                Err(e) => {
-                    error!(
-                        "{} restore keyspace error, restore_id {}, backup {:?}, error {:?}",
-                        keyspace, restore_id, backup, e
-                    );
-                    handle_error(e)
-                }
-            }
-        }
-        _ => Ok(make_response(StatusCode::BAD_REQUEST, "Invalid method")),
-    }
-}
-
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 struct BackupItem {
@@ -538,6 +470,7 @@ struct RestoreProgressResponse {
     duration: i64, // in seconds
     id: u64,
     keyspace: String,
+    restore_type: RestoreType,
 }
 
 impl RestoreProgressResponse {
@@ -552,6 +485,7 @@ impl RestoreProgressResponse {
             duration: duration.num_seconds().clamp(0, i64::MAX),
             id: restore_id,
             keyspace: status.keyspace_name,
+            restore_type: status.restore_type,
         }
     }
 }
@@ -592,6 +526,13 @@ struct WhitelistResponse {
     is_allowed: bool,
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
+enum RestoreType {
+    #[default]
+    Normal,
+    Pitr,
+}
+
 #[derive(Clone)]
 pub(crate) struct RestoreTask {
     state: RestoreState,
@@ -599,6 +540,7 @@ pub(crate) struct RestoreTask {
     error: String,
     start: DateTime<Utc>,
     end: Option<DateTime<Utc>>,
+    restore_type: RestoreType,
 }
 
 type TasksMap = HashMap<u64 /* restore_id */, RestoreTask>;
@@ -620,6 +562,7 @@ impl BrContext {
         &self,
         restore_id: u64,
         keyspace_name: &str,
+        restore_type: RestoreType,
         new_state: RestoreState,
         err: Option<Error>,
     ) -> Result<bool> {
@@ -637,6 +580,7 @@ impl BrContext {
                     error: String::new(),
                     start: Utc::now(),
                     end: None,
+                    restore_type,
                 },
             );
             Ok(())
@@ -675,9 +619,17 @@ impl BrContext {
         restore_id: u64,
         keyspace_name: String,
         backup_name: String,
+        restore_type: RestoreType,
+        truncate_ts: Option<u64>,
     ) -> Result<()> {
         let ob_start_time = Instant::now();
-        self.change_restore_state(restore_id, &keyspace_name, RestoreState::Running, None)?;
+        self.change_restore_state(
+            restore_id,
+            &keyspace_name,
+            restore_type,
+            RestoreState::Running,
+            None,
+        )?;
         let _ = match restore_keyspace_with_cfg(
             config,
             &keyspace_name,
@@ -686,6 +638,7 @@ impl BrContext {
             self.s3fs.clone(),
             self.pd_client.clone(),
             &self.runtime,
+            truncate_ts,
         ) {
             Ok(()) => {
                 NATIVE_BR_COUNTER_VEC
@@ -694,7 +647,13 @@ impl BrContext {
                 NATIVE_BR_HISTOGRAM_VEC
                     .with_label_values(&["restore_keyspace"])
                     .observe(ob_start_time.saturating_elapsed_secs());
-                self.change_restore_state(restore_id, &keyspace_name, RestoreState::Succeed, None)
+                self.change_restore_state(
+                    restore_id,
+                    &keyspace_name,
+                    restore_type,
+                    RestoreState::Succeed,
+                    None,
+                )
             }
             Err(err) => {
                 error!(
@@ -707,6 +666,7 @@ impl BrContext {
                 self.change_restore_state(
                     restore_id,
                     &keyspace_name,
+                    restore_type,
                     RestoreState::Error,
                     Some(err.into()),
                 )
@@ -806,6 +766,8 @@ impl NativeBrManger {
         restore_id: u64,
         keyspace_name: String,
         backup_name: String,
+        restore_type: RestoreType,
+        truncate_ts: Option<u64>,
     ) -> Result<bool> {
         if self.get_all_restore_task().len() >= MAX_RESTORE_CONCURRENCY {
             return Err(Error::ReachConcurrencyLimit(MAX_RESTORE_CONCURRENCY));
@@ -814,13 +776,21 @@ impl NativeBrManger {
         if self.context.change_restore_state(
             restore_id,
             &keyspace_name,
+            restore_type,
             RestoreState::Init,
             None,
         )? {
             let context = self.context.clone();
             let restore_config = self.config.read().unwrap().to_restore_config();
             thread::spawn(move || {
-                context.restore_keyspace(restore_config, restore_id, keyspace_name, backup_name)
+                context.restore_keyspace(
+                    restore_config,
+                    restore_id,
+                    keyspace_name,
+                    backup_name,
+                    restore_type,
+                    truncate_ts,
+                )
             });
             Ok(true)
         } else {
@@ -876,10 +846,8 @@ impl NativeBrManger {
             .is_allowed(keyspace)
     }
 
-    async fn get_next_backup_after_ts(&self, ts: &str) -> Result<IncrementalBackupFile> {
-        let start_backup_ts = NaiveDateTime::parse_from_str(ts, JSON_TIME_FORMAT)
-            .map(|t| DateTime::<Utc>::from_utc(t, Utc))?;
-        let (backup_files, _) = self.list_backups(&start_backup_ts, 1).await?;
+    async fn get_next_backup_after_ts(&self, ts: &DateTime<Utc>) -> Result<IncrementalBackupFile> {
+        let (backup_files, _) = self.list_backups(ts, 1).await?;
         if backup_files.is_empty() {
             // trigger a new backup
             let backup_config = self.config.read().unwrap().to_backup_config();
