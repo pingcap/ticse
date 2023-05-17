@@ -1379,13 +1379,6 @@ impl Peer {
                     return;
                 }
             }
-            info!(
-                "region split into buckets";
-                "estimated_size" => estimated_size,
-                "bucket_size" => bucket_size,
-                "expected_bucket_count" => expected_bucket_count,
-                "region_id" => self.region_id,
-            );
             let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
             if let Some(keys) = shard.get_evenly_split_keys(expected_bucket_count as usize) {
                 bucket_keys.extend(
