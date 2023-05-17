@@ -69,7 +69,24 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
     for keyspace_id in 0..=KEYSPACE_COUNT {
         client.split(&get_keyspace_prefix(keyspace_id as u32));
     }
+
     cluster.wait_pd_region_min_count(KEYSPACE_COUNT + 2);
+
+    let mut rng = rand::thread_rng();
+    let keyspace = rng.gen_range(0..KEYSPACE_COUNT) as u32;
+    let target_keyspace = if restore_to_new {
+        let delta = rng.gen_range(5000..100000);
+        Some(keyspace + delta)
+    } else {
+        None
+    };
+    // Split target keyspace region.
+    if restore_to_new {
+        let id = target_keyspace.unwrap();
+        client.split(&get_keyspace_prefix(id));
+        client.split(&get_keyspace_prefix(id + 1));
+        cluster.wait_pd_region_min_count(KEYSPACE_COUNT + 4);
+    }
 
     let move_scheduler = cluster.new_scheduler();
     for _ in 0..20 {
@@ -107,7 +124,6 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
         .thread_name("restore-keyspace")
         .build()
         .unwrap();
-    let mut rng = rand::thread_rng();
 
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TIMEOUT {
@@ -154,14 +170,6 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
                 sleep(Duration::from_millis(100));
                 continue;
             }
-        };
-
-        let keyspace = rng.gen_range(0..KEYSPACE_COUNT) as u32;
-        let target_keyspace = if restore_to_new {
-            let delta = rng.gen_range(5000..100000);
-            Some(keyspace + delta)
-        } else {
-            None
         };
 
         do_restore_keyspace(

@@ -43,7 +43,7 @@ pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
 ///
 /// 2. restore keyspace:
 ///   * PUT    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s&
-///     backup_id=%d&backup_name=%s&[&target_keyspace=%s]
+///     backup_id=%d&backup_name=%s[&source_keyspace=%s]
 ///   * GET    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * DELETE /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * GET    /api/v1/restore_keyspace/?cluster_id=%d
@@ -157,37 +157,41 @@ pub(crate) async fn handle_restore_keyspace(
         }
     };
 
-    let keyspace = query_pairs.get("keyspace");
-    if keyspace.is_none() {
+    let target_keyspace = query_pairs.get("keyspace");
+    let mut source_keyspace = query_pairs.get("source_keyspace");
+    let inplace_restore = source_keyspace.is_none();
+    if inplace_restore {
+        // treat source as target
+        source_keyspace = target_keyspace;
+    }
+
+    if source_keyspace.is_none() {
         return Ok(make_response(
             StatusCode::BAD_REQUEST,
             "Keyspace name is none",
         ));
     }
-    let keyspace = keyspace.unwrap().to_string();
-    if !manager.is_keyspace_allowed(&keyspace) {
+    let source_keyspace = source_keyspace.unwrap().to_string();
+    let target_keyspace = target_keyspace.unwrap().to_string();
+    if !manager.is_keyspace_allowed(&source_keyspace)
+        || !manager.is_keyspace_allowed(&source_keyspace)
+    {
         return Ok(make_response(
             StatusCode::FORBIDDEN,
-            format!("Keyspace {} is not in whitelist", keyspace),
+            format!(
+                "Keyspace source {} or target {} is not in whitelist",
+                source_keyspace, target_keyspace
+            ),
         ));
     }
 
-    let target_keyspace = query_pairs.get("target_keyspace");
-    let inplace_restore = target_keyspace.is_none();
-
-    let target_keyspace = if inplace_restore {
-        keyspace.clone()
-    } else {
-        target_keyspace.unwrap().to_string()
-    };
-
-    let keyspace_tag = format!("{}->{}", keyspace, target_keyspace);
+    let keyspace_tag = format!("{}->{}", source_keyspace, target_keyspace);
 
     match *req.method() {
         Method::GET => {
             debug!(
                 "{} request to GET restore_keyspace, restore_id {}",
-                keyspace, restore_id
+                keyspace_tag, restore_id
             );
             handle_restore_status(&manager, restore_id, &target_keyspace)
         }
@@ -224,7 +228,7 @@ pub(crate) async fn handle_restore_keyspace(
             };
             match manager.restore_keyspace(
                 restore_id,
-                keyspace,
+                source_keyspace,
                 target_keyspace_name,
                 backup.name().to_string(),
             ) {
@@ -307,7 +311,7 @@ pub(crate) async fn handle_restore_keyspace(
                 Err(err) => {
                     error!(
                         "{} delete restore keyspace task error, restore_id {}, error {:?}",
-                        keyspace, restore_id, err
+                        keyspace_tag, restore_id, err
                     );
                     handle_error(err)
                 }
