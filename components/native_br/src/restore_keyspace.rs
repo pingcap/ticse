@@ -441,6 +441,7 @@ impl BackupCluster {
                 io_rate_limiter,
                 &mut meta_iter,
                 recoverer.clone(),
+                true,
             )?;
 
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
@@ -477,7 +478,6 @@ impl BackupCluster {
             // Load the following tables from DFS:
             // 1. Tables of shards need truncate, to get the `max_ts`.
             // 2. Tables has locks (L0 & LOCK_CF) to replay commit requests.
-            // requests.
             let shard_need_truncate: HashSet<u64> = HashSet::from_iter(
                 self.shards_need_truncate
                     .get(&store_id)
@@ -485,13 +485,13 @@ impl BackupCluster {
                     .iter()
                     .copied(),
             );
-            let normal_table_filter = move |shard_id: u64, tb: kvengine::TableMeta| -> bool {
+            let normal_table_filter = move |shard_id: u64, tb: &kvengine::FileMeta| -> bool {
                 shard_need_truncate.contains(&shard_id) || tb.has_locks()
             };
 
             // Recovery of parent shards needs locks to replay commit requests.
             let parent_table_filter =
-                |_shard_id: u64, tb: kvengine::TableMeta| -> bool { tb.has_locks() };
+                |_shard_id: u64, tb: &kvengine::FileMeta| -> bool { tb.has_locks() };
 
             kv_engine.load_shards(
                 metas,
@@ -527,8 +527,8 @@ impl BackupCluster {
         config.storage.data_dir = store_path.to_str().unwrap().to_string();
         config.raft_store.raftdb_path = rf_engine_path.to_str().unwrap().to_string();
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
-        config.rocksdb.max_background_jobs = 0; // disable compaction as not all SST tables are loaded
-        config.rocksdb.max_sub_compactions = 0;
+        config.rocksdb.max_background_jobs = 2;
+        config.rocksdb.max_sub_compactions = 1;
 
         TikvServer::init_config(config).get_current()
     }

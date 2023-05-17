@@ -62,7 +62,7 @@ const FILE_LOCK_SLOTS: usize = 1024;
 /// LoadTableFilterFn is used to filter tables which are not necessary to load
 /// from DFS to local disks during restoration.
 pub type LoadTableFilterFn =
-    Arc<dyn Fn(u64 /* shard_id */, TableMeta) -> bool + Send + Sync + 'static>;
+    Arc<dyn Fn(u64 /* shard_id */, &FileMeta) -> bool + Send + Sync + 'static>;
 
 impl Engine {
     pub fn open(
@@ -136,7 +136,8 @@ impl Engine {
                 flush_en.run_flush_worker(flush_rx);
             })
             .unwrap();
-        if opts.num_compactors > 0 {
+        if !opts.for_restore {
+            // Disable compaction for restore, as some tables are not loaded from DFS.
             let compact_en = en.clone();
             thread::Builder::new()
                 .name("compaction".to_string())
@@ -244,7 +245,7 @@ impl Engine {
             Arc::strong_count(&self.core)
         );
         self.shutting_down.store(true, Ordering::Release);
-        if self.opts.num_compactors > 0 {
+        if !self.opts.for_restore {
             self.compact_tx.send(CompactMsg::Stop).unwrap();
         }
         self.flush_tx.send(FlushMsg::Stop).unwrap();
@@ -332,7 +333,8 @@ impl EngineCore {
     fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {
         let engine_id = self.engine_id.load(Ordering::Acquire);
         let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone());
-        let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs);
+        let (l0s, blob_tbls, scfs) =
+            create_snapshot_tables(cs.get_snapshot(), &cs, self.opts.for_restore);
         let old_data = shard.get_data();
         let data = ShardData::new(
             shard.range.clone(),
@@ -671,7 +673,7 @@ impl EngineCore {
     }
 
     pub(crate) fn send_compact_msg(&self, msg: CompactMsg) {
-        if self.opts.num_compactors == 0 {
+        if self.opts.for_restore {
             return;
         }
         if let Err(e) = self.compact_tx.send(msg) {

@@ -21,43 +21,13 @@ use crate::{
     *,
 };
 
-#[derive(Clone, Copy, Debug)]
-pub struct TableMeta {
-    pub cf: i8,
-    pub level: u8,
-}
-
-impl TableMeta {
-    pub fn new(cf: i32, level: u32) -> Self {
-        Self {
-            cf: cf as i8,
-            level: level as u8,
-        }
-    }
-
-    #[inline]
-    pub fn cf(&self) -> i32 {
-        self.cf as i32
-    }
-
-    #[inline]
-    pub fn level(&self) -> u32 {
-        self.level as u32
-    }
-
-    #[inline]
-    pub fn has_locks(&self) -> bool {
-        self.level == 0 || self.cf == LOCK_CF as i8
-    }
-}
-
 pub struct ChangeSet {
     pub change_set: kvenginepb::ChangeSet,
     pub l0_tables: HashMap<u64, L0Table>,
     pub ln_tables: HashMap<u64, SsTable>,
     pub blob_tables: HashMap<u64, BlobTable>,
-    /// Tables that are not loaded into local disks.
-    pub unloaded_tables: HashMap<u64, TableMeta>,
+    /// Tables that are not loaded from DFS.
+    pub unloaded_tables: HashMap<u64, FileMeta>,
 }
 
 impl Deref for ChangeSet {
@@ -109,25 +79,29 @@ impl ChangeSet {
 pub(crate) fn create_snapshot_tables(
     snap: &kvenginepb::Snapshot,
     tables: &ChangeSet,
+    for_restore: bool,
 ) -> (Vec<L0Table>, HashMap<u64, BlobTable>, [ShardCf; 3]) {
+    // Note: Some tables in `snap` will not exist in `tables` if it's not necessary
+    // to load from DFS.
+    // Should only happen in restoration.
     let blob_creates = snap.get_blob_creates();
     let mut blob_tbl_map = HashMap::new();
 
     if !blob_creates.is_empty() {
         for blob_create in blob_creates {
             if let Some(blob_tbl) = tables.blob_tables.get(&blob_create.id) {
-                // Table will not exist if it's not necessary to load it from DFS. Should only
-                // happen in restoration.
                 blob_tbl_map.insert(blob_create.id, blob_tbl.clone());
+            } else {
+                assert!(for_restore, "{:?}", blob_create);
             }
         }
     };
     let mut l0_tbls = vec![];
     for l0_create in snap.get_l0_creates() {
         if let Some(l0_tbl) = tables.l0_tables.get(&l0_create.id) {
-            // Table will not exist if it's not necessary to load it from DFS. Should only
-            // happen in restoration.
             l0_tbls.push(l0_tbl.clone());
+        } else {
+            assert!(for_restore, "{:?}", l0_create);
         }
     }
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
@@ -139,10 +113,10 @@ pub(crate) fn create_snapshot_tables(
     }
     for table_create in snap.get_table_creates() {
         if let Some(tbl) = tables.ln_tables.get(&table_create.id) {
-            // Table will not exist if it's not necessary to load it from DFS. Should only
-            // happen in restoration.
             let scf = &mut scf_builders.as_mut_slice()[table_create.cf as usize];
             scf.add_table(tbl.clone(), table_create.level as usize);
+        } else {
+            assert!(for_restore, "{:?}", table_create);
         }
     }
     let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
@@ -271,7 +245,8 @@ impl EngineCore {
         let data = shard.get_data();
         let mut mem_tbls = data.mem_tbls.clone();
 
-        let (l0s, blob_tbl_map, scfs) = create_snapshot_tables(initial_flush, cs);
+        let (l0s, blob_tbl_map, scfs) =
+            create_snapshot_tables(initial_flush, cs, self.opts.for_restore);
         mem_tbls.retain(|x| {
             let version = x.get_version();
             let flushed =
@@ -773,7 +748,8 @@ impl EngineCore {
         );
         let snap_data = new_shard.get_data();
         let old_data = old_shard.get_data();
-        let (l0_tbls, blob_tbl_map, cfs) = create_snapshot_tables(cs.get_restore_shard(), cs);
+        let (l0_tbls, blob_tbl_map, cfs) =
+            create_snapshot_tables(cs.get_restore_shard(), cs, self.opts.for_restore);
         let new_data = ShardData::new(
             snap_data.range.clone(),
             snap_data.del_prefixes.clone(),

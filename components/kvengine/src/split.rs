@@ -281,8 +281,8 @@ impl Engine {
             new_cf_builders[2].build(),
         ];
         let mut unloaded_tbls = source.unloaded_tables.clone();
-        for (&id, &tbl) in old_data.unloaded_tbls.iter() {
-            unloaded_tbls.insert(id, tbl);
+        for (&id, tbl) in old_data.unloaded_tbls.iter() {
+            unloaded_tbls.insert(id, tbl.clone());
         }
         let data = ShardData::new(
             new_shard.range.clone(),

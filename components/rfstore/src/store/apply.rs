@@ -380,7 +380,7 @@ impl Applier {
         // TODO: investigate why there is duplicated commit.
         if snap.has_unloaded_tables() {
             // Currently only WRITE_CF data would be unloaded.
-            // TODO: save which data is unloaded.
+            // TODO: save which data is unloaded for more general.
             kv.load_unloaded_tables(snap.get_id(), snap.get_version(), false).unwrap_or_else(|err| {
                 panic!(
                     "{} failed to load unloaded tables, snap_write_sequence: {}, snap_files: {:?}, log_index:{}, err:{:?}",

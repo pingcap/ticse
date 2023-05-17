@@ -621,7 +621,7 @@ impl ShardData {
         l0_tbls: Vec<L0Table>,
         blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
         cfs: [ShardCf; 3],
-        unloaded_tbls: HashMap<u64, TableMeta>,
+        unloaded_tbls: HashMap<u64, FileMeta>,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -651,7 +651,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
     pub(crate) cfs: [ShardCf; 3],
     /// Tables that are not loaded from DFS yet.
-    pub(crate) unloaded_tbls: HashMap<u64, TableMeta>,
+    pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
 }
 
 impl Deref for ShardDataCore {

@@ -30,39 +30,44 @@ impl EngineCore {
         use_direct_io: bool,
         table_filter: Option<LoadTableFilterFn>,
     ) -> Result<ChangeSet> {
-        let mut ids: HashMap<u64, TableMeta> = HashMap::new();
+        let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut cs = ChangeSet::new(cs);
-        let shard_id = cs.shard_id;
         if cs.has_flush() {
             let flush = cs.get_flush();
             if flush.has_l0_create() {
-                ids.insert(flush.get_l0_create().id, TableMeta::new(-1, 0));
+                ids.insert(
+                    flush.get_l0_create().id,
+                    FileMeta::from_l0_table(flush.get_l0_create()),
+                );
             }
             if flush.has_blob_create() {
-                ids.insert(flush.get_blob_create().id, TableMeta::new(-1, BLOB_LEVEL));
+                ids.insert(
+                    flush.get_blob_create().id,
+                    FileMeta::from_blob_table(flush.get_blob_create()),
+                );
             }
         }
         if cs.has_compaction() {
             let comp = cs.get_compaction();
             if !is_move_down(comp) {
                 for tbl in &comp.table_creates {
-                    ids.insert(tbl.id, TableMeta::new(tbl.cf, tbl.level));
+                    ids.insert(tbl.id, FileMeta::from_table(tbl));
                 }
             }
         }
         if cs.has_destroy_range() {
             for t in cs.get_destroy_range().get_table_creates() {
-                ids.insert(t.id, TableMeta::new(t.cf, t.level));
+                ids.insert(t.id, FileMeta::from_table(t));
             }
         }
         if cs.has_truncate_ts() {
             for t in cs.get_truncate_ts().get_table_creates() {
-                ids.insert(t.id, TableMeta::new(t.cf, t.level));
+                ids.insert(t.id, FileMeta::from_table(t));
             }
         }
         if cs.has_trim_over_bound() {
             for t in cs.get_trim_over_bound().get_table_creates() {
-                ids.insert(t.id, TableMeta::new(t.cf, t.level));
+                ids.insert(t.id, FileMeta::from_table(t));
             }
         }
         if cs.has_snapshot() {
@@ -77,22 +82,22 @@ impl EngineCore {
         if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
             for l0 in ingest_files.get_l0_creates() {
-                ids.insert(l0.id, TableMeta::new(-1, 0));
+                ids.insert(l0.id, FileMeta::from_l0_table(l0));
             }
             for tbl in ingest_files.get_table_creates() {
-                ids.insert(tbl.id, TableMeta::new(tbl.cf, tbl.level));
+                ids.insert(tbl.id, FileMeta::from_table(tbl));
             }
             for blob in ingest_files.get_blob_creates() {
-                ids.insert(blob.id, TableMeta::new(-1, BLOB_LEVEL));
+                ids.insert(blob.id, FileMeta::from_blob_table(blob));
             }
         }
         if cs.has_major_compaction() {
             let major_comp = cs.get_major_compaction();
             for tbl in major_comp.get_sstable_change().get_table_creates() {
-                ids.insert(tbl.get_id(), TableMeta::new(tbl.get_cf(), tbl.get_level()));
+                ids.insert(tbl.get_id(), FileMeta::from_table(tbl));
             }
             for blob in major_comp.get_new_blob_tables() {
-                ids.insert(blob.get_id(), TableMeta::new(-1, BLOB_LEVEL));
+                ids.insert(blob.get_id(), FileMeta::from_blob_table(blob));
             }
         }
 
@@ -102,7 +107,7 @@ impl EngineCore {
                 "ids" => ?ids,
             );
             cs.unloaded_tables = ids
-                .drain_filter(|&_id, &mut tb| !table_filter(shard_id, tb))
+                .drain_filter(|_, tb| !table_filter(cs.shard_id, tb)) // !table_filter: table will not load
                 .collect();
         }
 
@@ -114,15 +119,15 @@ impl EngineCore {
         Ok(cs)
     }
 
-    fn collect_snap_ids(&self, snap: &kvenginepb::Snapshot, ids: &mut HashMap<u64, TableMeta>) {
+    fn collect_snap_ids(&self, snap: &kvenginepb::Snapshot, ids: &mut HashMap<u64, FileMeta>) {
         for blob in snap.get_blob_creates() {
-            ids.insert(blob.id, TableMeta::new(-1, BLOB_LEVEL));
+            ids.insert(blob.id, FileMeta::from_blob_table(blob));
         }
         for l0 in snap.get_l0_creates() {
-            ids.insert(l0.id, TableMeta::new(-1, 0));
+            ids.insert(l0.id, FileMeta::from_l0_table(l0));
         }
         for ln in snap.get_table_creates() {
-            ids.insert(ln.id, TableMeta::new(ln.cf, ln.level));
+            ids.insert(ln.id, FileMeta::from_table(ln));
         }
     }
 
@@ -130,7 +135,7 @@ impl EngineCore {
         &self,
         shard_id: u64,
         shard_ver: u64,
-        ids: &HashMap<u64, TableMeta>,
+        ids: &HashMap<u64, FileMeta>,
         cs: &mut ChangeSet,
         use_direct_io: bool,
     ) -> Result<()> {
@@ -138,21 +143,22 @@ impl EngineCore {
         let runtime = self.fs.get_runtime();
         let opts = dfs::Options::new(shard_id, shard_ver);
         let mut msg_count = 0;
-        for (&id, &tb) in ids {
-            if is_blob_file(tb.level()) {
+        for (&id, tb) in ids {
+            if tb.is_blob_file() {
                 if let Ok(file) = self.open_blob_table_file(id) {
-                    cs.add_file(id, file, tb.level(), self.cache.clone())?;
+                    cs.add_file(id, file, tb.get_level(), self.cache.clone())?;
                     continue;
                 }
             } else if let Ok(file) = self.open_sstable_file(id) {
-                cs.add_file(id, file, tb.level(), self.cache.clone())?;
+                cs.add_file(id, file, tb.get_level(), self.cache.clone())?;
                 continue;
             }
+            let level = tb.get_level();
             let fs = self.fs.clone();
             let tx = result_tx.clone();
             runtime.spawn(async move {
                 let res = fs.read_file(id, opts).await;
-                let _ = tx.send(res.map(|data| (id, tb.level(), data)));
+                let _ = tx.send(res.map(|data| (id, level, data)));
             });
             if msg_count < LOAD_FILE_CONCURRENCY {
                 msg_count += 1;
@@ -203,17 +209,19 @@ impl EngineCore {
         let mut cs = ChangeSet::new(kvenginepb::ChangeSet::default());
         let data = shard.get_data();
 
-        self.load_tables_by_ids(
-            shard_id,
-            shard_ver,
-            &data.unloaded_tbls,
-            &mut cs,
-            use_direct_io,
-        )?;
+        let load_tables = data
+            .unloaded_tbls
+            .iter()
+            .filter(|&(_, tbl)| shard.overlap_table(tbl.smallest.chunk(), tbl.biggest.chunk()))
+            .map(|(id, tbl)| (*id, tbl.clone()))
+            .collect();
+        info!("{} load_unloaded_tables: {:?}", shard.tag(), load_tables);
+
+        self.load_tables_by_ids(shard_id, shard_ver, &load_tables, &mut cs, use_direct_io)?;
 
         // level 0
         let mut new_l0s = data.l0_tbls.clone();
-        for (_id, tbl) in cs.l0_tables.drain() {
+        for (_, tbl) in cs.l0_tables.drain() {
             new_l0s.push(tbl);
         }
         new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
@@ -238,14 +246,13 @@ impl EngineCore {
                 }
             }
         }
-        for (&id, &tbl) in data
-            .unloaded_tbls
-            .iter()
-            .filter(|(_, tbl)| tbl.level() > 0 && !is_blob_file(tbl.level()))
+        for (id, tbl) in load_tables
+            .into_iter()
+            .filter(|(_, tbl)| tbl.get_level() > 0 && !tbl.is_blob_file())
         {
             let sst = cs.ln_tables.get(&id).unwrap();
-            let scf = &mut scf_builders.as_mut_slice()[tbl.cf() as usize];
-            scf.add_table(sst.clone(), tbl.level() as usize);
+            let scf = &mut scf_builders.as_mut_slice()[tbl.get_cf() as usize];
+            scf.add_table(sst.clone(), tbl.get_level() as usize);
         }
         let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
         for cf in 0..NUM_CFS {
