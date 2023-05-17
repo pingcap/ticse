@@ -3151,7 +3151,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=rleungx/tso#1b312f4d968edb4ae0a726d1061ec4c4e36a97fd"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-6.6-keyspace#3965d68ea0bc2c9188d0aa660b91be23d72a0f99"
 dependencies = [
  "futures 0.3.15",
  "grpcio",

@@ -128,6 +128,7 @@ fn backup_cluster(
         Ok(ts) => Ok(ts.into_inner()),
         Err(e) => {
             if grpc_error_is_unimplemented(&e) {
+                info!("get_min_tso is unimplemented, fall back to get_tso");
                 Ok(block_on(pd_client.get_tso())?.into_inner())
             } else {
                 Err(e)
