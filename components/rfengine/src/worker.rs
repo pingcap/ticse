@@ -27,7 +27,13 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{mpsc::Receiver, time::Instant};
 
-use crate::{log_batch::RaftLogBlock, manifest::Manifest, write_batch::PeerBatch, *};
+use crate::{
+    log_batch::RaftLogBlock,
+    manifest::Manifest,
+    metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
+    write_batch::PeerBatch,
+    *,
+};
 
 const MAX_WAL_CHUNK_SIZE: u64 = 128 * 1024 * 1024;
 pub(crate) struct Worker {
@@ -38,6 +44,7 @@ pub(crate) struct Worker {
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     rate_limiter: Arc<IoRateLimiter>,
+    async_wal_writer: Option<WalWriter>,
 }
 
 impl Worker {
@@ -47,6 +54,7 @@ impl Worker {
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         rate_limit: usize,
+        async_wal_writer: Option<WalWriter>,
     ) -> Self {
         let rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, false));
         rate_limiter.set_io_rate_limit(rate_limit);
@@ -59,6 +67,7 @@ impl Worker {
             buf: vec![],
             compacted_epoch,
             rate_limiter,
+            async_wal_writer,
         }
     }
 
@@ -66,6 +75,10 @@ impl Worker {
         while let Ok(task) = self.task_rx.recv() {
             match task {
                 Task::Rotate { epoch_id } => {
+                    if let Some(async_writer) = self.async_wal_writer.as_mut() {
+                        assert_eq!(async_writer.epoch_id, epoch_id);
+                        async_writer.rotate().unwrap();
+                    }
                     if let Err(err) = self.compact(epoch_id) {
                         let engine_id = self.manifest.get_engine_id();
                         error!(
@@ -83,6 +96,11 @@ impl Worker {
                         self.full_backup(backup_task);
                     }
                 }
+                Task::Write(wb) => {
+                    if let Some(wal_writer) = &mut self.async_wal_writer {
+                        wal_writer.write_batch(&wb).unwrap();
+                    }
+                }
             }
         }
     }
@@ -91,8 +109,10 @@ impl Worker {
         let timer = Instant::now_coarse();
         let mut batch = WriteBatch::default();
         let mut it = WalIterator::new(self.dir.clone(), epoch_id, Some(self.rate_limiter.clone()));
-        it.iterate(|region_batch| {
-            batch.merge_peer(region_batch);
+        it.iterate_batch(|data| {
+            WalIterator::iterate_peer_batch(data, |region_batch| {
+                batch.merge_peer(region_batch);
+            });
         })?;
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);
@@ -157,9 +177,25 @@ impl Worker {
         Ok(file)
     }
 
+    fn backup_callback(
+        task: BackupTask,
+        ret: std::result::Result<StoreBackupMeta, String>,
+        label: &str,
+        ob_start_time: Instant,
+    ) {
+        RFENGINE_BACKUP_COUNTER.with_label_values(&[label]).inc();
+        if ret.is_ok() {
+            RFENGINE_BACKUP_DURATION_HISTOGRAM
+                .with_label_values(&[label])
+                .observe(ob_start_time.saturating_elapsed_secs());
+        }
+        (task.callback)(ret);
+    }
+
     fn full_backup(&mut self, task: BackupTask) {
         let engine_id = self.manifest.get_engine_id();
         info!("{}: start backup task", engine_id);
+        let ob_start_time = Instant::now();
         let wal_epoch = self.manifest.epoch_id + 1;
         let mut objects = vec![];
         let mut backup_meta = StoreBackupMeta::default();
@@ -167,16 +203,24 @@ impl Worker {
         match self.backup_wal(&mut backup_meta, wal_epoch, 0, task.file_off) {
             Ok(mut objs) => objects.append(&mut objs),
             Err(e) => {
-                (task.callback)(Err(format!("backup wal failed {:?}", e)));
-                return;
+                return Self::backup_callback(
+                    task,
+                    Err(format!("backup wal failed {:?}", e)),
+                    "full_fail",
+                    ob_start_time,
+                );
             }
         }
         let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
         match self.backup_raft_log_files(&manifest, &mut backup_meta) {
             Ok(obj) => objects.push(obj),
             Err(e) => {
-                (task.callback)(Err(format!("backup raft log failed {:?}", e)));
-                return;
+                return Self::backup_callback(
+                    task,
+                    Err(format!("backup raft log failed {:?}", e)),
+                    "full_fail",
+                    ob_start_time,
+                );
             }
         }
         backup_meta.set_manifest(manifest);
@@ -191,10 +235,9 @@ impl Worker {
         // compaction.
         thread::spawn(move || {
             if let Err(err) = task.object_storage.put_objects(objects) {
-                (task.callback)(Err(err));
-                return;
+                return Self::backup_callback(task, Err(err), "full_fail", ob_start_time);
             }
-            (task.callback)(Ok(backup_meta));
+            Self::backup_callback(task, Ok(backup_meta), "full_success", ob_start_time);
         });
     }
 
@@ -335,11 +378,13 @@ impl Worker {
             task.config.start_offset = 0;
             return self.full_backup(task);
         }
+        let ob_start_time = Instant::now();
         if task.file_off < task.config.start_offset {
-            return (task.callback)(Err(format!(
+            let msg = format!(
                 "WAL offset invalid, current {}, given start {}",
                 task.file_off, task.config.start_offset
-            )));
+            );
+            return Self::backup_callback(task, Err(msg), "incr_fail", ob_start_time);
         }
         info!(
             "Engine {} start incremental backup task, epoch {}",
@@ -356,7 +401,12 @@ impl Worker {
         ) {
             Ok(mut objs) => objects.append(&mut objs),
             Err(e) => {
-                return (task.callback)(Err(format!("Backup WAL failed {:?}", e)));
+                return Self::backup_callback(
+                    task,
+                    Err(format!("Backup WAL failed {:?}", e)),
+                    "incr_fail",
+                    ob_start_time,
+                );
             }
         }
         let total_size: usize = objects.iter().map(|(_, data)| data.len()).sum();
@@ -369,9 +419,9 @@ impl Worker {
         // compaction.
         thread::spawn(move || {
             if let Err(err) = task.object_storage.put_objects(objects) {
-                return (task.callback)(Err(err));
+                return Self::backup_callback(task, Err(err), "incr_fail", ob_start_time);
             }
-            (task.callback)(Ok(backup_meta));
+            Self::backup_callback(task, Ok(backup_meta), "incr_success", ob_start_time);
         });
     }
 }
@@ -458,6 +508,7 @@ pub(crate) enum Task {
     Truncates(Vec<Vec<RaftLogBlock>>),
     Close,
     Backup(BackupTask),
+    Write(WriteBatch),
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -569,6 +620,7 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             125 * 1024 * 1024,
+            None,
         );
         let epoch = 990;
         let mut cs = ChangeSet::new();
@@ -677,6 +729,7 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             125 * 1024 * 1024,
+            None,
         );
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
@@ -754,6 +807,7 @@ mod tests {
             wal_size,
             1024,
             AtomicU32::new(cs.epoch_id + 1).into(),
+            false,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.

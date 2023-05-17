@@ -19,7 +19,7 @@ use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
 use itertools::Itertools;
-use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardStats, ShardTag};
+use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag};
 use kvenginepb as pb;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -231,7 +231,7 @@ pub fn restore_keyspace(
 }
 
 #[derive(Default, Clone)]
-struct BackupShard {
+pub struct BackupShard {
     pub region_id: u64,
     pub store_id: u64,
     pub peer_id: u64,
@@ -279,11 +279,11 @@ impl BackupShard {
     }
 
     pub fn start(&self) -> &[u8] {
-        &self.meta.start
+        &self.meta.range.outer_start
     }
 
     pub fn end(&self) -> &[u8] {
-        &self.meta.end
+        &self.meta.range.outer_end
     }
 
     pub fn table_version(&self) -> u64 {
@@ -297,7 +297,7 @@ struct AlignedRegion {
     backup_shards_id: Vec<u64>,
 }
 
-struct BackupCluster {
+pub struct BackupCluster {
     path: PathBuf,
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<S3Fs>,
@@ -326,6 +326,7 @@ struct BackupCluster {
     meta_applier: Option<Arc<MetaApplier>>,
 
     meta_sender: Option<mpsc::Sender<StoreMsg>>,
+    // new members need to check if need to clear in reset_keyspace.
 }
 
 impl Drop for BackupCluster {
@@ -513,6 +514,7 @@ impl BackupCluster {
     fn collect_prefix_shards(store_id: u64, rf: &RfEngine, prefix: &[u8]) -> Vec<BackupShard> {
         let region_peers = rf.get_region_peer_map();
         let mut prefix_shards = vec![];
+        let mut first_inner_key_off = None;
         for (region_id, peer_id) in region_peers {
             if region_id == 0 {
                 continue;
@@ -530,7 +532,13 @@ impl BackupCluster {
             assert_eq!(region_id, meta.shard_id);
 
             let snap = meta.get_snapshot();
-            if snap.get_start().starts_with(prefix) {
+            if snap.get_outer_start().starts_with(prefix) {
+                if let Some(x) = first_inner_key_off {
+                    assert_eq!(x, snap.inner_key_off)
+                } else {
+                    first_inner_key_off = Some(snap.inner_key_off);
+                }
+
                 let raft_last_index = rf.get_last_index(peer_id);
                 let need_flush_mem_table = raft_last_index.map_or(false, |last_idx| {
                     assert!(last_idx >= snap.get_data_sequence());
@@ -570,6 +578,11 @@ impl BackupCluster {
             }));
 
         let (mut leader_shards, mut sorted_shards_id) = Self::get_leader_shards(all_shards)?;
+        info!(
+            "leader shard cnt {}, sorted shards cnt {}",
+            leader_shards.len(),
+            sorted_shards_id.len()
+        );
         self.shards = mem::take(&mut leader_shards);
         self.sorted_shards = mem::take(&mut sorted_shards_id);
         debug!(
@@ -753,6 +766,21 @@ impl BackupCluster {
         self.sorted_shards.len()
     }
 
+    pub fn get_shard_metas_before_flush(&self) -> Vec<ShardMeta> {
+        let mut shards = Vec::with_capacity(self.sorted_shards.len());
+        let guard = self.meta_applier.as_ref().unwrap().shards.read().unwrap();
+        let backup_shards = guard.as_ref().unwrap();
+        for &id in &self.sorted_shards {
+            let backup_shard = backup_shards.get(&id).unwrap();
+            shards.push(backup_shard.meta.clone());
+        }
+        shards
+    }
+
+    pub fn get_kvengine(&self) -> kvengine::Engine {
+        self.kv_engine.as_ref().unwrap().clone()
+    }
+
     #[inline]
     fn get_all_stores_id(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
         self.store_shards.keys().copied()
@@ -871,7 +899,7 @@ impl BackupCluster {
         aligned_regions
     }
 
-    pub fn align_target_regions(
+    fn align_target_regions(
         &mut self,
         target_regions: Vec<RawRegion>,
     ) -> Result<(
@@ -884,18 +912,27 @@ impl BackupCluster {
         Ok((aligned_regions, trimmed_shards_cnt))
     }
 
-    pub fn gather_sstables(
+    fn gather_sstables(
         &self,
         aligned_regions: Vec<AlignedRegion>,
     ) -> (Vec<ShardMeta>, usize /* number of sstables */) {
         let mut sstables_cnt = 0;
         let mut target_shards = Vec::with_capacity(aligned_regions.len());
-        for mut region in aligned_regions {
+        let inner_key_off = self
+            .get_shard(*self.sorted_shards.first().unwrap())
+            .unwrap()
+            .meta
+            .range
+            .inner_key_off;
+        for region in aligned_regions {
             let mut meta = ShardMeta::default();
             meta.id = region.target_region.id;
             meta.ver = region.target_region.epoch.version;
-            meta.start = region.target_region.take_start_key();
-            meta.end = region.target_region.take_end_key();
+            meta.range = ShardRange::new(
+                region.target_region.get_start_key(),
+                region.target_region.get_end_key(),
+                inner_key_off,
+            );
 
             for shard_id in region.backup_shards_id {
                 let shard = self.get_shard(shard_id).unwrap();
@@ -1011,6 +1048,43 @@ impl BackupCluster {
                 cs
             })
             .collect()
+    }
+
+    pub fn reset_keyspace(
+        &mut self,
+        cluster_meta: &ClusterBackupMeta,
+        keyspace_id: u32,
+    ) -> Result<()> {
+        let (keyspace_prefix, _) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        self.keyspace_id = keyspace_id;
+        self.keyspace_prefix = keyspace_prefix;
+
+        let kv_engine = self.kv_engine.take().unwrap();
+        kv_engine.close();
+        drop(kv_engine);
+        if let Some(sender) = self.meta_sender.take() {
+            sender.send(StoreMsg::Stop).unwrap();
+        }
+        self.meta_applier.take();
+        self.sorted_shards.clear();
+        self.raw_metas.clear();
+        self.store_shards.clear();
+        self.shards.clear();
+        self.shards_need_flush.clear();
+        self.shards_need_truncate.clear();
+
+        let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
+        for store in &cluster_meta.stores {
+            let store_id = store.get_store_id();
+            let store_config = self.generate_store_config(store_id);
+            store_configs.insert(store_id, store_config);
+        }
+        self.load_shards()?;
+        let stores_ids: Vec<_> = self.get_all_stores_id().collect();
+        for store_id in stores_ids {
+            self.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
+        }
+        Ok(())
     }
 }
 
@@ -1226,8 +1300,8 @@ fn restore_snapshots(
     let mut handles = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
         let pd_client = pd_client.clone();
-        let start = snap.get_restore_shard().get_start().to_vec();
-        let end = snap.get_restore_shard().get_end().to_vec();
+        let start = snap.get_restore_shard().get_outer_start().to_vec();
+        let end = snap.get_restore_shard().get_outer_end().to_vec();
         let task = async move { request_restore_snapshot(pd_client, &snap).await };
         handles.push((runtime.spawn(task), start, end));
     }
@@ -1420,8 +1494,7 @@ mod tests {
             let mut shard = BackupShard::default();
             shard.region_id = tuple.0;
             shard.meta.ver = tuple.1;
-            shard.meta.start = tuple.2.as_bytes().to_vec();
-            shard.meta.end = tuple.3.as_bytes().to_vec();
+            shard.meta.range = ShardRange::new(tuple.2.as_bytes(), tuple.3.as_bytes(), 0);
             // Use `ver` as raft log index, assume that the newer ver, the faster raft
             // progress.
             shard.raft_progress = (shard.ver(), shard.ver());
@@ -1571,11 +1644,10 @@ mod tests {
         let make_backup_shards = |regions: Vec<RawRegion>| {
             let mut shards = HashMap::with_capacity(regions.len());
             let mut shards_id = Vec::with_capacity(regions.len());
-            for mut r in regions {
+            for r in regions {
                 let mut shard = BackupShard::default();
                 shard.region_id = r.id;
-                shard.meta.start = r.take_start_key();
-                shard.meta.end = r.take_end_key();
+                shard.meta.range = ShardRange::new(r.get_start_key(), r.get_end_key(), 0);
 
                 shards_id.push(shard.region_id);
                 shards.insert(shard.region_id, shard);
