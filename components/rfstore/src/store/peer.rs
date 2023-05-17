@@ -1375,7 +1375,7 @@ impl Peer {
             let bucket_size = ctx.cfg.region_bucket_size.0;
             let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
             if let Some(buckets) = &self.buckets {
-                if buckets.len() == expected_bucket_count as usize {
+                if buckets.count() == expected_bucket_count as usize {
                     return;
                 }
             }
