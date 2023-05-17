@@ -321,63 +321,24 @@ impl Shard {
             .levels
             .iter()
             .max_by_key(|level| level.tables.len())?;
-        // if max_level.tables.len() <= 1 {
-        //     return None;
-        // }
-        let mut indexes = vec![];
-        let mut num_blocks = 0;
-        for sst in max_level.tables.iter() {
-            let index = sst.load_index();
-            num_blocks += index.num_blocks();
-            indexes.push(index);
+        info!("region buckets, max_level: {}", max_level.tables.len());
+        if max_level.tables.len() <= 1 {
+            return None;
         }
-        info!("splits num_blocks: {}", num_blocks);
-        let basic_step = (num_blocks / count).max(1);
-        let mut reminder = if num_blocks > count {
-            num_blocks % count
-        } else {
-            0
-        };
-        let mut split_keys = vec![];
-        let mut cur_block_idx = 0;
-        let mut cur_table_idx = 0;
-        for i in 1..std::cmp::min(count, num_blocks) {
-            cur_block_idx += basic_step;
-            if reminder > 0 {
-                cur_block_idx += 1;
-                reminder -= 1;
-            }
-            while cur_block_idx >= indexes[cur_table_idx].num_blocks() {
-                cur_block_idx -= indexes[cur_table_idx].num_blocks();
-                cur_table_idx += 1;
-                if cur_table_idx >= indexes.len() {
-                    unreachable!(
-                        "cur_table_idx {} >= indexes.len() {}",
-                        cur_table_idx,
-                        indexes.len()
-                    );
-                }
-            }
-            let split_key = max_level.tables[cur_table_idx]
-                .get_block_key(Some(indexes[cur_table_idx].clone()), cur_block_idx)
-                .unwrap();
-            split_keys.push(split_key);
-        }
-        Some(split_keys)
 
-        // let step = (max_level.tables.len() / count).max(1);
-        // Some(
-        //     max_level
-        //         .tables
-        //         .iter()
-        //         .step_by(step)
-        //         .skip(1)
-        //         .filter_map(|tbl| {
-        //             (self.overlap_key(tbl.smallest()))
-        //                 .then(|| Bytes::copy_from_slice(tbl.smallest()))
-        //         })
-        //         .collect(),
-        // )
+        let step = (max_level.tables.len() / count).max(1);
+        Some(
+            max_level
+                .tables
+                .iter()
+                .step_by(step)
+                .skip(1)
+                .filter_map(|tbl| {
+                    (self.overlap_key(tbl.smallest()))
+                        .then(|| Bytes::copy_from_slice(tbl.smallest()))
+                })
+                .collect(),
+        )
     }
 
     pub fn overlap_table(&self, smallest: &[u8], biggest: &[u8]) -> bool {
