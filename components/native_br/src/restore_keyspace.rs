@@ -137,7 +137,7 @@ pub fn restore_keyspace(
     );
 
     step!(
-        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?}], target_range[{:?},{:?}]",
+        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?}], target_range:[{:?},{:?}]",
         keyspace_tag,
         backup_name,
         keyspace_start,
