@@ -136,6 +136,11 @@ impl RfEngineCore {
         init_wal_files(dir, wal_sync_dir.as_ref())?;
         let engine_id = Arc::new(AtomicU64::new(0));
         let manifest = Manifest::open(dir, engine_id.clone())?;
+        if manifest.has_wal_sync_dir && cfg.wal_sync_dir.is_none() {
+            return Err(Error::Open(
+                "wal_sync_dir is not configured but has been previously used".into(),
+            ));
+        }
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let compacted_epoch = Arc::new(AtomicU32::new(manifest.epoch_id));
         let wal_dir = wal_sync_dir.as_deref().unwrap_or(dir);
@@ -161,7 +166,7 @@ impl RfEngineCore {
         };
         let async_offset = en.load(&manifest)?;
         {
-            let async_wal_writer = if cfg.wal_sync_dir.is_some() {
+            let async_wal_writer = if en.is_async_wal_enabled() {
                 let mut async_wal_writer = WalWriter::new(
                     dir,
                     wal_size,
@@ -243,7 +248,7 @@ impl RfEngineCore {
         if rotated {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
         }
-        if self.wal_sync_dir.is_some() {
+        if self.is_async_wal_enabled() {
             self.task_sender.send(Task::Write(wb)).unwrap();
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
@@ -548,6 +553,10 @@ impl RfEngineCore {
         task.file_off = writer.file_off;
         self.task_sender.send(Task::Backup(task)).unwrap();
     }
+
+    pub(crate) fn is_async_wal_enabled(&self) -> bool {
+        self.wal_sync_dir.is_some()
+    }
 }
 
 fn restore_all_raft_logs(
@@ -687,8 +696,6 @@ pub fn restore(
     }
 }
 
-// The upgrade process is as follows:
-// 1. Create a new directory for the new store.
 pub(crate) fn init_wal_files(dir: &Path, wal_sync_dir: Option<&PathBuf>) -> Result<()> {
     if !dir.exists() {
         create_dir_all(dir)?;
@@ -701,7 +708,7 @@ pub(crate) fn init_wal_files(dir: &Path, wal_sync_dir: Option<&PathBuf>) -> Resu
     if !wal_sync_dir.exists() {
         create_dir_all(wal_sync_dir)?;
     }
-    // upgrade_mark file is used to make the upgrade idempotent.
+    // upgrade_mark file is used to make the upgrade procedure idempotent.
     // In case the upgrade process is interrupted, we can resume it later.
     let upgrade_mark_file = upgrade_mark_file_path(dir);
     if !upgrade_mark_file.exists() {
@@ -724,7 +731,7 @@ fn open_wal_files(dir: &Path) -> Result<()> {
     // create 4 wal files and always reuse them, so we never need to sync dir on
     // writer thread.
     for i in 0..4 {
-        let file_path = dir.join(format!("{}.wal", i));
+        let file_path = wal_file_path(dir, i);
         let _ = open_direct_file(&file_path, true)?;
     }
     file_system::sync_dir(dir)?;
@@ -746,8 +753,8 @@ fn all_wal_files_exists(dir: &Path) -> bool {
 
 fn copy_wal_files(dir: &Path, wal_sync_dir: &Path) -> Result<()> {
     for i in 0..4 {
-        let src_file_path = dir.join(format!("{}.wal", i));
-        let dst_file_path = wal_sync_dir.join(format!("{}.wal", i));
+        let src_file_path = wal_file_path(dir, i);
+        let dst_file_path = wal_file_path(wal_sync_dir, i);
         fs::copy(src_file_path, dst_file_path)?;
     }
     file_system::sync_dir(wal_sync_dir)?;

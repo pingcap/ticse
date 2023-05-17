@@ -116,6 +116,7 @@ impl Worker {
         })?;
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);
+        change_set.set_has_wal_sync_dir(self.async_wal_writer.is_some());
         let mut generated_files = 0;
         for (_, mut peer_batch) in batch.peers {
             let mut peer_meta_pb = rfenginepb::PeerMeta::default();

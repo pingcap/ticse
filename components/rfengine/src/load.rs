@@ -69,7 +69,7 @@ impl RfEngineCore {
         info!("load wal {}", epoch_id);
         let mut async_batch_cnt = 0;
         let mut async_offset = 0;
-        if self.wal_sync_dir.is_some() {
+        if self.is_async_wal_enabled() {
             let mut async_it = WalIterator::new(self.dir.to_path_buf(), epoch_id, None);
             async_it.iterate_batch(|_| {
                 async_batch_cnt += 1;
@@ -80,7 +80,7 @@ impl RfEngineCore {
         let mut it = WalIterator::new(self.wal_dir().to_path_buf(), epoch_id, None);
         it.iterate_batch(|data| {
             sync_batch_idx += 1;
-            let mut wb = if self.wal_sync_dir.is_some() && sync_batch_idx >= async_batch_cnt {
+            let mut wb = if self.is_async_wal_enabled() && sync_batch_idx >= async_batch_cnt {
                 Some(WriteBatch::new())
             } else {
                 None

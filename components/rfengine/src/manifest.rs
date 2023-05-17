@@ -31,6 +31,7 @@ pub(crate) struct Manifest {
     pub(crate) offset: u64,
     pub(crate) engine_id: Arc<AtomicU64>,
     first_epoch: u32,
+    pub(crate) has_wal_sync_dir: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +101,7 @@ impl Manifest {
             peers: HashMap::new(),
             offset: 0,
             first_epoch: 0,
+            has_wal_sync_dir: false,
         };
         manifest.init()?;
         Ok(manifest)
@@ -156,6 +158,9 @@ impl Manifest {
         self.epoch_id = cs.epoch_id;
         if self.first_epoch == 0 {
             self.first_epoch = cs.epoch_id;
+        }
+        if cs.has_wal_sync_dir {
+            self.has_wal_sync_dir = true;
         }
         for peer_meta_pb in cs.get_peers() {
             let peer_meta = self

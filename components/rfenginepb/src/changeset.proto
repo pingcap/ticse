@@ -19,6 +19,7 @@ package rfpb;
 message ChangeSet {
     uint32 epoch_id = 1;
     repeated PeerMeta peers = 2;
+    bool has_wal_sync_dir = 3;
 }
 
 message PeerMeta {
@@ -72,7 +73,7 @@ message RaftLogBackupFile {
 }
 
 message KeySpaceBackupMeta {
-    uint32 keyspace_id= 1;
+    uint32 keyspace_id = 1;
     repeated RaftLogBackupFile files = 2;
 }
 
