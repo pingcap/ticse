@@ -250,7 +250,7 @@ fn test_restore_keyspace_impl(
     ));
     restore_keyspace::restore_keyspace(
         keyspace_id,
-        None,
+        keyspace_id,
         &backup_name,
         None,
         s3fs,

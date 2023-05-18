@@ -158,6 +158,12 @@ pub(crate) async fn handle_restore_keyspace(
     };
 
     let target_keyspace = query_pairs.get("keyspace");
+    if target_keyspace.is_none() {
+        return Ok(make_response(
+            StatusCode::BAD_REQUEST,
+            "Keyspace name is none",
+        ));
+    }
     let mut source_keyspace = query_pairs.get("source_keyspace");
     let inplace_restore = source_keyspace.is_none();
     if inplace_restore {
@@ -165,12 +171,6 @@ pub(crate) async fn handle_restore_keyspace(
         source_keyspace = target_keyspace;
     }
 
-    if source_keyspace.is_none() {
-        return Ok(make_response(
-            StatusCode::BAD_REQUEST,
-            "Keyspace name is none",
-        ));
-    }
     let source_keyspace = source_keyspace.unwrap().to_string();
     let target_keyspace = target_keyspace.unwrap().to_string();
     if !manager.is_keyspace_allowed(&source_keyspace)
@@ -221,15 +221,11 @@ pub(crate) async fn handle_restore_keyspace(
                 "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace_tag, restore_id, backup
             );
-            let target_keyspace_name = if inplace_restore {
-                None
-            } else {
-                Some(target_keyspace.clone())
-            };
+
             match manager.restore_keyspace(
                 restore_id,
                 source_keyspace,
-                target_keyspace_name,
+                target_keyspace.clone(),
                 backup.name().to_string(),
             ) {
                 Ok(true) => {
@@ -580,17 +576,17 @@ impl BrContext {
         &self,
         restore_id: u64,
         keyspace_name: String,
-        target_keyspace_name: Option<String>,
+        target_keyspace_name: String,
         backup_name: String,
     ) -> Result<()> {
         let ob_start_time = Instant::now();
-        let keyspace = if let Some(k) = target_keyspace_name.clone() {
-            k
-        } else {
-            keyspace_name.clone()
-        };
 
-        self.change_restore_state(restore_id, &keyspace, RestoreState::Running, None)?;
+        self.change_restore_state(
+            restore_id,
+            &target_keyspace_name,
+            RestoreState::Running,
+            None,
+        )?;
         let config = RestoreConfig {
             pd: self.pd.clone(),
             security: self.security.clone(),
@@ -600,7 +596,7 @@ impl BrContext {
         let res = match restore_keyspace_with_cfg(
             config,
             &keyspace_name,
-            target_keyspace_name.as_deref(),
+            &target_keyspace_name,
             &backup_name,
             self.working_path.as_deref(),
             self.s3fs.clone(),
@@ -614,19 +610,24 @@ impl BrContext {
                 NATIVE_BR_HISTOGRAM_VEC
                     .with_label_values(&["restore_keyspace"])
                     .observe(ob_start_time.saturating_elapsed_secs());
-                self.change_restore_state(restore_id, &keyspace, RestoreState::Succeed, None)
+                self.change_restore_state(
+                    restore_id,
+                    &target_keyspace_name,
+                    RestoreState::Succeed,
+                    None,
+                )
             }
             Err(err) => {
                 error!(
-                    "{} restore_keyspace error, restore_id {}, error {:?}",
-                    keyspace_name, restore_id, err
+                    "{}->{} restore_keyspace error, restore_id {}, error {:?}",
+                    keyspace_name, target_keyspace_name, restore_id, err
                 );
                 NATIVE_BR_COUNTER_VEC
                     .with_label_values(&["restore_keyspace_fail"])
                     .inc();
                 self.change_restore_state(
                     restore_id,
-                    &keyspace,
+                    &target_keyspace_name,
                     RestoreState::Error,
                     Some(err.into()),
                 )
@@ -634,7 +635,7 @@ impl BrContext {
         };
         if let Err(e) = res {
             NATIVE_BR_COUNTER_VEC
-                .with_label_values(&["restore_keyspace_fail"])
+                .with_label_values(&["change_restore_state_fail"])
                 .inc();
             return Err(e);
         }
@@ -735,21 +736,19 @@ impl NativeBrManger {
         &self,
         restore_id: u64,
         keyspace_name: String,
-        target_keyspace_name: Option<String>,
+        target_keyspace_name: String,
         backup_name: String,
     ) -> Result<bool> {
         if self.get_all_restore_task().len() >= MAX_RESTORE_CONCURRENCY {
             return Err(Error::ReachConcurrencyLimit(MAX_RESTORE_CONCURRENCY));
         }
 
-        let keyspace = target_keyspace_name
-            .clone()
-            .unwrap_or_else(|| keyspace_name.clone());
-
-        if self
-            .context
-            .change_restore_state(restore_id, &keyspace, RestoreState::Init, None)?
-        {
+        if self.context.change_restore_state(
+            restore_id,
+            &target_keyspace_name,
+            RestoreState::Init,
+            None,
+        )? {
             let context = self.context.clone();
             thread::spawn(move || {
                 context.restore_keyspace(

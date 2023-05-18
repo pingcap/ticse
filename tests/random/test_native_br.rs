@@ -76,15 +76,14 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
     let keyspace = rng.gen_range(0..KEYSPACE_COUNT) as u32;
     let target_keyspace = if restore_to_new {
         let delta = rng.gen_range(5000..100000);
-        Some(keyspace + delta)
+        keyspace + delta
     } else {
-        None
+        keyspace
     };
     // Split target keyspace region.
     if restore_to_new {
-        let id = target_keyspace.unwrap();
-        client.split(&get_keyspace_prefix(id));
-        client.split(&get_keyspace_prefix(id + 1));
+        client.split(&get_keyspace_prefix(target_keyspace));
+        client.split(&get_keyspace_prefix(target_keyspace + 1));
         cluster.wait_pd_region_min_count(KEYSPACE_COUNT + 4);
     }
 
@@ -182,9 +181,7 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
         );
         info!(
             "restore keyspace {}->{} from backup {} success",
-            keyspace,
-            target_keyspace.unwrap_or(keyspace),
-            backup_name,
+            keyspace, target_keyspace, backup_name,
         );
         RESTORE_COUNTER.fetch_add(1, Ordering::SeqCst);
     }
@@ -243,7 +240,7 @@ fn do_restore_keyspace(
     runtime: &Runtime,
     dfs_config: DFSConfig,
     keyspace: u32,
-    target_keyspace: Option<u32>,
+    target_keyspace: u32,
     backup_name: &str,
 ) {
     let s3fs = Arc::new(S3Fs::new(
