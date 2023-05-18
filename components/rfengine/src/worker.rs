@@ -98,6 +98,10 @@ impl Worker {
         let mut batch = WriteBatch::default();
         let mut it = WalIterator::new(self.dir.clone(), epoch_id, Some(self.rate_limiter.clone()));
         it.iterate(|region_batch| {
+            info!(
+                "compact peer[{}], epoch {} truncated_idx {}",
+                region_batch.peer_id, epoch_id, region_batch.truncated_idx
+            );
             batch.merge_peer(region_batch);
         })?;
         let mut change_set = rfenginepb::ChangeSet::default();

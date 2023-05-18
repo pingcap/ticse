@@ -7,6 +7,7 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes};
 use raft_proto::eraftpb;
+use tikv_util::info;
 
 use crate::{log_batch::RaftLogOp, PeerMeta};
 
@@ -121,9 +122,10 @@ impl PeerBatch {
     pub fn append_raft_log(&mut self, op: RaftLogOp) {
         debug_assert!(
             self.truncated_idx < op.index,
-            "{} {}",
+            "{} {}, peer[{}]",
             self.truncated_idx,
-            op.index
+            op.index,
+            self.peer_id,
         );
         while let Some(true) = self.raft_logs.back().map(|l| l.index + 1 != op.index) {
             self.raft_logs.pop_back();
@@ -141,8 +143,13 @@ impl PeerBatch {
 
     pub fn merge(&mut self, other: PeerBatch) {
         debug_assert_eq!(self.peer_id, other.peer_id);
+        let truncated_idx = other.truncated_idx;
         self.meta.merge(&other.meta, true);
         for op in other.raft_logs {
+            info!(
+                "merge raft log, peer[{}], truncated_idx {}, op.index {}",
+                self.peer_id, truncated_idx, op.index
+            );
             self.append_raft_log(op);
         }
     }
