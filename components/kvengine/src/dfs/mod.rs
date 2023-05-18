@@ -18,6 +18,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 pub use config::Config as DFSConfig;
+use farmhash::fingerprint64;
 use file_system;
 use metrics::*;
 pub use s3::{ListObjectContent, S3Fs, Tagging, STORAGE_CLASS_STANDARD_IA};
@@ -138,24 +139,56 @@ impl Dfs for InMemFs {
 #[derive(Clone)]
 pub struct LocalFs {
     core: Arc<LocalFsCore>,
+    cached: bool,
 }
 
 impl LocalFs {
     pub fn new(dir: &Path) -> Self {
         let core = Arc::new(LocalFsCore::new(dir));
-        Self { core }
+        Self {
+            core,
+            cached: false,
+        }
+    }
+    pub fn new_cached(dir: &Path) -> Self {
+        let core = Arc::new(LocalFsCore::new(dir));
+        Self { core, cached: true }
     }
     pub fn local_sst_file_path(&self, file_id: u64) -> PathBuf {
-        self.dir.join(self.sst_filename(file_id))
+        if !self.cached {
+            self.dir.join(self.sst_filename(file_id))
+        } else {
+            self.local_sst_cache_file_path(file_id)
+        }
+    }
+    pub fn local_sst_cache_file_path(&self, file_id: u64) -> PathBuf {
+        let filename = self.dir.join(self.sst_cache_filename(file_id));
+        filename
     }
     pub fn local_blob_file_path(&self, file_id: u64) -> PathBuf {
-        self.dir.join(self.blob_filename(file_id))
+        if !self.cached {
+            self.dir.join(self.blob_filename(file_id))
+        } else {
+            self.dir.join(self.blob_cache_filename(file_id))
+        }
+    }
+    pub fn local_blob_cache_file_path(&self, file_id: u64) -> PathBuf {
+        let filename = self.dir.join(self.blob_cache_filename(file_id));
+        filename
     }
     pub fn sst_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.sst", file_id))
     }
+    pub fn sst_cache_filename(&self, file_id: u64) -> PathBuf {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        PathBuf::from(format!("{:02x}/{}", idx, format!("{:016x}.sst", file_id)))
+    }
     pub fn blob_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.blob", file_id))
+    }
+    pub fn blob_cache_filename(&self, file_id: u64) -> PathBuf {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        PathBuf::from(format!("{:02x}/{}", idx, format!("{:016x}.blob", file_id)))
     }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self

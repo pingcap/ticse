@@ -116,6 +116,19 @@ impl Table {
         range.set_end(table::encode_index_seek_key(self.id, idx, &buf));
         range
     }
+
+    /// Create a `KeyRange` which selects index records in the range. The end is
+    /// included.
+    pub fn get_index_record_range(&self, idx: i64, start: i64, end: i64) -> KeyRange {
+        let mut range = KeyRange::default();
+        let mut buf = Vec::with_capacity(8);
+        buf.encode_i64(start).unwrap();
+        range.set_start(table::encode_index_seek_key(self.id, idx, &buf));
+        buf.clear();
+        buf.encode_i64(end).unwrap();
+        range.set_end(table::encode_index_seek_key(self.id, idx, &buf));
+        range
+    }
 }
 
 impl<T: std::borrow::Borrow<str>> std::ops::Index<T> for Table {

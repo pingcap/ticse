@@ -188,11 +188,7 @@ impl ClusterClient {
         }
     }
 
-    pub fn put_table_rows_commit(
-        &mut self,
-        start_ts: TimeStamp,
-        mutations: &[Mutation],
-    ) -> Result<()> {
+    pub fn put_commit(&mut self, start_ts: TimeStamp, mutations: &[Mutation]) -> Result<TimeStamp> {
         let put_time = Instant::now();
         let commit_ts = self.get_ts();
         let first = mutations.first().unwrap().clone();
@@ -206,7 +202,7 @@ impl ClusterClient {
         )?;
         self.put_kv_in_ref_store(mutations.to_vec());
         self.set_max_ts(commit_ts.into_inner());
-        Ok(())
+        Ok(commit_ts)
     }
 
     pub fn put_kv<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G)
