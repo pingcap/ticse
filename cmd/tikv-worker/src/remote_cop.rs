@@ -32,7 +32,7 @@ pub struct RemoteCopServer {
 }
 
 impl RemoteCopServer {
-    fn new(pd: Arc<pd_client::RpcClient>, dfs: Arc<dyn Dfs>, cfg: Config) -> RemoteCopServer {
+    pub fn new(pd: Arc<pd_client::RpcClient>, dfs: Arc<dyn Dfs>, cfg: Config) -> RemoteCopServer {
         let env = Arc::new(
             EnvBuilder::new()
                 .cq_count(16)
@@ -59,7 +59,7 @@ impl RemoteCopServer {
         Self { grpc_server }
     }
 
-    fn start(&mut self) {
+    pub fn start(&mut self) {
         self.grpc_server.start()
     }
 }

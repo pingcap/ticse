@@ -1912,8 +1912,7 @@ impl<'a> RowCache<'a> {
         let table = self.0;
         let mut container = self.container();
 
-        self
-            .add_col(&mut container, &table["id"], Datum::I64(row.0))
+        self.add_col(&mut container, &table["id"], Datum::I64(row.0))
             .add_col(
                 &mut container,
                 &table["name"],

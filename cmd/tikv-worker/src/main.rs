@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
+    time::Duration,
 };
 
 use clap::{App, Arg, ArgMatches};
@@ -280,17 +281,31 @@ fn main() {
     if config.register {
         let remote_compact_url = format!("http://{}/compact", config.addr);
         let duration = config.update_interval.0;
+        let pd_clone = pd.clone();
+        let dfs_clone = dfs.clone();
         std::thread::spawn(move || {
             loop {
                 register_compactor_to_all_stores(
-                    pd.clone(),
-                    dfs.clone(),
+                    pd_clone.clone(),
+                    dfs_clone.clone(),
                     remote_compact_url.clone(),
                 );
                 std::thread::sleep(duration);
             }
         });
     }
+    let mut cop_server_opt = None;
+    if config.cop_addr != "" {
+        let cop_config = remote_cop::Config {
+            addr: config.cop_addr.clone(),
+            max_handle_duration: Duration::from_secs(60),
+        };
+        let cop_server = remote_cop::RemoteCopServer::new(pd.clone(), dfs.clone(), cop_config);
+        cop_server_opt = Some(cop_server);
+    }
+    cop_server_opt.map(|mut server| {
+        server.start();
+    });
 
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread_pool.spawn(async move {
@@ -475,6 +490,7 @@ pub struct Config {
     pub data_dir: String,
     pub register: bool,
     pub native_br: NativeBrConfig,
+    pub cop_addr: String,
 }
 
 impl Default for Config {
@@ -492,6 +508,7 @@ impl Default for Config {
             data_dir: String::default(),
             register: false,
             native_br: NativeBrConfig::default(),
+            cop_addr: String::default(),
         }
     }
 }
