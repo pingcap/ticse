@@ -142,10 +142,11 @@ impl PeerBatch {
     pub fn merge(&mut self, other: PeerBatch) {
         debug_assert_eq!(self.peer_id, other.peer_id);
         self.meta.merge(&other.meta, true);
+        let truncated_idx = other.truncated_idx;
         for op in other.raft_logs {
             self.append_raft_log(op);
         }
-        self.truncate(other.truncated_idx);
+        self.truncate(truncated_idx);
     }
 
     pub(crate) fn encoded_len(&self) -> usize {
