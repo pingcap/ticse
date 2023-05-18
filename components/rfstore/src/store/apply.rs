@@ -24,6 +24,7 @@ use kvproto::{
         ChangePeerRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, RaftResponseHeader,
     },
 };
+use log_wrappers;
 use pd_client::{new_bucket_write_stats, BucketStat};
 use prometheus::local::LocalHistogram;
 use protobuf::RepeatedField;
@@ -317,6 +318,14 @@ impl Applier {
         log_index: u64,
     ) {
         let lock_val = self.get_lock_for_commit(kv, key, commit_ts, log_index);
+        info!(
+            "{} get_lock_for_commit, key {}, lock_val {}, commit_ts {}, log_index {}",
+            self.tag(),
+            log_wrappers::Value::key(key),
+            log_wrappers::Value::value(lock_val.as_slice()),
+            commit_ts,
+            log_index,
+        );
         if lock_val.is_empty() {
             return;
         }
@@ -370,10 +379,26 @@ impl Applier {
         if item.value_len() > 0 {
             return item.get_value().to_vec();
         }
+        info!(
+            "{} get_lock_for_commit, key {}, item.get_value {}, commit_ts {}, log_index {}",
+            snap.get_tag(),
+            log_wrappers::Value::key(key),
+            log_wrappers::Value::value(item.get_value()),
+            commit_ts,
+            log_index,
+        );
         // Maybe snap is stale, try to get snap access again.
         snap = kv.get_snap_access(region_id).unwrap();
         self.snap = Some(snap.clone());
         let item = snap.get(mvcc::LOCK_CF, key, u64::MAX);
+        info!(
+            "{} get_lock_for_commit (stale retry), key {}, item.get_value {}, commit_ts {}, log_index {}",
+            snap.get_tag(),
+            log_wrappers::Value::key(key),
+            log_wrappers::Value::value(item.get_value()),
+            commit_ts,
+            log_index,
+        );
         if item.value_len() > 0 {
             return item.get_value().to_vec();
         }
@@ -394,8 +419,17 @@ impl Applier {
                 log_index,
             );
         }
-        warn!("duplicated commit for key {:?}, {}", key, snap.get_tag());
-        vec![]
+        info!(
+            "{} get_lock_for_commit, key {}, item.get_value {}, old_commit_ts {}, commit_ts {}, log_index {}",
+            snap.get_tag(),
+            log_wrappers::Value::key(key),
+            log_wrappers::Value::value(item.get_value()),
+            old_commit_ts,
+            commit_ts,
+            log_index,
+        );
+        panic!("duplicated commit for key {:?}, {}", key, snap.get_tag());
+        // vec![]
     }
 
     pub(crate) fn rollback(
