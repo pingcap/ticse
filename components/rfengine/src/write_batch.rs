@@ -152,6 +152,7 @@ impl PeerBatch {
             );
             self.append_raft_log(op);
         }
+        self.truncate(truncated_idx);
     }
 
     pub(crate) fn encoded_len(&self) -> usize {
