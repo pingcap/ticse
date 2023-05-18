@@ -137,7 +137,7 @@ pub fn restore_keyspace(
     );
 
     step!(
-        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?}], target_range:[{:?},{:?}]",
+        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?}), target_range:[{:?},{:?})",
         keyspace_tag,
         backup_name,
         keyspace_start,
@@ -182,14 +182,6 @@ pub fn restore_keyspace(
         return Err(KeyspaceInnerKeyOffNotEnabled(keyspace_id));
     }
 
-    let (mut enc_target_start, mut enc_target_end) = (vec![], vec![]);
-    if !inplace_restore {
-        (enc_target_start, enc_target_end) = (
-            Key::from_raw(target_keyspace_start.as_slice()).into_encoded(),
-            Key::from_raw(target_keyspace_end.as_slice()).into_encoded(),
-        );
-    }
-
     let (real_start, real_end) = if inplace_restore {
         (&keyspace_start, &keyspace_end)
     } else {
@@ -212,27 +204,6 @@ pub fn restore_keyspace(
             return Err(RetryLimitExceeded(Box::new(last_error.unwrap())));
         }
         retry += 1;
-
-        if !inplace_restore {
-            // Split an empty region for target keyspace if needed.
-            let mut keyspace_split_keys = vec![enc_target_start.clone(), enc_target_end.clone()];
-            step!(
-                "Keyspace {} split target region, split keys {}",
-                keyspace_tag,
-                format!("{:?}", &keyspace_split_keys)
-            );
-
-            // Filter out already splitted regions boundary
-            cluster.filter_out_split_keys(&mut keyspace_split_keys);
-            if !keyspace_split_keys.is_empty() {
-                runtime.block_on(pd_client.split_regions(keyspace_split_keys.clone()))?;
-            }
-            step!(
-                "Keyspace {} split target region complete, filtered split keys {}",
-                keyspace_tag,
-                format!("{:?}", keyspace_split_keys)
-            );
-        }
 
         // Try split target keyspace regions according to backup keyspace regions if
         // needed.
