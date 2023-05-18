@@ -180,7 +180,7 @@ fn test_checksum() {
     req.set_tp(REQ_TYPE_CHECKSUM);
     req.set_data(checksum.write_to_bytes().unwrap());
 
-    let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
+    let snapshot = dag_test.fetch_snapshot(5, select_key_ranges);
     let quota_limiter = Arc::new(QuotaLimiter::default());
 
     match dag_test.execute(snapshot, quota_limiter, req) {
