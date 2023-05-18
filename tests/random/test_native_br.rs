@@ -73,18 +73,14 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
     cluster.wait_pd_region_min_count(KEYSPACE_COUNT + 2);
 
     let mut rng = rand::thread_rng();
-    let keyspace = rng.gen_range(0..KEYSPACE_COUNT) as u32;
-    let target_keyspace = if restore_to_new {
-        let delta = rng.gen_range(5000..100000);
-        keyspace + delta
-    } else {
-        keyspace
-    };
+    let delta = rng.gen_range(5000..100000);
+
     // Split target keyspace region.
     if restore_to_new {
-        client.split(&get_keyspace_prefix(target_keyspace));
-        client.split(&get_keyspace_prefix(target_keyspace + 1));
-        cluster.wait_pd_region_min_count(KEYSPACE_COUNT + 4);
+        for keyspace_id in delta..=delta + KEYSPACE_COUNT {
+            client.split(&get_keyspace_prefix(keyspace_id as u32));
+        }
+        cluster.wait_pd_region_min_count(2 * KEYSPACE_COUNT + 2);
     }
 
     let move_scheduler = cluster.new_scheduler();
@@ -171,6 +167,12 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
             }
         };
 
+        let keyspace = rng.gen_range(0..KEYSPACE_COUNT) as u32;
+        let target_keyspace = if restore_to_new {
+            keyspace + delta as u32
+        } else {
+            keyspace
+        };
         do_restore_keyspace(
             &mut cluster,
             &runtime,

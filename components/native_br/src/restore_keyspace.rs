@@ -184,7 +184,6 @@ pub fn restore_keyspace(
         if retry > RESTORE_KEYSPACE_MAX_RETRY {
             return Err(RetryLimitExceeded(Box::new(last_error.unwrap())));
         }
-        retry += 1;
 
         // TODO: split regions for inplace restore.
         if !inplace_restore {
@@ -204,25 +203,15 @@ pub fn restore_keyspace(
                 }
             };
 
-            let mut inner_split_keys = inner_split_keys.clone();
-            if !inner_split_keys.is_empty() {
-                // Filter out the already splitted keys.
-                inner_split_keys.retain(|key| {
-                    target_regions
-                        .iter()
-                        .all(|region| key.as_slice() != region.get_start_key())
-                });
-                step!(
-                    "Keyspace {} split target regions, split keys {}, all shard {}",
-                    keyspace_tag,
-                    format!("{:?}", inner_split_keys),
-                    cluster.shards_count()
-                );
-                let enc_split_keys = inner_split_keys
-                    .iter()
-                    .map(|key| Key::from_raw(key.as_slice()).into_encoded())
-                    .collect::<Vec<_>>();
-                runtime.block_on(pd_client.split_regions(enc_split_keys))?;
+            // No need check keyspace split in retry.
+            if retry == 0 {
+                split_target_keyspace(
+                    &inner_split_keys,
+                    &target_regions,
+                    &keyspace_tag,
+                    pd_client.clone(),
+                    runtime,
+                )?;
             }
         }
 
@@ -286,6 +275,8 @@ pub fn restore_keyspace(
         } else {
             step!("Keyspace {keyspace_tag} restore retry {retry}");
         }
+
+        retry += 1;
     }
 
     let files = cluster.get_all_shard_files();
@@ -300,6 +291,40 @@ pub fn restore_keyspace(
         Ok(file_cnt) => {
             step!("Keyspace {keyspace_tag} retain {file_cnt} files successfully");
         }
+    }
+
+    Ok(())
+}
+
+fn split_target_keyspace(
+    split_keys: &[Vec<u8>],
+    target_regions: &[RawRegion],
+    keyspace_tag: &str,
+    pd_client: Arc<dyn PdClient>,
+    runtime: &Runtime,
+) -> Result<()> {
+    if split_keys.is_empty() {
+        return Ok(());
+    }
+
+    // Filter out the already splitted keys.
+    let mut split_keys = split_keys.to_vec();
+    split_keys.retain(|key| {
+        target_regions
+            .iter()
+            .all(|region| key.as_slice() != region.get_start_key())
+    });
+    step!(
+        "Keyspace {} split target regions, split keys count {}",
+        keyspace_tag,
+        split_keys.len(),
+    );
+    let enc_split_keys = split_keys
+        .iter()
+        .map(|key| Key::from_raw(key.as_slice()).into_encoded())
+        .collect::<Vec<_>>();
+    if !enc_split_keys.is_empty() {
+        runtime.block_on(pd_client.split_regions(enc_split_keys))?;
     }
 
     Ok(())
