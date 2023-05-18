@@ -162,16 +162,8 @@ impl Engine {
         &self,
         metas: HashMap<u64, ShardMeta>,
         recoverer: impl RecoverHandler + 'static,
-        load_table_filter: Option<(
-            LoadTableFilterFn, // for normal tables
-            LoadTableFilterFn, // for parent tables
-        )>,
+        load_table_filter: Option<LoadTableFilterFn>,
     ) -> Result<()> {
-        let (normal_table_filter, parent_table_filter) = load_table_filter
-            .map_or((None, None), |(normal, parent)| {
-                (Some(normal), Some(parent))
-            });
-
         let mut parents = HashMap::new();
         for meta in metas.values() {
             if let Some(parent) = &meta.parent {
@@ -180,7 +172,7 @@ impl Engine {
                     info!("load parent of {}", meta.tag());
                     tikv_util::set_current_region(id_ver.id);
                     let parent_shard =
-                        Arc::new(self.load_parent_shard(parent, parent_table_filter.clone())?);
+                        Arc::new(self.load_parent_shard(parent, load_table_filter.clone())?);
 
                     // Ingest the parent shard before recovery, as recoverer depends on the shard
                     // existing in kvengine.
@@ -217,11 +209,11 @@ impl Engine {
                     .cloned()
                     .unwrap()
             });
-            let normal_table_filter = normal_table_filter.clone();
+            let load_table_filter = load_table_filter.clone();
             std::thread::spawn(move || {
                 tikv_util::set_current_region(meta.id);
                 let shard = engine
-                    .load_and_ingest_shard(&meta, normal_table_filter)
+                    .load_and_ingest_shard(&meta, load_table_filter)
                     .unwrap();
                 if let Some(parent) = parent_shard {
                     shard.add_parent_mem_tbls(parent)

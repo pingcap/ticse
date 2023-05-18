@@ -485,19 +485,11 @@ impl BackupCluster {
                     .iter()
                     .copied(),
             );
-            let normal_table_filter = move |shard_id: u64, tb: &kvengine::FileMeta| -> bool {
+            let table_filter = move |shard_id: u64, tb: &kvengine::FileMeta| -> bool {
                 shard_need_truncate.contains(&shard_id) || tb.has_locks()
             };
 
-            // Recovery of parent shards needs locks to replay commit requests.
-            let parent_table_filter =
-                |_shard_id: u64, tb: &kvengine::FileMeta| -> bool { tb.has_locks() };
-
-            kv_engine.load_shards(
-                metas,
-                recoverer,
-                Some((Arc::new(normal_table_filter), Arc::new(parent_table_filter))),
-            )?;
+            kv_engine.load_shards(metas, recoverer, Some(Arc::new(table_filter)))?;
         }
         Ok(())
     }
