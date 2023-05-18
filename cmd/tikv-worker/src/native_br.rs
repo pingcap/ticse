@@ -17,6 +17,7 @@ use native_br::{
 };
 use pd_client::PdClient;
 use serde::Deserialize;
+use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{debug, error, info, time::Instant, HandyRwLock};
 use tokio::runtime::Runtime;
 
@@ -48,7 +49,7 @@ pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
 ///   * PUT    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s&
 ///     backup_id=%d&backup_name=%s
 ///   * PUT    /api/v1/restore_keyspace/pitr/<restore_id>?cluster_id=%d&
-///     keyspace=%s& time=<JSON_TIME_FORMAT>
+///     keyspace=%s&time=<JSON_TIME_FORMAT>
 ///   * GET    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * DELETE /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * GET    /api/v1/restore_keyspace/?cluster_id=%d
@@ -102,7 +103,6 @@ pub(crate) async fn handle_backup(
             } else {
                 MAX_BACKUP_COUNT_PER_PAGE
             };
-
             match manager.list_backups(&start_backup_time, max_count).await {
                 Ok((backups, has_more)) => {
                     let resp = ListBackupResponse {
@@ -168,11 +168,14 @@ async fn get_backup_from_query(
                 .get("time")
                 .map(|s| s.to_string())
                 .unwrap_or_default();
+            if ts.is_empty() {
+                return Err(Error::CheckError("Recover time is emoty".to_string()));
+            }
             let utc_time = NaiveDateTime::parse_from_str(&ts, JSON_TIME_FORMAT)
                 .map(|t| DateTime::<Utc>::from_utc(t, Utc))?;
-            let tso = utc_time.timestamp() as u64;
+            let tso = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0);
             let backup = manager.get_next_backup_after_ts(&utc_time).await?;
-            Ok((backup, Some(tso)))
+            Ok((backup, Some(tso.into_inner())))
         }
     }
 }

@@ -106,17 +106,20 @@ pub fn restore_keyspace(
     let working_path = working_dir.path().to_path_buf();
 
     let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
-    step!(
-        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?})",
-        keyspace_id,
-        backup_name,
-        keyspace_start,
-        keyspace_end
-    );
     let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
     debug!(
         "Keyspace {} get cluster backup meta: {:?}",
         keyspace_id, cluster_backup
+    );
+    step!(
+        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?}), backup ts: {}, safe ts: {} truncateTs {:?}",
+        keyspace_id,
+        backup_name,
+        keyspace_start,
+        keyspace_end,
+        cluster_backup.backup_ts,
+        cluster_backup.safe_ts,
+        truncate_ts,
     );
     if truncate_ts.is_some() {
         check_backup_meta_ts(&cluster_backup, truncate_ts.unwrap())?;
