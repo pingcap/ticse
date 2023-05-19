@@ -319,10 +319,10 @@ impl Applier {
     ) {
         let lock_val = self.get_lock_for_commit(kv, key, commit_ts, log_index);
         info!(
-            "{} get_lock_for_commit, key {}, lock_val {}, commit_ts {}, log_index {}",
+            "{} get_lock_for_commit, key {}, lock_val.len {}, commit_ts {}, log_index {}",
             self.tag(),
             log_wrappers::Value::key(key),
-            log_wrappers::Value::value(lock_val.as_slice()),
+            lock_val.len(),
             commit_ts,
             log_index,
         );
