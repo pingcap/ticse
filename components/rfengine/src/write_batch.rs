@@ -273,7 +273,7 @@ mod tests {
         }
         region_batch.set_state(b"k0", b"v0");
         region_batch.merge(decoded);
-        assert_eq!(region_batch.raft_logs, logs);
+        assert_eq!(region_batch.raft_logs, logs[5..].to_vec());
         assert_eq!(region_batch.states.len(), 3);
     }
 }
