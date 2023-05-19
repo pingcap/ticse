@@ -3151,7 +3151,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=remote-coprocessor#7912289c28052799b0e1ea6e9f685148966502c5"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=delegate-coprocessor#3c89a26c9f99c384438d839e200c9b039fe25089"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
