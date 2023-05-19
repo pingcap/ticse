@@ -1066,11 +1066,6 @@ impl BackupCluster {
             let mut split_key = keyspace_prefix.to_vec();
             let inner_start = shard.meta.range.inner_start();
 
-            assert_eq!(
-                shard.meta.range.inner_key_off, KEYSPACE_PREFIX_LEN,
-                "inner key offset must be enabled for source region"
-            );
-
             // Skip the keyspace boundary key.
             if inner_start.is_empty() {
                 continue;
