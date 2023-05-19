@@ -174,7 +174,7 @@ pub(crate) async fn handle_restore_keyspace(
     let source_keyspace = source_keyspace.unwrap().to_string();
     let target_keyspace = target_keyspace.unwrap().to_string();
     if !manager.is_keyspace_allowed(&source_keyspace)
-        || !manager.is_keyspace_allowed(&source_keyspace)
+        || !manager.is_keyspace_allowed(&target_keyspace)
     {
         return Ok(make_response(
             StatusCode::FORBIDDEN,
