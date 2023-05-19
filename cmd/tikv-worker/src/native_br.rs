@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
     thread,
+    time::Duration,
 };
 
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -12,7 +13,9 @@ use http::{Method, StatusCode};
 use hyper::{Body, Response};
 use kvengine::dfs::S3Fs;
 use native_br::{
-    backup, backup::IncrementalBackupFile, restore::RestoreConfig,
+    backup,
+    backup::{BackupConfig, IncrementalBackupFile},
+    restore::RestoreConfig,
     restore_keyspace::restore_keyspace_with_cfg,
 };
 use pd_client::PdClient;
@@ -687,6 +690,47 @@ impl BrContext {
         };
         Ok(())
     }
+
+    fn trigger_backup(
+        &self,
+        config: BackupConfig,
+        timeout: Duration,
+    ) -> Result<IncrementalBackupFile> {
+        let pd_client = self.pd_client.clone();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let start = Instant::now();
+        thread::spawn(move || {
+            loop {
+                if Instant::now().duration_since(start) >= timeout {
+                    return tx
+                        .send(Err(Error::Timeout(
+                            "Create backup timeout".to_string(),
+                            timeout.as_secs(),
+                        )))
+                        .unwrap();
+                }
+                match backup::backup_cluster(
+                    config.clone(),
+                    false,
+                    "".to_string(),
+                    pd_client.as_ref(),
+                    None,
+                ) {
+                    Ok((backup, _)) => {
+                        return tx
+                            .send(Ok(
+                                IncrementalBackupFile::try_from_full_path(&backup).unwrap()
+                            ))
+                            .unwrap();
+                    }
+                    Err(e) => {
+                        error!("Backup fail before pitr keyspace {:?}", e);
+                    }
+                }
+            }
+        });
+        rx.recv().unwrap()
+    }
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
@@ -863,23 +907,15 @@ impl NativeBrManger {
         let (backup_files, _) = self.list_backups(ts, 1).await?;
         if backup_files.is_empty() {
             // trigger a new backup
-            let backup_config = self.config.read().unwrap().to_backup_config();
-            match backup::backup_cluster(
-                backup_config,
-                false,
-                "".to_string(),
-                self.context.pd_client.as_ref(),
-                None,
-            ) {
-                Ok((backup, _)) => Ok(IncrementalBackupFile::try_from_full_path(&backup).unwrap()),
-                Err(e) => {
-                    error!("Backup fail before pitr keyspace {:?}", e);
-                    Err(Error::NativeBackupRestoreError(e))
-                }
-            }
+            self.trigger_backup(Duration::from_secs(30))
         } else {
             Ok(backup_files.first().unwrap().to_owned())
         }
+    }
+
+    fn trigger_backup(&self, timeout: Duration) -> Result<IncrementalBackupFile> {
+        self.context
+            .trigger_backup(self.config.read().unwrap().to_backup_config(), timeout)
     }
 }
 
