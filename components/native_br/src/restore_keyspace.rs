@@ -184,36 +184,7 @@ pub fn restore_keyspace(
         if retry > RESTORE_KEYSPACE_MAX_RETRY {
             return Err(RetryLimitExceeded(Box::new(last_error.unwrap())));
         }
-
-        // TODO: split regions for inplace restore.
-        if !inplace_restore {
-            // Try split target keyspace regions according to backup keyspace regions if
-            // needed.
-            let target_regions = match runtime.block_on(get_target_regions(
-                &pd_client,
-                &target_keyspace_start,
-                &target_keyspace_end,
-            )) {
-                Ok(regions) => regions,
-                Err(err) => {
-                    warn!("get target regions failed: {:?}, retry again", err);
-                    last_error = Some(err);
-                    thread::sleep(Duration::from_millis(200));
-                    continue;
-                }
-            };
-
-            // No need check keyspace split in retry.
-            if retry == 0 {
-                split_target_keyspace(
-                    &inner_split_keys,
-                    &target_regions,
-                    &keyspace_tag,
-                    pd_client.clone(),
-                    runtime,
-                )?;
-            }
-        }
+        retry += 1;
 
         let mut target_regions = match runtime.block_on(get_target_regions(
             &pd_client,
@@ -228,6 +199,37 @@ pub fn restore_keyspace(
                 continue;
             }
         };
+
+        // TODO: split regions for inplace restore.
+        if !inplace_restore {
+            // Try split target keyspace regions according to backup keyspace regions if
+            // needed.
+            // No need check keyspace split in retry.
+            if retry == 1 {
+                split_target_keyspace(
+                    &inner_split_keys,
+                    &target_regions,
+                    &keyspace_tag,
+                    pd_client.clone(),
+                    runtime,
+                )?;
+
+                // Update target regions after split.
+                target_regions = match runtime.block_on(get_target_regions(
+                    &pd_client,
+                    &target_keyspace_start,
+                    &target_keyspace_end,
+                )) {
+                    Ok(regions) => regions,
+                    Err(err) => {
+                        warn!("get target regions failed: {:?}, retry again", err);
+                        last_error = Some(err);
+                        thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                };
+            }
+        }
 
         let target_regions_total_cnt = target_regions.len();
         if !success_ranges.is_empty() {
@@ -275,8 +277,6 @@ pub fn restore_keyspace(
         } else {
             step!("Keyspace {keyspace_tag} restore retry {retry}");
         }
-
-        retry += 1;
     }
 
     let files = cluster.get_all_shard_files();
