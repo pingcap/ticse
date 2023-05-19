@@ -1720,7 +1720,7 @@ impl PdClient for TestPdClient {
         Box::pin(ok(resp))
     }
 
-    fn split_regions(&self, keys: Vec<Vec<u8>>) -> PdFuture<()> {
+    fn split_regions(&self, keys: Vec<Vec<u8>>) -> PdFuture<Vec<u64>> {
         let mut region_map = HashMap::default();
 
         // Group split keys by region.
@@ -1741,12 +1741,14 @@ impl PdClient for TestPdClient {
             }
         }
 
-        for (_region_id, keys) in region_map.into_iter() {
+        let mut region_ids = Vec::with_capacity(region_map.len());
+        for (region_id, keys) in region_map.into_iter() {
             let region = self.get_region(&keys[0]).unwrap();
             self.must_split_region(region, CheckPolicy::Usekey, keys);
+            region_ids.push(region_id);
         }
 
-        Box::pin(ok(()))
+        Box::pin(ok(region_ids))
     }
 
     fn store_heartbeat(
