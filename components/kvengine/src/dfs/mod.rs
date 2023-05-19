@@ -162,8 +162,7 @@ impl LocalFs {
         }
     }
     pub fn local_sst_cache_file_path(&self, file_id: u64) -> PathBuf {
-        let filename = self.dir.join(self.sst_cache_filename(file_id));
-        filename
+        self.dir.join(self.sst_cache_filename(file_id))
     }
     pub fn local_blob_file_path(&self, file_id: u64) -> PathBuf {
         if !self.cached {
@@ -173,22 +172,21 @@ impl LocalFs {
         }
     }
     pub fn local_blob_cache_file_path(&self, file_id: u64) -> PathBuf {
-        let filename = self.dir.join(self.blob_cache_filename(file_id));
-        filename
+        self.dir.join(self.blob_cache_filename(file_id))
     }
     pub fn sst_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.sst", file_id))
     }
     pub fn sst_cache_filename(&self, file_id: u64) -> PathBuf {
         let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        PathBuf::from(format!("{:02x}/{}", idx, format!("{:016x}.sst", file_id)))
+        PathBuf::from(format!("{:02x}/{:016x}.sst", idx, file_id))
     }
     pub fn blob_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.blob", file_id))
     }
     pub fn blob_cache_filename(&self, file_id: u64) -> PathBuf {
         let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-        PathBuf::from(format!("{:02x}/{}", idx, format!("{:016x}.blob", file_id)))
+        PathBuf::from(format!("{:02x}/{:016x}.blob", idx, file_id))
     }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self

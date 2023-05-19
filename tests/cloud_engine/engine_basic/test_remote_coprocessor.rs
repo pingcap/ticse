@@ -576,7 +576,7 @@ fn test_aggr_avg() {
     let mut row_cache = dag_test.get_row_cache();
 
     let mut container = BTreeMap::<i64, Datum>::new();
-    let _ = row_cache
+    row_cache
         .add_col(&mut container, &product["id"], Datum::I64(8))
         .add_col(
             &mut container,
@@ -695,7 +695,7 @@ fn test_aggr_extra() {
     for &(id, name) in &[(8, b"name:5"), (9, b"name:6")] {
         let mut container = row_cache.container();
 
-        let _ = row_cache
+        row_cache
             .add_col(&mut container, &product["id"], Datum::I64(id))
             .add_col(
                 &mut container,
@@ -780,7 +780,7 @@ fn test_aggr_bit_ops() {
     for &(id, name) in &[(8, b"name:5"), (9, b"name:6")] {
         let mut container = row_cache.container();
 
-        let _ = row_cache
+        row_cache
             .add_col(&mut container, &product["id"], Datum::I64(id))
             .add_col(
                 &mut container,
@@ -1336,7 +1336,7 @@ fn test_index_aggr_avg() {
 
     txn.begin(dag_test.get_ts());
 
-    let _ = row_cache
+    row_cache
         .add_col(&mut container, &product["id"], Datum::I64(8))
         .add_col(
             &mut container,
@@ -1447,7 +1447,7 @@ fn test_index_aggr_extre() {
     for &(id, name) in &[(8, b"name:5"), (9, b"name:6")] {
         let mut container = row_cache.container();
 
-        let _ = row_cache
+        row_cache
             .add_col(&mut container, &product["id"], Datum::I64(id))
             .add_col(
                 &mut container,
@@ -1854,7 +1854,7 @@ fn test_rc_read() {
 
     {
         let mut row_cache = dag_test.get_row_cache();
-        row_cache.add_row(&(rows[3].0.into(), rows[3].1, rows[3].2.into()));
+        row_cache.add_row(&(rows[3].0, rows[3].1, rows[3].2));
         del_open_txn.prewrite(dag_test.get_deleter(), row_cache);
     }
 
@@ -1892,7 +1892,6 @@ impl<'a> RowCache<'a> {
         Self(table, vec![])
     }
 
-    #[must_use]
     fn push(&mut self, container: BTreeMap<i64, Datum>) {
         self.rows().push(container);
     }
@@ -1913,7 +1912,7 @@ impl<'a> RowCache<'a> {
         let table = self.0;
         let mut container = self.container();
 
-        let _ = self
+        self
             .add_col(&mut container, &table["id"], Datum::I64(row.0))
             .add_col(
                 &mut container,
@@ -1961,7 +1960,7 @@ impl<'a> Insert<'a> {
     fn prewrite(
         &mut self,
         start_ts: txn_types::TimeStamp,
-        mut row_cache: RowCache,
+        mut row_cache: RowCache<'_>,
     ) -> Vec<Mutation> {
         assert!(!row_cache.rows().is_empty());
 
@@ -2008,12 +2007,13 @@ impl<'a> Insert<'a> {
             }
         }
 
-        self.client.kv_prewrite(mutations.clone(), first_key.unwrap().to_vec(), start_ts);
+        self.client
+            .kv_prewrite(mutations.clone(), first_key.unwrap().to_vec(), start_ts);
 
         mutations
     }
 
-    fn execute(mut self, row_cache: RowCache) -> txn_types::TimeStamp {
+    fn execute(mut self, row_cache: RowCache<'_>) -> txn_types::TimeStamp {
         let start_ts = self.client.get_ts();
         let mutations = self.prewrite(start_ts, row_cache);
         let commit_ts = self.client.put_commit(start_ts, &mutations).unwrap();
@@ -2023,9 +2023,9 @@ impl<'a> Insert<'a> {
     pub fn commit(
         &mut self,
         start_ts: txn_types::TimeStamp,
-        mutations: &Vec<Mutation>,
+        mutations: &[Mutation],
     ) -> txn_types::TimeStamp {
-        let commit_ts = self.client.put_commit(start_ts, &mutations).unwrap();
+        let commit_ts = self.client.put_commit(start_ts, mutations).unwrap();
         commit_ts
     }
 }
@@ -2044,7 +2044,7 @@ impl<'a> Delete<'a> {
     fn prewrite(
         &mut self,
         start_ts: txn_types::TimeStamp,
-        mut row_cache: RowCache,
+        mut row_cache: RowCache<'_>,
     ) -> Vec<Mutation> {
         let mut total_mutations = vec![];
         let table = row_cache.table();
@@ -2086,14 +2086,14 @@ impl<'a> Delete<'a> {
         total_mutations
     }
 
-    fn execute(&mut self, row_cache: RowCache) {
+    fn execute(&mut self, row_cache: RowCache<'_>) {
         let start_ts = self.client.get_ts();
         let mutations = self.prewrite(start_ts, row_cache);
-        let _ = self.client.del_table_rows_commit(start_ts, &mutations);
+        self.client.del_table_rows_commit(start_ts, &mutations);
     }
 
-    pub fn commit(&mut self, start_ts: txn_types::TimeStamp, mutations: &Vec<Mutation>) {
-        let _ = self.client.del_table_rows_commit(start_ts, &mutations);
+    pub fn commit(&mut self, start_ts: txn_types::TimeStamp, mutations: &[Mutation]) {
+        self.client.del_table_rows_commit(start_ts, mutations);
     }
 }
 
@@ -2161,7 +2161,7 @@ impl<'a> Txn<'a> {
     }
 
     /// For auto-commit
-    fn auto_commit(dml: Dml, row_cache: RowCache) {
+    fn auto_commit(dml: Dml<'_>, row_cache: RowCache<'_>) {
         match dml {
             Dml::Ins(inserter) => {
                 let _ = inserter.execute(row_cache);
@@ -2180,7 +2180,7 @@ impl<'a> Txn<'a> {
         self
     }
 
-    fn prewrite_execute(&self, dml: &mut Dml<'a>, row_cache: RowCache) -> Vec<Mutation> {
+    fn prewrite_execute(&self, dml: &mut Dml<'a>, row_cache: RowCache<'_>) -> Vec<Mutation> {
         match dml {
             Dml::Ins(inserter) => inserter.prewrite(self.start_ts, row_cache),
             Dml::Del(deleter) => deleter.prewrite(self.start_ts, row_cache),
@@ -2188,7 +2188,7 @@ impl<'a> Txn<'a> {
         }
     }
 
-    fn prewrite(&mut self, mut dml: Dml<'a>, row_cache: RowCache) {
+    fn prewrite(&mut self, mut dml: Dml<'a>, row_cache: RowCache<'_>) {
         assert!(self.started);
         assert!(!self.committed);
         let r = self.prewrite_execute(&mut dml, row_cache);
@@ -2206,10 +2206,10 @@ impl<'a> Txn<'a> {
         for (dml, mutations) in &mut self.prewrites {
             match dml {
                 Dml::Ins(inserter) => {
-                    let _ = inserter.commit(self.start_ts, &mutations);
+                    let _ = inserter.commit(self.start_ts, mutations);
                 }
                 Dml::Del(deleter) => {
-                    deleter.commit(self.start_ts, &mutations);
+                    deleter.commit(self.start_ts, mutations);
                 }
                 Dml::Empty => panic!("Dml can't be Empty"),
             }
@@ -2278,11 +2278,11 @@ impl<'a> DagTest<'a> {
         self.client.get_ts()
     }
 
-    fn get_inserter(&mut self) -> Dml {
+    fn get_inserter(&mut self) -> Dml<'_> {
         Dml::Ins(Insert::new(&mut self.client))
     }
 
-    fn get_deleter(&mut self) -> Dml {
+    fn get_deleter(&mut self) -> Dml<'_> {
         Dml::Del(Delete::new(&mut self.client))
     }
 
@@ -2365,7 +2365,7 @@ impl<'a> DagTest<'a> {
             for j in 0..batch_size {
                 let mut container = row_cache.container();
 
-                let _ = row_cache
+                row_cache
                     .add_col(
                         &mut container,
                         &self.table["id"],
@@ -2404,7 +2404,6 @@ impl<'a> DagTest<'a> {
             },
             Err(e) => panic!("get_memtable_snapshot failed: {}", e),
         };
-        // dag_test_snapshot.print_to_info();
         dag_test_snapshot
     }
 
