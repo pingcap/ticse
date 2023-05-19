@@ -1169,7 +1169,7 @@ impl<EK: KvEngine, ER: RaftEngine, T> RaftPollerBuilder<EK, ER, T> {
             if local_state.get_state() == PeerState::Applying {
                 // in case of restart happen when we just write region state to Applying,
                 // but not write raft_local_state to raft rocksdb in time.
-                let change_set =  box_try!(peer_storage::recover_from_applying_state(
+                let change_set = box_try!(peer_storage::recover_from_applying_state(
                     &self.engines,
                     &mut raft_wb,
                     region_id
@@ -1228,7 +1228,7 @@ impl<EK: KvEngine, ER: RaftEngine, T> RaftPollerBuilder<EK, ER, T> {
                 &region,
             )?;
             peer.peer.init_replication_mode(&mut replication_state);
-            peer.schedule_applying_snapshot(change_set);
+            // peer.schedule_applying_snapshot(change_set);
             meta.region_ranges
                 .insert(enc_end_key(&region), region.get_id());
             meta.region_read_progress
