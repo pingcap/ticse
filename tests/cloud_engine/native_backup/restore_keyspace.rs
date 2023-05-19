@@ -34,12 +34,12 @@ fn test_restore_keyspace() {
         .unwrap_or(DEFAULT_LOOP_COUNT);
 
     let cases = vec![
-        // keyspace_id, data_count, shuffle_regions, has_learner, loop_count
-        (1, 1, None, false, 1),
-        (1, 100, None, false, 3),
-        (1, 200, Some(10), false, loop_count),
-        (1, 200, None, true, loop_count), // Don't shuffle regions for stability.
-        (2, 1, None, false, 1),
+        // keyspace_id, data_count, shuffle_regions, has_learner, loop_count, pitr
+        (1, 1, None, false, 1, false),
+        (1, 100, None, false, 3, true),
+        (1, 200, Some(10), false, loop_count, false),
+        (1, 200, None, true, loop_count, true), // Don't shuffle regions for stability.
+        (2, 1, None, false, 1, false),
     ];
 
     let base_dir = tempfile::Builder::new()
@@ -96,7 +96,7 @@ fn test_restore_keyspace() {
     let runtime = Runtime::new().unwrap();
 
     // Run cases.
-    for (case_idx, &(keyspace_id, data_count, shuffle_regions, has_learner, loop_count)) in
+    for (case_idx, &(keyspace_id, data_count, shuffle_regions, has_learner, loop_count, pitr)) in
         cases.iter().enumerate()
     {
         step!("case group: {case_idx}");
@@ -124,6 +124,7 @@ fn test_restore_keyspace() {
                 shuffle_regions,
                 has_learner,
                 &runtime,
+                pitr,
             );
         }
     }
@@ -142,6 +143,7 @@ fn test_restore_keyspace_impl(
     shuffle_regions: Option<usize>,
     has_learner: bool,
     runtime: &Runtime,
+    pitr: bool,
 ) {
     step!("case: {case_name}");
     let mut client = cluster.new_client();
@@ -161,6 +163,15 @@ fn test_restore_keyspace_impl(
         dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
         ..Default::default()
+    };
+    let truncate_ts = if pitr {
+        let ts = client.get_ts();
+        client.put_kv(0..data_count, &i_to_key, i_to_val_142);
+        step!("another writes for pitr done");
+        client.verify_data_with_ref_store();
+        Some(ts.into_inner())
+    } else {
+        None
     };
     let backup_ts = client.get_ts().into_inner();
     // Put more data before backup to verify truncate ts take affect.
@@ -255,7 +266,7 @@ fn test_restore_keyspace_impl(
         s3fs,
         cluster.get_pd_client(),
         runtime,
-        None,
+        truncate_ts,
     )
     .unwrap();
     step!("restore done");
