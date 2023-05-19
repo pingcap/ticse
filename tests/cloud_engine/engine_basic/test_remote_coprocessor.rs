@@ -120,7 +120,7 @@ fn test_basic() {
     dag_test.insert_rows(1002);
 
     let select_key_ranges = vec![dag_test.get_key_range(10, 15)];
-    let snapshot = dag_test.fetch_snapshot(5, select_key_ranges);
+    let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
 
     snapshot.print_to_info();
 }
@@ -151,7 +151,7 @@ fn test_analyze() {
     req.set_tp(REQ_TYPE_ANALYZE);
     req.set_data(analyze_req.write_to_bytes().unwrap());
 
-    let snapshot = dag_test.fetch_snapshot(5, select_key_ranges);
+    let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
     let quota_limiter = Arc::new(QuotaLimiter::default());
 
     match dag_test.execute(snapshot, quota_limiter, req) {
@@ -180,11 +180,11 @@ fn test_checksum() {
     req.set_tp(REQ_TYPE_CHECKSUM);
     req.set_data(checksum.write_to_bytes().unwrap());
 
-    let snapshot = dag_test.fetch_snapshot(5, select_key_ranges);
+    let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
     let quota_limiter = Arc::new(QuotaLimiter::default());
 
     match dag_test.execute(snapshot, quota_limiter, req) {
-        Ok(_) => panic!("Checksum Ok."),
+        Ok(_) => info!("Checksum Ok."),
         Err(e) => panic!("Checksum failed: {:?}!", e),
     }
 }
@@ -1963,8 +1963,11 @@ impl<'a> Insert<'a> {
         start_ts: txn_types::TimeStamp,
         mut row_cache: RowCache,
     ) -> Vec<Mutation> {
-        let mut total_mutations = vec![];
+        assert!(!row_cache.rows().is_empty());
+
+        let mut mutations = vec![];
         let table = row_cache.table();
+        let mut first_key = None;
 
         for row in row_cache.rows() {
             let handle = row
@@ -1976,7 +1979,6 @@ impl<'a> Insert<'a> {
             let keys: Vec<_> = row.keys().cloned().collect();
             let values: Vec<_> = row.values().cloned().collect();
             let value = table::encode_row(&mut EvalContext::default(), values, &keys).unwrap();
-            let mut mutations = vec![];
             let mut m = Mutation::default();
 
             m.set_op(kvproto::kvrpcpb::Op::Put);
@@ -2001,11 +2003,14 @@ impl<'a> Insert<'a> {
                 mutations.push(m);
             }
 
-            total_mutations.extend(mutations.to_owned());
-            self.client.kv_prewrite(mutations, key.to_vec(), start_ts);
+            if first_key.is_none() {
+                first_key = Some(key);
+            }
         }
 
-        total_mutations
+        self.client.kv_prewrite(mutations.clone(), first_key.unwrap().to_vec(), start_ts);
+
+        mutations
     }
 
     fn execute(mut self, row_cache: RowCache) -> txn_types::TimeStamp {

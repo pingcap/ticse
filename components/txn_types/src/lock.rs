@@ -410,13 +410,6 @@ impl Lock {
         ts: TimeStamp,
         bypass_locks: &TsSet,
     ) -> Result<()> {
-        println!(
-            "********************* lock.ts: {}, lock.min_commit_ts: {}, ts: {}",
-            lock.ts.into_inner(),
-            lock.min_commit_ts.into_inner(),
-            ts.into_inner()
-        );
-
         if lock.ts > ts
             || lock.lock_type == LockType::Lock
             || lock.lock_type == LockType::Pessimistic
