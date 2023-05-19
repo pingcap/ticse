@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use api_version::ApiV2;
 use cloud_server::TikvServer;
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{Request, Uri};
