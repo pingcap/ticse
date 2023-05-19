@@ -3151,7 +3151,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+file:///home/sunny/dev/kvproto?branch=tikv-worker-cop#9abf0a42128a3d730319f59453b7017e4049f57a"
+source = "git+file:///home/sunny/dev/kvproto?branch=tikv-worker-cop#4645dc5a0a083c96c7add35778388663a869a55e"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
