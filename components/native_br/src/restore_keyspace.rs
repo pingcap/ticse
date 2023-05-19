@@ -1651,6 +1651,8 @@ impl MergeRanges {
 mod tests {
     use std::collections::{hash_map::Entry, BTreeMap};
 
+    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+
     use super::*;
 
     #[test]
