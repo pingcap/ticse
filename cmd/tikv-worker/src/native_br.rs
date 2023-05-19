@@ -30,6 +30,7 @@ use crate::{
 
 type Result<T> = std::result::Result<T, Error>;
 
+const MIN_PITR_INTERVAL_GAP_SECONDS: i64 = 1; // 1s
 const MAX_RESTORE_CONCURRENCY: usize = 20;
 const MAX_BACKUP_COUNT_PER_PAGE: usize = 1000; // Same with dfs list.
 const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
@@ -169,10 +170,19 @@ async fn get_backup_from_query(
                 .map(|s| s.to_string())
                 .unwrap_or_default();
             if ts.is_empty() {
-                return Err(Error::CheckError("Recover time is emoty".to_string()));
+                return Err(Error::CheckError("Recover time is empty".to_string()));
             }
             let utc_time = NaiveDateTime::parse_from_str(&ts, JSON_TIME_FORMAT)
                 .map(|t| DateTime::<Utc>::from_utc(t, Utc))?;
+            // To avoid the system time gap between tikv-api and pd nodes.
+            if Utc::now().signed_duration_since(utc_time).num_seconds()
+                < MIN_PITR_INTERVAL_GAP_SECONDS
+            {
+                return Err(Error::CheckError(format!(
+                    "Future time {:?} is not supported",
+                    ts
+                )));
+            }
             let tso = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0);
             let backup = manager.get_next_backup_after_ts(&utc_time).await?;
             Ok((backup, Some(tso.into_inner())))
