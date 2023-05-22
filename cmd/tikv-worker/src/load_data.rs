@@ -481,7 +481,8 @@ impl LoadTaskWorker {
                 let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
                 tx.send(res).unwrap();
             });
-            if self.file_idx > self.readers.len() + FLUSH_FILE_CONCURRENCY {
+            if self.file_idx > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
+            {
                 self.recv_reader();
             }
             self.in_mem_size = 0;
