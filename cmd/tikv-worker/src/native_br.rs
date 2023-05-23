@@ -15,7 +15,6 @@ use kvengine::dfs::S3Fs;
 use native_br::{
     backup,
     backup::{BackupConfig, IncrementalBackupFile},
-    restore::RestoreConfig,
     restore_keyspace::restore_keyspace_with_cfg,
 };
 use pd_client::PdClient;
@@ -147,7 +146,7 @@ async fn get_backup_from_query(
     manager: &Arc<NativeBrManger>,
     query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
     restore_type: RestoreType,
-) -> Result<(IncrementalBackupFile, Option<u64>)> {
+) -> Result<BackupFileFilter> {
     match restore_type {
         RestoreType::Normal => {
             let backup_id = match get_u64_param(query_pairs, "backup_id") {
@@ -164,7 +163,7 @@ async fn get_backup_from_query(
             if backup_name != backup.created_at().format(BACKUP_NAME_FORMAT).to_string() {
                 return Err(Error::CheckError("Backup ID is invalid".to_string()));
             }
-            Ok((backup, None))
+            Ok(BackupFileFilter::ExistFile(backup))
         }
         RestoreType::Pitr => {
             let ts = query_pairs
@@ -185,9 +184,10 @@ async fn get_backup_from_query(
                     ts
                 )));
             }
-            let tso = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0);
-            let backup = manager.get_next_backup_after_ts(&utc_time).await?;
-            Ok((backup, Some(tso.into_inner())))
+            match manager.get_next_backup_after_ts(&utc_time).await? {
+                Some(f) => Ok(BackupFileFilter::ExistFile(f)),
+                None => Ok(BackupFileFilter::InstantBackup(utc_time)),
+            }
         }
     }
 }
@@ -272,19 +272,17 @@ async fn handle_restore_keyspace_impl(
                     format!("Fail to get backup {:?}", backup.unwrap_err()),
                 ));
             }
-            let (backup, ts) = backup.unwrap();
+            let backup = backup.unwrap();
             debug!(
                 "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace_tag, restore_id, backup
             );
-
             match manager.restore_keyspace(
                 restore_id,
                 source_keyspace,
                 target_keyspace.clone(),
-                backup.name().to_string(),
+                backup.clone(),
                 restore_type,
-                ts,
             ) {
                 Ok(true) => {
                     info!(
@@ -469,6 +467,12 @@ pub(crate) async fn handle_native_br_whitelist(
     }
 }
 
+#[derive(Clone, Debug)]
+enum BackupFileFilter {
+    ExistFile(IncrementalBackupFile),
+    InstantBackup(DateTime<Utc>),
+}
+
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 struct BackupItem {
@@ -647,13 +651,12 @@ impl BrContext {
 
     fn restore_keyspace(
         &self,
-        config: RestoreConfig,
+        config: Config,
         restore_id: u64,
         keyspace_name: String,
         target_keyspace_name: String,
-        backup_name: String,
+        backup_filter: BackupFileFilter,
         restore_type: RestoreType,
-        truncate_ts: Option<u64>,
     ) -> Result<()> {
         let ob_start_time = Instant::now();
 
@@ -665,11 +668,22 @@ impl BrContext {
             None,
         )?;
 
+        let (backup_file, truncate_ts) = match backup_filter {
+            BackupFileFilter::ExistFile(f) => (f, None),
+            BackupFileFilter::InstantBackup(utc_time) => {
+                debug_assert!(restore_type == RestoreType::Pitr);
+                let backup_config = config.to_backup_config();
+                let backup = self.trigger_backup(backup_config, Duration::from_secs(30))?;
+                let tso = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0);
+                (backup, Some(tso.into_inner()))
+            }
+        };
+
         let res = match restore_keyspace_with_cfg(
-            config,
+            config.to_restore_config(),
             &keyspace_name,
             &target_keyspace_name,
-            &backup_name,
+            backup_file.name(),
             self.working_path.as_deref(),
             self.s3fs.clone(),
             self.pd_client.clone(),
@@ -717,6 +731,7 @@ impl BrContext {
         Ok(())
     }
 
+    // TODO: Add frequency limit, like at most 1 backup per minute.
     fn trigger_backup(
         &self,
         config: BackupConfig,
@@ -750,7 +765,7 @@ impl BrContext {
                             .unwrap();
                     }
                     Err(e) => {
-                        error!("Backup fail before pitr keyspace {:?}", e);
+                        error!("Backup fail before keyspace pitr {:?}", e);
                     }
                 }
             }
@@ -849,9 +864,8 @@ impl NativeBrManger {
         restore_id: u64,
         keyspace_name: String,
         target_keyspace_name: String,
-        backup_name: String,
+        backup_filter: BackupFileFilter,
         restore_type: RestoreType,
-        truncate_ts: Option<u64>,
     ) -> Result<bool> {
         if self.get_all_restore_task().len() >= MAX_RESTORE_CONCURRENCY {
             return Err(Error::ReachConcurrencyLimit(MAX_RESTORE_CONCURRENCY));
@@ -865,16 +879,15 @@ impl NativeBrManger {
             None,
         )? {
             let context = self.context.clone();
-            let restore_config = self.config.read().unwrap().to_restore_config();
+            let config = self.config.read().unwrap().clone();
             thread::spawn(move || {
                 context.restore_keyspace(
-                    restore_config,
+                    config,
                     restore_id,
                     keyspace_name,
                     target_keyspace_name,
-                    backup_name,
+                    backup_filter,
                     restore_type,
-                    truncate_ts,
                 )
             });
             Ok(true)
@@ -931,19 +944,16 @@ impl NativeBrManger {
             .is_allowed(keyspace)
     }
 
-    async fn get_next_backup_after_ts(&self, ts: &DateTime<Utc>) -> Result<IncrementalBackupFile> {
+    async fn get_next_backup_after_ts(
+        &self,
+        ts: &DateTime<Utc>,
+    ) -> Result<Option<IncrementalBackupFile>> {
         let (backup_files, _) = self.list_backups(ts, 1).await?;
         if backup_files.is_empty() {
-            // trigger a new backup
-            self.trigger_backup(Duration::from_secs(30))
+            Ok(None)
         } else {
-            Ok(backup_files.first().unwrap().to_owned())
+            Ok(Some(backup_files.first().unwrap().to_owned()))
         }
-    }
-
-    fn trigger_backup(&self, timeout: Duration) -> Result<IncrementalBackupFile> {
-        self.context
-            .trigger_backup(self.config.read().unwrap().to_backup_config(), timeout)
     }
 }
 
