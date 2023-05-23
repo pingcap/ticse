@@ -18,6 +18,7 @@ use hyper::Body;
 use kvengine::{
     dfs,
     dfs::Options,
+    stats::ShardStats,
     table::{
         sstable::{Builder, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
         Value,
@@ -565,6 +566,7 @@ impl LoadTaskWorker {
         let mut merge_iter = MergeIterator::new(readers);
         let mut sst_metas = vec![];
         let mut errs = vec![];
+        let mut inner_key_off = None;
         while merge_iter.valid() {
             let batch = self.read_batch(&mut merge_iter)?;
             if self.scheduler.is_canceled() {
@@ -574,7 +576,13 @@ impl LoadTaskWorker {
                 break;
             }
             let file_id = self.alloc_file_id();
-            self.spawn_build_file(file_id, batch, tx.clone(), compression_type);
+            self.spawn_build_file(
+                file_id,
+                batch,
+                tx.clone(),
+                compression_type,
+                &mut inner_key_off,
+            );
             sent_count += 1;
             if sent_count > CREATE_FILE_CONCURRENCY {
                 recv_count += 1;
@@ -615,9 +623,21 @@ impl LoadTaskWorker {
         mut batch: BytesMut,
         sender: Sender<Result<SstMeta>>,
         compression_type: u8,
+        inner_key_off: &mut Option<usize>,
     ) {
         let ctx = self.ctx.clone();
         let start_ts = self.task_ctx.start_ts;
+        if inner_key_off.is_none() {
+            let first_key_len = (&batch[0..]).get_u16_le() as usize;
+            let first_key = &batch[2..2 + first_key_len];
+            let region_id = ctx.pd.get_region(first_key).unwrap().get_id();
+            let shard_stats = ctx
+                .runtime
+                .block_on(get_shard_stats(&ctx.pd, region_id))
+                .unwrap();
+            *inner_key_off = Some(shard_stats.inner_key_off);
+        }
+        let inner_key_off = inner_key_off.unwrap();
         self.ctx.runtime.spawn(async move {
             info!("{} start build sst file {}", start_ts, file_id);
             let mut builder = Builder::new(
@@ -637,7 +657,8 @@ impl LoadTaskWorker {
                 offset += 4;
                 let val = &batch[offset..offset + val_len];
                 offset += val_len;
-                builder.add(key, &Value::decode(val), None);
+                // build inner_key to sst
+                builder.add(&key[inner_key_off..], &Value::decode(val), None);
                 entries += 1;
             }
             batch.clear();
@@ -875,6 +896,31 @@ async fn ingest_files_to_leader(
         }
         return Ok(());
     }
+}
+
+async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardStats> {
+    let http_client = hyper::client::Client::new();
+    let store_id = get_leader_store(&pd, shard_id).await?;
+    let store = pd.get_store_async(store_id).await?;
+    let uri = Uri::from_str(&format!(
+        "http://{}/kvengine/{}",
+        &store.status_address, shard_id
+    ))
+    .unwrap();
+    let req = Request::get(uri).body(Body::from(""))?;
+    let resp = http_client.request(req).await?;
+    if !resp.status().is_success() {
+        let body = hyper::body::to_bytes(resp.into_body()).await?;
+        let shard_stats: ShardStats = serde_json::from_slice(&body).unwrap();
+        if shard_stats.id == 0 {
+            return Err(Error::RegionNotFound(shard_id));
+        }
+        return Ok(shard_stats);
+    }
+    Err(Error::Other(format!(
+        "get shard stats failed, http code {}",
+        resp.status()
+    )))
 }
 
 async fn get_leader_store(pd: &Arc<dyn PdClient>, region_id: u64) -> Result<u64> {
