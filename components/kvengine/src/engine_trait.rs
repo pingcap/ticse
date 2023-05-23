@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use core::any::Any;
 use std::{collections::BTreeMap, ops::Deref, path::Path};
 
 use engine_traits::{
@@ -218,7 +219,8 @@ impl KvEngine for Engine {
         panic!()
     }
     fn bad_downcast<T: 'static>(&self) -> &T {
-        panic!()
+        let e: &dyn Any = &self.core;
+        e.downcast_ref().expect("bad engine downcast")
     }
     fn flush_metrics(&self, instance: &str) {
         metrics::flush_engine_properties(self, instance);

@@ -948,9 +948,17 @@ impl SstImporter {
                     prefix: new_prefix.to_vec(),
                 })?;
 
+        let mut inner_key_off = 0;
+
         if request_type == DownloadRequestType::Keyspace {
             range_start = keys::rewrite::encode_bound(range_start);
             range_end = keys::rewrite::encode_bound(range_end);
+
+            // FIXME: avoid using bad_downcast trait, it would be removed in future.
+            let en = engine.bad_downcast::<Arc<kvengine::EngineCore>>();
+            if let Some(shard) = en.get_shard(meta.get_region_id()) {
+                inner_key_off = shard.range.inner_key_off;
+            }
         }
 
         let start_rename_rewrite = Instant::now();
@@ -1026,7 +1034,9 @@ impl SstImporter {
         // perform iteration and key rewrite.
         let mut data_key = keys::DATA_PREFIX_KEY.to_vec();
         let data_key_prefix_len = data_key.len();
-        let mut user_key = new_prefix.to_vec();
+
+        // remove the keyspace prefix from the user key.
+        let mut user_key = new_prefix[inner_key_off..].to_vec();
         let user_key_prefix_len = user_key.len();
         let mut first_key = None;
 
