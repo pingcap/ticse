@@ -233,6 +233,21 @@ impl ClusterClient {
         self.max_ts.load(Ordering::Relaxed)
     }
 
+    pub fn kv_mutate(&mut self, muts: Vec<Mutation>) -> Result<()> {
+        assert!(!muts.is_empty());
+        let keys = muts
+            .iter()
+            .map(|m| m.get_key().to_vec())
+            .collect::<Vec<_>>();
+        let start_ts = self.get_ts();
+        self.kv_prewrite(muts, keys[0].clone(), start_ts);
+
+        let commit_ts = self.get_ts();
+        self.kv_commit(keys, start_ts, commit_ts);
+        self.set_max_ts(commit_ts.into_inner());
+        Ok(())
+    }
+
     pub fn kv_prewrite(&mut self, muts: Vec<Mutation>, pk: Vec<u8>, ts: TimeStamp) {
         let groups = self.group_mutations_by_region(muts);
         for (id_ver, group_muts) in groups {

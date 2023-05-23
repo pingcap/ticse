@@ -1,5 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod test_all;
 mod test_native_br;
 
 use std::{
@@ -15,10 +16,11 @@ use futures::executor::block_on;
 use kvengine::dfs::DFSConfig;
 use kvproto::pdpb::CheckPolicy;
 use pd_client::PdClient;
-use rand::{Rng, RngCore};
+use rand::{prelude::SliceRandom, Rng, RngCore};
 use tempfile::TempDir;
 use test_cloud_server::{
-    client::ClusterClient, oss::ObjectStorageService, scheduler::Scheduler, try_wait, ServerCluster,
+    client::ClusterClient, keyspace::ClusterKeyspaceClient, oss::ObjectStorageService,
+    scheduler::Scheduler, try_wait, try_wait_result, ServerCluster,
 };
 use test_pd_client::TestPdClient;
 use tikv::config::TikvConfig;
@@ -37,6 +39,7 @@ lazy_static::lazy_static! {
     pub static ref NODE_RESTART_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref BACKUP_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref RESTORE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref KEYSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(60);
@@ -225,7 +228,7 @@ pub(crate) fn spawn_gc_worker(pd_client: Arc<TestPdClient>, timeout: Duration) -
     })
 }
 
-pub(crate) fn spawn_keyspace_write(
+pub(crate) fn spawn_keyspace_write_deprecated(
     idx: usize,
     mut client: ClusterClient,
     keyspace_count: usize,
@@ -256,6 +259,57 @@ pub(crate) fn spawn_keyspace_write(
         }
         info!("keyspace write thread {} exit", idx);
     })
+}
+
+pub(crate) fn spawn_keyspace_write(
+    idx: usize,
+    mut client: ClusterKeyspaceClient,
+    timeout: Duration,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        // Make sure each write thread don't conflict with others.
+        let begin = idx * 2000;
+        let end = begin + 2000 - 10;
+        let start_time = Instant::now();
+        let mut rng = rand::thread_rng();
+        while start_time.saturating_elapsed() < timeout {
+            let keyspace = client.keyspace_manager().get_random_keyspace(&mut rng);
+            let i = rng.gen_range(begin..end);
+            if rng.gen_ratio(2, 3) {
+                client
+                    .keyspace_put_kv(keyspace, i..(i + 10), i_to_key, i_to_val)
+                    .unwrap();
+            } else {
+                client
+                    .keyspace_del_kv(keyspace, i..(i + 10), i_to_key)
+                    .unwrap();
+            };
+            WRITE_COUNTER.fetch_add(10, Ordering::SeqCst);
+        }
+        info!("keyspace write thread {} exit", idx);
+    })
+}
+
+pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
+    let mut rng = rand::thread_rng();
+    sleep(Duration::from_secs(rng.gen_range(0..10)));
+
+    // Wait for leader election before another restart.
+    try_wait_result(
+        || {
+            let stats = cluster.get_data_stats();
+            (stats.check_leader(), stats)
+        },
+        10,
+    )
+    .0
+    .expect("check leader failed");
+
+    let nodes = cluster.get_nodes();
+    let node_id = *nodes.choose(&mut rng).unwrap();
+    let sleep_sec = rng.gen_range(1..5);
+    cluster.restart_node(node_id, Duration::from_secs(sleep_sec));
+    NODE_RESTART_COUNTER.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn i_to_key(i: usize) -> Vec<u8> {
