@@ -900,7 +900,7 @@ async fn ingest_files_to_leader(
 
 async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardStats> {
     let http_client = hyper::client::Client::new();
-    let store_id = get_leader_store(&pd, shard_id).await?;
+    let store_id = get_leader_store(pd, shard_id).await?;
     let store = pd.get_store_async(store_id).await?;
     let uri = Uri::from_str(&format!(
         "http://{}/kvengine/{}",
@@ -909,7 +909,7 @@ async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardS
     .unwrap();
     let req = Request::get(uri).body(Body::from(""))?;
     let resp = http_client.request(req).await?;
-    if !resp.status().is_success() {
+    if resp.status().is_success() {
         let body = hyper::body::to_bytes(resp.into_body()).await?;
         let shard_stats: ShardStats = serde_json::from_slice(&body).unwrap();
         if shard_stats.id == 0 {
