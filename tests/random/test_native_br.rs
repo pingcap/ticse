@@ -382,6 +382,11 @@ pub(crate) fn spawn_restore_keyspace(
             {
                 let lock = keyspace_manager.get_keyspace_lock(keyspace);
                 let _guard = lock.lock_for_restore_with_verify();
+
+                client
+                    .verify_keyspace_with_ref_store(target_keyspace)
+                    .expect("verify_keyspace_with_ref_store (before restore)");
+
                 do_restore_keyspace(
                     pd_client.clone(),
                     &runtime,
@@ -390,16 +395,16 @@ pub(crate) fn spawn_restore_keyspace(
                     target_keyspace,
                     &backup_name,
                 );
-
                 keyspace_manager.ref_stores().restore_keyspace(
                     keyspace,
                     &backup_name,
                     target_keyspace,
                 );
+
                 // To find data corruption early, and generate read workload as well.
                 client
                     .verify_keyspace_with_ref_store(target_keyspace)
-                    .expect("verify_keyspace_with_ref_store");
+                    .expect("verify_keyspace_with_ref_store (after restore)");
             }
             info!(
                 "restore keyspace {}->{} from backup {} success",
