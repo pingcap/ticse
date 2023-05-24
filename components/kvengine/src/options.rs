@@ -60,7 +60,7 @@ impl Default for Options {
             preparation_concurrency: Default::default(),
             max_mem_table_size: 96 << 20,
             allow_fallback_local: true,
-            min_blob_size: 500,
+            min_blob_size: 0,
             max_blob_table_size: 64 * 1024 * 1024,
             blob_table_gc_ratio: 0.5,
             blob_prefetch_size: 256 * 1024,
