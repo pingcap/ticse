@@ -954,11 +954,7 @@ impl SstImporter {
             range_start = keys::rewrite::encode_bound(range_start);
             range_end = keys::rewrite::encode_bound(range_end);
 
-            // FIXME: avoid using bad_downcast trait, it would be removed in future.
-            let en = engine.bad_downcast::<Arc<kvengine::EngineCore>>();
-            if let Some(shard) = en.get_shard(meta.get_region_id()) {
-                inner_key_off = shard.range.inner_key_off;
-            }
+            inner_key_off = engine.get_inner_key_off(meta.get_region_id());
         }
 
         let start_rename_rewrite = Instant::now();

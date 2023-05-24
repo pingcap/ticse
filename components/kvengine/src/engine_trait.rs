@@ -225,6 +225,13 @@ impl KvEngine for Engine {
     fn flush_metrics(&self, instance: &str) {
         metrics::flush_engine_properties(self, instance);
     }
+    fn get_inner_key_off(&self, shard_id: u64) -> usize {
+        if let Some(shard) = self.core.get_shard(shard_id) {
+            shard.range.inner_key_off
+        } else {
+            0
+        }
+    }
 }
 
 impl Peekable for Engine {
