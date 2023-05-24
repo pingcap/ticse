@@ -2613,36 +2613,36 @@ fn major_compact(
             continue;
         }
         let mut iter = table::new_merge_iterator(iters, false);
-        // let (sst_creates, blob_table_creates) = compact_for_cf(
-        //     req.shard_id,
-        //     &mut iter,
-        //     req.start.as_slice(),
-        //     req.end.as_slice(),
-        //     req.safe_ts,
-        //     fs.clone(),
-        //     opts,
-        //     compression_lvl,
-        //     cf,
-        //     CF_LEVELS[cf] as u32,
-        //     &mut assigned_ids,
-        //     &major_compaction.sst_config,
-        //     &Some(major_compaction.blob_table_config),
-        //     // keep_latest_obsolete_tombstone=
-        //     false,
-        //     &blob_tables,
-        // )?;
-        let (sst_creates, blob_table_creates) = major_compact_for_cf(
-            req,
-            major_compaction,
-            fs.clone(),
-            compression_lvl,
-            opts,
-            cf,
+        let (sst_creates, blob_table_creates) = compact_for_cf(
+            req.shard_id,
             &mut iter,
-            &blob_tables,
-            &mut assigned_ids,
+            req.inner_start(),
+            req.inner_end(),
+            req.safe_ts,
+            fs.clone(),
+            opts,
+            compression_lvl,
+            cf,
             CF_LEVELS[cf] as u32,
+            &mut assigned_ids,
+            &major_compaction.sst_config,
+            &Some(major_compaction.blob_table_config),
+            // keep_latest_obsolete_tombstone=
+            false,
+            &blob_tables,
         )?;
+        // let (sst_creates, blob_table_creates) = major_compact_for_cf(
+        //     req,
+        //     major_compaction,
+        //     fs.clone(),
+        //     compression_lvl,
+        //     opts,
+        //     cf,
+        //     &mut iter,
+        //     &blob_tables,
+        //     &mut assigned_ids,
+        //     CF_LEVELS[cf] as u32,
+        // )?;
         for sst_create in sst_creates {
             ret.mut_sstable_change()
                 .mut_table_creates()
