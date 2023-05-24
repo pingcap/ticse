@@ -77,12 +77,12 @@ fn test_region_merge_isolated_peer() {
     let isolated_node_id = node_ids
         .iter()
         .find(|node_id| {
-            let store_id = cluster.get_store_id(**node_id);
+            let store_id = cluster.get_store_id(**node_id).unwrap();
             find_peer(&left, store_id).is_none()
         })
         .unwrap()
         .to_owned();
-    let isolated_store_id = cluster.get_store_id(isolated_node_id);
+    let isolated_store_id = cluster.get_store_id(isolated_node_id).unwrap();
     let learner_peer = new_learner_peer(isolated_store_id, 2);
 
     pd_client.must_add_peer(left_id, learner_peer.clone());
@@ -116,7 +116,7 @@ fn test_region_merge_isolated_peer() {
         10
     ));
 
-    cluster.get_data_stats().check_data().unwrap();
+    cluster.get_data_stats().check_data(2.0).unwrap();
     client.verify_data_with_ref_store();
     cluster.stop();
 }

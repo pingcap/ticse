@@ -60,7 +60,7 @@ impl KeyspaceManager {
     pub fn get_keyspace_lock(&self, keyspace_id: u32) -> KeyspaceLockHelper {
         KeyspaceLockHelper {
             backup_lock: self.backup_lock.clone(),
-            inner: self.keyspace_inner_locks.get(&keyspace_id).unwrap().clone(),
+            keyspace_inner: self.keyspace_inner_locks.get(&keyspace_id).unwrap().clone(),
         }
     }
 
@@ -77,15 +77,20 @@ impl KeyspaceManager {
 /// Note: must keep order of locks acquiring to avoid deadlock.
 pub struct KeyspaceLockHelper {
     backup_lock: Arc<RwLock<()>>,
-    inner: Arc<KeyspaceInnerLock>,
+    keyspace_inner: Arc<KeyspaceInnerLock>,
 }
 
 impl KeyspaceLockHelper {
     /// Get locks for write workload.
-    pub fn lock_for_write(&self) -> (RwLockReadGuard<'_, ()>, RwLockReadGuard<'_, ()>) {
+    /// Returns `None` if failed to acquire keyspace write lock. The caller can
+    /// retry another keyspace.
+    pub fn try_lock_for_write(&self) -> Option<(RwLockReadGuard<'_, ()>, RwLockReadGuard<'_, ()>)> {
         let backup_guard = self.backup_lock.rl();
-        let write_guard = self.inner.write.rl();
-        (backup_guard, write_guard)
+        let write_guard = self.keyspace_inner.write.try_read();
+        if let Ok(write_guard) = write_guard {
+            return Some((backup_guard, write_guard));
+        }
+        None
     }
 
     /// Get locks for restore with verification workload.
@@ -97,15 +102,16 @@ impl KeyspaceLockHelper {
         MutexGuard<'_, ()>,
     ) {
         let backup_guard = self.backup_lock.rl();
-        let write_guard = self.inner.write.wl();
-        let restore_guard = self.inner.restore.lock().unwrap();
+        let write_guard = self.keyspace_inner.write.wl();
+        let restore_guard = self.keyspace_inner.restore.lock().unwrap();
         (backup_guard, write_guard, restore_guard)
     }
 
     /// Get locks for restore without verification workload.
+    /// Do not acquire write lock so that write workloads are not blocked.
     pub fn lock_for_restore_without_verify(&self) -> (RwLockReadGuard<'_, ()>, MutexGuard<'_, ()>) {
         let backup_guard = self.backup_lock.rl();
-        let restore_guard = self.inner.restore.lock().unwrap();
+        let restore_guard = self.keyspace_inner.restore.lock().unwrap();
         (backup_guard, restore_guard)
     }
 }
@@ -152,9 +158,6 @@ impl ClusterKeyspaceClient {
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
     {
-        let lock = self.keyspace_manager.get_keyspace_lock(keyspace_id);
-        let _guard = lock.lock_for_write();
-
         let mut mutations = vec![];
         for i in rng {
             let mut m = Mutation::default();
@@ -165,7 +168,9 @@ impl ClusterKeyspaceClient {
         }
         self.kv_mutate(mutations.clone())?;
 
-        self.keyspace_put_kv_in_ref_store(keyspace_id, mutations);
+        self.keyspace_manager
+            .ref_stores()
+            .keyspace_put_kv(keyspace_id, mutations);
         Ok(())
     }
 
@@ -178,9 +183,6 @@ impl ClusterKeyspaceClient {
     where
         F: Fn(usize) -> Vec<u8>,
     {
-        let lock = self.keyspace_manager.get_keyspace_lock(keyspace_id);
-        let _guard = lock.lock_for_write();
-
         let mut mutations = vec![];
         for i in rng {
             let mut m = Mutation::default();
@@ -190,20 +192,10 @@ impl ClusterKeyspaceClient {
         }
         self.kv_mutate(mutations.clone())?;
 
-        self.keyspace_del_kv_in_ref_store(keyspace_id, mutations);
-        Ok(())
-    }
-
-    fn keyspace_put_kv_in_ref_store(&mut self, keyspace_id: u32, mutations: Vec<Mutation>) {
-        self.keyspace_manager
-            .ref_stores()
-            .keyspace_put_kv(keyspace_id, mutations);
-    }
-
-    fn keyspace_del_kv_in_ref_store(&mut self, keyspace_id: u32, mutations: Vec<Mutation>) {
         self.keyspace_manager
             .ref_stores()
             .keyspace_del_kv(keyspace_id, mutations);
+        Ok(())
     }
 
     pub fn verify_keyspace_with_ref_store(&mut self, keyspace_id: u32) -> Result<usize> {
@@ -275,6 +267,8 @@ impl KeyspaceRefStores {
         if let Some(keyspace_backup) = keyspace_backup {
             *target_ref_store = keyspace_backup.clone();
         } else {
+            // TODO: test for key not found. Clear ref store will not do the verification
+            // actually.
             target_ref_store.clear();
         }
     }
@@ -291,6 +285,7 @@ impl KeyspaceRefStores {
         let ref_store = self.get_keyspace_ref_store(keyspace_id);
         let mut ref_store = ref_store.lock().unwrap();
         for m in mutations {
+            // TODO: verify key not found.
             ref_store.remove(m.get_key());
         }
     }

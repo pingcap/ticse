@@ -8,7 +8,7 @@ use rand::Rng;
 use test_cloud_server::{try_wait_result, ServerCluster};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    error, info,
+    info,
     time::Instant,
 };
 use txn_types::Key;
@@ -22,9 +22,7 @@ use crate::{
     NODE_RESTART_COUNTER, RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
 };
 
-// Number of keyspaces should not be large, for testing on the same keyspace
-// repeatedly.
-const INITIAL_KEYSPACE_COUNT: usize = 5;
+const INITIAL_KEYSPACE_COUNT: usize = 10;
 const NODES_COUNT: usize = 4;
 const RESTORE_CONCURRENCY: usize = 2;
 
@@ -71,9 +69,10 @@ fn test_random_all() {
         ));
     }
 
-    // Restart nodes.
+    // Main loop.
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TIMEOUT {
+        // Restart nodes.
         random_node_restart(&mut cluster);
     }
 
@@ -173,22 +172,21 @@ fn prepare_cluster(
 }
 
 fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref store */ {
+    let compaction_score_threshold = 20.0; // TODO: investigate why compaction_score is high.
     // Check statistics.
     let (res, data_stats) = try_wait_result(
         || {
             let stats = cluster.get_data_stats();
-            (stats.check_data(), stats)
+            (stats.check_data(compaction_score_threshold), stats)
         },
         20,
     );
-    if let Err(str) = res {
-        if str.contains("compaction score too large") {
-            // TODO: investigate why compaction score too large
-            error!("{}, {:?}", str, data_stats);
-        } else {
-            panic!("{}, {:?}", str, data_stats);
-        }
-    }
+    assert!(
+        res.is_ok(),
+        "check_data failed: {:?}, stats: {:?}",
+        res,
+        data_stats
+    );
     data_stats
         .check_buckets(&cluster.get_pd_client(), REGION_BUCKET_SIZE.0)
         .unwrap();
@@ -196,7 +194,7 @@ fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref 
     // Verify data.
     let mut client = cluster.new_keyspace_client();
     let records_cnt = client.verify_all_keyspaces().expect("verify all keyspaces");
-    assert!(records_cnt > 0, "no records in ref store");
+    assert!(records_cnt > 1000, "too few records in ref store");
 
     // Check BR.
     check_br();

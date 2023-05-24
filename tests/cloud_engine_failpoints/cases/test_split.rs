@@ -24,7 +24,7 @@ fn test_remove_peer_after_split() {
     let region = pd_client.get_region(&[]).unwrap();
     client.split(&i_to_key(50));
     // Try to destroy the parent region.
-    let store_id = cluster.get_store_id(node_ids[2]);
+    let store_id = cluster.get_store_id(node_ids[2]).unwrap();
     let peer = find_peer(&region, store_id).unwrap();
     pd_client.must_remove_peer(region.get_id(), peer.clone());
     // And then move the region back.

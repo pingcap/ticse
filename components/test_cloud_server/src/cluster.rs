@@ -101,7 +101,7 @@ impl ServerCluster {
         }
     }
 
-    /// `update_conf` is based on the config created in ServerCluster::new().
+    /// `update_conf` is based on the existed config.
     pub fn start_node<F>(&mut self, node_id: u16, update_conf: F)
     where
         F: Fn(u16, &mut TikvConfig),
@@ -137,8 +137,8 @@ impl ServerCluster {
         self.channels.keys().copied().collect()
     }
 
-    pub fn get_store_id(&self, node_id: u16) -> u64 {
-        self.servers.get(&node_id).unwrap().get_store_id()
+    pub fn get_store_id(&self, node_id: u16) -> Option<u64> {
+        self.servers.get(&node_id).map(|s| s.get_store_id())
     }
 
     pub fn get_pd_client(&self) -> Arc<TestPdClient> {
@@ -162,11 +162,13 @@ impl ServerCluster {
     }
 
     pub fn restart_node(&mut self, node_id: u16, stop_dur: Duration) {
+        let store_id = self.get_store_id(node_id);
         self.stop_node(node_id);
-        info!("node {} stopped", node_id);
+        info!("node {} (store {:?}) stopped", node_id, store_id);
+
         std::thread::sleep(stop_dur);
         self.start_node(node_id, |_, _| {});
-        info!("node {} restarted", node_id);
+        info!("node {} (store {:?}) restarted", node_id, store_id);
     }
 
     pub fn get_kvengine(&self, node_id: u16) -> kvengine::Engine {
@@ -406,8 +408,8 @@ where
     false
 }
 
-/// A extended version of `try_wait` which can save and return an extra return
-/// value of `f`.
+/// A extended version of `try_wait` which can save and return an extra value
+/// from `f`.
 pub fn try_wait_result<F, T, E>(mut f: F, seconds: usize) -> (std::result::Result<(), E>, T)
 where
     F: FnMut() -> (std::result::Result<(), E>, T),
@@ -445,11 +447,13 @@ impl ClusterDataStats {
         }
     }
 
-    pub fn check_data(&self) -> Result<(), String> {
+    pub fn check_data(&self, compaction_score_threshold: f64) -> Result<(), String> {
         for stats in self.regions.values() {
             let map_err_fn = |e| format!("err {} stats: {:?}", e, stats);
             stats.check_consistency().map_err(map_err_fn)?;
-            stats.check_healthy().map_err(map_err_fn)?;
+            stats
+                .check_healthy(compaction_score_threshold)
+                .map_err(map_err_fn)?;
         }
         Ok(())
     }
@@ -561,7 +565,7 @@ impl RegionShardStats {
         Ok(item.unwrap())
     }
 
-    fn check_healthy(&self) -> Result<(), String> {
+    fn check_healthy(&self, compaction_score_threshold: f64) -> Result<(), String> {
         let stats = self.get_leader_stats()?;
         if stats.mem_table_count > 1 {
             return Err(format!(
@@ -572,10 +576,10 @@ impl RegionShardStats {
         if !stats.flushed {
             return Err("not initial flushed".into());
         }
-        if stats.compaction_score > 2.0 {
+        if stats.compaction_score > compaction_score_threshold {
             return Err(format!(
-                "compaction score too large: {}",
-                stats.compaction_score
+                "compaction score too large: {}, threshold: {}",
+                stats.compaction_score, compaction_score_threshold
             ));
         }
         Ok(())

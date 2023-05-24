@@ -132,13 +132,13 @@ fn test_random_merge() {
     let ok = try_wait(
         || {
             let data_stats = cluster.get_data_stats();
-            data_stats.check_data().is_ok()
+            data_stats.check_data(2.0).is_ok()
         },
         10,
     );
     let data_stats = cluster.get_data_stats();
     if !ok {
-        data_stats.check_data().unwrap();
+        data_stats.check_data(2.0).unwrap();
     }
     data_stats
         .check_buckets(&pd_client, bucket_size_kb * 1024)
@@ -274,16 +274,25 @@ pub(crate) fn spawn_keyspace_write(
         let mut rng = rand::thread_rng();
         while start_time.saturating_elapsed() < timeout {
             let keyspace = client.keyspace_manager().get_random_keyspace(&mut rng);
-            let i = rng.gen_range(begin..end);
-            if rng.gen_ratio(2, 3) {
-                client
-                    .keyspace_put_kv(keyspace, i..(i + 10), i_to_key, i_to_val)
-                    .unwrap();
-            } else {
-                client
-                    .keyspace_del_kv(keyspace, i..(i + 10), i_to_key)
-                    .unwrap();
-            };
+            {
+                let lock = client.keyspace_manager().get_keyspace_lock(keyspace);
+                let guard = lock.try_lock_for_write();
+                if guard.is_none() {
+                    continue;
+                }
+                let _guard = guard.unwrap();
+
+                let i = rng.gen_range(begin..end);
+                if rng.gen_ratio(2, 3) {
+                    client
+                        .keyspace_put_kv(keyspace, i..(i + 10), i_to_key, i_to_val)
+                        .unwrap();
+                } else {
+                    client
+                        .keyspace_del_kv(keyspace, i..(i + 10), i_to_key)
+                        .unwrap();
+                };
+            }
             WRITE_COUNTER.fetch_add(10, Ordering::SeqCst);
         }
         info!("keyspace write thread {} exit", idx);
@@ -307,7 +316,7 @@ pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
 
     let nodes = cluster.get_nodes();
     let node_id = *nodes.choose(&mut rng).unwrap();
-    let sleep_sec = rng.gen_range(1..5);
+    let sleep_sec = rng.gen_range(0..3);
     cluster.restart_node(node_id, Duration::from_secs(sleep_sec));
     NODE_RESTART_COUNTER.fetch_add(1, Ordering::Relaxed);
 }

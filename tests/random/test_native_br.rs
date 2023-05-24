@@ -17,7 +17,7 @@ use test_cloud_server::{
 };
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    error, info,
+    info,
     time::Instant,
     warn,
 };
@@ -129,7 +129,7 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
         if rng.gen_ratio(1, 5) {
             let node_id = *nodes.choose(&mut rng).unwrap();
             info!(
-                "stop node {}, store_id {}",
+                "stop node {}, store_id {:?}",
                 node_id,
                 cluster.get_store_id(node_id)
             );
@@ -146,7 +146,7 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
             info!("start node {}", node_id);
             cluster.start_node(node_id, update_conf_fn);
             info!(
-                "finish start node {}, store_id {}, current nodes {:?}",
+                "finish start node {}, store_id {:?}, current nodes {:?}",
                 node_id,
                 cluster.get_store_id(node_id),
                 cluster.get_nodes()
@@ -198,22 +198,20 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
     for handle in handles {
         handle.join().unwrap();
     }
+    // TODO: investigate why compaction score too large
+    let compaction_score_threshold = 20.0;
     let ok = try_wait(
         || {
             let data_stats = cluster.get_data_stats();
-            data_stats.check_data().is_ok()
+            data_stats.check_data(compaction_score_threshold).is_ok()
         },
         20,
     );
     if !ok {
-        if let Err(str) = cluster.get_data_stats().check_data() {
-            if str.contains("compaction score too large") {
-                // TODO: investigate why compaction score too large
-                error!("{}", str);
-            } else {
-                panic!("{}", str);
-            }
-        }
+        cluster
+            .get_data_stats()
+            .check_data(compaction_score_threshold)
+            .unwrap();
     }
 
     // TODO: verify data
@@ -379,6 +377,8 @@ pub(crate) fn spawn_restore_keyspace(
             let keyspace = keyspace_manager.get_random_keyspace(&mut rng);
             // TODO: test data branching.
             let target_keyspace = keyspace;
+
+            // TODO: test without blocking write workloads.
             {
                 let lock = keyspace_manager.get_keyspace_lock(keyspace);
                 let _guard = lock.lock_for_restore_with_verify();
