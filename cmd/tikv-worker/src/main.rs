@@ -180,7 +180,7 @@ fn main() {
     }
 
     info!("config is {:?}", &config);
-    let dfs = Arc::new(kvengine::dfs::S3Fs::new(
+    let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
         config.dfs.prefix,
         config.dfs.s3_endpoint,
         config.dfs.s3_key_id,
@@ -188,6 +188,9 @@ fn main() {
         config.dfs.s3_region,
         config.dfs.s3_bucket,
     ));
+
+    let s3fs_cache = Arc::new(kvengine::dfs::LocalFs::new(Path::new(&config.dfs.data_dir)));
+
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -221,7 +224,7 @@ fn main() {
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
-        dfs.clone(),
+        s3fs_cache.clone(),
         thread_pool.clone(),
         MAX_IN_MEM_SIZE,
     ));
@@ -230,14 +233,14 @@ fn main() {
         config.pd.clone(),
         config.security.clone(),
         pd.clone(),
-        dfs.clone(),
+        s3fs.clone().into(),
         Some(config.data_dir),
         config.native_br.clone(),
     ));
     let server_builder = hyper::Server::builder(incoming);
-    let dfs_clone = dfs.clone();
+    let s3fs_clone = s3fs.clone();
     let server = server_builder.serve(make_service_fn(move |_| {
-        let dfs = dfs_clone.clone();
+        let dfs = s3fs_clone.clone();
         let load_manager = load_manager.clone();
         let br_manager = br_manager.clone();
         async move {
@@ -282,12 +285,12 @@ fn main() {
         let remote_compact_url = format!("http://{}/compact", config.addr);
         let duration = config.update_interval.0;
         let pd_clone = pd.clone();
-        let dfs_clone = dfs.clone();
+        let s3fs_clone = s3fs.clone();
         std::thread::spawn(move || {
             loop {
                 register_compactor_to_all_stores(
                     pd_clone.clone(),
-                    dfs_clone.clone(),
+                    s3fs_clone.clone(),
                     remote_compact_url.clone(),
                 );
                 std::thread::sleep(duration);
@@ -300,7 +303,8 @@ fn main() {
             addr: config.cop_addr.clone(),
             max_handle_duration: Duration::from_secs(60),
         };
-        let cop_server = remote_cop::RemoteCopServer::new(pd.clone(), dfs.clone(), cop_config);
+        let cop_server =
+            remote_cop::RemoteCopServer::new(pd.clone(), s3fs_cache.clone(), cop_config);
         cop_server_opt = Some(cop_server);
     }
     cop_server_opt.map(|mut server| {
