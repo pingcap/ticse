@@ -576,13 +576,18 @@ impl LoadTaskWorker {
                 break;
             }
             let file_id = self.alloc_file_id();
-            self.spawn_build_file(
-                file_id,
-                batch,
-                tx.clone(),
-                compression_type,
-                &mut inner_key_off,
-            );
+            if inner_key_off.is_none() {
+                let first_key_len = (&batch[0..]).get_u16_le() as usize;
+                let first_key = &batch[2..2 + first_key_len];
+                let region_id = self.ctx.pd.get_region(first_key).unwrap().get_id();
+                let shard_stats = self
+                    .ctx
+                    .runtime
+                    .block_on(get_shard_stats(&self.ctx.pd, region_id))
+                    .unwrap();
+                inner_key_off = Some(shard_stats.inner_key_off);
+            }
+            self.spawn_build_file(file_id, batch, tx.clone(), compression_type, inner_key_off);
             sent_count += 1;
             if sent_count > CREATE_FILE_CONCURRENCY {
                 recv_count += 1;
@@ -623,20 +628,11 @@ impl LoadTaskWorker {
         mut batch: BytesMut,
         sender: Sender<Result<SstMeta>>,
         compression_type: u8,
-        inner_key_off: &mut Option<usize>,
+        inner_key_off: Option<usize>,
     ) {
         let ctx = self.ctx.clone();
         let start_ts = self.task_ctx.start_ts;
-        if inner_key_off.is_none() {
-            let first_key_len = (&batch[0..]).get_u16_le() as usize;
-            let first_key = &batch[2..2 + first_key_len];
-            let region_id = ctx.pd.get_region(first_key).unwrap().get_id();
-            let shard_stats = ctx
-                .runtime
-                .block_on(get_shard_stats(&ctx.pd, region_id))
-                .unwrap();
-            *inner_key_off = Some(shard_stats.inner_key_off);
-        }
+
         let inner_key_off = inner_key_off.unwrap();
         self.ctx.runtime.spawn(async move {
             info!("{} start build sst file {}", start_ts, file_id);
