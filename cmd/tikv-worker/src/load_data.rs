@@ -148,6 +148,8 @@ pub(crate) async fn handle_load_data(
                 let task_ctx = TaskContext {
                     start_ts,
                     commit_ts,
+                    inner_key_off: None,
+                    key_prefix: vec![],
                 };
                 // step 1: on start, client call init task
                 manager.init_task(task_ctx);
@@ -335,10 +337,12 @@ pub(crate) struct LoadDataContext {
     max_in_mem_size: usize,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub(crate) struct TaskContext {
     start_ts: u64,
     commit_ts: u64,
+    inner_key_off: Option<usize>,
+    key_prefix: Vec<u8>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]
@@ -454,6 +458,19 @@ impl LoadTaskWorker {
             return;
         }
         self.handled_chunks.insert(chunk_id);
+        if self.task_ctx.inner_key_off.is_none() {
+            let key_len = (&chunk_data[0..]).get_u16_le();
+            let first_key = chunk_data.slice(2..2 + key_len as usize);
+            let region_id = self.ctx.pd.get_region(first_key.chunk()).unwrap().get_id();
+            let shard_stats = self
+                .ctx
+                .runtime
+                .block_on(get_shard_stats(&self.ctx.pd, region_id))
+                .unwrap();
+            self.task_ctx.inner_key_off = Some(shard_stats.inner_key_off);
+            self.task_ctx.key_prefix = first_key.slice(..shard_stats.inner_key_off).to_vec();
+        }
+        let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let mut offset = 0;
         while offset < chunk_data.len() {
             let key_len = (&chunk_data[offset..]).get_u16_le();
@@ -464,7 +481,23 @@ impl LoadTaskWorker {
             offset += 4;
             let val = chunk_data.slice(offset..offset + val_len as usize);
             offset += val_len as usize;
-            self.kv_pairs.push(KvPair::new(key, val));
+            let key_prefix = key.slice(..inner_key_off);
+            if key_prefix.chunk() != self.task_ctx.key_prefix.as_slice() {
+                let err_msg = format!(
+                    "{} chunk data key prefix inconsistent, first chunk: {:?}, chunk: {:?}",
+                    self.task_ctx.start_ts,
+                    self.task_ctx.key_prefix,
+                    key_prefix.chunk()
+                );
+                warn!("{}", err_msg);
+                // abort process this chunk and push an error to reader_errs for build
+                self.file_idx += 1;
+                self.reader_errs.push(Error::CheckError(err_msg));
+                return;
+            }
+
+            let inner_key = key.slice(inner_key_off..);
+            self.kv_pairs.push(KvPair::new(inner_key, val));
             self.in_mem_size += 2 + key_len as usize + 4 + val_len as usize;
         }
         if self.in_mem_size > self.ctx.max_in_mem_size {
@@ -474,7 +507,7 @@ impl LoadTaskWorker {
             );
             let kv_pairs = mem::take(&mut self.kv_pairs);
             let tx = self.file_tx.clone();
-            let task_ctx = self.task_ctx;
+            let task_ctx = self.task_ctx.clone();
             let file_path = self.file_path(self.file_idx);
             let in_mem_size = self.in_mem_size;
             self.file_idx += 1;
@@ -545,7 +578,7 @@ impl LoadTaskWorker {
             let kv_pairs = mem::take(&mut self.kv_pairs);
             let reader = flush_to_local_file(
                 kv_pairs,
-                self.task_ctx,
+                self.task_ctx.clone(),
                 self.file_path(self.file_idx),
                 self.in_mem_size,
             )?;
@@ -566,7 +599,6 @@ impl LoadTaskWorker {
         let mut merge_iter = MergeIterator::new(readers);
         let mut sst_metas = vec![];
         let mut errs = vec![];
-        let mut inner_key_off = None;
         while merge_iter.valid() {
             let batch = self.read_batch(&mut merge_iter)?;
             if self.scheduler.is_canceled() {
@@ -576,18 +608,7 @@ impl LoadTaskWorker {
                 break;
             }
             let file_id = self.alloc_file_id();
-            if inner_key_off.is_none() {
-                let first_key_len = (&batch[0..]).get_u16_le() as usize;
-                let first_key = &batch[2..2 + first_key_len];
-                let region_id = self.ctx.pd.get_region(first_key).unwrap().get_id();
-                let shard_stats = self
-                    .ctx
-                    .runtime
-                    .block_on(get_shard_stats(&self.ctx.pd, region_id))
-                    .unwrap();
-                inner_key_off = Some(shard_stats.inner_key_off);
-            }
-            self.spawn_build_file(file_id, batch, tx.clone(), compression_type, inner_key_off);
+            self.spawn_build_file(file_id, batch, tx.clone(), compression_type);
             sent_count += 1;
             if sent_count > CREATE_FILE_CONCURRENCY {
                 recv_count += 1;
@@ -628,12 +649,10 @@ impl LoadTaskWorker {
         mut batch: BytesMut,
         sender: Sender<Result<SstMeta>>,
         compression_type: u8,
-        inner_key_off: Option<usize>,
     ) {
         let ctx = self.ctx.clone();
         let start_ts = self.task_ctx.start_ts;
 
-        let inner_key_off = inner_key_off.unwrap();
         self.ctx.runtime.spawn(async move {
             info!("{} start build sst file {}", start_ts, file_id);
             let mut builder = Builder::new(
@@ -654,7 +673,7 @@ impl LoadTaskWorker {
                 let val = &batch[offset..offset + val_len];
                 offset += val_len;
                 // build inner_key to sst
-                builder.add(&key[inner_key_off..], &Value::decode(val), None);
+                builder.add(key, &Value::decode(val), None);
                 entries += 1;
             }
             batch.clear();
@@ -1168,7 +1187,7 @@ impl LoadDataManager {
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
-        let mut worker = LoadTaskWorker::new(self.ctx.clone(), task_ctx);
+        let mut worker = LoadTaskWorker::new(self.ctx.clone(), task_ctx.clone());
         let scheduler = worker.get_scheduler();
         std::thread::spawn(move || {
             worker.run();
