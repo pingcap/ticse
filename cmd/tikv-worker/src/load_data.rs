@@ -394,10 +394,14 @@ impl LoadTaskWorker {
                     chunk_id,
                     chunk_data,
                 } => {
-                    self.handle_add_chunk(chunk_id, chunk_data);
-                    if !self.reader_errs.is_empty() {
-                        self.scheduler
-                            .cancel(self.reader_errs.first().unwrap().to_string());
+                    let res = self.handle_add_chunk(chunk_id, chunk_data);
+                    if res.is_err() || !self.reader_errs.is_empty() {
+                        let err_msg = if let Err(e) = res {
+                            e.to_string()
+                        } else {
+                            self.reader_errs.first().unwrap().to_string()
+                        };
+                        self.scheduler.cancel(err_msg);
                         let remained = self.file_idx - self.reader_errs.len() - self.readers.len();
                         for _ in 0..remained {
                             self.recv_reader();
@@ -434,39 +438,40 @@ impl LoadTaskWorker {
         self.scheduler.clone()
     }
 
-    pub(crate) fn handle_add_chunk(&mut self, chunk_id: u64, chunk_data: Bytes) {
+    pub(crate) fn handle_add_chunk(&mut self, chunk_id: u64, chunk_data: Bytes) -> Result<()> {
         info!("handle add chunk {}, len {}", chunk_id, chunk_data.len());
         if self.handled_chunks.contains(&chunk_id) {
             warn!(
                 "{} skip duplicated chunk {}",
                 self.task_ctx.start_ts, chunk_id
             );
-            return;
+            return Ok(());
         }
         if self.scheduler.is_canceled() {
             warn!(
                 "task {} is canceled, skip add chunk {}",
                 self.task_ctx.start_ts, chunk_id
             );
-            return;
+            return Ok(());
         }
         if self.scheduler.is_finished() {
             warn!(
                 "task {} is finished, skip add chunk {}",
                 self.task_ctx.start_ts, chunk_id
             );
-            return;
+            return Ok(());
         }
         self.handled_chunks.insert(chunk_id);
         if self.task_ctx.inner_key_off.is_none() {
             let key_len = (&chunk_data[0..]).get_u16_le();
             let first_key = chunk_data.slice(2..2 + key_len as usize);
-            let region_id = self.ctx.pd.get_region(first_key.chunk()).unwrap().get_id();
+            let region = self.ctx.pd.get_region(first_key.chunk())?;
+            let region_id = region.get_id();
             let shard_stats = self
                 .ctx
                 .runtime
-                .block_on(get_shard_stats(&self.ctx.pd, region_id))
-                .unwrap();
+                .block_on(get_shard_stats(&self.ctx.pd, region_id))?;
+
             self.task_ctx.inner_key_off = Some(shard_stats.inner_key_off);
             self.task_ctx.key_prefix = first_key.slice(..shard_stats.inner_key_off).to_vec();
         }
@@ -489,11 +494,8 @@ impl LoadTaskWorker {
                     self.task_ctx.key_prefix,
                     key_prefix.chunk()
                 );
-                warn!("{}", err_msg);
-                // abort process this chunk and push an error to reader_errs for build
-                self.file_idx += 1;
-                self.reader_errs.push(Error::CheckError(err_msg));
-                return;
+                error!("{}", err_msg);
+                return Err(Error::CheckError(err_msg));
             }
 
             let inner_key = key.slice(inner_key_off..);
@@ -521,6 +523,7 @@ impl LoadTaskWorker {
             }
             self.in_mem_size = 0;
         }
+        Ok(())
     }
 
     fn recv_reader(&mut self) {
@@ -672,7 +675,6 @@ impl LoadTaskWorker {
                 offset += 4;
                 let val = &batch[offset..offset + val_len];
                 offset += val_len;
-                // build inner_key to sst
                 builder.add(key, &Value::decode(val), None);
                 entries += 1;
             }
