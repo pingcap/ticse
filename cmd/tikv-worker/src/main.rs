@@ -180,16 +180,20 @@ fn main() {
     }
 
     info!("config is {:?}", &config);
+    let s3_bucket = config.dfs.s3_bucket.clone();
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
-            config.dfs.prefix,
-            config.dfs.s3_endpoint,
-            config.dfs.s3_key_id,
-            config.dfs.s3_secret_key,
-            config.dfs.s3_region,
-            config.dfs.s3_bucket,
+        config.dfs.prefix,
+        config.dfs.s3_endpoint,
+        config.dfs.s3_key_id,
+        config.dfs.s3_secret_key,
+        config.dfs.s3_region,
+        config.dfs.s3_bucket,
     ));
 
-    let s3fs_cache = Arc::new(kvengine::dfs::LocalFs::new_cached(Path::new(&config.dfs.data_dir)));
+    let s3fs_cache = {
+        let data_dir = format!("{}/{}", config.dfs.data_dir, s3_bucket);
+        Arc::new(kvengine::dfs::LocalFs::new_cached(Path::new(&data_dir)))
+    };
 
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()

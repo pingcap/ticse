@@ -88,7 +88,8 @@ impl SnapAccess {
         change_set: pb::ChangeSet,
         wb: &mut WriteBatch,
     ) -> Self {
-        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, Some(wb), true).await);
+        let wb = if wb.is_empty() { None } else { Some(wb) };
+        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, wb, true).await);
         Self { core }
     }
 
@@ -100,10 +101,12 @@ impl SnapAccess {
         // FIXME: Instead of crashing on unwrap(), perhaps we should fail the request,
         // print an error to the log and get the client to try the server
         // directly.
-        let rows: Vec<table::Row> = bincode::deserialize(mem_table_data.as_slice()).unwrap();
         let mut wb = crate::table::memtable::WriteBatch::new();
-        for row in rows {
-            wb.put(&row.key, 0, &row.user_meta.to_array(), 0, &row.value);
+        if !mem_table_data.is_empty() {
+            let rows: Vec<table::Row> = bincode::deserialize(mem_table_data.as_slice()).unwrap();
+            for row in rows {
+                wb.put(&row.key, 0, &row.user_meta.to_array(), 0, &row.value);
+            }
         }
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
