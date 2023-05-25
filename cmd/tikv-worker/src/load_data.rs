@@ -955,6 +955,7 @@ async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardS
                     }
                     return Ok(shard_stats);
                 } else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
             }
@@ -963,6 +964,7 @@ async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardS
                     "get_shard_stats failed, shard_id: {}, error: {:?}",
                     shard_id, e
                 );
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
         }
