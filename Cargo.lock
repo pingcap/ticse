@@ -3125,7 +3125,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=yunwei/keyspace-gc-safepoint#d925d3fb129b991f40c1759f83a22e19433386b4"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-6.6-keyspace#639b061dca99c4947396cb6d7fd31edfc8985c02"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
