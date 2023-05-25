@@ -481,7 +481,8 @@ impl LoadTaskWorker {
                 let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
                 tx.send(res).unwrap();
             });
-            if self.file_idx + FLUSH_FILE_CONCURRENCY > self.readers.len() {
+            if self.file_idx > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
+            {
                 self.recv_reader();
             }
             self.in_mem_size = 0;
@@ -740,17 +741,16 @@ impl LoadTaskWorker {
         }
         info!("{} start ingest", self.task_ctx.start_ts);
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
-        let coarse_split_keys = gen_split_keys(&sst_metas, COARSE_SPLIT_SIZE);
+        let mut coarse_split_keys = gen_split_keys(&sst_metas, COARSE_SPLIT_SIZE);
+        // split at last key so the last region will not be split by other concurrent
+        // load_data and get epoch not match error.
+        let mut last_key = sst_metas.last().unwrap().biggest.clone();
+        last_key.push(0);
+        coarse_split_keys.push(encode_bytes(&last_key));
         let new_regions_id = self.split_regions(&coarse_split_keys)?;
-        for i in 0..coarse_split_keys.len() {
+        for i in 0..coarse_split_keys.len() - 1 {
             let start_key = coarse_split_keys[i].clone();
-            let end_key = if i + 1 == coarse_split_keys.len() {
-                let mut last = sst_metas.last().unwrap().encoded_biggest.clone();
-                last.push(0);
-                last
-            } else {
-                coarse_split_keys[i + 1].clone()
-            };
+            let end_key = coarse_split_keys[i + 1].clone();
             let group_ssts = get_ssts_in_range(&sst_metas, &start_key, &end_key);
             self.ingest_group(group_ssts)?;
         }
@@ -860,7 +860,10 @@ async fn ingest_files_to_leader(
             let body = hyper::body::to_bytes(resp.into_body()).await?;
             let mut errpb = kvproto::errorpb::Error::new();
             errpb.merge_from_bytes(&body).unwrap();
-            if errpb.has_not_leader() {
+            if errpb.has_region_not_initialized() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            } else if errpb.has_not_leader() {
                 leader = errpb.mut_not_leader().take_leader();
                 if leader.store_id == 0 {
                     tokio::time::sleep(Duration::from_secs(1)).await;
