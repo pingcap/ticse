@@ -305,9 +305,10 @@ fn main() {
         let cop_server = remote_cop::RemoteCopServer::new(pd, s3fs_cache, cop_config);
         cop_server_opt = Some(cop_server);
     }
-    if let Some(mut server) = cop_server_opt {
+    cop_server_opt.as_mut().map(|server| {
         server.start();
-    }
+        info!("remote cop server started");
+    });
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread_pool.spawn(async move {
         let res = server.await;
