@@ -915,27 +915,58 @@ async fn ingest_files_to_leader(
 
 async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardStats> {
     let http_client = hyper::client::Client::new();
-    let store_id = get_leader_store(pd, shard_id).await?;
-    let store = pd.get_store_async(store_id).await?;
-    let uri = Uri::from_str(&format!(
-        "http://{}/kvengine/{}",
-        &store.status_address, shard_id
-    ))
-    .unwrap();
-    let req = Request::get(uri).body(Body::from(""))?;
-    let resp = http_client.request(req).await?;
-    if resp.status().is_success() {
-        let body = hyper::body::to_bytes(resp.into_body()).await?;
-        let shard_stats: ShardStats = serde_json::from_slice(&body).unwrap();
-        if shard_stats.id == 0 {
-            return Err(Error::RegionNotFound(shard_id));
+    let mut retry = 0;
+    loop {
+        if retry > MAX_RETRY_TIMES {
+            return Err(Error::Other(format!(
+                "get_shard_stats failed, shard_id: {}",
+                shard_id
+            )));
         }
-        return Ok(shard_stats);
+        retry += 1;
+        let store_id_res = get_leader_store(pd, shard_id).await;
+        if store_id_res.is_err() {
+            error!("get_shard_stats error: {:?}", store_id_res.unwrap_err());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        let store_id = store_id_res.unwrap();
+        let store_res = pd.get_store_async(store_id).await;
+        if store_res.is_err() {
+            error!("get_shard_stats error: {:?}", store_res.unwrap_err());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        let store = store_res.unwrap();
+        let uri = Uri::from_str(&format!(
+            "http://{}/kvengine/{}",
+            &store.status_address, shard_id
+        ))
+        .unwrap();
+        let req = Request::get(uri).body(Body::from(""))?;
+        match http_client.request(req).await {
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    let body = hyper::body::to_bytes(resp.into_body()).await?;
+                    let shard_stats: ShardStats = serde_json::from_slice(&body).unwrap();
+                    if shard_stats.id == 0 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    return Ok(shard_stats);
+                } else {
+                    continue;
+                }
+            }
+            Err(e) => {
+                error!(
+                    "get_shard_stats failed, shard_id: {}, error: {:?}",
+                    shard_id, e
+                );
+                continue;
+            }
+        }
     }
-    Err(Error::Other(format!(
-        "get shard stats failed, http code {}",
-        resp.status()
-    )))
 }
 
 async fn get_leader_store(pd: &Arc<dyn PdClient>, region_id: u64) -> Result<u64> {
