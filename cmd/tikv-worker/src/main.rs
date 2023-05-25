@@ -16,6 +16,7 @@ use std::{
 
 use clap::{App, Arg, ArgMatches};
 use flate2::{write::GzEncoder, Compression};
+use futures::executor::block_on;
 use grpcio::EnvBuilder;
 use http::{
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
@@ -240,16 +241,19 @@ fn main() {
     update_native_br_config_periodically(br_manager.clone(), config_file_path);
     let server_builder = hyper::Server::builder(incoming);
     let dfs_clone = dfs.clone();
+    let pd_clone = pd.clone();
     let server = server_builder.serve(make_service_fn(move |_| {
         let dfs = dfs_clone.clone();
         let load_manager = load_manager.clone();
         let br_manager = br_manager.clone();
+        let pd = pd_clone.clone();
         async move {
             // Create a status service.
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
                 let dfs = dfs.clone();
                 let load_manager = load_manager.clone();
                 let br_manager = br_manager.clone();
+                let pd = pd.clone();
                 async move {
                     let path = req.uri().path().to_owned();
                     match path.as_ref() {
@@ -258,7 +262,9 @@ fn main() {
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
                         "/compact" => {
-                            kvengine::handle_remote_compaction(dfs, req, compression_lvl).await
+                            let allocator = Arc::new(PdIdAllocator { pd });
+                            kvengine::handle_remote_compaction(dfs, req, compression_lvl, allocator)
+                                .await
                         }
                         "/analyze" => handle_remote_analysis(dfs, req).await,
                         "/load_data" => handle_load_data(load_manager, req).await,
@@ -576,5 +582,35 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
 
     if let Some(log_level) = matches.value_of("log-level") {
         config.log_level = log_level.to_string();
+    }
+}
+
+struct PdIdAllocator {
+    pd: Arc<dyn pd_client::PdClient>,
+}
+
+const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+impl kvengine::IdAllocator for PdIdAllocator {
+    fn alloc_id(&self, count: usize) -> kvengine::Result<Vec<u64>> {
+        let start = Instant::now();
+        loop {
+            match block_on(self.pd.batch_get_tso(count as u32)) {
+                Ok(ts) => {
+                    let last = ts.into_inner();
+                    let first = last - count as u64 + 1;
+                    return Ok((first..=last).collect());
+                }
+                Err(err) => {
+                    error!("failed to allocate file id from PD {:?}", err);
+                    std::thread::sleep(Duration::from_secs(3));
+                    if start.saturating_elapsed() > ALLOCATE_ID_TIMEOUT {
+                        return Err(kvengine::Error::ErrAllocId(
+                            "allocate file id timeout".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
     }
 }
