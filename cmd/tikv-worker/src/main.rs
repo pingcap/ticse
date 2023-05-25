@@ -181,12 +181,12 @@ fn main() {
 
     info!("config is {:?}", &config);
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
-        config.dfs.prefix,
-        config.dfs.s3_endpoint,
-        config.dfs.s3_key_id,
-        config.dfs.s3_secret_key,
-        config.dfs.s3_region,
-        config.dfs.s3_bucket,
+            config.dfs.prefix,
+            config.dfs.s3_endpoint,
+            config.dfs.s3_key_id,
+            config.dfs.s3_secret_key,
+            config.dfs.s3_region,
+            config.dfs.s3_bucket,
     ));
 
     let s3fs_cache = Arc::new(kvengine::dfs::LocalFs::new(Path::new(&config.dfs.data_dir)));
@@ -233,7 +233,7 @@ fn main() {
         config.pd.clone(),
         config.security.clone(),
         pd.clone(),
-        s3fs.clone().into(),
+        s3fs.clone(),
         Some(config.data_dir),
         config.native_br.clone(),
     ));
@@ -285,12 +285,11 @@ fn main() {
         let remote_compact_url = format!("http://{}/compact", config.addr);
         let duration = config.update_interval.0;
         let pd_clone = pd.clone();
-        let s3fs_clone = s3fs.clone();
         std::thread::spawn(move || {
             loop {
                 register_compactor_to_all_stores(
                     pd_clone.clone(),
-                    s3fs_clone.clone(),
+                    s3fs.clone(),
                     remote_compact_url.clone(),
                 );
                 std::thread::sleep(duration);
@@ -298,19 +297,17 @@ fn main() {
         });
     }
     let mut cop_server_opt = None;
-    if config.cop_addr != "" {
+    if !config.cop_addr.is_empty() {
         let cop_config = remote_cop::Config {
             addr: config.cop_addr.clone(),
             max_handle_duration: Duration::from_secs(60),
         };
-        let cop_server =
-            remote_cop::RemoteCopServer::new(pd.clone(), s3fs_cache.clone(), cop_config);
+        let cop_server = remote_cop::RemoteCopServer::new(pd, s3fs_cache, cop_config);
         cop_server_opt = Some(cop_server);
     }
-    cop_server_opt.map(|mut server| {
+    if let Some(mut server) = cop_server_opt {
         server.start();
-    });
-
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread_pool.spawn(async move {
         let res = server.await;
