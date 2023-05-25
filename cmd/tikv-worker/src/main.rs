@@ -189,7 +189,7 @@ fn main() {
             config.dfs.s3_bucket,
     ));
 
-    let s3fs_cache = Arc::new(kvengine::dfs::LocalFs::new(Path::new(&config.dfs.data_dir)));
+    let s3fs_cache = Arc::new(kvengine::dfs::LocalFs::new_cached(Path::new(&config.dfs.data_dir)));
 
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
