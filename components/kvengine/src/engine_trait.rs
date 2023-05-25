@@ -1,6 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use core::any::Any;
 use std::{collections::BTreeMap, ops::Deref, path::Path};
 
 use engine_traits::{
@@ -219,18 +218,10 @@ impl KvEngine for Engine {
         panic!()
     }
     fn bad_downcast<T: 'static>(&self) -> &T {
-        let e: &dyn Any = &self.core;
-        e.downcast_ref().expect("bad engine downcast")
+        panic!()
     }
     fn flush_metrics(&self, instance: &str) {
         metrics::flush_engine_properties(self, instance);
-    }
-    fn get_inner_key_off(&self, shard_id: u64) -> usize {
-        if let Some(shard) = self.core.get_shard(shard_id) {
-            shard.range.inner_key_off
-        } else {
-            0
-        }
     }
 }
 

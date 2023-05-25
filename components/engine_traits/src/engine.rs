@@ -73,12 +73,6 @@ pub trait KvEngine:
     fn can_apply_snapshot(&self, _is_timeout: bool, _new_batch: bool, _region_id: u64) -> bool {
         true
     }
-
-    /// Get engine shard inner_key_off
-    /// Added for kvengine, other engines just return 0.
-    fn get_inner_key_off(&self, _region_id: u64) -> usize {
-        0
-    }
 }
 
 /// TabletAccessor is the trait to access all the tablets with provided accessor
