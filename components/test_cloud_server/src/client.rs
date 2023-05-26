@@ -304,6 +304,14 @@ impl ClusterClient {
                 }
                 panic!("unexpected error {:?}", region_err);
             }
+            let key_errors = resp.get_errors();
+            if !key_errors.is_empty() {
+                // TODO: resolve locks
+                panic!(
+                    "{} prewrite failed with key errors {:?}",
+                    region_id, key_errors
+                );
+            }
             return;
         }
         panic!("{} prewrite failed {:?}", region_id, store_id_errors,);
@@ -362,6 +370,10 @@ impl ClusterClient {
                     return;
                 }
                 panic!("unexpected error {:?}", region_err);
+            }
+            if commit_resp.has_error() {
+                let key_err = commit_resp.get_error();
+                panic!("{} commit failed with key error {:?}", region_id, key_err);
             }
             return;
         }
@@ -754,6 +766,14 @@ impl ClusterClient {
                     continue;
                 }
                 return Err(box_err!("unexpected error {:?}", region_err));
+            }
+            if resp.has_error() {
+                return Err(box_err!(
+                    "key {:?} on region {} get key_error: {:?}",
+                    key,
+                    region_id,
+                    resp.get_error()
+                ));
             }
             if resp.get_not_found() {
                 return Err(box_err!(
