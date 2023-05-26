@@ -14,7 +14,7 @@ use std::{
 };
 
 use api_version::ApiV2;
-use cloud_server::TikvServer;
+use cloud_server::{TikvServer, RestoreShardResponse};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
@@ -34,8 +34,8 @@ use tokio::runtime::Runtime;
 
 use crate::{
     common::{
-        load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files, send_request_to_store,
-        RawRegion,
+        get_keyspace_store_size, load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files,
+        send_request_to_store, RawRegion,
     },
     error::{
         Error,
@@ -54,6 +54,26 @@ const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_
 const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 10;
 const RESTORE_KEYSPACE_MAX_RETRY: usize = 20;
 
+#[derive(Clone, Debug, Default)]
+pub struct RestoredKeyspace {
+    pub keyspace_id: u32,
+    pub target_keyspace_id: u32,
+    pub ts: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RestoredSnapshots {
+    pub count: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RestoredShard {
+    pub shard_id: u64,
+    pub size: u64,
+}
+
 pub fn restore_keyspace_with_cfg(
     config: RestoreConfig,
     keyspace_name: &str,
@@ -64,7 +84,7 @@ pub fn restore_keyspace_with_cfg(
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
-) -> Result<()> {
+) -> Result<RestoredKeyspace> {
     let pd_control = PdControl::new(config.pd.clone(), config.security)?;
     let keyspace_id = {
         let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
@@ -116,7 +136,7 @@ pub fn restore_keyspace(
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
-) -> Result<()> {
+) -> Result<RestoredKeyspace> {
     let working_dir = match working_path {
         Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
         None => TempDir::new(WORKING_PATH_PREFIX),
@@ -151,13 +171,14 @@ pub fn restore_keyspace(
     if truncate_ts.is_some() {
         check_backup_meta_ts(&cluster_backup, truncate_ts.unwrap())?;
     }
+    let truncate_ts = truncate_ts.unwrap_or(cluster_backup.backup_ts);
     let mut cluster = BackupCluster::new(
         &cluster_backup,
         working_path,
         pd_client.clone(),
         s3fs.clone(),
         keyspace_id,
-        truncate_ts.unwrap_or(cluster_backup.backup_ts),
+        truncate_ts,
     )?;
     step!(
         "Keyspace {} restore {} shards from backup",
@@ -189,6 +210,7 @@ pub fn restore_keyspace(
     let mut success_ranges = MergeRanges::default();
     let mut retry = 0;
     let mut last_error = None;
+    let mut restored_size = 0;
     loop {
         if retry > RESTORE_KEYSPACE_MAX_RETRY {
             return Err(RetryLimitExceeded(Box::new(last_error.unwrap())));
@@ -272,13 +294,14 @@ pub fn restore_keyspace(
 
         let snapshots = cluster.generate_snapshots(target_shards);
         let snapshots_count = snapshots.len();
-        restore_snapshots(
+        let ret = restore_snapshots(
             target_keyspace_id,
             runtime,
             pd_client.clone(),
             snapshots,
             &mut success_ranges,
         )?;
+        restored_size += ret.size;
         step!("Keyspace {keyspace_tag} restore {snapshots_count} regions");
 
         if success_ranges.covered(&target_keyspace_start, &target_keyspace_end) {
@@ -302,7 +325,17 @@ pub fn restore_keyspace(
         }
     }
 
-    Ok(())
+    let restored_size = runtime.block_on(get_restore_size(
+        &pd_client,
+        target_keyspace_id,
+    ))?;
+    let restore_ret = RestoredKeyspace {
+        keyspace_id,
+        target_keyspace_id,
+        ts: truncate_ts,
+        size: restored_size,
+    };
+    Ok(restore_ret)
 }
 
 fn check_backup_meta_ts(meta: &ClusterBackupMeta, trucnate_ts: u64) -> Result<()> {
@@ -348,6 +381,20 @@ fn split_target_keyspace(
     }
 
     Ok(())
+}
+
+
+async fn get_restore_size(pd_client: &Arc<dyn PdClient>, keyspace: u32) -> Result<u64> {
+    let start_time = Instant::now();
+    loop {
+        if Instant::now().saturating_duration_since(start_time) > Duration::from_secs(30) {
+            return Err(Error::Timeout("Get keyspace store size".to_string(), 30));
+        }
+        if let Ok(r) = get_keyspace_store_size(pd_client.as_ref(), keyspace).await {
+            return Ok(r);
+        }
+    }
+
 }
 
 #[derive(Default, Clone)]
@@ -1488,7 +1535,7 @@ fn restore_snapshots(
     pd_client: Arc<dyn PdClient>,
     snapshots: Vec<pb::ChangeSet>,
     success_ranges: &mut MergeRanges,
-) -> Result<()> {
+) -> Result<RestoredSnapshots> {
     let mut handles = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
         let pd_client = pd_client.clone();
@@ -1505,9 +1552,14 @@ fn restore_snapshots(
         )
     };
 
+    let mut restored = RestoredSnapshots::default();
     for (h, start, end) in handles {
         match runtime.block_on(h).unwrap() {
-            Ok(()) => success_ranges.insert(start, end),
+            Ok(resp) => {
+                success_ranges.insert(start, end);
+                restored.count += 1;
+                restored.size += resp.size;
+            },
             Err(e) if is_error_retryable(&e) => {
                 info!(
                     "Keyspace {} request_restore_snapshot error: {:?}, retry in next loop",
@@ -1526,7 +1578,7 @@ fn restore_snapshots(
     Ok(())
 }
 
-async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeSet) -> Result<()> {
+async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeSet) -> Result<RestoreShardResponse> {
     let post_data = Cow::from(cs.write_to_bytes().unwrap());
     let mut last_err = None;
     'retry: for i in 0..REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT {
@@ -1559,9 +1611,10 @@ async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeS
             .body(Body::from(post_data.clone()))
             .unwrap();
         match send_request_to_store(req, &store).await {
-            Ok(_resp) => {
+            Ok(resp) => {
+                let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 debug!("{} request_restore_snapshot succeed", tag);
-                return Ok(());
+                return Ok(resp);
             }
             Err(e) => {
                 let err_msg = format!(

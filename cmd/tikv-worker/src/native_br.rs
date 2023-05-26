@@ -296,6 +296,7 @@ async fn handle_restore_keyspace_impl(
                         id: restore_id,
                         keyspace: target_keyspace,
                         restore_type,
+                        restore_size: 0,
                     };
                     Ok(make_json_response(StatusCode::CREATED, &resp))
                 }
@@ -507,6 +508,7 @@ struct RestoreProgressResponse {
     id: u64,
     keyspace: String,
     restore_type: RestoreType,
+    restore_size: u64, // in bytes
 }
 
 impl RestoreProgressResponse {
@@ -522,6 +524,7 @@ impl RestoreProgressResponse {
             id: restore_id,
             keyspace: status.keyspace_name,
             restore_type: status.restore_type,
+            restore_size: status.restore_size,
         }
     }
 }
@@ -577,6 +580,7 @@ pub(crate) struct RestoreTask {
     start: DateTime<Utc>,
     end: Option<DateTime<Utc>>,
     restore_type: RestoreType,
+    restore_size: u64, // in bytes
 }
 
 type TasksMap = HashMap<u64 /* restore_id */, RestoreTask>;
@@ -601,6 +605,7 @@ impl BrContext {
         restore_type: RestoreType,
         new_state: RestoreState,
         err: Option<Error>,
+        size: u64,
     ) -> Result<bool> {
         let new_task = |tasks: &mut TasksMap| -> Result<()> {
             let mut keyspaces = self.keyspace_tasks.write().unwrap();
@@ -617,6 +622,7 @@ impl BrContext {
                     start: Utc::now(),
                     end: None,
                     restore_type,
+                    restore_size: size,
                 },
             );
             Ok(())
@@ -666,6 +672,7 @@ impl BrContext {
             restore_type,
             RestoreState::Running,
             None,
+            0,
         )?;
 
         let (backup_file, truncate_ts) = match backup_filter {
@@ -690,7 +697,7 @@ impl BrContext {
             &self.runtime,
             truncate_ts,
         ) {
-            Ok(()) => {
+            Ok(ret) => {
                 NATIVE_BR_COUNTER_VEC
                     .with_label_values(&["restore_keyspace_succeed"])
                     .inc();
@@ -703,6 +710,7 @@ impl BrContext {
                     restore_type,
                     RestoreState::Succeed,
                     None,
+                    ret.size,
                 )
             }
             Err(err) => {
@@ -719,6 +727,7 @@ impl BrContext {
                     restore_type,
                     RestoreState::Error,
                     Some(err.into()),
+                    0,
                 )
             }
         };
@@ -877,6 +886,7 @@ impl NativeBrManger {
             restore_type,
             RestoreState::Init,
             None,
+            0,
         )? {
             let context = self.context.clone();
             let config = self.config.read().unwrap().clone();

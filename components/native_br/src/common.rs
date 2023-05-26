@@ -1,12 +1,15 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
-use http::Request;
+use http::{Request, Uri};
 use hyper::Body;
-use kvengine::dfs::{Dfs, S3Fs};
+use kvengine::{
+    dfs::{Dfs, S3Fs},
+    ShardStats,
+};
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
@@ -15,7 +18,7 @@ use security::{SecurityConfig, SecurityManager};
 use slog_global::error;
 use tikv_util::{box_err, codec::bytes::decode_bytes};
 
-use crate::error::Result;
+use crate::error::{Result, Error};
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
 
@@ -228,4 +231,42 @@ async fn retain_s3_file(fs: S3Fs, file_id: u64, tx: tikv_util::mpsc::Sender<Resu
             .send(Err(box_err!("Retain file {:?} fail {}", file_id, e)))
             .unwrap(),
     }
+}
+
+pub async fn get_keyspace_store_size(pd_client: &dyn PdClient, keyspace: u32) -> Result<u64> {
+    let stores = get_all_stores_except_tiflash(pd_client)?;
+    let mut shards_size = HashMap::new();
+    let client = hyper::Client::new();
+    for store in stores {
+        let uri = Uri::from_str(&format!(
+            "http://{}/kvengine/keyspace/{}",
+            &store.status_address, keyspace
+        ))
+        .unwrap();
+        match client.get(uri).await {
+            Ok(resp) => {
+                let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                let shard_stats: Vec<ShardStats> = serde_json::from_slice(&body).unwrap();
+                for stat in shard_stats {
+                    shards_size
+                        .entry(stat.id)
+                        .and_modify(|m| {
+                            if *m < stat.kv_size {
+                                *m = stat.kv_size;
+                            }
+                        })
+                        .or_insert(stat.kv_size);
+                }
+            }
+            Err(e) => {
+                error!(
+                    "fail to get keyspace {} size in store {}, err {:?}",
+                    keyspace, store.id, e
+                );
+                return Err(Error::HttpError(e))
+            }
+        }
+    }
+    let total_size: u64 = shards_size.values().sum();
+    Ok(total_size)
 }
