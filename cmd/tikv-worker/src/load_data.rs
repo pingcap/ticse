@@ -462,6 +462,7 @@ impl LoadTaskWorker {
             return Ok(());
         }
         self.handled_chunks.insert(chunk_id);
+
         if self.task_ctx.inner_key_off.is_none() {
             let key_len = (&chunk_data[0..]).get_u16_le();
             let first_key = chunk_data.slice(2..2 + key_len as usize);
@@ -486,6 +487,7 @@ impl LoadTaskWorker {
             offset += 4;
             let val = chunk_data.slice(offset..offset + val_len as usize);
             offset += val_len as usize;
+
             let key_prefix = key.slice(..inner_key_off);
             if key_prefix.chunk() != self.task_ctx.key_prefix.as_slice() {
                 let err_msg = format!(
@@ -925,18 +927,20 @@ async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardS
                 shard_id
             )));
         }
+        if retry > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         retry += 1;
+
         let store_id_res = get_leader_store(pd, shard_id).await;
         if store_id_res.is_err() {
             error!("get_shard_stats error: {:?}", store_id_res.unwrap_err());
-            tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
         let store_id = store_id_res.unwrap();
         let store_res = pd.get_store_async(store_id).await;
         if store_res.is_err() {
             error!("get_shard_stats error: {:?}", store_res.unwrap_err());
-            tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
         let store = store_res.unwrap();
@@ -952,12 +956,10 @@ async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardS
                     let body = hyper::body::to_bytes(resp.into_body()).await?;
                     let shard_stats: ShardStats = serde_json::from_slice(&body).unwrap();
                     if shard_stats.id == 0 {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
                         continue;
                     }
                     return Ok(shard_stats);
                 } else {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
             }
@@ -966,7 +968,6 @@ async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardS
                     "get_shard_stats failed, shard_id: {}, error: {:?}",
                     shard_id, e
                 );
-                tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
         }
