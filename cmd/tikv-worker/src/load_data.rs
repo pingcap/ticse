@@ -928,7 +928,7 @@ async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardS
             )));
         }
         if retry > 0 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(6)).await;
         }
         retry += 1;
 
