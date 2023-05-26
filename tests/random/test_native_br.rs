@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{backup, error::Error, restore_keyspace};
 use pd_client::PdClient;
@@ -24,10 +25,9 @@ use tikv_util::{
 use tokio::runtime::Runtime;
 
 use crate::{
-    alloc_node_id_vec, get_keyspace_prefix, prepare_dfs, spawn_gc_worker,
-    spawn_keyspace_write_deprecated, spawn_merge, spawn_move, spawn_transfer, TikvConfig,
-    BACKUP_COUNTER, CONCURRENCY, MERGE_COUNTER, MOVE_COUNTER, NODE_RESTART_COUNTER,
-    RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
+    alloc_node_id_vec, prepare_dfs, spawn_gc_worker, spawn_keyspace_write_deprecated, spawn_merge,
+    spawn_move, spawn_transfer, TikvConfig, BACKUP_COUNTER, CONCURRENCY, MERGE_COUNTER,
+    MOVE_COUNTER, NODE_RESTART_COUNTER, RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
 };
 
 const KEYSPACE_COUNT: usize = 10;
@@ -71,7 +71,7 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
 
     // Split keyspaces.
     for keyspace_id in 0..=KEYSPACE_COUNT {
-        client.split(&get_keyspace_prefix(keyspace_id as u32));
+        client.split(&ApiV2::get_txn_keyspace_prefix(keyspace_id as u32));
     }
 
     cluster.wait_pd_region_min_count(KEYSPACE_COUNT + 2);
@@ -82,7 +82,7 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
     // Split target keyspace region.
     if restore_to_new {
         for keyspace_id in delta..=delta + KEYSPACE_COUNT {
-            client.split(&get_keyspace_prefix(keyspace_id as u32));
+            client.split(&ApiV2::get_txn_keyspace_prefix(keyspace_id as u32));
         }
         cluster.wait_pd_region_min_count(2 * KEYSPACE_COUNT + 2);
     }
@@ -186,7 +186,8 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
             keyspace,
             target_keyspace,
             &backup_name,
-        );
+        )
+        .unwrap();
         info!(
             "restore keyspace {}->{} from backup {} success",
             keyspace, target_keyspace, backup_name,
@@ -248,7 +249,7 @@ pub(crate) fn do_restore_keyspace(
     keyspace: u32,
     target_keyspace: u32,
     backup_name: &str,
-) {
+) -> native_br::Result<()> {
     let s3fs = Arc::new(S3Fs::new(
         dfs_config.prefix,
         dfs_config.s3_endpoint,
@@ -266,7 +267,6 @@ pub(crate) fn do_restore_keyspace(
         pd_client,
         runtime,
     )
-    .unwrap();
 }
 
 pub(crate) fn spawn_incremental_backup(
@@ -393,14 +393,25 @@ pub(crate) fn spawn_restore_keyspace(
                         .as_str(),
                     );
 
-                do_restore_keyspace(
+                match do_restore_keyspace(
                     pd_client.clone(),
                     &runtime,
                     dfs_config.clone(),
                     keyspace,
                     target_keyspace,
                     &backup_name,
-                );
+                ) {
+                    Ok(()) => {}
+                    Err(Error::BackupEmpty) => {
+                        // Empty backup will happen on newly created keyspace.
+                        warn!("{}->{} backup is empty, retry", keyspace, target_keyspace);
+                        continue;
+                    }
+                    Err(err) => panic!(
+                        "{}->{} restore failed: {:?}",
+                        keyspace, target_keyspace, err
+                    ),
+                }
                 keyspace_manager.ref_stores().restore_keyspace(
                     keyspace,
                     &backup_name,

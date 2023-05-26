@@ -2,6 +2,7 @@
 
 use std::sync::{atomic::Ordering, Arc, RwLock};
 
+use api_version::ApiV2;
 use kvengine::dfs::DFSConfig;
 use kvproto::pdpb::CheckPolicy;
 use rand::Rng;
@@ -14,9 +15,8 @@ use tikv_util::{
 use txn_types::Key;
 
 use crate::{
-    alloc_node_id_vec, generate_keyspace_key, get_keyspace_prefix, prepare_dfs,
-    random_node_restart, spawn_gc_worker, spawn_keyspace_write, spawn_merge, spawn_move,
-    spawn_transfer,
+    alloc_node_id_vec, generate_keyspace_key, prepare_dfs, random_node_restart,
+    spawn_create_keyspace, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, MERGE_COUNTER, MOVE_COUNTER,
     NODE_RESTART_COUNTER, RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
@@ -43,7 +43,9 @@ fn test_random_all() {
         spawn_merge(cluster.new_scheduler(), true),
         spawn_transfer(cluster.new_scheduler()),
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
+        // TODO: add gc_worker.
         // spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
+        spawn_create_keyspace(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
         spawn_incremental_backup(
             cluster.new_client(),
             cluster.get_pd_client(),
@@ -144,20 +146,22 @@ fn prepare_cluster(
     for keyspace_id in 0..initial_keyspace_count {
         let keyspace_id = keyspace_id as u32;
         keyspaces.push(keyspace_id);
-        keys.push(get_keyspace_prefix(keyspace_id));
+        keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id));
         let i_to_key = generate_keyspace_key(keyspace_id);
         for i in 0..rng.gen_range(0..10) {
             keys.push(i_to_key(i * 100));
         }
     }
-    keys.push(get_keyspace_prefix(initial_keyspace_count as u32));
+    keys.push(ApiV2::get_txn_keyspace_prefix(
+        initial_keyspace_count as u32,
+    ));
     let encoded_keys = keys
         .iter()
         .map(|k| Key::from_raw(k).into_encoded())
         .collect();
     pd_client.must_split_region(region0, CheckPolicy::Usekey, encoded_keys);
     cluster.wait_pd_region_min_count(keys.len() + 1);
-    cluster.keyspace_manager().initialize_keyspaces(&keyspaces);
+    cluster.keyspace_manager().create_keyspaces(&keyspaces, 0);
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
 
     // Scatter regions.

@@ -687,7 +687,7 @@ impl BackupCluster {
                     raw_meta: Some(meta),
                     raft_progress,
                 };
-                debug!("collect_prefix_shard: {:?}", shard);
+                info!("collect_prefix_shard: {:?}", shard);
                 prefix_shards.push(shard);
             }
         }
@@ -702,6 +702,12 @@ impl BackupCluster {
                     Self::collect_prefix_shards(*store_id, rf_engine, &self.keyspace_prefix),
                 )
             }));
+        if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
+            // Treat empty backup as invalid.
+            // Restore an empty backup will clear all data in the keyspace, which should not
+            // be allowed.
+            return Err(Error::BackupEmpty);
+        }
 
         let (mut leader_shards, mut sorted_shards_id) = Self::get_leader_shards(all_shards)?;
         info!(
@@ -711,11 +717,11 @@ impl BackupCluster {
         );
         self.shards = mem::take(&mut leader_shards);
         self.sorted_shards = mem::take(&mut sorted_shards_id);
-        debug!(
+        info!(
             "Keyspace {} BackupCluster.load_shards: {:?}",
             self.keyspace_id, self.shards
         );
-        debug!(
+        info!(
             "Keyspace {} BackupCluster.sorted_shards: {:?}",
             self.keyspace_id, self.sorted_shards
         );

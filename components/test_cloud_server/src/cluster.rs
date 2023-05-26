@@ -32,7 +32,7 @@ use tikv_util::{
 };
 
 use crate::{
-    client::ClusterClient,
+    client::{ClusterClient, RefStore},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
 };
@@ -46,7 +46,7 @@ pub struct ServerCluster {
     security_mgr: Arc<SecurityManager>,
     dfs: Option<Arc<dyn Dfs>>,
     channels: HashMap<u64, Channel>,
-    ref_store: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>,
+    ref_store: Arc<Mutex<RefStore>>,
     schedule_lock: Arc<DashMap<u64, Arc<Mutex<()>>>>,
     confs: HashMap<u16 /* node_id */, TikvConfig>,
     keyspace_manager: KeyspaceManager,

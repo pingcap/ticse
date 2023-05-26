@@ -14,6 +14,69 @@ use tikv_util::HandyRwLock;
 
 use crate::client::{ClusterClient, RefStore, RequestOptions, Result};
 
+#[derive(Clone, Default)]
+pub struct KeyspaceManager {
+    keyspaces: Arc<DashMap<u32 /* keyspace_id */, Meta>>,
+
+    /// `backup_lock` is used to block all writes & restores for backup.
+    ///
+    /// Should always acquire this lock before acquiring any keyspace lock, to
+    /// avoid deadlock.
+    ///
+    /// TODO: use MVCC ref store to eliminate this lock.
+    backup_lock: Arc<RwLock<()>>,
+
+    ref_stores: Arc<KeyspaceRefStores>,
+}
+
+impl KeyspaceManager {
+    pub fn create_keyspaces(&self, keyspace_ids: &[u32], inner_key_off: usize) {
+        for &keyspace_id in keyspace_ids {
+            match self.keyspaces.entry(keyspace_id) {
+                Entry::Occupied(_) => panic!("keyspace {} exists", keyspace_id),
+                Entry::Vacant(entry) => {
+                    entry.insert(Meta::new(inner_key_off));
+                }
+            }
+        }
+    }
+
+    pub fn get_random_keyspace(&self, rng: &mut ThreadRng) -> u32 {
+        self.keyspaces
+            .iter()
+            .map(|item| *item.key())
+            .choose(rng)
+            .unwrap()
+    }
+
+    pub fn max_keyspace_id(&self) -> Option<u32> {
+        self.keyspaces.iter().map(|item| *item.key()).max()
+    }
+
+    pub fn ref_stores(&self) -> &KeyspaceRefStores {
+        &self.ref_stores
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Meta {
+    _inner_key_off: usize,
+    inner_lock: Arc<KeyspaceInnerLock>,
+}
+
+impl Meta {
+    pub fn new(inner_key_off: usize) -> Self {
+        Self {
+            _inner_key_off: inner_key_off,
+            inner_lock: Default::default(),
+        }
+    }
+
+    pub fn inner_lock(&self) -> Arc<KeyspaceInnerLock> {
+        self.inner_lock.clone()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct KeyspaceInnerLock {
     /// `write` is used to synchronize write and restore with verification
@@ -23,54 +86,6 @@ pub(crate) struct KeyspaceInnerLock {
     /// `restore` is used to synchronize restore operations to the same keyspace
     /// (especially for restores with and without verification).
     pub(crate) restore: Mutex<()>,
-}
-
-#[derive(Clone, Default)]
-pub struct KeyspaceManager {
-    /// `backup_lock` is used to block all writes & restores for backup.
-    ///
-    /// Should always acquire this lock before acquiring any keyspace lock, to
-    /// avoid deadlock.
-    ///
-    /// TODO: use MVCC ref store to eliminate this lock.
-    backup_lock: Arc<RwLock<()>>,
-
-    /// `keyspace_inner_locks` is locks for individual keyspaces.
-    keyspace_inner_locks: Arc<DashMap<u32 /* keyspace_id */, Arc<KeyspaceInnerLock>>>,
-
-    ref_stores: Arc<KeyspaceRefStores>,
-}
-
-impl KeyspaceManager {
-    pub fn initialize_keyspaces(&self, keyspace_ids: &[u32]) {
-        for &keyspace_id in keyspace_ids {
-            self.keyspace_inner_locks
-                .insert(keyspace_id, Default::default());
-        }
-    }
-
-    pub fn get_random_keyspace(&self, rng: &mut ThreadRng) -> u32 {
-        self.keyspace_inner_locks
-            .iter()
-            .map(|item| *item.key())
-            .choose(rng)
-            .unwrap()
-    }
-
-    pub fn get_keyspace_lock(&self, keyspace_id: u32) -> KeyspaceLockHelper {
-        KeyspaceLockHelper {
-            backup_lock: self.backup_lock.clone(),
-            keyspace_inner: self.keyspace_inner_locks.get(&keyspace_id).unwrap().clone(),
-        }
-    }
-
-    pub fn lock_for_backup(&self) -> RwLockWriteGuard<'_, ()> {
-        self.backup_lock.wl()
-    }
-
-    pub fn ref_stores(&self) -> &KeyspaceRefStores {
-        &self.ref_stores
-    }
 }
 
 /// Helper to get locks for different workload.
@@ -113,6 +128,23 @@ impl KeyspaceLockHelper {
         let backup_guard = self.backup_lock.rl();
         let restore_guard = self.keyspace_inner.restore.lock().unwrap();
         (backup_guard, restore_guard)
+    }
+}
+
+impl KeyspaceManager {
+    pub fn lock_for_backup(&self) -> RwLockWriteGuard<'_, ()> {
+        self.backup_lock.wl()
+    }
+
+    pub fn lock_for_create_keyspace(&self) -> RwLockReadGuard<'_, ()> {
+        self.backup_lock.rl()
+    }
+
+    pub fn get_keyspace_lock(&self, keyspace_id: u32) -> KeyspaceLockHelper {
+        KeyspaceLockHelper {
+            backup_lock: self.backup_lock.clone(),
+            keyspace_inner: self.keyspaces.get(&keyspace_id).unwrap().inner_lock(),
+        }
     }
 }
 
@@ -277,16 +309,15 @@ impl KeyspaceRefStores {
         let ref_store = self.get_keyspace_ref_store(keyspace_id);
         let mut ref_store = ref_store.lock().unwrap();
         for mut m in mutations {
-            ref_store.insert(m.take_key(), m.take_value());
+            ref_store.insert(m.take_key(), Some(m.take_value()));
         }
     }
 
     pub fn keyspace_del_kv(&self, keyspace_id: u32, mutations: Vec<Mutation>) {
         let ref_store = self.get_keyspace_ref_store(keyspace_id);
         let mut ref_store = ref_store.lock().unwrap();
-        for m in mutations {
-            // TODO: verify key not found.
-            ref_store.remove(m.get_key());
+        for mut m in mutations {
+            ref_store.insert(m.take_key(), None);
         }
     }
 
