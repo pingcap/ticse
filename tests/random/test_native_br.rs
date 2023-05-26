@@ -18,7 +18,7 @@ use test_cloud_server::{
 };
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    info,
+    debug, info,
     time::Instant,
     warn,
 };
@@ -316,7 +316,8 @@ pub(crate) fn spawn_incremental_backup(
                 keyspace_manager.ref_stores().backup(backup_name.clone());
                 backup_meta
             };
-            info!("backup done: {}: {:?}", backup_name, backup_meta);
+            info!("backup done: {}", backup_name);
+            debug!("backup meta: {}: {:?}", backup_name, backup_meta);
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
             last_backup_meta = Some(backup_meta);

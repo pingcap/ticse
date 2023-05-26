@@ -20,11 +20,8 @@ use pd_client::PdClient;
 use rand::{prelude::SliceRandom, Rng, RngCore};
 use tempfile::TempDir;
 use test_cloud_server::{
-    client::ClusterClient,
-    keyspace::{ClusterKeyspaceClient, KeyspaceManager},
-    oss::ObjectStorageService,
-    scheduler::Scheduler,
-    try_wait, try_wait_result, ServerCluster,
+    client::ClusterClient, keyspace::ClusterKeyspaceClient, oss::ObjectStorageService,
+    scheduler::Scheduler, try_wait, try_wait_result, ServerCluster,
 };
 use test_pd_client::TestPdClient;
 use tikv::config::TikvConfig;
@@ -304,65 +301,62 @@ pub(crate) fn spawn_keyspace_write(
     })
 }
 
-pub fn spawn_create_keyspace(
-    pd_client: Arc<TestPdClient>,
-    keyspace_manager: KeyspaceManager,
-    timeout: Duration,
-) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        let start_time = Instant::now();
-        let mut rng = rand::thread_rng();
-        while start_time.saturating_elapsed() < timeout {
-            let max_keyspace = keyspace_manager.max_keyspace_id().unwrap();
-            let new_keyspace = rng.gen_range(max_keyspace + 1..=max_keyspace + 3);
+pub fn random_create_keyspace(cluster: &mut ServerCluster) {
+    let mut rng = rand::thread_rng();
+    let keyspace_manager = cluster.keyspace_manager();
+    let pd_client = cluster.get_pd_client();
 
-            let keys = vec![
-                ApiV2::get_txn_keyspace_prefix(new_keyspace),
-                ApiV2::get_txn_keyspace_prefix(new_keyspace + 1),
-            ];
-            let encoded_keys = keys
-                .into_iter()
-                .map(|k| Key::from_raw(&k).into_encoded())
-                .collect::<Vec<_>>();
+    let max_keyspace = keyspace_manager.max_keyspace_id().unwrap();
+    let new_keyspace = rng.gen_range(max_keyspace + 1..=max_keyspace + 3);
 
-            {
-                // Block backup to avoid shards out of keyspace boundary in backup.
-                let _guard = keyspace_manager.lock_for_create_keyspace();
+    let keys = vec![
+        ApiV2::get_txn_keyspace_prefix(new_keyspace),
+        ApiV2::get_txn_keyspace_prefix(new_keyspace + 1),
+    ];
+    let encoded_keys = keys
+        .into_iter()
+        .map(|k| Key::from_raw(&k).into_encoded())
+        .collect::<Vec<_>>();
+    {
+        // Block backup to avoid shards out of keyspace boundary in backup.
+        let _guard = keyspace_manager.lock_for_create_keyspace();
 
+        let region = pd_client.get_region(&encoded_keys[0]).unwrap();
+        pd_client.split_region(region, CheckPolicy::Usekey, encoded_keys.clone());
+        let ok = try_wait(
+            || {
                 let region = pd_client.get_region(&encoded_keys[0]).unwrap();
-                pd_client.split_region(region, CheckPolicy::Usekey, encoded_keys.clone());
-                let ok = try_wait(
-                    || {
-                        let region = pd_client.get_region(&encoded_keys[0]).unwrap();
-                        region.get_start_key() == encoded_keys[0].as_slice()
-                            && region.get_end_key() == encoded_keys[1].as_slice()
-                            && region.get_peers().len() == 3
-                    },
-                    10,
-                );
-                assert!(
-                    ok,
-                    "split region failed: {:?}",
-                    pd_client.get_region(&encoded_keys[0]).unwrap()
-                );
+                region.get_start_key() == encoded_keys[0].as_slice()
+                    && region.get_end_key() == encoded_keys[1].as_slice()
+                    && region.get_peers().len() == 3
+            },
+            10,
+        );
+        let new_region = pd_client.get_region(&encoded_keys[0]).unwrap();
+        assert!(ok, "split region failed: {:?}", new_region);
+        info!("new region of keyspace {}: {:?}", new_keyspace, new_region);
+        cluster.wait_region_replicated(&encoded_keys[0], 3);
+        info!("stats: {:?}", cluster.get_data_stats());
 
-                // TODO: inner_key_off=4 for new keyspace.
-                keyspace_manager.create_keyspaces(&[new_keyspace], 0);
-            }
+        // Test read/write.
+        let mut client = cluster.new_keyspace_client();
+        client
+            .keyspace_put_kv(new_keyspace, 0..10, i_to_key, i_to_val)
+            .unwrap();
+        client.verify_keyspace_with_ref_store(new_keyspace).unwrap();
 
-            KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Create keyspace at last, to avoid write conflict.
+        keyspace_manager.create_keyspaces(&[new_keyspace], 4);
+    }
 
-            sleep(Duration::from_secs(3));
-        }
-        info!("spawn_create_keyspace thread exit");
-    })
+    KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
     let mut rng = rand::thread_rng();
     // Note: start of random range should not be too small.
     // Otherwise `check_leader` would not be able to ensure that the leaders exist.
-    sleep(Duration::from_secs(rng.gen_range(3..10)));
+    sleep(Duration::from_secs(rng.gen_range(3..5)));
 
     // Wait for leader election before another restart.
     try_wait_result(

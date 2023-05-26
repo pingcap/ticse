@@ -15,8 +15,8 @@ use tikv_util::{
 use txn_types::Key;
 
 use crate::{
-    alloc_node_id_vec, generate_keyspace_key, prepare_dfs, random_node_restart,
-    spawn_create_keyspace, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
+    alloc_node_id_vec, generate_keyspace_key, prepare_dfs, random_create_keyspace,
+    random_node_restart, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, MERGE_COUNTER, MOVE_COUNTER,
     NODE_RESTART_COUNTER, RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
@@ -45,7 +45,6 @@ fn test_random_all() {
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
         // TODO: add gc_worker.
         // spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
-        spawn_create_keyspace(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
         spawn_incremental_backup(
             cluster.new_client(),
             cluster.get_pd_client(),
@@ -76,6 +75,9 @@ fn test_random_all() {
     while start_time.saturating_elapsed() < TIMEOUT {
         // Restart nodes.
         random_node_restart(&mut cluster);
+
+        // Create keyspace.
+        random_create_keyspace(&mut cluster);
     }
 
     // Finish.
@@ -85,7 +87,11 @@ fn test_random_all() {
     }
 
     // Verify.
+    info!("verify cluster");
     let verified_records_count = verify_cluster(&mut cluster);
+
+    // Stop cluster.
+    info!("stopping cluster");
     cluster.stop();
 
     // Statistics.
@@ -196,8 +202,26 @@ fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref 
         .unwrap();
 
     // Verify data.
-    let mut client = cluster.new_keyspace_client();
-    let records_cnt = client.verify_all_keyspaces().expect("verify all keyspaces");
+    let mut handles = vec![];
+    for keyspace_id in cluster.keyspace_manager().ref_stores().all_keyspace_ids() {
+        let mut client = cluster.new_keyspace_client();
+        handles.push(std::thread::spawn(move || {
+            (
+                keyspace_id,
+                client.verify_keyspace_with_ref_store(keyspace_id),
+            )
+        }));
+    }
+    let mut records_cnt = 0;
+    for handle in handles {
+        let (keyspace_id, res) = handle.join().unwrap();
+        records_cnt += res.unwrap_or_else(|err| {
+            panic!(
+                "{} verify_keyspace_with_ref_store failed: {:?}",
+                keyspace_id, err
+            );
+        });
+    }
     assert!(records_cnt > 1000, "too few records in ref store");
 
     // Check BR.
