@@ -137,6 +137,48 @@ impl Dfs for InMemFs {
 }
 
 #[derive(Clone)]
+pub struct CacheFs {
+    local_fs: Arc<LocalFs>,
+    s3_fs: Arc<S3Fs>,
+}
+
+impl CacheFs {
+    pub fn new(local_fs: Arc<LocalFs>, s3_fs: Arc<S3Fs>) -> Self {
+        Self { local_fs, s3_fs }
+    }
+}
+
+#[async_trait]
+impl Dfs for CacheFs {
+    async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
+        match self.local_fs.read_file(file_id, opts).await {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                // FIXME: This error should be percolated up so that it generates an alert.
+                // Not sure if we should spam the error log.
+                self.s3_fs.read_file(file_id, opts).await
+            }
+        }
+    }
+    async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> Result<()> {
+        panic!("Do not call");
+    }
+
+    async fn remove(&self, _file_id: u64, _file_len: Option<u64>, _opts: Options) {
+        panic!("Do not call");
+    }
+
+    async fn permanently_remove(&self, _file_id: u64, _opts: Options) -> Result<()> {
+        panic!("Do not call");
+    }
+
+    fn get_runtime(&self) -> &Runtime {
+        // FIXME: Can we return any runtime here?
+        &self.local_fs.runtime
+    }
+}
+
+#[derive(Clone)]
 pub struct LocalFs {
     core: Arc<LocalFsCore>,
     cached: bool,

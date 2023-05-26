@@ -190,9 +190,10 @@ fn main() {
         config.dfs.s3_bucket,
     ));
 
-    let s3fs_cache = {
+    let cache_fs = {
         let data_dir = format!("{}/{}", config.dfs.data_dir, s3_bucket);
-        Arc::new(kvengine::dfs::LocalFs::new_cached(Path::new(&data_dir)))
+        let local_fs = Arc::new(kvengine::dfs::LocalFs::new_cached(Path::new(&data_dir)));
+        Arc::new(kvengine::dfs::CacheFs::new(local_fs, s3fs.clone()))
     };
 
     let thread_pool = Arc::new(
@@ -228,7 +229,7 @@ fn main() {
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
-        s3fs_cache.clone(),
+        cache_fs.clone(),
         thread_pool.clone(),
         MAX_IN_MEM_SIZE,
     ));
@@ -243,14 +244,17 @@ fn main() {
     ));
     let server_builder = hyper::Server::builder(incoming);
     let s3fs_clone = s3fs.clone();
+    let cache_fs_clone = cache_fs.clone();
     let server = server_builder.serve(make_service_fn(move |_| {
-        let dfs = s3fs_clone.clone();
+        let s3fs = s3fs_clone.clone();
+        let cache_fs = cache_fs_clone.clone();
         let load_manager = load_manager.clone();
         let br_manager = br_manager.clone();
         async move {
             // Create a status service.
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
-                let dfs = dfs.clone();
+                let s3fs = s3fs.clone();
+                let cache_fs = cache_fs.clone();
                 let load_manager = load_manager.clone();
                 let br_manager = br_manager.clone();
                 async move {
@@ -261,9 +265,9 @@ fn main() {
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
                         "/compact" => {
-                            kvengine::handle_remote_compaction(dfs, req, compression_lvl).await
+                            kvengine::handle_remote_compaction(s3fs, req, compression_lvl).await
                         }
-                        "/analyze" => handle_remote_analysis(dfs, req).await,
+                        "/analyze" => handle_remote_analysis(cache_fs, req).await,
                         "/load_data" => handle_load_data(load_manager, req).await,
                         "/metrics" => handle_get_metrics(req).await,
                         native_br::BACKUPS_API_PATH => {
@@ -306,7 +310,7 @@ fn main() {
             addr: config.cop_addr.clone(),
             max_handle_duration: Duration::from_secs(60),
         };
-        let cop_server = remote_cop::RemoteCopServer::new(pd, s3fs_cache, cop_config);
+        let cop_server = remote_cop::RemoteCopServer::new(pd, cache_fs, cop_config);
         cop_server_opt = Some(cop_server);
     }
     cop_server_opt.as_mut().map(|server| {
