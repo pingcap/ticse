@@ -36,6 +36,8 @@ pub(crate) enum Error {
     ReachConcurrencyLimit(usize),
     #[error("{0} timeout {0}s")]
     Timeout(String, u64),
+    #[error("Other {0}")]
+    Other(String),
 }
 
 impl From<dfs::Error> for Error {
