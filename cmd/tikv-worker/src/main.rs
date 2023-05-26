@@ -16,7 +16,6 @@ use std::{
 
 use clap::{App, Arg, ArgMatches};
 use flate2::{write::GzEncoder, Compression};
-use futures::executor::block_on;
 use grpcio::EnvBuilder;
 use http::{
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
