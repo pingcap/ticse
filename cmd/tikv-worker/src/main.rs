@@ -36,7 +36,7 @@ use kvproto::metapb::Store;
 use pd_client::{PdClient, RpcClient};
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
-use rfstore::store::RegionSnapshot;
+use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::{SecurityConfig, SecurityManager};
 use slog::Level;
 use slog_global::{error, info};
@@ -262,7 +262,7 @@ fn main() {
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
                         "/compact" => {
-                            let allocator = Arc::new(PdIdAllocator { pd });
+                            let allocator = Arc::new(PdIdAllocator::new(pd));
                             kvengine::handle_remote_compaction(dfs, req, compression_lvl, allocator)
                                 .await
                         }
@@ -582,35 +582,5 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
 
     if let Some(log_level) = matches.value_of("log-level") {
         config.log_level = log_level.to_string();
-    }
-}
-
-struct PdIdAllocator {
-    pd: Arc<dyn pd_client::PdClient>,
-}
-
-const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-
-impl kvengine::IdAllocator for PdIdAllocator {
-    fn alloc_id(&self, count: usize) -> kvengine::Result<Vec<u64>> {
-        let start = Instant::now();
-        loop {
-            match block_on(self.pd.batch_get_tso(count as u32)) {
-                Ok(ts) => {
-                    let last = ts.into_inner();
-                    let first = last - count as u64 + 1;
-                    return Ok((first..=last).collect());
-                }
-                Err(err) => {
-                    error!("failed to allocate file id from PD {:?}", err);
-                    std::thread::sleep(Duration::from_secs(3));
-                    if start.saturating_elapsed() > ALLOCATE_ID_TIMEOUT {
-                        return Err(kvengine::Error::ErrAllocId(
-                            "allocate file id timeout".to_string(),
-                        ));
-                    }
-                }
-            }
-        }
     }
 }
