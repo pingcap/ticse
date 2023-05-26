@@ -643,6 +643,7 @@ impl BrContext {
                 if task.state >= new_state {
                     return Ok(false);
                 }
+                task.restore_size = size;
                 task.state = new_state;
                 task.error = err.map(|err| format!("{:?}", err)).unwrap_or_default();
 
@@ -777,6 +778,7 @@ impl BrContext {
                         error!("Backup fail before keyspace pitr {:?}", e);
                     }
                 }
+                thread::sleep(Duration::from_secs(1));
             }
         });
         rx.recv().unwrap()
