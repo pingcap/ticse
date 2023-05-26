@@ -14,7 +14,7 @@ use std::{
 };
 
 use api_version::ApiV2;
-use cloud_server::{TikvServer, RestoreShardResponse};
+use cloud_server::{RestoreShardResponse, TikvServer};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
@@ -34,8 +34,8 @@ use tokio::runtime::Runtime;
 
 use crate::{
     common::{
-        get_keyspace_store_size, load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files,
-        send_request_to_store, RawRegion,
+        load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files, send_request_to_store,
+        RawRegion,
     },
     error::{
         Error,
@@ -302,7 +302,10 @@ pub fn restore_keyspace(
             &mut success_ranges,
         )?;
         restored_size += ret.size;
-        step!("Keyspace {keyspace_tag} restore {snapshots_count} regions");
+        step!(
+            "Keyspace {keyspace_tag} restore {snapshots_count} regions, result: {:?}",
+            ret,
+        );
 
         if success_ranges.covered(&target_keyspace_start, &target_keyspace_end) {
             break;
@@ -325,10 +328,6 @@ pub fn restore_keyspace(
         }
     }
 
-    let restored_size = runtime.block_on(get_restore_size(
-        &pd_client,
-        target_keyspace_id,
-    ))?;
     let restore_ret = RestoredKeyspace {
         keyspace_id,
         target_keyspace_id,
@@ -381,20 +380,6 @@ fn split_target_keyspace(
     }
 
     Ok(())
-}
-
-
-async fn get_restore_size(pd_client: &Arc<dyn PdClient>, keyspace: u32) -> Result<u64> {
-    let start_time = Instant::now();
-    loop {
-        if Instant::now().saturating_duration_since(start_time) > Duration::from_secs(30) {
-            return Err(Error::Timeout("Get keyspace store size".to_string(), 30));
-        }
-        if let Ok(r) = get_keyspace_store_size(pd_client.as_ref(), keyspace).await {
-            return Ok(r);
-        }
-    }
-
 }
 
 #[derive(Default, Clone)]
@@ -1559,7 +1544,7 @@ fn restore_snapshots(
                 success_ranges.insert(start, end);
                 restored.count += 1;
                 restored.size += resp.size;
-            },
+            }
             Err(e) if is_error_retryable(&e) => {
                 info!(
                     "Keyspace {} request_restore_snapshot error: {:?}, retry in next loop",
@@ -1575,10 +1560,13 @@ fn restore_snapshots(
             }
         }
     }
-    Ok(())
+    Ok(restored)
 }
 
-async fn request_restore_snapshot(pd_client: Arc<dyn PdClient>, cs: &pb::ChangeSet) -> Result<RestoreShardResponse> {
+async fn request_restore_snapshot(
+    pd_client: Arc<dyn PdClient>,
+    cs: &pb::ChangeSet,
+) -> Result<RestoreShardResponse> {
     let post_data = Cow::from(cs.write_to_bytes().unwrap());
     let mut last_err = None;
     'retry: for i in 0..REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT {
