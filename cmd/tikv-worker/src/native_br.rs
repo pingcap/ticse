@@ -767,11 +767,11 @@ impl BrContext {
                         {
                             error!("send backup result fail, maybe timeout {:?}", e);
                         }
-                        return true;
+                        true
                     }
                     Err(e) => {
                         error!("Backup fail before keyspace pitr {:?}", e);
-                        return false;
+                        false
                     }
                 }
             };
