@@ -749,39 +749,50 @@ impl BrContext {
     ) -> Result<IncrementalBackupFile> {
         let pd_client = self.pd_client.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
-        let start = Instant::now();
-        thread::spawn(move || {
-            loop {
-                if Instant::now().duration_since(start) >= timeout {
-                    return tx
-                        .send(Err(Error::Timeout(
-                            "Create backup timeout".to_string(),
-                            timeout.as_secs(),
-                        )))
-                        .unwrap();
-                }
+        let handle = thread::spawn(move || {
+            // return true if succeed.
+            let exec_backup = |incremental: bool| -> bool {
                 match backup::backup_cluster(
                     config.clone(),
-                    false,
+                    incremental,
                     "".to_string(),
                     pd_client.as_ref(),
                     None,
                 ) {
                     Ok((backup, _)) => {
-                        return tx
+                        if let Err(e) = tx
                             .send(Ok(
                                 IncrementalBackupFile::try_from_full_path(&backup).unwrap()
                             ))
-                            .unwrap();
+                        {
+                            error!("send backup result fail, maybe timeout {:?}", e);
+                        }
+                        return true;
                     }
                     Err(e) => {
                         error!("Backup fail before keyspace pitr {:?}", e);
+                        return false;
                     }
+                }
+            };
+            loop {
+                // do incremental backup firstly, if fail, retry with full backup.
+                if exec_backup(true) || exec_backup(false) {
+                    return;
                 }
                 thread::sleep(Duration::from_secs(1));
             }
         });
-        rx.recv().unwrap()
+        match rx.recv_timeout(timeout) {
+            Ok(r) => r,
+            Err(_) => {
+                drop(handle);
+                Err(Error::Timeout(
+                    "Create backup timeout".to_string(),
+                    timeout.as_secs(),
+                ))
+            }
+        }
     }
 }
 
