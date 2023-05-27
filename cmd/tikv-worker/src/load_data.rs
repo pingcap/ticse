@@ -557,7 +557,7 @@ impl LoadTaskWorker {
                     error!("failed to allocate file id from PD {:?}", err);
                     std::thread::sleep(Duration::from_secs(1));
                     if start.saturating_elapsed() > ALLOCATE_ID_TIMEOUT {
-                        return Err(err);
+                        return Err(Error::PdError(err));
                     }
                 }
             }
