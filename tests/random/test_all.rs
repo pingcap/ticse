@@ -15,8 +15,8 @@ use tikv_util::{
 use txn_types::Key;
 
 use crate::{
-    alloc_node_id_vec, generate_keyspace_key, prepare_dfs, random_create_keyspace,
-    random_node_restart, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
+    alloc_node_id_vec, generate_keyspace_key, prepare_dfs, random_node_restart,
+    spawn_create_keyspace, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, MERGE_COUNTER, MOVE_COUNTER,
     NODE_RESTART_COUNTER, RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
@@ -45,6 +45,7 @@ fn test_random_all() {
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
         // TODO: add gc_worker.
         // spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
+        spawn_create_keyspace(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
         spawn_incremental_backup(
             cluster.new_client(),
             cluster.get_pd_client(),
@@ -75,9 +76,6 @@ fn test_random_all() {
     while start_time.saturating_elapsed() < TIMEOUT {
         // Restart nodes.
         random_node_restart(&mut cluster);
-
-        // Create keyspace.
-        random_create_keyspace(&mut cluster);
     }
 
     // Finish.

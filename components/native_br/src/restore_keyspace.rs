@@ -687,7 +687,7 @@ impl BackupCluster {
                     raw_meta: Some(meta),
                     raft_progress,
                 };
-                info!("collect_prefix_shard: {:?}", shard);
+                debug!("collect_prefix_shard: {:?}", shard);
                 prefix_shards.push(shard);
             }
         }
@@ -702,11 +702,12 @@ impl BackupCluster {
                     Self::collect_prefix_shards(*store_id, rf_engine, &self.keyspace_prefix),
                 )
             }));
+
+        // Check if backup is empty.
+        // Empty backup should be invalid or before the creation of this
+        // keyspace, so the restore is not allowed.
         if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
-            // Treat empty backup as invalid.
-            // Restore an empty backup will clear all data in the keyspace, which should not
-            // be allowed.
-            return Err(Error::BackupEmpty);
+            return Err(Error::BackupEmpty(None));
         }
 
         let (mut leader_shards, mut sorted_shards_id) = Self::get_leader_shards(all_shards)?;
@@ -717,11 +718,11 @@ impl BackupCluster {
         );
         self.shards = mem::take(&mut leader_shards);
         self.sorted_shards = mem::take(&mut sorted_shards_id);
-        info!(
+        debug!(
             "Keyspace {} BackupCluster.load_shards: {:?}",
             self.keyspace_id, self.shards
         );
-        info!(
+        debug!(
             "Keyspace {} BackupCluster.sorted_shards: {:?}",
             self.keyspace_id, self.sorted_shards
         );
@@ -854,6 +855,22 @@ impl BackupCluster {
 
         let first_shard = self.get_sorted_shard(0);
         let last_shard = self.get_sorted_shard(self.sorted_shards.len() - 1);
+
+        // Check no backup shard for keyspace, which means that the backup is before
+        // the creation of this keyspace.
+        // Restore to such backup is not allowed.
+        if self.sorted_shards.len() == 1
+            && first_shard.start() <= start.as_slice()
+            && end.as_slice() <= first_shard.end()
+            && !(first_shard.start() == start && first_shard.end() == end)
+        {
+            info!(
+                "Keyspace {} backup for keyspace is empty, shard {:?}",
+                self.keyspace_id, first_shard
+            );
+            return Err(Error::BackupEmpty(Some(self.keyspace_id)));
+        }
+
         if first_shard.start() != start {
             return Err(box_err!(
                 "start key of first region not match: {:?}",

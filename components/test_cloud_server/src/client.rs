@@ -563,6 +563,13 @@ impl ClusterClient {
         self.new_rpc_ctx_opt(region_id, &RequestOptions::default())
     }
 
+    fn tag_from_ctx(ctx: &Context) -> kvengine::ShardTag {
+        kvengine::ShardTag {
+            engine_id: ctx.get_peer().get_store_id(),
+            id_ver: kvengine::IdVer::new(ctx.get_region_id(), ctx.get_region_epoch().get_version()),
+        }
+    }
+
     fn get_peer_for_request(
         &self,
         region_id: u64,
@@ -715,15 +722,6 @@ impl ClusterClient {
         self.must_get_key_version(key, u64::MAX, put_time)
     }
 
-    fn tag_from_ctx(ctx: &Context) -> String {
-        format!(
-            "{}:{}:{}",
-            ctx.get_peer().get_store_id(),
-            ctx.get_region_id(),
-            ctx.get_region_epoch().get_version()
-        )
-    }
-
     pub fn must_get_key_version(
         &mut self,
         key: &[u8],
@@ -737,7 +735,7 @@ impl ClusterClient {
             panic!(
                 "{} key {} not found",
                 Self::tag_from_ctx(&ctx),
-                hex::encode_upper(key),
+                log_wrappers::hex_encode_upper(key),
             )
         });
         (value, ctx)
@@ -752,7 +750,7 @@ impl ClusterClient {
     ) -> Result<(Option<Vec<u8>>, Context)> {
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
-        let mut tag = "0".to_string();
+        let mut tag = kvengine::ShardTag::default();
         let mut store_id_errors = vec![];
         while start_time.saturating_elapsed() < timeout {
             let region_id = self.get_region_id(key);
@@ -842,17 +840,17 @@ impl ClusterClient {
         options: &RequestOptions,
     ) -> Result<()> {
         let (val, ctx) = self.get_key_version_opt(key, u64::MAX, put_time, options)?;
-        let val = val.as_ref().map(|v| v.as_slice());
+        let val = val.as_deref();
         let expect_val = expect_val.map(|v| v.as_ref());
         if val != expect_val {
             return Err(format!(
                 "{} val not equal for key {:?}, db_len:{}, db: {:?} ref_store_len:{}, ref store {:?}",
                 Self::tag_from_ctx(&ctx),
-                hex::encode_upper(key),
+                log_wrappers::hex_encode_upper(key),
                 val.map_or(0, |v|v.len()),
-                val.map(|v| hex::encode_upper(&v)),
+                val.map(|v| log_wrappers::hex_encode_upper(v)),
                 expect_val.map_or(0, |v|v.len()),
-                expect_val.map(|v| hex::encode_upper(&v)),
+                expect_val.map(|v| log_wrappers::hex_encode_upper(v)),
             )
             .into());
         }

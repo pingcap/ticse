@@ -364,13 +364,12 @@ pub(crate) fn spawn_restore_keyspace(
             .unwrap();
 
         let start_time = Instant::now();
+        sleep(Duration::from_secs(3));
         while start_time.saturating_elapsed() < timeout {
-            sleep(Duration::from_secs(rng.gen_range(0..10)));
-
             let backup_name = match keyspace_manager.ref_stores().get_random_backup(&mut rng) {
                 Some(name) => name,
                 None => {
-                    sleep(Duration::from_millis(100));
+                    sleep(Duration::from_millis(500));
                     continue;
                 }
             };
@@ -386,13 +385,12 @@ pub(crate) fn spawn_restore_keyspace(
 
                 client
                     .verify_keyspace_with_ref_store(target_keyspace)
-                    .expect(
-                        format!(
-                            "{} verify_keyspace_with_ref_store (before restore)",
-                            keyspace
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{} verify_keyspace_with_ref_store (before restore) failed: {:?}",
+                            target_keyspace, err
                         )
-                        .as_str(),
-                    );
+                    });
 
                 match do_restore_keyspace(
                     pd_client.clone(),
@@ -403,8 +401,8 @@ pub(crate) fn spawn_restore_keyspace(
                     &backup_name,
                 ) {
                     Ok(()) => {}
-                    Err(Error::BackupEmpty) => {
-                        // Empty backup will happen on newly created keyspace.
+                    Err(Error::BackupEmpty(_)) => {
+                        // Empty backup will happen on newly created keyspace. Retry.
                         warn!("{}->{} backup is empty, retry", keyspace, target_keyspace);
                         continue;
                     }
@@ -447,6 +445,8 @@ pub(crate) fn spawn_restore_keyspace(
                 keyspace, target_keyspace, backup_name,
             );
             RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+            sleep(Duration::from_secs(rng.gen_range(0..8)));
         }
         info!("restore keyspace thread exit");
     })
