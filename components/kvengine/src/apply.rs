@@ -189,6 +189,9 @@ impl EngineCore {
         } else if cs.has_restore_shard() {
             self.apply_restore_shard(&shard, &cs)?;
         }
+
+        // get shard again as version may be changed after change set applied.
+        let shard = self.get_shard(cs.shard_id).unwrap();
         self.refresh_shard_states(&shard);
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
         Ok(())
