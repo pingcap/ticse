@@ -10,7 +10,7 @@ This document introduces the critical code path of **Native Backup and Restore**
 
 #### Frontend
 
-The restore can be initiated through [cse-ctl](https://github.com/tidbcloud/cloud-storage-engine/tree/cloud-engine/cmd/cse-ctl)(see `cse-ctl::execute_restore_command`) or [dataflow service](https://github.com/tidbcloud/dataflow-service).
+The restore can be initiated through [cse-ctl](https://github.com/tidbcloud/cloud-storage-engine/tree/cloud-engine/cmd/cse-ctl) (command line interface, see `cse-ctl::execute_restore_command`) or [tikv-worker](https://github.com/tidbcloud/cloud-storage-engine/tree/cloud-engine/cmd/tikv-worker) (HTTP interface, see `tikv-worker::native_br`).
 
 #### Client Side
 
