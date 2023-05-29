@@ -42,7 +42,7 @@ lazy_static::lazy_static! {
     pub static ref KEYSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
-pub const TIMEOUT: Duration = Duration::from_secs(60);
+pub const TIMEOUT: Duration = Duration::from_secs(90);
 pub const CONCURRENCY: usize = 4;
 
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);

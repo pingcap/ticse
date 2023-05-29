@@ -88,7 +88,7 @@ fn test_raft_log_gc() {
     let region_id = client.get_region_id(&[]);
     let mut peer_ids = HashMap::new();
     for &node_id in &node_ids {
-        let store_id = cluster.get_store_id(node_id).unwrap();
+        let store_id = cluster.get_store_id(node_id);
         let peer_id = client.get_peer_id(&[], store_id);
         peer_ids.insert(node_id, peer_id);
     }
@@ -265,7 +265,7 @@ fn test_raft_log_gc_size_limit() {
     cluster.stop_node(node_ids[2]);
 
     let mut client = cluster.new_client();
-    let store_id = cluster.get_store_id(node_ids[0]).unwrap();
+    let store_id = cluster.get_store_id(node_ids[0]);
     let peer_id = client.get_peer_id(&[], store_id);
     std::thread::sleep(Duration::from_millis(300));
     let prev_truncated_idx = cluster
