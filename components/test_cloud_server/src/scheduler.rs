@@ -61,9 +61,9 @@ impl Scheduler {
         peer.store_id = store_id;
         peer.id = peer_id;
         peer.role = PeerRole::Learner;
-        self.pd.add_peer(region_id, peer);
         must_wait(
             || {
+                self.pd.add_peer(region_id, peer.clone());
                 let region = block_on(self.pd.get_region_by_id(region_id))
                     .unwrap()
                     .unwrap();
@@ -80,9 +80,9 @@ impl Scheduler {
         peer.store_id = store_id;
         peer.id = peer_id;
         peer.role = PeerRole::Voter;
-        self.pd.add_peer(region_id, peer);
         must_wait(
             || {
+                self.pd.add_peer(region_id, peer.clone());
                 let region = block_on(self.pd.get_region_by_id(region_id))
                     .unwrap()
                     .unwrap();
