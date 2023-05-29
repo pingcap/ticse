@@ -37,12 +37,12 @@ fn test_replica_read() {
     let learner_node_id = node_ids
         .iter()
         .find(|node_id| {
-            let store_id = cluster.get_store_id(**node_id).unwrap();
+            let store_id = cluster.get_store_id(**node_id);
             find_peer(&region, store_id).is_none()
         })
         .unwrap()
         .to_owned();
-    let learner_store_id = cluster.get_store_id(learner_node_id).unwrap();
+    let learner_store_id = cluster.get_store_id(learner_node_id);
     let learner_peer = new_learner_peer(learner_store_id, 2);
 
     assert!(

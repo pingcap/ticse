@@ -103,6 +103,7 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
             cluster.get_pd_client(),
             dfs_config.clone(),
             cluster.keyspace_manager().clone(),
+            Duration::from_secs(3),
             TIMEOUT,
         ),
     ];
@@ -129,7 +130,7 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
         if rng.gen_ratio(1, 5) {
             let node_id = *nodes.choose(&mut rng).unwrap();
             info!(
-                "stop node {}, store_id {:?}",
+                "stop node {}, store_id {}",
                 node_id,
                 cluster.get_store_id(node_id)
             );
@@ -146,7 +147,7 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
             info!("start node {}", node_id);
             cluster.start_node(node_id, update_conf_fn);
             info!(
-                "finish start node {}, store_id {:?}, current nodes {:?}",
+                "finish start node {}, store_id {}, current nodes {:?}",
                 node_id,
                 cluster.get_store_id(node_id),
                 cluster.get_nodes()
@@ -274,6 +275,7 @@ pub(crate) fn spawn_incremental_backup(
     pd_client: Arc<dyn PdClient>,
     dfs_config: DFSConfig,
     keyspace_manager: KeyspaceManager,
+    interval: Duration,
     timeout: Duration,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
@@ -321,7 +323,7 @@ pub(crate) fn spawn_incremental_backup(
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
             last_backup_meta = Some(backup_meta);
-            sleep(Duration::from_secs(3));
+            sleep(interval);
         }
         info!("incremental backup thread exit");
     })
