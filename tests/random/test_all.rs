@@ -18,8 +18,7 @@ use txn_types::Key;
 
 use crate::{
     alloc_node_id_vec, generate_keyspace_key, get_keyspace_prefix, prepare_dfs,
-    random_node_restart, spawn_gc_worker, spawn_keyspace_write, spawn_merge, spawn_move,
-    spawn_transfer,
+    random_node_restart, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, MERGE_COUNTER, MOVE_COUNTER,
     NODE_RESTART_COUNTER, RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,

@@ -387,13 +387,12 @@ pub(crate) fn spawn_restore_keyspace(
 
                 client
                     .verify_keyspace_with_ref_store(target_keyspace)
-                    .expect(
-                        format!(
-                            "{} verify_keyspace_with_ref_store (before restore)",
-                            keyspace
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{}->{} verify_keyspace_with_ref_store (before restore): {:?}",
+                            keyspace, target_keyspace, err
                         )
-                        .as_str(),
-                    );
+                    });
 
                 do_restore_keyspace(
                     pd_client.clone(),
