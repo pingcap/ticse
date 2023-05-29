@@ -1,6 +1,9 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::{atomic::Ordering, Arc, RwLock};
+use std::{
+    sync::{atomic::Ordering, Arc, RwLock},
+    time::Duration,
+};
 
 use kvengine::dfs::DFSConfig;
 use kvproto::pdpb::CheckPolicy;
@@ -49,6 +52,7 @@ fn test_random_all() {
             cluster.get_pd_client(),
             dfs_config.clone(),
             keyspace_manager.clone(),
+            Duration::from_secs(7), // The actual interval would be about 10s due to the locking.
             TIMEOUT,
         ),
     ];

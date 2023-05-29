@@ -68,7 +68,7 @@ fn test_delete_range_recover_helper(enable_inner_key_off: bool) {
     let leader_store_id = region.leader.unwrap().store_id;
     let &stop_node_id = node_ids
         .iter()
-        .find(|&&node_id| cluster.get_store_id(node_id).unwrap() != leader_store_id)
+        .find(|&&node_id| cluster.get_store_id(node_id) != leader_store_id)
         .unwrap();
     cluster.set_dfs_delay(Duration::from_millis(10));
     for _ in 0..3 {

@@ -137,8 +137,8 @@ impl ServerCluster {
         self.channels.keys().copied().collect()
     }
 
-    pub fn get_store_id(&self, node_id: u16) -> Option<u64> {
-        self.servers.get(&node_id).map(|s| s.get_store_id())
+    pub fn get_store_id(&self, node_id: u16) -> u64 {
+        self.servers.get(&node_id).unwrap().get_store_id()
     }
 
     pub fn get_pd_client(&self) -> Arc<TestPdClient> {
@@ -164,11 +164,11 @@ impl ServerCluster {
     pub fn restart_node(&mut self, node_id: u16, stop_dur: Duration) {
         let store_id = self.get_store_id(node_id);
         self.stop_node(node_id);
-        info!("node {} (store {:?}) stopped", node_id, store_id);
+        info!("node {} (store {}) stopped", node_id, store_id);
 
         std::thread::sleep(stop_dur);
         self.start_node(node_id, |_, _| {});
-        info!("node {} (store {:?}) restarted", node_id, store_id);
+        info!("node {} (store {}) restarted", node_id, store_id);
     }
 
     pub fn get_kvengine(&self, node_id: u16) -> kvengine::Engine {
