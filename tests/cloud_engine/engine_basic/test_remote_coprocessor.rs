@@ -2305,6 +2305,7 @@ impl<'a> DagTest<'a> {
         self.table.get_index_record_range(index_id, start, end)
     }
 
+    #[allow(dead_code)]
     fn execute_select_range(
         &mut self,
         req: Request,
