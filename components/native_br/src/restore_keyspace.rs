@@ -59,19 +59,19 @@ pub struct RestoredKeyspace {
     pub keyspace_id: u32,
     pub target_keyspace_id: u32,
     pub ts: u64,
-    pub size: u64,
+    pub restore_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoredSnapshots {
     pub count: u64,
-    pub size: u64,
+    pub restore_bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoredShard {
     pub shard_id: u64,
-    pub size: u64,
+    pub restore_bytes: u64,
 }
 
 pub fn restore_keyspace_with_cfg(
@@ -210,7 +210,7 @@ pub fn restore_keyspace(
     let mut success_ranges = MergeRanges::default();
     let mut retry = 0;
     let mut last_error = None;
-    let mut restored_size = 0;
+    let mut restore_bytes = 0;
     loop {
         if retry > RESTORE_KEYSPACE_MAX_RETRY {
             return Err(RetryLimitExceeded(Box::new(last_error.unwrap())));
@@ -301,7 +301,7 @@ pub fn restore_keyspace(
             snapshots,
             &mut success_ranges,
         )?;
-        restored_size += ret.size;
+        restore_bytes += ret.restore_bytes;
         step!(
             "Keyspace {keyspace_tag} restore {snapshots_count} regions, result: {:?}",
             ret,
@@ -332,7 +332,7 @@ pub fn restore_keyspace(
         keyspace_id,
         target_keyspace_id,
         ts: truncate_ts,
-        size: restored_size,
+        restore_bytes,
     };
     Ok(restore_ret)
 }
@@ -1543,7 +1543,7 @@ fn restore_snapshots(
             Ok(resp) => {
                 success_ranges.insert(start, end);
                 restored.count += 1;
-                restored.size += resp.size;
+                restored.restore_bytes += resp.restore_bytes;
             }
             Err(e) if is_error_retryable(&e) => {
                 info!(

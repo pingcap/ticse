@@ -34,7 +34,7 @@ pub(crate) enum Error {
     DateTimeParseError(#[from] chrono::ParseError),
     #[error("ReachLimit {0}")]
     ReachConcurrencyLimit(usize),
-    #[error("{0} timeout {0}s")]
+    #[error("Wait for {0} timeout, takes {0}s")]
     Timeout(String, u64),
     #[error("Other {0}")]
     Other(String),

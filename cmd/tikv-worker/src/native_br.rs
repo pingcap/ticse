@@ -146,7 +146,7 @@ async fn get_backup_from_query(
     manager: &Arc<NativeBrManger>,
     query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
     restore_type: RestoreType,
-) -> Result<BackupFileFilter> {
+) -> Result<RestoreSource> {
     match restore_type {
         RestoreType::Normal => {
             let backup_id = match get_u64_param(query_pairs, "backup_id") {
@@ -163,7 +163,7 @@ async fn get_backup_from_query(
             if backup_name != backup.created_at().format(BACKUP_NAME_FORMAT).to_string() {
                 return Err(Error::CheckError("Backup ID is invalid".to_string()));
             }
-            Ok(BackupFileFilter::ExistFile(backup))
+            Ok(RestoreSource::ExistFile((backup, None)))
         }
         RestoreType::Pitr => {
             let ts = query_pairs
@@ -185,8 +185,8 @@ async fn get_backup_from_query(
                 )));
             }
             match manager.get_next_backup_after_ts(&utc_time).await? {
-                Some(f) => Ok(BackupFileFilter::ExistFile(f)),
-                None => Ok(BackupFileFilter::InstantBackup(utc_time)),
+                Some(f) => Ok(RestoreSource::ExistFile((f, Some(utc_time)))),
+                None => Ok(RestoreSource::InstantBackup(utc_time)),
             }
         }
     }
@@ -296,7 +296,7 @@ async fn handle_restore_keyspace_impl(
                         id: restore_id,
                         keyspace: target_keyspace,
                         restore_type,
-                        restore_size: 0,
+                        restore_bytes: 0,
                     };
                     Ok(make_json_response(StatusCode::CREATED, &resp))
                 }
@@ -469,8 +469,8 @@ pub(crate) async fn handle_native_br_whitelist(
 }
 
 #[derive(Clone, Debug)]
-enum BackupFileFilter {
-    ExistFile(IncrementalBackupFile),
+enum RestoreSource {
+    ExistFile((IncrementalBackupFile, Option<DateTime<Utc>>)),
     InstantBackup(DateTime<Utc>),
 }
 
@@ -508,7 +508,7 @@ struct RestoreProgressResponse {
     id: u64,
     keyspace: String,
     restore_type: RestoreType,
-    restore_size: u64, // in bytes
+    restore_bytes: u64,
 }
 
 impl RestoreProgressResponse {
@@ -524,7 +524,7 @@ impl RestoreProgressResponse {
             id: restore_id,
             keyspace: status.keyspace_name,
             restore_type: status.restore_type,
-            restore_size: status.restore_size,
+            restore_bytes: status.restore_bytes,
         }
     }
 }
@@ -580,7 +580,7 @@ pub(crate) struct RestoreTask {
     start: DateTime<Utc>,
     end: Option<DateTime<Utc>>,
     restore_type: RestoreType,
-    restore_size: u64, // in bytes
+    restore_bytes: u64,
 }
 
 type TasksMap = HashMap<u64 /* restore_id */, RestoreTask>;
@@ -605,7 +605,7 @@ impl BrContext {
         restore_type: RestoreType,
         new_state: RestoreState,
         err: Option<Error>,
-        size: u64,
+        restore_bytes: u64,
     ) -> Result<bool> {
         let new_task = |tasks: &mut TasksMap| -> Result<()> {
             let mut keyspaces = self.keyspace_tasks.write().unwrap();
@@ -622,7 +622,7 @@ impl BrContext {
                     start: Utc::now(),
                     end: None,
                     restore_type,
-                    restore_size: size,
+                    restore_bytes,
                 },
             );
             Ok(())
@@ -643,7 +643,7 @@ impl BrContext {
                 if task.state >= new_state {
                     return Ok(false);
                 }
-                task.restore_size = size;
+                task.restore_bytes = restore_bytes;
                 task.state = new_state;
                 task.error = err.map(|err| format!("{:?}", err)).unwrap_or_default();
 
@@ -662,7 +662,7 @@ impl BrContext {
         restore_id: u64,
         keyspace_name: String,
         target_keyspace_name: String,
-        backup_filter: BackupFileFilter,
+        restore_source: RestoreSource,
         restore_type: RestoreType,
     ) -> Result<()> {
         let ob_start_time = Instant::now();
@@ -676,14 +676,27 @@ impl BrContext {
             0,
         )?;
 
-        let (backup_file, truncate_ts) = match backup_filter {
-            BackupFileFilter::ExistFile(f) => (f, None),
-            BackupFileFilter::InstantBackup(utc_time) => {
-                debug_assert!(restore_type == RestoreType::Pitr);
+        let get_truncate_ts =
+            |utc_time: Option<DateTime<Utc>>, restore_type: RestoreType| -> Option<u64> {
+                match utc_time {
+                    Some(t) => {
+                        debug_assert!(restore_type == RestoreType::Pitr);
+                        let tso = TimeStamp::compose(t.timestamp_millis() as u64, 0);
+                        Some(tso.into_inner())
+                    }
+                    None => {
+                        debug_assert!(restore_type == RestoreType::Normal);
+                        None
+                    }
+                }
+            };
+
+        let (backup_file, truncate_ts) = match restore_source {
+            RestoreSource::ExistFile((f, utc_time)) => (f, get_truncate_ts(utc_time, restore_type)),
+            RestoreSource::InstantBackup(utc_time) => {
                 let backup_config = config.to_backup_config();
                 let backup = self.trigger_backup(backup_config, Duration::from_secs(30))?;
-                let tso = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0);
-                (backup, Some(tso.into_inner()))
+                (backup, get_truncate_ts(Some(utc_time), restore_type))
             }
         };
 
@@ -711,7 +724,7 @@ impl BrContext {
                     restore_type,
                     RestoreState::Succeed,
                     None,
-                    ret.size,
+                    ret.restore_bytes,
                 )
             }
             Err(err) => {
@@ -749,7 +762,8 @@ impl BrContext {
     ) -> Result<IncrementalBackupFile> {
         let pd_client = self.pd_client.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
-        let handle = thread::spawn(move || {
+        let start = Instant::now();
+        thread::spawn(move || {
             // return true if succeed.
             let exec_backup = |incremental: bool| -> bool {
                 match backup::backup_cluster(
@@ -760,13 +774,10 @@ impl BrContext {
                     None,
                 ) {
                     Ok((backup, _)) => {
-                        if let Err(e) = tx
-                            .send(Ok(
-                                IncrementalBackupFile::try_from_full_path(&backup).unwrap()
-                            ))
-                        {
-                            error!("send backup result fail, maybe timeout {:?}", e);
-                        }
+                        tx.send(Ok(
+                            IncrementalBackupFile::try_from_full_path(&backup).unwrap()
+                        ))
+                        .unwrap();
                         true
                     }
                     Err(e) => {
@@ -776,6 +787,14 @@ impl BrContext {
                 }
             };
             loop {
+                if Instant::now().duration_since(start) >= timeout {
+                    return tx
+                        .send(Err(Error::Timeout(
+                            "Create instant backup".to_string(),
+                            timeout.as_secs(),
+                        )))
+                        .unwrap();
+                }
                 // do incremental backup firstly, if fail, retry with full backup.
                 if exec_backup(true) || exec_backup(false) {
                     return;
@@ -783,16 +802,7 @@ impl BrContext {
                 thread::sleep(Duration::from_secs(1));
             }
         });
-        match rx.recv_timeout(timeout) {
-            Ok(r) => r,
-            Err(_) => {
-                drop(handle);
-                Err(Error::Timeout(
-                    "Create backup timeout".to_string(),
-                    timeout.as_secs(),
-                ))
-            }
-        }
+        rx.recv().unwrap()
     }
 }
 
@@ -886,7 +896,7 @@ impl NativeBrManger {
         restore_id: u64,
         keyspace_name: String,
         target_keyspace_name: String,
-        backup_filter: BackupFileFilter,
+        restore_source: RestoreSource,
         restore_type: RestoreType,
     ) -> Result<bool> {
         if self.get_all_restore_task().len() >= MAX_RESTORE_CONCURRENCY {
@@ -909,7 +919,7 @@ impl NativeBrManger {
                     restore_id,
                     keyspace_name,
                     target_keyspace_name,
-                    backup_filter,
+                    restore_source,
                     restore_type,
                 )
             });

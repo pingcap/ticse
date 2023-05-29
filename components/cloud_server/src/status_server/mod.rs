@@ -800,7 +800,7 @@ impl StatusServer {
             let stat = engine.get_shard_stat(shard_id);
             let resp = RestoreShardResponse {
                 shard_id,
-                size: stat.kv_size,
+                restore_bytes: stat.kv_size,
             };
             let json = serde_json::to_string_pretty(&resp).unwrap();
             Ok(Response::builder()
@@ -1392,7 +1392,7 @@ struct RestoreShardRequest {
 #[serde(rename_all = "kebab-case")]
 pub struct RestoreShardResponse {
     pub shard_id: u64,
-    pub size: u64, // in bytes
+    pub restore_bytes: u64,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]

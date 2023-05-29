@@ -540,6 +540,9 @@ impl Config {
             pd: self.pd.clone(),
             security: self.security.clone(),
             dfs: self.dfs.clone(),
+            // resolve_lock is to solve the Async Commit locks. Async Commit is not supported
+            // for now. TODO: Change it to false when Async Commit is enabled, and impl resolve
+            // locks in restore_keyspace.
             skip_resolve_lock: true,
         }
     }
