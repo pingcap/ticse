@@ -27,23 +27,24 @@ const DEFAULT_LOOP_COUNT: usize = 3;
 #[test]
 fn test_restore_keyspace() {
     test_util::init_log_for_test();
-    test_restore_keyspace_opt(false); // TODO: remove when wal sync dir is enabled by default.
-    test_restore_keyspace_opt(true);
+    // wal sync dir does not matter with pitr, no need to do parameter matrix
+    test_restore_keyspace_opt(false, false); // TODO: remove when wal sync dir is enabled by default.
+    test_restore_keyspace_opt(true, true);
 }
 
-fn test_restore_keyspace_opt(enable_wal_sync_dir: bool) {
+fn test_restore_keyspace_opt(enable_wal_sync_dir: bool, pitr: bool) {
     let loop_count = std::env::var("LOOP")
         .unwrap_or_default()
         .parse::<usize>()
         .unwrap_or(DEFAULT_LOOP_COUNT);
 
     let cases = vec![
-        // keyspace_id, data_count, shuffle_regions, has_learner, loop_count, pitr
-        (1, 1, None, false, 1, false),
-        (1, 100, None, false, 3, true),
-        (1, 200, Some(10), false, loop_count, false),
-        (1, 200, None, true, loop_count, true), // Don't shuffle regions for stability.
-        (2, 1, None, false, 1, false),
+        // keyspace_id, data_count, shuffle_regions, has_learner, loop_count
+        (1, 1, None, false, 1),
+        (1, 100, None, false, 3),
+        (1, 200, Some(10), false, loop_count),
+        (1, 200, None, true, loop_count), // Don't shuffle regions for stability.
+        (2, 1, None, false, 1),
     ];
 
     let base_dir = tempfile::Builder::new()
@@ -106,7 +107,7 @@ fn test_restore_keyspace_opt(enable_wal_sync_dir: bool) {
     let runtime = Runtime::new().unwrap();
 
     // Run cases.
-    for (case_idx, &(keyspace_id, data_count, shuffle_regions, has_learner, loop_count, pitr)) in
+    for (case_idx, &(keyspace_id, data_count, shuffle_regions, has_learner, loop_count)) in
         cases.iter().enumerate()
     {
         step!("case group: {case_idx}");

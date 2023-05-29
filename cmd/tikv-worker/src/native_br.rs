@@ -5,7 +5,6 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
     thread,
-    time::Duration,
 };
 
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -695,7 +694,7 @@ impl BrContext {
             RestoreSource::ExistFile((f, utc_time)) => (f, get_truncate_ts(utc_time, restore_type)),
             RestoreSource::InstantBackup(utc_time) => {
                 let backup_config = config.to_backup_config();
-                let backup = self.trigger_backup(backup_config, Duration::from_secs(30))?;
+                let backup = self.trigger_backup(backup_config)?;
                 (backup, get_truncate_ts(Some(utc_time), restore_type))
             }
         };
@@ -755,54 +754,37 @@ impl BrContext {
     }
 
     // TODO: Add frequency limit, like at most 1 backup per minute.
-    fn trigger_backup(
-        &self,
-        config: BackupConfig,
-        timeout: Duration,
-    ) -> Result<IncrementalBackupFile> {
+    fn trigger_backup(&self, config: BackupConfig) -> Result<IncrementalBackupFile> {
         let pd_client = self.pd_client.clone();
-        let (tx, rx) = tikv_util::mpsc::bounded(1);
-        let start = Instant::now();
-        thread::spawn(move || {
-            // return true if succeed.
-            let exec_backup = |incremental: bool| -> bool {
-                match backup::backup_cluster(
-                    config.clone(),
-                    incremental,
-                    "".to_string(),
-                    pd_client.as_ref(),
-                    None,
-                ) {
-                    Ok((backup, _)) => {
-                        tx.send(Ok(
-                            IncrementalBackupFile::try_from_full_path(&backup).unwrap()
-                        ))
-                        .unwrap();
-                        true
-                    }
-                    Err(e) => {
-                        error!("Backup fail before keyspace pitr {:?}", e);
-                        false
-                    }
+        let exec_backup = |incremental: bool| -> std::result::Result<
+            IncrementalBackupFile,
+            native_br::error::Error,
+        > {
+            backup::backup_cluster(
+                config.clone(),
+                incremental,
+                "".to_string(),
+                pd_client.as_ref(),
+                None,
+            )
+            .map_or_else(
+                |e| {
+                    error!("Backup failed with {:?}", e);
+                    Err(e)
+                },
+                |(backup, _)| Ok(IncrementalBackupFile::try_from_full_path(&backup).unwrap()),
+            )
+        };
+        match exec_backup(true) {
+            Ok(f) => Ok(f),
+            Err(e) => {
+                if backup::need_full_backup(&e) {
+                    exec_backup(false).map_err(|e| Error::NativeBackupRestoreError(e))
+                } else {
+                    Err(Error::NativeBackupRestoreError(e))
                 }
-            };
-            loop {
-                if Instant::now().duration_since(start) >= timeout {
-                    return tx
-                        .send(Err(Error::Timeout(
-                            "Create instant backup".to_string(),
-                            timeout.as_secs(),
-                        )))
-                        .unwrap();
-                }
-                // do incremental backup firstly, if fail, retry with full backup.
-                if exec_backup(true) || exec_backup(false) {
-                    return;
-                }
-                thread::sleep(Duration::from_secs(1));
             }
-        });
-        rx.recv().unwrap()
+        }
     }
 }
 
