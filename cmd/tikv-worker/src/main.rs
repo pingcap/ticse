@@ -269,8 +269,13 @@ fn main() {
                             .unwrap()),
                         "/compact" => {
                             let allocator = Arc::new(PdIdAllocator::new(pd));
-                            kvengine::handle_remote_compaction(s3fs, req, compression_lvl, allocator)
-                                .await
+                            kvengine::handle_remote_compaction(
+                                s3fs,
+                                req,
+                                compression_lvl,
+                                allocator,
+                            )
+                            .await
                         }
                         "/analyze" => handle_remote_analysis(cache_fs, req).await,
                         "/load_data" => handle_load_data(load_manager, req).await,
