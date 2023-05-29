@@ -309,6 +309,7 @@ pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
     config.dfs.s3_endpoint = "memory".to_string();
     config.dfs.zstd_compression_level = "3".to_string();
     config.raft_store.raft_base_tick_interval = ReadableDuration::millis(10);
+    config.raft_store.raft_election_timeout_ticks = 50;
     config.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(20);
     config.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
     config.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
@@ -320,7 +321,8 @@ pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
     config.rocksdb.writecf.target_file_size_base = ReadableSize::kb(32);
     config.rocksdb.max_background_jobs = 2;
     config.rocksdb.max_sub_compactions = 1;
-    config.raft_engine.mut_config().target_file_size.0 = ReadableSize::kb(128).0;
+    config.rfengine.target_file_size = ReadableSize::kb(128);
+    config.rfengine.wal_sync_dir = Some(format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id));
     config
 }
 
@@ -395,6 +397,14 @@ impl ClusterDataStats {
             let map_err_fn = |e| format!("err {} stats: {:?}", e, stats);
             stats.check_consistency().map_err(map_err_fn)?;
             stats.check_healthy().map_err(map_err_fn)?;
+        }
+        Ok(())
+    }
+
+    pub fn check_leader(&self) -> Result<(), String> {
+        for stats in self.regions.values() {
+            let map_err_fn = |e| format!("err {} stats: {:?}", e, stats);
+            stats.get_leader_stats().map_err(map_err_fn)?;
         }
         Ok(())
     }
@@ -490,12 +500,16 @@ impl RegionShardStats {
         Ok(())
     }
 
-    fn check_healthy(&self) -> Result<(), String> {
+    fn get_leader_stats(&self) -> Result<&ShardStats, String> {
         let item = self.shard_stats.values().find(|stats| stats.active);
         if item.is_none() {
             return Err("no leader".into());
         }
-        let stats = item.unwrap();
+        Ok(item.unwrap())
+    }
+
+    fn check_healthy(&self) -> Result<(), String> {
+        let stats = self.get_leader_stats()?;
         if stats.mem_table_count > 1 {
             return Err(format!(
                 "mem table count {} too large",

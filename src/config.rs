@@ -2884,6 +2884,10 @@ pub struct TikvConfig {
     #[online_config(skip)]
     pub black_list_path: String,
 
+    #[doc(hidden)]
+    #[online_config(skip)]
+    pub enable_inner_key_offset: bool,
+
     #[online_config(submodule)]
     pub log: LogConfig,
 
@@ -2984,6 +2988,7 @@ impl Default for TikvConfig {
             memory_usage_limit: None,
             memory_usage_high_water: 0.9,
             black_list_path: "".to_owned(),
+            enable_inner_key_offset: false,
             log: LogConfig::default(),
             quota: QuotaConfig::default(),
             readpool: ReadPoolConfig::default(),
@@ -3512,6 +3517,15 @@ impl TikvConfig {
             || last_cfg.rocksdb.raftcf.format_version > 5
         {
             return Err("format_version larger than 5 is unsupported".into());
+        }
+        if last_cfg.rfengine.wal_sync_dir.is_some()
+            && last_cfg.rfengine.wal_sync_dir != self.rfengine.wal_sync_dir
+        {
+            return Err(format!(
+                "rfengine wal_sync_dir have been changed, former is '{:?}', \
+                 current rfengine wal_sync_dir is '{:?}', please check if it is expected.",
+                last_cfg.rfengine.wal_sync_dir, self.rfengine.wal_sync_dir
+            ));
         }
 
         Ok(())

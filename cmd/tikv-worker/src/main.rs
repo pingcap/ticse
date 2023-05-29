@@ -3,13 +3,16 @@
 mod common;
 mod error;
 mod load_data;
+mod metrics;
 mod native_br;
+mod remote_cop;
 
 use std::{
     io,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
+    time::Duration,
 };
 
 use clap::{App, Arg, ArgMatches};
@@ -177,7 +180,8 @@ fn main() {
     }
 
     info!("config is {:?}", &config);
-    let dfs = Arc::new(kvengine::dfs::S3Fs::new(
+    let s3_bucket = config.dfs.s3_bucket.clone();
+    let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
         config.dfs.prefix,
         config.dfs.s3_endpoint,
         config.dfs.s3_key_id,
@@ -185,6 +189,13 @@ fn main() {
         config.dfs.s3_region,
         config.dfs.s3_bucket,
     ));
+
+    let cache_fs = {
+        let data_dir = format!("{}/{}", config.dfs.data_dir, s3_bucket);
+        let local_fs = Arc::new(kvengine::dfs::LocalFs::new_cached(Path::new(&data_dir)));
+        Arc::new(kvengine::dfs::CacheFs::new(local_fs, s3fs.clone()))
+    };
+
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -218,7 +229,7 @@ fn main() {
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
-        dfs.clone(),
+        cache_fs.clone(),
         thread_pool.clone(),
         MAX_IN_MEM_SIZE,
     ));
@@ -227,20 +238,23 @@ fn main() {
         config.pd.clone(),
         config.security.clone(),
         pd.clone(),
-        dfs.clone(),
+        s3fs.clone(),
         Some(config.data_dir),
         config.native_br.clone(),
     ));
     let server_builder = hyper::Server::builder(incoming);
-    let dfs_clone = dfs.clone();
+    let s3fs_clone = s3fs.clone();
+    let cache_fs_clone = cache_fs.clone();
     let server = server_builder.serve(make_service_fn(move |_| {
-        let dfs = dfs_clone.clone();
+        let s3fs = s3fs_clone.clone();
+        let cache_fs = cache_fs_clone.clone();
         let load_manager = load_manager.clone();
         let br_manager = br_manager.clone();
         async move {
             // Create a status service.
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
-                let dfs = dfs.clone();
+                let s3fs = s3fs.clone();
+                let cache_fs = cache_fs.clone();
                 let load_manager = load_manager.clone();
                 let br_manager = br_manager.clone();
                 async move {
@@ -251,9 +265,9 @@ fn main() {
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
                         "/compact" => {
-                            kvengine::handle_remote_compaction(dfs, req, compression_lvl).await
+                            kvengine::handle_remote_compaction(s3fs, req, compression_lvl).await
                         }
-                        "/analyze" => handle_remote_analysis(dfs, req).await,
+                        "/analyze" => handle_remote_analysis(cache_fs, req).await,
                         "/load_data" => handle_load_data(load_manager, req).await,
                         "/metrics" => handle_get_metrics(req).await,
                         native_br::BACKUPS_API_PATH => {
@@ -278,18 +292,31 @@ fn main() {
     if config.register {
         let remote_compact_url = format!("http://{}/compact", config.addr);
         let duration = config.update_interval.0;
+        let pd_clone = pd.clone();
         std::thread::spawn(move || {
             loop {
                 register_compactor_to_all_stores(
-                    pd.clone(),
-                    dfs.clone(),
+                    pd_clone.clone(),
+                    s3fs.clone(),
                     remote_compact_url.clone(),
                 );
                 std::thread::sleep(duration);
             }
         });
     }
-
+    let mut cop_server_opt = None;
+    if !config.cop_addr.is_empty() {
+        let cop_config = remote_cop::Config {
+            addr: config.cop_addr.clone(),
+            max_handle_duration: Duration::from_secs(60),
+        };
+        let cop_server = remote_cop::RemoteCopServer::new(pd, cache_fs, cop_config);
+        cop_server_opt = Some(cop_server);
+    }
+    cop_server_opt.as_mut().map(|server| {
+        server.start();
+        info!("remote cop server started");
+    });
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread_pool.spawn(async move {
         let res = server.await;
@@ -360,7 +387,7 @@ async fn handle_remote_analysis(
     let tag = format!("[:{}]", remote_req.key);
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(&remote_req.snap_bytes).unwrap();
-    let snap_access = SnapAccess::from_change_set(dfs, change_set).await;
+    let snap_access = SnapAccess::from_change_set(dfs, change_set, true).await;
     info!(
         "start analyzing for {}, prepare snap time {:?}",
         tag,
@@ -473,6 +500,7 @@ pub struct Config {
     pub data_dir: String,
     pub register: bool,
     pub native_br: NativeBrConfig,
+    pub cop_addr: String,
 }
 
 impl Default for Config {
@@ -490,6 +518,7 @@ impl Default for Config {
             data_dir: String::default(),
             register: false,
             native_br: NativeBrConfig::default(),
+            cop_addr: String::default(),
         }
     }
 }

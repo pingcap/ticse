@@ -22,8 +22,8 @@ pub enum Error {
     PdError(pd_client::Error),
     #[error("Etcd error {0}")]
     EtcdError(etcd_client::Error),
-    #[error("Timeout {0}s")]
-    Timeout(u64),
+    #[error("{0} timeout {0}s")]
+    Timeout(String, u64),
     #[error("TiKV error {0}")]
     TikvError(tikv_client::Error),
     #[error("KvEngine error {0}")]
@@ -32,6 +32,14 @@ pub enum Error {
     RfEngine(rfengine::Error),
     #[error("Region version not match expected:{} actual:{}", .expected, .actual)]
     RegionVerNotMatch { expected: u64, actual: u64 },
+    #[error("Region {0} not found or no leader")]
+    RegionNotFoundOrNoLeader(u64 /* region id */),
+    #[error("HTTP error {0}")]
+    HttpError(#[from] hyper::Error),
+    #[error("Retry limit exceeded, last error {0}")]
+    RetryLimitExceeded(Box<Error>),
+    #[error("Keyspace {0} inner_key_off not enabled")]
+    KeyspaceInnerKeyOffNotEnabled(u32 /* region id */),
 }
 
 impl From<dfs::Error> for Error {

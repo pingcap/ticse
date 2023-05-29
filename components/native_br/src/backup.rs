@@ -1,10 +1,15 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{path::Path, str::FromStr, sync::mpsc::SyncSender, time::Duration};
+use std::{
+    path::Path,
+    str::FromStr,
+    sync::mpsc::SyncSender,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use futures::executor::block_on;
+use futures::{compat::Stream01CompatExt, executor::block_on, StreamExt};
 use http::{Request, Uri};
 use hyper::Body;
 use kvengine::dfs::{self, DFSConfig, S3Fs};
@@ -15,6 +20,7 @@ use regex::Regex;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use security::SecurityConfig;
 use slog_global::{error, info, warn};
+use tikv_util::timer::GLOBAL_TIMER_HANDLE;
 
 use crate::{
     common::{
@@ -26,7 +32,12 @@ use crate::{
 
 const MAX_BATCH_GET_CNT: i64 = 1024;
 // keyspace meta in pd is "/pd/$cluster_id/PD_KEYSPACE_META_PATH"
-const PD_KEY_SPACE_META_PATH: [&str; 3] = ["keyspaces/", "region_label/keyspaces/", "rules/"];
+const PD_KEY_SPACE_META_PATH: [&str; 4] = [
+    "keyspaces/",
+    "region_label/keyspaces/",
+    "rules/",
+    "tso/keyspace_groups/membership/",
+];
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -51,9 +62,15 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
         error!("Don't support non-empty name for incremental backup.");
         return;
     }
+    let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
+    let start_time = Instant::now()
+        .checked_add(Duration::from_secs(gap))
+        .unwrap();
+    let mut interval = GLOBAL_TIMER_HANDLE.interval(start_time, interval).compat();
     let pd_client = create_pd_client(&config.security, &config.pd);
     let mut cluster_backup_meta = None;
-    loop {
+    while let Some(Ok(_)) = block_on(interval.next()) {
         match backup_cluster(
             config.clone(),
             true,
@@ -81,7 +98,6 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
                 }
             }
         }
-        std::thread::sleep(interval)
     }
 }
 
@@ -92,6 +108,14 @@ pub fn execute_full_backup(config: BackupConfig, name: String) {
     }
 }
 
+fn grpc_error_is_unimplemented(e: &pd_client::Error) -> bool {
+    if let pd_client::Error::Grpc(grpcio::Error::RpcFailure(ref status)) = e {
+        status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED
+    } else {
+        false
+    }
+}
+
 fn backup_cluster(
     config: BackupConfig,
     incremental: bool,
@@ -99,7 +123,19 @@ fn backup_cluster(
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<ClusterBackupMeta> {
-    let backup_ts = block_on(pd_client.get_tso())?.into_inner();
+    let res = pd_client.get_min_tso();
+    let backup_ts = match res {
+        Ok(ts) => Ok(ts.into_inner()),
+        Err(e) => {
+            if grpc_error_is_unimplemented(&e) {
+                info!("get_min_tso is unimplemented, fall back to get_tso");
+                Ok(block_on(pd_client.get_tso())?.into_inner())
+            } else {
+                Err(e)
+            }
+        }
+    }?;
+
     backup_cluster_with_ts(
         config,
         incremental,
@@ -176,7 +212,7 @@ pub fn backup_cluster_with_ts(
             errs, config.tolerate_err
         );
         if errs.len() > config.tolerate_err {
-            return Err(Error::ServerError(format!("backup errors {:?}", errs)));
+            return Err(errs.pop().unwrap());
         }
     }
     let alloc_id = pd_client.alloc_id()?;
@@ -284,8 +320,9 @@ pub async fn get_all_incremental_backups(
     s3fs: &S3Fs,
     start_date: &chrono::Date<Utc>,
     start_time: Option<&NaiveTime>,
-) -> dfs::Result<Vec<String>> {
-    let mut files = vec![];
+    max_count: usize,
+) -> dfs::Result<(Vec<String>, bool)> {
+    let mut files = Vec::with_capacity(std::cmp::min(max_count, 1000));
     let mut start_key = format!(
         "{}/{}",
         start_date.format(INCREMENTAL_BACKUP_FOLDER_FORMAT),
@@ -294,13 +331,18 @@ pub async fn get_all_incremental_backups(
             .unwrap_or_default()
     );
     let prefix = "backup/";
+
+    let mut reach_limit = false;
     loop {
         match s3fs.list(&start_key, Some(prefix)).await {
             Ok((backup_files, more, next_start_after)) => {
-                for file in backup_files {
-                    files.push(file.key);
+                let mut file_keys = backup_files.into_iter().map(|f| f.key).collect::<Vec<_>>();
+                files.append(&mut file_keys);
+                if files.len() > max_count {
+                    files.truncate(max_count);
+                    reach_limit = true;
                 }
-                if !more {
+                if reach_limit || !more {
                     break;
                 }
                 start_key = next_start_after.unwrap();
@@ -310,13 +352,13 @@ pub async fn get_all_incremental_backups(
             }
         }
     }
-    Ok(files)
+    Ok((files, reach_limit))
 }
 
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
 async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterBackupMeta> {
     let now = Utc::now();
-    let files = get_all_incremental_backups(s3fs, &now.date(), None).await?;
+    let (files, _) = get_all_incremental_backups(s3fs, &now.date(), None, usize::MAX).await?;
     if files.is_empty() {
         return Err(Error::MetaNotFound(cluster_id));
     }

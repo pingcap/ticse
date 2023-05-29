@@ -45,14 +45,18 @@ type Result<T> = std::result::Result<T, Error>;
 pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
 
 const SST_FILE_SIZE: usize = 16 * 1024 * 1024;
-const REGION_SIZE: usize = 256 * 1024 * 1024;
+const REGION_SIZE: usize = 1024 * 1024 * 1024; // 1GB
 const COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const BLOCK_SIZE: usize = 64 * 1024;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const FLUSH_FILE_CONCURRENCY: usize = 8;
 const CREATE_FILE_CONCURRENCY: usize = 32;
+const INGEST_CONCURRENCY: usize = 4;
 
 const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const RETRY_SLEEP_DURATION: Duration = Duration::from_millis(100);
+const MAX_RETRY_TIMES: usize = 10;
+const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 
 /// Remote load data worker API:
 ///
@@ -477,7 +481,8 @@ impl LoadTaskWorker {
                 let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
                 tx.send(res).unwrap();
             });
-            if self.file_idx + FLUSH_FILE_CONCURRENCY > self.readers.len() {
+            if self.file_idx > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
+            {
                 self.recv_reader();
             }
             self.in_mem_size = 0;
@@ -678,29 +683,83 @@ impl LoadTaskWorker {
         Ok(buf)
     }
 
+    fn split_regions(&self, split_keys: &[Vec<u8>]) -> Result<Vec<u64>> {
+        info!("{} start split", self.task_ctx.start_ts);
+        let mut retry = 0;
+        let mut split_keys = split_keys.to_owned();
+        let mut new_regions_id = Vec::with_capacity(split_keys.len());
+        loop {
+            let mut unprocessed_keys = Vec::with_capacity(split_keys.len());
+            for split_key in &split_keys {
+                let region = self.ctx.pd.get_region(split_key)?;
+                let start_key = region.get_start_key();
+                if start_key == split_key {
+                    new_regions_id.push(region.get_id());
+                    continue;
+                }
+                unprocessed_keys.push(split_key.clone());
+            }
+            if unprocessed_keys.is_empty() {
+                break;
+            }
+
+            let result = self
+                .ctx
+                .runtime
+                .block_on(self.ctx.pd.split_regions(unprocessed_keys.clone()));
+            match result {
+                Err(e) => {
+                    error!("{} split failed {:?}", self.task_ctx.start_ts, e);
+                    if retry >= MAX_RETRY_TIMES {
+                        return Err(Error::PdError(e));
+                    }
+                    std::thread::sleep(std::cmp::max(
+                        MAX_SLEEP_DURATION,
+                        2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION,
+                    ));
+                }
+                Ok(regions_id) => {
+                    new_regions_id.extend_from_slice(&regions_id);
+                    break;
+                }
+            }
+            split_keys = unprocessed_keys.clone();
+            retry += 1;
+        }
+        new_regions_id.sort();
+        new_regions_id.dedup();
+        info!(
+            "{} finish split, new regions_id {:?}",
+            self.task_ctx.start_ts, new_regions_id
+        );
+        Ok(new_regions_id)
+    }
+
     fn ingest(&mut self, mut sst_metas: Vec<SstMeta>) -> Result<()> {
         if sst_metas.is_empty() {
             return Ok(());
         }
         info!("{} start ingest", self.task_ctx.start_ts);
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
-        let coarse_split_keys = gen_split_keys(&sst_metas, COARSE_SPLIT_SIZE);
-        self.ctx.runtime.block_on(
-            self.ctx
-                .pd
-                .split_and_scatter_regions(coarse_split_keys.clone()),
-        )?;
-        for i in 0..coarse_split_keys.len() {
+        let mut coarse_split_keys = gen_split_keys(&sst_metas, COARSE_SPLIT_SIZE);
+        // split at last key so the last region will not be split by other concurrent
+        // load_data and get epoch not match error.
+        let mut last_key = sst_metas.last().unwrap().biggest.clone();
+        last_key.push(0);
+        coarse_split_keys.push(encode_bytes(&last_key));
+        let new_regions_id = self.split_regions(&coarse_split_keys)?;
+        for i in 0..coarse_split_keys.len() - 1 {
             let start_key = coarse_split_keys[i].clone();
-            let end_key = if i + 1 == coarse_split_keys.len() {
-                let mut last = sst_metas.last().unwrap().encoded_biggest.clone();
-                last.push(0);
-                last
-            } else {
-                coarse_split_keys[i + 1].clone()
-            };
+            let end_key = coarse_split_keys[i + 1].clone();
             let group_ssts = get_ssts_in_range(&sst_metas, &start_key, &end_key);
             self.ingest_group(group_ssts)?;
+        }
+        let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
+        if let Err(err) = result {
+            error!(
+                "{} scatter regions failed {:?}",
+                self.task_ctx.start_ts, err
+            );
         }
         self.scheduler.set_finished();
         info!("{} finished ingest", self.task_ctx.start_ts);
@@ -709,9 +768,7 @@ impl LoadTaskWorker {
 
     fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
         let split_keys = gen_split_keys(&sst_metas, REGION_SIZE);
-        self.ctx
-            .runtime
-            .block_on(self.ctx.pd.split_regions(split_keys))?;
+        self.split_regions(&split_keys)?;
         let first_key = sst_metas.first().unwrap().encoded_smallest.clone();
         let mut last_key = sst_metas.last().unwrap().encoded_biggest.clone();
         last_key.push(0);
@@ -720,7 +777,8 @@ impl LoadTaskWorker {
                 .runtime
                 .block_on(self.ctx.pd.scan_regions(first_key, last_key, usize::MAX))?;
         info!("scanned regions {:?}", regions);
-        let mut handles = vec![];
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let mut msg_cnt = 0;
         for mut pd_region in regions {
             let region = pd_region.get_region();
             let cs = build_ingest_files(region, &sst_metas, self.task_ctx.start_ts);
@@ -731,15 +789,23 @@ impl LoadTaskWorker {
                 return Err(Error::Canceled);
             }
             let pd_cli = self.ctx.pd.clone();
-            handles.push(self.ctx.runtime.spawn(async move {
+            let tx = tx.clone();
+            self.ctx.runtime.spawn(async move {
                 info!("ingest file {:?}", cs);
                 let region = pd_region.take_region();
                 let leader = pd_region.take_leader();
-                ingest_files_to_leader(pd_cli, cs, region, leader).await
-            }));
+                let res = ingest_files_to_leader(pd_cli, cs, region, leader).await;
+                let _ = tx.send(res);
+            });
+            if msg_cnt < INGEST_CONCURRENCY {
+                msg_cnt += 1;
+            } else {
+                rx.recv().unwrap()?;
+                self.scheduler.add_ingested_regions();
+            }
         }
-        for handle in handles {
-            self.ctx.runtime.block_on(handle).unwrap()?;
+        for _ in 0..msg_cnt {
+            rx.recv().unwrap()?;
             self.scheduler.add_ingested_regions();
         }
         Ok(())
@@ -794,7 +860,10 @@ async fn ingest_files_to_leader(
             let body = hyper::body::to_bytes(resp.into_body()).await?;
             let mut errpb = kvproto::errorpb::Error::new();
             errpb.merge_from_bytes(&body).unwrap();
-            if errpb.has_not_leader() {
+            if errpb.has_region_not_initialized() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            } else if errpb.has_not_leader() {
                 leader = errpb.mut_not_leader().take_leader();
                 if leader.store_id == 0 {
                     tokio::time::sleep(Duration::from_secs(1)).await;

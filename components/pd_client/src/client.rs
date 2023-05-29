@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    convert::TryInto,
     fmt,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -645,7 +646,7 @@ impl PdClient for RpcClient {
                 .expect("expect region heartbeat sender");
             let ret = sender
                 .unbounded_send(req)
-                .map_err(|e| Error::Other(Box::new(e)));
+                .map_err(|e| Error::StreamDisconnect(e.into_send_error()));
 
             Box::pin(future::ready(ret)) as PdFuture<_>
         };
@@ -834,6 +835,21 @@ impl PdClient for RpcClient {
         check_resp_header(resp.get_header())
     }
 
+    fn scatter_regions_by_id(&self, regions_id: Vec<u64>) -> Result<()> {
+        let _timer = PD_REQUEST_HISTOGRAM_VEC
+            .with_label_values(&["scatter_regions_by_id"])
+            .start_coarse_timer();
+
+        let mut req = pdpb::ScatterRegionRequest::default();
+        req.set_header(self.header());
+        req.set_regions_id(regions_id);
+
+        let resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+            client.scatter_region_opt(&req, option)
+        })?;
+        check_resp_header(resp.get_header())
+    }
+
     fn handle_reconnect(&self, f: Box<dyn Fn() + Sync + Send + 'static>) {
         self.pd_client.on_reconnect(Box::new(f))
     }
@@ -918,6 +934,26 @@ impl PdClient for RpcClient {
         self.pd_client
             .request((), executor, LEADER_CHANGE_RETRY)
             .execute()
+    }
+
+    fn get_min_tso(&self) -> Result<TimeStamp> {
+        let _timer = PD_REQUEST_HISTOGRAM_VEC
+            .with_label_values(&["get_min_tso"])
+            .start_coarse_timer();
+
+        let mut req: pdpb::GetMinTsRequest = pdpb::GetMinTsRequest::default();
+        req.set_header(self.header());
+
+        let resp: pdpb::GetMinTsResponse =
+            sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+                client.get_min_ts_opt(&req, option)
+            })?;
+        check_resp_header(resp.get_header())?;
+        let ts: TimeStamp = TimeStamp::compose(
+            resp.get_timestamp().get_physical().try_into().unwrap(),
+            resp.get_timestamp().get_logical().try_into().unwrap(),
+        );
+        Ok(ts)
     }
 
     fn update_service_safe_point(
@@ -1064,7 +1100,7 @@ impl PdClient for RpcClient {
                 .expect("expect region buckets sender");
             let ret = sender
                 .unbounded_send(req)
-                .map_err(|e| Error::Other(Box::new(e)));
+                .map_err(|e| Error::StreamDisconnect(e.into_send_error()));
             Box::pin(future::ready(ret)) as PdFuture<_>
         };
 
@@ -1073,7 +1109,7 @@ impl PdClient for RpcClient {
             .execute()
     }
 
-    fn split_regions(&self, keys: Vec<Vec<u8>>) -> PdFuture<()> {
+    fn split_regions(&self, keys: Vec<Vec<u8>>) -> PdFuture<Vec<u64>> {
         let timer = Instant::now();
         let mut req = pdpb::SplitRegionsRequest::default();
         req.set_header(self.header());
@@ -1090,12 +1126,12 @@ impl PdClient for RpcClient {
                     })
             };
             Box::pin(async move {
-                let resp = handler.await?;
+                let mut resp = handler.await?;
                 PD_REQUEST_HISTOGRAM_VEC
                     .with_label_values(&["split_regions"])
                     .observe(duration_to_sec(timer.saturating_elapsed()));
                 check_resp_header(resp.get_header())?;
-                Ok(())
+                Ok(resp.take_regions_id())
             }) as PdFuture<_>
         };
         self.pd_client

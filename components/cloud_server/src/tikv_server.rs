@@ -72,14 +72,13 @@ use tikv_kv::Engine;
 use tikv_util::{
     check_environment_variables,
     config::{ensure_dir_exist, VersionTrack},
-    mpsc, panic_mark_file_exists,
+    get_panic_region_count, mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
-    set_panic_mark,
     sys::{register_memory_usage_high_water, thread::ThreadBuildWrapper, SysQuota},
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
-    unset_panic_mark,
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
+    PANIC_REGION_FILE_PREFIX,
 };
 use tokio::runtime::Builder;
 
@@ -233,8 +232,9 @@ impl TikvServer {
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
         // Initialize raftstore channels.
-        let rfstore_conf =
+        let mut rfstore_conf =
             rfstore::store::Config::from_old(&config.raft_store, &config.coprocessor);
+        rfstore_conf.enable_inner_key_offset = config.enable_inner_key_offset;
         let system = rfstore::store::RaftBatchSystem::new(&raw_engines, &rfstore_conf);
         let router = system.router();
 
@@ -614,10 +614,10 @@ impl TikvServer {
                 self.config.coprocessor.region_bucket_size,
             )
             .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
-        let raft_store = Arc::new(VersionTrack::new(rfstore::store::Config::from_old(
-            &self.config.raft_store,
-            &self.config.coprocessor,
-        )));
+        let mut raftstore_conf =
+            rfstore::store::Config::from_old(&self.config.raft_store, &self.config.coprocessor);
+        raftstore_conf.enable_inner_key_offset = self.config.enable_inner_key_offset;
+        let raft_store = Arc::new(VersionTrack::new(raftstore_conf));
         let mut node = Node::new(
             self.system.take().unwrap(),
             &server_config.value().clone(),
@@ -891,9 +891,7 @@ impl TikvServer {
     // This method is also used by cse-ctl for cluster restore.
     pub fn init_raft_engine(conf: &TikvConfig) -> rfengine::Result<RfEngine> {
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-        let wal_size = conf.rfengine.target_file_size.0 as usize;
-        let compression_threshold = conf.rfengine.batch_compression_threshold.0 as usize;
-        RfEngine::open(raft_db_path, wal_size, compression_threshold)
+        RfEngine::open(raft_db_path, &conf.rfengine)
     }
 
     // This method is also used by cse-ctl for cluster restore.
@@ -904,6 +902,7 @@ impl TikvServer {
         rate_limiter: Arc<IoRateLimiter>,
         meta_iter: &mut impl kvengine::MetaIterator,
         recoverer: impl kvengine::RecoverHandler + 'static,
+        for_restore: bool,
     ) -> kvengine::Result<(
         kvengine::Engine,
         mpsc::Sender<StoreMsg>,
@@ -937,9 +936,11 @@ impl TikvServer {
                 )
             });
         kv_opts.allow_fallback_local = conf.dfs.allow_fallback_local;
+        kv_opts.enable_inner_key_offset = conf.enable_inner_key_offset;
         // TODO: this is a temporary binding, add kvengine specific config in the
         // future.
         kv_opts.max_del_range_delay = conf.raft_store.local_file_gc_timeout.0 * 2;
+        kv_opts.for_restore = for_restore;
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator { pd });
         let (sender, receiver) = tikv_util::mpsc::unbounded();
@@ -964,30 +965,53 @@ impl TikvServer {
         dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
     ) -> Engines {
-        if panic_mark_file_exists(&conf.storage.data_dir) {
-            error!("The panic mark file is exists. Pause the process");
-            loop {
-                std::thread::sleep(Duration::from_secs(600))
-            }
-        }
-        set_panic_mark();
-
+        let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
+        let black_list_regions = panic_regions
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(id, _)| id)
+            .collect();
         let rf_engine = Self::init_raft_engine(conf).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
         let mut meta_iter = recoverer.clone();
-        if let Some(black_list) = load_black_list(&conf.black_list_path) {
+        if let Some(mut black_list) = load_black_list(&conf.black_list_path) {
+            black_list.add_regions(black_list_regions);
+            meta_iter.set_black_list(black_list);
+        } else if !black_list_regions.is_empty() {
+            let black_list = BlackList::new(vec![], black_list_regions);
             meta_iter.set_black_list(black_list);
         }
-        let (kv_engine, sender, receiver) =
-            Self::init_kv_engine(pd, conf, dfs, rate_limiter, &mut meta_iter, recoverer).unwrap();
-
-        unset_panic_mark();
+        let (kv_engine, sender, receiver) = Self::init_kv_engine(
+            pd,
+            conf,
+            dfs,
+            rate_limiter,
+            &mut meta_iter,
+            recoverer,
+            false,
+        )
+        .unwrap();
         Engines::new(
             kv_engine,
             rf_engine,
             (sender, receiver),
             meta_iter.take_black_list(),
         )
+    }
+
+    fn load_panic_regions<P: AsRef<Path>>(data_dir: P) -> Vec<(u64, usize)> {
+        let dir = fs::read_dir(data_dir).unwrap();
+        let mut panic_regions = vec![];
+        for entry in dir.into_iter().flatten() {
+            let file_name = entry.file_name().into_string().unwrap_or_default();
+            if let Some(region_id_str) = file_name.strip_prefix(PANIC_REGION_FILE_PREFIX) {
+                if let Ok(region_id) = region_id_str.parse::<u64>() {
+                    let count = get_panic_region_count(entry.path()) as usize;
+                    panic_regions.push((region_id, count));
+                }
+            }
+        }
+        panic_regions
     }
 }
 

@@ -213,8 +213,8 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::CasualMessage(msg) => self.on_casual_msg(msg),
                 PeerMsg::Start => self.start(),
                 PeerMsg::GenerateEngineChangeSet(cs) => self.on_generate_engine_change_set(cs),
-                PeerMsg::ApplyChangeSetResult(res) => {
-                    self.on_apply_change_set_result(res);
+                PeerMsg::ApplySnapshotResult(cs) => {
+                    self.on_apply_snapshot_result(cs);
                 }
                 PeerMsg::Persisted(ready) => {
                     self.on_persisted(ready);
@@ -222,8 +222,8 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::PrepareChangeSetResult(res) => {
                     self.on_prepared_change_set(res);
                 }
-                PeerMsg::PrepareCommitMergeResult(res) => {
-                    self.on_prepared_commit_merge(res);
+                PeerMsg::PrepareCommitMergeResult(res, commit_index) => {
+                    self.on_prepared_commit_merge(res, commit_index);
                 }
                 PeerMsg::TriggerTrimOverBound(parameter) => {
                     self.trigger_trim_over_bound(parameter.target_shard.unwrap().ver, parameter);
@@ -386,6 +386,11 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         if self.peer.is_applying_snapshot() {
+            debug!(
+                "{} applying snapshot, skip handle apply results {:?}",
+                self.peer.tag(),
+                res.results
+            );
             return;
         }
         fail_point!("on_apply_res", |_| {});
@@ -998,6 +1003,7 @@ impl<'a> PeerMsgHandler<'a> {
         let kv = self.ctx.global.engines.kv.clone();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap().clone();
         std::thread::spawn(move || {
+            tikv_util::set_current_region(shard_meta.id);
             match convert_sst(kv, importer, &msg, shard_meta) {
                 Ok(cs) => {
                     // Make ingest command.
@@ -1286,6 +1292,13 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(resp);
             return;
         }
+        if !self.get_peer().get_store().initial_flushed() {
+            let mut resp = RaftCmdResponse::default();
+            let not_initialized = resp.mut_header().mut_error().mut_region_not_initialized();
+            not_initialized.set_region_id(self.region_id());
+            callback.invoke_with_response(resp);
+            return;
+        }
         if cs.get_shard_ver() != self.region().get_region_epoch().get_version() {
             let mut resp = RaftCmdResponse::default();
             let regions = resp
@@ -1400,37 +1413,23 @@ impl<'a> PeerMsgHandler<'a> {
         req
     }
 
-    fn on_apply_change_set_result(&mut self, result: kvengine::Result<kvenginepb::ChangeSet>) {
+    fn on_apply_snapshot_result(&mut self, change: kvenginepb::ChangeSet) {
         let tag = self.peer.tag();
-        if let Err(err) = result {
-            error!(
-                "region failed to apply change set";
-                "err" => ?err,
-                "region" => tag,
-            );
-            return;
-        }
-        let change = result.unwrap();
-        let expected_shard_ver = if change.has_restore_shard() {
-            // Restore shard will increase shard version by 1.
-            change.shard_ver + 1
-        } else {
-            change.shard_ver
-        };
-        if expected_shard_ver
-            != self
-                .peer
+        debug_assert!(change.has_snapshot(), "{}", tag);
+        assert_eq!(
+            change.shard_ver,
+            self.peer
                 .get_preprocessed_region()
                 .get_region_epoch()
-                .get_version()
-        {
-            error!("change set version not match change {:?}", &change; "region" => tag);
-            // The peer can't change until applying snapshot finished, so applying snapshot
-            // should always succeed.
-            assert!(!change.has_snapshot(), "{:?}", change);
-            return;
-        }
-        if change.has_snapshot() && self.peer.mut_store().is_applying_snapshot() {
+                .get_version(),
+            "{} snapshot change set version not match, region {:?}, is_applying_snapshot {}, cs {:?}",
+            tag,
+            self.peer.get_preprocessed_region(),
+            self.peer.get_store().is_applying_snapshot(),
+            change
+        );
+
+        if self.peer.mut_store().is_applying_snapshot() {
             self.peer.mut_store().snap_state = SnapState::Relax;
             // After applying a snapshot, merge is rollbacked implicitly.
             self.peer.clear_merge_in_mem_data();
@@ -1501,7 +1500,11 @@ impl<'a> PeerMsgHandler<'a> {
             .push(ApplyMsg::ApplyChangeSet(res.unwrap()));
     }
 
-    pub(crate) fn on_prepared_commit_merge(&mut self, res: kvengine::Result<kvengine::ChangeSet>) {
+    pub(crate) fn on_prepared_commit_merge(
+        &mut self,
+        res: kvengine::Result<kvengine::ChangeSet>,
+        commit_index: u64,
+    ) {
         if res.is_err() {
             // TODO(x): properly handle this error.
             panic!(
@@ -1512,6 +1515,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
         self.ctx.apply_msgs.msgs.push(ApplyMsg::ResumeCommitMerge {
             source: res.unwrap(),
+            commit_index,
         });
     }
 
@@ -1968,8 +1972,9 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(message_error("invalid changeset"));
             return;
         }
-        let encoded_start_key = Key::from_raw(cs.get_restore_shard().get_start()).into_encoded();
-        let encoded_end_key = Key::from_raw(cs.get_restore_shard().get_end()).into_encoded();
+        let encoded_start_key =
+            Key::from_raw(cs.get_restore_shard().get_outer_start()).into_encoded();
+        let encoded_end_key = Key::from_raw(cs.get_restore_shard().get_outer_end()).into_encoded();
         if encoded_start_key != region.get_start_key() || encoded_end_key != region.get_end_key() {
             let err_msg = format!(
                 "invalid snapshot range: [{:?},{:?}), expect: [{:?},{:?})",

@@ -18,6 +18,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 pub use config::Config as DFSConfig;
+use farmhash::fingerprint64;
 use file_system;
 use metrics::*;
 pub use s3::{ListObjectContent, S3Fs, Tagging, STORAGE_CLASS_STANDARD_IA};
@@ -136,26 +137,98 @@ impl Dfs for InMemFs {
 }
 
 #[derive(Clone)]
+pub struct CacheFs {
+    local_fs: Arc<LocalFs>,
+    s3_fs: Arc<S3Fs>,
+}
+
+impl CacheFs {
+    pub fn new(local_fs: Arc<LocalFs>, s3_fs: Arc<S3Fs>) -> Self {
+        Self { local_fs, s3_fs }
+    }
+}
+
+#[async_trait]
+impl Dfs for CacheFs {
+    async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
+        match self.local_fs.read_file(file_id, opts).await {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                // FIXME: This error should be percolated up so that it generates an alert.
+                // Not sure if we should spam the error log.
+                self.s3_fs.read_file(file_id, opts).await
+            }
+        }
+    }
+    async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> Result<()> {
+        panic!("Do not call");
+    }
+
+    async fn remove(&self, _file_id: u64, _file_len: Option<u64>, _opts: Options) {
+        panic!("Do not call");
+    }
+
+    async fn permanently_remove(&self, _file_id: u64, _opts: Options) -> Result<()> {
+        panic!("Do not call");
+    }
+
+    fn get_runtime(&self) -> &Runtime {
+        // FIXME: Can we return any runtime here?
+        &self.local_fs.runtime
+    }
+}
+
+#[derive(Clone)]
 pub struct LocalFs {
     core: Arc<LocalFsCore>,
+    cached: bool,
 }
 
 impl LocalFs {
     pub fn new(dir: &Path) -> Self {
         let core = Arc::new(LocalFsCore::new(dir));
-        Self { core }
+        Self {
+            core,
+            cached: false,
+        }
+    }
+    pub fn new_cached(dir: &Path) -> Self {
+        let core = Arc::new(LocalFsCore::new(dir));
+        Self { core, cached: true }
     }
     pub fn local_sst_file_path(&self, file_id: u64) -> PathBuf {
-        self.dir.join(self.sst_filename(file_id))
+        if !self.cached {
+            self.dir.join(self.sst_filename(file_id))
+        } else {
+            self.local_sst_cache_file_path(file_id)
+        }
+    }
+    pub fn local_sst_cache_file_path(&self, file_id: u64) -> PathBuf {
+        self.dir.join(self.sst_cache_filename(file_id))
     }
     pub fn local_blob_file_path(&self, file_id: u64) -> PathBuf {
-        self.dir.join(self.blob_filename(file_id))
+        if !self.cached {
+            self.dir.join(self.blob_filename(file_id))
+        } else {
+            self.dir.join(self.blob_cache_filename(file_id))
+        }
+    }
+    pub fn local_blob_cache_file_path(&self, file_id: u64) -> PathBuf {
+        self.dir.join(self.blob_cache_filename(file_id))
     }
     pub fn sst_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.sst", file_id))
     }
+    pub fn sst_cache_filename(&self, file_id: u64) -> PathBuf {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        PathBuf::from(format!("{:02x}/{:016x}.sst", idx, file_id))
+    }
     pub fn blob_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.blob", file_id))
+    }
+    pub fn blob_cache_filename(&self, file_id: u64) -> PathBuf {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        PathBuf::from(format!("{:02x}/{:016x}.blob", idx, file_id))
     }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self

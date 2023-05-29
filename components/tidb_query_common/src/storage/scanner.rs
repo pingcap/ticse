@@ -181,6 +181,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
         loop {
             let mut force_check = true;
             let range = self.ranges_iter.next();
+
             let some_row = match range {
                 IterStatus::NewRange(Range::Point(r)) => {
                     if self.is_scanned_range_aware {

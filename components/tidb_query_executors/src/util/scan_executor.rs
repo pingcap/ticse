@@ -184,7 +184,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
 
         // TODO
         // If `is_drained.is_err()`, it means that there is an error after
-        // *successfully* retrieving these rows. After that, if we only consumes
+        // *successfully* retrieving these rows. After that, if we only consume
         // some of the rows (TopN / Limit), we should ignore this error.
 
         match &is_drained {

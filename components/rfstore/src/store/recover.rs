@@ -59,6 +59,10 @@ impl BlackList {
     pub(crate) fn is_keyspace_blocked(&self, keyspace_id: u32) -> bool {
         self.keyspace_ids.contains(&keyspace_id)
     }
+
+    pub fn add_regions(&mut self, region_ids: Vec<u64>) {
+        self.region_ids.extend(region_ids.into_iter());
+    }
 }
 
 pub(crate) fn get_keyspace_id(start: &[u8], end: &[u8]) -> Option<u32> {
@@ -226,7 +230,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
                     cs.sequence = e.get_index();
                     if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
                         // We don't have a background region worker now, should do it synchronously.
-                        let cs = engine.prepare_change_set(cs, false)?;
+                        let cs = engine.prepare_change_set(cs, false, None)?;
                         engine.apply_change_set(cs)?;
                     }
                 } else if let Err(e) = applier.exec_custom_log(&mut ctx, &custom) {
@@ -270,7 +274,11 @@ impl kvengine::MetaIterator for RecoverHandler {
                 }
                 if let Some(black_list) = self.black_list.as_mut() {
                     let snap = cs.get_snapshot();
-                    if black_list.check_blocked(cs.shard_id, snap.get_start(), snap.get_end()) {
+                    if black_list.check_blocked(
+                        cs.shard_id,
+                        snap.get_outer_start(),
+                        snap.get_outer_end(),
+                    ) {
                         warn!("region {} blocked by black list", cs.shard_id);
                         continue;
                     }

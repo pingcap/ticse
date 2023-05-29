@@ -227,7 +227,7 @@ procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229
 # [patch.'https://github.com/pingcap/kvproto']
 # kvproto = { git = "https://github.com/your_github_id/kvproto", branch = "your_branch" }
 [patch.'https://github.com/pingcap/kvproto']
-kvproto = { git = "https://github.com/tidbcloud/kvproto.git", rev = "5a8e60e6c2e4c7fe0ab5639b69e41e9577de4fe1" }
+kvproto = { git = "https://github.com/tidbcloud/kvproto.git", branch = "delegate-coprocessor" }
 
 [workspace]
 # See https://github.com/rust-lang/rfcs/blob/master/text/2957-cargo-features2.md
@@ -279,6 +279,7 @@ members = [
   "components/rfengine",
   "components/rfenginepb",
   "components/rfstore",
+  "components/schema",
   "components/security",
   "components/server",
   "components/sst_importer",
@@ -360,6 +361,7 @@ resource_metering = { path = "components/resource_metering" }
 rfengine = { path = "components/rfengine" }
 rfenginepb = { path = "components/rfenginepb" }
 rfstore = { path = "components/rfstore" }
+schema = { path = "components/schema" }
 security = { path = "components/security" }
 server = { path = "components/server" }
 snap_recovery = { path = "components/snap_recovery" }

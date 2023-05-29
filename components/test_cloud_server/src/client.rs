@@ -151,6 +151,14 @@ impl ClusterClient {
         block_on(self.pd_client.get_tso()).unwrap()
     }
 
+    pub fn del_table_rows_commit(&mut self, start_ts: TimeStamp, mutations: &[Mutation]) {
+        let commit_ts = self.get_ts();
+        let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
+        self.kv_commit(keys, start_ts, commit_ts);
+        self.del_kv_in_ref_store(mutations.to_vec());
+        self.set_max_ts(commit_ts.into_inner());
+    }
+
     pub fn del_kv<F>(&mut self, rng: Range<usize>, gen_key: F)
     where
         F: Fn(usize) -> Vec<u8>,
@@ -180,24 +188,22 @@ impl ClusterClient {
         }
     }
 
-    // pub fn put_kv_no_commit<F, G>(&mut self, rng: Range<usize>, gen_key: F,
-    // gen_val: G) where
-    // F: Fn(usize) -> Vec<u8>,
-    // G: Fn(usize) -> Vec<u8>,
-    // {
-    // let start_key = gen_key(rng.start);
-    // let start_ts = self.get_ts();
-    //
-    // let mut mutations = vec![];
-    // for i in rng {
-    // let mut m = Mutation::default();
-    // m.set_op(Op::Put);
-    // m.set_key(gen_key(i));
-    // m.set_value(gen_val(i));
-    // mutations.push(m)
-    // }
-    // self.kv_prewrite(mutations.clone(), start_key, start_ts);
-    // }
+    pub fn put_commit(&mut self, start_ts: TimeStamp, mutations: &[Mutation]) -> Result<TimeStamp> {
+        let put_time = Instant::now();
+        let commit_ts = self.get_ts();
+        let first = mutations.first().unwrap().clone();
+        let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
+        self.kv_commit(keys, start_ts, commit_ts);
+        self.verify_key_value(
+            first.get_key(),
+            first.get_value(),
+            put_time,
+            &RequestOptions::default(),
+        )?;
+        self.put_kv_in_ref_store(mutations.to_vec());
+        self.set_max_ts(commit_ts.into_inner());
+        Ok(commit_ts)
+    }
 
     pub fn put_kv<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G)
     where
@@ -725,10 +731,10 @@ impl ClusterClient {
 
     pub fn get_memtable_snapshot(
         &mut self,
+        req_ctx: Option<kvproto::kvrpcpb::Context>,
         start_ts: u64,
         ranges: Vec<coppb::KeyRange>,
     ) -> Result<(Vec<u8>, Vec<u8>, Context)> {
-        // FIXME: Make it work with a single range first.
         assert!(ranges.len() == 1);
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
@@ -747,6 +753,9 @@ impl ClusterClient {
             req.mut_ranges().push(range);
         }
 
+        if let Some(req_ctx) = req_ctx {
+            req.set_context(req_ctx);
+        }
         req.set_start_ts(start_ts);
         req.mut_context().set_isolation_level(IsolationLevel::Si);
 
@@ -774,8 +783,6 @@ impl ClusterClient {
             let mut resp = result.unwrap();
 
             if resp.has_locked() {
-                let lock_info = resp.get_locked();
-                println!("Lockied {:?}", lock_info);
                 sleep(Duration::from_millis(100));
                 continue;
             }

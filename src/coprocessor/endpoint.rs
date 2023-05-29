@@ -16,7 +16,6 @@ use futures_executor::block_on;
 use kvproto::{coprocessor as coppb, errorpb, kvrpcpb};
 use protobuf::{CodedInputStream, Message};
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
-use serde::{Deserialize, Serialize};
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::SnapshotExt;
@@ -38,15 +37,9 @@ use crate::{
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
         txn::CloudStore,
-        Engine, Scanner, Snapshot,
+        Engine, Snapshot,
     },
 };
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Row {
-    pub key: Vec<u8>,
-    pub value: Vec<u8>,
-}
 
 /// Requests that need time of less than `LIGHT_TASK_THRESHOLD` is considered as
 /// light ones, which means they don't need a permit from the semaphore before
@@ -158,17 +151,20 @@ impl<E: Engine> Endpoint<E> {
         self.remote_ctx = Some(remote_ctx);
     }
 
-    fn check_memory_locks(&self, req_ctx: &ReqContext) -> Result<()> {
+    fn check_memory_locks(
+        concurrency_manager: &ConcurrencyManager,
+        req_ctx: &ReqContext,
+    ) -> Result<()> {
         let start_ts = req_ctx.txn_start_ts;
         if !req_ctx.context.get_stale_read() {
-            self.concurrency_manager.update_max_ts(start_ts);
+            concurrency_manager.update_max_ts(start_ts);
         }
         if need_check_locks(req_ctx.context.get_isolation_level()) {
             let begin_instant = Instant::now();
             for range in &req_ctx.ranges {
                 let start_key = txn_types::Key::from_raw_maybe_unbounded(range.get_start());
                 let end_key = txn_types::Key::from_raw_maybe_unbounded(range.get_end());
-                self.concurrency_manager
+                concurrency_manager
                     .read_range_check(start_key.as_ref(), end_key.as_ref(), |key, lock| {
                         Lock::check_ts_conflict(
                             Cow::Borrowed(lock),
@@ -279,7 +275,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                self.check_memory_locks(&req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let quota_limiter = self.quota_limiter.clone();
@@ -343,7 +339,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                self.check_memory_locks(&req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let quota_limiter = self.quota_limiter.clone();
                 let remote_req = RemoteAnalysisRequest {
@@ -400,7 +396,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                self.check_memory_locks(&req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 builder = Box::new(move |snap, req_ctx| {
                     checksum::ChecksumContext::new(
@@ -610,7 +606,7 @@ impl<E: Engine> Endpoint<E> {
     // prepare all the requests and schedule them into the read pool, then
     // collect all the responses and convert them into the `StoreBatchResponse`
     // type.
-    pub fn process_batch_tasks(
+    fn process_batch_tasks(
         &self,
         req: &mut coppb::Request,
         peer: &Option<String>,
@@ -825,7 +821,6 @@ impl<E: Engine> Endpoint<E> {
         &self,
         mut req: coppb::DelegateRequest,
     ) -> impl Future<Output = coppb::DelegateResponse> {
-        info!("handle_delegate_request - {:?}", req);
         let mut ranges = Vec::new();
         let key_ranges = req.take_ranges().into_vec();
         for key_range in key_ranges.clone() {
@@ -846,7 +841,7 @@ impl<E: Engine> Endpoint<E> {
             None,
             self.perf_level,
         );
-        let check_mem_res = self.check_memory_locks(&req_ctx);
+        let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
         let task_id = req_ctx.build_task_id();
         let res = self
@@ -858,7 +853,6 @@ impl<E: Engine> Endpoint<E> {
                         unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
                             .await?;
                     let snap_access = snapshot.get_kvengine_snap().unwrap().clone();
-                    let change_set = snap_access.marshal(ranges.as_slice());
                     let cloud_store = CloudStore::new(
                         snapshot,
                         req.start_ts,
@@ -870,15 +864,15 @@ impl<E: Engine> Endpoint<E> {
                         &req_ctx.lower_bound,
                         &req_ctx.upper_bound,
                     )?;
-                    let mut resp = coppb::DelegateResponse::default();
                     let mut rows = vec![];
-
+                    let mut resp = coppb::DelegateResponse::default();
                     loop {
-                        match scanner.next() {
+                        match scanner.next_with_user_meta() {
                             Ok(r) => match r {
-                                Some((k, v)) => {
-                                    rows.push(Row {
+                                Some((k, user_meta, v)) => {
+                                    rows.push(kvengine::table::Row {
                                         key: k.into_raw().unwrap(),
+                                        user_meta,
                                         value: v,
                                     });
                                 }
@@ -893,7 +887,7 @@ impl<E: Engine> Endpoint<E> {
 
                     resp.set_mem_table_data(encoded);
 
-                    if let Some(change_set) = change_set {
+                    if let Some(change_set) = snap_access.marshal(ranges.as_slice(), true) {
                         resp.set_snapshot(change_set.1);
                     }
 
@@ -993,6 +987,205 @@ fn parse_request_and_remote_analyze_impl<S: 'static + Snapshot, F: KvFormat>(
             )
             .unwrap();
             return block_on(handler.local_handle_request());
+        }
+        tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
+    }
+}
+
+pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
+    req: coppb::Request,
+    peer: Option<String>,
+    max_handle_duration: Duration,
+    quota_limiter: Arc<QuotaLimiter>,
+    snap: S,
+) -> Result<MemoryTraceGuard<coppb::Response>> {
+    let api_version = req.get_context().get_api_version();
+    dispatch_api_version!(api_version, {
+        parse_request_and_handle_remote_cop_impl::<S, API>(
+            req,
+            peer,
+            max_handle_duration,
+            quota_limiter,
+            snap,
+        )
+        .await
+    })
+}
+
+pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
+    mut req: coppb::Request,
+    peer: Option<String>,
+    max_handle_duration: Duration,
+    quota_limiter: Arc<QuotaLimiter>,
+    snap: S,
+) -> Result<MemoryTraceGuard<coppb::Response>> {
+    let (context, data, ranges, mut start_ts) = (
+        req.take_context(),
+        req.take_data(),
+        req.take_ranges().to_vec(),
+        req.get_start_ts(),
+    );
+    let cache_match_version = if req.get_is_cache_enabled() {
+        Some(req.get_cache_if_match_version())
+    } else {
+        None
+    };
+    let req_ctx: ReqContext;
+    match req.get_tp() {
+        REQ_TYPE_DAG => {
+            let mut dag = DagRequest::default();
+            box_try!(dag.merge_from_bytes(&data));
+            let mut table_scan = false;
+            let mut is_desc_scan = false;
+            if let Some(scan) = dag.get_executors().iter().next() {
+                table_scan = scan.get_tp() == ExecType::TypeTableScan;
+                if table_scan {
+                    is_desc_scan = scan.get_tbl_scan().get_desc();
+                } else {
+                    is_desc_scan = scan.get_idx_scan().get_desc();
+                }
+            }
+            if start_ts == 0 {
+                start_ts = dag.get_start_ts_fallback();
+            }
+            let tag = if table_scan {
+                ReqTag::select
+            } else {
+                ReqTag::index
+            };
+            req_ctx = ReqContext::new(
+                tag,
+                context,
+                ranges,
+                max_handle_duration,
+                peer,
+                Some(is_desc_scan),
+                start_ts.into(),
+                cache_match_version,
+                PerfLevel::Uninitialized,
+            );
+            let data_version = snap.ext().get_data_version();
+            let store = CloudStore::new(
+                snap,
+                start_ts,
+                req_ctx.bypass_locks.clone(),
+                !req_ctx.context.get_not_fill_cache(),
+            );
+            let paging_size = match req.get_paging_size() {
+                0 => None,
+                i => Some(i),
+            };
+            let mut handler = dag::DagHandlerBuilder::new(
+                dag,
+                req_ctx.ranges.clone(),
+                store,
+                req_ctx.deadline,
+                64,
+                false,
+                req.get_is_cache_enabled(),
+                paging_size,
+                quota_limiter,
+            )
+            .data_version(data_version)
+            .build::<F>()?;
+            return handler.handle_request().await;
+        }
+        REQ_TYPE_ANALYZE => {
+            let (context, data, ranges, mut start_ts) = (
+                req.take_context(),
+                req.take_data(),
+                req.take_ranges().to_vec(),
+                req.get_start_ts(),
+            );
+            let cache_match_version = if req.get_is_cache_enabled() {
+                Some(req.get_cache_if_match_version())
+            } else {
+                None
+            };
+            let analyze = {
+                let mut input = CodedInputStream::from_bytes(&data);
+                input.set_recursion_limit(1000);
+                let mut analyze = AnalyzeReq::default();
+                match analyze.merge_from(&mut input) {
+                    Ok(_) => (),
+                    Err(e) => return Err(Error::Other(e.to_string())),
+                };
+                analyze
+            };
+            if start_ts == 0 {
+                start_ts = analyze.get_start_ts_fallback();
+            }
+            let tag = match analyze.get_tp() {
+                AnalyzeType::TypeIndex | AnalyzeType::TypeCommonHandle => ReqTag::analyze_index,
+                AnalyzeType::TypeColumn | AnalyzeType::TypeMixed => ReqTag::analyze_table,
+                AnalyzeType::TypeFullSampling => ReqTag::analyze_full_sampling,
+                AnalyzeType::TypeSampleIndex => unimplemented!(),
+            };
+            req_ctx = ReqContext::new(
+                tag,
+                context,
+                ranges,
+                max_handle_duration,
+                peer,
+                None,
+                start_ts.into(),
+                cache_match_version,
+                PerfLevel::Uninitialized,
+            );
+            let mut handler = statistics::analyze::AnalyzeContext::<_, F>::new(
+                analyze,
+                req_ctx.ranges.clone(),
+                start_ts,
+                snap,
+                &req_ctx,
+                quota_limiter,
+                None,
+            )
+            .unwrap();
+            return handler.handle_request().await;
+        }
+        REQ_TYPE_CHECKSUM => {
+            let checksum = {
+                let mut input = CodedInputStream::from_bytes(&data);
+                input.set_recursion_limit(1000);
+                let mut checksum = ChecksumRequest::default();
+                box_try!(checksum.merge_from(&mut input));
+                checksum
+            };
+            let table_scan = checksum.get_scan_on() == ChecksumScanOn::Table;
+            if start_ts == 0 {
+                start_ts = checksum.get_start_ts_fallback();
+            }
+            let tag = if table_scan {
+                ReqTag::checksum_table
+            } else {
+                ReqTag::checksum_index
+            };
+            req_ctx = ReqContext::new(
+                tag,
+                context,
+                ranges,
+                max_handle_duration,
+                peer,
+                None,
+                start_ts.into(),
+                cache_match_version,
+                // FIXME: How do we set this?
+                PerfLevel::Uninitialized,
+            );
+            with_tls_tracker(|tracker| {
+                tracker.req_info.request_type = RequestType::CoprocessorChecksum;
+                tracker.req_info.start_ts = start_ts;
+            });
+            let mut handler = checksum::ChecksumContext::new(
+                checksum,
+                req_ctx.ranges.clone(),
+                start_ts,
+                snap,
+                &req_ctx,
+            )
+            .unwrap();
+            return handler.handle_request().await;
         }
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     }
