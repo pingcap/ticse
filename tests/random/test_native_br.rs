@@ -291,6 +291,7 @@ pub(crate) fn spawn_incremental_backup(
         let mut idx = 0;
         while start_time.saturating_elapsed() < timeout {
             idx += 1;
+            let loop_start = Instant::now();
             let backup_name = format!("backup_{}", idx);
             let backup_meta = {
                 let _guard = keyspace_manager.lock_for_backup();
@@ -323,7 +324,9 @@ pub(crate) fn spawn_incremental_backup(
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
             last_backup_meta = Some(backup_meta);
-            sleep(interval);
+
+            let loop_cost = loop_start.saturating_elapsed();
+            sleep(interval.saturating_sub(loop_cost));
         }
         info!("incremental backup thread exit");
     })
@@ -376,7 +379,9 @@ pub(crate) fn spawn_restore_keyspace(
                 }
             };
 
-            let keyspace = keyspace_manager.get_random_keyspace(&mut rng);
+            // Restore pick a random keyspace uniformly, to generate the scenario that some
+            // big keyspaces (using zipf distribution) are never restored.
+            let keyspace = keyspace_manager.get_uniform_random_keyspace(&mut rng);
             // TODO: test data branching.
             let target_keyspace = keyspace;
 

@@ -279,7 +279,7 @@ pub(crate) fn spawn_keyspace_write(
         let start_time = Instant::now();
         let mut rng = rand::thread_rng();
         while start_time.saturating_elapsed() < timeout {
-            let keyspace = client.keyspace_manager().get_random_keyspace(&mut rng);
+            let keyspace = client.keyspace_manager().get_zipf_random_keyspace(&mut rng);
             {
                 let lock = client.keyspace_manager().get_keyspace_lock(keyspace);
                 let guard = lock.try_lock_for_write();
@@ -321,7 +321,8 @@ pub fn spawn_create_keyspace(
             let new_keyspace = rng.gen_range(max_keyspace + 1..=max_keyspace + 3);
 
             must_split_region_for_keyspace(&pd_client, new_keyspace);
-            keyspace_manager.create_keyspaces(&[new_keyspace], DEFAULT_INNER_KEY_OFFSET);
+            // Don't shuffle keyspaces. The new keyspace will has less chance to be written.
+            keyspace_manager.create_keyspaces(&[new_keyspace], DEFAULT_INNER_KEY_OFFSET, None);
 
             KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
         }

@@ -25,7 +25,7 @@ use crate::{
     NODE_RESTART_COUNTER, RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
 };
 
-const INITIAL_KEYSPACE_COUNT: usize = 10;
+const INITIAL_KEYSPACE_COUNT: usize = 20;
 const NODES_COUNT: usize = 4;
 const RESTORE_CONCURRENCY: usize = 2;
 
@@ -46,7 +46,7 @@ fn test_random_all() {
         spawn_merge(cluster.new_scheduler(), true),
         spawn_transfer(cluster.new_scheduler()),
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
-        // TODO: add gc_worker.
+        // TODO: add gc_worker after the verification issue of restore is fixed.
         // spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
         spawn_create_keyspace(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
         spawn_incremental_backup(
@@ -54,7 +54,7 @@ fn test_random_all() {
             cluster.get_pd_client(),
             dfs_config.clone(),
             keyspace_manager.clone(),
-            Duration::from_secs(7), // The actual interval would be about 10s due to the locking.
+            Duration::from_secs(10),
             TIMEOUT,
         ),
     ];
@@ -169,7 +169,9 @@ fn prepare_cluster(
         .collect();
     pd_client.must_split_region(region0, CheckPolicy::Usekey, encoded_keys);
     cluster.wait_pd_region_min_count(keys.len() + 1);
-    cluster.keyspace_manager().create_keyspaces(&keyspaces, 0);
+    cluster
+        .keyspace_manager()
+        .create_keyspaces(&keyspaces, 0, Some(&mut rng));
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
 
     // Scatter regions.
