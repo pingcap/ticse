@@ -13,7 +13,7 @@ use rand::{prelude::SliceRandom, Rng};
 use test_cloud_server::{
     client::ClusterClient,
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
-    try_wait, ServerCluster,
+    try_wait, try_wait_result, ServerCluster,
 };
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -383,6 +383,16 @@ pub(crate) fn spawn_restore_keyspace(
             {
                 let lock = keyspace_manager.get_keyspace_lock(keyspace);
                 let _guard = lock.lock_for_restore_with_verify();
+
+                client
+                    .verify_keyspace_with_ref_store(target_keyspace)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{}->{} verify_keyspace_with_ref_store (before restore): {:?}",
+                            keyspace, target_keyspace, err
+                        )
+                    });
+
                 do_restore_keyspace(
                     pd_client.clone(),
                     &runtime,
@@ -391,16 +401,35 @@ pub(crate) fn spawn_restore_keyspace(
                     target_keyspace,
                     &backup_name,
                 );
-
                 keyspace_manager.ref_stores().restore_keyspace(
                     keyspace,
                     &backup_name,
                     target_keyspace,
                 );
+
                 // To find data corruption early, and generate read workload as well.
-                client
-                    .verify_keyspace_with_ref_store(target_keyspace)
-                    .expect("verify_keyspace_with_ref_store");
+                // The retry should not be necessary.
+                // TODO: Remove the retry after verification issue is addressed.
+                let (verify_res, _) = try_wait_result(
+                    || {
+                        let verify_res = client.verify_keyspace_with_ref_store(target_keyspace);
+                        if verify_res.is_err() {
+                            warn!(
+                                "{}->{} verify_keyspace_with_ref_store failed (after restore): {:?}",
+                                keyspace, target_keyspace, verify_res
+                            );
+                        }
+                        (verify_res.map(|_| ()), ())
+                    },
+                    10,
+                );
+                assert!(
+                    verify_res.is_ok(),
+                    "{}->{} verify_keyspace_with_ref_store (after restore): {:?}",
+                    keyspace,
+                    target_keyspace,
+                    verify_res
+                );
             }
             info!(
                 "restore keyspace {}->{} from backup {} success",

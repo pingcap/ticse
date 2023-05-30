@@ -301,7 +301,9 @@ pub(crate) fn spawn_keyspace_write(
 
 pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
     let mut rng = rand::thread_rng();
-    sleep(Duration::from_secs(rng.gen_range(0..10)));
+    // Note: start of random range should not be too small.
+    // Otherwise `check_leader` would not be able to ensure that the leaders exist.
+    sleep(Duration::from_secs(rng.gen_range(3..10)));
 
     // Wait for leader election before another restart.
     try_wait_result(

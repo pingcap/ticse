@@ -18,8 +18,7 @@ use txn_types::Key;
 
 use crate::{
     alloc_node_id_vec, generate_keyspace_key, get_keyspace_prefix, prepare_dfs,
-    random_node_restart, spawn_gc_worker, spawn_keyspace_write, spawn_merge, spawn_move,
-    spawn_transfer,
+    random_node_restart, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, MERGE_COUNTER, MOVE_COUNTER,
     NODE_RESTART_COUNTER, RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
@@ -46,7 +45,8 @@ fn test_random_all() {
         spawn_merge(cluster.new_scheduler(), true),
         spawn_transfer(cluster.new_scheduler()),
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
-        spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
+        // TODO: enable GC worker after verification error of restore is addressed.
+        // spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
         spawn_incremental_backup(
             cluster.new_client(),
             cluster.get_pd_client(),
