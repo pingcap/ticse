@@ -49,7 +49,7 @@ pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
 
 lazy_static! {
-    pub static ref ks_safepoint: Arc<dashmap::DashMap<u32, u64>> = Arc::new(dashmap::DashMap::default());
+    pub static ref KS_SAFEPOINT: Arc<DashMap<u32, u64>> = Arc::new(DashMap::default());
 }
 
 pub struct RpcClient {
@@ -922,7 +922,7 @@ impl PdClient for RpcClient {
 
     fn update_keyspace_safe_ts_v2(&self,keyspace_id:u32, ts: u64) {
         info!("[test-yjy]update_keyspace_safe_ts_v2 ksid:{};ts{}",keyspace_id,ts);
-        let ks_sp_map=ks_safepoint.clone();
+        let ks_sp_map=KS_SAFEPOINT.clone();
         ks_sp_map.insert(keyspace_id, ts);
     }
 

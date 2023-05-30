@@ -267,7 +267,7 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
-    fn update_keyspace_safe_ts_v2(&self,keyspace_id:u32, ts: u64){
+    fn update_keyspace_safe_ts_v2(&self,_keyspace_id:u32, _ts: u64){
         unimplemented!();
     }
 
@@ -460,7 +460,7 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
-    fn get_gc_safe_point_v2(&self, keyspace_id:u32) -> PdFuture<u64> {
+    fn get_gc_safe_point_v2(&self, _keyspace_id:u32) -> PdFuture<u64> {
         unimplemented!();
     }
 

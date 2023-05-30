@@ -68,15 +68,15 @@ impl KeyspaceManagerService {
                                         r.get_events().iter()
                                         .for_each(|item| match item.get_type() {
                                             EventType::Put => {
-                                                let ksID = item.get_keyspace_id();
+                                                let ks_id = item.get_keyspace_id();
                                                 let ts=item.get_safe_point();
-                                                info!("[test-yjy]watch update safe ts v2 !!!! ksID:{},ts:{}", ksID,ts);
-                                                pd_client.update_keyspace_safe_ts_v2(ksID, ts);
+                                                info!("[test-yjy]watch update safe ts v2 !!!! ks_id:{},ts:{}", ks_id,ts);
+                                                pd_client.update_keyspace_safe_ts_v2(ks_id, ts);
                                             },
                                             EventType::Delete => {
-                                                let ksID = item.get_keyspace_id();
+                                                let ks_id = item.get_keyspace_id();
                                                 // TODO: remove from map
-                                                info!("[test-yjy]todo watch delete safe ts v2 !!!! ksID:{}", ksID);
+                                                info!("[test-yjy]todo watch delete safe ts v2 !!!! ks_id:{}", ks_id);
                                             }
                                         });
                                     },

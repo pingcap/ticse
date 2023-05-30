@@ -15,7 +15,7 @@ use kvenginepb as pb;
 use protobuf::Message;
 use slog_global::error;
 use tikv_util::mpsc;
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN,ApiV2,KeyMode,KvFormat};
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN,ApiV2};
 use pd_client;
 
 use crate::{
@@ -1241,17 +1241,17 @@ impl CompactL0Helper {
                 info!("[test-yjy]compaction build_one keyspace_id:{:?}",keyspace_id);
                 let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
                 info!("[test-yjy]compaction build_one keyspace_id:{}",keyspace_id_u32);
-                let ks_sp_map=pd_client::client::ks_safepoint.clone();
+                let ks_sp_map=pd_client::client::KS_SAFEPOINT.clone();
                 info!("[test-yjy]compaction build_one ks_sp_map.size:{}",ks_sp_map.clone().len());
                 let keyspace_sp_ts=ks_sp_map.get(&keyspace_id_u32);
 
                 let mut ks_sp_ts=0 as u64;
                 match keyspace_sp_ts{
-                    None => ks_sp_ts=0,  
-                    Some(ks2sp) => ks_sp_ts=*ks2sp.value(), 
+                    None => self.safe_ts=0,  
+                    Some(ks2sp) => self.safe_ts=*ks2sp.value(), 
                 }
 
-                info!("[test-yjy]compaction build_one keyspace_id:{},gc safepoint:{}",keyspace_id_u32,ks_sp_ts);
+                info!("[test-yjy]compaction build_one keyspace_id:{},gc safepoint:{}",keyspace_id_u32,self.safe_ts);
             }
             
 
