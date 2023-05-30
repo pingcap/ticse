@@ -1091,7 +1091,7 @@ impl PdRunner {
                 Ok(ts) => {
                     // kv.update_managed_safe_ts(ts);
                     // raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.set(ts as i64);
-                    pd_client.update_keyspace_safe_ts_v2(keyspace_id, ts);
+                    pd_client.update_keyspace_gc_safepoint_v2(keyspace_id, ts);
                     info!("update safe ts v2 {}", ts);
                 }
                 Err(err) => {

@@ -910,7 +910,7 @@ impl PdClient for RpcClient {
             .execute()
     }
 
-    fn watch_keyspace_gc_safepoint(
+    fn watch_gc_safepoint_v2(
         &self,
     ) -> Result<grpcio::ClientSStreamReceiver<pdpb::WatchGcSafePointV2Response>> {
         use kvproto::pdpb::WatchGcSafePointV2Request;
@@ -920,10 +920,16 @@ impl PdClient for RpcClient {
         })
     }
 
-    fn update_keyspace_safe_ts_v2(&self,keyspace_id:u32, ts: u64) {
-        info!("[test-yjy]update_keyspace_safe_ts_v2 ksid:{};ts{}",keyspace_id,ts);
+    fn update_keyspace_gc_safepoint_v2(&self,keyspace_id:u32, ts: u64) {
+        info!("[test-yjy]update_keyspace_gc_safepoint_v2 ksid:{};ts{}",keyspace_id,ts);
         let ks_sp_map=KS_SAFEPOINT.clone();
         ks_sp_map.insert(keyspace_id, ts);
+    }
+
+    fn remove_keyspace_gc_safepoint_v2(&self,keyspace_id:u32) {
+        info!("[test-yjy]remove_keyspace_gc_safepoint_v2 ksid:{};",keyspace_id);
+        let ks_sp_map=KS_SAFEPOINT.clone();
+        ks_sp_map.remove(&keyspace_id);
     }
 
 

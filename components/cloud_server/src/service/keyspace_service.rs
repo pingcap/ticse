@@ -57,9 +57,9 @@ impl KeyspaceManagerService {
     }
 
 
-    pub async fn watch_keyspace_gc_safepoint(&mut self) {
+    pub async fn watch_gc_safepoint_v2(&mut self) {
         let pd_client = self.pd_client.clone();
-        match pd_client.watch_keyspace_gc_safepoint(){
+        match pd_client.watch_gc_safepoint_v2(){
                         Ok(mut stream) => {
                             while let Some(grpc_response) = stream.next().await {
                                 match grpc_response {
@@ -71,11 +71,11 @@ impl KeyspaceManagerService {
                                                 let ks_id = item.get_keyspace_id();
                                                 let ts=item.get_safe_point();
                                                 info!("[test-yjy]watch update safe ts v2 !!!! ks_id:{},ts:{}", ks_id,ts);
-                                                pd_client.update_keyspace_safe_ts_v2(ks_id, ts);
+                                                pd_client.update_keyspace_gc_safepoint_v2(ks_id, ts);
                                             },
                                             EventType::Delete => {
                                                 let ks_id = item.get_keyspace_id();
-                                                // TODO: remove from map
+                                                pd_client.remove_keyspace_gc_safepoint_v2(ks_id);
                                                 info!("[test-yjy]todo watch delete safe ts v2 !!!! ks_id:{}", ks_id);
                                             }
                                         });
@@ -90,6 +90,6 @@ impl KeyspaceManagerService {
                             error!("[test-yjy]failed handle_watch_ks_gc_safepoint 02 {:?}", err);
                         }
                     }
-                    info!("[test-yjy] watch_keyspace_gc_safepoint !!!! DONE"); 
+                    info!("[test-yjy] watch_gc_safepoint_v2 !!!! DONE"); 
     }
 }
