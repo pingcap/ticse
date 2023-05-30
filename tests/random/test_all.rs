@@ -176,12 +176,11 @@ fn prepare_cluster(
 }
 
 fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref store */ {
-    let compaction_score_threshold = 20.0; // TODO: investigate why compaction_score is high.
     // Check statistics.
     let (res, data_stats) = try_wait_result(
         || {
             let stats = cluster.get_data_stats();
-            (stats.check_data(compaction_score_threshold), stats)
+            (stats.check_data(), stats)
         },
         20,
     );

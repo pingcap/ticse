@@ -199,20 +199,15 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
     for handle in handles {
         handle.join().unwrap();
     }
-    // TODO: investigate why compaction score too large
-    let compaction_score_threshold = 20.0;
     let ok = try_wait(
         || {
             let data_stats = cluster.get_data_stats();
-            data_stats.check_data(compaction_score_threshold).is_ok()
+            data_stats.check_data().is_ok()
         },
         20,
     );
     if !ok {
-        cluster
-            .get_data_stats()
-            .check_data(compaction_score_threshold)
-            .unwrap();
+        cluster.get_data_stats().check_data().unwrap();
     }
 
     // TODO: verify data

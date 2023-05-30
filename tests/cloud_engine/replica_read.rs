@@ -79,7 +79,7 @@ fn test_replica_read() {
         .verify_data_with_given_ref_store(&ref_store, None, &options)
         .unwrap();
 
-    cluster.get_data_stats().check_data(2.0).unwrap();
+    cluster.get_data_stats().check_data().unwrap();
     cluster.stop();
 }
 
