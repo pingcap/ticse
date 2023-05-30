@@ -408,7 +408,8 @@ pub(crate) fn spawn_restore_keyspace(
                 );
 
                 // To find data corruption early, and generate read workload as well.
-                // Retry as restore is called back before applied (should not ?).
+                // The retry should not be necessary.
+                // TODO: Remove the retry after verification issue is addressed.
                 let (verify_res, _) = try_wait_result(
                     || {
                         let verify_res = client.verify_keyspace_with_ref_store(target_keyspace);
