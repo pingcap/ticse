@@ -199,20 +199,15 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
     for handle in handles {
         handle.join().unwrap();
     }
-    // TODO: investigate why compaction score too large
-    let compaction_score_threshold = 20.0;
     let ok = try_wait(
         || {
             let data_stats = cluster.get_data_stats();
-            data_stats.check_data(compaction_score_threshold).is_ok()
+            data_stats.check_data().is_ok()
         },
         20,
     );
     if !ok {
-        cluster
-            .get_data_stats()
-            .check_data(compaction_score_threshold)
-            .unwrap();
+        cluster.get_data_stats().check_data().unwrap();
     }
 
     // TODO: verify data
@@ -287,6 +282,7 @@ pub(crate) fn spawn_incremental_backup(
         };
 
         let start_time = Instant::now();
+        let mut last_backup_time = start_time;
         let mut last_backup_meta = None;
         let mut idx = 0;
         while start_time.saturating_elapsed() < timeout {
@@ -322,7 +318,10 @@ pub(crate) fn spawn_incremental_backup(
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
             last_backup_meta = Some(backup_meta);
-            sleep(interval);
+
+            let backup_elapsed = last_backup_time.saturating_elapsed();
+            sleep(interval.saturating_sub(backup_elapsed));
+            last_backup_time = Instant::now();
         }
         info!("incremental backup thread exit");
     })
