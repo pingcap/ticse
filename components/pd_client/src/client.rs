@@ -912,9 +912,12 @@ impl PdClient for RpcClient {
 
     fn watch_gc_safepoint_v2(
         &self,
+        revision: i64,
     ) -> Result<grpcio::ClientSStreamReceiver<pdpb::WatchGcSafePointV2Response>> {
         use kvproto::pdpb::WatchGcSafePointV2Request;
-        let req = WatchGcSafePointV2Request::default();
+        let mut req = WatchGcSafePointV2Request::default();
+        info!("[gc safepoint watch] start watch gc safepoint v2"; "revision" => revision);
+        req.set_revision(revision);
         sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, _| {
             client.watch_gc_safe_point_v2(&req)
         })
