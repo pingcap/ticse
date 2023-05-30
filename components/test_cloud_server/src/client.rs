@@ -786,9 +786,9 @@ impl ClusterClient {
             }
             if resp.has_error() {
                 return Err(box_err!(
-                    "{} key {:?} get key_error: {:?}",
+                    "{} key {} get key_error: {:?}",
                     tag,
-                    key,
+                    log_wrappers::hex_encode_upper(key),
                     resp.get_error()
                 ));
             }
