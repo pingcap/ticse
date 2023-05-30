@@ -18,7 +18,7 @@ use test_cloud_server::{
 };
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    debug, info,
+    info,
     time::Instant,
     warn,
 };
@@ -314,8 +314,7 @@ pub(crate) fn spawn_incremental_backup(
                 keyspace_manager.ref_stores().backup(backup_name.clone());
                 backup_meta
             };
-            info!("backup done: {}", backup_name);
-            debug!("backup meta: {}: {:?}", backup_name, backup_meta);
+            info!("backup done: {}: {:?}", backup_name, backup_meta);
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
             last_backup_meta = Some(backup_meta);
@@ -376,7 +375,7 @@ pub(crate) fn spawn_restore_keyspace(
             };
 
             // Restore pick a random keyspace uniformly, to generate the scenario that some
-            // big keyspaces (using zipf distribution) are never restored.
+            // big keyspaces are never restored.
             let keyspace = keyspace_manager.get_uniform_random_keyspace(&mut rng);
             // TODO: test data branching.
             let target_keyspace = keyspace;
@@ -390,8 +389,8 @@ pub(crate) fn spawn_restore_keyspace(
                     .verify_keyspace_with_ref_store(target_keyspace)
                     .unwrap_or_else(|err| {
                         panic!(
-                            "{} verify_keyspace_with_ref_store (before restore) failed: {:?}",
-                            target_keyspace, err
+                            "{}->{} verify_keyspace_with_ref_store (before restore): {:?}",
+                            keyspace, target_keyspace, err
                         )
                     });
 
@@ -450,7 +449,7 @@ pub(crate) fn spawn_restore_keyspace(
             );
             RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
-            sleep(Duration::from_secs(rng.gen_range(0..8)));
+            sleep(Duration::from_secs(rng.gen_range(0..10)));
         }
         info!("restore keyspace thread exit");
     })

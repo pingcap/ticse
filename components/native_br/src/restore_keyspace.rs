@@ -703,7 +703,7 @@ impl BackupCluster {
                 )
             }));
 
-        // Check if backup is empty.
+        // Check whether backup is empty.
         // Empty backup should be invalid or before the creation of this
         // keyspace, so the restore is not allowed.
         if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
@@ -856,14 +856,15 @@ impl BackupCluster {
         let first_shard = self.get_sorted_shard(0);
         let last_shard = self.get_sorted_shard(self.sorted_shards.len() - 1);
 
-        // Check no backup shard for keyspace, which means that the backup is before
-        // the creation of this keyspace.
+        // Check whether keyspace is inside (and not equal to) a shard.
+        // It means that there is no shard for this keyspace, and the backup is before
+        // the creation of it.
         // Restore to such backup is not allowed.
-        if self.sorted_shards.len() == 1
-            && first_shard.start() <= start.as_slice()
-            && end.as_slice() <= first_shard.end()
-            && !(first_shard.start() == start && first_shard.end() == end)
-        {
+        fn is_range_inside_shard(start: &[u8], end: &[u8], shard: &BackupShard) -> bool {
+            (shard.start() <= start && end < shard.end())
+                || (shard.start() < start && end <= shard.end())
+        }
+        if self.sorted_shards.len() == 1 && is_range_inside_shard(&start, &end, first_shard) {
             info!(
                 "Keyspace {} backup for keyspace is empty, shard {:?}",
                 self.keyspace_id, first_shard

@@ -13,9 +13,20 @@ use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
 };
-use tikv_util::{info, HandyRwLock};
+use tikv_util::HandyRwLock;
 
 use crate::client::{ClusterClient, RefStore, RequestOptions, Result};
+
+#[derive(Default)]
+pub(crate) struct KeyspaceInnerLock {
+    /// `write` is used to synchronize write and restore with verification
+    /// operations.
+    /// RwLock is used as writes are multi-threaded.
+    pub(crate) write: RwLock<()>,
+    /// `restore` is used to synchronize restore operations to the same keyspace
+    /// (especially for restores with and without verification).
+    pub(crate) restore: Mutex<()>,
+}
 
 #[derive(Clone, Default)]
 pub struct KeyspaceManager {
@@ -31,9 +42,7 @@ pub struct KeyspaceManager {
 
     ref_stores: Arc<KeyspaceRefStores>,
 
-    /// `shuffle_keyspace_ids` is used to randomly pick a keyspace conforming to
-    /// zipf distribution.
-    ///
+    /// Shuffle keyspace ids before pick randomly.
     /// See `get_zipf_random_keyspace`.
     shuffle_keyspace_ids: Arc<Mutex<Vec<u32>>>,
 }
@@ -47,7 +56,7 @@ impl KeyspaceManager {
     ) {
         for &keyspace_id in keyspace_ids {
             match self.keyspaces.entry(keyspace_id) {
-                Entry::Occupied(_) => panic!("keyspace {} exists", keyspace_id),
+                Entry::Occupied(_) => panic!("duplicated keyspace {}", keyspace_id),
                 Entry::Vacant(entry) => {
                     entry.insert(Meta::new(inner_key_off));
                     self.shuffle_keyspace_ids.lock().unwrap().push(keyspace_id);
@@ -75,14 +84,13 @@ impl KeyspaceManager {
     /// probability mass function (see https://en.wikipedia.org/wiki/Zipf's_law).
     ///
     /// We need to shuffle keyspaces in advance before pick a random keyspace.
+    /// Otherwise the first keyspace will always have the maximum chance.
     pub fn get_zipf_random_keyspace(&self, rng: &mut ThreadRng) -> u32 {
         let gen =
             zipf::ZipfDistribution::new(self.shuffle_keyspace_ids.lock().unwrap().len(), 1.03)
                 .unwrap();
         let sample = gen.sample(rng);
-        // info!("zipf {}", sample);
         let keyspace = self.shuffle_keyspace_ids.lock().unwrap()[sample - 1];
-        info!("zipf keyspace {}", keyspace);
         keyspace
     }
 
@@ -112,17 +120,6 @@ impl Meta {
     pub fn inner_lock(&self) -> Arc<KeyspaceInnerLock> {
         self.inner_lock.clone()
     }
-}
-
-#[derive(Default)]
-pub(crate) struct KeyspaceInnerLock {
-    /// `write` is used to synchronize write and restore with verification
-    /// operations.
-    /// RwLock is used as writes are multi-threaded.
-    pub(crate) write: RwLock<()>,
-    /// `restore` is used to synchronize restore operations to the same keyspace
-    /// (especially for restores with and without verification).
-    pub(crate) restore: Mutex<()>,
 }
 
 /// Helper to get locks for different workload.
@@ -171,10 +168,6 @@ impl KeyspaceLockHelper {
 impl KeyspaceManager {
     pub fn lock_for_backup(&self) -> RwLockWriteGuard<'_, ()> {
         self.backup_lock.wl()
-    }
-
-    pub fn lock_for_create_keyspace(&self) -> RwLockReadGuard<'_, ()> {
-        self.backup_lock.rl()
     }
 
     pub fn get_keyspace_lock(&self, keyspace_id: u32) -> KeyspaceLockHelper {

@@ -321,7 +321,8 @@ pub fn spawn_create_keyspace(
             let new_keyspace = rng.gen_range(max_keyspace + 1..=max_keyspace + 3);
 
             must_split_region_for_keyspace(&pd_client, new_keyspace);
-            // Don't shuffle keyspaces. The new keyspace will has less chance to be written.
+            // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
+            // Note that the new keyspace will has less chance to be written.
             keyspace_manager.create_keyspaces(&[new_keyspace], DEFAULT_INNER_KEY_OFFSET, None);
 
             KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -373,7 +374,7 @@ pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
     let mut rng = rand::thread_rng();
     // Note: start of random range should not be too small.
     // Otherwise `check_leader` would not be able to ensure that the leaders exist.
-    sleep(Duration::from_secs(rng.gen_range(3..7)));
+    sleep(Duration::from_secs(rng.gen_range(3..10)));
 
     // Wait for leader election before another restart.
     try_wait_result(

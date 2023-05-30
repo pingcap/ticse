@@ -64,15 +64,23 @@ impl Scheduler {
         must_wait(
             || {
                 self.pd.add_peer(region_id, peer.clone());
-                let region = block_on(self.pd.get_region_by_id(region_id))
-                    .unwrap()
-                    .unwrap();
-                region.get_peers().iter().any(|peer| peer.id == peer_id)
+                try_wait(
+                    || {
+                        let region = block_on(self.pd.get_region_by_id(region_id))
+                            .unwrap()
+                            .unwrap();
+                        region.get_peers().iter().any(|peer| peer.id == peer_id)
+                    },
+                    1,
+                )
             },
             10,
             format!(
-                "failed to add learner, region id {}, store id {}, peer id {}",
-                region_id, store_id, peer_id
+                "failed to add learner, region id {}, store id {}, peer id {}, region {:?}",
+                region_id,
+                store_id,
+                peer_id,
+                block_on(self.pd.get_region_by_id(region_id)).unwrap()
             )
             .as_str(),
         );
@@ -83,18 +91,26 @@ impl Scheduler {
         must_wait(
             || {
                 self.pd.add_peer(region_id, peer.clone());
-                let region = block_on(self.pd.get_region_by_id(region_id))
-                    .unwrap()
-                    .unwrap();
-                region
-                    .get_peers()
-                    .iter()
-                    .any(|peer| peer.id == peer_id && peer.role == PeerRole::Voter)
+                try_wait(
+                    || {
+                        let region = block_on(self.pd.get_region_by_id(region_id))
+                            .unwrap()
+                            .unwrap();
+                        region
+                            .get_peers()
+                            .iter()
+                            .any(|peer| peer.id == peer_id && peer.role == PeerRole::Voter)
+                    },
+                    1,
+                )
             },
             10,
             format!(
-                "failed to promote learner, region id {}, store id {}, peer id {}",
-                region_id, store_id, peer_id
+                "failed to promote learner, region id {}, store id {}, peer id {}, region {:?}",
+                region_id,
+                store_id,
+                peer_id,
+                block_on(self.pd.get_region_by_id(region_id)).unwrap()
             )
             .as_str(),
         );

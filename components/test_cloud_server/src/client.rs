@@ -40,7 +40,7 @@ use crate::try_wait;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
-pub type RefStore = HashMap<Vec<u8>, Option<Vec<u8>>>; // None: the key has been deleted.
+pub type RefStore = HashMap<Vec<u8>, Option<Vec<u8>>>; // `None` means the key has been deleted.
 
 pub struct ClusterClient {
     pub pd_client: Arc<TestPdClient>,
@@ -798,9 +798,9 @@ impl ClusterClient {
             return Ok((Some(resp.take_value()), ctx));
         }
         Err(box_err!(
-            "{} failed to get key {:?}, errors {:?}, put elapsed {:?}",
+            "{} failed to get key {}, errors {:?}, put elapsed {:?}",
             tag,
-            key,
+            log_wrappers::hex_encode_upper(key),
             store_id_errors,
             put_time.saturating_elapsed()
         ))
@@ -844,13 +844,11 @@ impl ClusterClient {
         let expect_val = expect_val.map(|v| v.as_ref());
         if val != expect_val {
             return Err(format!(
-                "{} val not equal for key {:?}, db_len:{}, db: {:?} ref_store_len:{}, ref store {:?}",
+                "{} val not equal for key {}, db: {:?}, ref store {:?}",
                 Self::tag_from_ctx(&ctx),
                 log_wrappers::hex_encode_upper(key),
-                val.map_or(0, |v|v.len()),
-                val.map(|v| log_wrappers::hex_encode_upper(v)),
-                expect_val.map_or(0, |v|v.len()),
-                expect_val.map(|v| log_wrappers::hex_encode_upper(v)),
+                val.map(|v| (v.len(), log_wrappers::hex_encode_upper(v))),
+                expect_val.map(|v| (v.len(), log_wrappers::hex_encode_upper(v))),
             )
             .into());
         }
