@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{atomic::Ordering, Arc, Mutex, RwLock},
+    sync::{atomic::Ordering, Arc, RwLock},
     thread::{sleep, JoinHandle},
     time::Duration,
 };
@@ -10,7 +10,11 @@ use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{backup, error::Error, restore_keyspace};
 use pd_client::PdClient;
 use rand::{prelude::SliceRandom, Rng};
-use test_cloud_server::{client::ClusterClient, try_wait, ServerCluster};
+use test_cloud_server::{
+    client::ClusterClient,
+    keyspace::{ClusterKeyspaceClient, KeyspaceManager},
+    try_wait, ServerCluster,
+};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -20,10 +24,10 @@ use tikv_util::{
 use tokio::runtime::Runtime;
 
 use crate::{
-    alloc_node_id_vec, get_keyspace_prefix, prepare_dfs, spawn_gc_worker, spawn_keyspace_write,
-    spawn_merge, spawn_move, spawn_transfer, TikvConfig, BACKUP_COUNTER, CONCURRENCY,
-    MERGE_COUNTER, MOVE_COUNTER, NODE_RESTART_COUNTER, RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER,
-    WRITE_COUNTER,
+    alloc_node_id_vec, get_keyspace_prefix, prepare_dfs, spawn_gc_worker,
+    spawn_keyspace_write_deprecated, spawn_merge, spawn_move, spawn_transfer, TikvConfig,
+    BACKUP_COUNTER, CONCURRENCY, MERGE_COUNTER, MOVE_COUNTER, NODE_RESTART_COUNTER,
+    RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
 };
 
 const KEYSPACE_COUNT: usize = 10;
@@ -88,8 +92,6 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
         move_scheduler.move_random_region();
     }
 
-    let backups = Arc::new(Mutex::new(vec![]));
-
     // Start workloads & schedulers.
     let mut handles = vec![
         spawn_transfer(cluster.new_scheduler()),
@@ -97,15 +99,16 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
         spawn_merge(cluster.new_scheduler(), true),
         spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
         spawn_incremental_backup(
-            backups.clone(),
             cluster.new_client(),
             cluster.get_pd_client(),
             dfs_config.clone(),
+            cluster.keyspace_manager().clone(),
+            Duration::from_secs(3),
             TIMEOUT,
         ),
     ];
     for idx in 0..CONCURRENCY {
-        handles.push(spawn_keyspace_write(
+        handles.push(spawn_keyspace_write_deprecated(
             idx,
             cluster.new_client(),
             KEYSPACE_COUNT,
@@ -159,8 +162,12 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
             // }
         }
 
-        let backup_name = match backups.lock().unwrap().choose(&mut rng) {
-            Some(name) => name.clone(),
+        let backup_name = match cluster
+            .keyspace_manager()
+            .ref_stores()
+            .get_random_backup(&mut rng)
+        {
+            Some(name) => name,
             None => {
                 sleep(Duration::from_millis(100));
                 continue;
@@ -174,7 +181,7 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
             keyspace
         };
         do_restore_keyspace(
-            &mut cluster,
+            pd_client.clone(),
             &runtime,
             dfs_config.clone(),
             keyspace,
@@ -230,8 +237,8 @@ fn test_random_br_helper(enable_inner_key_offset: bool, restore_to_new: bool) {
     );
 }
 
-fn do_restore_keyspace(
-    cluster: &mut ServerCluster,
+pub(crate) fn do_restore_keyspace(
+    pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     dfs_config: DFSConfig,
     keyspace: u32,
@@ -252,17 +259,18 @@ fn do_restore_keyspace(
         backup_name,
         None,
         s3fs,
-        cluster.get_pd_client(),
+        pd_client,
         runtime,
     )
     .unwrap();
 }
 
-fn spawn_incremental_backup(
-    backups: Arc<Mutex<Vec<String>>>,
+pub(crate) fn spawn_incremental_backup(
     client: ClusterClient,
     pd_client: Arc<dyn PdClient>,
     dfs_config: DFSConfig,
+    keyspace_manager: KeyspaceManager,
+    interval: Duration,
     timeout: Duration,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
@@ -274,37 +282,46 @@ fn spawn_incremental_backup(
         };
 
         let start_time = Instant::now();
+        let mut last_backup_time = start_time;
         let mut last_backup_meta = None;
         let mut idx = 0;
         while start_time.saturating_elapsed() < timeout {
             idx += 1;
             let backup_name = format!("backup_{}", idx);
-            let backup_ts = client.get_ts().into_inner();
-            let backup_meta = match backup::backup_cluster_with_ts(
-                backup_config.clone(),
-                last_backup_meta.is_some(),
-                backup_name.clone(),
-                pd_client.as_ref(),
-                backup_ts,
-                last_backup_meta.take(),
-            ) {
-                Ok(meta) => meta,
-                Err(err) if is_backup_error_retryable(&err) => {
-                    warn!("backup failed, retry full backup: {}", err);
-                    last_backup_meta = None;
-                    continue;
-                }
-                Err(err) => {
-                    panic!("backup failed: {}", err);
-                }
+            let backup_meta = {
+                let _guard = keyspace_manager.lock_for_backup();
+
+                let backup_ts = client.get_ts().into_inner();
+                let backup_meta = match backup::backup_cluster_with_ts(
+                    backup_config.clone(),
+                    last_backup_meta.is_some(),
+                    backup_name.clone(),
+                    pd_client.as_ref(),
+                    backup_ts,
+                    last_backup_meta.take(),
+                ) {
+                    Ok(meta) => meta,
+                    Err(err) if is_backup_error_retryable(&err) => {
+                        warn!("backup failed, retry full backup: {}", err);
+                        last_backup_meta = None;
+                        continue;
+                    }
+                    Err(err) => {
+                        panic!("backup failed: {}", err);
+                    }
+                };
+
+                keyspace_manager.ref_stores().backup(backup_name.clone());
+                backup_meta
             };
             info!("backup done: {}: {:?}", backup_name, backup_meta);
-
-            backups.lock().unwrap().push(backup_name);
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
             last_backup_meta = Some(backup_meta);
-            sleep(Duration::from_secs(3));
+
+            let backup_elapsed = last_backup_time.saturating_elapsed();
+            sleep(interval.saturating_sub(backup_elapsed));
+            last_backup_time = Instant::now();
         }
         info!("incremental backup thread exit");
     })
@@ -314,7 +331,7 @@ fn is_backup_error_retryable(err: &Error) -> bool {
     matches!(err, Error::TopoChanged(_) | Error::HttpError(_))
 }
 
-fn check_br() {
+pub(crate) fn check_br() {
     let total_backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
     let total_restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
 
@@ -328,4 +345,69 @@ fn check_br() {
         "restore count too small: {}",
         total_restore_count
     );
+}
+
+pub(crate) fn spawn_restore_keyspace(
+    pd_client: Arc<dyn PdClient>,
+    mut client: ClusterKeyspaceClient,
+    dfs_config: DFSConfig,
+    keyspace_manager: KeyspaceManager,
+    timeout: Duration,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut rng = rand::thread_rng();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .thread_name("restore-keyspace")
+            .build()
+            .unwrap();
+
+        let start_time = Instant::now();
+        while start_time.saturating_elapsed() < timeout {
+            sleep(Duration::from_secs(rng.gen_range(0..10)));
+
+            let backup_name = match keyspace_manager.ref_stores().get_random_backup(&mut rng) {
+                Some(name) => name,
+                None => {
+                    sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+
+            let keyspace = keyspace_manager.get_random_keyspace(&mut rng);
+            // TODO: test data branching.
+            let target_keyspace = keyspace;
+
+            // TODO: test without blocking write workloads.
+            {
+                let lock = keyspace_manager.get_keyspace_lock(keyspace);
+                let _guard = lock.lock_for_restore_with_verify();
+                do_restore_keyspace(
+                    pd_client.clone(),
+                    &runtime,
+                    dfs_config.clone(),
+                    keyspace,
+                    target_keyspace,
+                    &backup_name,
+                );
+
+                keyspace_manager.ref_stores().restore_keyspace(
+                    keyspace,
+                    &backup_name,
+                    target_keyspace,
+                );
+                // To find data corruption early, and generate read workload as well.
+                client
+                    .verify_keyspace_with_ref_store(target_keyspace)
+                    .expect("verify_keyspace_with_ref_store");
+            }
+            info!(
+                "restore keyspace {}->{} from backup {} success",
+                keyspace, target_keyspace, backup_name,
+            );
+            RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        }
+        info!("restore keyspace thread exit");
+    })
 }
