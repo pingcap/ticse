@@ -153,7 +153,7 @@ impl Dfs for CacheFs {
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
         match self.local_fs.read_file(file_id, opts).await {
             Ok(b) => Ok(b),
-            Err(e) => {
+            Err(_) => {
                 // FIXME: This error should be percolated up so that it generates an alert.
                 // Not sure if we should spam the error log.
                 self.s3_fs.read_file(file_id, opts).await
