@@ -38,7 +38,6 @@ const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04
 const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
 pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
-pub(crate) const PITR_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/pitr/";
 pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
 
 /// Backup and restore keyspace API:
@@ -130,14 +129,22 @@ pub(crate) async fn handle_backup(
     }
 }
 
-pub(crate) async fn handle_restore_keyspace(
-    manager: Arc<NativeBrManger>,
-    req: hyper::Request<hyper::Body>,
-) -> hyper::Result<hyper::Response<hyper::Body>> {
-    if req.uri().path().starts_with(PITR_KEYSPACE_API_PATH) {
-        handle_restore_keyspace_impl(manager, req, RestoreType::Pitr).await
+fn parse_restore_type(query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>) -> Result<RestoreType> {
+    let exit_backup =
+        query_pairs.get("backup_id").is_some() || query_pairs.get("backup_name").is_some();
+    let pitr = query_pairs.get("time").is_some();
+
+    if exit_backup && pitr {
+        return Err(Error::CheckError(
+            "Backup ID and time can not be specified at the same time,\n
+         please specify backup_id&backup_name for normal restore or time for pitr"
+                .to_string(),
+        ));
+    }
+    if exit_backup {
+        Ok(RestoreType::Normal)
     } else {
-        handle_restore_keyspace_impl(manager, req, RestoreType::Normal).await
+        Ok(RestoreType::Pitr)
     }
 }
 
@@ -191,10 +198,9 @@ async fn get_backup_from_query(
     }
 }
 
-async fn handle_restore_keyspace_impl(
+pub(crate) async fn handle_restore_keyspace(
     manager: Arc<NativeBrManger>,
     req: hyper::Request<hyper::Body>,
-    restore_type: RestoreType,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -208,14 +214,13 @@ async fn handle_restore_keyspace_impl(
             ));
         }
     }
-
-    let prefix = match restore_type {
-        RestoreType::Normal => RESTORE_KEYSPACE_API_PATH,
-        RestoreType::Pitr => PITR_KEYSPACE_API_PATH,
-    };
-    let sub_path = req.uri().path().strip_prefix(prefix).unwrap();
+    let sub_path = req
+        .uri()
+        .path()
+        .strip_prefix(RESTORE_KEYSPACE_API_PATH)
+        .unwrap();
     if sub_path.is_empty() && *req.method() == Method::GET {
-        return handle_get_all_restore_task(&manager, restore_type);
+        return handle_get_all_restore_task(&manager);
     }
 
     let restore_id = match sub_path.parse::<u64>() {
@@ -264,6 +269,12 @@ async fn handle_restore_keyspace_impl(
             handle_restore_status(&manager, restore_id, &target_keyspace)
         }
         Method::PUT => {
+            let restore_type = match parse_restore_type(&query_pairs) {
+                Ok(t) => t,
+                Err(e) => {
+                    return Ok(make_response(StatusCode::BAD_REQUEST, e.to_string()));
+                }
+            };
             let backup = get_backup_from_query(&manager, &query_pairs, restore_type).await;
             if backup.is_err() {
                 return Ok(make_response(
@@ -374,14 +385,10 @@ async fn handle_restore_keyspace_impl(
     }
 }
 
-fn handle_get_all_restore_task(
-    manager: &Arc<NativeBrManger>,
-    restore_type: RestoreType,
-) -> hyper::Result<Response<Body>> {
+fn handle_get_all_restore_task(manager: &Arc<NativeBrManger>) -> hyper::Result<Response<Body>> {
     let resp_vec: Vec<RestoreProgressResponse> = manager
         .get_all_restore_task()
         .into_iter()
-        .filter(|(_, task)| task.restore_type == restore_type)
         .map(|(id, task)| RestoreProgressResponse::from_restore_status(id, task))
         .collect();
     Ok(make_json_response(StatusCode::OK, &resp_vec))

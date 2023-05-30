@@ -147,18 +147,16 @@ pub fn backup_cluster(
         backup_ts,
         last_backup_meta,
     )?;
-    if incremental {
-        if let Err(e) = block_on(pd_client.update_service_safe_point(
-            BACKUP_GC_SERVICE_NAME.to_string(),
-            TimeStamp::from(backup_ts),
-            BACKUP_SERVICE_SAFEPOINT_TTL,
-        )) {
-            error!(
-                "fail to update gc service safepoint, backup ts {backup_ts}, err {:?}",
-                e
-            );
-            return Err(Error::PdError(e));
-        }
+    if let Err(e) = block_on(pd_client.update_service_safe_point(
+        BACKUP_GC_SERVICE_NAME.to_string(),
+        TimeStamp::from(backup_ts),
+        BACKUP_SERVICE_SAFEPOINT_TTL,
+    )) {
+        error!(
+            "fail to update gc service safepoint, backup ts {backup_ts}, err {:?}",
+            e
+        );
+        return Err(Error::PdError(e));
     }
     Ok(ret)
 }
