@@ -158,16 +158,26 @@ impl CloudSstReader {
             let enc_outer_end = state.get_region().get_end_key().to_vec();
             let inner_key_off = match engine.get_value_cf(CF_RAFT, &region_inner_key) {
                 Ok(Some(v)) => u32::from_be_bytes(v[0..4].try_into().unwrap()) as usize,
+                Ok(None) => 0,
                 e => panic!(
                     "failed to get regions inner_key_off of {:?}: {:?}",
                     region_id, e
                 ),
             };
-            (
-                Key::from_encoded(enc_outer_start).to_raw().unwrap(),
-                Key::from_encoded(enc_outer_end).to_raw().unwrap(),
-                inner_key_off,
-            )
+
+            // If `inner_key_off` is not enabled or the `region_inner_key_off_key` not
+            // exists, pass the key from sst files to TiFlash, TiFlash can
+            // handle this case properly. The `region_inner_key_off_key` will be
+            // written to kv engine when the region scheduled next time.
+            let (outer_start, outer_end) = if inner_key_off == 0 {
+                (vec![], vec![])
+            } else {
+                (
+                    Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap(),
+                    Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap(),
+                )
+            };
+            (outer_start, outer_end, inner_key_off)
         };
         info!(
             "new sst reader start: {:?} end: {:?} inner_key_off: {}",
@@ -291,16 +301,26 @@ impl CloudLockSstReader {
             let enc_outer_end = state.get_region().get_end_key().to_vec();
             let inner_key_off = match engine.get_value_cf(CF_RAFT, &region_inner_key) {
                 Ok(Some(v)) => u32::from_be_bytes(v[0..4].try_into().unwrap()) as usize,
+                Ok(None) => 0,
                 e => panic!(
                     "failed to get regions inner_key_off of {:?}: {:?}",
                     region_id, e
                 ),
             };
-            (
-                Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap(),
-                Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap(),
-                inner_key_off,
-            )
+
+            // If `inner_key_off` is not enabled or the `region_inner_key_off_key` not
+            // exists, pass the key from sst files to TiFlash, TiFlash can
+            // handle this case properly. The `region_inner_key_off_key` will be
+            // written to kv engine when the region scheduled next time.
+            let (outer_start, outer_end) = if inner_key_off == 0 {
+                (vec![], vec![])
+            } else {
+                (
+                    Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap(),
+                    Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap(),
+                )
+            };
+            (outer_start, outer_end, inner_key_off)
         };
         info!(
             "new lock sst reader start: {:?} end: {:?} inner_key_off: {}",
