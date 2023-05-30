@@ -282,6 +282,7 @@ pub(crate) fn spawn_incremental_backup(
         };
 
         let start_time = Instant::now();
+        let mut last_backup_time = start_time;
         let mut last_backup_meta = None;
         let mut idx = 0;
         while start_time.saturating_elapsed() < timeout {
@@ -317,7 +318,10 @@ pub(crate) fn spawn_incremental_backup(
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
             last_backup_meta = Some(backup_meta);
-            sleep(interval);
+
+            let backup_elapsed = last_backup_time.saturating_elapsed();
+            sleep(interval.saturating_sub(backup_elapsed));
+            last_backup_time = Instant::now();
         }
         info!("incremental backup thread exit");
     })

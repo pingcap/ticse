@@ -52,7 +52,7 @@ fn test_random_all() {
             cluster.get_pd_client(),
             dfs_config.clone(),
             keyspace_manager.clone(),
-            Duration::from_secs(7), // The actual interval would be about 10s due to the locking.
+            Duration::from_secs(10),
             TIMEOUT,
         ),
     ];
