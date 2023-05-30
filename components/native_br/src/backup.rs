@@ -138,6 +138,15 @@ pub fn backup_cluster(
             }
         }
     }?;
+
+    let ret = backup_cluster_with_ts(
+        config,
+        incremental,
+        name,
+        pd_client,
+        backup_ts,
+        last_backup_meta,
+    )?;
     if incremental {
         if let Err(e) = block_on(pd_client.update_service_safe_point(
             BACKUP_GC_SERVICE_NAME.to_string(),
@@ -151,15 +160,7 @@ pub fn backup_cluster(
             return Err(Error::PdError(e));
         }
     }
-
-    backup_cluster_with_ts(
-        config,
-        incremental,
-        name,
-        pd_client,
-        backup_ts,
-        last_backup_meta,
-    )
+    Ok(ret)
 }
 
 pub fn backup_cluster_with_ts(
