@@ -447,13 +447,11 @@ impl ClusterDataStats {
         }
     }
 
-    pub fn check_data(&self, compaction_score_threshold: f64) -> Result<(), String> {
+    pub fn check_data(&self) -> Result<(), String> {
         for stats in self.regions.values() {
             let map_err_fn = |e| format!("err {} stats: {:?}", e, stats);
             stats.check_consistency().map_err(map_err_fn)?;
-            stats
-                .check_healthy(compaction_score_threshold)
-                .map_err(map_err_fn)?;
+            stats.check_healthy().map_err(map_err_fn)?;
         }
         Ok(())
     }
@@ -565,7 +563,7 @@ impl RegionShardStats {
         Ok(item.unwrap())
     }
 
-    fn check_healthy(&self, compaction_score_threshold: f64) -> Result<(), String> {
+    fn check_healthy(&self) -> Result<(), String> {
         let stats = self.get_leader_stats()?;
         if stats.mem_table_count > 1 {
             return Err(format!(
@@ -576,10 +574,10 @@ impl RegionShardStats {
         if !stats.flushed {
             return Err("not initial flushed".into());
         }
-        if stats.compaction_score > compaction_score_threshold {
+        if stats.compaction_score > 2.0 {
             return Err(format!(
-                "compaction score too large: {}, threshold: {}",
-                stats.compaction_score, compaction_score_threshold
+                "compaction score too large: {}",
+                stats.compaction_score
             ));
         }
         Ok(())

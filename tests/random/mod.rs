@@ -138,13 +138,13 @@ fn test_random_merge() {
     let ok = try_wait(
         || {
             let data_stats = cluster.get_data_stats();
-            data_stats.check_data(2.0).is_ok()
+            data_stats.check_data().is_ok()
         },
         10,
     );
     let data_stats = cluster.get_data_stats();
     if !ok {
-        data_stats.check_data(2.0).unwrap();
+        data_stats.check_data().unwrap();
     }
     data_stats
         .check_buckets(&pd_client, bucket_size_kb * 1024)
