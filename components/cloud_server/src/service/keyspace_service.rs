@@ -9,7 +9,9 @@ use tikv_util::{error, timer::GLOBAL_TIMER_HANDLE};
 
 #[derive(Clone)]
 pub struct KeyspaceManagerService {
-    pd_client: Arc<dyn PdClient>,
+    pd_client: Arc<dyn PdClient>,    
+    // record watch revision
+    revision: i64,
 }
 
 impl KeyspaceManagerService {
@@ -19,6 +21,7 @@ impl KeyspaceManagerService {
     ) -> KeyspaceManagerService {
         KeyspaceManagerService {
             pd_client,
+            revision:0
         }
     }
 }
@@ -58,6 +61,42 @@ impl KeyspaceManagerService {
 
 
     pub async fn watch_gc_safepoint_v2(&mut self) {
+        let pd_client = self.pd_client.clone();
+        match pd_client.watch_gc_safepoint_v2(){
+                        Ok(mut stream) => {
+                            while let Some(grpc_response) = stream.next().await {
+                                match grpc_response {
+                                    Ok(r) => {
+                                        info!("[test-yjy]watch update safe ts v2 !!!! OK");
+                                        r.get_events().iter()
+                                        .for_each(|item| match item.get_type() {
+                                            EventType::Put => {
+                                                let ks_id = item.get_keyspace_id();
+                                                let ts=item.get_safe_point();
+                                                info!("[test-yjy]watch update safe ts v2 !!!! ks_id:{},ts:{}", ks_id,ts);
+                                                pd_client.update_keyspace_gc_safepoint_v2(ks_id, ts);
+                                            },
+                                            EventType::Delete => {
+                                                let ks_id = item.get_keyspace_id();
+                                                pd_client.remove_keyspace_gc_safepoint_v2(ks_id);
+                                                info!("[test-yjy]todo watch delete safe ts v2 !!!! ks_id:{}", ks_id);
+                                            }
+                                        });
+                                    },
+                                    Err(err) => {
+                                        error!("[test-yjy]failed handle_watch_ks_gc_safepoint 01 {:?}", err);
+                                    }
+                                }
+                            }
+                        },
+                        Err(err) => {
+                            error!("[test-yjy]failed handle_watch_ks_gc_safepoint 02 {:?}", err);
+                        }
+                    }
+                    info!("[test-yjy] watch_gc_safepoint_v2 !!!! DONE"); 
+    }
+
+    pub async fn watch_gc_safepoint_v3(&mut self) {
         let pd_client = self.pd_client.clone();
         match pd_client.watch_gc_safepoint_v2(){
                         Ok(mut stream) => {
