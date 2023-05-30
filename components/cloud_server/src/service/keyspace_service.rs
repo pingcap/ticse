@@ -97,7 +97,6 @@ impl KeyspaceManagerService {
     }
 
     pub async fn watch_gc_safepoint_v3(&mut self) {
-       // let pd_client = self.pd_client.clone();
         loop {
             match self.pd_client.watch_gc_safepoint_v2(self.revision){
                                 Ok(mut stream) => {
