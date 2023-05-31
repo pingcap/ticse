@@ -40,6 +40,9 @@ impl EngineCore {
                 for tbl in &comp.table_creates {
                     ids.insert(tbl.id, tbl.level);
                 }
+                for bt in comp.get_blob_tables() {
+                    ids.insert(bt.get_id(), BLOB_LEVEL);
+                }
             }
         }
         if cs.has_destroy_range() {

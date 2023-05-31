@@ -432,6 +432,15 @@ impl ShardMeta {
                 tbl.get_biggest(),
             )
         }
+        for blob_table in comp.get_blob_tables() {
+            self.add_file(
+                blob_table.get_id(),
+                -1,
+                BLOB_LEVEL,
+                blob_table.get_smallest(),
+                blob_table.get_biggest(),
+            );
+        }
     }
 
     fn apply_major_compaction(&mut self, comp: &pb::MajorCompaction) {
