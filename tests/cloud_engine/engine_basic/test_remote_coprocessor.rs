@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use codec::prelude::NumberEncoder;
-use kvengine::{dfs::DFSConfig, table::table::Row, SnapAccess};
+use kvengine::{table::table::Row, SnapAccess};
 use kvproto::{
     coprocessor::{self as coppb, Request},
     kvrpcpb::{Context, Mutation},
@@ -2147,9 +2147,13 @@ struct DagTest<'a> {
 #[cfg(test)]
 impl<'a> DagTest<'a> {
     pub fn new(table: &'a ProductTable) -> Self {
-        let dfs_cfg = Self::load_dfs_config();
+        let node_id = alloc_node_id();
+        let mut dfs_cfg =  kvengine::dfs::DFSConfig::default();
 
-        let (_, cluster) = Self::create_cluster(|_, conf| {
+        dfs_cfg.s3_endpoint = "memory".to_owned();
+        dfs_cfg.zstd_compression_level = "3".to_string();
+
+        let cluster = ServerCluster::new(vec![node_id], |_, conf| {
             conf.dfs = dfs_cfg.clone();
         });
 
@@ -2160,15 +2164,6 @@ impl<'a> DagTest<'a> {
             cluster,
             client,
         }
-    }
-
-    fn load_dfs_config() -> DFSConfig {
-        let mut dfs_config = DFSConfig::default();
-
-        dfs_config.s3_endpoint = "memory".to_owned();
-        dfs_config.zstd_compression_level = "1".to_string();
-
-        dfs_config
     }
 
     pub fn get_ts(&self) -> txn_types::TimeStamp {
@@ -2204,7 +2199,8 @@ impl<'a> DagTest<'a> {
         self.table.get_index_record_range(index_id, start, end)
     }
 
-    fn _execute_select_range(
+    #[allow(dead_code)]
+    fn execute_select_range(
         &mut self,
         req: Request,
         index_id: Option<i64>,
@@ -2222,15 +2218,6 @@ impl<'a> DagTest<'a> {
             Ok(resp) => resp,
             Err(e) => panic!("{}", e),
         }
-    }
-
-    fn create_cluster<F>(update_conf: F) -> (u16, ServerCluster)
-    where
-        F: Fn(u16, &mut tikv::config::TikvConfig),
-    {
-        let node_id = alloc_node_id();
-
-        (node_id, ServerCluster::new(vec![node_id], update_conf))
     }
 
     pub fn insert_and_commit(&mut self, rows: &[(i64, Option<&str>, i64)]) {
