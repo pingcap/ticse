@@ -105,6 +105,7 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
 }
 
 pub fn execute_full_backup(config: BackupConfig, name: String) {
+    // TODO: Set safepoint before backup and delete it after backup.
     let pd_client = create_pd_client(&config.security, &config.pd);
     if let Err(e) = backup_cluster(config, false, name, &pd_client, None) {
         error!("Full backup fail, {:?}", e)
@@ -117,6 +118,21 @@ fn grpc_error_is_unimplemented(e: &pd_client::Error) -> bool {
     } else {
         false
     }
+}
+
+fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Result<()> {
+    if let Err(e) = block_on(pd_client.update_service_safe_point(
+        BACKUP_GC_SERVICE_NAME.to_string(),
+        TimeStamp::from(safepoint),
+        BACKUP_SERVICE_SAFEPOINT_TTL,
+    )) {
+        error!(
+            "fail to update gc service safepoint {safepoint}, err {:?}",
+            e
+        );
+        return Err(Error::PdError(e));
+    }
+    Ok(())
 }
 
 pub fn backup_cluster(
@@ -147,17 +163,10 @@ pub fn backup_cluster(
         backup_ts,
         last_backup_meta,
     )?;
-    if let Err(e) = block_on(pd_client.update_service_safe_point(
-        BACKUP_GC_SERVICE_NAME.to_string(),
-        TimeStamp::from(backup_ts),
-        BACKUP_SERVICE_SAFEPOINT_TTL,
-    )) {
-        error!(
-            "fail to update gc service safepoint, backup ts {backup_ts}, err {:?}",
-            e
-        );
-        return Err(Error::PdError(e));
-    }
+    // Incremental backup keeps running in production env, so we only update service
+    // safepoint when backup succeed. Therefore the first backup cannot be used as
+    // we don't set safepoint before backup for logical simplicity.
+    update_service_safe_point(pd_client, backup_ts)?;
     Ok(ret)
 }
 
