@@ -1,14 +1,10 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use codec::prelude::NumberEncoder;
 use kvengine::{
-    dfs::{DFSConfig, LocalFs},
+    dfs::{DFSConfig, Dfs},
     table::table::Row,
     SnapAccess,
 };
@@ -2219,9 +2215,7 @@ impl<'a> Txn<'a> {
 
 #[cfg(test)]
 struct DagTest<'a> {
-    dfs_s3_cfg: DFSConfig,
-    dfs_local_cfg: DFSConfig,
-    pub table: &'a ProductTable,
+    table: &'a ProductTable,
     cluster: ServerCluster,
     pub client: ClusterClient,
 }
@@ -2229,48 +2223,28 @@ struct DagTest<'a> {
 #[cfg(test)]
 impl<'a> DagTest<'a> {
     pub fn new(table: &'a ProductTable) -> Self {
-        let dfs_s3_cfg = Self::load_dfs_s3_config();
+        let dfs_cfg = Self::load_dfs_config();
 
         let (_, cluster) = Self::create_cluster(|_, conf| {
-            conf.dfs = dfs_s3_cfg.clone();
+            conf.dfs = dfs_cfg.clone();
         });
 
         let client = cluster.new_client();
-        let dfs_local_cfg = Self::load_dfs_local_config();
 
         Self {
-            dfs_s3_cfg,
-            dfs_local_cfg,
             table,
             cluster,
             client,
         }
     }
 
-    fn load_dfs_s3_config() -> DFSConfig {
-        let mut dfs_s3_config = DFSConfig::default();
+    fn load_dfs_config() -> DFSConfig {
+        let mut dfs_config = DFSConfig::default();
 
-        dfs_s3_config.s3_endpoint = "http://192.168.1.2:8900".to_owned();
-        dfs_s3_config.prefix = "cse".to_owned();
-        dfs_s3_config.s3_key_id = "minioadmin".to_owned();
-        dfs_s3_config.s3_secret_key = "minioadmin".to_owned();
-        dfs_s3_config.s3_bucket = "cse".to_owned();
-        dfs_s3_config.s3_region = "local".to_owned();
-        dfs_s3_config.zstd_compression_level = "3".to_string();
+        dfs_config.s3_endpoint = "memory".to_owned();
+        dfs_config.zstd_compression_level = "1".to_string();
 
-        info!("using DFSConfig LocalFs: {:?}", dfs_s3_config);
-
-        dfs_s3_config
-    }
-
-    fn load_dfs_local_config() -> DFSConfig {
-        let mut dfs_local_config = DFSConfig::default();
-
-        dfs_local_config.data_dir = "/local/s3".to_owned();
-
-        info!("using DFSConfig Local: {:?}", dfs_local_config);
-
-        dfs_local_config
+        dfs_config
     }
 
     pub fn get_ts(&self) -> txn_types::TimeStamp {
@@ -2301,7 +2275,7 @@ impl<'a> DagTest<'a> {
         self.table.get_record_range(start, end)
     }
 
-    pub fn get_index_key_range(&self, index_id: i64, start: i64, end: i64) -> coppb::KeyRange {
+    pub fn _get_index_key_range(&self, index_id: i64, start: i64, end: i64) -> coppb::KeyRange {
         self.table.get_index_record_range(index_id, start, end)
     }
 
@@ -2314,7 +2288,7 @@ impl<'a> DagTest<'a> {
         end: i64,
     ) -> kvproto::coprocessor::Response {
         let select_key_range = if let Some(index_id) = index_id {
-            self.get_index_key_range(index_id, start, end)
+            self._get_index_key_range(index_id, start, end)
         } else {
             self.get_key_range(start, end)
         };
@@ -2432,11 +2406,8 @@ impl<'a> DagTest<'a> {
         resp
     }
 
-    pub fn get_local_fs(&self) -> Arc<LocalFs> {
-        let local_path = PathBuf::from(self.dfs_local_cfg.data_dir.clone())
-            .join(Path::new(&self.dfs_s3_cfg.s3_bucket));
-
-        Arc::new(kvengine::dfs::LocalFs::new_cached(&local_path))
+    pub fn get_snapshot_fs(&self) -> Arc<dyn Dfs> {
+        Arc::new(kvengine::dfs::InMemFs::new())
     }
 
     pub fn execute(
@@ -2447,7 +2418,7 @@ impl<'a> DagTest<'a> {
     ) -> Result<coppb::Response, tikv::coprocessor::Error> {
         let f = async {
             let snap_access = SnapAccess::construct_snapshot(
-                self.get_local_fs(),
+                self.get_snapshot_fs(),
                 &snapshot.memtable_rows,
                 &snapshot.cs,
             )
