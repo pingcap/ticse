@@ -9,7 +9,10 @@ use std::{
 use api_version::ApiV2;
 use dashmap::{mapref::entry::Entry, DashMap};
 use kvproto::kvrpcpb::{Mutation, Op};
-use rand::prelude::{IteratorRandom, ThreadRng};
+use rand::{
+    distributions::Distribution,
+    prelude::{IteratorRandom, SliceRandom, ThreadRng},
+};
 use tikv_util::HandyRwLock;
 
 use crate::client::{ClusterClient, RefStore, RequestOptions, Result};
@@ -27,6 +30,8 @@ pub(crate) struct KeyspaceInnerLock {
 
 #[derive(Clone, Default)]
 pub struct KeyspaceManager {
+    keyspaces: Arc<DashMap<u32 /* keyspace_id */, Meta>>,
+
     /// `backup_lock` is used to block all writes & restores for backup.
     ///
     /// Should always acquire this lock before acquiring any keyspace lock, to
@@ -35,41 +40,73 @@ pub struct KeyspaceManager {
     /// TODO: use MVCC ref store to eliminate this lock.
     backup_lock: Arc<RwLock<()>>,
 
-    /// `keyspace_inner_locks` is locks for individual keyspaces.
-    keyspace_inner_locks: Arc<DashMap<u32 /* keyspace_id */, Arc<KeyspaceInnerLock>>>,
-
     ref_stores: Arc<KeyspaceRefStores>,
+
+    random: Arc<Mutex<RandomHelper>>,
 }
 
 impl KeyspaceManager {
-    pub fn initialize_keyspaces(&self, keyspace_ids: &[u32]) {
+    pub fn create_keyspaces(
+        &self,
+        keyspace_ids: &[u32],
+        inner_key_off: usize,
+        need_shuffle: Option<&mut ThreadRng>,
+    ) {
         for &keyspace_id in keyspace_ids {
-            self.keyspace_inner_locks
-                .insert(keyspace_id, Default::default());
+            match self.keyspaces.entry(keyspace_id) {
+                Entry::Occupied(_) => panic!("duplicated keyspace {}", keyspace_id),
+                Entry::Vacant(entry) => {
+                    entry.insert(Meta::new(inner_key_off));
+                }
+            }
         }
-    }
 
-    pub fn get_random_keyspace(&self, rng: &mut ThreadRng) -> u32 {
-        self.keyspace_inner_locks
-            .iter()
-            .map(|item| *item.key())
-            .choose(rng)
+        self.random
+            .lock()
             .unwrap()
+            .add_keyspaces(keyspace_ids, need_shuffle);
     }
 
-    pub fn get_keyspace_lock(&self, keyspace_id: u32) -> KeyspaceLockHelper {
-        KeyspaceLockHelper {
-            backup_lock: self.backup_lock.clone(),
-            keyspace_inner: self.keyspace_inner_locks.get(&keyspace_id).unwrap().clone(),
-        }
+    pub fn get_uniform_random_keyspace(&self, rng: &mut ThreadRng) -> u32 {
+        self.random.lock().unwrap().uniformly_choose(rng)
     }
 
-    pub fn lock_for_backup(&self) -> RwLockWriteGuard<'_, ()> {
-        self.backup_lock.wl()
+    /// Get a random keyspace conforms zipf distribution.
+    ///
+    /// Note that zipf distribution generate sample from 1 to n conforms the
+    /// probability mass function (see https://en.wikipedia.org/wiki/Zipf's_law).
+    ///
+    /// We need to shuffle keyspaces in advance before pick a random keyspace.
+    /// Otherwise the first keyspace will always have the maximum chance.
+    pub fn get_zipf_random_keyspace(&self, rng: &mut ThreadRng) -> u32 {
+        self.random.lock().unwrap().zipf_choose(rng)
+    }
+
+    pub fn max_keyspace_id(&self) -> Option<u32> {
+        self.keyspaces.iter().map(|item| *item.key()).max()
     }
 
     pub fn ref_stores(&self) -> &KeyspaceRefStores {
         &self.ref_stores
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Meta {
+    _inner_key_off: usize,
+    inner_lock: Arc<KeyspaceInnerLock>,
+}
+
+impl Meta {
+    pub fn new(inner_key_off: usize) -> Self {
+        Self {
+            _inner_key_off: inner_key_off,
+            inner_lock: Default::default(),
+        }
+    }
+
+    pub fn inner_lock(&self) -> Arc<KeyspaceInnerLock> {
+        self.inner_lock.clone()
     }
 }
 
@@ -113,6 +150,62 @@ impl KeyspaceLockHelper {
         let backup_guard = self.backup_lock.rl();
         let restore_guard = self.keyspace_inner.restore.lock().unwrap();
         (backup_guard, restore_guard)
+    }
+}
+
+impl KeyspaceManager {
+    pub fn lock_for_backup(&self) -> RwLockWriteGuard<'_, ()> {
+        self.backup_lock.wl()
+    }
+
+    pub fn get_keyspace_lock(&self, keyspace_id: u32) -> KeyspaceLockHelper {
+        KeyspaceLockHelper {
+            backup_lock: self.backup_lock.clone(),
+            keyspace_inner: self.keyspaces.get(&keyspace_id).unwrap().inner_lock(),
+        }
+    }
+}
+
+/// `RandomHelper` helps to get a random keyspace.
+///
+/// Note that zipf distribution generate sample from 1 to n conforms the
+/// probability mass function (see https://en.wikipedia.org/wiki/Zipf's_law).
+///
+/// We need to shuffle keyspaces in advance before choose randomly.
+/// Otherwise the first keyspace will always have the maximum chance.
+#[derive(Default)]
+struct RandomHelper {
+    shuffle_keyspace_ids: Vec<u32>,
+    zipf: Option<zipf::ZipfDistribution>,
+}
+
+impl RandomHelper {
+    pub fn add_keyspaces(&mut self, keyspace_ids: &[u32], need_shuffle: Option<&mut ThreadRng>) {
+        for &keyspace_id in keyspace_ids {
+            self.shuffle_keyspace_ids.push(keyspace_id);
+        }
+        if let Some(rng) = need_shuffle {
+            self.shuffle_keyspace_ids.shuffle(rng);
+        }
+
+        // ZipfDistribution do not support to update `num_elements` after created.
+        self.zipf =
+            Some(zipf::ZipfDistribution::new(self.shuffle_keyspace_ids.len(), 1.03).unwrap());
+    }
+
+    pub fn zipf_choose(&self, rng: &mut ThreadRng) -> u32 {
+        let zipf = self
+            .zipf
+            .unwrap_or_else(|| panic!("add keyspace before choose"));
+        self.shuffle_keyspace_ids[zipf.sample(rng) - 1]
+    }
+
+    pub fn uniformly_choose(&self, rng: &mut ThreadRng) -> u32 {
+        self.shuffle_keyspace_ids
+            .iter()
+            .choose(rng)
+            .copied()
+            .unwrap()
     }
 }
 
@@ -277,16 +370,15 @@ impl KeyspaceRefStores {
         let ref_store = self.get_keyspace_ref_store(keyspace_id);
         let mut ref_store = ref_store.lock().unwrap();
         for mut m in mutations {
-            ref_store.insert(m.take_key(), m.take_value());
+            ref_store.insert(m.take_key(), Some(m.take_value()));
         }
     }
 
     pub fn keyspace_del_kv(&self, keyspace_id: u32, mutations: Vec<Mutation>) {
         let ref_store = self.get_keyspace_ref_store(keyspace_id);
         let mut ref_store = ref_store.lock().unwrap();
-        for m in mutations {
-            // TODO: verify key not found.
-            ref_store.remove(m.get_key());
+        for mut m in mutations {
+            ref_store.insert(m.take_key(), None);
         }
     }
 

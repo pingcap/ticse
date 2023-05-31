@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use futures::executor::block_on;
 use kvengine::dfs::DFSConfig;
 use kvproto::pdpb::CheckPolicy;
@@ -19,8 +20,11 @@ use pd_client::PdClient;
 use rand::{prelude::SliceRandom, Rng, RngCore};
 use tempfile::TempDir;
 use test_cloud_server::{
-    client::ClusterClient, keyspace::ClusterKeyspaceClient, oss::ObjectStorageService,
-    scheduler::Scheduler, try_wait, try_wait_result, ServerCluster,
+    client::ClusterClient,
+    keyspace::{ClusterKeyspaceClient, KeyspaceManager},
+    oss::ObjectStorageService,
+    scheduler::Scheduler,
+    try_wait, try_wait_result, ServerCluster,
 };
 use test_pd_client::TestPdClient;
 use tikv::config::TikvConfig;
@@ -44,6 +48,8 @@ lazy_static::lazy_static! {
 
 pub const TIMEOUT: Duration = Duration::from_secs(90);
 pub const CONCURRENCY: usize = 4;
+
+const DEFAULT_INNER_KEY_OFFSET: usize = 4;
 
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 
@@ -273,7 +279,7 @@ pub(crate) fn spawn_keyspace_write(
         let start_time = Instant::now();
         let mut rng = rand::thread_rng();
         while start_time.saturating_elapsed() < timeout {
-            let keyspace = client.keyspace_manager().get_random_keyspace(&mut rng);
+            let keyspace = client.keyspace_manager().get_zipf_random_keyspace(&mut rng);
             {
                 let lock = client.keyspace_manager().get_keyspace_lock(keyspace);
                 let guard = lock.try_lock_for_write();
@@ -281,6 +287,7 @@ pub(crate) fn spawn_keyspace_write(
                     continue;
                 }
                 let _guard = guard.unwrap();
+                info!("[{}] thread write on keyspace {}", idx, keyspace);
 
                 let i = rng.gen_range(begin..end);
                 if rng.gen_ratio(2, 3) {
@@ -297,6 +304,70 @@ pub(crate) fn spawn_keyspace_write(
         }
         info!("keyspace write thread {} exit", idx);
     })
+}
+
+pub fn spawn_create_keyspace(
+    pd_client: Arc<TestPdClient>,
+    keyspace_manager: KeyspaceManager,
+    timeout: Duration,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut rng = rand::thread_rng();
+        let start_time = Instant::now();
+        while start_time.saturating_elapsed() < timeout {
+            sleep(Duration::from_secs(rng.gen_range(0..5)));
+
+            let max_keyspace = keyspace_manager.max_keyspace_id().unwrap();
+            let new_keyspace = rng.gen_range(max_keyspace + 1..=max_keyspace + 3);
+
+            must_split_region_for_keyspace(&pd_client, new_keyspace);
+            // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
+            // Note that the new keyspace will has less chance to be written.
+            keyspace_manager.create_keyspaces(&[new_keyspace], DEFAULT_INNER_KEY_OFFSET, None);
+
+            KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        }
+        info!("create keyspace thread exit");
+    })
+}
+
+fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32) {
+    let keys = vec![
+        ApiV2::get_txn_keyspace_prefix(keyspace_id),
+        ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+    ];
+    let mut split_keys = keys
+        .into_iter()
+        .map(|k| Key::from_raw(&k).into_encoded())
+        .collect::<Vec<_>>();
+    let region_key = split_keys[0].clone();
+
+    let ok = try_wait(
+        || {
+            let region = pd_client.get_region(&split_keys[0]).unwrap();
+            if region.get_start_key() == split_keys[0] {
+                split_keys.remove(0);
+            }
+            if split_keys
+                .last()
+                .map_or(false, |last| region.get_end_key() == last.as_slice())
+            {
+                split_keys.pop();
+            }
+            if split_keys.is_empty() {
+                return true;
+            }
+            pd_client.split_region(region, CheckPolicy::Usekey, split_keys.clone());
+            false
+        },
+        10,
+    );
+    let new_region = pd_client.get_region(&region_key).unwrap();
+    assert!(ok, "split region failed: {:?}", new_region);
+    info!(
+        "split region for keyspace {}: {:?}",
+        keyspace_id, new_region
+    );
 }
 
 pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
@@ -334,15 +405,9 @@ pub(crate) fn i_to_val(i: usize) -> Vec<u8> {
     buf
 }
 
-pub(crate) fn get_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
-    let mut prefix = keyspace_id.to_be_bytes();
-    prefix[0] = b'x';
-    prefix.to_vec()
-}
-
 pub(crate) fn generate_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
     move |i: usize| -> Vec<u8> {
-        let mut key = get_keyspace_prefix(keyspace_id);
+        let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         key.extend(i_to_key(i));
         key
     }
