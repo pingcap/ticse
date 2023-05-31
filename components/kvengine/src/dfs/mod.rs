@@ -138,27 +138,29 @@ impl Dfs for InMemFs {
 
 #[derive(Clone)]
 pub struct CacheFs {
-    local_fs: Arc<LocalFs>,
+    cache: moka::future::Cache<u64, Bytes>,
     s3_fs: Arc<S3Fs>,
 }
 
 impl CacheFs {
-    pub fn new(local_fs: Arc<LocalFs>, s3_fs: Arc<S3Fs>) -> Self {
-        Self { local_fs, s3_fs }
+    pub fn new(cache_size: u64, s3_fs: Arc<S3Fs>) -> Self {
+        let builder = moka::future::CacheBuilder::new(cache_size);
+        let builder = builder.weigher(|_, v: &Bytes| v.len() as u32);
+        let cache = builder.build();
+        Self { cache, s3_fs }
     }
 }
 
 #[async_trait]
 impl Dfs for CacheFs {
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
-        match self.local_fs.read_file(file_id, opts).await {
-            Ok(b) => Ok(b),
-            Err(_e) => {
-                // FIXME: This error should be percolated up so that it generates an alert.
-                // Not sure if we should spam the error log.
-                self.s3_fs.read_file(file_id, opts).await
-            }
-        }
+        let s3_fs = self.s3_fs.clone();
+        let file = self
+            .cache
+            .try_get_with(file_id, async move { s3_fs.read_file(file_id, opts).await })
+            .await
+            .map_err(|e| e.as_ref().clone())?;
+        Ok(file)
     }
     async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> Result<()> {
         panic!("Do not call");
@@ -173,8 +175,7 @@ impl Dfs for CacheFs {
     }
 
     fn get_runtime(&self) -> &Runtime {
-        // FIXME: Can we return any runtime here?
-        &self.local_fs.runtime
+        self.s3_fs.get_runtime()
     }
 }
 
@@ -343,7 +344,7 @@ impl Options {
 
 pub type Result<T> = result::Result<T, Error>;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Clone)]
 pub enum Error {
     #[error("IO error: {0}")]
     Io(String),
@@ -352,7 +353,7 @@ pub enum Error {
     #[error("S3 error {0}")]
     S3(String),
     #[error("Other error {0}")]
-    Other(#[from] Box<dyn std::error::Error + Sync + Send>),
+    Other(String),
 }
 
 impl From<io::Error> for Error {

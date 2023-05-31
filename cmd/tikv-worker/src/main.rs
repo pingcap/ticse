@@ -41,7 +41,7 @@ use security::{SecurityConfig, SecurityManager};
 use slog::Level;
 use slog_global::{error, info};
 use tikv_util::{
-    config::ReadableDuration,
+    config::{ReadableDuration, ReadableSize},
     metrics::{dump, dump_to},
     time::Instant,
 };
@@ -180,7 +180,6 @@ fn main() {
     }
 
     info!("config is {:?}", &config);
-    let s3_bucket = config.dfs.s3_bucket.clone();
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
         config.dfs.prefix,
         config.dfs.s3_endpoint,
@@ -191,9 +190,10 @@ fn main() {
     ));
 
     let cache_fs = {
-        let data_dir = format!("{}/{}", config.dfs.data_dir, s3_bucket);
-        let local_fs = Arc::new(kvengine::dfs::LocalFs::new_cached(Path::new(&data_dir)));
-        Arc::new(kvengine::dfs::CacheFs::new(local_fs, s3fs.clone()))
+        Arc::new(kvengine::dfs::CacheFs::new(
+            config.cop_cache_size.0,
+            s3fs.clone(),
+        ))
     };
 
     let thread_pool = Arc::new(
@@ -511,6 +511,7 @@ pub struct Config {
     pub register: bool,
     pub native_br: NativeBrConfig,
     pub cop_addr: String,
+    pub cop_cache_size: ReadableSize,
 }
 
 impl Default for Config {
@@ -529,6 +530,7 @@ impl Default for Config {
             register: false,
             native_br: NativeBrConfig::default(),
             cop_addr: String::default(),
+            cop_cache_size: ReadableSize::gb(1),
         }
     }
 }

@@ -2148,7 +2148,7 @@ struct DagTest<'a> {
 impl<'a> DagTest<'a> {
     pub fn new(table: &'a ProductTable) -> Self {
         let node_id = alloc_node_id();
-        let mut dfs_cfg =  kvengine::dfs::DFSConfig::default();
+        let mut dfs_cfg = kvengine::dfs::DFSConfig::default();
 
         dfs_cfg.s3_endpoint = "memory".to_owned();
         dfs_cfg.zstd_compression_level = "3".to_string();
