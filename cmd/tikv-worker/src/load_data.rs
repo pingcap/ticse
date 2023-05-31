@@ -1042,7 +1042,9 @@ fn build_ingest_files(
 }
 
 fn gen_split_keys(key_prefix: &[u8], ssts: &[SstMeta], split_size: usize) -> Vec<Vec<u8>> {
-    let mut keys = vec![ssts.first().unwrap().encoded_smallest.clone()];
+    let mut first_key = key_prefix.to_vec();
+    first_key.extend_from_slice(ssts.first().unwrap().encoded_smallest.as_slice());
+    let mut keys = vec![first_key];
     let mut size = 0;
     for sst in ssts {
         if size > split_size {
