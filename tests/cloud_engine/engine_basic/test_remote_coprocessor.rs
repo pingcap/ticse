@@ -1952,6 +1952,7 @@ pub struct Delete<'a> {
     client: &'a mut ClusterClient,
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 impl<'a> Delete<'a> {
     pub fn new(client: &'a mut ClusterClient) -> Self {
@@ -2047,6 +2048,7 @@ impl DagTestSnapshot {
 #[cfg(test)]
 enum Dml<'a> {
     Ins(Insert<'a>),
+    #[allow(dead_code)]
     Del(Delete<'a>),
     Empty,
 }
@@ -2177,6 +2179,7 @@ impl<'a> DagTest<'a> {
         Dml::Ins(Insert::new(&mut self.client))
     }
 
+    #[allow(dead_code)]
     fn get_deleter(&mut self) -> Dml<'_> {
         Dml::Del(Delete::new(&mut self.client))
     }
