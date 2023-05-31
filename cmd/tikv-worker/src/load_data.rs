@@ -785,7 +785,9 @@ impl LoadTaskWorker {
         }
         info!("{} start ingest", self.task_ctx.start_ts);
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
-        let mut coarse_split_keys = gen_split_keys(&sst_metas, COARSE_SPLIT_SIZE);
+        let key_prefix = self.task_ctx.key_prefix.to_vec();
+        let inner_key_off = self.task_ctx.inner_key_off.unwrap();
+        let mut coarse_split_keys = gen_split_keys(&key_prefix, &sst_metas, COARSE_SPLIT_SIZE);
         // split at last key so the last region will not be split by other concurrent
         // load_data and get epoch not match error.
         let mut last_key = sst_metas.last().unwrap().biggest.clone();
@@ -795,7 +797,9 @@ impl LoadTaskWorker {
         for i in 0..coarse_split_keys.len() - 1 {
             let start_key = coarse_split_keys[i].clone();
             let end_key = coarse_split_keys[i + 1].clone();
-            let group_ssts = get_ssts_in_range(&sst_metas, &start_key, &end_key);
+            let inner_start_key = &start_key[inner_key_off..];
+            let inner_end_key = &end_key[inner_key_off..];
+            let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
             self.ingest_group(group_ssts)?;
         }
         let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
@@ -811,21 +815,26 @@ impl LoadTaskWorker {
     }
 
     fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
-        let split_keys = gen_split_keys(&sst_metas, REGION_SIZE);
+        let key_prefix = self.task_ctx.key_prefix.to_vec();
+        let split_keys = gen_split_keys(&key_prefix, &sst_metas, REGION_SIZE);
         self.split_regions(&split_keys)?;
-        let first_key = sst_metas.first().unwrap().encoded_smallest.clone();
-        let mut last_key = sst_metas.last().unwrap().encoded_biggest.clone();
-        last_key.push(0);
-        let regions =
-            self.ctx
-                .runtime
-                .block_on(self.ctx.pd.scan_regions(first_key, last_key, usize::MAX))?;
+        let mut outer_first_key = key_prefix.clone();
+        outer_first_key.extend_from_slice(sst_metas.first().unwrap().encoded_smallest.as_slice());
+        let mut outer_last_key = key_prefix.clone();
+        outer_last_key.extend_from_slice(sst_metas.last().unwrap().encoded_biggest.as_slice());
+        outer_last_key.push(0);
+        let regions = self.ctx.runtime.block_on(self.ctx.pd.scan_regions(
+            outer_first_key,
+            outer_last_key,
+            usize::MAX,
+        ))?;
         info!("scanned regions {:?}", regions);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut msg_cnt = 0;
         for mut pd_region in regions {
             let region = pd_region.get_region();
-            let cs = build_ingest_files(region, &sst_metas, self.task_ctx.start_ts);
+            let cs =
+                build_ingest_files(key_prefix.len(), region, &sst_metas, self.task_ctx.start_ts);
             if cs.get_ingest_files().get_table_creates().is_empty() {
                 continue;
             }
@@ -997,10 +1006,13 @@ async fn get_leader_store(pd: &Arc<dyn PdClient>, region_id: u64) -> Result<u64>
 }
 
 fn build_ingest_files(
+    inner_key_off: usize,
     region: &metapb::Region,
     sst_metas: &[SstMeta],
     start_ts: u64,
 ) -> kvenginepb::ChangeSet {
+    let inner_start_key = &region.get_start_key()[inner_key_off..];
+    let inner_end_key = &region.get_end_key()[inner_key_off..];
     let mut cs = kvenginepb::ChangeSet::default();
     cs.set_shard_id(region.get_id());
     cs.set_shard_ver(region.get_region_epoch().get_version());
@@ -1012,10 +1024,10 @@ fn build_ingest_files(
         .push(start_ts.to_le_bytes().to_vec());
     let table_creates = ingest_files.mut_table_creates();
     for sst_meta in sst_metas {
-        if sst_meta.encoded_biggest < region.start_key {
+        if sst_meta.encoded_biggest.as_slice() < inner_start_key {
             continue;
         }
-        if !region.end_key.is_empty() && sst_meta.encoded_smallest >= region.end_key {
+        if !inner_end_key.is_empty() && sst_meta.encoded_smallest.as_slice() >= inner_end_key {
             break;
         }
         let mut table_create = kvenginepb::TableCreate::new();
@@ -1029,12 +1041,14 @@ fn build_ingest_files(
     cs
 }
 
-fn gen_split_keys(ssts: &[SstMeta], split_size: usize) -> Vec<Vec<u8>> {
+fn gen_split_keys(key_prefix: &[u8], ssts: &[SstMeta], split_size: usize) -> Vec<Vec<u8>> {
     let mut keys = vec![ssts.first().unwrap().encoded_smallest.clone()];
     let mut size = 0;
     for sst in ssts {
         if size > split_size {
-            keys.push(sst.encoded_smallest.clone());
+            let mut key = key_prefix.to_vec();
+            key.extend_from_slice(sst.encoded_smallest.as_slice());
+            keys.push(key);
             size = 0;
         }
         size += sst.size;
