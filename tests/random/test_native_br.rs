@@ -403,7 +403,7 @@ pub(crate) fn spawn_restore_keyspace(
                     &backup_name,
                 ) {
                     Ok(()) => {}
-                    Err(Error::BackupEmpty(_)) => {
+                    Err(Error::BackupEmptyForKeyspace(_)) => {
                         // Empty backup will happen on newly created keyspace. Retry.
                         warn!("{}->{} backup is empty, retry", keyspace, target_keyspace);
                         continue;

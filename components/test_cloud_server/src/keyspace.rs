@@ -42,9 +42,7 @@ pub struct KeyspaceManager {
 
     ref_stores: Arc<KeyspaceRefStores>,
 
-    /// Shuffle keyspace ids before pick randomly.
-    /// See `get_zipf_random_keyspace`.
-    shuffle_keyspace_ids: Arc<Mutex<Vec<u32>>>,
+    random: Arc<Mutex<RandomHelper>>,
 }
 
 impl KeyspaceManager {
@@ -59,23 +57,18 @@ impl KeyspaceManager {
                 Entry::Occupied(_) => panic!("duplicated keyspace {}", keyspace_id),
                 Entry::Vacant(entry) => {
                     entry.insert(Meta::new(inner_key_off));
-                    self.shuffle_keyspace_ids.lock().unwrap().push(keyspace_id);
                 }
             }
         }
 
-        if let Some(rng) = need_shuffle {
-            self.shuffle_keyspace_ids.lock().unwrap().shuffle(rng);
-        }
+        self.random
+            .lock()
+            .unwrap()
+            .add_keyspaces(keyspace_ids, need_shuffle);
     }
 
     pub fn get_uniform_random_keyspace(&self, rng: &mut ThreadRng) -> u32 {
-        self.shuffle_keyspace_ids
-            .lock()
-            .unwrap()
-            .choose(rng)
-            .copied()
-            .unwrap()
+        self.random.lock().unwrap().uniformly_choose(rng)
     }
 
     /// Get a random keyspace conforms zipf distribution.
@@ -86,12 +79,7 @@ impl KeyspaceManager {
     /// We need to shuffle keyspaces in advance before pick a random keyspace.
     /// Otherwise the first keyspace will always have the maximum chance.
     pub fn get_zipf_random_keyspace(&self, rng: &mut ThreadRng) -> u32 {
-        let gen =
-            zipf::ZipfDistribution::new(self.shuffle_keyspace_ids.lock().unwrap().len(), 1.03)
-                .unwrap();
-        let sample = gen.sample(rng);
-        let keyspace = self.shuffle_keyspace_ids.lock().unwrap()[sample - 1];
-        keyspace
+        self.random.lock().unwrap().zipf_choose(rng)
     }
 
     pub fn max_keyspace_id(&self) -> Option<u32> {
@@ -175,6 +163,49 @@ impl KeyspaceManager {
             backup_lock: self.backup_lock.clone(),
             keyspace_inner: self.keyspaces.get(&keyspace_id).unwrap().inner_lock(),
         }
+    }
+}
+
+/// `RandomHelper` helps to get a random keyspace.
+///
+/// Note that zipf distribution generate sample from 1 to n conforms the
+/// probability mass function (see https://en.wikipedia.org/wiki/Zipf's_law).
+///
+/// We need to shuffle keyspaces in advance before choose randomly.
+/// Otherwise the first keyspace will always have the maximum chance.
+#[derive(Default)]
+struct RandomHelper {
+    shuffle_keyspace_ids: Vec<u32>,
+    zipf: Option<zipf::ZipfDistribution>,
+}
+
+impl RandomHelper {
+    pub fn add_keyspaces(&mut self, keyspace_ids: &[u32], need_shuffle: Option<&mut ThreadRng>) {
+        for &keyspace_id in keyspace_ids {
+            self.shuffle_keyspace_ids.push(keyspace_id);
+        }
+        if let Some(rng) = need_shuffle {
+            self.shuffle_keyspace_ids.shuffle(rng);
+        }
+
+        // ZipfDistribution do not support to update `num_elements` after created.
+        self.zipf =
+            Some(zipf::ZipfDistribution::new(self.shuffle_keyspace_ids.len(), 1.03).unwrap());
+    }
+
+    pub fn zipf_choose(&self, rng: &mut ThreadRng) -> u32 {
+        let zipf = self
+            .zipf
+            .unwrap_or_else(|| panic!("add keyspace before choose"));
+        self.shuffle_keyspace_ids[zipf.sample(rng) - 1]
+    }
+
+    pub fn uniformly_choose(&self, rng: &mut ThreadRng) -> u32 {
+        self.shuffle_keyspace_ids
+            .iter()
+            .choose(rng)
+            .copied()
+            .unwrap()
     }
 }
 
