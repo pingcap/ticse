@@ -231,7 +231,7 @@ impl SnapAccessCore {
             }
         }
         if !errors.is_empty() {
-            panic!("errors is not empty");
+            panic!("errors is not empty: {:?}", errors);
         }
         let mut shard =
             Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), Some(&mem_tbls));

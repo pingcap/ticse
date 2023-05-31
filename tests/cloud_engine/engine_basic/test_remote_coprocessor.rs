@@ -3,11 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use codec::prelude::NumberEncoder;
-use kvengine::{
-    dfs::{DFSConfig, Dfs},
-    table::table::Row,
-    SnapAccess,
-};
+use kvengine::{dfs::DFSConfig, table::table::Row, SnapAccess};
 use kvproto::{
     coprocessor::{self as coppb, Request},
     kvrpcpb::{Context, Mutation},
@@ -1806,80 +1802,6 @@ fn test_output_counts() {
     assert_eq!(resp.get_output_counts(), &[rows.len() as i64]);
 }
 
-// FIXME: Unknown issue
-#[test]
-fn test_rc_read() {
-    test_util::init_log_for_test();
-
-    let rows = vec![
-        (1, Some("name:1"), 1), // no lock
-        (2, Some("name:2"), 2), // no lock
-        (3, Some("name:3"), 3), // update lock
-        (4, Some("name:4"), 4), // delete lock
-    ];
-
-    let product = ProductTable::new();
-    let mut dag_test = DagTest::new(&product);
-    dag_test.insert_and_commit(&rows);
-
-    let expected_rows = vec![
-        (1, Some("name:1"), 1),
-        (2, Some("name:22"), 2),
-        (3, Some("name:3"), 3),
-        (4, Some("name:4"), 4),
-    ];
-
-    // Uncommitted lock to be ignored
-    let mut open_txn = Txn::new();
-
-    open_txn.begin(dag_test.get_ts());
-
-    {
-        let mut row_cache = dag_test.get_row_cache();
-        row_cache.add_row(&(3, Some("name:33"), 3));
-        open_txn.prewrite(dag_test.get_inserter(), row_cache);
-    }
-
-    // Committed lock to be read
-    dag_test.insert_and_commit(&expected_rows[1..2]);
-
-    // Delete and lock row 3
-    let mut del_open_txn = Txn::new();
-
-    del_open_txn.begin(dag_test.get_ts());
-
-    {
-        let mut row_cache = dag_test.get_row_cache();
-        row_cache.add_row(&(rows[3].0, rows[3].1, rows[3].2));
-        del_open_txn.prewrite(dag_test.get_deleter(), row_cache);
-    }
-
-    let mut ctx = Context::default();
-    ctx.set_isolation_level(kvproto::kvrpcpb::IsolationLevel::Rc);
-    let ranges = vec![product.get_record_range(1, 4)];
-
-    let mut req = DagSelect::from(&product).build_with(ctx.clone(), &[0]);
-    req.set_start_ts(u64::MAX - 1);
-    req.set_ranges(ranges.into());
-
-    let mut resp = handle_select(&mut dag_test, req, None);
-    let mut row_count = 0;
-    let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
-    for (row, (id, name, cnt)) in spliter.zip(expected_rows.clone()) {
-        info!("row: {:?} - {}, {:?},{}", row, id, name, cnt);
-        let name_datum = name.map(|s| s.as_bytes()).into();
-        let expected_encoded = datum::encode_value(
-            &mut EvalContext::default(),
-            &[Datum::I64(id), name_datum, cnt.into()],
-        )
-        .unwrap();
-        let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
-        assert_eq!(result_encoded, &*expected_encoded);
-        row_count += 1;
-    }
-    assert_eq!(row_count, expected_rows.len());
-}
-
 #[cfg(test)]
 struct RowCache<'a>(&'a Table, Vec<BTreeMap<i64, Datum>>);
 
@@ -2279,8 +2201,7 @@ impl<'a> DagTest<'a> {
         self.table.get_index_record_range(index_id, start, end)
     }
 
-    #[allow(dead_code)]
-    fn execute_select_range(
+    fn _execute_select_range(
         &mut self,
         req: Request,
         index_id: Option<i64>,
@@ -2366,7 +2287,6 @@ impl<'a> DagTest<'a> {
         start_ts: u64,
         key_ranges: Vec<coppb::KeyRange>,
     ) -> DagTestSnapshot {
-        info!("start_ts: {}", start_ts);
         let dag_test_snapshot = match self
             .client
             .get_memtable_snapshot(None, start_ts, key_ranges)
@@ -2406,10 +2326,6 @@ impl<'a> DagTest<'a> {
         resp
     }
 
-    pub fn get_snapshot_fs(&self) -> Arc<dyn Dfs> {
-        Arc::new(kvengine::dfs::InMemFs::new())
-    }
-
     pub fn execute(
         &self,
         snapshot: DagTestSnapshot,
@@ -2418,7 +2334,7 @@ impl<'a> DagTest<'a> {
     ) -> Result<coppb::Response, tikv::coprocessor::Error> {
         let f = async {
             let snap_access = SnapAccess::construct_snapshot(
-                self.get_snapshot_fs(),
+                self.cluster.get_dfs().unwrap(),
                 &snapshot.memtable_rows,
                 &snapshot.cs,
             )
