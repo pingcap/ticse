@@ -482,11 +482,6 @@ pub trait Snapshot: Sync + Send + Clone {
     fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
         None
     }
-
-    // FIXME: Implement
-    fn get_changeset() -> Option<kvengine::ChangeSet> {
-        None
-    }
 }
 
 pub trait SnapshotExt {

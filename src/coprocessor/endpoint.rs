@@ -46,6 +46,7 @@ use crate::{
 /// execution.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 const ANALYZE_CACHE_CAPACITY: u64 = 64;
+pub const REMOTE_COP_MEM_FORMAT: u32 = 1;
 
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
@@ -881,12 +882,13 @@ impl<E: Engine> Endpoint<E> {
                             Err(e) => return Err(Error::Other(e.to_string())),
                         }
                     }
-
-                    let encoded =
-                        bincode::serialize(&rows).map_err(|e| Error::Other(e.to_string()))?;
-
-                    resp.set_mem_table_data(encoded);
-
+                    let mem_size =
+                        bincode::serialized_size(&rows).map_err(|e| Error::Other(e.to_string()))?;
+                    let mut mem_data = Vec::with_capacity(mem_size as usize + 4);
+                    mem_data.extend_from_slice(&REMOTE_COP_MEM_FORMAT.to_be_bytes());
+                    bincode::serialize_into(&mut mem_data, &rows)
+                        .map_err(|e| Error::Other(e.to_string()))?;
+                    resp.set_mem_table_data(mem_data);
                     if let Some(change_set) = snap_access.marshal(ranges.as_slice(), true) {
                         resp.set_snapshot(change_set.1);
                     }

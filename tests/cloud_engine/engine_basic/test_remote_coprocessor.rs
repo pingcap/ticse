@@ -222,8 +222,6 @@ fn test_stack_guard() {
         Ok(_) => panic!("Should fail"),
         Err(e) => info!("E: {}", e),
     }
-
-    dag_test.shutdown();
 }
 
 #[test]
@@ -285,8 +283,6 @@ fn test_select_all_scan() {
         quota_limiter.total_read_bytes_consumed(true),
         total_chunk_size
     ); // the consume_sample is called due to read bytes quota
-
-    dag_test.shutdown();
 }
 
 #[test]
@@ -328,8 +324,6 @@ fn test_batch_row_limit() {
         let result_encoded = datum::encode_value(&mut EvalContext::default(), &row).unwrap();
         assert_eq!(result_encoded, &*expected_encoded);
     }
-
-    dag_test.shutdown();
 }
 
 #[test]
@@ -370,8 +364,6 @@ fn test_group_by() {
         row_count += 1;
     }
     assert_eq!(row_count, 3);
-
-    dag_test.shutdown();
 }
 
 #[test]
@@ -454,8 +446,6 @@ fn test_aggr_count() {
         row_count += 1;
     }
     assert_eq!(row_count, exp_len);
-
-    dag_test.shutdown();
 }
 
 #[test]
@@ -543,8 +533,6 @@ fn test_aggr_first() {
         row_count += 1;
     }
     assert_eq!(row_count, exp_len);
-
-    dag_test.shutdown();
 }
 
 #[test]
@@ -610,8 +598,6 @@ fn test_aggr_avg() {
         row_count += 1;
     }
     assert_eq!(row_count, exp_len);
-
-    dag_test.shutdown();
 }
 
 #[test]
@@ -991,7 +977,7 @@ fn test_limit_oom() {
     let req = DagSelect::from_index(&product, &product["id"])
         .limit(100000000)
         .build();
-    let mut resp = dag_test.select_all(req, None);
+    let mut resp = dag_test.select_all(req, Some(product["id"].index));
     let mut row_count = 0;
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 1);
     for (row, (id, ..)) in spliter.zip(rows) {
@@ -1478,7 +1464,7 @@ fn test_index_aggr_extre() {
         .min(&product["count"])
         .group_by(&[&product["name"]])
         .build();
-    let mut resp = handle_select(&mut dag_test, req, Some(product["name"].id));
+    let mut resp = handle_select(&mut dag_test, req, Some(product["name"].index));
     let mut row_count = 0;
     let exp_len = exp.len();
     let spliter = DagChunkSpliter::new(resp.take_chunks().into(), 3);
@@ -2025,7 +2011,7 @@ struct DagTestSnapshot {
 
 impl DagTestSnapshot {
     fn print_to_info(&self) {
-        let rows: Vec<Row> = bincode::deserialize(self.memtable_rows.as_slice()).unwrap();
+        let rows: Vec<Row> = bincode::deserialize(&self.memtable_rows[4..]).unwrap();
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(&self.cs).unwrap();
         info!(
@@ -2328,7 +2314,8 @@ impl<'a> DagTest<'a> {
                 &snapshot.memtable_rows,
                 &snapshot.cs,
             )
-            .await;
+            .await
+            .unwrap();
             let snap = RegionSnapshot::from_snapshot(snap_access);
             let (tx, rx) = tokio::sync::oneshot::channel();
 
@@ -2351,8 +2338,10 @@ impl<'a> DagTest<'a> {
         };
         futures::executor::block_on(f)
     }
+}
 
-    fn shutdown(&mut self) {
+impl Drop for DagTest<'_> {
+    fn drop(&mut self) {
         self.cluster.stop();
     }
 }

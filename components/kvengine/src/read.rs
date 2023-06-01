@@ -22,6 +22,9 @@ use crate::{
     },
     *,
 };
+
+const MEM_DATA_FORMAT_V1: u32 = 1;
+
 pub struct Item<'a> {
     val: table::Value,
     pub path: AccessPath,
@@ -95,22 +98,28 @@ impl SnapAccess {
 
     pub async fn construct_snapshot<'a>(
         dfs: Arc<dyn dfs::Dfs>,
-        mem_table_data: &Vec<u8>,
+        mut mem_table_data: &[u8],
         snapshot: &[u8],
-    ) -> Self {
-        // FIXME: Instead of crashing on unwrap(), perhaps we should fail the request,
-        // print an error to the log and get the client to try the server
-        // directly.
+    ) -> Result<Self> {
         let mut wb = crate::table::memtable::WriteBatch::new();
         if !mem_table_data.is_empty() {
-            let rows: Vec<table::Row> = bincode::deserialize(mem_table_data.as_slice()).unwrap();
+            let format_version = mem_table_data.get_u32();
+            if format_version != MEM_DATA_FORMAT_V1 {
+                return Err(Error::RemoteRead(format!(
+                    "unsupported mem data format {}",
+                    format_version
+                )));
+            }
+            let rows: Vec<table::Row> = bincode::deserialize(mem_table_data).map_err(|e| {
+                Error::RemoteRead(format!("failed to deserialize mem table data: {}", e))
+            })?;
             for row in rows {
                 wb.put(&row.key, 0, &row.user_meta.to_array(), 0, &row.value);
             }
         }
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
-        Self::from_change_set_and_memtable_data(dfs, change_set, &mut wb).await
+        Ok(Self::from_change_set_and_memtable_data(dfs, change_set, &mut wb).await)
     }
 }
 
