@@ -196,7 +196,7 @@ impl ClusterClient {
         self.kv_commit(keys, start_ts, commit_ts);
         self.verify_key_value(
             first.get_key(),
-            first.get_value(),
+            Some(first.get_value()),
             put_time,
             &RequestOptions::default(),
         )?;
