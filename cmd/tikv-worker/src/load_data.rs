@@ -792,7 +792,7 @@ impl LoadTaskWorker {
         // load_data and get epoch not match error.
         let mut last_key = sst_metas.last().unwrap().biggest.clone();
         last_key.push(0);
-        coarse_split_keys.push(encode_bytes(&last_key));
+        coarse_split_keys.push(new_region_key(&key_prefix, last_key.as_slice()));
         let new_regions_id = self.split_regions(&coarse_split_keys)?;
         for i in 0..coarse_split_keys.len() - 1 {
             let mut encoded_start_key = coarse_split_keys[i].as_slice();
