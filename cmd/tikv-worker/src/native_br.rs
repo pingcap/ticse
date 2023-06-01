@@ -46,10 +46,11 @@ pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
 ///   * GET    /api/v1/backups?cluster_id=%d&last_backup_time=<JSON_TIME_FORMAT>
 ///
 /// 2. restore keyspace:
+///    Specify backup_id&backup_name for normal restore or point_in_time for
+///    pitr
 ///   * PUT    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s&
-///     backup_id=%d&backup_name=%s[&source_keyspace=%s]
-///   * PUT    /api/v1/restore_keyspace/pitr/<restore_id>?cluster_id=%d&
-///     keyspace=%s&time=<JSON_TIME_FORMAT>[&source_keyspace=%s]
+///     backup_id=%d&backup_name=%s[&source_keyspace=%s]&
+///     point_in_time=<JSON_TIME_FORMAT>
 ///   * GET    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * DELETE /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * GET    /api/v1/restore_keyspace/?cluster_id=%d
@@ -130,18 +131,16 @@ pub(crate) async fn handle_backup(
 }
 
 fn parse_restore_type(query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>) -> Result<RestoreType> {
-    let exit_backup =
+    let existed_backup =
         query_pairs.get("backup_id").is_some() || query_pairs.get("backup_name").is_some();
-    let pitr = query_pairs.get("time").is_some();
+    let pitr = query_pairs.get("point_in_time").is_some();
 
-    if exit_backup && pitr {
+    if existed_backup && pitr {
         return Err(Error::CheckError(
-            "Backup ID and time can not be specified at the same time,\n
-         please specify backup_id&backup_name for normal restore or time for pitr"
-                .to_string(),
+            "Request for normal restore and PiTR at the same time".to_string(),
         ));
     }
-    if exit_backup {
+    if existed_backup {
         Ok(RestoreType::Normal)
     } else {
         Ok(RestoreType::Pitr)
@@ -167,13 +166,13 @@ async fn get_backup_from_query(
                 .unwrap_or_default();
             let backup = IncrementalBackupFile::from_id(backup_id);
             if backup_name != backup.created_at().format(BACKUP_NAME_FORMAT).to_string() {
-                return Err(Error::CheckError("Backup ID is invalid".to_string()));
+                return Err(Error::CheckError("Backup ID & name mismatch".to_string()));
             }
             Ok(RestoreSource::ExistFile((backup, None)))
         }
         RestoreType::Pitr => {
             let ts = query_pairs
-                .get("time")
+                .get("point_in_time")
                 .map(|s| s.to_string())
                 .unwrap_or_default();
             if ts.is_empty() {
@@ -279,7 +278,7 @@ pub(crate) async fn handle_restore_keyspace(
             if backup.is_err() {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("Fail to get backup {:?}", backup.unwrap_err()),
+                    format!("Fail to get backup: {}", backup.unwrap_err()),
                 ));
             }
             let backup = backup.unwrap();
@@ -476,8 +475,10 @@ pub(crate) async fn handle_native_br_whitelist(
 
 #[derive(Clone, Debug)]
 enum RestoreSource {
-    ExistFile((IncrementalBackupFile, Option<DateTime<Utc>>)),
-    InstantBackup(DateTime<Utc>),
+    ExistFile(
+        (IncrementalBackupFile, Option<DateTime<Utc>>), // truncate_ts
+    ),
+    InstantBackup(DateTime<Utc> /* truncate_ts */),
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
@@ -763,10 +764,7 @@ impl BrContext {
     // TODO: Add frequency limit, like at most 1 backup per minute.
     fn trigger_backup(&self, config: BackupConfig) -> Result<IncrementalBackupFile> {
         let pd_client = self.pd_client.clone();
-        let exec_backup = |incremental: bool| -> std::result::Result<
-            IncrementalBackupFile,
-            native_br::error::Error,
-        > {
+        let exec_backup = |incremental: bool| -> native_br::error::Result<IncrementalBackupFile> {
             backup::backup_cluster(
                 config.clone(),
                 incremental,
@@ -971,11 +969,7 @@ impl NativeBrManger {
         ts: &DateTime<Utc>,
     ) -> Result<Option<IncrementalBackupFile>> {
         let (backup_files, _) = self.list_backups(ts, 1).await?;
-        if backup_files.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(backup_files.first().unwrap().to_owned()))
-        }
+        Ok(backup_files.first().cloned())
     }
 }
 

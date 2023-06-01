@@ -153,7 +153,8 @@ pub fn restore_keyspace(
     let keyspace_tag = format!("{}->{}", keyspace_id, target_keyspace_id);
     let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
     step!(
-        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?}), target_range:[{:?},{:?}), backup ts: {}, safe ts: {} truncateTs {:?}",
+        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?}), target_range:[{:?},{:?}),\n
+        backup ts: {}, safe ts: {} truncate ts {:?}",
         keyspace_tag,
         backup_name,
         keyspace_start,
