@@ -469,6 +469,11 @@ pub(crate) struct Peer {
     /// lead_transferee if the peer is in a leadership transferring.
     pub lead_transferee: u64,
 
+    /// Record the region size at the time of last buckets splitting. If the
+    /// diff between current region size and this exceeds a threshold,
+    /// buckets will be refreshed.
+    pub(crate) last_bucket_split_region_size: u64,
+
     pub(crate) buckets: Option<BucketStat>,
     pub(crate) bucket_version: u64,
 
@@ -572,6 +577,7 @@ impl Peer {
             cmd_epoch_checker: Default::default(),
             need_campaign: false,
             lead_transferee: raft::INVALID_ID,
+            last_bucket_split_region_size: 0,
             buckets: None,
             bucket_version: 0,
             pending_merge_state: None,
@@ -1269,6 +1275,7 @@ impl Peer {
 
     pub(crate) fn reset_buckets(&mut self) {
         self.buckets = None;
+        self.last_bucket_split_region_size = 0;
     }
 
     fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
@@ -1373,12 +1380,11 @@ impl Peer {
         if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id) {
             let estimated_size = shard.get_estimated_size();
             let bucket_size = ctx.cfg.region_bucket_size.0;
-            let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
-            if let Some(buckets) = &self.buckets {
-                if buckets.count() == expected_bucket_count as usize {
-                    return;
-                }
+            let size_diff = estimated_size.abs_diff(self.last_bucket_split_region_size);
+            if size_diff < bucket_size && self.buckets.is_some() {
+                return;
             }
+            let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
             let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
             if let Some(keys) = shard.get_evenly_split_keys(expected_bucket_count as usize) {
                 bucket_keys.extend(
@@ -1394,6 +1400,7 @@ impl Peer {
             let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
             self.bucket_version = bucket_stat.meta.version;
             self.buckets = Some(bucket_stat);
+            self.last_bucket_split_region_size = estimated_size;
             if let Some(mut reader) = ctx.global.readers.get_mut(&self.region_id) {
                 reader.update(ReadProgress::RegionBuckets(
                     self.buckets.as_ref().unwrap().meta.clone(),
