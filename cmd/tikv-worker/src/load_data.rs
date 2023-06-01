@@ -725,7 +725,10 @@ impl LoadTaskWorker {
     }
 
     fn split_regions(&self, split_keys: &[Vec<u8>]) -> Result<Vec<u64>> {
-        info!("{} start split", self.task_ctx.start_ts);
+        info!(
+            "{} start split, keys {:?}",
+            self.task_ctx.start_ts, split_keys
+        );
         let mut retry = 0;
         let mut split_keys = split_keys.to_owned();
         let mut new_regions_id = Vec::with_capacity(split_keys.len());
@@ -799,6 +802,15 @@ impl LoadTaskWorker {
             let inner_start_key = &raw_start_key[inner_key_off..];
             let inner_end_key = &raw_end_key[inner_key_off..];
             let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
+            assert!(
+                !group_ssts.is_empty(),
+                "raw start {:?}, raw end {:?}, inner start {:?}, inner end {:?}, ssts {:?}",
+                raw_start_key,
+                raw_end_key,
+                inner_start_key,
+                inner_end_key,
+                sst_metas
+            );
             self.ingest_group(group_ssts)?;
         }
         let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
