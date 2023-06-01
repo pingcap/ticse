@@ -135,6 +135,7 @@ fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Result
     Ok(())
 }
 
+// return backup file key(full path) and ClusterBackupMeta
 pub fn backup_cluster(
     config: BackupConfig,
     incremental: bool,
