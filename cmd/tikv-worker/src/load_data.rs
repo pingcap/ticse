@@ -28,8 +28,9 @@ use kvengine::{
 use kvproto::metapb;
 use pd_client::PdClient;
 use protobuf::Message;
+use rfstore::store::{raw_end_key, raw_start_key};
 use tikv_util::{
-    codec::bytes::encode_bytes,
+    codec::bytes::{decode_bytes, encode_bytes},
     error, info,
     mpsc::{Receiver, Sender},
     time::Instant,
@@ -255,8 +256,6 @@ pub struct SstMeta {
     pub biggest: Vec<u8>,
     pub size: usize,
     pub keys: usize,
-    pub encoded_smallest: Vec<u8>,
-    pub encoded_biggest: Vec<u8>,
 }
 
 pub(crate) struct LoadTaskWorker {
@@ -693,8 +692,6 @@ impl LoadTaskWorker {
                 biggest: builder.get_biggest().to_vec(),
                 size: data.len(),
                 keys: entries,
-                encoded_smallest: encode_bytes(builder.get_smallest()),
-                encoded_biggest: encode_bytes(builder.get_biggest()),
             };
             info!("{} finish build sst file {:?}", start_ts, sst_meta);
             let opts = Options::new(0, 0);
@@ -795,10 +792,12 @@ impl LoadTaskWorker {
         coarse_split_keys.push(encode_bytes(&last_key));
         let new_regions_id = self.split_regions(&coarse_split_keys)?;
         for i in 0..coarse_split_keys.len() - 1 {
-            let start_key = coarse_split_keys[i].clone();
-            let end_key = coarse_split_keys[i + 1].clone();
-            let inner_start_key = &start_key[inner_key_off..];
-            let inner_end_key = &end_key[inner_key_off..];
+            let mut encoded_start_key = coarse_split_keys[i].as_slice();
+            let raw_start_key = decode_bytes(&mut encoded_start_key, false).unwrap();
+            let mut encoded_end_key = coarse_split_keys[i + 1].as_slice();
+            let raw_end_key = decode_bytes(&mut encoded_end_key, false).unwrap();
+            let inner_start_key = &raw_start_key[inner_key_off..];
+            let inner_end_key = &raw_end_key[inner_key_off..];
             let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
             self.ingest_group(group_ssts)?;
         }
@@ -818,10 +817,10 @@ impl LoadTaskWorker {
         let key_prefix = self.task_ctx.key_prefix.to_vec();
         let split_keys = gen_split_keys(&key_prefix, &sst_metas, REGION_SIZE);
         self.split_regions(&split_keys)?;
-        let mut outer_first_key = key_prefix.clone();
-        outer_first_key.extend_from_slice(sst_metas.first().unwrap().encoded_smallest.as_slice());
-        let mut outer_last_key = key_prefix.clone();
-        outer_last_key.extend_from_slice(sst_metas.last().unwrap().encoded_biggest.as_slice());
+        let outer_first_key =
+            new_region_key(&key_prefix, sst_metas.first().unwrap().smallest.as_slice());
+        let mut outer_last_key =
+            new_region_key(&key_prefix, sst_metas.last().unwrap().biggest.as_slice());
         outer_last_key.push(0);
         let regions = self.ctx.runtime.block_on(self.ctx.pd.scan_regions(
             outer_first_key,
@@ -1011,8 +1010,10 @@ fn build_ingest_files(
     sst_metas: &[SstMeta],
     start_ts: u64,
 ) -> kvenginepb::ChangeSet {
-    let inner_start_key = &region.get_start_key()[inner_key_off..];
-    let inner_end_key = &region.get_end_key()[inner_key_off..];
+    let raw_start_key = raw_start_key(region);
+    let inner_start_key = &raw_start_key[inner_key_off..];
+    let raw_end_key = raw_end_key(region);
+    let inner_end_key = &raw_end_key[inner_key_off..];
     let mut cs = kvenginepb::ChangeSet::default();
     cs.set_shard_id(region.get_id());
     cs.set_shard_ver(region.get_region_epoch().get_version());
@@ -1024,10 +1025,10 @@ fn build_ingest_files(
         .push(start_ts.to_le_bytes().to_vec());
     let table_creates = ingest_files.mut_table_creates();
     for sst_meta in sst_metas {
-        if sst_meta.encoded_biggest.as_slice() < inner_start_key {
+        if sst_meta.biggest.as_slice() < inner_start_key {
             continue;
         }
-        if !inner_end_key.is_empty() && sst_meta.encoded_smallest.as_slice() >= inner_end_key {
+        if !inner_end_key.is_empty() && sst_meta.smallest.as_slice() >= inner_end_key {
             break;
         }
         let mut table_create = kvenginepb::TableCreate::new();
@@ -1042,15 +1043,14 @@ fn build_ingest_files(
 }
 
 fn gen_split_keys(key_prefix: &[u8], ssts: &[SstMeta], split_size: usize) -> Vec<Vec<u8>> {
-    let mut first_key = key_prefix.to_vec();
-    first_key.extend_from_slice(ssts.first().unwrap().encoded_smallest.as_slice());
-    let mut keys = vec![first_key];
+    let mut keys = vec![new_region_key(
+        key_prefix,
+        ssts.first().unwrap().smallest.as_slice(),
+    )];
     let mut size = 0;
     for sst in ssts {
         if size > split_size {
-            let mut key = key_prefix.to_vec();
-            key.extend_from_slice(sst.encoded_smallest.as_slice());
-            keys.push(key);
+            keys.push(new_region_key(key_prefix, sst.smallest.as_slice()));
             size = 0;
         }
         size += sst.size;
@@ -1058,14 +1058,20 @@ fn gen_split_keys(key_prefix: &[u8], ssts: &[SstMeta], split_size: usize) -> Vec
     keys
 }
 
+fn new_region_key(key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
+    let mut key = key_prefix.to_vec();
+    key.extend_from_slice(raw_key);
+    encode_bytes(&key)
+}
+
 fn get_ssts_in_range(ssts: &[SstMeta], start: &[u8], end: &[u8]) -> Vec<SstMeta> {
     let position = ssts
-        .binary_search_by(|sst| sst.encoded_smallest.as_slice().cmp(start))
+        .binary_search_by(|sst| sst.smallest.as_slice().cmp(start))
         .unwrap();
     let mut matched = vec![];
     for i in position..ssts.len() {
         let sst = &ssts[i];
-        if sst.encoded_smallest.as_slice() >= end {
+        if sst.smallest.as_slice() >= end {
             break;
         }
         matched.push(sst.clone())
