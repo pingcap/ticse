@@ -25,8 +25,6 @@ pub struct Config {
     pub remote_analyzer_addr: String,
 
     pub allow_fallback_local: bool,
-
-    pub data_dir: String,
 }
 
 impl Default for Config {
@@ -42,7 +40,6 @@ impl Default for Config {
             zstd_compression_level: "".to_string(),
             remote_analyzer_addr: "".to_string(),
             allow_fallback_local: true,
-            data_dir: "".to_string(),
         }
     }
 }
@@ -81,6 +78,5 @@ impl Config {
         );
 
         Self::env_or_default_bool("DFS_ALLOW_FALLBACK_LOCAL", &mut self.allow_fallback_local);
-        Self::env_or_default("DFS_STORAGE_DATA_DIR", &mut self.data_dir);
     }
 }
