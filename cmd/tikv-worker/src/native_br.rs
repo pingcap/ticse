@@ -772,13 +772,7 @@ impl BrContext {
                 pd_client.as_ref(),
                 None,
             )
-            .map_or_else(
-                |e| {
-                    error!("Backup failed with {:?}", e);
-                    Err(e)
-                },
-                |(backup, _)| Ok(IncrementalBackupFile::try_from_full_path(&backup).unwrap()),
-            )
+            .map(|(f, _)| f)
         };
         match exec_backup(true) {
             Ok(f) => Ok(f),

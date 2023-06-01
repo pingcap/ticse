@@ -141,7 +141,7 @@ pub fn backup_cluster(
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
-) -> Result<(String, ClusterBackupMeta)> {
+) -> Result<(IncrementalBackupFile, ClusterBackupMeta)> {
     let res = pd_client.get_min_tso();
     let backup_ts = match res {
         Ok(ts) => Ok(ts.into_inner()),
@@ -177,7 +177,7 @@ pub fn backup_cluster_with_ts(
     pd_client: &dyn PdClient,
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
-) -> Result<(String, ClusterBackupMeta)> {
+) -> Result<(IncrementalBackupFile, ClusterBackupMeta)> {
     let stores = get_all_stores_except_tiflash(pd_client)?;
     let cluster_id = pd_client.get_cluster_id()?;
 
@@ -262,7 +262,10 @@ pub fn backup_cluster_with_ts(
         .block_on(s3fs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
         .unwrap();
     info!("finished build backup file {}", backup_key);
-    Ok((backup_key, cluster_backup_meta))
+    Ok((
+        IncrementalBackupFile::try_from_full_path(&backup_key).unwrap(),
+        cluster_backup_meta,
+    ))
 }
 
 async fn backup_store(
