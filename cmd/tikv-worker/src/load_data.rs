@@ -787,12 +787,7 @@ impl LoadTaskWorker {
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
         let key_prefix = self.task_ctx.key_prefix.to_vec();
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
-        let mut coarse_split_keys = gen_split_keys(&key_prefix, &sst_metas, COARSE_SPLIT_SIZE);
-        // split at last key so the last region will not be split by other concurrent
-        // load_data and get epoch not match error.
-        let mut last_key = sst_metas.last().unwrap().biggest.clone();
-        last_key.push(0);
-        coarse_split_keys.push(new_region_key(&key_prefix, last_key.as_slice()));
+        let coarse_split_keys = gen_split_keys(&key_prefix, &sst_metas, COARSE_SPLIT_SIZE, true);
         let new_regions_id = self.split_regions(&coarse_split_keys)?;
         for i in 0..coarse_split_keys.len() - 1 {
             let mut encoded_start_key = coarse_split_keys[i].as_slice();
@@ -827,8 +822,10 @@ impl LoadTaskWorker {
 
     fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
         let key_prefix = self.task_ctx.key_prefix.to_vec();
-        let split_keys = gen_split_keys(&key_prefix, &sst_metas, REGION_SIZE);
-        self.split_regions(&split_keys)?;
+        let split_keys = gen_split_keys(&key_prefix, &sst_metas, REGION_SIZE, false);
+        if !split_keys.is_empty() {
+            self.split_regions(&split_keys)?;
+        }
         let outer_first_key =
             new_region_key(&key_prefix, sst_metas.first().unwrap().smallest.as_slice());
         let mut outer_last_key =
@@ -1054,11 +1051,19 @@ fn build_ingest_files(
     cs
 }
 
-fn gen_split_keys(key_prefix: &[u8], ssts: &[SstMeta], split_size: usize) -> Vec<Vec<u8>> {
-    let mut keys = vec![new_region_key(
-        key_prefix,
-        ssts.first().unwrap().smallest.as_slice(),
-    )];
+fn gen_split_keys(
+    key_prefix: &[u8],
+    ssts: &[SstMeta],
+    split_size: usize,
+    include_bound: bool,
+) -> Vec<Vec<u8>> {
+    let mut keys = vec![];
+    if include_bound {
+        keys.push(new_region_key(
+            key_prefix,
+            ssts.first().unwrap().smallest.as_slice(),
+        ));
+    }
     let mut size = 0;
     for sst in ssts {
         if size > split_size {
@@ -1066,6 +1071,13 @@ fn gen_split_keys(key_prefix: &[u8], ssts: &[SstMeta], split_size: usize) -> Vec
             size = 0;
         }
         size += sst.size;
+    }
+    if include_bound {
+        // split at last key so the last region will not be split by other concurrent
+        // load_data and get epoch not match error.
+        let mut last_key = ssts.last().unwrap().biggest.to_vec();
+        last_key.push(0);
+        keys.push(new_region_key(key_prefix, last_key.as_slice()));
     }
     keys
 }
