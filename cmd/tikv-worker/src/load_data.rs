@@ -1071,7 +1071,7 @@ fn get_ssts_in_range(ssts: &[SstMeta], start: &[u8], end: &[u8]) -> Vec<SstMeta>
     let mut matched = vec![];
     for i in position..ssts.len() {
         let sst = &ssts[i];
-        if sst.smallest.as_slice() >= end {
+        if !end.is_empty() && sst.smallest.as_slice() >= end {
             break;
         }
         matched.push(sst.clone())
