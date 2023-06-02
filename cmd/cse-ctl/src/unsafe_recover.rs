@@ -134,24 +134,9 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
         }
     } else if args.clear {
         for (peer_id, region_id, region_version) in target_regions {
-            // reset raft_state_key?
             let raft_state_key = raft_state_key(region_version);
             let raft_state = load_raft_state(&rf, peer_id, &raft_state_key);
             let last_index = raft_state.get_last_index();
-
-            let mut raft_state_val = BytesMut::with_capacity(40);
-            raft_state_val.put_u64_le(RAFT_INIT_LOG_TERM);
-            raft_state_val.put_u64_le(0);
-            raft_state_val.put_u64_le(RAFT_INIT_LOG_INDEX);
-            raft_state_val.put_u64_le(RAFT_INIT_LOG_INDEX);
-            raft_state_val.put_u64_le(RAFT_INIT_LOG_INDEX);
-            wb.set_state(
-                peer_id,
-                region_id,
-                raft_state_key.chunk(),
-                raft_state_val.chunk(),
-            );
-            info!("reset old raft state, {:?}", raft_state);
 
             // reset region_state_key?
             let region_state_key = region_state_key(region_version);
@@ -161,6 +146,7 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
             let end_key = hex::encode(old_region_local_state.get_region().get_end_key().to_vec());
 
             // truncate all raft logs
+            info!("truncate raft log from {}", last_index);
             wb.truncate_raft_log(peer_id, region_id, last_index);
 
             // reset kv_engine_meta_key
@@ -169,6 +155,10 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
                 .expect("region not found");
             let mut old_cs = kvenginepb::ChangeSet::new();
             old_cs.merge_from_bytes(&old_kv_engine_meta).unwrap();
+            let snap = old_cs.get_snapshot();
+            let mut properties = kvengine::Properties::new();
+            properties = properties.apply_pb(snap.get_properties());
+            let term = properties.get(TERM_KEY).unwrap().get_u64_le();
             let store_ident = load_store_ident(&rf);
             let store_id = store_ident.store_id;
             let empty_region = EmptyRegion {
@@ -180,7 +170,7 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
                 epoch_ver: region_version,
                 epoch_conf_ver: 0,
             };
-            let cs = empty_region.to_engine_meta();
+            let cs = empty_region.to_engine_meta_with_idx_term(last_index, term);
             let cs_val = cs.write_to_bytes().unwrap();
             wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &cs_val);
             info!(
@@ -199,8 +189,8 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
                 &region_state_val,
             );
             info!(
-                "reset local region state, {:?}->{:?}",
-                old_region_local_state, region_local_state
+                "reset local region: {} peer: {} state, {:?}->{:?}",
+                region_id, peer_id, old_region_local_state, region_local_state
             );
         }
     } else {
@@ -367,6 +357,22 @@ impl EmptyRegion {
         props
             .mut_values()
             .push(RAFT_INIT_LOG_TERM.to_le_bytes().to_vec());
+        cs
+    }
+
+    fn to_engine_meta_with_idx_term(&self, index: u64, term: u64) -> kvenginepb::ChangeSet {
+        let mut cs = kvenginepb::ChangeSet::new();
+        cs.set_shard_id(self.region_id);
+        cs.set_shard_ver(self.epoch_ver);
+        cs.set_sequence(index);
+        let snap = cs.mut_snapshot();
+        snap.set_outer_start(Self::raw_key(self.start_key.as_bytes()));
+        snap.set_outer_end(Self::raw_key(self.end_key.as_bytes()));
+        snap.set_data_sequence(index);
+        let props = snap.mut_properties();
+        props.set_shard_id(self.region_id);
+        props.mut_keys().push(TERM_KEY.to_string());
+        props.mut_values().push(term.to_le_bytes().to_vec());
         cs
     }
 
