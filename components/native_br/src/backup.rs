@@ -40,7 +40,8 @@ const PD_KEY_SPACE_META_PATH: [&str; 4] = [
     "tso/keyspace_groups/membership/",
 ];
 const BACKUP_GC_SERVICE_NAME: &str = "native_br";
-const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(24 * 60 * 60); // 24 hour
+// `BACKUP_SERVICE_SAFEPOINT_TTL` should not be too long, as failure of backup will block GC.
+const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(12 * 60 * 60); // 12 hour.
 
 pub type Result<T> = std::result::Result<T, Error>;
 
