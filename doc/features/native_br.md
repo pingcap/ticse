@@ -18,7 +18,7 @@ The backup process can be initiated through the following ways:
 
 ### Client Side
 
-The client-side code required for backup of the entire cluster resides in [`native_br::backup`](https://github.com/tidbcloud/cloud-storage-engine/blob/cloud-engine/components/native_br/src/restore_keyspace.rs).
+The client-side code required for backup of the entire cluster resides in [`native_br::backup`](https://github.com/tidbcloud/cloud-storage-engine/blob/cloud-engine/components/native_br/src/backup.rs).
 
 In case of automatic backup, **Incremental Backup** can be utilized (see `native_br::execute_incremental_backup`) to reduce cost (see `rfengine::Worker::incremental_backup`).
 
