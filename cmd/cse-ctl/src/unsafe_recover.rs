@@ -15,7 +15,7 @@ use rfengine::{
     raft_state_key, region_state_key, RfEngine, WriteBatch, KV_ENGINE_META_KEY,
     REGION_META_KEY_BYTE, STORE_IDENT_KEY,
 };
-use rfstore::store::{RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY};
+use rfstore::store::{state::RaftState, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY};
 use tikv_util::{
     codec::{bytes::decode_bytes, number::NumberEncoder},
     info,
@@ -46,6 +46,10 @@ pub struct UnsafeRecoverArgs {
     /// create empty regions on the store.
     #[clap(long)]
     pub create_empty: Option<String>,
+
+    /// clear the target regions on the store.
+    #[clap(long)]
+    pub clear: bool,
 
     /// Update the regions by removing the peers on the stores.
     /// Multiple stores are separated by ",".
@@ -128,6 +132,77 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
             wb.truncate_raft_log(peer_id, region_id, u64::MAX);
             info!("destroy region {:?}", region_local_state);
         }
+    } else if args.clear {
+        for (peer_id, region_id, region_version) in target_regions {
+            // reset raft_state_key?
+            let raft_state_key = raft_state_key(region_version);
+            let raft_state = load_raft_state(&rf, peer_id, &raft_state_key);
+            let last_index = raft_state.get_last_index();
+
+            let mut raft_state_val = BytesMut::with_capacity(40);
+            raft_state_val.put_u64_le(RAFT_INIT_LOG_TERM);
+            raft_state_val.put_u64_le(0);
+            raft_state_val.put_u64_le(RAFT_INIT_LOG_INDEX);
+            raft_state_val.put_u64_le(RAFT_INIT_LOG_INDEX);
+            raft_state_val.put_u64_le(RAFT_INIT_LOG_INDEX);
+            wb.set_state(
+                peer_id,
+                region_id,
+                raft_state_key.chunk(),
+                raft_state_val.chunk(),
+            );
+            info!("reset old raft state, {:?}", raft_state);
+
+            // reset region_state_key?
+            let region_state_key = region_state_key(region_version);
+            let old_region_local_state = load_region_state(&rf, peer_id, &region_state_key);
+            let start_key =
+                hex::encode(old_region_local_state.get_region().get_start_key().to_vec());
+            let end_key = hex::encode(old_region_local_state.get_region().get_end_key().to_vec());
+
+            // truncate all raft logs
+            wb.truncate_raft_log(peer_id, region_id, last_index);
+
+            // reset kv_engine_meta_key
+            let old_kv_engine_meta = rf
+                .get_state(peer_id, KV_ENGINE_META_KEY)
+                .expect("region not found");
+            let mut old_cs = kvenginepb::ChangeSet::new();
+            old_cs.merge_from_bytes(&old_kv_engine_meta).unwrap();
+            let store_ident = load_store_ident(&rf);
+            let store_id = store_ident.store_id;
+            let empty_region = EmptyRegion {
+                region_id,
+                store_id,
+                peer_id,
+                start_key,
+                end_key,
+                epoch_ver: region_version,
+                epoch_conf_ver: 0,
+            };
+            let cs = empty_region.to_engine_meta();
+            let cs_val = cs.write_to_bytes().unwrap();
+            wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &cs_val);
+            info!(
+                "reset region: {} peer: {} kv engine meta {:?}->{:?}",
+                region_id, peer_id, old_cs, cs
+            );
+
+            let region = empty_region.to_region(store_ident.store_id);
+            let mut region_local_state = RegionLocalState::new();
+            region_local_state.set_region(region);
+            let region_state_val = region_local_state.write_to_bytes().unwrap();
+            wb.set_state(
+                peer_id,
+                region_id,
+                region_state_key.chunk(),
+                &region_state_val,
+            );
+            info!(
+                "reset local region state, {:?}->{:?}",
+                old_region_local_state, region_local_state
+            );
+        }
     } else {
         for (peer_id, _, region_version) in target_regions {
             let region_state_key = region_state_key(region_version);
@@ -173,6 +248,20 @@ fn load_region_state(rf: &RfEngine, peer_id: u64, key: &[u8]) -> RegionLocalStat
         .merge_from_bytes(&region_state_val)
         .unwrap();
     region_local_state
+}
+
+fn load_raft_state(rf: &RfEngine, peer_id: u64, key: &[u8]) -> RaftState {
+    let raft_state_val = rf.get_state(peer_id, key).expect("raft state not found");
+    let mut raft_state = RaftState::default();
+    raft_state.unmarshal(&raft_state_val);
+    raft_state
+}
+
+fn load_store_ident(rf: &RfEngine) -> StoreIdent {
+    let data = rf.get_state(0, STORE_IDENT_KEY).unwrap_or_default();
+    let mut store_ident = StoreIdent::new();
+    store_ident.merge_from_bytes(data.chunk()).unwrap();
+    store_ident
 }
 
 fn create_empty_regions(rf: &RfEngine, empty_region_file: String, commit: bool) {
@@ -242,6 +331,8 @@ struct EmptyRegion {
     pub end_key: String,
     pub epoch_ver: u64,
     pub epoch_conf_ver: u64,
+    // TODO
+    // pub inner_key_off: u32,
 }
 
 impl EmptyRegion {
