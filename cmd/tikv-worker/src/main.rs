@@ -98,6 +98,13 @@ fn main() {
                 .value_name("INTERVAL")
                 .help("Sets registration update interval"),
         )
+        .arg(
+            Arg::with_name("use-safe-point-v2")
+                .long("use-safe-point-v2")
+                .takes_value(true)
+                .value_name("USESPV2")
+                .help("Set whether to enable safe point v2"),
+        )
         .get_matches();
 
     let mut config: Config = match matches.value_of_os("config") {
@@ -156,6 +163,7 @@ fn main() {
     }
     .unwrap();
     let server_builder = hyper::Server::builder(incoming);
+    let use_safe_point_v2=config.use_safe_point_v2;
     let server = server_builder.serve(make_service_fn(move |_| {
         let dfs = dfs.clone();
         async move {
@@ -169,7 +177,7 @@ fn main() {
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
                         "/compact" => {
-                            kvengine::handle_remote_compaction(dfs, req, compression_lvl).await
+                            kvengine::handle_remote_compaction(dfs, req, compression_lvl,use_safe_point_v2).await
                         }
                         "/analyze" => handle_remote_analysis(dfs, req).await,
                         _ => Ok(hyper::Response::builder()
@@ -349,6 +357,7 @@ pub struct Config {
     pub update_interval: ReadableDuration,
     pub dfs: DFSConfig,
     pub log_file: String,
+    pub use_safe_point_v2: bool
 }
 
 impl Default for Config {
@@ -362,6 +371,7 @@ impl Default for Config {
             update_interval: ReadableDuration::minutes(10),
             dfs: DFSConfig::default(),
             log_file: String::default(),
+            use_safe_point_v2:false,
         }
     }
 }
