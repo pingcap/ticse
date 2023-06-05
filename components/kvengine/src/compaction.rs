@@ -1066,7 +1066,7 @@ pub(crate) fn compact_l0(
                 );
             }
             let id = req.file_ids[id_idx];
-            let (tbl_create, data) = helper.build_one(&mut iter, id)?;
+            let (tbl_create, data) = helper.build_one(&mut iter, id,use_safe_point_v2)?;
             if data.is_empty() {
                 break;
             }
@@ -1260,7 +1260,8 @@ impl CompactL0Helper {
             let val = iter.value();
 
             if use_safe_point_v2 {
-                get_safe_point_v2(key);
+                info!("[test-yjy]use_safe_point_v2:{}",use_safe_point_v2);
+                self.get_safe_point_v2(key);
             }
 
             if val.version <= self.safe_ts {
