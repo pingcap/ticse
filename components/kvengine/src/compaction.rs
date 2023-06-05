@@ -1193,10 +1193,40 @@ impl CompactL0Helper {
         }
     }
 
+    fn get_safe_point_v2(&mut self, key:&[u8]){
+        let mut is_apiv2_key=false;
+
+        info!("[test-yjy]compaction build_one key:{:?}",log_wrappers::Value::key(key));
+        
+        if key[0]==b'x' && key.len()>=KEYSPACE_PREFIX_LEN {
+            is_apiv2_key=true;
+            info!("[test-yjy] it's api v2 key");
+        }
+
+        if is_apiv2_key {
+            // todo: get safepoint by keyspace
+            let keyspace_id = ApiV2::get_keyspace_id(key);
+            info!("[test-yjy]compaction build_one keyspace_id:{:?}",keyspace_id);
+            let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
+            info!("[test-yjy]compaction build_one keyspace_id:{}",keyspace_id_u32);
+            let ks_sp_map=pd_client::client::KS_SAFEPOINT.clone();
+            info!("[test-yjy]compaction build_one ks_sp_map.size:{}",ks_sp_map.clone().len());
+            let keyspace_sp_ts=ks_sp_map.get(&keyspace_id_u32);
+
+            match keyspace_sp_ts{
+                None => self.safe_ts=0,  
+                Some(ks2sp) => self.safe_ts=*ks2sp.value(), 
+            }
+
+            info!("[test-yjy]compaction build_one keyspace_id:{},gc safepoint:{}",keyspace_id_u32,self.safe_ts);
+        }
+    }
+
     fn build_one<'a>(
         &mut self,
         iter: &mut Box<dyn table::Iterator + 'a>,
         id: u64,
+        use_safe_point_v2:bool,
     ) -> Result<(pb::TableCreate, Bytes)> {
         self.builder.reset(id);
         self.last_key.clear();
@@ -1228,35 +1258,10 @@ impl CompactL0Helper {
             // Only consider the versions which are below the safeTS, otherwise, we might end up discarding the
             // only valid version for a running transaction.
             let val = iter.value();
-            
 
-            let mut is_apiv2_key=false;
-
-            info!("[test-yjy]compaction build_one key:{:?}",log_wrappers::Value::key(key));
-            
-            if key[0]==b'x' && key.len()>=KEYSPACE_PREFIX_LEN {
-                is_apiv2_key=true;
-                info!("[test-yjy] it's api v2 key");
+            if use_safe_point_v2 {
+                get_safe_point_v2(key);
             }
-
-            if is_apiv2_key {
-                // todo: get safepoint by keyspace
-                let keyspace_id = ApiV2::get_keyspace_id(key);
-                info!("[test-yjy]compaction build_one keyspace_id:{:?}",keyspace_id);
-                let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
-                info!("[test-yjy]compaction build_one keyspace_id:{}",keyspace_id_u32);
-                let ks_sp_map=pd_client::client::KS_SAFEPOINT.clone();
-                info!("[test-yjy]compaction build_one ks_sp_map.size:{}",ks_sp_map.clone().len());
-                let keyspace_sp_ts=ks_sp_map.get(&keyspace_id_u32);
-
-                match keyspace_sp_ts{
-                    None => self.safe_ts=0,  
-                    Some(ks2sp) => self.safe_ts=*ks2sp.value(), 
-                }
-
-                info!("[test-yjy]compaction build_one keyspace_id:{},gc safepoint:{}",keyspace_id_u32,self.safe_ts);
-            }
-            
 
             if val.version <= self.safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the rest of the versions.
