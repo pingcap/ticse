@@ -88,6 +88,7 @@ pub struct ShowBackupArgs {
     /// The name of the backup file.
     #[clap(long)]
     pub name: String,
+    /// Enable verbose mode.
     #[clap(long)]
     pub verbose: bool,
 }
@@ -143,7 +144,6 @@ pub fn execute_show_backup(args: ShowBackupArgs) {
         for store in &cluster_backup.stores {
             println!();
             println!("[Store {}]", store.store_id);
-            println!("  Manifest: {:?}", store.get_manifest());
             println!("  WAL chunks:");
             for file_key in store.get_wal_chunks().iter().map(|chunk| {
                 rfengine::wal_file_key(store.store_id, chunk.epoch, chunk.start_off, chunk.end_off)
@@ -154,6 +154,7 @@ pub fn execute_show_backup(args: ShowBackupArgs) {
                     file_key
                 );
             }
+            // TODO: output some readable information of `store.manifest`.
         }
     }
 }
