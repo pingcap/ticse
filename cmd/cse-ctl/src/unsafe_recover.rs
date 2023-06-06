@@ -17,7 +17,7 @@ use native_br::common::load_rf_engine_meta;
 use protobuf::Message;
 use rfengine::{
     raft_state_key, region_state_key, RfEngine, WriteBatch, KV_ENGINE_META_KEY,
-    REGION_META_KEY_BYTE, STORE_IDENT_KEY,
+    RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_BYTE, STORE_IDENT_KEY,
 };
 use rfstore::store::{state::RaftState, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY};
 use tikv_util::{
@@ -188,23 +188,16 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
 
         for (peer_id, region_id, region_version, ..) in target_regions {
             let raft_state_key = raft_state_key(region_version);
-            let raft_state = load_raft_state(&rf, peer_id, &raft_state_key);
-            let raft_state_last_index = raft_state.get_last_index();
+            let old_raft_state = load_raft_state(&rf, peer_id, &raft_state_key);
+            let raft_state_last_index = old_raft_state.get_last_index();
             let raft_log_last_index = rf.get_last_index(peer_id).unwrap_or(RAFT_INIT_LOG_INDEX);
             let last_index = std::cmp::max(raft_state_last_index, raft_log_last_index);
-
-            // Truncate all raft logs
             info!(
                 "region: {} peer: {} truncate raft log to {}",
                 region_id, peer_id, last_index
             );
             wb.truncate_raft_log(peer_id, region_id, last_index);
 
-            // Reset kv_engine_meta_key
-            let region_state_key = region_state_key(region_version);
-            let region_local_state = load_region_state(&rf, peer_id, &region_state_key);
-            let start_key = hex::encode(region_local_state.get_region().get_start_key());
-            let end_key = hex::encode(region_local_state.get_region().get_end_key());
             let raft_log_term = rf
                 .get_term(peer_id, last_index)
                 .unwrap_or(RAFT_INIT_LOG_TERM);
@@ -218,24 +211,39 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
             properties = properties.apply_pb(snap.get_properties());
             let meta_term = properties.get(TERM_KEY).unwrap().get_u64_le();
             let term = std::cmp::max(raft_log_term, meta_term);
-            let store_ident = load_store_ident(&rf);
-            let store_id = store_ident.store_id;
-            let empty_region = EmptyRegion {
-                region_id,
-                store_id,
+
+            let cs = write_engine_meta(
+                &rf,
+                &mut wb,
                 peer_id,
-                start_key,
-                end_key,
-                epoch_ver: region_version,
-                epoch_conf_ver: 0,
+                region_id,
+                region_version,
+                last_index,
+                term,
                 inner_key_off,
-            };
-            let cs = empty_region.to_engine_meta_with_idx_term(last_index, term);
-            let cs_val = cs.write_to_bytes().unwrap();
-            wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &cs_val);
+            );
             info!(
-                "reset region: {} peer: {} kv engine meta {:?} -> {:?}",
+                "region: {} peer: {} reset kv engine meta {:?} -> {:?}",
                 region_id, peer_id, old_cs, cs
+            );
+
+            write_truncated_state(&mut wb, peer_id, region_id, last_index, term);
+            info!(
+                "region: {} peer: {} reset truncated state to truncated_index: {} truncated_term: {}",
+                region_id, peer_id, last_index, term
+            );
+
+            let raft_state = write_raft_state(
+                &mut wb,
+                peer_id,
+                region_id,
+                raft_state_key.chunk(),
+                last_index,
+                term,
+            );
+            info!(
+                "region: {} peer: {} reset raft state {:?} -> {:?}",
+                region_id, peer_id, old_raft_state, raft_state
             );
         }
     } else {
@@ -407,6 +415,66 @@ fn load_store_ident(rf: &RfEngine) -> StoreIdent {
     let mut store_ident = StoreIdent::new();
     store_ident.merge_from_bytes(data.chunk()).unwrap();
     store_ident
+}
+
+fn write_engine_meta(
+    rf: &RfEngine,
+    wb: &mut WriteBatch,
+    peer_id: u64,
+    region_id: u64,
+    ver: u64,
+    index: u64,
+    term: u64,
+    inner_key_off: u32,
+) -> kvenginepb::ChangeSet {
+    let region_state_key = region_state_key(ver);
+    let region_local_state = load_region_state(rf, peer_id, &region_state_key);
+    let start_key = hex::encode(region_local_state.get_region().get_start_key());
+    let end_key = hex::encode(region_local_state.get_region().get_end_key());
+    let store_ident = load_store_ident(rf);
+    let store_id = store_ident.store_id;
+    let empty_region = EmptyRegion {
+        region_id,
+        store_id,
+        peer_id,
+        start_key,
+        end_key,
+        epoch_ver: ver,
+        epoch_conf_ver: 0,
+        inner_key_off,
+    };
+    let cs = empty_region.to_engine_meta_with_idx_term(index, term);
+    let cs_val = cs.write_to_bytes().unwrap();
+    wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &cs_val);
+    cs
+}
+fn write_truncated_state(wb: &mut WriteBatch, peer_id: u64, region_id: u64, index: u64, term: u64) {
+    let mut ts_val = BytesMut::with_capacity(16);
+    ts_val.put_u64_le(term);
+    ts_val.put_u64_le(index);
+    let ts = ts_val.freeze();
+    wb.set_state(peer_id, region_id, RAFT_TRUNCATED_STATE_KEY, ts.chunk());
+}
+
+fn write_raft_state(
+    wb: &mut WriteBatch,
+    peer_id: u64,
+    region_id: u64,
+    key: &[u8],
+    index: u64,
+    term: u64,
+) -> RaftState {
+    let mut rs_val = BytesMut::with_capacity(40);
+    rs_val.put_u64_le(term);
+    rs_val.put_u64_le(0);
+    rs_val.put_u64_le(index);
+    rs_val.put_u64_le(index);
+    rs_val.put_u64_le(index);
+    let rs = rs_val.freeze();
+    wb.set_state(peer_id, region_id, key, rs.chunk());
+    let mut raft_state = RaftState::default();
+    raft_state.unmarshal(rs.chunk());
+    raft_state
 }
 
 fn create_empty_regions(rf: &RfEngine, empty_region_file: String, commit: bool) {
