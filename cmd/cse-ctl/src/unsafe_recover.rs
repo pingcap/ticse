@@ -194,7 +194,10 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
             let last_index = std::cmp::max(raft_state_last_index, raft_log_last_index);
 
             // Truncate all raft logs
-            info!("truncate raft log to {}", last_index);
+            info!(
+                "region: {} peer: {} truncate raft log to {}",
+                region_id, peer_id, last_index
+            );
             wb.truncate_raft_log(peer_id, region_id, last_index);
 
             // Reset kv_engine_meta_key
