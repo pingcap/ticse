@@ -317,6 +317,13 @@ impl Applier {
         log_index: u64,
     ) {
         let lock_val = self.get_lock_for_commit(kv, key, commit_ts, log_index);
+        info!(
+            "{} commit_lock after get_lock_for_commit", self.tag();
+            "key" => log_wrappers::Value::key(key),
+            "lock_val" => log_wrappers::Value::value(&lock_val),
+            "commit_ts" => commit_ts,
+            "log_index" => log_index,
+        );
         if lock_val.is_empty() {
             return;
         }
@@ -343,9 +350,22 @@ impl Applier {
             LockType::Put => {
                 let val = lock.short_value.unwrap();
                 wb.put(mvcc::WRITE_CF, key, &val, 0, user_meta, commit_ts);
+                info!(
+                    "{} commit_lock put", self.tag();
+                    "key" => log_wrappers::Value::key(key),
+                    "val" => log_wrappers::Value::value(&val),
+                    "commit_ts" => commit_ts,
+                    "log_index" => log_index,
+                );
             }
             LockType::Delete => {
                 wb.put(mvcc::WRITE_CF, key, &[], 0, user_meta, commit_ts);
+                info!(
+                    "{} commit_lock delete", self.tag();
+                    "key" => log_wrappers::Value::key(key),
+                    "commit_ts" => commit_ts,
+                    "log_index" => log_index,
+                );
             }
         }
         wb.delete(mvcc::LOCK_CF, key, 0);
@@ -507,6 +527,12 @@ impl Applier {
         match cl.get_type() {
             TYPE_PREWRITE => cl.iterate_lock(|k, v| {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
+                info!(
+                    "{} put lock", self.tag();
+                    "key" => log_wrappers::Value::key(k),
+                    "value" => log_wrappers::Value::value(v),
+                    "log_index" => log_index,
+                );
                 self.record_write_stat(k, v);
                 self.lock_cache.insert(k.to_vec(), v.to_vec());
             }),

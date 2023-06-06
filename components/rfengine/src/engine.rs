@@ -841,6 +841,10 @@ impl PeerData {
         debug_assert_eq!(self.peer_id, batch.peer_id);
         let mut truncated_blocks = vec![];
         for op in &batch.raft_logs {
+            info!(
+                "{},{} WAL RaftLogOp: index {}, term {}, e_type {}",
+                self.region_id, self.peer_id, op.index, op.term, op.e_type
+            );
             let truncated = self.raft_logs.append(op.clone());
             if !truncated.is_empty() {
                 truncated_blocks.extend(truncated);
@@ -859,6 +863,13 @@ impl PeerData {
             self.truncated_idx = truncated_index;
         }
         for (key, val) in &batch.states {
+            info!(
+                "{},{} WAL states: key {}, val {}",
+                self.region_id,
+                self.peer_id,
+                log_wrappers::hex_encode_upper(key),
+                log_wrappers::hex_encode_upper(val),
+            );
             if val.is_empty() {
                 self.states.remove(key.chunk());
             } else {

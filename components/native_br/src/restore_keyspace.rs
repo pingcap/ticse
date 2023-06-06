@@ -694,7 +694,10 @@ impl BackupCluster {
                     raw_meta: Some(meta),
                     raft_progress,
                 };
-                debug!("collect_prefix_shard: {:?}", shard);
+                info!(
+                    "collect_prefix_shard: raft_last_index {:?}, {:?}",
+                    raft_last_index, shard
+                );
                 prefix_shards.push(shard);
             }
         }
@@ -730,11 +733,11 @@ impl BackupCluster {
         );
         self.shards = mem::take(&mut leader_shards);
         self.sorted_shards = mem::take(&mut sorted_shards_id);
-        debug!(
+        info!(
             "Keyspace {} BackupCluster.load_shards: {:?}",
             self.keyspace_id, self.shards
         );
-        debug!(
+        info!(
             "Keyspace {} BackupCluster.sorted_shards: {:?}",
             self.keyspace_id, self.sorted_shards
         );

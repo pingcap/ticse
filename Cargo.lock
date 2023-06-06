@@ -5307,6 +5307,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "libc 0.2.132",
+ "log_wrappers",
  "lz4",
  "prometheus",
  "prometheus-static-metric",

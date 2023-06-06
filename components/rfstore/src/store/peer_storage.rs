@@ -449,7 +449,7 @@ impl PeerStorage {
         let meta = self.shard_meta.as_ref().unwrap();
         let id_ver = RegionIdVer::new(meta.id, meta.ver);
         let tag = PeerTag::new(ctx.store_id(), id_ver);
-        debug!("{} write raft state {:?}", tag, self.raft_state);
+        info!("{} write raft state {:?}", tag, self.raft_state);
         let key = raft_state_key(meta.ver);
         ctx.raft_wb
             .set_state(self.peer_id, meta.id, &key, &self.raft_state.marshal());
