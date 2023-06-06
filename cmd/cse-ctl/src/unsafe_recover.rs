@@ -1,9 +1,13 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, path::PathBuf, str::FromStr};
+use std::{collections::HashSet, path::PathBuf, str::FromStr, thread};
 
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
 use bytes::{Buf, BufMut, BytesMut};
 use clap::Args;
+use http::{Request, Uri};
+use hyper::Body;
+use kvengine::ShardStats;
 use kvproto::{
     metapb,
     metapb::PeerRole,
@@ -18,7 +22,9 @@ use rfengine::{
 use rfstore::store::{state::RaftState, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY};
 use tikv_util::{
     codec::{bytes::decode_bytes, number::NumberEncoder},
-    info,
+    error, info,
+    time::Duration,
+    warn,
 };
 
 #[derive(Args)]
@@ -47,9 +53,19 @@ pub struct UnsafeRecoverArgs {
     #[clap(long)]
     pub create_empty: Option<String>,
 
-    /// clear the target regions on the store.
+    /// Clear the target regions on the store.
     #[clap(long)]
     pub clear: bool,
+
+    /// Set inner_key_off to kv engine meta, try scan other keyspace regions
+    /// if set to `None`.
+    #[clap(long)]
+    pub enable_inner_key: Option<bool>,
+
+    /// Check the region not loaded by server using status api, we can skip
+    /// the check process if server is unavailable.
+    #[clap(long)]
+    pub skip_check: bool,
 
     /// Update the regions by removing the peers on the stores.
     /// Multiple stores are separated by ",".
@@ -80,11 +96,17 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
             .expect("region not found");
         let mut cs = kvenginepb::ChangeSet::new();
         cs.merge_from_bytes(&v).unwrap();
-        vec![(peer_id, region_id, cs.shard_ver)]
+        let snap = cs.get_snapshot();
+        let start = snap.get_outer_start();
+        let keyspace_id = if ApiV2::parse_key_mode(start) == KeyMode::Txn {
+            Some(ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(start)))
+        } else {
+            None
+        };
+        let inner_key_off = snap.get_inner_key_off();
+        vec![(peer_id, region_id, cs.shard_ver, keyspace_id, inner_key_off)]
     } else if let Some(keyspace_id) = args.keyspace {
-        let mut keyspace = keyspace_id.to_be_bytes();
-        keyspace[0] = b'x';
-        let mut prefix = keyspace.to_vec();
+        let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         if let Some(table_id) = args.table {
             prefix.put_u8(b't');
             prefix.encode_i64(table_id as i64).unwrap();
@@ -102,7 +124,7 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
     let mut wb = WriteBatch::new();
     if let Some(failed_stores_str) = args.remove_stores {
         let failed_stores: HashSet<u64> = parse_stores(&failed_stores_str);
-        for (peer_id, region_id, region_version) in target_regions {
+        for (peer_id, region_id, region_version, ..) in target_regions {
             let region_state_key = region_state_key(region_version);
             let mut region_local_state = load_region_state(&rf, peer_id, &region_state_key);
             let region = region_local_state.mut_region();
@@ -120,7 +142,7 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
             );
         }
     } else if args.destroy {
-        for (peer_id, region_id, region_version) in target_regions {
+        for (peer_id, region_id, region_version, ..) in target_regions {
             rf.iterate_peer_states(peer_id, false, |k, _| {
                 wb.set_state(peer_id, region_id, k, &[]);
             });
@@ -133,23 +155,56 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
             info!("destroy region {:?}", region_local_state);
         }
     } else if args.clear {
-        for (peer_id, region_id, region_version) in target_regions {
+        if target_regions.is_empty() {
+            info!("target regions is empty, skip clear");
+            return;
+        }
+        let inner_key_off = match get_inner_key_off(args.enable_inner_key, &target_regions) {
+            Ok(inner_key_off) => inner_key_off,
+            Err(e) => {
+                error!("get inner key off failed: {}", e);
+                return;
+            }
+        };
+
+        if !args.skip_check {
+            match check_target_regions_exists(&target_regions) {
+                Ok(true) => {
+                    error!(
+                        "target regions loaded by server, please confirm or add --skip-check to skip check"
+                    );
+                    return;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    error!(
+                        "check_target_regions_exists failed {}, please confirm or add --skip-check to skip check",
+                        e
+                    );
+                    return;
+                }
+            }
+        }
+
+        for (peer_id, region_id, region_version, ..) in target_regions {
             let raft_state_key = raft_state_key(region_version);
             let raft_state = load_raft_state(&rf, peer_id, &raft_state_key);
-            let last_index = raft_state.get_last_index();
+            let raft_state_last_index = raft_state.get_last_index();
+            let raft_log_last_index = rf.get_last_index(peer_id).unwrap_or(RAFT_INIT_LOG_INDEX);
+            let last_index = std::cmp::max(raft_state_last_index, raft_log_last_index);
 
-            // reset region_state_key?
-            let region_state_key = region_state_key(region_version);
-            let old_region_local_state = load_region_state(&rf, peer_id, &region_state_key);
-            let start_key =
-                hex::encode(old_region_local_state.get_region().get_start_key().to_vec());
-            let end_key = hex::encode(old_region_local_state.get_region().get_end_key().to_vec());
-
-            // truncate all raft logs
-            info!("truncate raft log from {}", last_index);
+            // Truncate all raft logs
+            info!("truncate raft log to {}", last_index);
             wb.truncate_raft_log(peer_id, region_id, last_index);
 
-            // reset kv_engine_meta_key
+            // Reset kv_engine_meta_key
+            let region_state_key = region_state_key(region_version);
+            let region_local_state = load_region_state(&rf, peer_id, &region_state_key);
+            let start_key = hex::encode(region_local_state.get_region().get_start_key());
+            let end_key = hex::encode(region_local_state.get_region().get_end_key());
+            let raft_log_term = rf
+                .get_term(peer_id, last_index)
+                .unwrap_or(RAFT_INIT_LOG_TERM);
             let old_kv_engine_meta = rf
                 .get_state(peer_id, KV_ENGINE_META_KEY)
                 .expect("region not found");
@@ -158,7 +213,8 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
             let snap = old_cs.get_snapshot();
             let mut properties = kvengine::Properties::new();
             properties = properties.apply_pb(snap.get_properties());
-            let term = properties.get(TERM_KEY).unwrap().get_u64_le();
+            let meta_term = properties.get(TERM_KEY).unwrap().get_u64_le();
+            let term = std::cmp::max(raft_log_term, meta_term);
             let store_ident = load_store_ident(&rf);
             let store_id = store_ident.store_id;
             let empty_region = EmptyRegion {
@@ -169,32 +225,18 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
                 end_key,
                 epoch_ver: region_version,
                 epoch_conf_ver: 0,
+                inner_key_off,
             };
             let cs = empty_region.to_engine_meta_with_idx_term(last_index, term);
             let cs_val = cs.write_to_bytes().unwrap();
             wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &cs_val);
             info!(
-                "reset region: {} peer: {} kv engine meta {:?}->{:?}",
+                "reset region: {} peer: {} kv engine meta {:?} -> {:?}",
                 region_id, peer_id, old_cs, cs
-            );
-
-            let region = empty_region.to_region(store_ident.store_id);
-            let mut region_local_state = RegionLocalState::new();
-            region_local_state.set_region(region);
-            let region_state_val = region_local_state.write_to_bytes().unwrap();
-            wb.set_state(
-                peer_id,
-                region_id,
-                region_state_key.chunk(),
-                &region_state_val,
-            );
-            info!(
-                "reset local region: {} peer: {} state, {:?}->{:?}",
-                region_id, peer_id, old_region_local_state, region_local_state
             );
         }
     } else {
-        for (peer_id, _, region_version) in target_regions {
+        for (peer_id, _, region_version, ..) in target_regions {
             let region_state_key = region_state_key(region_version);
             let region_local_state = load_region_state(&rf, peer_id, &region_state_key);
             info!("region: {:?}", region_local_state.get_region());
@@ -207,7 +249,105 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
     }
 }
 
-fn collect_prefix_regions(rf: &RfEngine, prefix: &[u8]) -> Vec<(u64, u64, u64)> {
+fn get_inner_key_off(
+    enable_inner_key: Option<bool>,
+    target_regions: &[(u64, u64, u64, Option<u32>, u32)],
+) -> Result<u32, String> {
+    match enable_inner_key {
+        Some(enable_inner_key) => {
+            if enable_inner_key {
+                Ok(KEYSPACE_PREFIX_LEN as u32)
+            } else {
+                Ok(0)
+            }
+        }
+        None => {
+            let mut first_inner_key_off = None;
+            for (_, _, _, keyspace_id, inner_key_off) in target_regions {
+                if keyspace_id.is_none() {
+                    return Err(
+                        "get_inner_key_off is not supportted in non-txn key mode".to_string()
+                    );
+                }
+                let keyspace_id = keyspace_id.unwrap();
+                if first_inner_key_off.is_none() {
+                    first_inner_key_off = Some(inner_key_off);
+                } else {
+                    assert_eq!(
+                        first_inner_key_off.unwrap(),
+                        inner_key_off,
+                        "keyspace {} has inconsistent inner key offset",
+                        keyspace_id
+                    );
+                }
+            }
+            if let Some(inner_key_off) = first_inner_key_off {
+                Ok(inner_key_off.to_owned())
+            } else {
+                Err("target regions is empty".to_string())
+            }
+        }
+    }
+}
+
+fn check_target_regions_exists(
+    target_regions: &[(u64, u64, u64, Option<u32>, u32)],
+) -> Result<bool, String> {
+    let http_client = hyper::client::Client::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+
+    let local = tokio::task::LocalSet::new();
+    for (_, region_id, ..) in target_regions {
+        let mut retry = 0;
+        loop {
+            if retry > 10 {
+                return Err(format!(
+                    "check_target_regions_exists failed, shard_id: {}",
+                    region_id
+                ));
+            }
+            if retry > 0 {
+                thread::sleep(Duration::from_secs(1));
+            }
+            retry += 1;
+
+            let uri =
+                Uri::from_str(&format!("http://127.0.0.1:20180/kvengine/{}", region_id)).unwrap();
+            let req = Request::get(uri).body(Body::from("")).unwrap();
+            match local.block_on(&rt, http_client.request(req)) {
+                Ok(resp) => {
+                    if resp.status().is_success() {
+                        let body = local
+                            .block_on(&rt, hyper::body::to_bytes(resp.into_body()))
+                            .unwrap();
+                        let shard_stats: ShardStats = serde_json::from_slice(&body).unwrap();
+                        if shard_stats.id != 0 {
+                            warn!("shard_id {} in loaded by server", region_id);
+                            return Ok(true);
+                        } else {
+                            break;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    error!(
+                        "check_target_regions_exists failed, shard_id: {}, error: {:?}",
+                        region_id, e
+                    );
+                    continue;
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn collect_prefix_regions(rf: &RfEngine, prefix: &[u8]) -> Vec<(u64, u64, u64, Option<u32>, u32)> {
     let region_peers = rf.get_region_peer_map();
     let mut prefix_peers = vec![];
     for (region_id, peer_id) in region_peers {
@@ -217,8 +357,20 @@ fn collect_prefix_regions(rf: &RfEngine, prefix: &[u8]) -> Vec<(u64, u64, u64)> 
         let engine_meta = load_rf_engine_meta(rf, peer_id).expect("engine meta not found");
         let snap = engine_meta.get_snapshot();
         let start = snap.get_outer_start();
+        let keyspace_id = if ApiV2::parse_key_mode(start) == KeyMode::Txn {
+            Some(ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(start)))
+        } else {
+            None
+        };
+        let inner_key_off = snap.get_inner_key_off();
         if start.starts_with(prefix) {
-            prefix_peers.push((peer_id, region_id, engine_meta.shard_ver));
+            prefix_peers.push((
+                peer_id,
+                region_id,
+                engine_meta.shard_ver,
+                keyspace_id,
+                inner_key_off,
+            ));
         }
     }
     prefix_peers
@@ -321,8 +473,7 @@ struct EmptyRegion {
     pub end_key: String,
     pub epoch_ver: u64,
     pub epoch_conf_ver: u64,
-    // TODO
-    // pub inner_key_off: u32,
+    pub inner_key_off: u32,
 }
 
 impl EmptyRegion {
@@ -350,6 +501,7 @@ impl EmptyRegion {
         let snap = cs.mut_snapshot();
         snap.set_outer_start(Self::raw_key(self.start_key.as_bytes()));
         snap.set_outer_end(Self::raw_key(self.end_key.as_bytes()));
+        snap.set_inner_key_off(self.inner_key_off);
         snap.set_data_sequence(RAFT_INIT_LOG_INDEX);
         let props = snap.mut_properties();
         props.set_shard_id(self.region_id);
@@ -368,6 +520,7 @@ impl EmptyRegion {
         let snap = cs.mut_snapshot();
         snap.set_outer_start(Self::raw_key(self.start_key.as_bytes()));
         snap.set_outer_end(Self::raw_key(self.end_key.as_bytes()));
+        snap.set_inner_key_off(self.inner_key_off);
         snap.set_data_sequence(index);
         let props = snap.mut_properties();
         props.set_shard_id(self.region_id);
