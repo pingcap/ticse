@@ -15,5 +15,5 @@ Problem Summary:
   - Random test
   - Manual test (add detailed scripts or steps below)
   - No code
-- [ ] Do not breaking backward compatibility
+- [ ] Do not break backward compatibility
 - [ ] Do not have performance regression
