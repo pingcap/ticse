@@ -198,12 +198,7 @@ impl EngineCore {
                     cs.sequence,
                 );
             }
-            let mut new_blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
 
-            if flush.has_blob_create() {
-                let blob_id = flush.get_blob_create().get_id();
-                new_blob_tbl_map.insert(blob_id, cs.blob_tables.get(&blob_id).unwrap().clone());
-            };
             let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + 1);
             new_l0_tbls.push(l0_tbl);
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
@@ -215,7 +210,7 @@ impl EngineCore {
                 old_data.trim_over_bound,
                 new_mem_tbls,
                 new_l0_tbls,
-                Arc::new(new_blob_tbl_map),
+                old_data.blob_tbl_map.clone(),
                 old_data.cfs.clone(),
             );
             shard.set_data(new_data);

@@ -62,7 +62,6 @@ message Flush {
   Properties properties = 2;
   uint64 version = 3;
   uint64 max_ts = 5;
-  BlobCreate BlobCreate = 4;
 }
 
 message Snapshot {

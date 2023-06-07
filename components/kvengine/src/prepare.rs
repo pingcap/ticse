@@ -30,9 +30,6 @@ impl EngineCore {
             if flush.has_l0_create() {
                 ids.insert(flush.get_l0_create().id, 0);
             }
-            if flush.has_blob_create() {
-                ids.insert(flush.get_blob_create().id, BLOB_LEVEL);
-            }
         }
         if cs.has_compaction() {
             let comp = cs.get_compaction();
