@@ -168,12 +168,7 @@ impl CompactionClient {
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
             if req.compactor_version >= 3 {
-                return local_compact_v3(
-                    self.dfs.clone(),
-                    &req,
-                    self.compression_lvl,
-                    self.id_allocator.clone(),
-                );
+                return local_compact_v3(self.dfs.clone(), &req, self.compression_lvl);
             }
             local_compact(
                 self.dfs.clone(),
@@ -204,7 +199,6 @@ impl CompactionClient {
                                     self.dfs.clone(),
                                     &req,
                                     self.compression_lvl,
-                                    self.id_allocator.clone(),
                                 );
                             }
                             break local_compact(
@@ -550,7 +544,7 @@ impl Engine {
             inner_key_off: range.inner_key_off,
             file_ids: vec![],
             compaction_tp: CompactionType::Unknown,
-            compactor_version: 2,
+            compactor_version: 3,
             // all fields below will be deprecated in v3.
             destroy_range: false,
             del_prefixes: vec![],
@@ -1752,7 +1746,7 @@ pub async fn handle_remote_compaction(
     std::thread::spawn(move || {
         tikv_util::set_current_region(comp_req.shard_id);
         if comp_req.compactor_version >= 3 {
-            let result = local_compact_v3(dfs, &comp_req, compression_lvl, id_allocator);
+            let result = local_compact_v3(dfs, &comp_req, compression_lvl);
             tx.send(result).unwrap();
             return;
         }
