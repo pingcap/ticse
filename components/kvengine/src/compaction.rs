@@ -164,6 +164,9 @@ impl CompactionClient {
     pub(crate) fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
+            if req.compactor_version >= 3 {
+                return local_compact_v3(self.dfs.clone(), &req, self.compression_lvl);
+            }
             local_compact(self.dfs.clone(), &req, self.compression_lvl)
         } else {
             let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -183,6 +186,13 @@ impl CompactionClient {
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         if self.allow_fallback_local {
                             warn!("fall back to local compactor due to error: {:?}", e);
+                            if req.compactor_version >= 3 {
+                                return local_compact_v3(
+                                    self.dfs.clone(),
+                                    &req,
+                                    self.compression_lvl,
+                                );
+                            }
                             break local_compact(self.dfs.clone(), &req, self.compression_lvl);
                         } else {
                             warn!(
@@ -300,6 +310,38 @@ pub struct CompactionRequest {
     /// Required version of remote compactor.
     /// Must be set to `CURRENT_COMPACTOR_VERSION`.
     pub compactor_version: u32,
+
+    /// All following fields belong to v2 compaction, will be deprecated in v3.
+    pub cf: isize,
+    pub level: usize,
+    pub tops: Vec<u64>,
+    /// If `destroy_range` is true, `in_place_compact_files` will be compacted
+    /// in place to filter out data that covered by `del_prefixes`.
+    pub destroy_range: bool,
+    pub del_prefixes: Vec<u8>,
+    // Vec<(id, level, cf)>
+    pub in_place_compact_files: Vec<(u64, u32, i32)>,
+
+    /// If `truncate_ts` is some, `in_place_compact_files` will be compacted in
+    /// place to filter out data with version > `truncated_ts`.
+    pub truncate_ts: Option<u64>,
+
+    /// Requires `compactor_version >= 1`.
+    /// If `trim_over_bound` is true, `in_place_compact_files` will be compacted
+    /// in place to filter out data out of shard bound.
+    pub trim_over_bound: bool,
+
+    // Used for L1+ compaction.
+    pub bottoms: Vec<u64>,
+
+    // Used for L0 compaction.
+    pub multi_cf_bottoms: Vec<Vec<u64>>,
+    // End of deprecating members
+    pub overlap: bool,
+    pub safe_ts: u64,
+    pub block_size: usize,
+    pub max_table_size: usize,
+    pub compression_tp: u8,
 }
 
 impl CompactionRequest {
@@ -434,12 +476,36 @@ impl Engine {
         req.file_ids = ids;
     }
 
-    pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {
-        self.new_compact_request(shard.engine_id, shard.id, shard.ver, shard.range.clone())
+    pub(crate) fn new_compact_request_with_shard(
+        &self,
+        shard: &Shard,
+        cf: isize,
+        level: usize,
+    ) -> CompactionRequest {
+        self.new_compact_request(
+            shard.engine_id,
+            shard.id,
+            shard.ver,
+            shard.range.clone(),
+            cf,
+            level,
+        )
     }
 
-    pub(crate) fn new_compact_request_with_meta(&self, meta: &ShardMeta) -> CompactionRequest {
-        self.new_compact_request(meta.engine_id, meta.id, meta.ver, meta.range.clone())
+    pub(crate) fn new_compact_request_with_meta(
+        &self,
+        meta: &ShardMeta,
+        cf: isize,
+        level: usize,
+    ) -> CompactionRequest {
+        self.new_compact_request(
+            meta.engine_id,
+            meta.id,
+            meta.ver,
+            meta.range.clone(),
+            cf,
+            level,
+        )
     }
 
     fn new_compact_request(
@@ -448,6 +514,8 @@ impl Engine {
         shard_id: u64,
         shard_ver: u64,
         range: ShardRange,
+        cf: isize,
+        level: usize,
     ) -> CompactionRequest {
         CompactionRequest {
             engine_id,
@@ -458,7 +526,23 @@ impl Engine {
             inner_key_off: range.inner_key_off,
             file_ids: vec![],
             compaction_tp: CompactionType::Unknown,
-            compactor_version: CURRENT_COMPACTOR_VERSION,
+            compactor_version: 2,
+            // all fields below will be deprecated in v3.
+            destroy_range: false,
+            del_prefixes: vec![],
+            in_place_compact_files: vec![],
+            truncate_ts: None,
+            trim_over_bound: false,
+            cf,
+            level,
+            safe_ts: load_u64(&self.managed_safe_ts),
+            block_size: self.opts.table_builder_options.block_size,
+            max_table_size: self.opts.table_builder_options.max_table_size,
+            compression_tp: self.opts.table_builder_options.compression_tps[level],
+            overlap: level == 0,
+            tops: vec![],
+            bottoms: vec![],
+            multi_cf_bottoms: vec![],
         }
     }
 
@@ -516,7 +600,10 @@ impl Engine {
             cs.mut_destroy_range().set_table_deletes(deletes.into());
             cs
         } else {
-            let mut req = self.new_compact_request_with_shard(shard);
+            let mut req = self.new_compact_request_with_shard(shard, 0, 0);
+            req.destroy_range = true;
+            req.in_place_compact_files = overlaps.clone();
+            req.del_prefixes = data.del_prefixes.marshal();
             req.file_ids = self.id_allocator.alloc_id(overlaps.len()).unwrap();
             let in_place_compaction = InPlaceCompaction::DestroyRange(data.del_prefixes.marshal());
             req.compaction_tp = CompactionType::InPlace {
@@ -524,6 +611,7 @@ impl Engine {
                 block_size: self.opts.table_builder_options.block_size,
                 spec: in_place_compaction,
             };
+
             let mut cs = self.comp_client.compact(req)?;
             let dr = cs.mut_destroy_range();
             deletes.extend(dr.take_table_deletes().into_iter());
@@ -577,7 +665,9 @@ impl Engine {
             cs.set_truncate_ts(pb::TableChange::default());
             cs
         } else {
-            let mut req = self.new_compact_request_with_shard(shard);
+            let mut req = self.new_compact_request_with_shard(shard, 0, 0);
+            req.truncate_ts = Some(truncate_ts.inner());
+            req.in_place_compact_files = overlaps.clone();
             req.file_ids = self.id_allocator.alloc_id(overlaps.len()).unwrap();
             let in_place_compaction = InPlaceCompaction::TruncateTs(truncate_ts.inner());
             req.compaction_tp = CompactionType::InPlace {
@@ -654,7 +744,9 @@ impl Engine {
             cs.mut_trim_over_bound().set_table_deletes(deletes.into());
             cs
         } else {
-            let mut req = self.new_compact_request_with_shard(shard);
+            let mut req = self.new_compact_request_with_shard(shard, 0, 0);
+            req.trim_over_bound = true;
+            req.in_place_compact_files = overlaps.clone();
             req.file_ids = self.id_allocator.alloc_id(overlaps.len()).unwrap();
             req.compaction_tp = CompactionType::InPlace {
                 file_ids: overlaps,
@@ -706,7 +798,9 @@ impl Engine {
             }
             cs
         } else {
-            let mut req = self.new_compact_request_with_meta(meta);
+            let mut req = self.new_compact_request_with_meta(meta, 0, 0);
+            req.trim_over_bound = true;
+            req.in_place_compact_files = overlaps.clone();
             req.file_ids = self.id_allocator.alloc_id(overlaps.len()).unwrap();
             req.compaction_tp = CompactionType::InPlace {
                 file_ids: overlaps,
@@ -734,7 +828,7 @@ impl Engine {
             store_bool(&shard.compacting, false);
             return None;
         }
-        let mut req = self.new_compact_request_with_shard(shard);
+        let mut req = self.new_compact_request_with_shard(shard, -1, 0);
         let mut l0_tbls = vec![];
         let mut multi_cfs_l1_tbls = vec![];
         let mut total_size = 0;
@@ -750,6 +844,7 @@ impl Engine {
             l0_tbls.push(l0.id());
             total_size += l0.size();
         }
+        req.tops.extend(l0_tbls.clone());
         for cf in 0..NUM_CFS {
             let lh = data.get_cf(cf).get_level(1);
             let mut l1_tbls = vec![];
@@ -769,6 +864,7 @@ impl Engine {
                 l1_tbls.push(tbl.id());
                 total_size += tbl.size();
             }
+            req.multi_cf_bottoms.push(l1_tbls.clone());
             multi_cfs_l1_tbls.push(l1_tbls);
         }
 
@@ -956,7 +1052,12 @@ impl Engine {
                 has_overlap = true;
             }
         }
-        let mut req = self.new_compact_request_with_shard(shard);
+        let mut req = self.new_compact_request_with_shard(shard, cf, level);
+        req.overlap = has_overlap;
+        req.tops = upper_level_table_ids.clone();
+        req.bottoms = lower_level_table_ids.clone();
+        req.cf = cf;
+        req.level = level;
         let sst_config = SstConfig {
             max_sst_size: self.opts.table_builder_options.max_table_size,
             compression_types: self.opts.table_builder_options.compression_tps.clone(),
@@ -990,7 +1091,7 @@ impl Engine {
     }
 
     pub(crate) fn trigger_major_compacton(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
-        let mut req = self.new_compact_request_with_shard(shard);
+        let mut req = self.new_compact_request_with_shard(shard, 0, 0);
         let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
         let data = shard.get_data();
@@ -1163,6 +1264,11 @@ pub async fn handle_remote_compaction(
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         tikv_util::set_current_region(comp_req.shard_id);
+        if comp_req.compactor_version >= 3 {
+            let result = local_compact_v3(dfs, &comp_req, compression_lvl);
+            tx.send(result).unwrap();
+            return;
+        }
         let result = local_compact(dfs, &comp_req, compression_lvl);
         tx.send(result).unwrap();
     });
@@ -1184,6 +1290,87 @@ pub async fn handle_remote_compaction(
 }
 
 fn local_compact(
+    dfs: Arc<dyn dfs::Dfs>,
+    req: &CompactionRequest,
+    compression_lvl: i32,
+) -> Result<pb::ChangeSet> {
+    let mut cs = pb::ChangeSet::new();
+    cs.set_shard_id(req.shard_id);
+    cs.set_shard_ver(req.shard_ver);
+    let tag = ShardTag::from_comp_req(req);
+    if req.destroy_range {
+        info!("start destroying range for {}", tag);
+        let tc = compact_destroy_range(
+            req,
+            dfs,
+            req.block_size,
+            compression_lvl,
+            &req.in_place_compact_files,
+            &req.del_prefixes,
+        )?;
+        cs.set_destroy_range(tc);
+        info!("finish destroying range for {}", tag);
+        return Ok(cs);
+    }
+
+    if let Some(truncate_ts) = req.truncate_ts {
+        info!("start truncate ts({}) for {}", truncate_ts, tag);
+        let tc = compact_truncate_ts(
+            req,
+            dfs,
+            req.block_size,
+            compression_lvl,
+            &req.in_place_compact_files,
+            truncate_ts,
+        )?;
+        info!(
+            "finish truncate ts({}) for {}, create:{}, delete:{}",
+            truncate_ts,
+            tag,
+            tc.get_table_creates().len(),
+            tc.get_table_deletes().len()
+        );
+        cs.set_truncate_ts(tc);
+        return Ok(cs);
+    }
+
+    if req.trim_over_bound {
+        info!("start trim_over_bound for {}", tag);
+        let tc = compact_trim_over_bound(
+            req,
+            dfs,
+            req.block_size,
+            compression_lvl,
+            &req.in_place_compact_files,
+        )?;
+        cs.set_trim_over_bound(tc);
+        info!("finish trim_over_bound for {}", tag);
+        return Ok(cs);
+    }
+
+    let mut comp = pb::Compaction::new();
+    comp.set_top_deletes(req.tops.clone());
+    comp.set_cf(req.cf as i32);
+    comp.set_level(req.level as u32);
+    if req.level == 0 {
+        info!("start compact L0 for {}", tag);
+        let tbls = compact_l0(req, dfs.clone(), compression_lvl)?;
+        comp.set_table_creates(tbls.into());
+        let bot_dels = req.multi_cf_bottoms.clone().into_iter().flatten().collect();
+        comp.set_bottom_deletes(bot_dels);
+        info!("finish compacting L0 for {}", tag);
+    } else {
+        info!("start compacting L{} CF{} for {}", req.level, req.cf, tag);
+        let tbls = compact_tables(req, dfs.clone(), compression_lvl)?;
+        comp.set_table_creates(tbls.into());
+        comp.set_bottom_deletes(req.bottoms.clone());
+        info!("finish compacting L{} CF{} for {}", req.level, req.cf, tag);
+    }
+    cs.set_compaction(comp);
+    Ok(cs)
+}
+
+fn local_compact_v3(
     dfs: Arc<dyn dfs::Dfs>,
     req: &CompactionRequest,
     compression_lvl: i32,
@@ -1231,7 +1418,7 @@ fn local_compact(
             InPlaceCompaction::Unknown => unreachable!(),
         },
         CompactionType::L0(l0_compaction) => {
-            cs.set_compaction(l0_compact(
+            cs.set_compaction(l0_compact_v3(
                 req,
                 dfs.clone(),
                 compression_lvl,
@@ -1239,7 +1426,7 @@ fn local_compact(
             )?);
         }
         CompactionType::L1Plus(l1_plus_compaction) => {
-            cs.set_compaction(l1_plus_compact(
+            cs.set_compaction(l1_plus_compact_v3(
                 req,
                 dfs.clone(),
                 compression_lvl,
@@ -1247,7 +1434,7 @@ fn local_compact(
             )?);
         }
         CompactionType::Major(major_compaction) => {
-            cs.set_major_compaction(major_compact(
+            cs.set_major_compaction(major_compact_v3(
                 req,
                 dfs.clone(),
                 compression_lvl,
@@ -1891,6 +2078,77 @@ fn compact_for_cf(
     Ok((sst_creates, blob_table_creates))
 }
 
+pub(crate) fn compact_l0(
+    req: &CompactionRequest,
+    fs: Arc<dyn dfs::Dfs>,
+    compression_lvl: i32,
+) -> Result<Vec<pb::TableCreate>> {
+    let opts = dfs::Options::new(req.shard_id, req.shard_ver);
+    let l0_files = load_table_files(&req.tops, fs.clone(), opts)?;
+    let mut l0_tbls = in_mem_files_to_l0_tables(l0_files);
+    l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
+    let mut mult_cf_bot_tbls = vec![];
+    for cf in 0..NUM_CFS {
+        let bot_ids = &req.multi_cf_bottoms[cf];
+        let bot_files = load_table_files(bot_ids, fs.clone(), opts)?;
+        let mut bot_tbls = in_mem_files_to_tables(bot_files);
+        bot_tbls.sort_by(|a, b| a.smallest().cmp(b.smallest()));
+        mult_cf_bot_tbls.push(bot_tbls);
+    }
+
+    let channel_cap = req.file_ids.len();
+    let (tx, rx) = tikv_util::mpsc::bounded(channel_cap);
+    let mut id_idx = 0;
+    for cf in 0..NUM_CFS {
+        let mut iter = build_compact_l0_iterator(
+            cf,
+            l0_tbls.clone(),
+            std::mem::take(&mut mult_cf_bot_tbls[cf]),
+            req.inner_start(),
+        );
+        let mut helper = CompactL0Helper::new(cf, req, compression_lvl);
+        loop {
+            if id_idx >= req.file_ids.len() {
+                panic!(
+                    "index out of bounds: the len is {} but the index is {}, req {:?}",
+                    req.file_ids.len(),
+                    id_idx,
+                    req
+                );
+            }
+            let id = req.file_ids[id_idx];
+            let (tbl_create, data) = helper.build_one(&mut iter, id)?;
+            if data.is_empty() {
+                break;
+            }
+            let afs = fs.clone();
+            let atx = tx.clone();
+            fs.get_runtime().spawn(async move {
+                atx.send(
+                    afs.create(tbl_create.id, data, opts)
+                        .await
+                        .map(|_| tbl_create),
+                )
+                .unwrap();
+            });
+            id_idx += 1;
+        }
+    }
+    let mut table_creates = vec![];
+    let count = id_idx;
+    let mut errors = vec![];
+    for _ in 0..count {
+        match rx.recv().unwrap() {
+            Err(err) => errors.push(err),
+            Ok(tbl_create) => table_creates.push(tbl_create),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap().into());
+    }
+    Ok(table_creates)
+}
+
 fn load_table_files(
     tbl_ids: &[u64],
     fs: Arc<dyn dfs::Dfs>,
@@ -1941,6 +2199,306 @@ fn in_mem_files_to_tables(files: Vec<InMemFile>) -> Vec<sstable::SsTable> {
         .collect()
 }
 
+fn build_compact_l0_iterator(
+    cf: usize,
+    top_tbls: Vec<sstable::L0Table>,
+    bot_tbls: Vec<sstable::SsTable>,
+    start: &[u8],
+) -> Box<dyn table::Iterator> {
+    let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
+    for top_tbl in top_tbls {
+        if let Some(tbl) = top_tbl.get_cf(cf) {
+            let iter = tbl.new_iterator(false, false);
+            iters.push(iter);
+        }
+    }
+    if !bot_tbls.is_empty() {
+        let iter = ConcatIterator::new_with_tables(bot_tbls, false, false);
+        iters.push(Box::new(iter));
+    }
+    let mut iter = table::new_merge_iterator(iters, false);
+    iter.seek(start);
+    iter
+}
+
+struct CompactL0Helper {
+    cf: usize,
+    builder: sstable::Builder,
+    last_key: BytesMut,
+    skip_key: BytesMut,
+    safe_ts: u64,
+    max_table_size: usize,
+    end: Vec<u8>,
+}
+
+impl CompactL0Helper {
+    fn new(cf: usize, req: &CompactionRequest, compression_lvl: i32) -> Self {
+        Self {
+            cf,
+            builder: sstable::Builder::new(0, req.block_size, req.compression_tp, compression_lvl),
+            last_key: BytesMut::new(),
+            skip_key: BytesMut::new(),
+            safe_ts: req.safe_ts,
+            max_table_size: req.max_table_size,
+            end: req.inner_end().to_vec(),
+        }
+    }
+
+    fn build_one<'a>(
+        &mut self,
+        iter: &mut Box<dyn table::Iterator + 'a>,
+        id: u64,
+    ) -> Result<(pb::TableCreate, Bytes)> {
+        self.builder.reset(id);
+        self.last_key.clear();
+        self.skip_key.clear();
+
+        while iter.valid() {
+            let key = iter.key();
+            // See if we need to skip this key.
+            if !self.skip_key.is_empty() {
+                if key == self.skip_key {
+                    iter.next_all_version();
+                    continue;
+                } else {
+                    self.skip_key.clear();
+                }
+            }
+            if key != self.last_key {
+                // We only break on table size.
+                if self.builder.estimated_size() > self.max_table_size {
+                    break;
+                }
+                if key >= self.end.as_slice() {
+                    break;
+                }
+                self.last_key.clear();
+                self.last_key.extend_from_slice(key);
+            }
+
+            // Only consider the versions which are below the safeTS, otherwise, we might
+            // end up discarding the only valid version for a running
+            // transaction.
+            let val = iter.value();
+            if val.version <= self.safe_ts {
+                // key is the latest readable version of this key, so we simply discard all the
+                // rest of the versions.
+                self.skip_key.clear();
+                self.skip_key.extend_from_slice(key);
+                if !val.is_deleted() {
+                    match filter(self.safe_ts, self.cf, val) {
+                        Decision::Keep => {}
+                        Decision::Drop => {
+                            iter.next_all_version();
+                            continue;
+                        }
+                        Decision::MarkTombStone => {
+                            // There may have old versions for this key, so convert to delete
+                            // tombstone.
+                            self.builder
+                                .add(key, &table::Value::new_tombstone(val.version), None);
+                            iter.next_all_version();
+                            continue;
+                        }
+                    }
+                }
+            }
+            self.builder.add(key, &val, None);
+            iter.next_all_version();
+        }
+        if self.builder.is_empty() {
+            return Ok((pb::TableCreate::new(), Bytes::new()));
+        }
+        let mut buf = BytesMut::with_capacity(self.builder.estimated_size());
+        let res = self.builder.finish(0, &mut buf);
+        let mut table_create = pb::TableCreate::new();
+        table_create.set_id(id);
+        table_create.set_level(1);
+        table_create.set_cf(self.cf as i32);
+        table_create.set_smallest(res.smallest);
+        table_create.set_biggest(res.biggest);
+        Ok((table_create, buf.freeze()))
+    }
+}
+
+pub(crate) fn compact_tables(
+    req: &CompactionRequest,
+    fs: Arc<dyn dfs::Dfs>,
+    compression_lvl: i32,
+) -> Result<Vec<pb::TableCreate>> {
+    let tag = ShardTag::from_comp_req(req);
+    info!(
+        "{} compact req tops {:?}, bots {:?}",
+        tag, &req.tops, &req.bottoms
+    );
+    let opts = dfs::Options::new(req.shard_id, req.shard_ver);
+    let top_files = load_table_files(&req.tops, fs.clone(), opts)?;
+    let mut top_tables = in_mem_files_to_tables(top_files);
+    top_tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
+    let bot_files = load_table_files(&req.bottoms, fs.clone(), opts)?;
+    let mut bot_tables = in_mem_files_to_tables(bot_files);
+    bot_tables.sort_by(|a, b| a.smallest().cmp(b.smallest()));
+    let top_iter = Box::new(ConcatIterator::new_with_tables(top_tables, false, false));
+    let bot_iter = Box::new(ConcatIterator::new_with_tables(bot_tables, false, false));
+    let mut iter = table::new_merge_iterator(vec![top_iter, bot_iter], false);
+    iter.seek(req.inner_start());
+
+    let mut last_key = BytesMut::new();
+    let mut skip_key = BytesMut::new();
+    let mut builder = sstable::Builder::new(0, req.block_size, req.compression_tp, compression_lvl);
+    let mut id_idx = 0;
+    let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
+    let mut reach_end = false;
+    while iter.valid() && !reach_end {
+        if id_idx >= req.file_ids.len() {
+            panic!(
+                "index out of bounds: the len is {} but the index is {}, req {:?}",
+                req.file_ids.len(),
+                id_idx,
+                req
+            );
+        }
+        let id = req.file_ids[id_idx];
+        builder.reset(id);
+        last_key.clear();
+        while iter.valid() {
+            let val = iter.value();
+            let key = iter.key();
+            let kv_size = val.encoded_size() + key.len();
+            // See if we need to skip this key.
+            if !skip_key.is_empty() {
+                if key == skip_key {
+                    iter.next_all_version();
+                    continue;
+                } else {
+                    skip_key.clear();
+                }
+            }
+            if key != last_key {
+                if !last_key.is_empty() && builder.estimated_size() + kv_size > req.max_table_size {
+                    break;
+                }
+                if key >= req.inner_end() {
+                    reach_end = true;
+                    break;
+                }
+                last_key.clear();
+                last_key.extend_from_slice(key);
+            }
+
+            // Only consider the versions which are below the minReadTs, otherwise, we might
+            // end up discarding the only valid version for a running
+            // transaction.
+            if req.cf as usize == LOCK_CF || val.version <= req.safe_ts {
+                // key is the latest readable version of this key, so we simply discard all the
+                // rest of the versions.
+                skip_key.clear();
+                skip_key.extend_from_slice(key);
+
+                if val.is_deleted() {
+                    // If this key range has overlap with lower levels, then keep the deletion
+                    // marker with the latest version, discarding the rest. We have set skipKey,
+                    // so the following key versions would be skipped. Otherwise discard the
+                    // deletion marker.
+                    if !req.overlap {
+                        iter.next_all_version();
+                        continue;
+                    }
+                } else {
+                    match filter(req.safe_ts, req.cf as usize, val) {
+                        Decision::Keep => {}
+                        Decision::Drop => {
+                            iter.next_all_version();
+                            continue;
+                        }
+                        Decision::MarkTombStone => {
+                            if req.overlap {
+                                // There may be old versions for this key, so convert to delete
+                                // tombstone.
+                                builder.add(key, &table::Value::new_tombstone(val.version), None);
+                            }
+                            iter.next_all_version();
+                            continue;
+                        }
+                    }
+                }
+            }
+            builder.add(key, &val, None);
+            iter.next_all_version();
+        }
+        if builder.is_empty() {
+            continue;
+        }
+        let mut buf = BytesMut::with_capacity(builder.estimated_size());
+        let res = builder.finish(0, &mut buf);
+        let mut tbl_create = pb::TableCreate::new();
+        tbl_create.set_id(id);
+        tbl_create.set_cf(req.cf as i32);
+        tbl_create.set_level(req.level as u32 + 1);
+        tbl_create.set_smallest(res.smallest);
+        tbl_create.set_biggest(res.biggest);
+        let afs = fs.clone();
+        let atx = tx.clone();
+        fs.get_runtime().spawn(async move {
+            atx.send(
+                afs.create(tbl_create.id, buf.freeze(), opts)
+                    .await
+                    .map(|_| tbl_create),
+            )
+            .unwrap();
+        });
+        id_idx += 1;
+    }
+    let cnt = id_idx;
+    let mut tbl_creates = vec![];
+    let mut errors = vec![];
+    for _ in 0..cnt {
+        match rx.recv().unwrap() {
+            Err(err) => errors.push(err),
+            Ok(tbl_create) => tbl_creates.push(tbl_create),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap().into());
+    }
+    Ok(tbl_creates)
+}
+
+enum Decision {
+    Keep,
+    MarkTombStone,
+    Drop,
+}
+
+// filter implements the badger.CompactionFilter interface.
+// Since we use txn ts as badger version, we only need to filter Delete,
+// Rollback and Op_Lock. It is called for the first valid version before safe
+// point, older versions are discarded automatically.
+fn filter(safe_ts: u64, cf: usize, val: table::Value) -> Decision {
+    let user_meta = val.user_meta();
+    if cf == WRITE_CF {
+        if user_meta.len() == USER_META_SIZE {
+            let um = UserMeta::from_slice(user_meta);
+            if um.commit_ts < safe_ts && val.is_value_empty() {
+                return Decision::MarkTombStone;
+            }
+        }
+    } else if cf == LOCK_CF {
+        return Decision::Keep;
+    } else {
+        assert_eq!(cf, EXTRA_CF);
+        if user_meta.len() == USER_META_SIZE {
+            let um = UserMeta::from_slice(user_meta);
+            if um.start_ts < safe_ts {
+                return Decision::Drop;
+            }
+        }
+    }
+    // Older version are discarded automatically, we need to keep the first valid
+    // version.
+    Decision::Keep
+}
+
 fn load_blob_tables(
     fs: Arc<dyn dfs::Dfs>,
     blob_table_ids: &[u64],
@@ -1976,7 +2534,7 @@ fn load_blob_tables(
     Ok(blob_tables)
 }
 
-fn l0_compact(
+fn l0_compact_v3(
     req: &CompactionRequest,
     fs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
@@ -2043,7 +2601,7 @@ fn l0_compact(
     Ok(comp)
 }
 
-fn l1_plus_compact(
+fn l1_plus_compact_v3(
     req: &CompactionRequest,
     fs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
@@ -2087,7 +2645,7 @@ fn l1_plus_compact(
     Ok(comp)
 }
 
-fn major_compact(
+fn major_compact_v3(
     req: &CompactionRequest,
     fs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
