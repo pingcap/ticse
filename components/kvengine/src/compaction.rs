@@ -888,7 +888,7 @@ impl Engine {
 
         let sst_config = SstConfig {
             max_sst_size: self.opts.table_builder_options.max_table_size,
-            compression_types: self.opts.table_builder_options.compression_tps.clone(),
+            compression_types: self.opts.table_builder_options.compression_tps,
             block_size: self.opts.table_builder_options.block_size,
         };
         let bt_config = BlobTableConfig {
@@ -1078,7 +1078,7 @@ impl Engine {
         req.level = level;
         let sst_config = SstConfig {
             max_sst_size: self.opts.table_builder_options.max_table_size,
-            compression_types: self.opts.table_builder_options.compression_tps.clone(),
+            compression_types: self.opts.table_builder_options.compression_tps,
             block_size: self.opts.table_builder_options.block_size,
         };
         let estimated_num_files = (upper_size + lower_size) as usize / sst_config.max_sst_size;
@@ -1875,7 +1875,7 @@ fn local_compact_v3(
                     *block_size,
                     compression_lvl,
                     file_ids,
-                    &del_prefix,
+                    del_prefix,
                 )?);
             }
             InPlaceCompaction::TrimOverBound => {
@@ -2503,18 +2503,16 @@ fn compact_for_cf(
                         sst_builder.add(key, &val, None);
                     }
                 }
+            } else if val.value_len() >= bt_config.min_blob_size as usize {
+                let (offset, len) = bt_builder.add(key, &val);
+                let mut external_link = ExternalLink::new();
+                external_link.fid = bt_builder.get_fid();
+                external_link.len = len;
+                external_link.offset = offset;
+                val.set_external_link();
+                sst_builder.add(key, &val, Some(external_link));
             } else {
-                if val.value_len() >= bt_config.min_blob_size as usize {
-                    let (offset, len) = bt_builder.add(key, &val);
-                    let mut external_link = ExternalLink::new();
-                    external_link.fid = bt_builder.get_fid();
-                    external_link.len = len;
-                    external_link.offset = offset;
-                    val.set_external_link();
-                    sst_builder.add(key, &val, Some(external_link));
-                } else {
-                    sst_builder.add(key, &val, None);
-                }
+                sst_builder.add(key, &val, None);
             }
         } else {
             // If we are not building blob tables, we can write to the SST blindly.
@@ -2573,7 +2571,7 @@ fn l0_compact_v3(
     let mut assigned_ids = req.file_ids.clone();
     let mut comp = pb::Compaction::new();
     comp.set_top_deletes(l0_compaction.l0_tables.clone());
-    comp.set_level(0 as u32);
+    comp.set_level(0_u32);
     comp.set_bottom_deletes(
         l0_compaction
             .multi_cf_l1_tables
@@ -2614,7 +2612,7 @@ fn l0_compact_v3(
             1,
             &mut assigned_ids,
             &l0_compaction.sst_config,
-            &Some(l0_compaction.bt_config.clone()),
+            &Some(l0_compaction.bt_config),
             //&None,
             true,
             &HashMap::new(),
