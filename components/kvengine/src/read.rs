@@ -11,6 +11,7 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use kvenginepb as pb;
+use kvenginepb::IngestFiles;
 use protobuf::Message;
 
 use crate::{
@@ -185,7 +186,7 @@ impl SnapAccessCore {
             panic!("errors is not empty");
         }
         let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()));
-        let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs);
+        let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs, false);
         let old_data = shard.get_data();
         let data = ShardData::new(
             shard.range.clone(),
@@ -196,6 +197,7 @@ impl SnapAccessCore {
             l0s,
             Arc::new(blob_tbls),
             scfs,
+            HashMap::new(),
         );
         shard.id = cs.shard_id;
         shard.set_data(data);
@@ -643,11 +645,25 @@ impl SnapAccessCore {
             return false;
         }
         let mut it = self.new_iterator(0, false, false, Some(u64::MAX), true);
-        it.seek(inner_prefix);
+        it.seek(prefix);
         if !it.valid() {
             return false;
         }
-        it.key().starts_with(inner_prefix)
+        it.key().starts_with(prefix)
+    }
+
+    pub fn has_unloaded_tables(&self) -> bool {
+        !self.data.unloaded_tbls.is_empty()
+    }
+
+    // check if the ingest files overlaps with the existing data in the shard.
+    pub fn overlap_ingest_files(&self, ingest_files: &IngestFiles) -> bool {
+        let table_creates = ingest_files.get_table_creates();
+        let inner_smallest = table_creates.first().unwrap().get_smallest();
+        let inner_biggest = table_creates.last().unwrap().get_biggest();
+        let mut tbl_it = self.new_table_iterator(0, false, false);
+        tbl_it.seek(inner_smallest);
+        tbl_it.valid() && tbl_it.key() <= inner_biggest
     }
 }
 

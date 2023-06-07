@@ -18,6 +18,8 @@ pub enum Error {
     ServerError(String),
     #[error("Safe ts {0} is greater than backup ts {1}")]
     TsError(u64, u64),
+    #[error("PiTR ts {0} is out of safe ts {1} and backup ts {2}")]
+    PitrTsError(u64, u64, u64),
     #[error("PD error {0}")]
     PdError(pd_client::Error),
     #[error("Etcd error {0}")]
@@ -38,6 +40,10 @@ pub enum Error {
     HttpError(#[from] hyper::Error),
     #[error("Retry limit exceeded, last error {0}")]
     RetryLimitExceeded(Box<Error>),
+    #[error("Keyspace {0} inner_key_off not enabled")]
+    KeyspaceInnerKeyOffNotEnabled(u32 /* region id */),
+    #[error("Backup for keyspace {0} is empty")]
+    BackupEmptyForKeyspace(u32 /* keyspace id */),
 }
 
 impl From<dfs::Error> for Error {

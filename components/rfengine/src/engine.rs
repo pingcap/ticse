@@ -132,7 +132,7 @@ impl RfEngineCore {
     fn open(dir: &Path, cfg: &Config) -> Result<Self> {
         let wal_size = cfg.target_file_size.0 as usize;
         let compression_threshold = cfg.batch_compression_threshold.0 as usize;
-        let wal_sync_dir = cfg.wal_sync_dir.as_ref().map(|p| PathBuf::from(p));
+        let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
         init_wal_files(dir, wal_sync_dir.as_ref())?;
         let engine_id = Arc::new(AtomicU64::new(0));
         let manifest = Manifest::open(dir, engine_id.clone())?;
@@ -544,8 +544,12 @@ impl RfEngineCore {
     }
 
     pub fn backup(&self, mut task: BackupTask) {
-        let writer = self.writer.lock().unwrap();
-        task.file_off = writer.file_off;
+        if !self.is_async_wal_enabled() {
+            // Note: when async wal is enabled, `file_off` is acquired from
+            // `async_wal_writer` in worker.
+            let writer = self.writer.lock().unwrap();
+            task.file_off = writer.file_off;
+        }
         self.task_sender.send(Task::Backup(task)).unwrap();
     }
 
@@ -847,7 +851,10 @@ impl PeerData {
             self.truncated_idx = truncated_index;
             truncated_blocks.extend(self.raft_logs.truncate(truncated_index));
         }
-        if self.truncated_idx == TRUNCATE_ALL_INDEX && truncated_index > 0 {
+        if self.truncated_idx == TRUNCATE_ALL_INDEX
+            && truncated_index > 0
+            && truncated_index != TRUNCATE_ALL_INDEX
+        {
             warn!(
                 "region: {} peer:{} restore truncate all index to index {}",
                 self.region_id, self.peer_id, truncated_index,

@@ -212,6 +212,7 @@ impl Shard {
             data.l0_tbls.clone(),
             data.blob_tbl_map.clone(),
             data.cfs.clone(),
+            data.unloaded_tbls.clone(),
         );
         self.set_data(new_data);
     }
@@ -229,6 +230,7 @@ impl Shard {
             data.l0_tbls.clone(),
             data.blob_tbl_map.clone(),
             data.cfs.clone(),
+            data.unloaded_tbls.clone(),
         );
         self.set_data(new_data);
     }
@@ -258,6 +260,7 @@ impl Shard {
             data.l0_tbls.clone(),
             data.blob_tbl_map.clone(),
             data.cfs.clone(),
+            data.unloaded_tbls.clone(),
         );
         self.set_data(new_data);
 
@@ -278,6 +281,7 @@ impl Shard {
             data.l0_tbls.clone(),
             data.blob_tbl_map.clone(),
             data.cfs.clone(),
+            data.unloaded_tbls.clone(),
         );
         self.set_data(new_data);
 
@@ -558,6 +562,7 @@ impl Shard {
             shard_data.l0_tbls.clone(),
             shard_data.blob_tbl_map.clone(),
             shard_data.cfs.clone(),
+            shard_data.unloaded_tbls.clone(),
         );
         self.set_data(new_data);
     }
@@ -606,6 +611,7 @@ impl ShardData {
             vec![],
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
+            HashMap::new(),
         )
     }
 
@@ -618,6 +624,7 @@ impl ShardData {
         l0_tbls: Vec<L0Table>,
         blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
         cfs: [ShardCf; 3],
+        unloaded_tbls: HashMap<u64, FileMeta>,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -631,6 +638,7 @@ impl ShardData {
                 l0_tbls,
                 blob_tbl_map,
                 cfs,
+                unloaded_tbls,
             }),
         }
     }
@@ -645,6 +653,8 @@ pub(crate) struct ShardDataCore {
     pub(crate) l0_tbls: Vec<L0Table>,
     pub(crate) blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
     pub(crate) cfs: [ShardCf; 3],
+    /// Tables that are not loaded from DFS yet.
+    pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
 }
 
 impl Deref for ShardDataCore {
@@ -1367,11 +1377,11 @@ impl ShardRange {
         )
     }
 
-    pub(crate) fn inner_start(&self) -> &[u8] {
+    pub fn inner_start(&self) -> &[u8] {
         &self.outer_start[self.inner_key_off..]
     }
 
-    pub(crate) fn inner_end(&self) -> &[u8] {
+    pub fn inner_end(&self) -> &[u8] {
         if self.inner_key_off == self.outer_end.len() {
             return GLOBAL_SHARD_END_KEY;
         }

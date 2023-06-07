@@ -27,7 +27,12 @@ const DEFAULT_LOOP_COUNT: usize = 3;
 #[test]
 fn test_restore_keyspace() {
     test_util::init_log_for_test();
+    // wal sync dir does not matter with pitr, no need to do parameter matrix
+    test_restore_keyspace_opt(false, false); // TODO: remove when wal sync dir is enabled by default.
+    test_restore_keyspace_opt(true, true);
+}
 
+fn test_restore_keyspace_opt(enable_wal_sync_dir: bool, pitr: bool) {
     let loop_count = std::env::var("LOOP")
         .unwrap_or_default()
         .parse::<usize>()
@@ -46,6 +51,7 @@ fn test_restore_keyspace() {
         .prefix("test_restore_keyspace_")
         .tempdir()
         .unwrap();
+    let base_dir_str = base_dir.path().to_str().unwrap();
 
     let oss_dir = base_dir.path().join("oss");
     let mut oss = ObjectStorageService::new(oss_dir);
@@ -64,7 +70,7 @@ fn test_restore_keyspace() {
 
     let mut cluster = ServerCluster::new(
         alloc_node_id_vec(NODES_COUNT),
-        |_, conf: &mut TikvConfig| {
+        |node_id: u16, conf: &mut TikvConfig| {
             conf.dfs = dfs_config.clone();
             // Set small mem-table size to make data reach L1 and generate over bound
             // shards.
@@ -72,6 +78,13 @@ fn test_restore_keyspace() {
             conf.coprocessor.region_split_size = ReadableSize::kb(128); // kv_opts.base_size = 8kb
             conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
             conf.rfengine.target_file_size = ReadableSize::mb(1);
+            conf.rfengine.wal_sync_dir = enable_wal_sync_dir
+                .then(|| {
+                    let dir = format!("{}/wal_sync/{}", base_dir_str, node_id);
+                    step!("enable wal sync dir: {}", dir);
+                    dir
+                })
+                .unwrap_or_default();
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -124,6 +137,7 @@ fn test_restore_keyspace() {
                 shuffle_regions,
                 has_learner,
                 &runtime,
+                pitr,
             );
         }
     }
@@ -142,6 +156,7 @@ fn test_restore_keyspace_impl(
     shuffle_regions: Option<usize>,
     has_learner: bool,
     runtime: &Runtime,
+    pitr: bool,
 ) {
     step!("case: {case_name}");
     let mut client = cluster.new_client();
@@ -162,6 +177,15 @@ fn test_restore_keyspace_impl(
         skip_keyspace_meta: true,
         ..Default::default()
     };
+    let truncate_ts = if pitr {
+        let ts = client.get_ts();
+        client.put_kv(0..data_count, &i_to_key, i_to_val_142);
+        step!("another writes for pitr done");
+        client.verify_data_with_ref_store();
+        Some(ts.into_inner())
+    } else {
+        None
+    };
     let backup_ts = client.get_ts().into_inner();
     // Put more data before backup to verify truncate ts take affect.
     client.put_kv(0..data_count, &i_to_key, i_to_val_142);
@@ -175,7 +199,7 @@ fn test_restore_keyspace_impl(
         case_name,
     );
     step!("verify before backup ok");
-    let backup_meta = backup::backup_cluster_with_ts(
+    let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
         false,
         backup_name.clone(),
@@ -250,11 +274,13 @@ fn test_restore_keyspace_impl(
     ));
     restore_keyspace::restore_keyspace(
         keyspace_id,
+        keyspace_id,
         &backup_name,
         None,
         s3fs,
         cluster.get_pd_client(),
         runtime,
+        truncate_ts,
     )
     .unwrap();
     step!("restore done");

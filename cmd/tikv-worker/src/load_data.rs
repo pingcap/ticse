@@ -18,6 +18,7 @@ use hyper::Body;
 use kvengine::{
     dfs,
     dfs::Options,
+    stats::ShardStats,
     table::{
         sstable::{Builder, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
         Value,
@@ -27,8 +28,9 @@ use kvengine::{
 use kvproto::metapb;
 use pd_client::PdClient;
 use protobuf::Message;
+use rfstore::store::{raw_end_key, raw_start_key};
 use tikv_util::{
-    codec::bytes::encode_bytes,
+    codec::bytes::{decode_bytes, encode_bytes},
     error, info,
     mpsc::{Receiver, Sender},
     time::Instant,
@@ -147,6 +149,8 @@ pub(crate) async fn handle_load_data(
                 let task_ctx = TaskContext {
                     start_ts,
                     commit_ts,
+                    inner_key_off: None,
+                    key_prefix: vec![],
                 };
                 // step 1: on start, client call init task
                 manager.init_task(task_ctx);
@@ -252,8 +256,6 @@ pub struct SstMeta {
     pub biggest: Vec<u8>,
     pub size: usize,
     pub keys: usize,
-    pub encoded_smallest: Vec<u8>,
-    pub encoded_biggest: Vec<u8>,
 }
 
 pub(crate) struct LoadTaskWorker {
@@ -334,10 +336,12 @@ pub(crate) struct LoadDataContext {
     max_in_mem_size: usize,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub(crate) struct TaskContext {
     start_ts: u64,
     commit_ts: u64,
+    inner_key_off: Option<usize>,
+    key_prefix: Vec<u8>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]
@@ -389,10 +393,14 @@ impl LoadTaskWorker {
                     chunk_id,
                     chunk_data,
                 } => {
-                    self.handle_add_chunk(chunk_id, chunk_data);
-                    if !self.reader_errs.is_empty() {
-                        self.scheduler
-                            .cancel(self.reader_errs.first().unwrap().to_string());
+                    let res = self.handle_add_chunk(chunk_id, chunk_data);
+                    if res.is_err() || !self.reader_errs.is_empty() {
+                        let err_msg = if let Err(e) = res {
+                            e.to_string()
+                        } else {
+                            self.reader_errs.first().unwrap().to_string()
+                        };
+                        self.scheduler.cancel(err_msg);
                         let remained = self.file_idx - self.reader_errs.len() - self.readers.len();
                         for _ in 0..remained {
                             self.recv_reader();
@@ -429,30 +437,45 @@ impl LoadTaskWorker {
         self.scheduler.clone()
     }
 
-    pub(crate) fn handle_add_chunk(&mut self, chunk_id: u64, chunk_data: Bytes) {
+    pub(crate) fn handle_add_chunk(&mut self, chunk_id: u64, chunk_data: Bytes) -> Result<()> {
         info!("handle add chunk {}, len {}", chunk_id, chunk_data.len());
         if self.handled_chunks.contains(&chunk_id) {
             warn!(
                 "{} skip duplicated chunk {}",
                 self.task_ctx.start_ts, chunk_id
             );
-            return;
+            return Ok(());
         }
         if self.scheduler.is_canceled() {
             warn!(
                 "task {} is canceled, skip add chunk {}",
                 self.task_ctx.start_ts, chunk_id
             );
-            return;
+            return Ok(());
         }
         if self.scheduler.is_finished() {
             warn!(
                 "task {} is finished, skip add chunk {}",
                 self.task_ctx.start_ts, chunk_id
             );
-            return;
+            return Ok(());
         }
         self.handled_chunks.insert(chunk_id);
+
+        if self.task_ctx.inner_key_off.is_none() {
+            let key_len = (&chunk_data[0..]).get_u16_le();
+            let first_key = chunk_data.slice(2..2 + key_len as usize);
+            let region = self.ctx.pd.get_region(first_key.chunk())?;
+            let region_id = region.get_id();
+            let shard_stats = self
+                .ctx
+                .runtime
+                .block_on(get_shard_stats(&self.ctx.pd, region_id))?;
+
+            self.task_ctx.inner_key_off = Some(shard_stats.inner_key_off);
+            self.task_ctx.key_prefix = first_key.slice(..shard_stats.inner_key_off).to_vec();
+        }
+        let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let mut offset = 0;
         while offset < chunk_data.len() {
             let key_len = (&chunk_data[offset..]).get_u16_le();
@@ -463,7 +486,21 @@ impl LoadTaskWorker {
             offset += 4;
             let val = chunk_data.slice(offset..offset + val_len as usize);
             offset += val_len as usize;
-            self.kv_pairs.push(KvPair::new(key, val));
+
+            let key_prefix = key.slice(..inner_key_off);
+            if key_prefix.chunk() != self.task_ctx.key_prefix.as_slice() {
+                let err_msg = format!(
+                    "{} chunk data key prefix inconsistent, first chunk: {:?}, chunk: {:?}",
+                    self.task_ctx.start_ts,
+                    self.task_ctx.key_prefix,
+                    key_prefix.chunk()
+                );
+                error!("{}", err_msg);
+                return Err(Error::CheckError(err_msg));
+            }
+
+            let inner_key = key.slice(inner_key_off..);
+            self.kv_pairs.push(KvPair::new(inner_key, val));
             self.in_mem_size += 2 + key_len as usize + 4 + val_len as usize;
         }
         if self.in_mem_size > self.ctx.max_in_mem_size {
@@ -473,7 +510,7 @@ impl LoadTaskWorker {
             );
             let kv_pairs = mem::take(&mut self.kv_pairs);
             let tx = self.file_tx.clone();
-            let task_ctx = self.task_ctx;
+            let task_ctx = self.task_ctx.clone();
             let file_path = self.file_path(self.file_idx);
             let in_mem_size = self.in_mem_size;
             self.file_idx += 1;
@@ -481,11 +518,13 @@ impl LoadTaskWorker {
                 let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
                 tx.send(res).unwrap();
             });
-            if self.file_idx + FLUSH_FILE_CONCURRENCY > self.readers.len() {
+            if self.file_idx > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
+            {
                 self.recv_reader();
             }
             self.in_mem_size = 0;
         }
+        Ok(())
     }
 
     fn recv_reader(&mut self) {
@@ -499,9 +538,9 @@ impl LoadTaskWorker {
         }
     }
 
-    fn alloc_file_id(&mut self) -> u64 {
+    fn alloc_file_id(&mut self) -> Result<u64> {
         if let Some(id) = self.cached_file_ids.pop() {
-            return id;
+            return Ok(id);
         }
         let start = Instant::now();
         let count = 64;
@@ -511,13 +550,13 @@ impl LoadTaskWorker {
                     let last = ts.into_inner();
                     let first = last - count as u64 + 1;
                     self.cached_file_ids = (first..=last).rev().collect();
-                    return self.cached_file_ids.pop().unwrap();
+                    return Ok(self.cached_file_ids.pop().unwrap());
                 }
                 Err(err) => {
                     error!("failed to allocate file id from PD {:?}", err);
                     std::thread::sleep(Duration::from_secs(1));
                     if start.saturating_elapsed() > ALLOCATE_ID_TIMEOUT {
-                        panic!("allocate file id timeout");
+                        return Err(Error::PdError(err));
                     }
                 }
             }
@@ -543,7 +582,7 @@ impl LoadTaskWorker {
             let kv_pairs = mem::take(&mut self.kv_pairs);
             let reader = flush_to_local_file(
                 kv_pairs,
-                self.task_ctx,
+                self.task_ctx.clone(),
                 self.file_path(self.file_idx),
                 self.in_mem_size,
             )?;
@@ -573,7 +612,11 @@ impl LoadTaskWorker {
                 break;
             }
             let file_id = self.alloc_file_id();
-            self.spawn_build_file(file_id, batch, tx.clone(), compression_type);
+            if let Err(err) = file_id {
+                errs.push(err);
+                break;
+            }
+            self.spawn_build_file(file_id.unwrap(), batch, tx.clone(), compression_type);
             sent_count += 1;
             if sent_count > CREATE_FILE_CONCURRENCY {
                 recv_count += 1;
@@ -617,6 +660,7 @@ impl LoadTaskWorker {
     ) {
         let ctx = self.ctx.clone();
         let start_ts = self.task_ctx.start_ts;
+
         self.ctx.runtime.spawn(async move {
             info!("{} start build sst file {}", start_ts, file_id);
             let mut builder = Builder::new(
@@ -648,8 +692,6 @@ impl LoadTaskWorker {
                 biggest: builder.get_biggest().to_vec(),
                 size: data.len(),
                 keys: entries,
-                encoded_smallest: encode_bytes(builder.get_smallest()),
-                encoded_biggest: encode_bytes(builder.get_biggest()),
             };
             info!("{} finish build sst file {:?}", start_ts, sst_meta);
             let opts = Options::new(0, 0);
@@ -683,7 +725,10 @@ impl LoadTaskWorker {
     }
 
     fn split_regions(&self, split_keys: &[Vec<u8>]) -> Result<Vec<u64>> {
-        info!("{} start split", self.task_ctx.start_ts);
+        info!(
+            "{} start split, keys {:?}",
+            self.task_ctx.start_ts, split_keys
+        );
         let mut retry = 0;
         let mut split_keys = split_keys.to_owned();
         let mut new_regions_id = Vec::with_capacity(split_keys.len());
@@ -740,18 +785,27 @@ impl LoadTaskWorker {
         }
         info!("{} start ingest", self.task_ctx.start_ts);
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
-        let coarse_split_keys = gen_split_keys(&sst_metas, COARSE_SPLIT_SIZE);
+        let key_prefix = self.task_ctx.key_prefix.to_vec();
+        let inner_key_off = self.task_ctx.inner_key_off.unwrap();
+        let coarse_split_keys = gen_split_keys(&key_prefix, &sst_metas, COARSE_SPLIT_SIZE, true);
         let new_regions_id = self.split_regions(&coarse_split_keys)?;
-        for i in 0..coarse_split_keys.len() {
-            let start_key = coarse_split_keys[i].clone();
-            let end_key = if i + 1 == coarse_split_keys.len() {
-                let mut last = sst_metas.last().unwrap().encoded_biggest.clone();
-                last.push(0);
-                last
-            } else {
-                coarse_split_keys[i + 1].clone()
-            };
-            let group_ssts = get_ssts_in_range(&sst_metas, &start_key, &end_key);
+        for i in 0..coarse_split_keys.len() - 1 {
+            let mut encoded_start_key = coarse_split_keys[i].as_slice();
+            let raw_start_key = decode_bytes(&mut encoded_start_key, false).unwrap();
+            let mut encoded_end_key = coarse_split_keys[i + 1].as_slice();
+            let raw_end_key = decode_bytes(&mut encoded_end_key, false).unwrap();
+            let inner_start_key = &raw_start_key[inner_key_off..];
+            let inner_end_key = &raw_end_key[inner_key_off..];
+            let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
+            assert!(
+                !group_ssts.is_empty(),
+                "raw start {:?}, raw end {:?}, inner start {:?}, inner end {:?}, ssts {:?}",
+                raw_start_key,
+                raw_end_key,
+                inner_start_key,
+                inner_end_key,
+                sst_metas
+            );
             self.ingest_group(group_ssts)?;
         }
         let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
@@ -767,21 +821,28 @@ impl LoadTaskWorker {
     }
 
     fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
-        let split_keys = gen_split_keys(&sst_metas, REGION_SIZE);
-        self.split_regions(&split_keys)?;
-        let first_key = sst_metas.first().unwrap().encoded_smallest.clone();
-        let mut last_key = sst_metas.last().unwrap().encoded_biggest.clone();
-        last_key.push(0);
-        let regions =
-            self.ctx
-                .runtime
-                .block_on(self.ctx.pd.scan_regions(first_key, last_key, usize::MAX))?;
+        let key_prefix = self.task_ctx.key_prefix.to_vec();
+        let split_keys = gen_split_keys(&key_prefix, &sst_metas, REGION_SIZE, false);
+        if !split_keys.is_empty() {
+            self.split_regions(&split_keys)?;
+        }
+        let outer_first_key =
+            new_region_key(&key_prefix, sst_metas.first().unwrap().smallest.as_slice());
+        let mut outer_last_key =
+            new_region_key(&key_prefix, sst_metas.last().unwrap().biggest.as_slice());
+        outer_last_key.push(0);
+        let regions = self.ctx.runtime.block_on(self.ctx.pd.scan_regions(
+            outer_first_key,
+            outer_last_key,
+            usize::MAX,
+        ))?;
         info!("scanned regions {:?}", regions);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut msg_cnt = 0;
         for mut pd_region in regions {
             let region = pd_region.get_region();
-            let cs = build_ingest_files(region, &sst_metas, self.task_ctx.start_ts);
+            let cs =
+                build_ingest_files(key_prefix.len(), region, &sst_metas, self.task_ctx.start_ts);
             if cs.get_ingest_files().get_table_creates().is_empty() {
                 continue;
             }
@@ -860,7 +921,10 @@ async fn ingest_files_to_leader(
             let body = hyper::body::to_bytes(resp.into_body()).await?;
             let mut errpb = kvproto::errorpb::Error::new();
             errpb.merge_from_bytes(&body).unwrap();
-            if errpb.has_not_leader() {
+            if errpb.has_region_not_initialized() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            } else if errpb.has_not_leader() {
                 leader = errpb.mut_not_leader().take_leader();
                 if leader.store_id == 0 {
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -871,6 +935,63 @@ async fn ingest_files_to_leader(
             }
         }
         return Ok(());
+    }
+}
+
+async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardStats> {
+    let http_client = hyper::client::Client::new();
+    let mut retry = 0;
+    loop {
+        if retry > MAX_RETRY_TIMES {
+            return Err(Error::Other(format!(
+                "get_shard_stats failed, shard_id: {}",
+                shard_id
+            )));
+        }
+        if retry > 0 {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
+        retry += 1;
+
+        let store_id_res = get_leader_store(pd, shard_id).await;
+        if store_id_res.is_err() {
+            error!("get_shard_stats error: {:?}", store_id_res.unwrap_err());
+            continue;
+        }
+        let store_id = store_id_res.unwrap();
+        let store_res = pd.get_store_async(store_id).await;
+        if store_res.is_err() {
+            error!("get_shard_stats error: {:?}", store_res.unwrap_err());
+            continue;
+        }
+        let store = store_res.unwrap();
+        let uri = Uri::from_str(&format!(
+            "http://{}/kvengine/{}",
+            &store.status_address, shard_id
+        ))
+        .unwrap();
+        let req = Request::get(uri).body(Body::from(""))?;
+        match http_client.request(req).await {
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    let body = hyper::body::to_bytes(resp.into_body()).await?;
+                    let shard_stats: ShardStats = serde_json::from_slice(&body).unwrap();
+                    if shard_stats.id == 0 {
+                        continue;
+                    }
+                    return Ok(shard_stats);
+                } else {
+                    continue;
+                }
+            }
+            Err(e) => {
+                error!(
+                    "get_shard_stats failed, shard_id: {}, error: {:?}",
+                    shard_id, e
+                );
+                continue;
+            }
+        }
     }
 }
 
@@ -893,10 +1014,15 @@ async fn get_leader_store(pd: &Arc<dyn PdClient>, region_id: u64) -> Result<u64>
 }
 
 fn build_ingest_files(
+    inner_key_off: usize,
     region: &metapb::Region,
     sst_metas: &[SstMeta],
     start_ts: u64,
 ) -> kvenginepb::ChangeSet {
+    let raw_start_key = raw_start_key(region);
+    let inner_start_key = &raw_start_key[inner_key_off..];
+    let raw_end_key = raw_end_key(region);
+    let inner_end_key = &raw_end_key[inner_key_off..];
     let mut cs = kvenginepb::ChangeSet::default();
     cs.set_shard_id(region.get_id());
     cs.set_shard_ver(region.get_region_epoch().get_version());
@@ -908,10 +1034,10 @@ fn build_ingest_files(
         .push(start_ts.to_le_bytes().to_vec());
     let table_creates = ingest_files.mut_table_creates();
     for sst_meta in sst_metas {
-        if sst_meta.encoded_biggest < region.start_key {
+        if sst_meta.biggest.as_slice() < inner_start_key {
             continue;
         }
-        if !region.end_key.is_empty() && sst_meta.encoded_smallest >= region.end_key {
+        if !inner_end_key.is_empty() && sst_meta.smallest.as_slice() >= inner_end_key {
             break;
         }
         let mut table_create = kvenginepb::TableCreate::new();
@@ -925,27 +1051,51 @@ fn build_ingest_files(
     cs
 }
 
-fn gen_split_keys(ssts: &[SstMeta], split_size: usize) -> Vec<Vec<u8>> {
-    let mut keys = vec![ssts.first().unwrap().encoded_smallest.clone()];
+fn gen_split_keys(
+    key_prefix: &[u8],
+    ssts: &[SstMeta],
+    split_size: usize,
+    include_bound: bool,
+) -> Vec<Vec<u8>> {
+    let mut keys = vec![];
+    if include_bound {
+        keys.push(new_region_key(
+            key_prefix,
+            ssts.first().unwrap().smallest.as_slice(),
+        ));
+    }
     let mut size = 0;
     for sst in ssts {
         if size > split_size {
-            keys.push(sst.encoded_smallest.clone());
+            keys.push(new_region_key(key_prefix, sst.smallest.as_slice()));
             size = 0;
         }
         size += sst.size;
     }
+    if include_bound {
+        // split at last key so the last region will not be split by other concurrent
+        // load_data and get epoch not match error.
+        let mut last_key = ssts.last().unwrap().biggest.to_vec();
+        last_key.push(0);
+        keys.push(new_region_key(key_prefix, last_key.as_slice()));
+    }
     keys
+}
+
+fn new_region_key(key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
+    let mut key = key_prefix.to_vec();
+    key.extend_from_slice(raw_key);
+    encode_bytes(&key)
 }
 
 fn get_ssts_in_range(ssts: &[SstMeta], start: &[u8], end: &[u8]) -> Vec<SstMeta> {
     let position = ssts
-        .binary_search_by(|sst| sst.encoded_smallest.as_slice().cmp(start))
+        .binary_search_by(|sst| sst.smallest.as_slice().cmp(start))
         .unwrap();
     let mut matched = vec![];
     for i in position..ssts.len() {
         let sst = &ssts[i];
-        if sst.encoded_smallest.as_slice() >= end {
+        if !end.is_empty() && sst.smallest.as_slice() >= end {
             break;
         }
         matched.push(sst.clone())
@@ -1123,7 +1273,7 @@ impl LoadDataManager {
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
-        let mut worker = LoadTaskWorker::new(self.ctx.clone(), task_ctx);
+        let mut worker = LoadTaskWorker::new(self.ctx.clone(), task_ctx.clone());
         let scheduler = worker.get_scheduler();
         std::thread::spawn(move || {
             worker.run();
