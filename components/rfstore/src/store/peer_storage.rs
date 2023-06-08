@@ -782,7 +782,7 @@ pub fn collect_prefix_regions(
         }
         let engine_meta = match load_raft_engine_meta(raft, peer_id) {
             Some(cs) => cs,
-            None => return None,
+            None => continue,
         };
         let snap = engine_meta.get_snapshot();
         let start = snap.get_outer_start();

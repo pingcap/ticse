@@ -63,6 +63,7 @@ use tikv::{
     },
 };
 use tikv_util::{
+    codec::bytes::decode_bytes,
     future::paired_future_callback,
     logger::set_log_level,
     metrics::{dump, dump_to},
@@ -227,11 +228,26 @@ impl StatusServer {
         Ok(make_response(StatusCode::OK, body))
     }
 
-    fn load_raft_state(rf: &RfEngine, peer_id: u64, key: &[u8]) -> RaftState {
-        let raft_state_val = rf.get_state(peer_id, key).expect("raft state not found");
+    fn load_raft_state(rf: &RfEngine, peer_id: u64, key: &[u8]) -> Option<RaftState> {
+        let raft_state_val = match rf.get_state(peer_id, key) {
+            Some(val) => val,
+            None => {
+                error!("failed to load raft state");
+                return None;
+            }
+        };
         let mut raft_state = RaftState::default();
         raft_state.unmarshal(&raft_state_val);
-        raft_state
+        Some(raft_state)
+    }
+
+    fn load_store_ident(rf: &RfEngine) -> StoreIdent {
+        let mut store_ident = StoreIdent::default();
+        let data = rf
+            .get_state(0, rfengine::STORE_IDENT_KEY)
+            .unwrap_or_default();
+        store_ident.merge_from_bytes(data.chunk()).unwrap();
+        store_ident
     }
 
     fn write_engine_meta(
@@ -252,8 +268,10 @@ impl StatusServer {
                 )));
             }
         };
-        let start_key = region_local_state.get_region().get_start_key();
-        let end_key = region_local_state.get_region().get_end_key();
+        let mut enc_start_key = region_local_state.get_region().get_start_key();
+        let mut enc_end_key = region_local_state.get_region().get_end_key();
+        let start_key = decode_bytes(&mut enc_start_key, false).unwrap();
+        let end_key = decode_bytes(&mut enc_end_key, false).unwrap();
 
         let mut cs = kvenginepb::ChangeSet::new();
         cs.set_shard_id(region_id);
@@ -641,7 +659,8 @@ impl StatusServer {
         })
     }
 
-    // URI: /unsafe_recover/clear?[keyspace_id=xxx[&table_id=xxx]&]region_id=xxx
+    // URI: /unsafe_recover/clear?cluster_id=xxx&[keyspace_id=xxx[&table_id=xxx]][&
+    // region_id=xxx]
     async fn unsafe_recover(
         req: Request<Body>,
         rf: rfengine::RfEngine,
@@ -654,6 +673,18 @@ impl StatusServer {
         }
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let cluster_id = query_pairs.get("cluster_id");
+        if cluster_id.is_none() {
+            return Ok(bad_request_resp("cluster_id not found"));
+        }
+        let cluster_id = match u64::from_str(cluster_id.unwrap()) {
+            Ok(cluster_id) => cluster_id,
+            Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
+        };
+        let store_ident = Self::load_store_ident(&rf);
+        if cluster_id != store_ident.cluster_id {
+            return Ok(bad_request_resp("cluster_id not match"));
+        }
         let region_id = query_pairs.get("region_id");
         let keyspace_id = query_pairs.get("keyspace_id");
         let table_id = query_pairs.get("table_id");
@@ -695,16 +726,32 @@ impl StatusServer {
             return Ok(bad_request_resp("query parameters invalid"));
         };
 
+        let target_regions_len = target_regions.len();
         let mut wb = WriteBatch::new();
         for (peer_id, region_id, region_version) in target_regions {
             let shard_stats = engine.get_shard_stat(region_id);
-            if shard_stats.id == 0 {
+            info!(
+                "unsafe recover region {} peer {} shard_stats {:?}",
+                region_id, peer_id, shard_stats
+            );
+            if shard_stats.id != 0 {
                 return Ok(bad_request_resp(
                     format!("region {} not in blacklist", region_id).as_str(),
                 ));
             }
             let raft_state_key = raft_state_key(region_version);
-            let old_raft_state = Self::load_raft_state(&rf, peer_id, &raft_state_key);
+            let old_raft_state = match Self::load_raft_state(&rf, peer_id, &raft_state_key) {
+                Some(state) => state,
+                None => {
+                    return Ok(bad_request_resp(
+                        format!(
+                            "region {} peer {} raft state not exists",
+                            region_id, peer_id
+                        )
+                        .as_str(),
+                    ));
+                }
+            };
             let raft_state_last_index = old_raft_state.get_last_index();
             let raft_log_last_index = rf.get_last_index(peer_id).unwrap_or(RAFT_INIT_LOG_INDEX);
             let last_index = std::cmp::max(raft_state_last_index, raft_log_last_index);
@@ -777,7 +824,10 @@ impl StatusServer {
         }
 
         rf.write(wb).unwrap();
-        Ok(make_response(StatusCode::OK, "region(s) clear success"))
+        Ok(make_response(
+            StatusCode::OK,
+            format!("{} region(s) clear success", target_regions_len),
+        ))
     }
 
     async fn backup_rfengine(
