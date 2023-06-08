@@ -228,8 +228,9 @@ impl StatusServer {
         Ok(make_response(StatusCode::OK, body))
     }
 
-    fn load_raft_state(rf: &RfEngine, peer_id: u64, key: &[u8]) -> Option<RaftState> {
-        let raft_state_val = match rf.get_state(peer_id, key) {
+    fn load_raft_state(rf: &RfEngine, peer_id: u64, ver: u64) -> Option<RaftState> {
+        let key = raft_state_key(ver);
+        let raft_state_val = match rf.get_state(peer_id, key.chunk()) {
             Some(val) => val,
             None => {
                 error!("failed to load raft state");
@@ -250,7 +251,7 @@ impl StatusServer {
         store_ident
     }
 
-    fn write_engine_meta(
+    fn write_empty_engine_meta(
         rf: &RfEngine,
         wb: &mut WriteBatch,
         peer_id: u64,
@@ -309,7 +310,7 @@ impl StatusServer {
         wb: &mut WriteBatch,
         peer_id: u64,
         region_id: u64,
-        key: &[u8],
+        ver: u64,
         index: u64,
         term: u64,
     ) -> RaftState {
@@ -320,7 +321,8 @@ impl StatusServer {
         rs_val.put_u64_le(index);
         rs_val.put_u64_le(index);
         let rs = rs_val.freeze();
-        wb.set_state(peer_id, region_id, key, rs.chunk());
+        let key = raft_state_key(ver);
+        wb.set_state(peer_id, region_id, key.chunk(), rs.chunk());
         let mut raft_state = RaftState::default();
         raft_state.unmarshal(rs.chunk());
         raft_state
@@ -739,8 +741,8 @@ impl StatusServer {
                     format!("region {} not in blacklist", region_id).as_str(),
                 ));
             }
-            let raft_state_key = raft_state_key(region_version);
-            let old_raft_state = match Self::load_raft_state(&rf, peer_id, &raft_state_key) {
+
+            let old_raft_state = match Self::load_raft_state(&rf, peer_id, region_version) {
                 Some(state) => state,
                 None => {
                     return Ok(bad_request_resp(
@@ -783,7 +785,7 @@ impl StatusServer {
             // Add a delta to term 3 make sure it's greater than term in pd cache.
             let term = std::cmp::max(raft_log_term, meta_term) + 3;
 
-            let _ = match Self::write_engine_meta(
+            let _ = match Self::write_empty_engine_meta(
                 &rf,
                 &mut wb,
                 peer_id,
@@ -813,7 +815,7 @@ impl StatusServer {
                 &mut wb,
                 peer_id,
                 region_id,
-                raft_state_key.chunk(),
+                region_version,
                 last_index,
                 term,
             );

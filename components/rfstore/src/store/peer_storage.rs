@@ -799,10 +799,7 @@ pub fn load_region_state(
     ver: u64,
 ) -> Option<RegionLocalState> {
     let region_state_key = region_state_key(ver);
-    let region_state_val = match rf.get_state(peer_id, region_state_key.chunk()) {
-        Some(val) => val,
-        None => return None,
-    };
+    let region_state_val = rf.get_state(peer_id, region_state_key.chunk())?;
     let mut region_local_state = RegionLocalState::new();
     region_local_state
         .merge_from_bytes(&region_state_val)
