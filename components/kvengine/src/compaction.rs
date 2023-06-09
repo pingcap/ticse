@@ -865,8 +865,9 @@ impl Engine {
             num_l0_entries += l0.entries();
         }
         let max_non_blob_size = num_l0_entries * self.opts.min_blob_size as u64;
-        let bt_config = if total_size > max_non_blob_size
-            && (total_size - max_non_blob_size) as usize > self.opts.blob_table_target_size
+        let bt_config = if self.opts.blob_table_target_size == 0
+            || (total_size >= max_non_blob_size // in case of overflow
+                && (total_size - max_non_blob_size) as usize > self.opts.blob_table_target_size)
         {
             info!(
                 "{} using blob store in L0 compaction, total size {} > max non blob size {}",
