@@ -263,7 +263,7 @@ pub trait PdClient: Send + Sync {
     }
 
     /// Watching keyspace safepoint
-    fn watch_gc_safepoint_v2(&self,revision: i64) -> Result<ClientSStreamReceiver<WatchGcSafePointV2Response>> {
+    fn watch_gc_safepoint_v2(&self,_revision: i64) -> Result<ClientSStreamReceiver<WatchGcSafePointV2Response>> {
         unimplemented!();
     }
 
@@ -450,6 +450,11 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
+    /// Scatters the Regions across the cluster by Region id.
+    fn scatter_regions_by_id(&self, _: Vec<u64>) -> Result<()> {
+        unimplemented!();
+    }
+
     /// Registers a handler to the client, which will be invoked after
     /// reconnecting to PD.
     ///
@@ -491,6 +496,10 @@ pub trait PdClient: Send + Sync {
         unimplemented!()
     }
 
+    fn get_min_tso(&self) -> Result<TimeStamp> {
+        unimplemented!()
+    }
+
     /// Set a service safe point.
     fn update_service_safe_point(
         &self,
@@ -513,6 +522,24 @@ pub trait PdClient: Send + Sync {
 
     /// Region's Leader uses this to report buckets to PD.
     fn report_region_buckets(&self, _bucket_stat: &BucketStat, _period: Duration) -> PdFuture<()> {
+        unimplemented!();
+    }
+
+    /// tikv-worker uses this to load data.
+    fn split_regions(&self, _keys: Vec<Vec<u8>>) -> PdFuture<Vec<u64>> {
+        unimplemented!();
+    }
+
+    fn split_and_scatter_regions(&self, _keys: Vec<Vec<u8>>) -> PdFuture<()> {
+        unimplemented!();
+    }
+
+    fn scan_regions(
+        &self,
+        _key: Vec<u8>,
+        _end_key: Vec<u8>,
+        _limit: usize,
+    ) -> PdFuture<Vec<pdpb::Region>> {
         unimplemented!();
     }
 }

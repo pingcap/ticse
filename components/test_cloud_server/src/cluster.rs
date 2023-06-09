@@ -8,11 +8,11 @@ use std::{
     time::Duration,
 };
 
-use cloud_server::TiKVServer;
+use cloud_server::TikvServer;
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
-use kvengine::{dfs::DFS, ShardStats};
+use kvengine::{dfs::Dfs, ShardStats};
 use kvproto::{
     kvrpcpb::{Mutation, Op},
     raft_cmdpb::RaftCmdRequest,
@@ -21,36 +21,43 @@ use pd_client::PdClient;
 use rfstore::{store::Callback, RaftStoreRouter};
 use security::SecurityManager;
 use tempfile::TempDir;
-use test_raftstore::{find_peer, TestPdClient};
-use tikv::{config::TiKvConfig, import::SstImporter};
+use test_pd_client::TestPdClient;
+use test_raftstore::find_peer;
+use tikv::{config::TikvConfig, import::SstImporter};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
+    info,
     thread_group::GroupProperties,
     time::Instant,
 };
 
-use crate::{client::ClusterClient, scheduler::Scheduler};
+use crate::{
+    client::{ClusterClient, RefStore},
+    keyspace::{ClusterKeyspaceClient, KeyspaceManager},
+    scheduler::Scheduler,
+};
 
 #[allow(dead_code)]
 pub struct ServerCluster {
-    // node_id -> server.
-    servers: HashMap<u16, TiKVServer>,
+    servers: HashMap<u16 /* node_id */, TikvServer>,
     tmp_dir: TempDir,
     env: Arc<Environment>,
     pd_client: Arc<TestPdClient>,
     security_mgr: Arc<SecurityManager>,
-    dfs: Option<Arc<dyn DFS>>,
+    dfs: Option<Arc<dyn Dfs>>,
     channels: HashMap<u64, Channel>,
-    ref_store: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>,
+    ref_store: Arc<Mutex<RefStore>>,
     schedule_lock: Arc<DashMap<u64, Arc<Mutex<()>>>>,
+    confs: HashMap<u16 /* node_id */, TikvConfig>,
+    keyspace_manager: KeyspaceManager,
 }
 
 impl ServerCluster {
-    // The node id is statically assigned, the temp dir and server address are calculated by
-    // the node id.
+    // The node id is statically assigned, the temp dir and server address are
+    // calculated by the node id.
     pub fn new<F>(nodes: Vec<u16>, update_conf: F) -> ServerCluster
     where
-        F: Fn(u16, &mut TiKvConfig),
+        F: Fn(u16, &mut TikvConfig),
     {
         tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
         let mut cluster = Self {
@@ -63,6 +70,8 @@ impl ServerCluster {
             channels: HashMap::new(),
             ref_store: Arc::new(Mutex::new(HashMap::new())),
             schedule_lock: Arc::new(DashMap::new()),
+            confs: Default::default(),
+            keyspace_manager: Default::default(),
         };
         for node_id in nodes {
             cluster.start_node(node_id, &update_conf);
@@ -71,17 +80,17 @@ impl ServerCluster {
         cluster
     }
 
-    fn prepare_dfs(config: &TiKvConfig) -> Arc<dyn DFS> {
+    fn prepare_dfs(config: &TikvConfig) -> Arc<dyn Dfs> {
         let dfs_conf = &config.dfs;
         if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
             || dfs_conf.s3_endpoint == "local"
         {
             let local_path = PathBuf::from(&config.storage.data_dir).join(Path::new("local"));
-            Arc::new(kvengine::dfs::LocalFS::new(&local_path))
+            Arc::new(kvengine::dfs::LocalFs::new(&local_path))
         } else if dfs_conf.s3_endpoint == "memory" {
-            Arc::new(kvengine::dfs::InMemFS::new())
+            Arc::new(kvengine::dfs::InMemFs::new())
         } else {
-            Arc::new(kvengine::dfs::S3FS::new(
+            Arc::new(kvengine::dfs::S3Fs::new(
                 dfs_conf.prefix.clone(),
                 dfs_conf.s3_endpoint.clone(),
                 dfs_conf.s3_key_id.clone(),
@@ -92,16 +101,22 @@ impl ServerCluster {
         }
     }
 
+    /// `update_conf` is based on the existed config.
     pub fn start_node<F>(&mut self, node_id: u16, update_conf: F)
     where
-        F: Fn(u16, &mut TiKvConfig),
+        F: Fn(u16, &mut TikvConfig),
     {
-        let mut config = new_test_config(self.tmp_dir.path(), node_id);
+        let mut config = if let Some(config) = self.confs.remove(&node_id) {
+            config
+        } else {
+            new_test_config(self.tmp_dir.path(), node_id)
+        };
         update_conf(node_id, &mut config);
-        std::fs::create_dir_all(&config.storage.data_dir).unwrap();
+        self.confs.insert(node_id, config.clone());
 
+        std::fs::create_dir_all(&config.storage.data_dir).unwrap();
         let dfs = self.dfs.get_or_insert_with(|| Self::prepare_dfs(&config));
-        let mut server = TiKVServer::setup(
+        let mut server = TikvServer::setup(
             config,
             self.security_mgr.clone(),
             self.env.clone(),
@@ -144,6 +159,16 @@ impl ServerCluster {
         if let Some(node) = self.servers.remove(&node_id) {
             node.stop();
         }
+    }
+
+    pub fn restart_node(&mut self, node_id: u16, stop_dur: Duration) {
+        let store_id = self.get_store_id(node_id);
+        self.stop_node(node_id);
+        info!("node {} (store {}) stopped", node_id, store_id);
+
+        std::thread::sleep(stop_dur);
+        self.start_node(node_id, |_, _| {});
+        info!("node {} (store {}) restarted", node_id, store_id);
     }
 
     pub fn get_kvengine(&self, node_id: u16) -> kvengine::Engine {
@@ -192,7 +217,7 @@ impl ServerCluster {
                     return;
                 }
             }
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(1000));
         }
         panic!("region is not replicated");
     }
@@ -274,6 +299,14 @@ impl ServerCluster {
         }
     }
 
+    pub fn new_keyspace_client(&self) -> ClusterKeyspaceClient {
+        ClusterKeyspaceClient::new(self.new_client(), self.keyspace_manager.clone())
+    }
+
+    pub fn keyspace_manager(&self) -> &KeyspaceManager {
+        &self.keyspace_manager
+    }
+
     pub fn new_scheduler(&self) -> Scheduler {
         Scheduler {
             pd: self.pd_client.clone(),
@@ -297,8 +330,8 @@ impl ServerCluster {
     }
 }
 
-pub fn new_test_config(base_dir: &Path, node_id: u16) -> TiKvConfig {
-    let mut config = TiKvConfig::default();
+pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
+    let mut config = TikvConfig::default();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
     config.server.cluster_id = 1;
     config.server.addr = node_addr(node_id);
@@ -308,6 +341,7 @@ pub fn new_test_config(base_dir: &Path, node_id: u16) -> TiKvConfig {
     config.dfs.s3_endpoint = "memory".to_string();
     config.dfs.zstd_compression_level = "3".to_string();
     config.raft_store.raft_base_tick_interval = ReadableDuration::millis(10);
+    config.raft_store.raft_election_timeout_ticks = 50;
     config.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(20);
     config.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
     config.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
@@ -319,16 +353,21 @@ pub fn new_test_config(base_dir: &Path, node_id: u16) -> TiKvConfig {
     config.rocksdb.writecf.target_file_size_base = ReadableSize::kb(32);
     config.rocksdb.max_background_jobs = 2;
     config.rocksdb.max_sub_compactions = 1;
-    config.raft_engine.mut_config().target_file_size.0 = ReadableSize::kb(128).0;
+    config.rfengine.target_file_size = ReadableSize::kb(128);
+    config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
     config
 }
 
+// Keep away from 20xxx ports to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.
+// TODO: Remove this work around.
 fn node_addr(node_id: u16) -> String {
-    format!("127.0.0.1:2{:04}", node_id)
+    format!("127.0.0.1:{}", node_id + 21000)
 }
 
+// Keep away from 3xxxx ports to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.
+// TODO: Remove this work around.
 fn node_status_addr(node_id: u16) -> String {
-    format!("127.0.0.1:3{:04}", node_id)
+    format!("127.0.0.1:{}", node_id + 25000)
 }
 
 pub fn put_mut(key: &str, val: &str) -> Mutation {
@@ -369,6 +408,29 @@ where
     false
 }
 
+/// A extended version of `try_wait` which can save and return an extra value
+/// from `f`.
+pub fn try_wait_result<F, T, E>(mut f: F, seconds: usize) -> (std::result::Result<(), E>, T)
+where
+    F: FnMut() -> (std::result::Result<(), E>, T),
+{
+    let begin = Instant::now_coarse();
+    let timeout = Duration::from_secs(seconds as u64);
+    let mut last_err = None;
+    let mut last_val = None;
+    while begin.saturating_elapsed() < timeout {
+        match f() {
+            (Ok(()), val) => return (Ok(()), val),
+            (Err(err), val) => {
+                last_err = Some(err);
+                last_val = Some(val);
+                sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    (Err(last_err.unwrap()), last_val.unwrap())
+}
+
 #[derive(Default, Debug)]
 pub struct ClusterDataStats {
     regions: HashMap<u64, RegionShardStats>,
@@ -394,6 +456,14 @@ impl ClusterDataStats {
         Ok(())
     }
 
+    pub fn check_leader(&self) -> Result<(), String> {
+        for stats in self.regions.values() {
+            let map_err_fn = |e| format!("err {} stats: {:?}", e, stats);
+            stats.get_leader_stats().map_err(map_err_fn)?;
+        }
+        Ok(())
+    }
+
     pub fn iter_shard_stats(&self, mut f: impl FnMut(u64, &ShardStats) -> bool) {
         for region in self.regions.values() {
             for (&store_id, shard) in &region.shard_stats {
@@ -402,6 +472,48 @@ impl ClusterDataStats {
                 }
             }
         }
+    }
+
+    fn get_region_shard_stats(&self, region_id: u64) -> Option<&ShardStats> {
+        self.regions
+            .get(&region_id)
+            .map(|stats| stats.shard_stats.values().next().unwrap())
+    }
+
+    pub fn check_buckets(&self, pd_client: &TestPdClient, bucket_size: u64) -> Result<(), String> {
+        let regions = pd_client.get_all_regions();
+        for region in regions {
+            let region_id = region.get_id();
+            let region_shard_stats = self.get_region_shard_stats(region_id).unwrap();
+            let shard_size = region_shard_stats.total_size;
+            if shard_size == 0 {
+                continue;
+            }
+            if let Some(buckets) = pd_client.get_buckets(region_id) {
+                for i in 1..buckets.meta.keys.len() {
+                    let prev_key = &buckets.meta.keys[i - 1];
+                    let key = &buckets.meta.keys[i];
+                    if !key.is_empty() {
+                        assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
+                    }
+                }
+                let expected_bucket_count = (shard_size + bucket_size - 1) / bucket_size;
+                let actual_bucket_count = buckets.meta.sizes.len() as u64;
+                let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
+                if !(0.3..=3.0).contains(&ratio) {
+                    return Err(format!(
+                        "region {} buckets {:?}, shard size {}, expected {}, actual {}",
+                        region_id, buckets, shard_size, expected_bucket_count, actual_bucket_count
+                    ));
+                };
+            } else {
+                return Err(format!(
+                    "region {} no buckets, shard size {}",
+                    region_id, shard_size
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -443,12 +555,16 @@ impl RegionShardStats {
         Ok(())
     }
 
-    fn check_healthy(&self) -> Result<(), String> {
+    fn get_leader_stats(&self) -> Result<&ShardStats, String> {
         let item = self.shard_stats.values().find(|stats| stats.active);
         if item.is_none() {
             return Err("no leader".into());
         }
-        let stats = item.unwrap();
+        Ok(item.unwrap())
+    }
+
+    fn check_healthy(&self) -> Result<(), String> {
+        let stats = self.get_leader_stats()?;
         if stats.mem_table_count > 1 {
             return Err(format!(
                 "mem table count {} too large",
@@ -460,7 +576,7 @@ impl RegionShardStats {
         }
         if stats.compaction_score > 2.0 {
             return Err(format!(
-                "compaction score {} too large",
+                "compaction score too large: {}",
                 stats.compaction_score
             ));
         }

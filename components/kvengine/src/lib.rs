@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+#![feature(hash_drain_filter)]
 #![cfg_attr(test, feature(test))]
 #[cfg(test)]
 extern crate test;
@@ -38,6 +39,8 @@ mod tests;
 pub use apply::*;
 pub use compaction::*;
 use concat_iterator::ConcatIterator;
+#[cfg(test)]
+pub use dfs::Tagging;
 pub use engine::*;
 pub use error::*;
 use flush::*;

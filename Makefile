@@ -44,7 +44,9 @@ ENABLE_FEATURES ?=
 # Note that enabling frame-pointer means that the Rust standard library will
 # be recompiled.
 ifndef TIKV_FRAME_POINTER
-export TIKV_FRAME_POINTER=1
+	ifneq ($(shell uname -s),Darwin)
+		export TIKV_FRAME_POINTER=1
+	endif
 endif
 
 ifeq ($(TIKV_FRAME_POINTER),1)
@@ -455,7 +457,7 @@ x-build-dist-debug:
 	bash scripts/run-cargo.sh
 
 test-cloud-engine:
-	cargo test -p kvengine -p rfstore -p rfengine -p cse-ctl -p test_cloud_server --tests
+	cargo test -p kvengine -p rfstore -p rfengine -p native_br -p cse-ctl -p test_cloud_server --tests
 
 test-cloud-engine-integration:
 	# --test-threads=1 to run test case in serial for stability.

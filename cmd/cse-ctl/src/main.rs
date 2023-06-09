@@ -3,31 +3,33 @@
 #[macro_use]
 extern crate serde_derive;
 
+mod backup;
+mod check_table;
 mod dfsgc;
+mod restore;
 mod truncate_ts;
 mod unsafe_recover;
 
 use std::{env, fs::OpenOptions, io};
 
-use clap::{Parser, Subcommand};
-use cse_ctl::{
-    backup::{execute_backup, BackupArgs},
-    restore::{execute_restore_command, RestoreCommand},
-};
+use clap::{Args, Parser, Subcommand};
 use slog::Drain;
 
 use crate::{
-    dfsgc::{execute_dfsgc, DFSGCArgs},
+    backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
+    check_table::{execute_check_table, CheckTableArgs},
+    dfsgc::{execute_dfsgc, DfsGcArgs},
+    restore::{execute_restore_command, RestoreCommand},
     truncate_ts::{execute_truncate_ts, TruncateTsArgs},
     unsafe_recover::{execute_unsafe_recover, UnsafeRecoverArgs},
-    Commands::{Backup, Restore, TruncateTs, UnsafeRecover, DFSGC},
+    Commands::*,
 };
 
 fn main() {
     init_logger();
     let x: Cli = Cli::parse();
     match x.command {
-        DFSGC(dfsgc_arg) => {
+        DfsGc(dfsgc_arg) => {
             execute_dfsgc(dfsgc_arg);
         }
         UnsafeRecover(unsafe_recover) => {
@@ -41,6 +43,12 @@ fn main() {
         }
         TruncateTs(args) => {
             execute_truncate_ts(args);
+        }
+        CheckTable(args) => {
+            execute_check_table(args);
+        }
+        Show(args) => {
+            execute_show(args);
         }
     }
 }
@@ -86,8 +94,9 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Commands {
     /// Scan and mark the unused DFS files as deleted.
-    DFSGC(DFSGCArgs),
-    /// Unsafely recover the cluster by directly modifying the data on the raft engine.
+    DfsGc(DfsGcArgs),
+    /// Unsafely recover the cluster by directly modifying the data on the raft
+    /// engine.
     UnsafeRecover(UnsafeRecoverArgs),
     /// Backup backups the cluster.
     Backup(BackupArgs),
@@ -95,4 +104,28 @@ pub enum Commands {
     Restore(RestoreCommand),
     /// Truncate newer data than given ts
     TruncateTs(TruncateTsArgs),
+    /// CheckTable check data consistency on each table.
+    CheckTable(CheckTableArgs),
+    /// Show some information.
+    Show(ShowArgs),
+}
+
+#[derive(Args)]
+pub struct ShowArgs {
+    #[clap(subcommand)]
+    command: ShowCommands,
+}
+
+#[derive(Subcommand)]
+enum ShowCommands {
+    /// Show the backup meta data.
+    Backup(ShowBackupArgs),
+}
+
+fn execute_show(args: ShowArgs) {
+    match args.command {
+        ShowCommands::Backup(args) => {
+            execute_show_backup(args);
+        }
+    }
 }

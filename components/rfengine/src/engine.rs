@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt::{Display, Formatter},
     fs,
-    fs::{create_dir_all, OpenOptions},
+    fs::{create_dir_all, File, OpenOptions},
     ops::{Deref, DerefMut},
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
@@ -25,6 +25,7 @@ use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{info, mpsc::Sender, time::Instant, warn};
 
 use crate::{
+    config::Config,
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{manifest_path, persist_change_set, Manifest},
     metrics::*,
@@ -35,7 +36,8 @@ use crate::{
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
-/// It stores part of raft logs and states(key/value pair) in memory and persists them to disk.
+/// It stores part of raft logs and states(key/value pair) in memory and
+/// persists them to disk.
 ///
 /// A typical directory structure is:
 ///   .
@@ -51,33 +53,36 @@ pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
 ///
 /// # Memory Layout
 ///
-/// `RfEngine` contains all raft group states and non-truncated logs in memory, so that it
-/// can get raft logs quickly.
+/// `RfEngine` contains all raft group states and non-truncated logs in memory,
+/// so that it can get raft logs quickly.
 ///
 /// # WAL
 ///
-/// `RfEngine` writes all raft groups' logs and states to a WAL file sequentially.
-/// When the WAL file size exceeds the threshold, it triggers rotation and switching to a new WAL file.
-/// The name of a WAL file is `{epoch}.wal`. Epoch increases when rotating.
+/// `RfEngine` writes all raft groups' logs and states to a WAL file
+/// sequentially. When the WAL file size exceeds the threshold, it triggers
+/// rotation and switching to a new WAL file. The name of a WAL file is
+/// `{epoch}.wal`. Epoch increases when rotating.
 ///
 /// ## Rotation
 ///
 /// Rotation splits the data of a WAL file to several files:
-///   - `{epoch}.states`: Contains **all** raft groups states, not just states in the corresponding WAL file.
+///   - `{epoch}.states`: Contains **all** raft groups states, not just states
+///     in the corresponding WAL file.
 ///   The old states file will be removed after rewriting.
 ///
-///   - `{epoch}_{region_id}_{first_log_index}_{last_log_index}.rlog`: Contains logs in
+///   - `{epoch}_{region_id}_{first_log_index}_{last_log_index}.rlog`: Contains
+///     logs in
 ///   [first_log_index, last_log_index) of a single raft group.
 ///
-/// After splitting, the WAL file is moved to the `recycle` directory for later use.
-/// `RfEngine` recycles old WAL files for better I/O performance. To distinguish between
-/// old data and new data, the data format of WAL contains epoch, i.e., valid data's epoch equals the
-/// epoch in the WAL file name.
+/// After splitting, the WAL file is moved to the `recycle` directory for later
+/// use. `RfEngine` recycles old WAL files for better I/O performance. To
+/// distinguish between old data and new data, the data format of WAL contains
+/// epoch, i.e., valid data's epoch equals the epoch in the WAL file name.
 ///
 /// # Garbage Collection
 ///
-/// Raft logs that has been applied and persisted to FSM can be truncated. All in-memory logs and `rlog` files before the
-/// truncated index will be removed.
+/// Raft logs that has been applied and persisted to FSM can be truncated. All
+/// in-memory logs and `rlog` files before the truncated index will be removed.
 #[derive(Clone)]
 pub struct RfEngine {
     core: Arc<RfEngineCore>,
@@ -92,8 +97,8 @@ impl Deref for RfEngine {
 }
 
 impl RfEngine {
-    pub fn open(dir: &Path, wal_size: usize, compression_threshold: usize) -> Result<Self> {
-        let core = RfEngineCore::open(dir, wal_size, compression_threshold)?;
+    pub fn open(dir: &Path, cfg: &Config) -> Result<Self> {
+        let core = RfEngineCore::open(dir, cfg)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -102,6 +107,8 @@ impl RfEngine {
 
 pub struct RfEngineCore {
     pub dir: PathBuf,
+
+    pub wal_sync_dir: Option<PathBuf>,
 
     pub(crate) writer: Mutex<WalWriter>,
 
@@ -122,20 +129,26 @@ pub(crate) struct WorkerHandle {
 }
 
 impl RfEngineCore {
-    fn open(dir: &Path, wal_size: usize, compression_threshold: usize) -> Result<Self> {
-        maybe_create_wal_files(dir)?;
+    fn open(dir: &Path, cfg: &Config) -> Result<Self> {
+        let wal_size = cfg.target_file_size.0 as usize;
+        let compression_threshold = cfg.batch_compression_threshold.0 as usize;
+        let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
+        init_wal_files(dir, wal_sync_dir.as_ref())?;
         let engine_id = Arc::new(AtomicU64::new(0));
         let manifest = Manifest::open(dir, engine_id.clone())?;
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let compacted_epoch = Arc::new(AtomicU32::new(manifest.epoch_id));
+        let wal_dir = wal_sync_dir.as_deref().unwrap_or(dir);
         let writer = WalWriter::new(
-            dir,
+            wal_dir,
             wal_size,
             compression_threshold,
             compacted_epoch.clone(),
+            false,
         );
         let mut en = Self {
             dir: dir.to_owned(),
+            wal_sync_dir,
             peers: Default::default(),
             dependants: Default::default(),
             writer: Mutex::new(writer),
@@ -146,14 +159,38 @@ impl RfEngineCore {
             }),
             engine_id,
         };
-        en.load(&manifest)?;
+        let async_offset = en.load(&manifest)?;
         {
-            let mut worker = Worker::new(dir.to_owned(), rx, manifest, compacted_epoch);
+            let async_wal_writer = if en.is_async_wal_enabled() {
+                let mut async_wal_writer = WalWriter::new(
+                    dir,
+                    wal_size,
+                    compression_threshold,
+                    compacted_epoch.clone(),
+                    true,
+                );
+                async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
+                Some(async_wal_writer)
+            } else {
+                None
+            };
+            let mut worker = Worker::new(
+                dir.to_owned(),
+                rx,
+                manifest,
+                compacted_epoch,
+                cfg.worker_rate_limit.0 as usize,
+                async_wal_writer,
+            );
             let join_handle = thread::spawn(move || worker.run());
             en.worker_handle.lock().unwrap().handle = Some(join_handle);
         }
 
         Ok(en)
+    }
+
+    pub(crate) fn wal_dir(&self) -> &Path {
+        self.wal_sync_dir.as_ref().unwrap_or(&self.dir)
     }
 
     pub(crate) fn get_or_init_peer_data(
@@ -195,18 +232,19 @@ impl RfEngineCore {
         ENGINE_APPLY_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
     }
 
-    /// Persists the write batch to WAL. It can be used in another thread to implement async I/O,
-    /// i.e., call `apply` in the main thread and call `persist` in the I/O thread.
+    /// Persists the write batch to WAL. It can be used in another thread to
+    /// implement async I/O, i.e., call `apply` in the main thread and call
+    /// `persist` in the I/O thread.
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now_coarse();
         let mut writer = self.writer.lock().unwrap();
         let epoch_id = writer.epoch_id;
-        for data in wb.peers.values() {
-            writer.append_region_data(data);
-        }
-        let (size, rotated) = writer.flush()?;
+        let (size, rotated) = writer.write_batch(&wb)?;
         if rotated {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
+        }
+        if self.is_async_wal_enabled() {
+            self.task_sender.send(Task::Write(wb)).unwrap();
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(size)
@@ -242,7 +280,8 @@ impl RfEngineCore {
         })
     }
 
-    /// Get the value of the last state key with the `prefix`. `prefix` must be non-empty.
+    /// Get the value of the last state key with the `prefix`. `prefix` must be
+    /// non-empty.
     pub fn get_last_state_with_prefix(&self, peer_id: u64, prefix: &[u8]) -> Option<Bytes> {
         debug_assert!(!prefix.is_empty());
         let peer_data = self.peers.get(&peer_id)?;
@@ -260,8 +299,8 @@ impl RfEngineCore {
             .map(|(_, v)| v.clone())
     }
 
-    /// Iterates states of the region in order or in desc order if `desc` is true until `f` returns
-    /// error.
+    /// Iterates states of the region in order or in desc order if `desc` is
+    /// true until `f` returns error.
     pub fn iterate_peer_states<F>(&self, peer_id: u64, desc: bool, mut f: F)
     where
         F: FnMut(&[u8], &[u8]),
@@ -284,8 +323,8 @@ impl RfEngineCore {
         }
     }
 
-    /// Iterates stats of all regions in order or in desc order if `desc` is true and breaks one
-    /// regions iteration if `f` returns false.
+    /// Iterates stats of all regions in order or in desc order if `desc` is
+    /// true and breaks one regions iteration if `f` returns false.
     pub fn iterate_all_states<F>(&self, desc: bool, mut f: F)
     where
         F: FnMut(u64, u64, &[u8], &[u8]) -> bool,
@@ -320,11 +359,12 @@ impl RfEngineCore {
         }
     }
 
-    /// After split and before the new region is initially flushed, the old region's raft log
-    /// can not be truncated, otherwise, it would not be able to recover the new region.
-    /// So we can call `add_dependent` after split to protect the raft log.
-    /// After the new region is initially flushed or re-ingested or destroyed, call
-    /// `remove_dependent` to resume truncating the raft log.
+    /// After split and before the new region is initially flushed, the old
+    /// region's raft log can not be truncated, otherwise, it would not be
+    /// able to recover the new region. So we can call `add_dependent` after
+    /// split to protect the raft log. After the new region is initially
+    /// flushed or re-ingested or destroyed, call `remove_dependent` to
+    /// resume truncating the raft log.
     pub fn add_dependent(&self, region_id: u64, dependent_id: u64) {
         let hs_ref = self.dependants.entry(region_id).or_default();
         let mut hs = hs_ref.write().unwrap();
@@ -414,7 +454,8 @@ impl RfEngineCore {
             .unwrap_or_default()
     }
 
-    /// Returns the index that truncating to the given index can limit the memory usage to size.
+    /// Returns the index that truncating to the given index can limit the
+    /// memory usage to size.
     pub fn index_to_truncate_to_size(&self, peer_id: u64, size: usize) -> u64 {
         self.peers
             .get(&peer_id)
@@ -443,7 +484,8 @@ impl RfEngineCore {
             let is_truncated = peer_data.truncated_idx == TRUNCATE_ALL_INDEX;
             id_pairs.push((peer_data.peer_id, peer_data.region_id, is_truncated));
         }
-        // ensure the newer peer_id appear after the older peer_id, so it can replace older.
+        // ensure the newer peer_id appear after the older peer_id, so it can replace
+        // older.
         id_pairs.sort_by(|(peer_a, ..), (peer_b, ..)| peer_a.cmp(peer_b));
         for (peer_id, region_id, truncated) in id_pairs {
             if truncated {
@@ -502,9 +544,17 @@ impl RfEngineCore {
     }
 
     pub fn backup(&self, mut task: BackupTask) {
-        let writer = self.writer.lock().unwrap();
-        task.file_off = writer.file_off;
+        if !self.is_async_wal_enabled() {
+            // Note: when async wal is enabled, `file_off` is acquired from
+            // `async_wal_writer` in worker.
+            let writer = self.writer.lock().unwrap();
+            task.file_off = writer.file_off;
+        }
         self.task_sender.send(Task::Backup(task)).unwrap();
+    }
+
+    pub(crate) fn is_async_wal_enabled(&self) -> bool {
+        self.wal_sync_dir.is_some()
     }
 }
 
@@ -555,11 +605,12 @@ fn restore_keyspace_raft_logs(
     let (_, rlog_meta_data) = raft_meta_data.first().unwrap();
     let mut raft_meta = StoreRaftLogBackupMeta::default();
     raft_meta.merge_from_bytes(rlog_meta_data.chunk()).unwrap();
-    let keyspace_meta = raft_meta
-        .raft_logs
-        .get(&keyspace_id)
-        .expect("keyspace is not found in backup files");
-    let raft_files = keyspace_meta.get_files();
+    let keyspace_meta = raft_meta.raft_logs.get(&keyspace_id);
+    if keyspace_meta.is_none() {
+        info!("There is no raft log files for keyspace {}", keyspace_id);
+        return;
+    }
+    let raft_files = keyspace_meta.unwrap().get_files();
     info!(
         "Restore {} raft files for keyspace {}",
         raft_files.len(),
@@ -602,7 +653,7 @@ pub fn restore(
         .iter()
         .find(|x| x.store_id == store_id)
         .expect("store not found");
-    maybe_create_wal_files(dir).unwrap();
+    init_wal_files(dir, None).unwrap();
     let wal_chunks = store_meta.get_wal_chunks();
     if !wal_chunks.is_empty() {
         let keys: Vec<(String, GetObjectOptions)> = wal_chunks
@@ -644,16 +695,68 @@ pub fn restore(
     }
 }
 
-pub(crate) fn maybe_create_wal_files(dir: &Path) -> Result<()> {
+pub(crate) fn init_wal_files(dir: &Path, wal_sync_dir: Option<&PathBuf>) -> Result<()> {
     if !dir.exists() {
         create_dir_all(dir)?;
     }
-    // create 4 wal files and always reuse them, so we never need to sync dir on writer thread.
+    open_wal_files(dir)?;
+    if wal_sync_dir.is_none() {
+        return Ok(());
+    }
+    let wal_sync_dir = wal_sync_dir.unwrap();
+    if !wal_sync_dir.exists() {
+        create_dir_all(wal_sync_dir)?;
+    }
+    // upgrade_mark file is used to make the upgrade procedure idempotent.
+    // In case the upgrade process is interrupted, we can resume it later.
+    let upgrade_mark_file = upgrade_mark_file_path(dir);
+    if !upgrade_mark_file.exists() {
+        if all_wal_files_exists(wal_sync_dir.as_path()) {
+            return Ok(()); // already upgraded.
+        }
+        File::create(upgrade_mark_file.as_path())?;
+    }
+    copy_wal_files(dir, wal_sync_dir.as_path())?;
+    fs::remove_file(upgrade_mark_file.as_path())?;
+    file_system::sync_dir(dir)?;
+    Ok(())
+}
+
+fn upgrade_mark_file_path(dir: &Path) -> PathBuf {
+    dir.join("upgrade_mark")
+}
+
+fn open_wal_files(dir: &Path) -> Result<()> {
+    // create 4 wal files and always reuse them, so we never need to sync dir on
+    // writer thread.
     for i in 0..4 {
-        let file_path = dir.join(format!("{}.wal", i));
+        let file_path = wal_file_path(dir, i);
         let _ = open_direct_file(&file_path, true)?;
     }
     file_system::sync_dir(dir)?;
+    Ok(())
+}
+
+fn wal_file_path(dir: &Path, idx: usize) -> PathBuf {
+    dir.join(format!("{}.wal", idx))
+}
+
+fn all_wal_files_exists(dir: &Path) -> bool {
+    for i in 0..4 {
+        if !wal_file_path(dir, i).exists() {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_wal_files(dir: &Path, wal_sync_dir: &Path) -> Result<()> {
+    for i in 0..4 {
+        let src_file_path = wal_file_path(dir, i);
+        let dst_file_path = wal_file_path(wal_sync_dir, i);
+        fs::copy(src_file_path, dst_file_path)?;
+    }
+    file_system::sync_dir(wal_sync_dir)?;
     Ok(())
 }
 
@@ -676,6 +779,10 @@ impl PeerMeta {
         assert_eq!(self.region_id, other.region_id);
         if self.truncated_idx < other.truncated_idx {
             self.truncated_idx = other.truncated_idx;
+            info!(
+                "{} update truncate to {}",
+                other.region_id, other.truncated_idx
+            );
         }
         for (key, val) in &other.states {
             if keep_empty || !val.is_empty() {
@@ -744,7 +851,10 @@ impl PeerData {
             self.truncated_idx = truncated_index;
             truncated_blocks.extend(self.raft_logs.truncate(truncated_index));
         }
-        if self.truncated_idx == TRUNCATE_ALL_INDEX && truncated_index > 0 {
+        if self.truncated_idx == TRUNCATE_ALL_INDEX
+            && truncated_index > 0
+            && truncated_index != TRUNCATE_ALL_INDEX
+        {
             warn!(
                 "region: {} peer:{} restore truncate all index to index {}",
                 self.region_id, self.peer_id, truncated_index,
@@ -830,9 +940,7 @@ impl Display for PeerTag {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap, fs, fs::OpenOptions, io::BufReader, os::unix::prelude::FileExt,
-    };
+    use std::{collections::HashMap, fs::OpenOptions, io::BufReader, os::unix::prelude::FileExt};
 
     use bytes::{BufMut, BytesMut};
     use engine_traits::Error as TraitError;
@@ -847,9 +955,8 @@ mod tests {
     fn test_rfengine() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
-        let wal_size = 128 * 1024_usize;
-        let compression_threshold = 8 * 1024_usize;
-        let engine = RfEngine::open(tmp_dir.path(), wal_size, compression_threshold).unwrap();
+        let cfg = Config::new(128 * 1024_usize);
+        let engine = RfEngine::open(tmp_dir.path(), &cfg).unwrap();
         let mut wb = WriteBatch::new();
         for peer_id in 1..=10_u64 {
             let (key, val) = make_state_kv(2, 1);
@@ -901,7 +1008,7 @@ mod tests {
         engine.stop_worker();
 
         for _ in 0..2 {
-            let engine = RfEngine::open(tmp_dir.path(), wal_size, compression_threshold).unwrap();
+            let engine = RfEngine::open(tmp_dir.path(), &cfg).unwrap();
             let mut wb = WriteBatch::new();
             for &(peer_id, region_id, truncated_idx) in truncated_regions.iter() {
                 wb.truncate_raft_log(peer_id, region_id, truncated_idx);
@@ -1060,7 +1167,8 @@ mod tests {
         const STATE_PREFIX: u8 = b'p';
 
         let dir = tempfile::tempdir().unwrap();
-        let engine = RfEngine::open(dir.path(), 128 * 1024, 8 * 1024).unwrap();
+        let cfg = Config::new(128 * 1024);
+        let engine = RfEngine::open(dir.path(), &cfg).unwrap();
 
         // Write 10 logs and states to 2 region.
         let mut data_map = HashMap::new();
@@ -1080,7 +1188,7 @@ mod tests {
                 states.insert(state_key.to_vec(), state_val.to_vec());
             }
         }
-        assert!(engine.write(wb).is_ok());
+        engine.write(wb).unwrap();
 
         assert_eq!(engine.get_term(1, 1), Some(1));
         assert_eq!(engine.get_term(1, 11), None);
@@ -1232,9 +1340,9 @@ mod tests {
     fn test_rfengine_wal() {
         let tmp_dir = tempfile::tempdir().unwrap();
         let wal_size = 128 * 1024_usize;
-        let compression_threshold = 8 * 1024_usize;
         let dir_path = tmp_dir.path();
-        let engine = RfEngine::open(dir_path, wal_size, compression_threshold).unwrap();
+        let cfg = Config::new(wal_size);
+        let engine = RfEngine::open(dir_path, &cfg).unwrap();
         let mut wb = WriteBatch::new();
         for peer_id in 1..=10_u64 {
             let (key, val) = make_state_kv(2, 1);
@@ -1255,7 +1363,7 @@ mod tests {
         assert_eq!(engine.peers.len(), 10);
         engine.stop_worker();
         for _ in 0..2 {
-            let engine = RfEngine::open(dir_path, wal_size, compression_threshold).unwrap();
+            let engine = RfEngine::open(dir_path, &cfg).unwrap();
             assert_eq!(engine.peers.len(), 10);
             engine.stop_worker();
         }
@@ -1268,15 +1376,15 @@ mod tests {
         };
         for ep in compacted_epoch + 1..=current_epoch {
             let filename = wal_file_name(dir_path, ep);
-            let mut it = WALIterator::new(dir_path.to_owned(), ep);
-            let fd = fs::File::open(filename.clone()).unwrap();
+            let mut it = WalIterator::new(dir_path.to_owned(), ep, None);
+            let fd = file_system::File::open(filename.clone()).unwrap();
             let mut buf_reader = BufReader::new(fd);
             let wal_header = it.check_wal_header(&mut buf_reader).unwrap();
             let mut offsets = vec![it.offset];
             loop {
                 match it.read_batch(&mut buf_reader, &wal_header) {
                     Err(err) => {
-                        if let Error::EOF = err {
+                        if let Error::Eof = err {
                             break;
                         }
                         panic!("{:?}", err);
@@ -1298,7 +1406,7 @@ mod tests {
                         buf[*pos] += 1;
                         fd.write_all_at(buf.as_ref(), *offset).unwrap();
                         fd.sync_data().unwrap();
-                        assert!(RfEngine::open(dir_path, wal_size, compression_threshold).is_err());
+                        assert!(RfEngine::open(dir_path, &cfg).is_err());
                         buf[*pos] -= 1;
                         fd.write_all_at(buf.as_ref(), *offset).unwrap();
                         fd.sync_data().unwrap();
@@ -1313,8 +1421,8 @@ mod tests {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let wal_size = 4096 * 10;
-        let compression_threshold = 8 * 1024_usize;
-        let engine = RfEngine::open(tmp_dir.path(), wal_size, compression_threshold).unwrap();
+        let cfg = Config::new(wal_size);
+        let engine = RfEngine::open(tmp_dir.path(), &cfg).unwrap();
         for i in 1..=50 {
             let mut wb = WriteBatch::new();
             wb.append_raft_log(1, 2, &make_log_data(i, 128));
@@ -1361,5 +1469,52 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn test_init_wal_files() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        init_wal_files(tmp_dir.path(), None).unwrap();
+        let check_file_exists = |path: &Path| {
+            for idx in 0..4 {
+                assert!(wal_file_path(path, idx).exists());
+            }
+        };
+        check_file_exists(tmp_dir.path());
+
+        let file_contents: Vec<String> = (0..4).map(|i| format!("wal {}", i)).collect();
+        let write_files = |path: &Path| {
+            for idx in 0..4 {
+                let wal_file_path = wal_file_path(path, idx);
+                fs::write(wal_file_path.as_path(), file_contents[idx].as_bytes()).unwrap();
+            }
+        };
+        write_files(tmp_dir.path());
+        File::create(manifest_path(tmp_dir.path())).unwrap();
+
+        // upgrade to use wal_sync_dir
+        let wal_sync_dir = tmp_dir.path().join("wal_sync_dir");
+        init_wal_files(tmp_dir.path(), Some(&wal_sync_dir)).unwrap();
+        assert!(!upgrade_mark_file_path(tmp_dir.path()).exists());
+        let check_files = || {
+            for idx in 0..4 {
+                let async_wal_file_path = wal_file_path(tmp_dir.path(), idx);
+                assert!(async_wal_file_path.exists());
+                let sync_wal_file_path = wal_file_path(&wal_sync_dir, idx);
+                assert!(sync_wal_file_path.exists());
+                let data = fs::read_to_string(sync_wal_file_path.as_path()).unwrap();
+                assert_eq!(data, file_contents[idx]);
+            }
+        };
+        check_files();
+
+        // simulate upgrade interrupted.
+        write_files(tmp_dir.path());
+        fs::remove_file(wal_file_path(wal_sync_dir.as_path(), 3)).unwrap();
+        File::create(upgrade_mark_file_path(tmp_dir.path())).unwrap();
+
+        // init_wal_files again should recover from the interrupted upgrade.
+        init_wal_files(tmp_dir.path(), Some(&wal_sync_dir)).unwrap();
+        check_files();
     }
 }

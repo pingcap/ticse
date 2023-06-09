@@ -1,7 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp,
     collections::VecDeque,
     ffi::CString,
     marker::Unpin,
@@ -25,7 +24,10 @@ use futures::{
     Future, Sink,
 };
 use futures_timer::Delay;
-use grpcio::{Channel, ChannelBuilder, ClientCStreamReceiver, ClientCStreamSender, Environment, RpcStatusCode, WriteFlags};
+use grpcio::{
+    Channel, ChannelBuilder, ClientCStreamReceiver, ClientCStreamSender, Environment,
+    RpcStatusCode, WriteFlags,
+};
 use kvproto::{
     raft_serverpb::{Done, RaftMessage},
     tikvpb::{BatchRaftMessage, TikvClient},
@@ -123,7 +125,8 @@ impl Queue {
         self.buf.pop()
     }
 
-    /// Same as `try_pop` but register interest on readiness when `None` is returned.
+    /// Same as `try_pop` but register interest on readiness when `None` is
+    /// returned.
     ///
     /// The method should be called in polling context. If the queue is empty,
     /// it will register current polling task for notifications.
@@ -230,8 +233,8 @@ impl Buffer for BatchMessageBuffer {
         if let Some(new_cfg) = self.cfg_tracker.any_new() {
             self.cfg = new_cfg.clone();
         }
-        // To avoid building too large batch, we limit each batch's size. Since `msg_size`
-        // is estimated, `GRPC_SEND_MSG_BUF` is reserved for errors.
+        // To avoid building too large batch, we limit each batch's size. Since
+        // `msg_size` is estimated, `GRPC_SEND_MSG_BUF` is reserved for errors.
         if self.size > 0
             && (self.size + msg_size + self.cfg.raft_client_grpc_send_msg_buffer
                 >= self.cfg.max_grpc_send_msg_len as usize
@@ -340,18 +343,16 @@ fn grpc_error_is_unimplemented(e: &grpcio::Error) -> bool {
 }
 
 /// Struct tracks the lifetime of a `raft` or `batch_raft` RPC.
-struct AsyncRaftSender<R, M, B> {
+struct AsyncRaftSender<M, B> {
     sender: ClientCStreamSender<M>,
     queue: Arc<Queue>,
     buffer: B,
-    router: R,
     addr: String,
     flush_timeout: Option<Delay>,
 }
 
-impl<R, M, B> AsyncRaftSender<R, M, B>
+impl<M, B> AsyncRaftSender<M, B>
 where
-    R: RaftStoreRouter + 'static,
     B: Buffer<OutputMessage = M>,
 {
     fn fill_msg(&mut self, ctx: &Context<'_>) {
@@ -365,9 +366,8 @@ where
     }
 }
 
-impl<R, M, B> Future for AsyncRaftSender<R, M, B>
+impl<M, B> Future for AsyncRaftSender<M, B>
 where
-    R: RaftStoreRouter + Unpin + 'static,
     B: Buffer<OutputMessage = M> + Unpin,
 {
     type Output = grpcio::Result<()>;
@@ -406,7 +406,8 @@ where
                     RAFT_MESSAGE_FLUSH_COUNTER.full.inc_by(1);
                 }
 
-                // So either enough messages are batched up or don't need to wait or wait timeouts.
+                // So either enough messages are batched up or don't need to wait or wait
+                // timeouts.
                 s.flush_timeout.take();
                 ready!(Poll::Ready(s.buffer.flush(&mut s.sender)))?;
                 continue;
@@ -428,17 +429,16 @@ enum RaftCallRes {
     Disconnected,
 }
 
-struct RaftCall<R, M, B> {
-    sender: AsyncRaftSender<R, M, B>,
+struct RaftCall<M, B> {
+    sender: AsyncRaftSender<M, B>,
     receiver: ClientCStreamReceiver<Done>,
     lifetime: Option<oneshot::Sender<RaftCallRes>>,
     store_id: u64,
 }
 
-impl<R, M, B> RaftCall<R, M, B>
-    where
-        R: RaftStoreRouter + Unpin + 'static,
-        B: Buffer<OutputMessage = M> + Unpin,
+impl<M, B> RaftCall<M, B>
+where
+    B: Buffer<OutputMessage = M> + Unpin,
 {
     async fn poll(&mut self) {
         let res = futures::join!(&mut self.sender, &mut self.receiver);
@@ -589,7 +589,6 @@ where
                 sender: batch_sink,
                 queue: self.queue.clone(),
                 buffer: BatchMessageBuffer::new(&self.builder.cfg, self.builder.loads.clone()),
-                router: self.builder.router.clone(),
                 addr,
                 flush_timeout: None,
             },
@@ -612,7 +611,6 @@ where
                 sender: sink,
                 queue: self.queue.clone(),
                 buffer: MessageBuffer::new(),
-                router: self.builder.router.clone(),
                 addr,
                 flush_timeout: None,
             },
@@ -890,9 +888,9 @@ where
 
     /// Sends a message.
     ///
-    /// If the message fails to be sent, false is returned. Returning true means the message is
-    /// enqueued to buffer. Caller is expected to call `flush` to ensure all buffered messages
-    /// are sent out.
+    /// If the message fails to be sent, false is returned. Returning true means
+    /// the message is enqueued to buffer. Caller is expected to call
+    /// `flush` to ensure all buffered messages are sent out.
     pub fn send(&mut self, msg: RaftMessage) -> result::Result<(), DiscardReason> {
         let store_id = msg.get_to_peer().store_id;
         let grpc_raft_conn_num = self.builder.cfg.value().grpc_raft_conn_num as u64;

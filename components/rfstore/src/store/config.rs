@@ -11,7 +11,8 @@ use time::Duration as TimeDuration;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 pub struct Config {
-    // minimizes disruption when a partitioned node rejoins the cluster by using a two phase election.
+    // minimizes disruption when a partitioned node rejoins the cluster by using a two phase
+    // election.
     #[online_config(skip)]
     pub prevote: bool,
 
@@ -41,12 +42,13 @@ pub struct Config {
     /// the peer is considered to be down and is reported to PD.
     pub max_peer_down_duration: ReadableDuration,
 
-    /// If the leader of a peer is missing for longer than max_leader_missing_duration,
-    /// the peer would ask pd to confirm whether it is valid in any region.
-    /// If the peer is stale and is not valid in any region, it will destroy itself.
+    /// If the leader of a peer is missing for longer than
+    /// max_leader_missing_duration, the peer would ask pd to confirm
+    /// whether it is valid in any region. If the peer is stale and is not
+    /// valid in any region, it will destroy itself.
     pub max_leader_missing_duration: ReadableDuration,
-    /// Similar to the max_leader_missing_duration, instead it will log warnings and
-    /// try to alert monitoring systems, if there is any.
+    /// Similar to the max_leader_missing_duration, instead it will log warnings
+    /// and try to alert monitoring systems, if there is any.
     pub abnormal_leader_missing_duration: ReadableDuration,
     pub peer_stale_state_check_interval: ReadableDuration,
 
@@ -94,10 +96,9 @@ pub struct Config {
 
     pub region_bucket_size: ReadableSize,
 
-    // Interval of scheduling a tick to report region buckets.
-    pub report_region_buckets_tick_interval: ReadableDuration,
-
     pub apply_pool_size: usize,
+
+    pub enable_inner_key_offset: bool,
 }
 
 impl Default for Config {
@@ -129,7 +130,6 @@ impl Default for Config {
             region_split_keys: 2_560_000,
             enable_region_bucket: false,
             region_bucket_size: ReadableSize::mb(96),
-            report_region_buckets_tick_interval: ReadableDuration::secs(10),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
             local_file_gc_timeout: ReadableDuration::minutes(30),
@@ -140,6 +140,7 @@ impl Default for Config {
             consistency_check_interval: ReadableDuration::secs(0),
             channel_capacity: 40960,
             apply_pool_size: 3,
+            enable_inner_key_offset: false,
         }
     }
 }
@@ -196,7 +197,6 @@ impl Config {
         }
         cfg.enable_region_bucket = old_cop.enable_region_bucket;
         cfg.region_bucket_size = old_cop.region_bucket_size;
-        cfg.report_region_buckets_tick_interval = old.report_region_buckets_tick_interval;
 
         cfg.apply_pool_size = old.apply_batch_system.pool_size;
         cfg.local_file_gc_tick_interval = old.local_file_gc_tick_interval;

@@ -107,9 +107,15 @@ dependencies = [
 
 [[package]]
 name = "arbitrary"
-version = "0.4.0"
+version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16971f2f0ce65c5cf2a1546cc6a0af102ecb11e265ddaa9433fb3e5bfdf676a4"
+checksum = "db55d72333851e17d572bec876e390cd3b11eb1ef53ae821dd9f3b653d2b4569"
+
+[[package]]
+name = "arbitrary"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e90af4de65aa7b293ef2d09daff88501eb254f58edde2e1ac02c82d873eadad"
 
 [[package]]
 name = "arc-swap"
@@ -1111,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "cloud_server"
-version = "6.1.0"
+version = "6.5.0"
 dependencies = [
  "api_version",
  "async-stream 0.2.0",
@@ -1129,7 +1135,7 @@ dependencies = [
  "engine_rocks",
  "engine_traits",
  "error_code",
- "fail 0.4.0",
+ "fail 0.5.0",
  "file_system",
  "flate2",
  "fs2",
@@ -1501,29 +1507,25 @@ dependencies = [
 name = "cse-ctl"
 version = "0.1.0"
 dependencies = [
- "bstr",
- "byteorder",
+ "api_version",
+ "async-trait",
  "bytes",
  "chrono",
  "clap 3.2.22",
- "cloud_server",
- "engine_traits",
- "etcd-client",
- "file_system",
+ "farmhash",
  "futures 0.3.15",
- "grpcio",
  "hex 0.4.2",
  "http",
  "hyper",
- "itertools",
  "kvengine",
  "kvenginepb",
  "kvproto",
+ "native_br",
  "pd_client",
  "protobuf",
  "rfengine",
- "rfenginepb",
  "rfstore",
+ "schema",
  "security",
  "serde",
  "serde_derive",
@@ -1532,13 +1534,12 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
- "tempdir",
- "thiserror",
- "tikv",
- "tikv-client",
+ "tidb_query_datatype",
  "tikv_util",
  "tokio",
  "toml",
+ "txn_types",
+ "url",
 ]
 
 [[package]]
@@ -1671,6 +1672,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dirs"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca3aa72a6f96ea37bbc5aa912f6788242832f75369bdfdadcb0e38423f100059"
+dependencies = [
+ "dirs-sys",
+]
+
+[[package]]
 name = "dirs-next"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1688,6 +1698,17 @@ checksum = "b98cf8ebf19c3d1b223e151f99a4f9f0690dca41414773390fc824184ac833e1"
 dependencies = [
  "cfg-if 1.0.0",
  "dirs-sys-next",
+]
+
+[[package]]
+name = "dirs-sys"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b1d1d91c932ef41c0f2663aa8b0ca0342d444d842c06914aa0a7e352d0bada6"
+dependencies = [
+ "libc 0.2.132",
+ "redox_users",
+ "winapi 0.3.9",
 ]
 
 [[package]]
@@ -2745,13 +2766,14 @@ dependencies = [
 
 [[package]]
 name = "honggfuzz"
-version = "0.5.47"
+version = "0.5.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3de2c3273ef7735df1c5a72128ca85b1d20105b9aac643cdfd7a6e581311150"
+checksum = "848e9c511092e0daa0a35a63e8e6e475a3e8f870741448b9f6028d69b142f18e"
 dependencies = [
- "arbitrary",
+ "arbitrary 1.2.3",
  "lazy_static",
- "memmap",
+ "memmap2",
+ "rustc_version 0.4.0",
 ]
 
 [[package]]
@@ -3068,10 +3090,12 @@ dependencies = [
  "dashmap 4.0.2",
  "dyn-clone",
  "engine_panic",
+ "engine_rocks",
  "engine_traits",
  "fail 0.5.0",
  "farmhash",
  "file_system",
+ "filetime",
  "fslock",
  "futures 0.3.15",
  "hex 0.4.2",
@@ -3091,6 +3115,7 @@ dependencies = [
  "protobuf",
  "quick-xml 0.23.1",
  "rand 0.8.5",
+ "regex",
  "rocksdb",
  "rusoto_core",
  "rusoto_credential",
@@ -3107,9 +3132,11 @@ dependencies = [
  "tidb_query_common",
  "tikv_alloc",
  "tikv_util",
+ "time",
  "tokio",
  "tracker",
  "txn_types",
+ "url",
  "xorf",
  "zstd-sys",
 ]
@@ -3224,11 +3251,11 @@ checksum = "8371e4e5341c3a96db127eb2465ac681ced4c433e01dd0e938adbef26ba93ba5"
 
 [[package]]
 name = "libfuzzer-sys"
-version = "0.3.1"
+version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb789afcc589a08928d1e466087445ab740a0f70a2ee23d9349a0e3723d65e1b"
+checksum = "fcf184a4b6b274f82a5df6b357da6055d3e82272327bba281c28bbba6f1664ef"
 dependencies = [
- "arbitrary",
+ "arbitrary 0.4.7",
  "cc",
 ]
 
@@ -3429,16 +3456,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2dffe52ecf27772e601905b7522cb4ef790d2cc203488bbd0e2fe85fcb74566d"
 dependencies = [
  "libc 0.2.132",
-]
-
-[[package]]
-name = "memmap"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6585fd95e7bb50d6cc31e20d4cf9afb4e2ba16c5846fc76793f11218da9c475b"
-dependencies = [
- "libc 0.2.132",
- "winapi 0.3.9",
 ]
 
 [[package]]
@@ -3673,6 +3690,52 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "tempfile",
+]
+
+[[package]]
+name = "native_br"
+version = "0.0.1"
+dependencies = [
+ "api_version",
+ "bstr",
+ "byteorder",
+ "bytes",
+ "chrono",
+ "cloud_server",
+ "engine_traits",
+ "etcd-client",
+ "file_system",
+ "futures 0.3.15",
+ "grpcio",
+ "hex 0.4.2",
+ "http",
+ "hyper",
+ "itertools",
+ "kvengine",
+ "kvenginepb",
+ "kvproto",
+ "lazy_static",
+ "pd_client",
+ "protobuf",
+ "regex",
+ "rfengine",
+ "rfenginepb",
+ "rfstore",
+ "security",
+ "serde",
+ "serde_derive",
+ "serde_ignored",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "slog-term",
+ "tempdir",
+ "thiserror",
+ "tikv",
+ "tikv-client",
+ "tikv_util",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -5292,7 +5355,7 @@ dependencies = [
  "engine_rocks",
  "engine_traits",
  "error_code",
- "fail 0.4.0",
+ "fail 0.5.0",
  "fs2",
  "futures 0.3.15",
  "futures-util",
@@ -5623,6 +5686,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "977a7519bff143a44f842fd07e80ad1329295bd71686457f18e496736f4bf9bf"
 dependencies = [
  "parking_lot 0.12.0",
+]
+
+[[package]]
+name = "schema"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "kvengine",
+ "serde",
+ "serde_derive",
+ "serde_ignored",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "slog-term",
+ "tikv_util",
 ]
 
 [[package]]
@@ -6420,13 +6500,13 @@ dependencies = [
 
 [[package]]
 name = "tempfile"
-version = "3.2.0"
+version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dac1c663cfc93810f88aed9b8941d48cabf856a1b111c29a40439018d870eb22"
+checksum = "5cdb1ef4eaeeaddc8fbd371e5017057064af0911902ef36b39801f67cc6d79e4"
 dependencies = [
  "cfg-if 1.0.0",
+ "fastrand",
  "libc 0.2.132",
- "rand 0.8.5",
  "redox_syscall 0.2.11",
  "remove_dir_all",
  "winapi 0.3.9",
@@ -6483,22 +6563,29 @@ dependencies = [
 name = "test_cloud_server"
 version = "0.1.0"
 dependencies = [
+ "api_version",
  "bytes",
  "cloud_server",
  "dashmap 4.0.2",
+ "engine_traits",
  "futures 0.3.15",
  "grpcio",
+ "hex 0.4.2",
  "hyper",
  "kvengine",
  "kvproto",
+ "log_wrappers",
  "pd_client",
+ "quick-xml 0.23.1",
  "rand 0.8.5",
+ "regex",
  "rfengine",
  "rfstore",
  "security",
  "slog",
  "slog-global",
  "tempfile",
+ "test_pd_client",
  "test_raftstore",
  "test_util",
  "tikv",
@@ -6506,6 +6593,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "zipf 7.0.0",
 ]
 
 [[package]]
@@ -6678,7 +6766,6 @@ dependencies = [
  "criterion-cpu-time",
  "criterion-perf-events",
  "crossbeam",
- "cse-ctl",
  "encryption",
  "engine_rocks",
  "engine_rocks_helper",
@@ -6695,9 +6782,11 @@ dependencies = [
  "keys",
  "kvengine",
  "kvproto",
+ "lazy_static",
  "libc 0.2.132",
  "log_wrappers",
  "more-asserts",
+ "native_br",
  "online_config",
  "panic_hook",
  "paste",
@@ -7075,13 +7164,13 @@ dependencies = [
  "uuid 0.8.2",
  "walkdir",
  "yatp",
- "zipf",
+ "zipf 6.1.0",
 ]
 
 [[package]]
 name = "tikv-client"
 version = "0.1.0"
-source = "git+http://github.com/tikv/client-rust.git?rev=a04e5510a726102d8e1a6b4b029c6e215fd46aa8#a04e5510a726102d8e1a6b4b029c6e215fd46aa8"
+source = "git+http://github.com/tikv/client-rust.git?rev=a675082f7569a305100ee5605ebee756d3c346b9#a675082f7569a305100ee5605ebee756d3c346b9"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -7112,7 +7201,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-common"
 version = "0.1.0"
-source = "git+http://github.com/tikv/client-rust.git?rev=a04e5510a726102d8e1a6b4b029c6e215fd46aa8#a04e5510a726102d8e1a6b4b029c6e215fd46aa8"
+source = "git+http://github.com/tikv/client-rust.git?rev=a675082f7569a305100ee5605ebee756d3c346b9#a675082f7569a305100ee5605ebee756d3c346b9"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
@@ -7128,7 +7217,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-pd"
 version = "0.1.0"
-source = "git+http://github.com/tikv/client-rust.git?rev=a04e5510a726102d8e1a6b4b029c6e215fd46aa8#a04e5510a726102d8e1a6b4b029c6e215fd46aa8"
+source = "git+http://github.com/tikv/client-rust.git?rev=a675082f7569a305100ee5605ebee756d3c346b9#a675082f7569a305100ee5605ebee756d3c346b9"
 dependencies = [
  "async-trait",
  "futures 0.3.15",
@@ -7141,7 +7230,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-proto"
 version = "0.1.0"
-source = "git+http://github.com/tikv/client-rust.git?rev=a04e5510a726102d8e1a6b4b029c6e215fd46aa8#a04e5510a726102d8e1a6b4b029c6e215fd46aa8"
+source = "git+http://github.com/tikv/client-rust.git?rev=a675082f7569a305100ee5605ebee756d3c346b9#a675082f7569a305100ee5605ebee756d3c346b9"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
@@ -7154,7 +7243,7 @@ dependencies = [
 [[package]]
 name = "tikv-client-store"
 version = "0.1.0"
-source = "git+http://github.com/tikv/client-rust.git?rev=a04e5510a726102d8e1a6b4b029c6e215fd46aa8#a04e5510a726102d8e1a6b4b029c6e215fd46aa8"
+source = "git+http://github.com/tikv/client-rust.git?rev=a675082f7569a305100ee5605ebee756d3c346b9#a675082f7569a305100ee5605ebee756d3c346b9"
 dependencies = [
  "async-trait",
  "derive-new",
@@ -7267,17 +7356,27 @@ dependencies = [
 name = "tikv-worker"
 version = "0.1.0"
 dependencies = [
+ "api_version",
+ "bytes",
  "chrono",
  "clap 2.33.0",
+ "dashmap 4.0.2",
  "file_system",
+ "flate2",
+ "futures 0.3.15",
  "grpcio",
+ "hex 0.4.2",
  "http",
  "hyper",
  "kvengine",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
+ "native_br",
  "pd_client",
+ "prometheus",
  "protobuf",
+ "rand 0.8.5",
  "rfstore",
  "security",
  "serde",
@@ -7287,10 +7386,15 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "tempfile",
+ "test_raftstore",
+ "test_util",
+ "thiserror",
  "tikv",
  "tikv_util",
  "tokio",
  "toml",
+ "url",
 ]
 
 [[package]]
@@ -8267,9 +8371,12 @@ dependencies = [
 
 [[package]]
 name = "xdg"
-version = "2.2.0"
+version = "2.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d089681aa106a86fade1b0128fb5daf07d5867a509ab036d99988dec80429a57"
+checksum = "0c4583db5cbd4c4c0303df2d15af80f0539db703fa1c68802d4cbbd2dd0f88f6"
+dependencies = [
+ "dirs",
+]
 
 [[package]]
 name = "xml-rs"
@@ -8316,6 +8423,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e12b8667a4fff63d236f8363be54392f93dbb13616be64a83e761a9319ab589"
 dependencies = [
  "rand 0.7.3",
+]
+
+[[package]]
+name = "zipf"
+version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "835688a7a1b5d2dfaeb5b7e1b4cfb979e7095a70cd1c72fe083f4904ef3e995e"
+dependencies = [
+ "rand 0.8.5",
 ]
 
 [[package]]

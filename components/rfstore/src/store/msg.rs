@@ -17,7 +17,7 @@ use tikv_util::time::Instant;
 
 use super::{Peer, RaftApplyState};
 use crate::store::{
-    ApplyMetrics, ExecResult, Proposal, RegionIDVer, RegionSnapshot, TrimOverBoundParameter,
+    ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
 };
 
 #[derive(Debug)]
@@ -28,13 +28,17 @@ pub enum PeerMsg {
     Start,
     ApplyResult(MsgApplyResult),
     CasualMessage(CasualMessage),
-    /// Message that can't be lost but rarely created. If they are lost, real bad
-    /// things happen like some peers will be considered dead in the group.
+    /// Message that can't be lost but rarely created. If they are lost, real
+    /// bad things happen like some peers will be considered dead in the
+    /// group.
     SignificantMsg(SignificantMsg),
     GenerateEngineChangeSet(kvenginepb::ChangeSet),
-    ApplyChangeSetResult(kvengine::Result<kvenginepb::ChangeSet>),
+    ApplySnapshotResult(kvenginepb::ChangeSet),
     PrepareChangeSetResult(kvengine::Result<kvengine::ChangeSet>),
-    PrepareCommitMergeResult(kvengine::Result<kvengine::ChangeSet>),
+    PrepareCommitMergeResult(
+        kvengine::Result<kvengine::ChangeSet>,
+        u64, // commit index
+    ),
     Persisted(PersistReady),
     TriggerTrimOverBound(TrimOverBoundParameter),
 }
@@ -68,15 +72,17 @@ pub(crate) enum ApplyMsg {
     PendingSplit(kvenginepb::ChangeSet),
     ApplyChangeSet(kvengine::ChangeSet),
     PrepareChangeSet(kvenginepb::ChangeSet),
-    PendingPrepareMerge(kvenginepb::Snapshot),
+    PendingPrepareMerge(kvenginepb::Snapshot, u64 /* commit index */),
     PrepareCommitMerge {
         parent_snap: kvenginepb::Snapshot,
         source: kvenginepb::ChangeSet,
+        commit_index: u64,
     },
     ResumeCommitMerge {
         source: kvengine::ChangeSet,
+        commit_index: u64,
     },
-    PrepareRollbackMerge,
+    PrepareRollbackMerge(u64 /* initial flush sequence */),
     UnsafeDestroy {
         region_id: u64,
     },
@@ -99,17 +105,24 @@ pub enum StoreMsg {
     GetRegionsInRange {
         start: Vec<u8>,
         end: Vec<u8>,
-        callback: Box<dyn FnOnce(Vec<RegionIDVer>) + Send>,
+        callback: Box<dyn FnOnce(Vec<RegionIdVer>) + Send>,
     },
     SyncRegion {
-        keyspace_id: Option<u32>,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+        reverse: bool,
+        callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
+    },
+    SyncRegionById {
+        region_id: u64,
         callback: Box<dyn FnOnce(SyncRegionResponse) + Send>,
     },
     ApplyResult {
         region_id: u64,
         peer_id: u64,
     },
-    DependentsEmpty(u64 /* region id*/),
+    DependentsEmpty(u64 /* region id */),
     PrepareMerge {
         region_id: u64,
         req: RaftCmdRequest,
@@ -128,7 +141,7 @@ pub struct PersistReady {
 }
 
 /// IOTask contains I/O tasks which need to be persisted to raft db.
-pub(crate) struct IOTask {
+pub(crate) struct IoTask {
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
 }
@@ -158,6 +171,51 @@ pub struct MsgApply {
     pub(crate) new_role: Option<raft::StateRole>,
     pub(crate) cbs: Vec<Proposal>,
     pub(crate) bucket_meta: Option<Arc<BucketMeta>>,
+}
+
+impl MsgApply {
+    /// Split off [-, raft-index). The rest [raft-index, +) is left in `self`.
+    pub fn split_off(&mut self, raft_idx: u64) -> Option<MsgApply> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.get_index() >= raft_idx)
+            .unwrap_or(self.entries.len());
+        if pos == 0 {
+            return None;
+        }
+        let mut split_entries = self.entries.split_off(pos);
+        std::mem::swap(&mut split_entries, &mut self.entries);
+
+        let cbs_pos = self
+            .cbs
+            .iter()
+            .position(|cb| cb.index >= raft_idx)
+            .unwrap_or(self.cbs.len());
+        let mut split_cbs = self.cbs.split_off(cbs_pos);
+        std::mem::swap(&mut split_cbs, &mut self.cbs);
+
+        Some(MsgApply {
+            _region_id: self._region_id,
+            term: self.term,
+            entries: split_entries,
+            new_role: self.new_role,
+            cbs: split_cbs,
+            bucket_meta: self.bucket_meta.clone(),
+        })
+    }
+
+    /// Return `None` when there is no entry.
+    #[inline]
+    pub fn first_raft_index(&self) -> Option<u64> {
+        self.entries.first().map(|e| e.get_index())
+    }
+
+    /// Return `None` when there is no entry.
+    #[inline]
+    pub fn last_raft_index(&self) -> Option<u64> {
+        self.entries.last().map(|e| e.get_index())
+    }
 }
 
 #[derive(Debug)]
@@ -206,9 +264,9 @@ pub type ExtCallback = Box<dyn FnOnce() + Send>;
 
 /// Variants of callbacks for `Msg`.
 ///  - `Read`: a callback for read only requests including `StatusRequest`,
-///         `GetRequest` and `SnapRequest`
+///    `GetRequest` and `SnapRequest`
 ///  - `Write`: a callback for write only requests including `AdminRequest`
-///          `PutRequest`, `DeleteRequest` and `DeleteRangeRequest`.
+///    `PutRequest`, `DeleteRequest` and `DeleteRangeRequest`.
 pub enum Callback {
     /// No callback.
     None,
@@ -217,12 +275,14 @@ pub enum Callback {
     /// Write callback.
     Write {
         cb: WriteCallback,
-        /// `proposed_cb` is called after a request is proposed to the raft group successfully.
-        /// It's used to notify the caller to move on early because it's very likely the request
+        /// `proposed_cb` is called after a request is proposed to the raft
+        /// group successfully. It's used to notify the caller to move
+        /// on early because it's very likely the request
         /// will be applied to the raftstore.
         proposed_cb: Option<ExtCallback>,
-        /// `committed_cb` is called after a request is committed and before it's being applied, and
-        /// it's guaranteed that the request will be successfully applied soon.
+        /// `committed_cb` is called after a request is committed and before
+        /// it's being applied, and it's guaranteed that the request
+        /// will be successfully applied soon.
         committed_cb: Option<ExtCallback>,
     },
 }
@@ -308,8 +368,8 @@ impl fmt::Debug for Callback {
     }
 }
 
-/// Some significant messages sent to raftstore. Raftstore will dispatch these messages to Raft
-/// groups to update some important internal status.
+/// Some significant messages sent to raftstore. Raftstore will dispatch these
+/// messages to Raft groups to update some important internal status.
 #[derive(Debug)]
 pub enum SignificantMsg {
     StoreUnreachable { store_id: u64 },
@@ -346,6 +406,11 @@ pub enum CasualMessage {
         shard_ver: u64,
         callback: Callback,
     },
+    /// IngestFiles from load_data worker.
+    IngestFiles {
+        cs: kvenginepb::ChangeSet,
+        callback: Callback,
+    },
     /// Restore from backup data.
     RestoreShard {
         cs: kvenginepb::ChangeSet,
@@ -374,6 +439,9 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::TruncateTs { ts, shard_ver, .. } => {
                 write!(fmt, "truncate ts {:?}, shard ver {:?}", ts, shard_ver)
+            }
+            CasualMessage::IngestFiles { cs, .. } => {
+                write!(fmt, "ingest files {:?}", cs)
             }
             CasualMessage::RestoreShard { cs, .. } => {
                 write!(fmt, "restore shard from {:?}", cs)

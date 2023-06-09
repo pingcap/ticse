@@ -11,8 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use api_version::ApiV2;
 use async_stream::stream;
-use bytes::Buf;
+use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
 use flate2::{write::GzEncoder, Compression};
 use futures::{
@@ -31,7 +32,7 @@ use hyper::{
     service::{make_service_fn, service_fn},
     Body, Method, Request, Response, Server, StatusCode,
 };
-use kvengine::dfs::DFSConfig;
+use kvengine::{dfs::DFSConfig, Shard, ShardStats};
 use kvproto::raft_serverpb::StoreIdent;
 use online_config::OnlineConfig;
 use openssl::{
@@ -41,23 +42,33 @@ use openssl::{
 use pin_project::pin_project;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
+use rfengine::{
+    raft_state_key, RfEngine, WriteBatch, KV_ENGINE_META_KEY, RAFT_TRUNCATED_STATE_KEY,
+};
 use rfstore::{
-    store::{Callback, CasualMessage, StoreMsg},
+    store::{
+        peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
+        state::RaftState,
+        Callback, CasualMessage, StoreMsg, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY,
+    },
     RaftRouter, RaftStoreRouter,
 };
 use security::{self, SecurityConfig};
 use serde_json::Value;
 use tikv::{
-    config::ConfigController,
+    config::{ConfigController, LogLevel},
     server::status_server::profile::{
         activate_heap_profile, deactivate_heap_profile, jeprof_heap_profile, list_heap_profiles,
         read_file, start_one_cpu_profile, start_one_heap_profile,
     },
 };
 use tikv_util::{
+    codec::bytes::decode_bytes,
     future::paired_future_callback,
     logger::set_log_level,
     metrics::{dump, dump_to},
+    sys::thread::ThreadBuildWrapper,
+    time::InstantExt,
     timer::GLOBAL_TIMER_HANDLE,
 };
 use tokio::{
@@ -66,9 +77,13 @@ use tokio::{
     sync::oneshot::{self, Receiver, Sender},
 };
 use tokio_openssl::SslStream;
-use tikv::config::LogLevel;
 
-use crate::server::Result;
+use crate::{
+    server::Result, status_server::metrics::STATUS_REQ_HISTOGRAM_STATIC,
+    tikv_util::codec::number::NumberEncoder,
+};
+
+mod metrics;
 
 static TIMER_CANCELED: &str = "tokio timer canceled";
 
@@ -83,6 +98,24 @@ static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
 #[serde(rename_all = "kebab-case")]
 struct LogLevelRequest {
     pub log_level: LogLevel,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SyncRegionRequest {
+    pub start: String,
+    pub end: String,
+    pub limit: usize,
+    pub reverse: bool,
+    pub debug: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct SyncRegionByIdRequest {
+    pub region_id: u64,
+    #[serde(default)]
+    pub debug: bool,
 }
 
 pub struct StatusServer {
@@ -112,8 +145,8 @@ impl StatusServer {
             .enable_all()
             .worker_threads(status_thread_pool_size)
             .thread_name("status-server")
-            .on_thread_start(|| debug!("Status server started"))
-            .on_thread_stop(|| debug!("stopping status server"))
+            .after_start_wrapper(|| debug!("Status server started"))
+            .before_stop_wrapper(|| debug!("stopping status server"))
             .build()?;
 
         let (tx, rx) = oneshot::channel::<()>();
@@ -193,6 +226,106 @@ impl StatusServer {
             "no heap profile is running"
         };
         Ok(make_response(StatusCode::OK, body))
+    }
+
+    fn load_raft_state(rf: &RfEngine, peer_id: u64, ver: u64) -> Option<RaftState> {
+        let key = raft_state_key(ver);
+        let raft_state_val = match rf.get_state(peer_id, key.chunk()) {
+            Some(val) => val,
+            None => {
+                error!("failed to load raft state");
+                return None;
+            }
+        };
+        let mut raft_state = RaftState::default();
+        raft_state.unmarshal(&raft_state_val);
+        Some(raft_state)
+    }
+
+    fn load_store_ident(rf: &RfEngine) -> StoreIdent {
+        let mut store_ident = StoreIdent::default();
+        let data = rf
+            .get_state(0, rfengine::STORE_IDENT_KEY)
+            .unwrap_or_default();
+        store_ident.merge_from_bytes(data.chunk()).unwrap();
+        store_ident
+    }
+
+    fn write_empty_engine_meta(
+        rf: &RfEngine,
+        wb: &mut WriteBatch,
+        peer_id: u64,
+        region_id: u64,
+        ver: u64,
+        index: u64,
+        term: u64,
+        inner_key_off: u32,
+    ) -> Result<kvenginepb::ChangeSet> {
+        let region_local_state = match load_region_state(rf, peer_id, ver) {
+            Some(val) => val,
+            None => {
+                return Err(crate::server::Error::Other(box_err!(
+                    "region state not found"
+                )));
+            }
+        };
+        let mut enc_start_key = region_local_state.get_region().get_start_key();
+        let mut enc_end_key = region_local_state.get_region().get_end_key();
+        let start_key = decode_bytes(&mut enc_start_key, false).unwrap();
+        let end_key = decode_bytes(&mut enc_end_key, false).unwrap();
+
+        let mut cs = kvenginepb::ChangeSet::new();
+        cs.set_shard_id(region_id);
+        cs.set_shard_ver(ver);
+        cs.set_sequence(index);
+        let snap = cs.mut_snapshot();
+        snap.set_outer_start(start_key.to_vec());
+        snap.set_outer_end(end_key.to_vec());
+        snap.set_inner_key_off(inner_key_off);
+        snap.set_data_sequence(index);
+        let props = snap.mut_properties();
+        props.set_shard_id(region_id);
+        props.mut_keys().push(TERM_KEY.to_string());
+        props.mut_values().push(term.to_le_bytes().to_vec());
+        let cs_val = cs.write_to_bytes().unwrap();
+        wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &cs_val);
+        Ok(cs)
+    }
+
+    fn write_truncated_state(
+        wb: &mut WriteBatch,
+        peer_id: u64,
+        region_id: u64,
+        index: u64,
+        term: u64,
+    ) {
+        let mut ts_val = BytesMut::with_capacity(16);
+        ts_val.put_u64_le(term);
+        ts_val.put_u64_le(index);
+        let ts = ts_val.freeze();
+        wb.set_state(peer_id, region_id, RAFT_TRUNCATED_STATE_KEY, ts.chunk());
+    }
+
+    fn write_raft_state(
+        wb: &mut WriteBatch,
+        peer_id: u64,
+        region_id: u64,
+        ver: u64,
+        index: u64,
+        term: u64,
+    ) -> RaftState {
+        let mut rs_val = BytesMut::with_capacity(40);
+        rs_val.put_u64_le(term);
+        rs_val.put_u64_le(0);
+        rs_val.put_u64_le(index);
+        rs_val.put_u64_le(index);
+        rs_val.put_u64_le(index);
+        let rs = rs_val.freeze();
+        let key = raft_state_key(ver);
+        wb.set_state(peer_id, region_id, key.chunk(), rs.chunk());
+        let mut raft_state = RaftState::default();
+        raft_state.unmarshal(rs.chunk());
+        raft_state
     }
 
     #[allow(dead_code)]
@@ -326,7 +459,8 @@ impl StatusServer {
                 Ok(val) => val,
                 Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
             },
-            None => 99, // Default frequency of sampling. 99Hz to avoid coincide with special periods
+            None => 99, /* Default frequency of sampling. 99Hz to avoid coincide with special
+                         * periods */
         };
 
         let prototype_content_type: hyper::http::HeaderValue =
@@ -379,9 +513,27 @@ impl StatusServer {
         let path = req.uri().path();
         let last = get_last_path_segment(path);
         let res;
-        if let Ok(region_id) = u64::from_str(last) {
-            let shard_stats = engine.get_shard_stat(region_id);
-            res = serde_json::to_string_pretty(&shard_stats);
+        if let Ok(id) = u64::from_str(last) {
+            // get all shard state in given keyspace id.
+            if path.starts_with("/kvengine/keyspace") {
+                let range = ApiV2::get_txn_keyspace_range(id as u32);
+                match Self::get_covered_shards_by_range(Some(range), &engine) {
+                    Ok(shards) => {
+                        let states: Vec<ShardStats> =
+                            shards.iter().map(|s| s.get_stats()).collect();
+                        res = serde_json::to_string_pretty(&states);
+                    }
+                    Err(e) => {
+                        return Ok(make_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            e.to_string(),
+                        ));
+                    }
+                }
+            } else {
+                let shard_stats = engine.get_shard_stat(id);
+                res = serde_json::to_string_pretty(&shard_stats);
+            }
         } else if path.starts_with("/kvengine/all") {
             let all_shard_stats = engine.get_all_shard_stats();
             res = serde_json::to_string_pretty(&all_shard_stats);
@@ -438,6 +590,55 @@ impl StatusServer {
         })
     }
 
+    async fn get_change_set_request(
+        raw_req: Request<Body>,
+    ) -> hyper::Result<kvenginepb::ChangeSet> {
+        let mut body = Vec::new();
+        raw_req
+            .into_body()
+            .try_for_each(|bytes| {
+                body.extend(bytes);
+                ok(())
+            })
+            .await?;
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.merge_from_bytes(&body).unwrap();
+        Ok(cs)
+    }
+
+    async fn ingest_files(req: Request<Body>, router: RaftRouter) -> hyper::Result<Response<Body>> {
+        let cs = Self::get_change_set_request(req).await?;
+        let shard_id = cs.get_shard_id();
+        info!("[{}] receive ingest_files request: {:?}", shard_id, cs);
+
+        let (cb, fut) = paired_future_callback();
+        let callback = Callback::write(Box::new(move |res| {
+            cb(res);
+        }));
+        router.send_casual_msg(
+            cs.get_shard_id(),
+            CasualMessage::IngestFiles { cs, callback },
+        );
+
+        let res = fut.await.unwrap();
+        if res.response.get_header().has_error() {
+            error!(
+                "{} ingest_files error: {:?}",
+                shard_id,
+                res.response.get_header().get_error()
+            );
+            let err_data = res
+                .response
+                .get_header()
+                .get_error()
+                .write_to_bytes()
+                .unwrap();
+            Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_data))
+        } else {
+            Ok(make_response(StatusCode::OK, ""))
+        }
+    }
+
     async fn dump_rfengine_stats(
         req: Request<Body>,
         engine: rfengine::RfEngine,
@@ -458,6 +659,177 @@ impl StatusServer {
                 .unwrap(),
             Err(_) => make_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
         })
+    }
+
+    // URI: /unsafe_recover/clear?cluster_id=xxx&[keyspace_id=xxx[&table_id=xxx]][&
+    // region_id=xxx]
+    async fn unsafe_recover(
+        req: Request<Body>,
+        rf: rfengine::RfEngine,
+        engine: kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
+        let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
+        let path = req.uri().path();
+        if path != "/unsafe_recover/clear" {
+            return Ok(bad_request_resp("bad request URI"));
+        }
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let cluster_id = query_pairs.get("cluster_id");
+        if cluster_id.is_none() {
+            return Ok(bad_request_resp("cluster_id not found"));
+        }
+        let cluster_id = match u64::from_str(cluster_id.unwrap()) {
+            Ok(cluster_id) => cluster_id,
+            Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
+        };
+        let store_ident = Self::load_store_ident(&rf);
+        if cluster_id != store_ident.cluster_id {
+            return Ok(bad_request_resp("cluster_id not match"));
+        }
+        let region_id = query_pairs.get("region_id");
+        let keyspace_id = query_pairs.get("keyspace_id");
+        let table_id = query_pairs.get("table_id");
+
+        let target_regions = if let Some(region_id) = region_id {
+            let region_id = match u64::from_str(region_id) {
+                Ok(region_id) => region_id,
+                Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
+            };
+            let region_to_peers = rf.get_region_peer_map();
+            let &peer_id = region_to_peers.get(&region_id).unwrap();
+            let cs = load_raft_engine_meta(&rf, peer_id);
+            if cs.is_none() {
+                return Ok(bad_request_resp(
+                    format!("region {} peer {} not exists", region_id, peer_id).as_str(),
+                ));
+            }
+            vec![(peer_id, region_id, cs.unwrap().shard_ver)]
+        } else if let Some(keyspace_id) = keyspace_id {
+            let keyspace_id = match u32::from_str(keyspace_id) {
+                Ok(keyspace_id) => keyspace_id,
+                Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
+            };
+            let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            if let Some(table_id) = table_id {
+                let table_id = match u64::from_str(table_id) {
+                    Ok(table_id) => table_id,
+                    Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
+                };
+                prefix.put_u8(b't');
+                prefix.encode_i64(table_id as i64).unwrap();
+            }
+            if let Some(regions) = collect_prefix_regions(&rf, &prefix) {
+                regions
+            } else {
+                return Ok(bad_request_resp("collect none region with prefix"));
+            }
+        } else {
+            return Ok(bad_request_resp("query parameters invalid"));
+        };
+
+        let target_regions_len = target_regions.len();
+        let mut wb = WriteBatch::new();
+        for (peer_id, region_id, region_version) in target_regions {
+            let shard_stats = engine.get_shard_stat(region_id);
+            info!(
+                "unsafe recover region {} peer {} shard_stats {:?}",
+                region_id, peer_id, shard_stats
+            );
+            if shard_stats.id != 0 {
+                return Ok(bad_request_resp(
+                    format!("region {} not in blacklist", region_id).as_str(),
+                ));
+            }
+
+            let old_raft_state = match Self::load_raft_state(&rf, peer_id, region_version) {
+                Some(state) => state,
+                None => {
+                    return Ok(bad_request_resp(
+                        format!(
+                            "region {} peer {} raft state not exists",
+                            region_id, peer_id
+                        )
+                        .as_str(),
+                    ));
+                }
+            };
+            let raft_state_last_index = old_raft_state.get_last_index();
+            let raft_log_last_index = rf.get_last_index(peer_id).unwrap_or(RAFT_INIT_LOG_INDEX);
+            let last_index = std::cmp::max(raft_state_last_index, raft_log_last_index);
+            info!(
+                "unsafe_recover region: {} peer: {} truncate raft log to {}",
+                region_id, peer_id, last_index
+            );
+            wb.truncate_raft_log(peer_id, region_id, last_index);
+
+            let raft_log_term = rf
+                .get_term(peer_id, last_index)
+                .unwrap_or(RAFT_INIT_LOG_TERM);
+            let old_kv_engine_meta = match rf.get_state(peer_id, KV_ENGINE_META_KEY) {
+                Some(meta) => meta,
+                None => {
+                    return Ok(bad_request_resp(
+                        format!("peer {} kv engine meta not exists", peer_id).as_str(),
+                    ));
+                }
+            };
+            let mut old_cs = kvenginepb::ChangeSet::new();
+            old_cs.merge_from_bytes(&old_kv_engine_meta).unwrap();
+            let snap = old_cs.get_snapshot();
+            let inner_key_off = snap.get_inner_key_off();
+            let mut properties = kvengine::Properties::new();
+            properties = properties.apply_pb(snap.get_properties());
+            let meta_term = properties.get(TERM_KEY).unwrap().get_u64_le();
+
+            // Add a delta to term 3 make sure it's greater than term in pd cache.
+            let term = std::cmp::max(raft_log_term, meta_term) + 3;
+
+            let _ = match Self::write_empty_engine_meta(
+                &rf,
+                &mut wb,
+                peer_id,
+                region_id,
+                region_version,
+                last_index,
+                term,
+                inner_key_off,
+            ) {
+                Ok(cs) => {
+                    info!(
+                        "unsafe_recover region: {} peer: {} reset kv engine meta {:?} -> {:?}",
+                        region_id, peer_id, old_cs, cs
+                    );
+                    cs
+                }
+                Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
+            };
+
+            Self::write_truncated_state(&mut wb, peer_id, region_id, last_index, term);
+            info!(
+                "unsafe_recover region: {} peer: {} reset truncated state to truncated_index: {} truncated_term: {}",
+                region_id, peer_id, last_index, term
+            );
+
+            let raft_state = Self::write_raft_state(
+                &mut wb,
+                peer_id,
+                region_id,
+                region_version,
+                last_index,
+                term,
+            );
+            info!(
+                "unsafe_recover region: {} peer: {} reset raft state {:?} -> {:?}",
+                region_id, peer_id, old_raft_state, raft_state
+            );
+        }
+
+        rf.write(wb).unwrap();
+        Ok(make_response(
+            StatusCode::OK,
+            format!("{} region(s) clear success", target_regions_len),
+        ))
     }
 
     async fn backup_rfengine(
@@ -488,7 +860,7 @@ impl StatusServer {
                 "cluster id mismatch",
             ));
         }
-        let s3fs = kvengine::dfs::S3FS::new(
+        let s3fs = kvengine::dfs::S3Fs::new(
             dfs_conf.prefix,
             dfs_conf.s3_endpoint,
             dfs_conf.s3_key_id,
@@ -516,48 +888,65 @@ impl StatusServer {
         })
     }
 
-    async fn get_cluster_and_truncate_ts(req: Request<Body>) -> hyper::Result<(u64, u64)> {
-        let mut body = Vec::new();
-        req.into_body()
-            .try_for_each(|bytes| {
-                body.extend(bytes);
-                ok(())
-            })
-            .await?;
-        let args = decode_json(&body).unwrap_or_default();
-        let cluster_id = args
-            .get("cluster_id")
-            .map(|v| u64::from_str(v).unwrap_or_default())
-            .unwrap_or_default();
-        let truncate_ts = args
-            .get("truncate_ts")
-            .map(|v| u64::from_str(v).unwrap_or_default())
-            .unwrap_or_default();
-
-        Ok((cluster_id, truncate_ts))
-    }
-
     fn check_truncate_ts_req(
         rfengine: &rfengine::RfEngine,
-        cluster_id: u64,
-        truncate_ts: u64,
+        config: &TruncateTsConfig,
     ) -> Result<()> {
         let mut store_ident = StoreIdent::default();
         let data = rfengine
             .get_state(0, rfengine::STORE_IDENT_KEY)
             .unwrap_or_default();
         store_ident.merge_from_bytes(data.chunk()).unwrap();
-        if store_ident.cluster_id != cluster_id {
+        if store_ident.cluster_id != config.cluster_id {
             return Err(box_err!(
                 "Cluster id mismatch, got {:?}, expect {:?}",
-                cluster_id,
+                config.cluster_id,
                 store_ident.cluster_id
             ));
         }
-        if truncate_ts == 0 {
-            return Err(box_err!("Invalid truncate ts {:?}", truncate_ts));
+        if config.ts == 0 {
+            return Err(box_err!("Invalid truncate ts {:?}", config.ts));
+        }
+        if config.range.is_some() {
+            let range = config.range.as_ref().unwrap();
+            if range.0.is_empty() || range.1.is_empty() {
+                return Err(box_err!("Unsupported range {:?}", range));
+            }
         }
         Ok(())
+    }
+
+    fn get_covered_shards_by_range(
+        range: Option<(Vec<u8>, Vec<u8>)>,
+        engine: &kvengine::Engine,
+    ) -> Result<Vec<Arc<Shard>>> {
+        let shards = engine.get_all_shard_id_vers();
+        let mut partial_covered_shard = None;
+        let ret: Vec<Arc<Shard>> = shards
+            .into_iter()
+            .filter_map(|s| engine.get_shard(s.id))
+            .filter(|s| {
+                if range.is_none() {
+                    return true;
+                }
+                let range = range.as_ref().unwrap();
+                let full_cover = s.outer_start >= range.0 && s.outer_end <= range.1;
+                if !full_cover && s.outer_start < range.1 && s.outer_end > range.0 {
+                    partial_covered_shard = Some(s.clone());
+                }
+                full_cover
+            })
+            .collect();
+        if let Some(s) = partial_covered_shard {
+            return Err(box_err!(
+                "Shard {} [{:?}-{:?}) is partial covered by range {:?}",
+                s.tag(),
+                s.outer_start,
+                s.outer_end,
+                range
+            ));
+        }
+        Ok(ret)
     }
 
     async fn truncate_ts(
@@ -566,12 +955,25 @@ impl StatusServer {
         engine: kvengine::Engine,
         router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
-        let (cluster_id, truncate_ts) = Self::get_cluster_and_truncate_ts(req).await?;
-        if let Err(e) = Self::check_truncate_ts_req(&rfengine, cluster_id, truncate_ts) {
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+        let config: serde_json::Result<TruncateTsConfig> = serde_json::from_slice(&body);
+        if config.is_err() {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body"));
+        }
+        let config = config.unwrap();
+        let cluster_id = config.cluster_id;
+        let truncate_ts = config.ts;
+        if let Err(e) = Self::check_truncate_ts_req(&rfengine, &config) {
             error!("Invalid cluster id or truncate ts, {:?}", e);
             return Ok(make_response(StatusCode::BAD_REQUEST, e.to_string()));
         }
-        let all_shards = engine.get_all_shard_id_vers();
+        let all_shards = Self::get_covered_shards_by_range(config.range, &engine);
+        if all_shards.is_err() {
+            let msg = all_shards.err().unwrap().to_string();
+            error!("Some shards are partial covered {}", msg);
+            return Ok(make_response(StatusCode::BAD_REQUEST, msg));
+        }
+        let all_shards = all_shards.unwrap();
         let mut region_futures = vec![];
         let mut shards_stat = vec![];
         info!(
@@ -580,14 +982,7 @@ impl StatusServer {
             cluster_id,
             all_shards.len()
         );
-        for id_ver in &all_shards {
-            let shard = engine.get_shard(id_ver.id);
-            // Skip invalid shard id here. Outside should be retry if engine's max_ts is still
-            // larger than truncate_ts after a certain duration.
-            if shard.is_none() {
-                continue;
-            }
-            let shard = shard.unwrap();
+        for shard in all_shards {
             let max_ts = shard.get_max_ts();
             // if shard max_ts is smaller than truncate_ts, no need to send request.
             if max_ts <= truncate_ts {
@@ -599,16 +994,16 @@ impl StatusServer {
             }));
             region_futures.push(fu);
             router.send_casual_msg(
-                id_ver.id,
+                shard.id,
                 CasualMessage::TruncateTs {
                     ts: truncate_ts,
-                    shard_ver: id_ver.ver,
+                    shard_ver: shard.ver,
                     callback,
                 },
             );
             shards_stat.push(kvengine::ShardTruncateTsStats {
-                id: id_ver.id,
-                ver: id_ver.ver,
+                id: shard.id,
+                ver: shard.ver,
                 cur_max_ts: max_ts,
                 truncate_ts,
             });
@@ -643,6 +1038,7 @@ impl StatusServer {
     async fn restore_shard(
         req: Request<Body>,
         router: RaftRouter,
+        engine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
         let req = Self::get_restore_shard_request(req).await?;
         let shard_id = req.cs.get_shard_id();
@@ -660,7 +1056,14 @@ impl StatusServer {
             },
         );
 
-        let res = fut.await.unwrap();
+        let res = match fut.await {
+            Ok(res) => res,
+            Err(e) => {
+                let err_msg = format!("{} restore_shard channel error: {:?}", shard_id, e);
+                error!("{}", err_msg);
+                return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
+            }
+        };
         if res.response.get_header().has_error() {
             error!(
                 "{} restore_shard error: {:?}",
@@ -676,7 +1079,11 @@ impl StatusServer {
                     .to_string(),
             ))
         } else {
-            let resp = RestoreShardResponse::default();
+            let stat = engine.get_shard_stat(shard_id);
+            let resp = RestoreShardResponse {
+                shard_id,
+                restore_bytes: stat.kv_size,
+            };
             let json = serde_json::to_string_pretty(&resp).unwrap();
             Ok(Response::builder()
                 .header(header::CONTENT_TYPE, "application/json")
@@ -723,17 +1130,46 @@ impl StatusServer {
         req: Request<Body>,
         router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
-        let query = req.uri().query().unwrap_or("");
-        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-        let keyspace_id = if let Some(x) = query_pairs.get("keyspace_id") {
-            u32::from_str(x).map_or(None, |x| Some(x))
-        } else {
-            None
+        let mut body = Vec::new();
+        req.into_body()
+            .try_for_each(|bytes| {
+                body.extend(bytes);
+                ok(())
+            })
+            .await?;
+
+        let SyncRegionRequest {
+            start,
+            end,
+            limit,
+            reverse,
+            debug,
+        } = match serde_json::from_slice::<SyncRegionRequest>(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request body: {:?}", e),
+                ));
+            }
         };
-        let debug = query_pairs.get("debug").map(|x| x.as_ref()) == Some("true");
+
+        let (start, end) = match (hex::decode(&start), hex::decode(&end)) {
+            (Ok(start), Ok(end)) if end.is_empty() || start <= end => (start, end),
+            _ => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid range: [{}, {})", start, end),
+                ));
+            }
+        };
+
         let (callback, future) = paired_future_callback();
         let store_msg = StoreMsg::SyncRegion {
-            keyspace_id,
+            start,
+            end,
+            limit,
+            reverse,
             callback,
         };
         router.send_store_msg(store_msg);
@@ -743,7 +1179,44 @@ impl StatusServer {
         } else {
             resp.write_to_bytes().unwrap()
         };
-        Ok(hyper::Response::new(body.into()))
+        Ok(Response::new(body.into()))
+    }
+
+    pub async fn handle_sync_region_by_id(
+        req: Request<Body>,
+        router: RaftRouter,
+    ) -> hyper::Result<Response<Body>> {
+        let mut body = Vec::new();
+        req.into_body()
+            .try_for_each(|bytes| {
+                body.extend(bytes);
+                ok(())
+            })
+            .await?;
+
+        let SyncRegionByIdRequest { region_id, debug } = match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request body: {:?}", e),
+                ));
+            }
+        };
+
+        let (callback, future) = paired_future_callback();
+        let store_msg = StoreMsg::SyncRegionById {
+            region_id,
+            callback,
+        };
+        router.send_store_msg(store_msg);
+        let resp = future.await.unwrap();
+        let body = if debug {
+            format!("{:?}", resp).into_bytes()
+        } else {
+            resp.write_to_bytes().unwrap()
+        };
+        Ok(Response::new(body.into()))
     }
 
     fn handle_get_metrics(
@@ -796,6 +1269,7 @@ impl StatusServer {
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
+                    let start = Instant::now();
                     let x509 = x509.clone();
                     let security_config = security_config.clone();
                     let cfg_controller = cfg_controller.clone();
@@ -815,8 +1289,9 @@ impl StatusServer {
                         }
 
                         // 1. POST "/config" will modify the configuration of TiKV.
-                        // 2. GET "/region" will get start key and end key. These keys could be actual
-                        // user data since in some cases the data itself is stored in the key.
+                        // 2. GET "/region" will get start key and end key. These keys could be
+                        // actual user data since in some cases the data
+                        // itself is stored in the key.
                         let should_check_cert = !matches!(
                             (&method, path.as_ref()),
                             (&Method::GET, "/metrics")
@@ -865,8 +1340,19 @@ impl StatusServer {
                             (Method::GET, path) if path.starts_with("/region") => {
                                 Self::dump_region_meta(req, router).await
                             }
+                            (Method::GET, path) if path.starts_with("/sync_region_by_id") => {
+                                let resp = Self::handle_sync_region_by_id(req, router).await?;
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .sync_region_by_id
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                Ok(resp)
+                            }
                             (Method::GET, path) if path.starts_with("/sync_region") => {
-                                Self::handle_sync_region(req, router).await
+                                let resp = Self::handle_sync_region(req, router).await?;
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .sync_region
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                Ok(resp)
                             }
                             (Method::PUT, path) if path.starts_with("/log-level") => {
                                 Self::change_log_level(req).await
@@ -888,11 +1374,18 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/truncate-ts") => {
                                 Self::truncate_ts(req, rfengine, engine, router).await
                             }
+
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
-                                Self::restore_shard(req, router).await
+                                Self::restore_shard(req, router, engine).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, engine.comp_client.clone()).await
+                            }
+                            (Method::POST, path) if path.starts_with("/ingest_files") => {
+                                Self::ingest_files(req, router).await
+                            }
+                            (Method::POST, path) if path.starts_with("/unsafe_recover") => {
+                                Self::unsafe_recover(req, rfengine, engine).await
                             }
                             _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
                         }
@@ -1101,7 +1594,8 @@ async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Respons
             Ok(Response::new(body.into()))
         }
         (Method::GET, _) => {
-            // In this scope the path must be like /fail...(/...), which starts with FAIL_POINTS_REQUEST_PATH and may or may not have a sub path
+            // In this scope the path must be like /fail...(/...), which starts with
+            // FAIL_POINTS_REQUEST_PATH and may or may not have a sub path
             // Now we return 404 when path is neither /fail nor /fail/
             if path != FAIL_POINTS_REQUEST_PATH && path != fail_path {
                 return Ok(Response::builder()
@@ -1181,4 +1675,16 @@ struct RestoreShardRequest {
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-struct RestoreShardResponse {}
+pub struct RestoreShardResponse {
+    pub shard_id: u64,
+    pub restore_bytes: u64,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct TruncateTsConfig {
+    pub cluster_id: u64,
+    pub ts: u64,
+    pub range: Option<(Vec<u8>, Vec<u8>)>, // None means apply to all keyspaces.
+}

@@ -5,11 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cse_ctl::{backup, restore};
 use kvengine::dfs::DFSConfig;
+use native_br::{backup, restore};
 use rand::Rng;
 use test_cloud_server::{client, oss::ObjectStorageService, ServerCluster};
-use tikv::config::TiKvConfig;
+use tikv::config::TikvConfig;
 use tikv_util::info;
 
 use crate::alloc_node_id;
@@ -25,7 +25,7 @@ fn start_cluster_and_full_backup(
     dfs_config: DFSConfig,
 ) -> (rfenginepb::ClusterBackupMeta, client::RefStore) {
     let nodes = Vec::from_iter((0..NODES_SIZE).into_iter().map(|_| alloc_node_id()));
-    let mut cluster = ServerCluster::new(nodes, |_, conf: &mut TiKvConfig| {
+    let mut cluster = ServerCluster::new(nodes, |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
     });
     cluster.wait_region_replicated(&[], 3);
@@ -48,11 +48,13 @@ fn start_cluster_and_full_backup(
         skip_keyspace_meta: true,
         ..Default::default()
     };
-    let backup_meta = backup::backup_cluster(
+    let backup_ts = client.get_ts().into_inner();
+    let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
         false,
         backup_name,
         cluster.get_pd_client().as_ref(),
+        backup_ts,
         None,
     )
     .expect("backup::backup_cluster");
@@ -94,7 +96,7 @@ fn restore_cluster(
         );
     }
 
-    let mut cluster = ServerCluster::new(nodes, |node_id, conf: &mut TiKvConfig| {
+    let mut cluster = ServerCluster::new(nodes, |node_id, conf: &mut TikvConfig| {
         conf.storage.data_dir = get_storage_path(node_id).to_str().unwrap().to_string();
         conf.dfs = dfs_config.clone();
     });
@@ -145,7 +147,8 @@ fn test_native_full_backup() {
         ref_store,
     );
 
-    oss.shutdown();
+    // Don't graceful shutdown oss (`oss.shutdown()`), as some S3FS threads are
+    // still alive and holding connections.
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {

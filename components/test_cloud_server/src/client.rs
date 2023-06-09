@@ -21,35 +21,64 @@ use kvproto::{
     kvrpcpb::{
         CommitRequest, Context, GetRequest, Mutation, Op, PrewriteRequest, SplitRegionRequest,
     },
+    metapb,
     metapb::{Peer, Region, RegionEpoch},
     tikvpb::TikvClient,
 };
 use pd_client::PdClient;
-use rfstore::store::RegionIDVer;
-use test_raftstore::TestPdClient;
+use rfstore::store::RegionIdVer;
+use test_pd_client::TestPdClient;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
+    box_err,
     codec::bytes::{decode_bytes, encode_bytes},
     time::Instant,
+    warn,
 };
 
 use crate::try_wait;
 
-pub type RefStore = HashMap<Vec<u8>, Vec<u8>>;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
+
+pub type RefStore = HashMap<Vec<u8>, Option<Vec<u8>>>; // `None` means the key has been deleted.
 
 pub struct ClusterClient {
     pub pd_client: Arc<TestPdClient>,
     pub channels: HashMap<u64, Channel>,
     /// region_raw_end_key -> region_id
-    pub(crate) region_ranges: BTreeMap<Vec<u8>, RegionIDVer>,
+    pub(crate) region_ranges: BTreeMap<Vec<u8>, RegionIdVer>,
     /// region_id -> region
     pub(crate) regions: HashMap<u64, RawRegion>,
     pub(crate) ref_store: Arc<Mutex<RefStore>>,
     pub(crate) max_ts: AtomicU64,
 }
 
-#[derive(Clone)]
-pub(crate) struct RawRegion {
+// Named as `RequestPeerRole` to avoid conflict with `metapb::PeerRole`.
+pub enum RequestPeerRole {
+    Leader,
+    Learner,
+}
+
+pub struct RequestOptions {
+    pub peer_role: RequestPeerRole,
+}
+
+impl Default for RequestOptions {
+    fn default() -> Self {
+        Self {
+            peer_role: RequestPeerRole::Leader,
+        }
+    }
+}
+
+impl RequestOptions {
+    pub fn replica_read(&self) -> bool {
+        !matches!(self.peer_role, RequestPeerRole::Leader)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RawRegion {
     id: u64,
     raw_start: Vec<u8>,
     raw_end: Vec<u8>,
@@ -84,12 +113,12 @@ impl From<Region> for RawRegion {
 }
 
 impl RawRegion {
-    fn get_leader(&self) -> Peer {
-        self.peers[self.leader_idx].clone()
+    fn get_leader(&self) -> &Peer {
+        &self.peers[self.leader_idx]
     }
 
-    fn id_ver(&self) -> RegionIDVer {
-        RegionIDVer::new(self.id, self.epoch.version)
+    fn id_ver(&self) -> RegionIdVer {
+        RegionIdVer::new(self.id, self.epoch.version)
     }
 
     fn update_leader(&mut self, leader: &Peer) -> bool {
@@ -99,6 +128,18 @@ impl RawRegion {
         } else {
             false
         }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn raw_end(&self) -> &[u8] {
+        &self.raw_end
+    }
+
+    pub fn peers(&self) -> &[Peer] {
+        &self.peers
     }
 }
 
@@ -131,12 +172,20 @@ impl ClusterClient {
 
     fn del_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
         let mut ref_store = self.ref_store.lock().unwrap();
-        for m in mutations {
-            ref_store.remove(m.get_key());
+        for mut m in mutations {
+            ref_store.insert(m.take_key(), None);
         }
     }
 
     pub fn put_kv<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G)
+    where
+        F: Fn(usize) -> Vec<u8>,
+        G: Fn(usize) -> Vec<u8>,
+    {
+        self.try_put_kv(rng, gen_key, gen_val).unwrap();
+    }
+
+    pub fn try_put_kv<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G) -> Result<()>
     where
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
@@ -158,16 +207,21 @@ impl ClusterClient {
         let commit_ts = self.get_ts();
         self.kv_commit(keys, start_ts, commit_ts);
         let first = mutations.first().unwrap();
-        self.verify_key_value(first.get_key(), first.get_value(), put_time)
-            .unwrap();
+        self.verify_key_value(
+            first.get_key(),
+            Some(first.get_value()),
+            put_time,
+            &RequestOptions::default(),
+        )?;
         self.put_kv_in_ref_store(mutations);
         self.set_max_ts(commit_ts.into_inner());
+        Ok(())
     }
 
     fn put_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
         let mut ref_store = self.ref_store.lock().unwrap();
         for mut m in mutations {
-            ref_store.insert(m.take_key(), m.take_value());
+            ref_store.insert(m.take_key(), Some(m.take_value()));
         }
     }
 
@@ -179,6 +233,21 @@ impl ClusterClient {
         self.max_ts.load(Ordering::Relaxed)
     }
 
+    pub fn kv_mutate(&mut self, muts: Vec<Mutation>) -> Result<()> {
+        assert!(!muts.is_empty());
+        let keys = muts
+            .iter()
+            .map(|m| m.get_key().to_vec())
+            .collect::<Vec<_>>();
+        let start_ts = self.get_ts();
+        self.kv_prewrite(muts, keys[0].clone(), start_ts);
+
+        let commit_ts = self.get_ts();
+        self.kv_commit(keys, start_ts, commit_ts);
+        self.set_max_ts(commit_ts.into_inner());
+        Ok(())
+    }
+
     pub fn kv_prewrite(&mut self, muts: Vec<Mutation>, pk: Vec<u8>, ts: TimeStamp) {
         let groups = self.group_mutations_by_region(muts);
         for (id_ver, group_muts) in groups {
@@ -188,7 +257,7 @@ impl ClusterClient {
 
     pub fn kv_prewrite_single_region(
         &mut self,
-        id_ver: RegionIDVer,
+        id_ver: RegionIdVer,
         muts: Vec<Mutation>,
         pk: Vec<u8>,
         ts: TimeStamp,
@@ -235,6 +304,14 @@ impl ClusterClient {
                 }
                 panic!("unexpected error {:?}", region_err);
             }
+            let key_errors = resp.get_errors();
+            if !key_errors.is_empty() {
+                // TODO: resolve locks
+                panic!(
+                    "{} prewrite failed with key errors {:?}",
+                    region_id, key_errors
+                );
+            }
             return;
         }
         panic!("{} prewrite failed {:?}", region_id, store_id_errors,);
@@ -249,7 +326,7 @@ impl ClusterClient {
 
     pub fn kv_commit_single_region(
         &mut self,
-        id_ver: RegionIDVer,
+        id_ver: RegionIdVer,
         keys: Vec<Vec<u8>>,
         start_ts: TimeStamp,
         commit_ts: TimeStamp,
@@ -294,6 +371,10 @@ impl ClusterClient {
                 }
                 panic!("unexpected error {:?}", region_err);
             }
+            if commit_resp.has_error() {
+                let key_err = commit_resp.get_error();
+                panic!("{} commit failed with key error {:?}", region_id, key_err);
+            }
             return;
         }
         panic!("{} commit failed {:?}", region_id, store_id_errors,);
@@ -302,8 +383,8 @@ impl ClusterClient {
     fn group_mutations_by_region(
         &mut self,
         mut mutations: Vec<Mutation>,
-    ) -> HashMap<RegionIDVer, Vec<Mutation>> {
-        let mut groups: HashMap<RegionIDVer, Vec<Mutation>> = HashMap::new();
+    ) -> HashMap<RegionIdVer, Vec<Mutation>> {
+        let mut groups: HashMap<RegionIdVer, Vec<Mutation>> = HashMap::new();
         for m in mutations.drain(..) {
             let region = self.get_region_by_key(m.get_key());
             groups.entry(region.id_ver()).or_default().push(m);
@@ -314,8 +395,8 @@ impl ClusterClient {
     fn group_keys_by_region(
         &mut self,
         mut keys: Vec<Vec<u8>>,
-    ) -> HashMap<RegionIDVer, Vec<Vec<u8>>> {
-        let mut groups: HashMap<RegionIDVer, Vec<Vec<u8>>> = HashMap::new();
+    ) -> HashMap<RegionIdVer, Vec<Vec<u8>>> {
+        let mut groups: HashMap<RegionIdVer, Vec<Vec<u8>>> = HashMap::new();
         for key in keys.drain(..) {
             let region = self.get_region_by_key(&key);
             groups.entry(region.id_ver()).or_default().push(key);
@@ -338,7 +419,7 @@ impl ClusterClient {
             .id
     }
 
-    fn get_region_by_key(&mut self, key: &[u8]) -> RawRegion {
+    pub fn get_region_by_key(&mut self, key: &[u8]) -> RawRegion {
         if let Some(region) = self.get_region_from_cache(key) {
             return region;
         }
@@ -355,6 +436,11 @@ impl ClusterClient {
             .insert(region.raw_end.clone(), region.id_ver());
         self.regions.insert(region.id, region);
         self.get_region_from_cache(key).unwrap()
+    }
+
+    pub fn clear_region_cache(&mut self) {
+        self.region_ranges.clear();
+        self.regions.clear();
     }
 
     fn update_cache_by_id(&mut self, region_id: u64, opt_region: Option<RawRegion>) {
@@ -474,11 +560,44 @@ impl ClusterClient {
     }
 
     pub fn new_rpc_ctx(&mut self, region_id: u64) -> Option<Context> {
-        if !self.regions.contains_key(&region_id) {
+        self.new_rpc_ctx_opt(region_id, &RequestOptions::default())
+    }
+
+    fn tag_from_ctx(ctx: &Context) -> kvengine::ShardTag {
+        kvengine::ShardTag {
+            engine_id: ctx.get_peer().get_store_id(),
+            id_ver: kvengine::IdVer::new(ctx.get_region_id(), ctx.get_region_epoch().get_version()),
+        }
+    }
+
+    fn get_peer_for_request(
+        &self,
+        region_id: u64,
+        options: &RequestOptions,
+    ) -> Option<(&RawRegion, &Peer)> {
+        self.regions
+            .get(&region_id)
+            .and_then(|region| match options.peer_role {
+                RequestPeerRole::Leader => Some((region, region.get_leader())),
+                RequestPeerRole::Learner => {
+                    let learner = region
+                        .peers
+                        .iter()
+                        .find(|peer| peer.role == metapb::PeerRole::Learner);
+                    if learner.is_none() {
+                        warn!("{} has no learner, region: {:?}", region_id, region);
+                    }
+                    learner.map(|learner| (region, learner))
+                }
+            })
+    }
+
+    pub fn new_rpc_ctx_opt(&mut self, region_id: u64, options: &RequestOptions) -> Option<Context> {
+        if self.get_peer_for_request(region_id, options).is_none() {
             let ok = try_wait(
                 || {
                     self.update_cache_by_id(region_id, None);
-                    self.regions.contains_key(&region_id)
+                    self.get_peer_for_request(region_id, options).is_some()
                 },
                 3,
             );
@@ -486,11 +605,12 @@ impl ClusterClient {
                 return None;
             }
         }
-        let region = self.regions.get(&region_id).unwrap();
+        let (region, peer) = self.get_peer_for_request(region_id, options).unwrap();
         let mut ctx = Context::new();
         ctx.set_region_id(region_id);
         ctx.set_region_epoch(region.epoch.clone());
-        ctx.set_peer(region.get_leader());
+        ctx.set_peer(peer.clone());
+        ctx.set_replica_read(options.replica_read());
         Some(ctx)
     }
 
@@ -498,7 +618,7 @@ impl ClusterClient {
         self.try_split(key).expect("ClusterClient::split");
     }
 
-    pub fn try_split(&mut self, key: &[u8]) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    pub fn try_split(&mut self, key: &[u8]) -> Result<()> {
         for _ in 0..10 {
             let region_id = self.get_region_id(key);
             let ctx = self.new_rpc_ctx(region_id).unwrap();
@@ -524,12 +644,48 @@ impl ClusterClient {
         Err(format!("failed to split key {:?}", key).into())
     }
 
+    pub fn split_keyspace(&mut self, keyspace_id: u32) {
+        let (start_key, end_key) = api_version::ApiV2::get_txn_keyspace_range(keyspace_id);
+        let encoded_start = encode_bytes(&start_key);
+        let encoded_end = encode_bytes(&end_key);
+        let region = self.pd_client.get_region(&encoded_start).unwrap();
+        let keys = vec![encoded_start, encoded_end];
+        self.pd_client
+            .must_split_region(region, kvproto::pdpb::CheckPolicy::Usekey, keys);
+    }
+
     pub fn merge(&mut self, source_key: &[u8], target_key: &[u8]) {
-        let source_region = self.pd_client.get_region(source_key).unwrap();
-        let target_region = self.pd_client.get_region(target_key).unwrap();
+        let source_region = self
+            .pd_client
+            .get_region(&encode_bytes(source_key))
+            .unwrap();
+        let target_region = self
+            .pd_client
+            .get_region(&encode_bytes(target_key))
+            .unwrap();
         assert_ne!(source_region.id, target_region.id);
         self.pd_client
             .merge_region(source_region.id, target_region.id);
+    }
+
+    /// Try to merge.
+    /// Return true: merge request sent.
+    /// Return false: `source_key` & `target_key` had been merged.
+    pub fn try_merge(&mut self, source_key: &[u8], target_key: &[u8]) -> bool /* sent */ {
+        let source_region = self
+            .pd_client
+            .get_region(&encode_bytes(source_key))
+            .unwrap();
+        let target_region = self
+            .pd_client
+            .get_region(&encode_bytes(target_key))
+            .unwrap();
+        if source_region.id == target_region.id {
+            return false;
+        }
+        self.pd_client
+            .try_merge_region(source_region.id, target_region.id);
+        true
     }
 
     pub fn try_merge_adjacent_region(
@@ -537,7 +693,7 @@ impl ClusterClient {
         source_key: &[u8],
         boundary_prefix: Option<&[u8]>,
         timeout: Duration,
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<()> {
         let source_region = self.pd_client.get_region(source_key)?;
         let raw_end_key = rfstore::store::raw_end_key(&source_region);
         if let Some(prefix) = boundary_prefix {
@@ -582,17 +738,38 @@ impl ClusterClient {
         version: u64,
         put_time: Instant,
     ) -> (Vec<u8>, Context) {
+        let (value, ctx) = self
+            .get_key_version_opt(key, version, put_time, &RequestOptions::default())
+            .unwrap();
+        let value = value.unwrap_or_else(|| {
+            panic!(
+                "{} key {} not found",
+                Self::tag_from_ctx(&ctx),
+                log_wrappers::hex_encode_upper(key),
+            )
+        });
+        (value, ctx)
+    }
+
+    pub fn get_key_version_opt(
+        &mut self,
+        key: &[u8],
+        version: u64,
+        put_time: Instant,
+        options: &RequestOptions,
+    ) -> Result<(Option<Vec<u8>>, Context)> {
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
-        let mut region_id = 0;
+        let mut tag = kvengine::ShardTag::default();
         let mut store_id_errors = vec![];
         while start_time.saturating_elapsed() < timeout {
-            region_id = self.get_region_id(key);
-            let ctx = self.new_rpc_ctx(region_id);
+            let region_id = self.get_region_id(key);
+            let ctx = self.new_rpc_ctx_opt(region_id, options);
             if ctx.is_none() {
                 continue;
             }
             let ctx = ctx.unwrap();
+            tag = Self::tag_from_ctx(&ctx);
             let store_id = ctx.get_peer().get_store_id();
             let client = self.get_kv_client(store_id);
             let mut get_req = GetRequest::default();
@@ -615,61 +792,73 @@ impl ClusterClient {
                 if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     continue;
                 }
-                panic!("unexpected error {:?}", region_err);
+                return Err(box_err!("{} unexpected error {:?}", tag, region_err));
+            }
+            if resp.has_error() {
+                return Err(box_err!(
+                    "{} key {} get key_error: {:?}",
+                    tag,
+                    log_wrappers::hex_encode_upper(key),
+                    resp.get_error()
+                ));
             }
             if resp.get_not_found() {
-                panic!(
-                    "key {:?} not found on region {}, put elapsed {:?}",
-                    key,
-                    region_id,
-                    put_time.saturating_elapsed()
-                );
+                return Ok((None, ctx));
             }
-            return (resp.take_value(), ctx);
+            return Ok((Some(resp.take_value()), ctx));
         }
-        panic!(
-            "region {} failed to get key {:?}, errors {:?}, put elapsed {:?}",
-            region_id,
-            key,
+        Err(box_err!(
+            "{} failed to get key {}, errors {:?}, put elapsed {:?}",
+            tag,
+            log_wrappers::hex_encode_upper(key),
             store_id_errors,
-            put_time.saturating_elapsed(),
-        );
+            put_time.saturating_elapsed()
+        ))
     }
 
     pub fn verify_data_with_ref_store(&mut self) {
         let ref_store = self.ref_store.lock().unwrap().clone();
-        self.verify_data_with_given_ref_store(&ref_store)
+        self.verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
             .expect("verify_data_with_ref_store");
     }
 
     pub fn verify_data_with_given_ref_store(
         &mut self,
         ref_store: &RefStore,
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        range: Option<(&[u8], &[u8])>,
+        options: &RequestOptions,
+    ) -> Result<usize> {
+        let mut cnt = 0;
         let put_time = Instant::now();
         for (k, v) in ref_store {
-            self.verify_key_value(k, v, put_time)?;
+            if let Some(range) = range {
+                if k.as_slice() < range.0 || k.as_slice() >= range.1 {
+                    continue;
+                }
+            }
+            self.verify_key_value(k, v.as_ref(), put_time, options)?;
+            cnt += 1;
         }
-        Ok(())
+        Ok(cnt)
     }
 
-    pub fn verify_key_value(
+    pub fn verify_key_value<T: AsRef<[u8]> + ?Sized>(
         &mut self,
         key: &[u8],
-        expect_val: &[u8],
+        expect_val: Option<&T>,
         put_time: Instant,
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let (val, ctx) = self.must_get_key(key, put_time);
-        if val.as_slice() != expect_val {
-            let region_id = ctx.region_id;
-            let region_ver = ctx.get_region_epoch().get_version();
+        options: &RequestOptions,
+    ) -> Result<()> {
+        let (val, ctx) = self.get_key_version_opt(key, u64::MAX, put_time, options)?;
+        let val = val.as_deref();
+        let expect_val = expect_val.map(|v| v.as_ref());
+        if val != expect_val {
             return Err(format!(
-                "val not equal for key {:?} on region {}:{}, db_len:{}, ref_store_len:{}",
-                key,
-                region_id,
-                region_ver,
-                val.len(),
-                expect_val.len()
+                "{} val not equal for key {}, db: {:?}, ref store {:?}",
+                Self::tag_from_ctx(&ctx),
+                log_wrappers::hex_encode_upper(key),
+                val.map(|v| (v.len(), log_wrappers::hex_encode_upper(v))),
+                expect_val.map(|v| (v.len(), log_wrappers::hex_encode_upper(v))),
             )
             .into());
         }

@@ -1,0 +1,2068 @@
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{
+    borrow::Cow,
+    cmp,
+    collections::{HashMap, HashSet, VecDeque},
+    default::Default,
+    fmt, mem,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{Arc, RwLock},
+    thread,
+    time::Duration,
+};
+
+use api_version::ApiV2;
+use cloud_server::{RestoreShardResponse, TikvServer};
+use file_system::{IoRateLimitMode, IoRateLimiter};
+use http::{Request, Uri};
+use hyper::Body;
+use itertools::Itertools;
+use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag};
+use kvenginepb as pb;
+use pd_client::PdClient;
+use protobuf::Message;
+use rfengine::RfEngine;
+use rfenginepb::ClusterBackupMeta;
+use rfstore::store::StoreMsg;
+use slog_global::{debug, error, info, warn};
+use tempdir::TempDir;
+use tikv::{config::TikvConfig, storage::mvcc::Key};
+use tikv_util::{box_err, mpsc, time::Instant, HandyRwLock};
+use tokio::runtime::Runtime;
+
+use crate::{
+    common::{
+        load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files, send_request_to_store,
+        RawRegion,
+    },
+    error::{
+        Error,
+        Error::{KeyspaceInnerKeyOffNotEnabled, RetryLimitExceeded},
+        Result,
+    },
+    pd_control::PdControl,
+    restore::{get_cluster_backup_meta, RestoreConfig},
+    step,
+    tiflash::remove_tiflash_replia_of_keyspace,
+};
+
+const WORKING_PATH_PREFIX: &str = "keyspace-restore";
+const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
+
+const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 10;
+const RESTORE_KEYSPACE_MAX_RETRY: usize = 20;
+
+#[derive(Clone, Debug, Default)]
+pub struct RestoredKeyspace {
+    pub keyspace_id: u32,
+    pub target_keyspace_id: u32,
+    pub ts: u64,
+    pub restore_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RestoredSnapshots {
+    pub count: u64,
+    pub restore_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RestoredShard {
+    pub shard_id: u64,
+    pub restore_bytes: u64,
+}
+
+pub fn restore_keyspace_with_cfg(
+    config: RestoreConfig,
+    keyspace_name: &str,
+    target_keyspace_name: &str,
+    backup_name: &str,
+    working_path: Option<&str>,
+    s3fs: Arc<S3Fs>,
+    pd_client: Arc<dyn PdClient>,
+    runtime: &Runtime,
+    truncate_ts: Option<u64>,
+) -> Result<RestoredKeyspace> {
+    let pd_control = PdControl::new(config.pd.clone(), config.security)?;
+    let keyspace_id = {
+        let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
+        assert_eq!(keyspace_name, keyspace.name);
+        keyspace.id
+    };
+    step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
+
+    let target_keyspace_id = if keyspace_name != target_keyspace_name {
+        let target_id = {
+            let target_keyspace =
+                runtime.block_on(pd_control.get_keyspace_by_name(target_keyspace_name))?;
+            assert_eq!(target_keyspace_name, target_keyspace.name);
+            target_keyspace.id
+        };
+        step!("Target keyspace name {target_keyspace_name}'s id is {target_id}");
+        target_id
+    } else {
+        if let Err(e) = runtime.block_on(remove_tiflash_replia_of_keyspace(
+            keyspace_id,
+            &pd_control,
+            &pd_client,
+        )) {
+            error!("Keyspace {keyspace_id} remove tiflash replica err {:?}", e);
+            return Err(e);
+        }
+        step!("Removed keyspace {keyspace_name} tiflash replica");
+        keyspace_id
+    };
+
+    restore_keyspace(
+        keyspace_id,
+        target_keyspace_id,
+        backup_name,
+        working_path,
+        s3fs,
+        pd_client,
+        runtime,
+        truncate_ts,
+    )
+}
+
+pub fn restore_keyspace(
+    keyspace_id: u32,
+    target_keyspace_id: u32,
+    backup_name: &str,
+    working_path: Option<&str>,
+    s3fs: Arc<S3Fs>,
+    pd_client: Arc<dyn PdClient>,
+    runtime: &Runtime,
+    truncate_ts: Option<u64>,
+) -> Result<RestoredKeyspace> {
+    let working_dir = match working_path {
+        Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
+        None => TempDir::new(WORKING_PATH_PREFIX),
+    }
+    .unwrap();
+    let working_path = working_dir.path().to_path_buf();
+
+    let inplace_restore = target_keyspace_id == keyspace_id;
+
+    let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+    let (target_keyspace_start, target_keyspace_end) =
+        ApiV2::get_txn_keyspace_range(target_keyspace_id);
+
+    let keyspace_tag = format!("{}->{}", keyspace_id, target_keyspace_id);
+    let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
+    step!(
+        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?}), target_range:[{:?},{:?}),\n
+        backup ts: {}, safe ts: {} truncate ts {:?}",
+        keyspace_tag,
+        backup_name,
+        keyspace_start,
+        keyspace_end,
+        target_keyspace_start,
+        target_keyspace_end,
+        cluster_backup.backup_ts,
+        cluster_backup.safe_ts,
+        truncate_ts,
+    );
+    debug!(
+        "Keyspace {} get cluster backup meta: {:?}",
+        keyspace_tag, cluster_backup
+    );
+    if truncate_ts.is_some() {
+        check_backup_meta_ts(&cluster_backup, truncate_ts.unwrap())?;
+    }
+    let truncate_ts = truncate_ts.unwrap_or(cluster_backup.backup_ts);
+    let mut cluster = BackupCluster::new(
+        &cluster_backup,
+        working_path,
+        pd_client.clone(),
+        s3fs.clone(),
+        keyspace_id,
+        truncate_ts,
+    )?;
+    step!(
+        "Keyspace {} restore {} shards from backup",
+        keyspace_tag,
+        cluster.shards_count()
+    );
+
+    // trigger initial flush & flush mem-table to S3
+    // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
+    let flush_cnt = cluster.flush_shards()?;
+    step!("Keyspace {keyspace_tag} flush {flush_cnt} shards");
+
+    let truncate_ts_cnt = cluster.truncate_ts()?;
+    step!(
+        "Keyspace {} truncate {} shards to ts {}",
+        keyspace_tag,
+        truncate_ts_cnt,
+        cluster.truncate_ts
+    );
+
+    // Check if the backup enable inner_key_offset.
+    if !inplace_restore && !cluster.is_inner_key_off_enabled() {
+        error!("Keyspace {} inner_key_offset not enabled", keyspace_tag);
+        return Err(KeyspaceInnerKeyOffNotEnabled(keyspace_id));
+    }
+
+    let inner_split_keys = cluster.get_region_split_keys(&target_keyspace_start);
+
+    let mut success_ranges = MergeRanges::default();
+    let mut retry = 0;
+    let mut last_error = None;
+    let mut restore_bytes = 0;
+    loop {
+        if retry > RESTORE_KEYSPACE_MAX_RETRY {
+            return Err(RetryLimitExceeded(Box::new(last_error.unwrap())));
+        }
+        retry += 1;
+
+        let mut target_regions = match runtime.block_on(get_target_regions(
+            &pd_client,
+            &target_keyspace_start,
+            &target_keyspace_end,
+        )) {
+            Ok(regions) => regions,
+            Err(err) => {
+                warn!("get target regions failed: {:?}, retry again", err);
+                last_error = Some(err);
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
+
+        // TODO: split regions for inplace restore.
+        if !inplace_restore {
+            // Try split target keyspace regions according to backup keyspace regions if
+            // needed.
+            // No need check keyspace split in retry.
+            if retry == 1 {
+                split_target_keyspace(
+                    &inner_split_keys,
+                    &target_regions,
+                    &keyspace_tag,
+                    pd_client.clone(),
+                    runtime,
+                )?;
+
+                // Update target regions after split.
+                target_regions = match runtime.block_on(get_target_regions(
+                    &pd_client,
+                    &target_keyspace_start,
+                    &target_keyspace_end,
+                )) {
+                    Ok(regions) => regions,
+                    Err(err) => {
+                        warn!("get target regions failed: {:?}, retry again", err);
+                        last_error = Some(err);
+                        thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                };
+            }
+        }
+
+        let target_regions_total_cnt = target_regions.len();
+        if !success_ranges.is_empty() {
+            target_regions.retain(|r| !success_ranges.covered(&r.raw_start, &r.raw_end));
+        }
+        step!(
+            "Keyspace {} target regions: {} ({} in total)",
+            keyspace_tag,
+            target_regions.len(),
+            target_regions_total_cnt
+        );
+
+        // Align target regions.
+        let (aligned_regions, trimmed_shards_cnt) = cluster.align_target_regions(target_regions)?;
+        step!(
+            "Keyspace {} align {} backup shards to {} target regions and trim {} over bound shards",
+            keyspace_tag,
+            cluster.shards_count(),
+            aligned_regions.len(),
+            trimmed_shards_cnt
+        );
+
+        // Gather sstables for target regions.
+        let (target_shards, sstables_cnt) = cluster.gather_sstables(aligned_regions);
+        step!(
+            "Keyspace {} gather {} SSTables for {} target regions",
+            keyspace_tag,
+            sstables_cnt,
+            target_shards.len(),
+        );
+
+        let snapshots = cluster.generate_snapshots(target_shards);
+        let snapshots_count = snapshots.len();
+        let ret = restore_snapshots(
+            target_keyspace_id,
+            runtime,
+            pd_client.clone(),
+            snapshots,
+            &mut success_ranges,
+        )?;
+        restore_bytes += ret.restore_bytes;
+        step!(
+            "Keyspace {keyspace_tag} restore {snapshots_count} regions, result: {:?}",
+            ret,
+        );
+
+        if success_ranges.covered(&target_keyspace_start, &target_keyspace_end) {
+            break;
+        } else {
+            step!("Keyspace {keyspace_tag} restore retry {retry}");
+        }
+    }
+
+    let files = cluster.get_all_shard_files();
+    match retain_sst_files(files, &s3fs) {
+        Err(e) => {
+            return Err(box_err!(
+                "Keyspace {} fail to retain restored sst files in s3, {:?}",
+                keyspace_tag,
+                e
+            ));
+        }
+        Ok(file_cnt) => {
+            step!("Keyspace {keyspace_tag} retain {file_cnt} files successfully");
+        }
+    }
+
+    let restore_ret = RestoredKeyspace {
+        keyspace_id,
+        target_keyspace_id,
+        ts: truncate_ts,
+        restore_bytes,
+    };
+    Ok(restore_ret)
+}
+
+fn check_backup_meta_ts(meta: &ClusterBackupMeta, truncate_ts: u64) -> Result<()> {
+    if truncate_ts < meta.safe_ts || truncate_ts > meta.backup_ts {
+        return Err(Error::PitrTsError(
+            truncate_ts,
+            meta.safe_ts,
+            meta.backup_ts,
+        ));
+    }
+    Ok(())
+}
+
+fn split_target_keyspace(
+    split_keys: &[Vec<u8>],
+    target_regions: &[RawRegion],
+    keyspace_tag: &str,
+    pd_client: Arc<dyn PdClient>,
+    runtime: &Runtime,
+) -> Result<()> {
+    if split_keys.is_empty() {
+        return Ok(());
+    }
+
+    // Filter out the already splitted keys.
+    let mut split_keys = split_keys.to_vec();
+    split_keys.retain(|key| {
+        target_regions
+            .iter()
+            .all(|region| key.as_slice() != region.get_start_key())
+    });
+    step!(
+        "Keyspace {} split target regions, split keys count {}",
+        keyspace_tag,
+        split_keys.len(),
+    );
+    let enc_split_keys = split_keys
+        .iter()
+        .map(|key| Key::from_raw(key.as_slice()).into_encoded())
+        .collect::<Vec<_>>();
+    if !enc_split_keys.is_empty() {
+        runtime.block_on(pd_client.split_regions(enc_split_keys))?;
+    }
+
+    Ok(())
+}
+
+#[derive(Default, Clone)]
+pub struct BackupShard {
+    pub region_id: u64,
+    pub store_id: u64,
+    pub peer_id: u64,
+    pub need_flush: bool,
+    pub meta: ShardMeta,
+    pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
+    raft_progress: (u64 /* commit_index */, u64 /* preprocess_index */),
+}
+
+impl fmt::Debug for BackupShard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupShard")
+            .field("tag", &format!("{}", self.tag()))
+            .field("region_id", &self.region_id)
+            .field("store_id", &self.store_id)
+            .field("peer_id", &self.peer_id)
+            .field("need_flush", &self.need_flush)
+            .field("meta", &self.meta.to_change_set())
+            .field("raw_meta", &self.raw_meta)
+            .field("raft_progress", &self.raft_progress)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for BackupShard {
+    fn eq(&self, other: &Self) -> bool {
+        self.region_id == other.region_id
+            && self.store_id == other.store_id
+            && self.peer_id == other.peer_id
+            && self.need_flush == other.need_flush
+            && self.meta.to_change_set() == other.meta.to_change_set()
+            && self.raw_meta == other.raw_meta
+            && self.raft_progress == other.raft_progress
+    }
+}
+
+impl BackupShard {
+    pub fn tag(&self) -> ShardTag {
+        ShardTag::new(self.store_id, IdVer::new(self.region_id, self.ver()))
+    }
+
+    pub fn ver(&self) -> u64 {
+        self.meta.ver
+    }
+
+    pub fn start(&self) -> &[u8] {
+        &self.meta.range.outer_start
+    }
+
+    pub fn end(&self) -> &[u8] {
+        &self.meta.range.outer_end
+    }
+
+    pub fn inner_start(&self) -> &[u8] {
+        self.meta.range.inner_start()
+    }
+
+    pub fn inner_end(&self) -> &[u8] {
+        self.meta.range.inner_end()
+    }
+
+    pub fn inner_key_off(&self) -> usize {
+        self.meta.range.inner_key_off
+    }
+
+    pub fn table_version(&self) -> u64 {
+        self.meta.base_version + self.meta.data_sequence
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct AlignedRegion {
+    target_region: RawRegion,
+    backup_shards_id: Vec<u64>,
+}
+
+pub struct BackupCluster {
+    path: PathBuf,
+    pd_client: Arc<dyn PdClient>,
+    dfs: Arc<S3Fs>,
+    keyspace_id: u32,
+    keyspace_start: Vec<u8>,
+    keyspace_end: Vec<u8>,
+    truncate_ts: u64,
+
+    // store_id -> rf_engine.
+    raft_engines: HashMap<u64, RfEngine>,
+    // must be `Some` after `new()`.
+    kv_engine: Option<kvengine::Engine>,
+
+    // region_id -> shard.
+    shards: HashMap<u64, BackupShard>,
+    // region_id -> raw_meta, used for kv_engine recover.
+    raw_metas: HashMap<u64, pb::ChangeSet>,
+    // store_id -> Vec<shard_id>.
+    store_shards: HashMap<u64, Vec<u64>>,
+    // shard_id sorted by start_key.
+    sorted_shards: Vec<u64>,
+    // store_id -> Vec<shard_id>.
+    shards_need_flush: HashMap<u64, Vec<u64>>,
+    // store_id -> Vec<shard_id>.
+    shards_need_truncate: HashMap<u64, Vec<u64>>,
+
+    meta_applier: Option<Arc<MetaApplier>>,
+
+    meta_sender: Option<mpsc::Sender<StoreMsg>>,
+    // new members need to check if need to clear in reset_keyspace.
+}
+
+impl Drop for BackupCluster {
+    fn drop(&mut self) {
+        self.stop_engines();
+    }
+}
+
+impl BackupCluster {
+    pub fn new(
+        cluster_meta: &ClusterBackupMeta,
+        path: PathBuf,
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<S3Fs>,
+        keyspace_id: u32,
+        truncate_ts: u64,
+    ) -> Result<BackupCluster> {
+        let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let mut cluster = Self {
+            path,
+            pd_client,
+            dfs,
+            keyspace_id,
+            keyspace_start,
+            keyspace_end,
+            truncate_ts,
+            shards: Default::default(),
+            raw_metas: Default::default(),
+            raft_engines: Default::default(),
+            kv_engine: Default::default(),
+            store_shards: Default::default(),
+            sorted_shards: Default::default(),
+            shards_need_flush: Default::default(),
+            shards_need_truncate: Default::default(),
+            meta_applier: None,
+            meta_sender: None,
+        };
+
+        let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
+
+        for store in &cluster_meta.stores {
+            let store_id = store.get_store_id();
+            let store_config = cluster.generate_store_config(store_id);
+            store_configs.insert(store_id, store_config);
+
+            cluster.setup_raft_engine(
+                store_id,
+                cluster_meta,
+                store_configs.get(&store_id).unwrap(),
+            )?;
+        }
+        cluster.load_shards()?;
+
+        let stores_id: Vec<_> = cluster.get_all_stores_id().collect();
+        for store_id in stores_id {
+            cluster.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
+        }
+        Ok(cluster)
+    }
+
+    fn setup_raft_engine(
+        &mut self,
+        store_id: u64,
+        cluster_backup: &ClusterBackupMeta,
+        conf: &TikvConfig,
+    ) -> Result<()> {
+        rfengine::restore(
+            self.dfs.clone(),
+            cluster_backup,
+            store_id,
+            Path::new(&conf.raft_store.raftdb_path),
+            None, // TODO: pass `Some(keyspace_id)` in.
+        );
+
+        let rf_engine = TikvServer::init_raft_engine(conf)?;
+        self.raft_engines.insert(store_id, rf_engine);
+        Ok(())
+    }
+
+    // Take all raw metas to release memory.
+    fn take_raw_metas(&mut self, store_id: u64) -> HashMap<u64, pb::ChangeSet> {
+        let shards = self.store_shards.get(&store_id).unwrap().to_owned();
+        let mut raw_metas = HashMap::with_capacity(shards.len());
+        for shard_id in shards {
+            raw_metas.insert(shard_id, self.raw_metas.remove(&shard_id).unwrap());
+        }
+        raw_metas
+    }
+
+    fn get_shards_need_flush_and_truncate(&self, store_id: u64) -> Vec<u64> {
+        let mut ret_shards = self.shards_need_flush.get(&store_id).unwrap().to_owned();
+        let mut shard_need_truncate = self.shards_need_truncate.get(&store_id).unwrap().to_owned();
+        ret_shards.append(&mut shard_need_truncate);
+        ret_shards.sort_unstable();
+        ret_shards.dedup();
+        ret_shards
+    }
+
+    fn setup_kv_engine(&mut self, store_id: u64, conf: &TikvConfig) -> Result<()> {
+        let rf_engine = self.raft_engines.get(&store_id).unwrap();
+        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+
+        if self.kv_engine.is_none() {
+            let io_rate_limiter =
+                Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
+            io_rate_limiter
+                .set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+
+            let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::new());
+            let (kv_engine, sender, receiver) = TikvServer::init_kv_engine(
+                self.pd_client.clone(),
+                conf,
+                self.dfs.clone(),
+                io_rate_limiter,
+                &mut meta_iter,
+                recoverer.clone(),
+                true,
+            )?;
+
+            // Move shards to meta_applier to apply meta change in `flush_mem_table`.
+            // Move back after flush finished.
+            let shards = mem::take(&mut self.shards);
+            let meta_applier = Arc::new(MetaApplier::new(
+                self.keyspace_id,
+                kv_engine.clone(),
+                shards,
+                receiver,
+            ));
+            self.meta_applier = Some(meta_applier.clone());
+            self.meta_sender = Some(sender);
+            thread::spawn(move || {
+                meta_applier.run();
+            });
+
+            self.kv_engine = Some(kv_engine);
+        }
+
+        let shards_need_load = self.get_shards_need_flush_and_truncate(store_id);
+        let raw_metas = self.take_raw_metas(store_id);
+        let kv_engine = self.kv_engine.as_mut().unwrap();
+        if !shards_need_load.is_empty() {
+            let mut meta_iter =
+                MetaIterator::new(kv_engine.get_engine_id(), shards_need_load, raw_metas);
+            let metas = kv_engine.read_meta(&mut meta_iter)?;
+            info!(
+                "Keyspace {} kv_engine load {} shards in restore keyspace",
+                self.keyspace_id,
+                metas.len()
+            );
+
+            // Load the following tables from DFS:
+            // 1. Tables of shards need truncate, to get the `max_ts`.
+            // 2. Tables has locks (L0 & LOCK_CF) to replay commit requests.
+            let shard_need_truncate: HashSet<u64> = HashSet::from_iter(
+                self.shards_need_truncate
+                    .get(&store_id)
+                    .unwrap()
+                    .iter()
+                    .copied(),
+            );
+            let table_filter = move |shard_id: u64, tb: &kvengine::FileMeta| -> bool {
+                shard_need_truncate.contains(&shard_id) || tb.has_locks()
+            };
+
+            kv_engine.load_shards(metas, recoverer, Some(Arc::new(table_filter)))?;
+        }
+        Ok(())
+    }
+
+    fn stop_engines(&mut self) {
+        let raft_engines = mem::take(&mut self.raft_engines);
+        for rf in raft_engines.into_values() {
+            rf.stop_worker();
+            drop(rf);
+        }
+        if let Some(kv_engine) = self.kv_engine.take() {
+            // `self.kv_engine` will be None when `BackupCluster` fail to initialize.
+            kv_engine.close();
+            drop(kv_engine);
+        }
+        // Receiver cannot get err msg even close_sender, send Stop msg instead.
+        if let Some(sender) = &self.meta_sender {
+            sender.send(StoreMsg::Stop).unwrap();
+        }
+    }
+
+    fn generate_store_config(&self, store_id: u64) -> TikvConfig {
+        let store_path = self.path.join(store_id.to_string());
+        let rf_engine_path = store_path.join("raft");
+
+        let mut config = TikvConfig::default();
+        config.storage.data_dir = store_path.to_str().unwrap().to_string();
+        config.raft_store.raftdb_path = rf_engine_path.to_str().unwrap().to_string();
+        config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
+        config.rocksdb.max_background_jobs = 2;
+        config.rocksdb.max_sub_compactions = 1;
+
+        TikvServer::init_config(config).get_current()
+    }
+
+    fn collect_keyspace_shards(
+        store_id: u64,
+        rf: &RfEngine,
+        keyspace_start: &[u8],
+        keyspace_end: &[u8],
+    ) -> Vec<BackupShard> {
+        let region_peers = rf.get_region_peer_map();
+        let mut prefix_shards = vec![];
+        let mut first_inner_key_off = None;
+        for (region_id, peer_id) in region_peers {
+            if region_id == 0 {
+                continue;
+            }
+            let meta = match load_rf_engine_meta(rf, peer_id) {
+                Some(meta) => meta,
+                None => {
+                    warn!(
+                        "region {} peer {} has no rf_engine meta",
+                        region_id, peer_id
+                    );
+                    continue;
+                }
+            };
+            assert_eq!(region_id, meta.shard_id);
+
+            let snap = meta.get_snapshot();
+            if keyspace_start <= snap.get_outer_start() && snap.get_outer_end() <= keyspace_end {
+                if let Some(x) = first_inner_key_off {
+                    assert_eq!(x, snap.inner_key_off)
+                } else {
+                    first_inner_key_off = Some(snap.inner_key_off);
+                }
+
+                let raft_last_index = rf.get_last_index(peer_id);
+                let need_flush_mem_table = raft_last_index.map_or(false, |last_idx| {
+                    assert!(last_idx >= snap.get_data_sequence());
+                    last_idx > snap.get_data_sequence()
+                });
+                let need_initial_flush = meta.has_parent();
+
+                let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
+                let raft_progress = (
+                    raft_state.get_hard_state().commit,
+                    raft_state.get_last_preprocessed_index(),
+                );
+
+                let shard = BackupShard {
+                    region_id,
+                    store_id,
+                    peer_id,
+                    need_flush: need_flush_mem_table || need_initial_flush,
+                    meta: ShardMeta::new(rf.get_engine_id(), &meta),
+                    raw_meta: Some(meta),
+                    raft_progress,
+                };
+                debug!("collect_prefix_shard: {:?}", shard);
+                prefix_shards.push(shard);
+            }
+        }
+        prefix_shards
+    }
+
+    fn load_shards(&mut self) -> Result<()> {
+        let all_shards =
+            HashMap::from_iter(self.raft_engines.iter().map(|(store_id, rf_engine)| {
+                (
+                    *store_id,
+                    Self::collect_keyspace_shards(
+                        *store_id,
+                        rf_engine,
+                        &self.keyspace_start,
+                        &self.keyspace_end,
+                    ),
+                )
+            }));
+
+        // Check whether backup is empty (for this keyspace).
+        // Empty backup should be invalid or before the creation of this
+        // keyspace, so the restore is not allowed.
+        if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
+            return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
+        }
+
+        let (mut leader_shards, mut sorted_shards_id) = Self::get_leader_shards(all_shards)?;
+        info!(
+            "leader shard cnt {}, sorted shards cnt {}",
+            leader_shards.len(),
+            sorted_shards_id.len()
+        );
+        self.shards = mem::take(&mut leader_shards);
+        self.sorted_shards = mem::take(&mut sorted_shards_id);
+        debug!(
+            "Keyspace {} BackupCluster.load_shards: {:?}",
+            self.keyspace_id, self.shards
+        );
+        debug!(
+            "Keyspace {} BackupCluster.sorted_shards: {:?}",
+            self.keyspace_id, self.sorted_shards
+        );
+
+        for (&shard_id, shard) in self.shards.iter_mut() {
+            self.store_shards
+                .entry(shard.store_id)
+                .and_modify(|ids| ids.push(shard_id))
+                .or_insert_with(|| vec![shard_id]);
+
+            // Take `raw_meta`s out from `shards`, as `shards` will be moved into
+            // `MetaApplier` for flush shards.
+            self.raw_metas
+                .insert(shard_id, shard.raw_meta.take().unwrap());
+        }
+
+        for (&store_id, shards) in &self.store_shards {
+            let shards_need_flush = shards
+                .iter()
+                .filter(|&&shard_id| self.get_shard(shard_id).unwrap().need_flush)
+                .copied()
+                .collect();
+            self.shards_need_flush.insert(store_id, shards_need_flush);
+            let shards_need_truncate = shards
+                .iter()
+                .filter(|&&id| self.get_shard(id).unwrap().meta.max_ts >= self.truncate_ts)
+                .copied()
+                .collect();
+            self.shards_need_truncate
+                .insert(store_id, shards_need_truncate);
+        }
+
+        self.verify_shards()
+    }
+
+    // Should be called after load_shard.
+    fn get_all_shard_files(&self) -> Vec<u64> {
+        let mut files = vec![];
+        for shard in self.shards.values() {
+            files.append(&mut shard.meta.all_file_keys());
+        }
+        files
+    }
+
+    fn get_leader_shards(
+        all_shards: HashMap<u64, Vec<BackupShard>>,
+    ) -> Result<(
+        HashMap<u64, BackupShard>, // shard_id -> BackupShard
+        Vec<u64>,                  // Vec<shard_id> sorted by BackupShard.start()
+    )> {
+        // Assume 3 replicas here.
+        let shards_cnt = all_shards.values().map(|x| x.len()).sum::<usize>() / 3;
+        // leader_shards: shard_id -> BackupShard.
+        let mut leader_shards = HashMap::with_capacity(shards_cnt);
+
+        for mut shard in all_shards.into_values().flatten() {
+            leader_shards
+                .entry(shard.region_id)
+                .and_modify(|old: &mut BackupShard| {
+                    if shard.raft_progress > old.raft_progress {
+                        std::mem::swap(old, &mut shard);
+                    }
+                })
+                .or_insert(shard);
+        }
+
+        let mut sorted_shards: Vec<u64> = leader_shards
+            .values()
+            .sorted_by(|a, b| a.start().cmp(b.start()))
+            .map(|x| x.region_id)
+            .collect();
+
+        // Handle overlapping shards.
+        // Shards overlap will happen when some followers had not finished split or
+        // merge.
+        if sorted_shards.len() > 1 {
+            let mut shards_to_remove: HashSet<u64> = HashSet::default();
+
+            'outer: for i in 0..sorted_shards.len() - 1 {
+                let left = leader_shards.get(&sorted_shards[i]).unwrap();
+                if shards_to_remove.contains(&left.region_id) {
+                    continue;
+                }
+
+                'inner: for j in i + 1..sorted_shards.len() {
+                    let right = leader_shards.get(&sorted_shards[j]).unwrap();
+                    if shards_to_remove.contains(&right.region_id) {
+                        continue 'inner;
+                    }
+                    if right.start() >= left.end() {
+                        continue 'outer;
+                    }
+
+                    match Ord::cmp(&left.ver(), &right.ver()) {
+                        cmp::Ordering::Equal => {
+                            return Err(box_err!(
+                                "overlapping shards should not have same version, left:{:?}, right:{:?}",
+                                left,
+                                right
+                            ));
+                        }
+                        cmp::Ordering::Less => {
+                            shards_to_remove.insert(left.region_id);
+                            continue 'outer;
+                        }
+                        cmp::Ordering::Greater => {
+                            shards_to_remove.insert(right.region_id);
+                            continue 'inner;
+                        }
+                    }
+                }
+            }
+
+            if !shards_to_remove.is_empty() {
+                for shard_id in &shards_to_remove {
+                    leader_shards.remove(shard_id);
+                }
+                sorted_shards.retain(|shard_id| !shards_to_remove.contains(shard_id));
+            }
+        }
+
+        Ok((leader_shards, sorted_shards))
+    }
+
+    fn verify_shards(&self) -> Result<()> {
+        debug_assert!(!self.sorted_shards.is_empty());
+
+        let first_shard = self.get_sorted_shard(0);
+        let last_shard = self.get_sorted_shard(self.sorted_shards.len() - 1);
+        if first_shard.start() != self.keyspace_start {
+            return Err(box_err!(
+                "start key of first region not match: {:?}",
+                first_shard
+            ));
+        }
+        if last_shard.end() != self.keyspace_end {
+            return Err(box_err!(
+                "end key of last region not match: {:?}",
+                last_shard
+            ));
+        }
+
+        for shards_id in self.sorted_shards.windows(2) {
+            let left = self.get_shard(shards_id[0]).unwrap();
+            let right = self.get_shard(shards_id[1]).unwrap();
+            if left.end() != right.start() {
+                return Err(box_err!(
+                    "region boundary not match: {:?}, {:?}",
+                    left,
+                    right
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn get_sorted_shard(&self, sorted_idx: usize) -> &BackupShard {
+        self.get_shard(self.sorted_shards[sorted_idx]).unwrap()
+    }
+
+    pub fn get_shard(&self, shard_id: u64) -> Option<&BackupShard> {
+        self.shards.get(&shard_id)
+    }
+
+    pub fn get_shard_mut(&mut self, shard_id: u64) -> Option<&mut BackupShard> {
+        self.shards.get_mut(&shard_id)
+    }
+
+    pub fn shards_count(&self) -> usize {
+        self.sorted_shards.len()
+    }
+
+    pub fn is_inner_key_off_enabled(&self) -> bool {
+        self.get_sorted_shard(0).meta.range.inner_key_off != 0
+    }
+
+    pub fn get_shard_metas_before_flush(&self) -> Vec<ShardMeta> {
+        let mut shards = Vec::with_capacity(self.sorted_shards.len());
+        let guard = self.meta_applier.as_ref().unwrap().shards.read().unwrap();
+        let backup_shards = guard.as_ref().unwrap();
+        for &id in &self.sorted_shards {
+            let backup_shard = backup_shards.get(&id).unwrap();
+            shards.push(backup_shard.meta.clone());
+        }
+        shards
+    }
+
+    pub fn get_kvengine(&self) -> kvengine::Engine {
+        self.kv_engine.as_ref().unwrap().clone()
+    }
+
+    #[inline]
+    fn get_all_stores_id(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+        self.store_shards.keys().copied()
+    }
+
+    pub fn flush_shards(&mut self) -> Result<usize /* number of flushed shards */> {
+        let mut flush_cnt = 0_usize;
+        for store_id in self.get_all_stores_id() {
+            let shards_id = self.shards_need_flush.get(&store_id).unwrap();
+            // TODO: run in parallel.
+            flush_cnt += self.flush_shards_for_store(shards_id)?;
+        }
+
+        self.check_flushed(Duration::from_secs(30))?;
+
+        // Take back from meta_applier.
+        let mut shards = self.meta_applier.as_ref().unwrap().take_shards().unwrap();
+        self.shards = mem::take(&mut shards);
+
+        Ok(flush_cnt)
+    }
+
+    fn flush_shards_for_store(
+        &self,
+        shards_id: &[u64],
+    ) -> Result<usize /* number of flushed shards */> {
+        let kv_engine = self.kv_engine.as_ref().unwrap();
+        for shard_id in shards_id {
+            let engine_shard = kv_engine
+                .get_shard(*shard_id)
+                .unwrap_or_else(|| panic!("shard not found: {}", *shard_id));
+            kv_engine.flush_shard_for_restore(&engine_shard);
+        }
+
+        Ok(shards_id.len())
+    }
+
+    fn check_flushed(&self, timeout: Duration) -> Result<()> {
+        let is_flushed = |stats: &ShardStats| {
+            stats.flushed && stats.mem_table_size == 0 && stats.mem_table_count == 1
+        };
+
+        let kv_engine = self.kv_engine.as_ref().unwrap();
+        let begin = Instant::now_coarse();
+        while begin.saturating_elapsed() < timeout {
+            let done = kv_engine
+                .get_all_shard_stats()
+                .into_iter()
+                .all(|stats| is_flushed(&stats));
+            if done {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+
+        let stats: Vec<_> = kv_engine
+            .get_all_shard_stats()
+            .into_iter()
+            .filter(|stats| !is_flushed(stats))
+            .collect();
+        error!(
+            "Keyspace {} wait_for_mem_table_flush timeout, stats: {:?}",
+            self.keyspace_id, stats
+        );
+        Err(box_err!("wait_for_mem_table_flush timeout"))
+    }
+
+    fn truncate_ts(&mut self) -> Result<usize> {
+        let mut truncate_cnt = 0_usize;
+        let stores_id: Vec<u64> = self.get_all_stores_id().collect();
+        for store_id in stores_id {
+            let shards_need_truncate = self.get_shards_need_flush_and_truncate(store_id);
+            for id in shards_need_truncate {
+                truncate_cnt += self.truncate_shard_ts(id)? as usize;
+            }
+        }
+        Ok(truncate_cnt)
+    }
+
+    // NOTE: `sorted_backup_shards_id` & `sorted_target_regions` must be sorted by
+    // start_key.
+    fn align_target_regions_impl(
+        sorted_backup_shards_id: &[u64],
+        backup_shards: &HashMap<u64, BackupShard>,
+        sorted_target_regions: Vec<RawRegion>,
+        inner_key_off: usize,
+    ) -> Vec<AlignedRegion> {
+        let mut aligned_regions = Vec::with_capacity(sorted_target_regions.len());
+        let mut idx = 0;
+
+        // NOTE: use inner_key to check overlapping, target_regions may belongs to
+        // a new keyspace.
+        let key_in_shard = |key: &[u8], shard: &BackupShard| {
+            let inner_key = &key[inner_key_off..];
+            inner_key >= shard.inner_start() && inner_key < shard.inner_end()
+        };
+
+        let get_backup_shard =
+            |idx: usize| backup_shards.get(&sorted_backup_shards_id[idx]).unwrap();
+
+        for target_region in sorted_target_regions {
+            // Check overlapping with previous backup_region.
+            if idx > 0 && key_in_shard(target_region.get_start_key(), get_backup_shard(idx - 1)) {
+                idx -= 1;
+            }
+
+            let target_end = target_region.get_end_key();
+            let mut aligned_shards_id = vec![];
+            while idx < sorted_backup_shards_id.len()
+                && get_backup_shard(idx).inner_start() < &target_end[inner_key_off..]
+            {
+                aligned_shards_id.push(sorted_backup_shards_id[idx]);
+                idx += 1;
+            }
+
+            aligned_regions.push(AlignedRegion {
+                target_region,
+                backup_shards_id: aligned_shards_id,
+            });
+        }
+
+        aligned_regions
+    }
+
+    fn align_target_regions(
+        &mut self,
+        target_regions: Vec<RawRegion>,
+    ) -> Result<(
+        Vec<AlignedRegion>,
+        usize, // number of trimmed shards
+    )> {
+        let inner_key_off = self.inner_key_off();
+        let aligned_regions = Self::align_target_regions_impl(
+            &self.sorted_shards,
+            &self.shards,
+            target_regions,
+            inner_key_off,
+        );
+        let trimmed_shards_cnt = self.trim_over_bound_shards(&aligned_regions)?;
+        Ok((aligned_regions, trimmed_shards_cnt))
+    }
+
+    pub fn get_region_split_keys(&self, keyspace_prefix: &[u8]) -> Vec<Vec<u8>> {
+        let mut split_keys = Vec::with_capacity(self.sorted_shards.len() - 1);
+        for shard_id in &self.sorted_shards {
+            let shard = self.get_shard(*shard_id).unwrap();
+            debug!(
+                "get_region_split_keys, shard_id: {} start key {:?} end key {:?}",
+                shard_id,
+                shard.start().to_vec(),
+                shard.end().to_vec()
+            );
+            let mut split_key = keyspace_prefix.to_vec();
+            let inner_start = shard.meta.range.inner_start();
+
+            // Skip the keyspace boundary key.
+            if inner_start.is_empty() {
+                continue;
+            }
+            split_key.extend_from_slice(inner_start);
+
+            split_keys.push(split_key);
+        }
+
+        split_keys
+    }
+
+    fn gather_sstables(
+        &self,
+        aligned_regions: Vec<AlignedRegion>,
+    ) -> (Vec<ShardMeta>, usize /* number of sstables */) {
+        let mut sstables_cnt = 0;
+        let mut target_shards = Vec::with_capacity(aligned_regions.len());
+        let inner_key_off = self.inner_key_off();
+        for region in aligned_regions {
+            let mut meta = ShardMeta::default();
+            meta.id = region.target_region.id;
+            meta.ver = region.target_region.epoch.version;
+            meta.range = ShardRange::new(
+                region.target_region.get_start_key(),
+                region.target_region.get_end_key(),
+                inner_key_off,
+            );
+
+            for shard_id in region.backup_shards_id {
+                let shard = self.get_shard(shard_id).unwrap();
+                for (&file_id, file_meta) in shard.meta.all_files() {
+                    if meta.overlap_table(file_meta.smallest.as_ref(), file_meta.biggest.as_ref()) {
+                        meta.add_file(
+                            file_id,
+                            file_meta.cf as i32,
+                            file_meta.level as u32,
+                            &file_meta.smallest,
+                            &file_meta.biggest,
+                        );
+                        sstables_cnt += 1;
+                    }
+                }
+                // Use `base_version` as table version, and `data_sequence` is 0.
+                // And they will be adjusted at server side in `restore_shard` procedure.
+                meta.base_version = cmp::max(meta.base_version, shard.table_version());
+            }
+
+            target_shards.push(meta);
+        }
+        (target_shards, sstables_cnt)
+    }
+
+    fn truncate_shard_ts(&mut self, shard_id: u64) -> Result<bool /* has_truncate_ts */> {
+        let shard_meta = &self.get_shard(shard_id).unwrap().meta;
+        let kvengine = self.kv_engine.as_ref().unwrap();
+        let shard = kvengine
+            .get_shard_with_ver(shard_meta.id, shard_meta.ver)
+            .expect("Could not find shard with meta");
+        let keyspace_id = self.keyspace_id;
+        let res_cs = kvengine
+            .truncate_with_ts(&shard, self.truncate_ts.into())?
+            .unwrap();
+        if res_cs.has_truncate_ts() {
+            let shard = self.get_shard_mut(shard_id).unwrap();
+            debug!(
+                "Keyspace {} before truncate ts: {:?}, table change: {:?}",
+                keyspace_id,
+                shard,
+                res_cs.get_truncate_ts()
+            );
+            shard.meta.apply_change_set(&res_cs);
+            debug!(
+                "Keyspace {} after apply_truncate_ts: {:?}",
+                keyspace_id, shard
+            );
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn trim_over_bound(&mut self, shard_id: u64) -> Result<bool /* has_trim_over_bound */> {
+        let shard = self.get_shard(shard_id).unwrap();
+        let kvengine = self.kv_engine.as_ref().unwrap();
+
+        let res_cs = kvengine.trim_over_bound_by_meta(&shard.meta)?;
+        let keyspace_id = self.keyspace_id;
+        if res_cs.has_trim_over_bound() {
+            let shard = self.get_shard_mut(shard_id).unwrap();
+            debug!(
+                "Keyspace {} before trim_over_bound: {:?}, table change: {:?}",
+                keyspace_id,
+                shard,
+                res_cs.get_trim_over_bound()
+            );
+            shard.meta.apply_change_set(&res_cs);
+            debug!(
+                "Keyspace {} after apply_trim_over_bound: {:?}",
+                keyspace_id, shard
+            );
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn trim_over_bound_shards(
+        &mut self,
+        aligned_regions: &[AlignedRegion],
+    ) -> Result<usize /* number of trimmed shards */> {
+        let mut trim_shards_cnt = 0_usize;
+        let mut unique_shards = HashSet::new();
+        for region in aligned_regions
+            .iter()
+            .filter(|x| x.backup_shards_id.len() > 1)
+        {
+            for &shard_id in &region.backup_shards_id {
+                if unique_shards.contains(&shard_id) {
+                    continue;
+                }
+                unique_shards.insert(shard_id);
+
+                // TODO: Run in parallel.
+                if self.trim_over_bound(shard_id)? {
+                    trim_shards_cnt += 1;
+                }
+            }
+        }
+
+        Ok(trim_shards_cnt)
+    }
+
+    pub fn generate_snapshots(&mut self, target_shards: Vec<ShardMeta>) -> Vec<pb::ChangeSet> {
+        target_shards
+            .into_iter()
+            .map(|meta| {
+                let mut cs = meta.to_change_set();
+                let snap = cs.take_snapshot();
+                cs.set_restore_shard(snap);
+                cs
+            })
+            .collect()
+    }
+
+    fn inner_key_off(&self) -> usize {
+        self.get_shard(*self.sorted_shards.first().unwrap())
+            .unwrap()
+            .meta
+            .range
+            .inner_key_off
+    }
+
+    pub fn reset_keyspace(
+        &mut self,
+        cluster_meta: &ClusterBackupMeta,
+        keyspace_id: u32,
+    ) -> Result<()> {
+        let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        self.keyspace_id = keyspace_id;
+        self.keyspace_start = keyspace_start;
+        self.keyspace_end = keyspace_end;
+
+        let kv_engine = self.kv_engine.take().unwrap();
+        kv_engine.close();
+        drop(kv_engine);
+        if let Some(sender) = self.meta_sender.take() {
+            sender.send(StoreMsg::Stop).unwrap();
+        }
+        self.meta_applier.take();
+        self.sorted_shards.clear();
+        self.raw_metas.clear();
+        self.store_shards.clear();
+        self.shards.clear();
+        self.shards_need_flush.clear();
+        self.shards_need_truncate.clear();
+
+        let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
+        for store in &cluster_meta.stores {
+            let store_id = store.get_store_id();
+            let store_config = self.generate_store_config(store_id);
+            store_configs.insert(store_id, store_config);
+        }
+        self.load_shards()?;
+        let stores_ids: Vec<_> = self.get_all_stores_id().collect();
+        for store_id in stores_ids {
+            self.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
+        }
+        Ok(())
+    }
+}
+
+struct MetaApplier {
+    keyspace_id: u32,
+    engine: kvengine::Engine,
+    shards: RwLock<Option<HashMap<u64, BackupShard>>>,
+    store_rx: mpsc::Receiver<StoreMsg>,
+}
+
+impl Drop for MetaApplier {
+    fn drop(&mut self) {
+        info!(
+            "Meta applier is dropped, engine {}",
+            self.engine.get_engine_id()
+        );
+    }
+}
+
+impl MetaApplier {
+    fn new(
+        keyspace_id: u32,
+        engine: kvengine::Engine,
+        shards: HashMap<u64, BackupShard>,
+        store_rx: mpsc::Receiver<StoreMsg>,
+    ) -> Self {
+        Self {
+            keyspace_id,
+            engine,
+            shards: RwLock::new(Some(shards)),
+            store_rx,
+        }
+    }
+
+    pub fn take_shards(&self) -> Option<HashMap<u64, BackupShard>> {
+        self.shards.wl().take()
+    }
+
+    fn run(&self) {
+        'outer: loop {
+            let msg = match self.store_rx.recv() {
+                Ok(msg) => msg,
+                Err(err) => {
+                    error!(
+                        "Keyspace {} applier recv task error: {:?}",
+                        self.keyspace_id, err
+                    );
+                    return;
+                }
+            };
+            match msg {
+                StoreMsg::GenerateEngineChangeSet(mut cs) => {
+                    let tag =
+                        ShardTag::new(self.engine.get_engine_id(), IdVer::from_change_set(&cs));
+                    let engine_shard = self.engine.get_shard(cs.shard_id).unwrap();
+                    let seq = cmp::max(
+                        engine_shard.get_write_sequence(),
+                        engine_shard.get_meta_sequence(),
+                    ) + 1;
+                    cs.set_sequence(seq);
+                    debug!(
+                        "Keyspace {} shard {} apply change set: {:?}",
+                        self.keyspace_id, tag, cs
+                    );
+
+                    {
+                        let mut shards = self.shards.wl();
+                        if let Some(shards) = shards.as_mut() {
+                            let shard = shards.get_mut(&cs.shard_id).unwrap();
+                            shard.meta.apply_change_set(&cs);
+                        } else {
+                            if cs.has_compaction() {
+                                debug!(
+                                    "Keyspace {} MetaApplier: ignore changeset: {:?}",
+                                    self.keyspace_id, cs
+                                );
+                                self.engine.meta_committed(&cs, true);
+                                continue 'outer;
+                            }
+                            panic!(
+                                "MetaApplier: changeset is lost due to shards map had be taken: {:?}",
+                                cs
+                            );
+                        }
+                    }
+
+                    self.engine.meta_committed(&cs, false);
+                    match self
+                        .engine
+                        .prepare_change_set(cs, false, None)
+                        .and_then(|cs| self.engine.apply_change_set(cs))
+                    {
+                        Ok(()) => debug!(
+                            "Keyspace {} shard {} MetaApplier apply change set successfully",
+                            self.keyspace_id, tag
+                        ),
+                        Err(err) => {
+                            error!(
+                                "Keyspace {} shard {} MetaApplier apply change set failed: {:?}",
+                                self.keyspace_id, tag, err
+                            )
+                        }
+                    }
+                }
+                StoreMsg::Stop => {
+                    info!(
+                        "Engine {} restore keyspace {} meta applier receive stop msg and stop now",
+                        self.engine.get_engine_id(),
+                        self.keyspace_id
+                    );
+                    break 'outer;
+                }
+                _ => {
+                    error!("unexpected msg");
+                }
+            }
+        }
+    }
+}
+
+struct MetaIterator {
+    store_id: u64,
+    shards: Vec<u64>,
+    raw_metas: HashMap<u64, pb::ChangeSet>,
+}
+
+impl MetaIterator {
+    pub fn new(store_id: u64, shards: Vec<u64>, raw_metas: HashMap<u64, pb::ChangeSet>) -> Self {
+        Self {
+            store_id,
+            shards,
+            raw_metas,
+        }
+    }
+}
+
+impl kvengine::MetaIterator for MetaIterator {
+    fn iterate<F>(&mut self, mut f: F) -> kvengine::Result<()>
+    where
+        F: FnMut(kvenginepb::ChangeSet),
+    {
+        for shard_id in &self.shards {
+            f(self.raw_metas.get(shard_id).unwrap().to_owned());
+        }
+        Ok(())
+    }
+
+    fn engine_id(&self) -> u64 {
+        self.store_id
+    }
+}
+
+async fn get_target_regions(
+    pd_client: &Arc<dyn PdClient>,
+    start_key: &[u8],
+    end_key: &[u8],
+) -> Result<Vec<RawRegion>> {
+    let encoded_start_key = Key::from_raw(start_key).into_encoded();
+    let encoded_end_key = Key::from_raw(end_key).into_encoded();
+
+    let mut regions = vec![];
+    let mut next_key = encoded_start_key.clone();
+    while next_key < encoded_end_key {
+        let region = pd_client.get_region_async(&next_key).await?;
+        next_key = region.get_end_key().to_vec();
+        regions.push(region.into());
+    }
+    debug!("target_regions: {:?}", regions);
+
+    verify_regions_boundary(start_key, end_key, &regions)?;
+    Ok(regions)
+}
+
+fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegion]) -> Result<()> {
+    if regions.is_empty() {
+        return Err(box_err!("no region"));
+    }
+
+    let first_region = regions.first().unwrap();
+    let last_region = regions.last().unwrap();
+    if first_region.get_start_key() != start_key {
+        return Err(box_err!(
+            "unexpected start key of first region: {:?}, start_key: {:?}",
+            first_region,
+            start_key
+        ));
+    } else if last_region.get_end_key() != end_key {
+        return Err(box_err!(
+            "unexpected end key of last region: {:?}, end_key: {:?}",
+            last_region,
+            end_key
+        ));
+    }
+
+    for region in regions.windows(2) {
+        if region[0].get_end_key() != region[1].get_start_key() {
+            return Err(box_err!(
+                "region boundary not match: {:?}, {:?}",
+                region[0],
+                region[1]
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn restore_snapshots(
+    keyspace_id: u32,
+    runtime: &Runtime,
+    pd_client: Arc<dyn PdClient>,
+    snapshots: Vec<pb::ChangeSet>,
+    success_ranges: &mut MergeRanges,
+) -> Result<RestoredSnapshots> {
+    let mut handles = Vec::with_capacity(snapshots.len());
+    for snap in snapshots {
+        let pd_client = pd_client.clone();
+        let start = snap.get_restore_shard().get_outer_start().to_vec();
+        let end = snap.get_restore_shard().get_outer_end().to_vec();
+        let task = async move { request_restore_snapshot(pd_client, &snap).await };
+        handles.push((runtime.spawn(task), start, end));
+    }
+
+    let is_error_retryable = |err: &Error| {
+        matches!(
+            err,
+            Error::RegionVerNotMatch { .. } | Error::RegionNotFoundOrNoLeader(_)
+        )
+    };
+
+    let mut restored = RestoredSnapshots::default();
+    for (h, start, end) in handles {
+        match runtime.block_on(h).unwrap() {
+            Ok(resp) => {
+                success_ranges.insert(start, end);
+                restored.count += 1;
+                restored.restore_bytes += resp.restore_bytes;
+            }
+            Err(e) if is_error_retryable(&e) => {
+                info!(
+                    "Keyspace {} request_restore_snapshot error: {:?}, retry in next loop",
+                    keyspace_id, e
+                );
+            }
+            Err(e) => {
+                error!(
+                    "Keyspace {} request_restore_snapshot error: {:?}",
+                    keyspace_id, e
+                );
+                return Err(e);
+            }
+        }
+    }
+    Ok(restored)
+}
+
+async fn request_restore_snapshot(
+    pd_client: Arc<dyn PdClient>,
+    cs: &pb::ChangeSet,
+) -> Result<RestoreShardResponse> {
+    let post_data = Cow::from(cs.write_to_bytes().unwrap());
+    let mut last_err = None;
+    'retry: for i in 0..REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT {
+        let (region, leader) = match pd_client.get_region_leader_by_id(cs.shard_id).await? {
+            Some((region, leader)) => (region, leader),
+            None => {
+                let e = Err(Error::RegionNotFoundOrNoLeader(cs.shard_id));
+                warn!("{}:{}: {:?}", cs.shard_id, cs.shard_ver, e);
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue 'retry;
+            }
+        };
+
+        let region_ver = region.get_region_epoch().get_version();
+        let shard_ver = cs.get_shard_ver();
+        if region_ver != shard_ver {
+            return Err(Error::RegionVerNotMatch {
+                expected: shard_ver,
+                actual: region_ver,
+            });
+        }
+
+        let store = pd_client.get_store_async(leader.get_store_id()).await?;
+        let tag = ShardTag::new(store.get_id(), IdVer::new(cs.shard_id, cs.shard_ver));
+
+        let uri =
+            Uri::from_str(&format!("http://{}/restore-shard", &store.status_address)).unwrap();
+        let req = Request::post(uri)
+            .body(Body::from(post_data.clone()))
+            .unwrap();
+        match send_request_to_store(req, &store).await {
+            Ok(resp) => {
+                let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
+                debug!("{} request_restore_snapshot succeed", tag);
+                return Ok(resp);
+            }
+            Err(e) => {
+                let err_msg = format!(
+                    "{} request_restore_snapshot #{i} error: {:?}, region: {:?}, leader: {:?}",
+                    tag, e, region, leader
+                );
+                warn!("{}", err_msg);
+                last_err = Some(Err(box_err!(err_msg)));
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue 'retry;
+            }
+        }
+    }
+    last_err.expect("there must be error")
+}
+
+/// MergeRanges is used to record the successful ranges to reduce unnecessary
+/// retry.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MergeRanges {
+    ranges: VecDeque<Range>,
+}
+
+type Range = std::ops::Range<Vec<u8>>;
+
+impl MergeRanges {
+    #[cfg(test)]
+    pub fn new(start: Vec<u8>, end: Vec<u8>) -> Self {
+        let mut mr = Self::default();
+        mr.ranges.push_back(start..end);
+        mr
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// Search range by `range.start`.
+    /// Return:
+    /// - OK(idx) when `ranges[idx].start == key`.
+    /// - Err(idx) when not found, and `idx` is the index to insert.
+    /// Simple iteration is used as length of ranges is expected to be small,
+    /// and binary search is not efficient.
+    fn search_by_start(&self, key: &Vec<u8>) -> std::result::Result<usize, usize> {
+        for i in 0..self.ranges.len() {
+            match self.ranges[i].start.cmp(key) {
+                cmp::Ordering::Equal => return Ok(i),
+                cmp::Ordering::Greater => return Err(i),
+                cmp::Ordering::Less => continue,
+            }
+        }
+        Err(self.ranges.len())
+    }
+
+    /// `search_overlapped` return the index of overlapped range for `key`.
+    /// range.start <= key <= range.end.
+    /// If not found, return the index where `key` should be inserted.
+    fn search_overlapped(&self, key: &Vec<u8>) -> std::result::Result<usize, usize> {
+        // Search range.start <= key.
+        match self.search_by_start(key) {
+            Ok(idx) => Ok(idx),
+            Err(idx) if idx == 0 => Err(idx),
+            Err(idx) => {
+                let left = idx - 1;
+                if key <= &self.ranges[left].end {
+                    Ok(left)
+                } else {
+                    Err(idx)
+                }
+            }
+        }
+    }
+
+    pub fn covered(&self, start: &Vec<u8>, end: &Vec<u8>) -> bool {
+        match self.search_overlapped(start) {
+            Ok(idx) => end <= &self.ranges[idx].end,
+            Err(_) => false,
+        }
+    }
+
+    pub fn insert(&mut self, mut start: Vec<u8>, mut end: Vec<u8>) {
+        let left = self.search_overlapped(&start);
+        if let Ok(idx) = left {
+            if end <= self.ranges[idx].end {
+                return;
+            }
+        }
+
+        let right = self.search_overlapped(&end);
+
+        if let Ok(ref left) = left {
+            start = mem::take(&mut self.ranges[*left].start);
+        }
+        if let Ok(ref right) = right {
+            end = mem::take(&mut self.ranges[*right].end.clone());
+        }
+
+        // Remove overlapped.
+        let remove_left = left.unwrap_or_else(|idx| idx);
+        let remove_right = right.map(|idx| idx + 1).unwrap_or_else(|idx| idx);
+        self.ranges.drain(remove_left..remove_right);
+
+        self.ranges.insert(remove_left, start..end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{hash_map::Entry, BTreeMap};
+
+    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+
+    use super::*;
+
+    #[test]
+    fn test_get_leader_shards() {
+        let make_backup_shard = |tuple: (
+            u64,  // shard_id
+            u64,  // ver
+            &str, // start
+            &str, // end
+        )|
+         -> BackupShard {
+            let mut shard = BackupShard::default();
+            shard.region_id = tuple.0;
+            shard.meta.ver = tuple.1;
+            shard.meta.range = ShardRange::new(tuple.2.as_bytes(), tuple.3.as_bytes(), 0);
+            // Use `ver` as raft log index, assume that the newer ver, the faster raft
+            // progress.
+            shard.raft_progress = (shard.ver(), shard.ver());
+            shard
+        };
+
+        let make_store_shards =
+            |all_shards: &mut HashMap<u64, Vec<BackupShard>>,
+             store_id: u64,
+             shards: Vec<(u64, u64, &str, &str)>| {
+                for shard_tuple in shards {
+                    let shard = make_backup_shard(shard_tuple);
+                    match all_shards.entry(store_id) {
+                        Entry::Occupied(o) => {
+                            o.into_mut().push(shard);
+                        }
+                        Entry::Vacant(v) => {
+                            v.insert(vec![shard]);
+                        }
+                    }
+                }
+            };
+
+        let cases = vec![
+            (
+                vec![(1, 100, "00", "01")], // store0: Vec<(shard_id, ver, start, end)>
+                vec![(1, 100, "00", "01")], // store1
+                vec![(1, 100, "00", "01")], // store2
+                Some(vec![(1, 100, "00", "01")]), /* expected Option<Vec<(shard_id, ver, start,
+                                             * end)>> */
+            ),
+            (
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                Some(vec![(1, 100, "00", "01"), (2, 200, "01", "02")]),
+            ),
+            (
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                vec![(1, 201, "00", "02")], // merge from shard 1 & 2
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                Some(vec![(1, 201, "00", "02")]),
+            ),
+            (
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                vec![(2, 201, "00", "02")], // merge from shard 1 & 2
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                Some(vec![(2, 201, "00", "02")]),
+            ),
+            (
+                vec![(1, 101, "00", "01"), (2, 101, "01", "02")], // split from shard 1
+                vec![(1, 100, "00", "02")],
+                vec![(1, 100, "00", "02")],
+                Some(vec![(1, 101, "00", "01"), (2, 101, "01", "02")]),
+            ),
+            (
+                vec![(2, 100, "01", "02")],
+                vec![(1, 100, "00", "01")],
+                vec![(3, 100, "02", "03")],
+                Some(vec![
+                    (1, 100, "00", "01"),
+                    (2, 100, "01", "02"),
+                    (3, 100, "02", "03"),
+                ]),
+            ),
+            (
+                vec![(1, 100, "00", "01")],
+                vec![(2, 100, "00", "02")], // error as overlapping with same ver
+                vec![(1, 100, "00", "01")],
+                None,
+            ),
+            #[cfg_attr(rustfmt, rustfmt_skip)]
+            (
+                vec![(1, 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03", "04"), (4, 100, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08")],
+                vec![(1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02", "04"), (4, 100, "04", "05"), (5, 100, "05", "08")],
+                vec![(1, 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03", "04"), (5, 101, "04", "06"), (6, 101, "06", "07")],
+                Some(vec![
+                    (1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02", "04"), (5, 101, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08"),
+                ]),
+            ),
+        ];
+
+        for (case_idx, (store0, store1, store2, expected)) in cases.into_iter().enumerate() {
+            let mut all_shards = HashMap::default();
+            make_store_shards(&mut all_shards, 0, store0);
+            make_store_shards(&mut all_shards, 1, store1);
+            make_store_shards(&mut all_shards, 2, store2);
+
+            let res = BackupCluster::get_leader_shards(all_shards);
+            if let Some(expected) = expected {
+                let expected_sorted_shards: Vec<u64> = expected.iter().map(|x| x.0).collect();
+                let expected_shards: HashMap<u64, BackupShard> =
+                    HashMap::from_iter(expected.into_iter().map(|x| (x.0, make_backup_shard(x))));
+
+                let (shards, sorted_shards) = res.unwrap();
+                assert_eq!(
+                    BTreeMap::from_iter(shards.into_iter()),
+                    BTreeMap::from_iter(expected_shards.into_iter()),
+                    "case: {}",
+                    case_idx
+                );
+                assert_eq!(sorted_shards, expected_sorted_shards, "case: {}", case_idx);
+            } else {
+                assert!(res.is_err(), "case: {}", case_idx);
+            }
+        }
+    }
+
+    #[test]
+    fn test_align_target_regions() {
+        test_align_target_regions_helper(false);
+        test_align_target_regions_helper(true);
+    }
+
+    fn test_align_target_regions_helper(inner_key_off_enabled: bool) {
+        let inner_key_off = if inner_key_off_enabled {
+            KEYSPACE_PREFIX_LEN
+        } else {
+            0
+        };
+        let cases = vec![
+            // backup_regions, target_regions, align_regions_id
+            (vec![0, 10], vec![0, 10], vec![vec![0]]),
+            (vec![0, 5, 10], vec![0, 5, 10], vec![vec![0], vec![5]]),
+            (
+                vec![0, 3, 6, 10],
+                vec![0, 5, 10],
+                vec![vec![0, 3], vec![3, 6]],
+            ),
+            (
+                vec![0, 5, 10],
+                vec![0, 3, 6, 10],
+                vec![vec![0], vec![0, 5], vec![5]],
+            ),
+            #[cfg_attr(rustfmt, rustfmt_skip)]
+            (
+            vec![   0,       2,                4,       6, 7, 8, 9, 10],
+            vec![   0,       2,       3,       4,       6,          10],
+            vec![vec![0], vec![2], vec![2], vec![4], vec![6,7,8,9]],
+            ),
+        ];
+
+        let make_regions = |keys: Vec<u64>| -> Vec<RawRegion> {
+            let mut regions = Vec::with_capacity(keys.len() - 1);
+            let prefix = b"0000";
+            for w in keys.as_slice().windows(2) {
+                let (mut raw_start, mut raw_end) = (prefix.to_vec(), prefix.to_vec());
+                raw_start.extend_from_slice(&w[0].to_be_bytes());
+                raw_end.extend_from_slice(&w[1].to_be_bytes());
+                regions.push(RawRegion {
+                    id: w[0],
+                    raw_start,
+                    raw_end,
+                    ..Default::default()
+                });
+            }
+
+            regions
+        };
+
+        let make_backup_shards = |regions: Vec<RawRegion>| {
+            let mut shards = HashMap::with_capacity(regions.len());
+            let mut shards_id = Vec::with_capacity(regions.len());
+            for r in regions {
+                let mut shard = BackupShard::default();
+                shard.region_id = r.id;
+                shard.meta.range =
+                    ShardRange::new(r.get_start_key(), r.get_end_key(), inner_key_off);
+
+                shards_id.push(shard.region_id);
+                shards.insert(shard.region_id, shard);
+            }
+
+            (shards, shards_id)
+        };
+
+        for (case_idx, (backup_shards_key, target_regions_key, expected_regions_id)) in
+            cases.into_iter().enumerate()
+        {
+            let backup_regions = make_regions(backup_shards_key);
+            let (backup_shards, backup_shards_id) = make_backup_shards(backup_regions);
+
+            let target_regions = make_regions(target_regions_key);
+
+            let mut expected = Vec::with_capacity(target_regions.len());
+            for (i, target_region) in target_regions.clone().into_iter().enumerate() {
+                expected.push(AlignedRegion {
+                    target_region,
+                    backup_shards_id: expected_regions_id[i].clone(),
+                });
+            }
+
+            let aligned_regions = BackupCluster::align_target_regions_impl(
+                &backup_shards_id,
+                &backup_shards,
+                target_regions,
+                inner_key_off,
+            );
+            assert_eq!(aligned_regions, expected, "case: {}", case_idx);
+        }
+    }
+
+    #[test]
+    fn test_merge_ranges() {
+        let i_to_key = |i: u64| format!("{:04}", i).into_bytes();
+        let new_range = |i: u64, j: u64| MergeRanges::new(i_to_key(i), i_to_key(j));
+        let new_ranges = |ranges: &[(u64, u64)]| {
+            let mut mr = MergeRanges::default();
+            for &(i, j) in ranges {
+                mr.insert(i_to_key(i), i_to_key(j));
+            }
+            mr
+        };
+        let insert = |mr: &mut MergeRanges, i: u64, j: u64| {
+            mr.insert(i_to_key(i), i_to_key(j));
+        };
+        let covered = |mr: &MergeRanges, i: u64, j: u64| mr.covered(&i_to_key(i), &i_to_key(j));
+
+        // test `search_overlapped`
+        {
+            let mut mr = MergeRanges::default();
+            assert_eq!(mr.search_overlapped(&i_to_key(0)), Err(0));
+
+            insert(&mut mr, 0, 1);
+            assert_eq!(mr.search_overlapped(&i_to_key(0)), Ok(0));
+            assert_eq!(mr.search_overlapped(&i_to_key(1)), Ok(0));
+            assert_eq!(mr.search_overlapped(&i_to_key(2)), Err(1));
+
+            insert(&mut mr, 3, 5);
+            assert_eq!(mr.search_overlapped(&i_to_key(0)), Ok(0));
+            assert_eq!(mr.search_overlapped(&i_to_key(1)), Ok(0));
+            assert_eq!(mr.search_overlapped(&i_to_key(2)), Err(1));
+            assert_eq!(mr.search_overlapped(&i_to_key(3)), Ok(1));
+            assert_eq!(mr.search_overlapped(&i_to_key(4)), Ok(1));
+            assert_eq!(mr.search_overlapped(&i_to_key(5)), Ok(1));
+            assert_eq!(mr.search_overlapped(&i_to_key(6)), Err(2));
+        }
+
+        // test `covered`
+        {
+            let mut mr = MergeRanges::default();
+            assert!(!covered(&mr, 0, 1));
+
+            insert(&mut mr, 0, 1);
+            assert!(covered(&mr, 0, 1));
+            assert!(!covered(&mr, 1, 2));
+
+            insert(&mut mr, 2, 4);
+            assert!(covered(&mr, 2, 3));
+            assert!(covered(&mr, 2, 4));
+            assert!(!covered(&mr, 1, 2));
+            assert!(!covered(&mr, 1, 3));
+            assert!(!covered(&mr, 1, 4));
+            assert!(!covered(&mr, 1, 5));
+            assert!(!covered(&mr, 2, 5));
+            assert!(!covered(&mr, 4, 5));
+            assert!(!covered(&mr, 0, 4));
+        }
+
+        // test `insert`
+        {
+            let mut mr = MergeRanges::default();
+            insert(&mut mr, 2, 3);
+            assert_eq!(mr, new_range(2, 3));
+            insert(&mut mr, 3, 4);
+            assert_eq!(mr, new_range(2, 4));
+
+            insert(&mut mr, 0, 1);
+            assert_eq!(mr, new_ranges(&[(0, 1), (2, 4)]));
+            insert(&mut mr, 1, 2);
+            assert_eq!(mr, new_range(0, 4));
+
+            insert(&mut mr, 5, 6);
+            assert_eq!(mr, new_ranges(&[(0, 4), (5, 6)]));
+            insert(&mut mr, 4, 5);
+            assert_eq!(mr, new_range(0, 6));
+
+            insert(&mut mr, 10, 11);
+            assert_eq!(mr, new_ranges(&[(0, 6), (10, 11)]));
+            insert(&mut mr, 3, 12);
+            assert_eq!(mr, new_range(0, 12));
+
+            assert!(covered(&mr, 0, 12));
+        }
+
+        // test merge overlapping ranges
+        {
+            let mut mr = new_range(2, 12);
+            insert(&mut mr, 2, 6);
+            assert_eq!(mr, new_range(2, 12));
+
+            insert(&mut mr, 3, 8);
+            assert_eq!(mr, new_range(2, 12));
+
+            insert(&mut mr, 6, 12);
+            assert_eq!(mr, new_range(2, 12));
+
+            insert(&mut mr, 1, 4);
+            assert_eq!(mr, new_range(1, 12));
+
+            insert(&mut mr, 4, 15);
+            assert_eq!(mr, new_range(1, 15));
+
+            insert(&mut mr, 20, 21);
+            insert(&mut mr, 22, 23);
+            insert(&mut mr, 24, 25);
+            insert(&mut mr, 14, 30);
+            assert_eq!(mr, new_range(1, 30));
+
+            insert(&mut mr, 40, 41);
+            insert(&mut mr, 42, 43);
+            insert(&mut mr, 50, 51);
+            insert(&mut mr, 53, 54);
+            insert(&mut mr, 0, 42);
+            assert_eq!(mr, new_ranges(&[(0, 43), (50, 51), (53, 54)]));
+        }
+    }
+}

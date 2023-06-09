@@ -5,22 +5,29 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+api_version = { path = "../api_version" }
 bytes = "1"
 cloud_server = { path = "../cloud_server" }
 dashmap = "4.0"
+engine_traits = { path = "../engine_traits", default-features = false }
 futures = "0.3"
 grpcio = { version = "0.10", default-features = false, features = ["openssl-vendored", "protobuf-codec"] }
+hex = "0.4"
 hyper = { version = "0.14", features = ["full"] }
 kvengine = { path = "../kvengine" }
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
+log_wrappers = { path = "../log_wrappers" }
 pd_client = { path = "../pd_client", default-features = false }
+quick-xml = { version = "0.23.1", features = ["serialize"] }
 rand = "0.8"
+regex = "1.5"
 rfengine = { path = "../rfengine" }
 rfstore = { path = "../rfstore" }
 security = { path = "../security", default-features = false }
 slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 tempfile = "3.0"
+test_pd_client = { path = "../test_pd_client" }
 test_raftstore = { path = "../test_raftstore" }
 test_util = { path = "../test_util" }
 tikv = { path = "../.." }
@@ -28,3 +35,4 @@ tikv_util = { path = "../tikv_util" }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 url = "2"
+zipf = "7.0"

@@ -5,6 +5,11 @@ extern crate serde_derive;
 
 pub mod backup;
 pub mod common;
+pub mod error;
 pub mod pd_control;
 pub mod restore;
-pub mod restore_tenant;
+pub mod restore_keyspace;
+mod tiflash;
+pub mod truncate_ts;
+
+pub use error::Result;

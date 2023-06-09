@@ -1,11 +1,11 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use futures::{compat::Future01CompatExt, StreamExt};
-use kvproto::{pdpb::EventType, resource_manager::ResourceGroup};
-use pd_client::{Error as PdError, PdClient, RpcClient};
-use tikv_util::{error, timer::GLOBAL_TIMER_HANDLE};
+use futures::StreamExt;
+use kvproto::pdpb::EventType;
+use pd_client::PdClient;
+use tikv_util::error;
 
 #[derive(Clone)]
 pub struct KeyspaceManagerService {

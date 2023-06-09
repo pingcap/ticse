@@ -1,12 +1,13 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fs::{self, File},
     io::{BufReader, Read},
     path::PathBuf,
+    sync::Arc,
 };
 
 use bytes::{Buf, Bytes, BytesMut};
+use file_system::IoRateLimiter;
 
 use crate::{
     worker::wal_file_name,
@@ -15,36 +16,50 @@ use crate::{
     Error, Result, Version,
 };
 
-pub(crate) struct WALIterator {
+pub(crate) struct WalIterator {
     dir: PathBuf,
     epoch_id: u32,
     buf: BytesMut,
     pub(crate) offset: u64,
+    rate_limiter: Option<Arc<IoRateLimiter>>,
 }
 
 const MAX_BATCH_SIZE: usize = 256 * 1024 * 1024;
 
-impl WALIterator {
-    pub(crate) fn new(dir: PathBuf, epoch_id: u32) -> Self {
+impl WalIterator {
+    pub(crate) fn new(
+        dir: PathBuf,
+        epoch_id: u32,
+        rate_limiter: Option<Arc<IoRateLimiter>>,
+    ) -> Self {
         Self {
             dir,
             epoch_id,
             buf: BytesMut::new(),
             offset: 0,
+            rate_limiter,
         }
     }
 
-    pub(crate) fn iterate<F>(&mut self, mut f: F) -> Result<()>
+    pub(crate) fn iterate_peer_batch(data: Bytes, mut f: impl FnMut(PeerBatch)) {
+        let mut batch = data.chunk();
+        while !batch.is_empty() {
+            let peer_data = PeerBatch::decode(batch);
+            batch = &batch[peer_data.encoded_len()..];
+            f(peer_data);
+        }
+    }
+
+    pub(crate) fn iterate_batch<F>(&mut self, mut f: F) -> Result<()>
     where
-        F: FnMut(PeerBatch),
+        F: FnMut(Bytes),
     {
-        self.offset = 0;
         let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
-        let fd = fs::File::open(filename)?;
+        let fd = file_system::File::open_with_limiter(filename, self.rate_limiter.clone())?;
         let mut buf_reader = BufReader::new(fd);
         let header = match self.check_wal_header(&mut buf_reader) {
             Ok(header) => header,
-            Err(Error::EOF) => {
+            Err(Error::Eof) => {
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -52,27 +67,25 @@ impl WALIterator {
         loop {
             match self.read_batch(&mut buf_reader, &header) {
                 Err(err) => {
-                    if let Error::EOF = err {
+                    if let Error::Eof = err {
                         return Ok(());
                     }
                     return Err(err);
                 }
                 Ok(data) => {
-                    let mut batch = data.chunk();
-                    if batch.is_empty() {
+                    if data.is_empty() {
                         return Ok(());
                     }
-                    while !batch.is_empty() {
-                        let peer_data = PeerBatch::decode(batch);
-                        batch = &batch[peer_data.encoded_len()..];
-                        f(peer_data);
-                    }
+                    f(data);
                 }
             }
         }
     }
 
-    pub(crate) fn check_wal_header(&mut self, reader: &mut BufReader<File>) -> Result<WalHeader> {
+    pub(crate) fn check_wal_header(
+        &mut self,
+        reader: &mut BufReader<file_system::File>,
+    ) -> Result<WalHeader> {
         let mut buf = [0u8; WalHeader::len()];
         reader.read_exact(&mut buf)?;
         self.offset += WalHeader::len() as u64;
@@ -81,14 +94,14 @@ impl WALIterator {
             Err(err) => {
                 // Haven't written the header.
                 if buf.iter().all(|v| *v == 0) {
-                    return Err(Error::EOF);
+                    return Err(Error::Eof);
                 }
                 // Header is corrupt, but the first batch header is empty which means there
                 // is no data in this WAL. Treat it like EOF and WAL writer will rewrite the
                 // header.
                 reader.read_exact(&mut buf[..BATCH_HEADER_SIZE])?;
                 if buf.iter().take(BATCH_HEADER_SIZE).all(|v| *v == 0) {
-                    return Err(Error::EOF);
+                    return Err(Error::Eof);
                 }
                 // Header corruption.
                 Err(err)
@@ -98,7 +111,7 @@ impl WALIterator {
 
     pub(crate) fn read_batch(
         &mut self,
-        reader: &mut BufReader<File>,
+        reader: &mut BufReader<file_system::File>,
         header: &WalHeader,
     ) -> Result<Bytes> {
         let mut header_buf = [0u8; BATCH_HEADER_SIZE];
@@ -108,7 +121,7 @@ impl WALIterator {
         let checksum = header_buf.get_u32_le();
         let length = header_buf.get_u32_le() as usize;
         if epoch_id == 0 && checksum == 0 && length == 0 {
-            return Err(Error::EOF);
+            return Err(Error::Eof);
         }
         if epoch_id != self.epoch_id {
             return Err(Error::Corruption("epoch mismatch".to_owned()));

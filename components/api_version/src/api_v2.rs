@@ -283,6 +283,18 @@ impl ApiV2 {
         String::new()
     }
 
+    pub fn get_txn_keyspace_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
+        let start_key = Self::get_txn_keyspace_prefix(keyspace_id);
+        let end_key = Self::get_txn_keyspace_prefix(keyspace_id + 1);
+        (start_key, end_key)
+    }
+
+    pub fn get_txn_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
+        let mut start_key = keyspace_id.to_be_bytes();
+        start_key[0] = TXN_KEY_PREFIX;
+        start_key.to_vec()
+    }
+
     pub const ENCODED_LOGICAL_DELETE: [u8; 1] = [ValueMeta::DELETE_FLAG.bits];
 }
 
@@ -317,11 +329,23 @@ fn decode_raw_key_timestamp(encoded_key: &Key, with_ts: bool) -> Result<Option<T
     Ok(ts)
 }
 
+#[inline]
+pub fn is_whole_keyspace_range(mut start: &[u8], mut end: &[u8]) -> bool {
+    start.len() == KEYSPACE_PREFIX_LEN
+        && end.len() == KEYSPACE_PREFIX_LEN
+        && start[0] == TXN_KEY_PREFIX
+        && end[0] == TXN_KEY_PREFIX
+        && start.get_u32() + 1 == end.get_u32()
+}
+
 #[cfg(test)]
 mod tests {
     use txn_types::{Key, TimeStamp};
 
-    use crate::{api_v2::TXN_KEY_PREFIX, ApiV2, KvFormat, RawValue};
+    use crate::{
+        api_v2::{is_whole_keyspace_range, TXN_KEY_PREFIX},
+        ApiV2, KvFormat, RawValue,
+    };
 
     #[test]
     fn test_key_decode_err() {
@@ -484,5 +508,51 @@ mod tests {
 
         let keyspace_id_str = ApiV2::get_keyspace_id_str(user_key_prefix);
         assert_eq!(keyspace_id_pd_alloc_str, keyspace_id_str);
+    }
+
+    #[test]
+    fn test_get_txn_keyspace_range() {
+        let test_cases = vec![
+            (10u32, vec![b'x', 0, 0, 0x0A], vec![b'x', 0, 0, 0x0B]),
+            (100, vec![b'x', 0, 0, 0x64], vec![b'x', 0, 0, 0x65]),
+            (1000, vec![b'x', 0, 0x03, 0xE8], vec![b'x', 0, 0x03, 0xE9]),
+            (
+                100000,
+                vec![b'x', 0x01, 0x86, 0xA0],
+                vec![b'x', 0x01, 0x86, 0xA1],
+            ),
+        ];
+
+        for (i, (id, start, end)) in test_cases.into_iter().enumerate() {
+            assert_eq!(
+                ApiV2::get_txn_keyspace_range(id),
+                (start, end),
+                "case {}",
+                i
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_whole_keyspace_range() {
+        let test_cases = vec![
+            (vec![b'x', 0, 0, 0x0A], vec![b'x', 0, 0, 0x0B], true),
+            (vec![b'x', 0, 0, 0x0A], vec![b'x', 0, 0, 0x0C], false),
+            (vec![b'x', 0, 0, 0x0A], vec![b'x', 0, 0, 0x0A], false),
+            (vec![b'x', 0, 0, 0x0A], vec![b'x', 0, 0, 0x09], false),
+            (vec![b'x', 0, 0, 0x0A, 0], vec![b'x', 0, 0, 0x0B], false),
+            (vec![b'x', 0, 0, 0x0A], vec![b'x', 0, 0, 0x0B, 0], false),
+            (vec![b'x', 0, 0, 0x0A, 0], vec![b'x', 0, 0, 0x0B, 0], false),
+            (vec![b'r', 0, 0, 0x0A], vec![b'r', 0, 0, 0x0A], false),
+        ];
+
+        for (i, (start, end, is_whole)) in test_cases.into_iter().enumerate() {
+            assert_eq!(
+                is_whole_keyspace_range(&start, &end),
+                is_whole,
+                "case {}",
+                i
+            );
+        }
     }
 }

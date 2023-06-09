@@ -2,13 +2,14 @@
 
 //! This module startups all the components of a TiKV server.
 //!
-//! It is responsible for reading from configs, starting up the various server components,
-//! and handling errors (mostly by aborting and reporting to the user).
+//! It is responsible for reading from configs, starting up the various server
+//! components, and handling errors (mostly by aborting and reporting to the
+//! user).
 //!
 //! The entry point is `run_tikv`.
 //!
-//! Components are often used to initialize other components, and/or must be explicitly stopped.
-//! We keep these components in the `TiKVServer` struct.
+//! Components are often used to initialize other components, and/or must be
+//! explicitly stopped. We keep these components in the `TiKVServer` struct.
 
 use std::{
     env, fmt,
@@ -30,12 +31,10 @@ use file_system::{
 };
 use fs2::FileExt;
 use futures::executor::block_on;
-use futures::{compat::Future01CompatExt, StreamExt};
 use grpcio::{EnvBuilder, Environment};
-use kvengine::dfs::DFS;
+use kvengine::dfs::Dfs;
 use kvproto::{
-    brpb_grpc::create_backup, deadlock::create_deadlock, import_sstpb_grpc::create_import_sst,
-    pdpb::EventType,
+    brpb::create_backup, deadlock::create_deadlock, import_sstpb_grpc::create_import_sst,
 };
 use pd_client::{PdClient, RpcClient};
 use raftstore::{
@@ -48,8 +47,8 @@ use raftstore::{
 use rfengine::RfEngine;
 use rfstore::{
     store::{
-        BlackList, Engines, LocalReader, MetaChangeListener, RaftBatchSystem, StoreMeta, StoreMsg,
-        PENDING_MSG_CAP,
+        BlackList, Engines, LocalReader, MetaChangeListener, PdIdAllocator, RaftBatchSystem,
+        StoreMeta, StoreMsg, PENDING_MSG_CAP,
     },
     RaftRouter, ServerRaftStoreRouter,
 };
@@ -63,23 +62,25 @@ use tikv::{
         config::Config as ServerConfig, lock_manager::LockManager, raftkv::ReplicaReadLockChecker,
         CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, GRPC_THREAD_PREFIX,
     },
-    storage::{self, mvcc::MvccConsistencyCheckObserver, txn::flow_controller::FlowController},
+    storage::{
+        self,
+        mvcc::MvccConsistencyCheckObserver,
+        txn::flow_controller::{EngineFlowController, FlowController},
+    },
 };
 use tikv_kv::Engine;
 use tikv_util::{
     check_environment_variables,
     config::{ensure_dir_exist, VersionTrack},
-    mpsc, panic_mark_file_exists,
+    get_panic_region_count, mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
-    set_panic_mark,
-    sys::{register_memory_usage_high_water, SysQuota},
+    sys::{register_memory_usage_high_water, thread::ThreadBuildWrapper, SysQuota},
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
-    unset_panic_mark,
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
+    PANIC_REGION_FILE_PREFIX,
 };
 use tokio::runtime::Builder;
-use tikv::storage::txn::flow_controller::EngineFlowController;
 
 use crate::{
     node::*,
@@ -147,7 +148,7 @@ impl TikvServer {
         Arc<SecurityManager>,
         Arc<Environment>,
         Arc<dyn PdClient>,
-        Arc<dyn DFS>,
+        Arc<dyn Dfs>,
     ) {
         // Sets the global logger ASAP.
         // It is okay to use the config w/o `validate()`,
@@ -191,15 +192,15 @@ impl TikvServer {
         }
 
         let dfs_conf = &config.dfs;
-        let dfs: Arc<dyn DFS> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
+        let dfs: Arc<dyn Dfs> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
             || dfs_conf.s3_endpoint == "local"
         {
             let local_path = PathBuf::from(&config.storage.data_dir).join(Path::new("local"));
-            Arc::new(kvengine::dfs::LocalFS::new(&local_path))
+            Arc::new(kvengine::dfs::LocalFs::new(&local_path))
         } else if dfs_conf.s3_endpoint == "memory" {
-            Arc::new(kvengine::dfs::InMemFS::new())
+            Arc::new(kvengine::dfs::InMemFs::new())
         } else {
-            Arc::new(kvengine::dfs::S3FS::new(
+            Arc::new(kvengine::dfs::S3Fs::new(
                 dfs_conf.prefix.clone(),
                 dfs_conf.s3_endpoint.clone(),
                 dfs_conf.s3_key_id.clone(),
@@ -217,7 +218,7 @@ impl TikvServer {
         security_mgr: Arc<SecurityManager>,
         env: Arc<Environment>,
         pd_client: Arc<dyn PdClient>,
-        dfs: Arc<dyn DFS>,
+        dfs: Arc<dyn Dfs>,
     ) -> TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
@@ -231,8 +232,9 @@ impl TikvServer {
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
         // Initialize raftstore channels.
-        let rfstore_conf =
+        let mut rfstore_conf =
             rfstore::store::Config::from_old(&config.raft_store, &config.coprocessor);
+        rfstore_conf.enable_inner_key_offset = config.enable_inner_key_offset;
         let system = rfstore::store::RaftBatchSystem::new(&raw_engines, &rfstore_conf);
         let router = system.router();
 
@@ -325,7 +327,8 @@ impl TikvServer {
     ///
     /// #  Fatal errors
     ///
-    /// - If `dynamic config` feature is enabled and failed to register config to PD
+    /// - If `dynamic config` feature is enabled and failed to register config
+    ///   to PD
     /// - If some critical configs (like data dir) are differrent from last run
     /// - If the config can't pass `validate()`
     /// - If the max open file descriptor limit is not high enough to support
@@ -533,11 +536,11 @@ impl TikvServer {
             Builder::new_multi_thread()
                 .thread_name(thd_name!("debugger"))
                 .worker_threads(1)
-                .on_thread_start(move || {
+                .after_start_wrapper(move || {
                     tikv_alloc::add_thread_memory_accessor();
                     tikv_util::thread_group::set_properties(props.clone());
                 })
-                .on_thread_stop(tikv_alloc::remove_thread_memory_accessor)
+                .before_stop_wrapper(tikv_alloc::remove_thread_memory_accessor)
                 .build()
                 .unwrap(),
         );
@@ -620,10 +623,10 @@ impl TikvServer {
                 self.config.coprocessor.region_bucket_size,
             )
             .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
-        let raft_store = Arc::new(VersionTrack::new(rfstore::store::Config::from_old(
-            &self.config.raft_store,
-            &self.config.coprocessor,
-        )));
+        let mut raftstore_conf =
+            rfstore::store::Config::from_old(&self.config.raft_store, &self.config.coprocessor);
+        raftstore_conf.enable_inner_key_offset = self.config.enable_inner_key_offset;
+        let raft_store = Arc::new(VersionTrack::new(raftstore_conf));
         let mut node = Node::new(
             self.system.take().unwrap(),
             &server_config.value().clone(),
@@ -760,6 +763,34 @@ impl TikvServer {
                 &self.config.pessimistic_txn,
             )
             .unwrap_or_else(|e| fatal!("failed to start lock manager: {}", e));
+
+        // Backup service.
+        let mut backup_worker = Box::new(self.background_worker.lazy_build("backup-endpoint"));
+        let backup_scheduler = backup_worker.scheduler();
+        let backup_service = backup::Service::<kvengine::Engine>::new(backup_scheduler);
+        if servers
+            .server
+            .register_service(create_backup(backup_service))
+            .is_some()
+        {
+            fatal!("failed to register backup service");
+        }
+
+        let backup_endpoint = backup::Endpoint::new(
+            servers.node.id(),
+            engines.engine.clone(),
+            self.region_info_accessor.clone(),
+            engines.engine.kv_engine().unwrap(),
+            self.config.backup.clone(),
+            self.concurrency_manager.clone(),
+            self.config.storage.api_version(),
+            None,
+        );
+        self.cfg_controller.as_mut().unwrap().register(
+            tikv::config::Module::Backup,
+            Box::new(backup_endpoint.get_config_manager()),
+        );
+        backup_worker.start(backup_endpoint);
     }
 
     fn init_io_utility(&mut self) -> BytesFetcher {
@@ -869,19 +900,18 @@ impl TikvServer {
     // This method is also used by cse-ctl for cluster restore.
     pub fn init_raft_engine(conf: &TikvConfig) -> rfengine::Result<RfEngine> {
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-        let wal_size = conf.rfengine.target_file_size.0 as usize;
-        let compression_threshold = conf.rfengine.batch_compression_threshold.0 as usize;
-        RfEngine::open(raft_db_path, wal_size, compression_threshold)
+        RfEngine::open(raft_db_path, &conf.rfengine)
     }
 
     // This method is also used by cse-ctl for cluster restore.
     pub fn init_kv_engine(
         pd: Arc<dyn pd_client::PdClient>,
         conf: &TikvConfig,
-        dfs: Arc<dyn DFS>,
+        dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
         meta_iter: &mut impl kvengine::MetaIterator,
         recoverer: impl kvengine::RecoverHandler + 'static,
+        for_restore: bool,
     ) -> kvengine::Result<(
         kvengine::Engine,
         mpsc::Sender<StoreMsg>,
@@ -899,7 +929,9 @@ impl TikvServer {
         kv_opts.local_dir = kv_engine_path;
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
-        kv_opts.base_size = conf.coprocessor.region_split_size.0 / 16;
+        // base_size affects compaction priority a lot, we should cap it to a smaller
+        // size when we increase the region_split_size.
+        kv_opts.base_size = (conf.coprocessor.region_split_size.0 / 16).min(32 * 1024 * 1024);
         kv_opts.max_block_cache_size = capacity as i64;
         kv_opts.remote_compactor_addr = conf.dfs.remote_compactor_addr.clone();
         kv_opts.use_safe_point_v2 = conf.gc.use_safe_point_v2;
@@ -914,8 +946,13 @@ impl TikvServer {
                 )
             });
         kv_opts.allow_fallback_local = conf.dfs.allow_fallback_local;
+        kv_opts.enable_inner_key_offset = conf.enable_inner_key_offset;
+        // TODO: this is a temporary binding, add kvengine specific config in the
+        // future.
+        kv_opts.max_del_range_delay = conf.raft_store.local_file_gc_timeout.0 * 2;
+        kv_opts.for_restore = for_restore;
         let opts = Arc::new(kv_opts);
-        let id_allocator = Arc::new(PdIDAllocator { pd });
+        let id_allocator = Arc::new(PdIdAllocator::new(pd));
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let meta_change_listener = Box::new(MetaChangeListener {
             sender: sender.clone(),
@@ -935,33 +972,56 @@ impl TikvServer {
     fn init_raw_engines(
         pd: Arc<dyn pd_client::PdClient>,
         conf: &TikvConfig,
-        dfs: Arc<dyn DFS>,
+        dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
     ) -> Engines {
-        if panic_mark_file_exists(&conf.storage.data_dir) {
-            error!("The panic mark file is exists. Pause the process");
-            loop {
-                std::thread::sleep(Duration::from_secs(600))
-            }
-        }
-        set_panic_mark();
-
+        let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
+        let black_list_regions = panic_regions
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(id, _)| id)
+            .collect();
         let rf_engine = Self::init_raft_engine(conf).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
         let mut meta_iter = recoverer.clone();
-        if let Some(black_list) = load_black_list(&conf.black_list_path) {
+        if let Some(mut black_list) = load_black_list(&conf.black_list_path) {
+            black_list.add_regions(black_list_regions);
+            meta_iter.set_black_list(black_list);
+        } else if !black_list_regions.is_empty() {
+            let black_list = BlackList::new(vec![], black_list_regions);
             meta_iter.set_black_list(black_list);
         }
-        let (kv_engine, sender, receiver) =
-            Self::init_kv_engine(pd, conf, dfs, rate_limiter, &mut meta_iter, recoverer).unwrap();
-
-        unset_panic_mark();
+        let (kv_engine, sender, receiver) = Self::init_kv_engine(
+            pd,
+            conf,
+            dfs,
+            rate_limiter,
+            &mut meta_iter,
+            recoverer,
+            false,
+        )
+        .unwrap();
         Engines::new(
             kv_engine,
             rf_engine,
             (sender, receiver),
             meta_iter.take_black_list(),
         )
+    }
+
+    fn load_panic_regions<P: AsRef<Path>>(data_dir: P) -> Vec<(u64, usize)> {
+        let dir = fs::read_dir(data_dir).unwrap();
+        let mut panic_regions = vec![];
+        for entry in dir.into_iter().flatten() {
+            let file_name = entry.file_name().into_string().unwrap_or_default();
+            if let Some(region_id_str) = file_name.strip_prefix(PANIC_REGION_FILE_PREFIX) {
+                if let Ok(region_id) = region_id_str.parse::<u64>() {
+                    let count = get_panic_region_count(entry.path()) as usize;
+                    panic_regions.push((region_id, count));
+                }
+            }
+        }
+        panic_regions
     }
 }
 
@@ -985,34 +1045,6 @@ fn load_black_list(black_list_path: &str) -> Option<BlackList> {
         }
     }
     None
-}
-
-struct PdIDAllocator {
-    pd: Arc<dyn pd_client::PdClient>,
-}
-
-const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-
-impl kvengine::IDAllocator for PdIDAllocator {
-    fn alloc_id(&self, count: usize) -> Vec<u64> {
-        let start = Instant::now();
-        loop {
-            match block_on(self.pd.batch_get_tso(count as u32)) {
-                Ok(ts) => {
-                    let last = ts.into_inner();
-                    let first = last - count as u64 + 1;
-                    return (first..=last).collect();
-                }
-                Err(err) => {
-                    error!("failed to allocate file id from PD {:?}", err);
-                    std::thread::sleep(Duration::from_secs(1));
-                    if start.saturating_elapsed() > ALLOCATE_ID_TIMEOUT {
-                        panic!("allocate file id timeout");
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Various sanity-checks and logging before running a server.

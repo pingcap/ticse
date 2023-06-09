@@ -43,15 +43,17 @@ pub struct RaftState {
     pub(crate) vote: u64,
     pub(crate) commit: u64,
     pub(crate) last_index: u64,
-    /// `ShardMeta` is changed by preprocessed committed entries. When recovering, we can't replay
-    /// entries from applied_index to committed_index directly, because some committed entries may
-    /// not be preprocessed, so we record `last_preprocessed_index` to replay to it.
+    /// `ShardMeta` is changed by preprocessed committed entries. When
+    /// recovering, we can't replay entries from applied_index to
+    /// committed_index directly, because some committed entries may
+    /// not be preprocessed, so we record `last_preprocessed_index` to replay to
+    /// it.
     pub(crate) last_preprocessed_index: u64,
 }
 
 impl RaftState {
     pub(crate) fn marshal(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(32);
+        let mut buf = BytesMut::with_capacity(40);
         buf.put_u64_le(self.term);
         buf.put_u64_le(self.vote);
         buf.put_u64_le(self.commit);
@@ -80,6 +82,14 @@ impl RaftState {
         self.term = hs.get_term();
         self.vote = hs.get_vote();
         self.commit = hs.get_commit();
+    }
+
+    pub fn get_last_index(&self) -> u64 {
+        self.last_index
+    }
+
+    pub fn get_last_preprocessed_index(&self) -> u64 {
+        self.last_preprocessed_index
     }
 }
 

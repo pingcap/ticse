@@ -3,17 +3,20 @@
 use std::{
     fmt,
     fmt::{Debug, Display, Formatter},
+    sync::Arc,
+    time::Duration,
 };
 
+use futures::executor::block_on;
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest};
 use protobuf::Message;
 use slog::{Key, Record, Serializer};
-use tikv_util::{box_err, codec::bytes::decode_bytes, debug};
+use tikv_util::{box_err, codec::bytes::decode_bytes, debug, error, time::Instant};
 
 use crate::{Error, Result};
 
-/// WARNING: `NORMAL_REQ_CHECK_VER` and `NORMAL_REQ_CHECK_CONF_VER` **MUST NOT** be changed.
-/// The reason is the same as `admin_cmd_epoch_lookup`.
+/// WARNING: `NORMAL_REQ_CHECK_VER` and `NORMAL_REQ_CHECK_CONF_VER` **MUST NOT**
+/// be changed. The reason is the same as `admin_cmd_epoch_lookup`.
 pub static NORMAL_REQ_CHECK_VER: bool = true;
 pub static NORMAL_REQ_CHECK_CONF_VER: bool = false;
 
@@ -194,11 +197,11 @@ pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: PeerTag
 #[derive(Clone, Copy, Debug)]
 pub struct PeerTag {
     pub store_id: u64,
-    pub id_ver: RegionIDVer,
+    pub id_ver: RegionIdVer,
 }
 
 impl PeerTag {
-    pub fn new(store_id: u64, id_ver: RegionIDVer) -> Self {
+    pub fn new(store_id: u64, id_ver: RegionIdVer) -> Self {
         Self { store_id, id_ver }
     }
 }
@@ -225,12 +228,12 @@ impl slog::Value for PeerTag {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-pub struct RegionIDVer {
+pub struct RegionIdVer {
     id: u64,
     ver: u64,
 }
 
-impl RegionIDVer {
+impl RegionIdVer {
     pub fn new(id: u64, ver: u64) -> Self {
         Self { id, ver }
     }
@@ -252,9 +255,9 @@ pub(crate) const EMPTY_KEY: &[u8] = &[];
 pub(crate) const RAW_INITIAL_END_KEY: &[u8] = &[255, 255, 255, 255, 255, 255, 255, 255];
 
 // Get the `start_key` of current region in raw form.
-pub(crate) fn raw_start_key(region: &metapb::Region) -> Vec<u8> {
-    // only initialized region's start_key can be encoded, otherwise there must be bugs
-    // somewhere.
+pub fn raw_start_key(region: &metapb::Region) -> Vec<u8> {
+    // only initialized region's start_key can be encoded, otherwise there must be
+    // bugs somewhere.
     if region.start_key.is_empty() {
         return EMPTY_KEY.to_vec();
     }
@@ -264,8 +267,8 @@ pub(crate) fn raw_start_key(region: &metapb::Region) -> Vec<u8> {
 
 // Get the `end_key` of current region in raw form.
 pub fn raw_end_key(region: &metapb::Region) -> Vec<u8> {
-    // only initialized region's end_key can be encoded, otherwise there must be bugs
-    // somewhere.
+    // only initialized region's end_key can be encoded, otherwise there must be
+    // bugs somewhere.
     if region.end_key.is_empty() {
         return RAW_INITIAL_END_KEY.to_vec();
     }
@@ -275,4 +278,40 @@ pub fn raw_end_key(region: &metapb::Region) -> Vec<u8> {
 
 pub fn region_has_peer(region: &metapb::Region, peer_id: u64) -> bool {
     region.get_peers().iter().any(|p| p.id == peer_id)
+}
+
+pub struct PdIdAllocator {
+    pd: Arc<dyn pd_client::PdClient>,
+}
+
+const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+impl PdIdAllocator {
+    pub fn new(pd: Arc<dyn pd_client::PdClient>) -> Self {
+        Self { pd }
+    }
+}
+
+impl kvengine::IdAllocator for PdIdAllocator {
+    fn alloc_id(&self, count: usize) -> kvengine::Result<Vec<u64>> {
+        let start = Instant::now();
+        loop {
+            match block_on(self.pd.batch_get_tso(count as u32)) {
+                Ok(ts) => {
+                    let last = ts.into_inner();
+                    let first = last - count as u64 + 1;
+                    return Ok((first..=last).collect());
+                }
+                Err(err) => {
+                    error!("failed to allocate file id from PD {:?}", err);
+                    std::thread::sleep(Duration::from_secs(3));
+                    if start.saturating_elapsed() > ALLOCATE_ID_TIMEOUT {
+                        return Err(kvengine::Error::ErrAllocId(
+                            "allocate file id timeout".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
 }

@@ -16,7 +16,7 @@ use tikv_util::warn;
 
 use crate::store::{
     is_property_change_set, load_raft_truncated_state, rlog, Applier, ApplyContext, CustomRaftLog,
-    PeerTag, RaftApplyState, RaftState, RegionIDVer, TERM_KEY,
+    PeerTag, RaftApplyState, RaftState, RegionIdVer, TERM_KEY,
 };
 
 #[derive(Clone)]
@@ -59,6 +59,10 @@ impl BlackList {
     pub(crate) fn is_keyspace_blocked(&self, keyspace_id: u32) -> bool {
         self.keyspace_ids.contains(&keyspace_id)
     }
+
+    pub fn add_regions(&mut self, region_ids: Vec<u64>) {
+        self.region_ids.extend(region_ids.into_iter());
+    }
 }
 
 pub(crate) fn get_keyspace_id(start: &[u8], end: &[u8]) -> Option<u32> {
@@ -95,15 +99,16 @@ impl RecoverHandler {
 
     fn load_region_meta(&self, shard_id: u64, shard_ver: u64) -> (metapb::Region, u64) {
         let &peer_id = self.region_peer_map.get(&shard_id).unwrap();
-        let tag = PeerTag::new(self.store_id, RegionIDVer::new(shard_id, shard_ver));
+        let tag = PeerTag::new(self.store_id, RegionIdVer::new(shard_id, shard_ver));
         let region_state_key = region_state_key(shard_ver);
         let region_state_val = self
             .rf_engine
             .get_state(peer_id, &region_state_key)
             .unwrap_or_else(|| {
                 panic!(
-                    "{} failed to get region state, state keys {:?}",
+                    "{} failed to get region state, state key {:?}, state keys {:?}",
                     tag,
+                    region_state_key,
                     self.get_state_keys(peer_id)
                 );
             });
@@ -225,7 +230,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
                     cs.sequence = e.get_index();
                     if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
                         // We don't have a background region worker now, should do it synchronously.
-                        let cs = engine.prepare_change_set(cs, false)?;
+                        let cs = engine.prepare_change_set(cs, false, None)?;
                         engine.apply_change_set(cs)?;
                     }
                 } else if let Err(e) = applier.exec_custom_log(&mut ctx, &custom) {
@@ -240,11 +245,11 @@ impl kvengine::RecoverHandler for RecoverHandler {
     }
 }
 
-// change set that only set property are applied synchronously by exec_custom_log, other change set
-// are applied asynchronously. During recover, we don't have background worker, so we need to
-// apply the async change sets directly.
-// And we must exclude property change set, because it has side effect of switch mem-table, if we
-// skip it, later apply flush mem-table would panic.
+// change set that only set property are applied synchronously by
+// exec_custom_log, other change set are applied asynchronously. During recover,
+// we don't have background worker, so we need to apply the async change sets
+// directly. And we must exclude property change set, because it has side effect
+// of switch mem-table, if we skip it, later apply flush mem-table would panic.
 fn get_async_change_set(custom: &CustomRaftLog<'_>) -> Option<ChangeSet> {
     if rlog::is_engine_meta_log(custom.data.chunk()) {
         let cs = custom.get_change_set().unwrap();
@@ -269,7 +274,11 @@ impl kvengine::MetaIterator for RecoverHandler {
                 }
                 if let Some(black_list) = self.black_list.as_mut() {
                     let snap = cs.get_snapshot();
-                    if black_list.check_blocked(cs.shard_id, snap.get_start(), snap.get_end()) {
+                    if black_list.check_blocked(
+                        cs.shard_id,
+                        snap.get_outer_start(),
+                        snap.get_outer_end(),
+                    ) {
                         warn!("region {} blocked by black list", cs.shard_id);
                         continue;
                     }

@@ -234,7 +234,15 @@ impl Operator {
                 if target_region_id == region_id {
                     pdpb::RegionHeartbeatResponse::default()
                 } else {
-                    let region = cluster.get_region_by_id(target_region_id).unwrap().unwrap();
+                    let region = match cluster.get_region_by_id(target_region_id).unwrap() {
+                        Some(region) => region,
+                        None => {
+                            // Target region not found would happen when test cases keep retrying
+                            // even if the merge had succeeded. Ignore the stale merge request.
+                            warn!("target region not found, region id {}", target_region_id);
+                            return pdpb::RegionHeartbeatResponse::default();
+                        }
+                    };
                     if cluster.check_merge_target_integrity {
                         let mut all_exist = true;
                         for peer in region.get_peers() {
@@ -1710,6 +1718,37 @@ impl PdClient for TestPdClient {
         }
 
         Box::pin(ok(resp))
+    }
+
+    fn split_regions(&self, keys: Vec<Vec<u8>>) -> PdFuture<Vec<u64>> {
+        let mut region_map = HashMap::default();
+
+        // Group split keys by region.
+        for key in keys {
+            let region = self.get_region(&key).unwrap();
+            // if key is already the boundary of the region, skip.
+            if key.as_slice() == region.get_start_key() {
+                continue;
+            }
+            match region_map.entry(region.get_id()) {
+                HashMapEntry::Occupied(mut e) => {
+                    let v: &mut Vec<Vec<u8>> = e.get_mut();
+                    v.push(key);
+                }
+                HashMapEntry::Vacant(e) => {
+                    e.insert(vec![key]);
+                }
+            }
+        }
+
+        let mut region_ids = Vec::with_capacity(region_map.len());
+        for (region_id, keys) in region_map.into_iter() {
+            let region = self.get_region(&keys[0]).unwrap();
+            self.must_split_region(region, CheckPolicy::Usekey, keys);
+            region_ids.push(region_id);
+        }
+
+        Box::pin(ok(region_ids))
     }
 
     fn store_heartbeat(
