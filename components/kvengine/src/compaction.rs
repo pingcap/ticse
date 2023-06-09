@@ -864,26 +864,26 @@ impl Engine {
             total_size += l0.size();
             num_l0_entries += l0.entries();
         }
-        let mut bt_config = None;
         let max_non_blob_size = num_l0_entries * self.opts.min_blob_size as u64;
-        if total_size > max_non_blob_size
-            && total_size - max_non_blob_size > self.opts.blob_table_target_size
+        let bt_config = if total_size > max_non_blob_size
+            && (total_size - max_non_blob_size) as usize > self.opts.blob_table_target_size
         {
             info!(
                 "{} using blob store in L0 compaction, total size {} > max non blob size {}",
                 tag, total_size, max_non_blob_size
             );
-            let bt_config = Some(BlobTableConfig {
+            Some(BlobTableConfig {
                 max_blob_table_size: self.opts.max_blob_table_size,
                 min_blob_size: self.opts.min_blob_size,
                 compression_type: NO_COMPRESSION,
-            });
+            })
         } else {
             info!(
                 "{} not using blob store in L0 compaction, total size {} <= max non blob size {}",
                 tag, total_size, max_non_blob_size
             );
-        }
+            None
+        };
 
         req.tops.extend(l0_tbls.clone());
         for cf in 0..NUM_CFS {
@@ -915,7 +915,9 @@ impl Engine {
             block_size: self.opts.table_builder_options.block_size,
         };
         let estimated_num_files = total_size as usize
-            / std::cmp::min(bt_config.max_blob_table_size, sst_config.max_sst_size);
+            / bt_config.map_or(sst_config.max_sst_size, |c| {
+                std::cmp::min(c.max_blob_table_size, sst_config.max_sst_size)
+            });
         self.set_alloc_ids_for_request(
             &mut req,
             l0_tbls.len() + multi_cfs_l1_tbls.len(),
@@ -2630,7 +2632,7 @@ fn l0_compact_v3(
             1,
             &mut assigned_ids,
             &l0_compaction.sst_config,
-            &Some(l0_compaction.bt_config),
+            &l0_compaction.bt_config,
             //&None,
             true,
             &HashMap::new(),
