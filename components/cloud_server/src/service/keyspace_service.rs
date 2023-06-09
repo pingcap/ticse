@@ -40,8 +40,8 @@ impl KeyspaceManagerService {
                                                     EventType::Put => {
                                                         let keyspace_id = item.get_keyspace_id();
                                                         let gc_safe_point =item.get_safe_point();
-                                                        debug!("watch safe point v2 changes, keyspace_id:{},gc_safe_point:{}", ks_id,gc_safe_point);
-                                                        self.pd_client.update_keyspace_gc_safepoint_v2(ks_id, gc_safe_point);
+                                                        debug!("watch safe point v2 changes, keyspace_id:{},gc_safe_point:{}", keyspace_id,gc_safe_point);
+                                                        self.pd_client.update_keyspace_gc_safepoint_v2(keyspace_id, gc_safe_point);
                                                     },
                                                     EventType::Delete => {
                                                         let keyspace_id = item.get_keyspace_id();
