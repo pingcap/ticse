@@ -99,7 +99,7 @@ impl CompactionClient {
             compression_lvl,
             allow_fallback_local,
             id_allocator,
-            opts: opts,
+            opts,
         }
     }
 
@@ -1316,12 +1316,12 @@ impl CompactL0Helper {
             let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
             info!("[test-yjy]compaction build_one keyspace_id:{}",keyspace_id_u32);
             let ks_sp_map=pd_client::client::KS_SAFEPOINT.clone();
-            info!("[test-yjy]compaction build_one ks_sp_map.size:{}",ks_sp_map.clone().len());
+            info!("[test-yjy]compaction build_one ks_sp_map.size:{}",ks_sp_map.len());
             let keyspace_sp_ts=ks_sp_map.get(&keyspace_id_u32);
 
             match keyspace_sp_ts{
                 None => self.safe_ts=0,  
-                Some(ks2sp) => self.safe_ts=*ks2sp.value(), 
+                Some(ks2sp) => self.safe_ts = *ks2sp.value(), 
             }
 
             info!("[test-yjy]compaction build_one keyspace_id:{},gc safepoint:{}",keyspace_id_u32,self.safe_ts);
