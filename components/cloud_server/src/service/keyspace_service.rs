@@ -27,43 +27,6 @@ impl KeyspaceManagerService {
 
 impl KeyspaceManagerService {
 
-    pub async fn watch_global_config(&mut self) {
-        loop {
-            match self.pd_client.watch_global_config() {
-                Ok(mut stream) => {
-                    while let Some(grpc_response) = stream.next().await {
-                        match grpc_response {
-                            Ok(r) => {
-                                self.revision = r.get_revision();
-                                info!("[test-yjy]watch update safe ts v2 !!!! OK");
-                                r.get_changes().iter()
-                                                .for_each(|item| match item.get_kind() {
-                                                    EventType::Put => {
-                                                        info!("[test-yjy]todo watch delete safe ts v2 !!!! put ");
-                                                    },
-                                                    EventType::Delete => {
-                                                        info!("[test-yjy]todo watch delete safe ts v2 !!!! delete ");
-                                                    }
-                                                });
-                            }
-                            Err(err) => {
-                                error!(
-                                    "[test-yjy]failed handle_watch_ks_gc_safepoint 01 {:?}",
-                                    err
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    error!("[test-yjy]failed handle_watch_ks_gc_safepoint 02 {:?}", err);
-                }
-            }
-            info!("[test-yjy] watch_gc_safepoint_v2 !!!! DONE");
-        }
-    }
-
-
     pub async fn watch_gc_safepoint_v2(&mut self) {
         loop {
             match self.pd_client.watch_gc_safepoint_v2(self.revision) {

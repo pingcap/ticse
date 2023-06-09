@@ -339,8 +339,8 @@ impl PdClient for RpcClient {
 
 
     fn get_gc_safe_point_v2(&self, keyspace_id: u32) -> PdFuture<u64> {
-        info!(
-            "[test-yjy]client v1 get_gc_safe_point_v2 ksid:{}",
+        debug!(
+            "Get gc safe point v2 from PD, keyspace id:{}",
             keyspace_id
         );
         // todo : update all keyspace gc safepoint
@@ -389,8 +389,8 @@ impl PdClient for RpcClient {
     }
 
     fn update_keyspace_gc_safepoint_v2(&self, keyspace_id: u32, ts: u64) {
-        info!(
-            "[test-yjy]update_keyspace_gc_safepoint_v2 ksid:{};ts{}",
+        debug!(
+            "update keyspace gc safe point, keyspace id:{}, gc safe point:{}",
             keyspace_id, ts
         );
         let ks_sp_map = KS_SAFEPOINT.clone();
@@ -398,8 +398,8 @@ impl PdClient for RpcClient {
     }
 
     fn remove_keyspace_gc_safepoint_v2(&self, keyspace_id: u32) {
-        info!(
-            "[test-yjy]remove_keyspace_gc_safepoint_v2 ksid:{};",
+        debug!(
+            "Remove keyspace gc safe point, keyspace id:{};",
             keyspace_id
         );
         let ks_sp_map = KS_SAFEPOINT.clone();
