@@ -309,7 +309,10 @@ impl TikvServer {
         self.init_metrics_flusher(fetcher);
         self.run_server(server_config);
         self.run_status_server();
-        self.run_watch_ks_gc_safepoint();
+        self.pd_client.get_gc_safe_point();
+        if  self.config.gc.enable_safe_point_v2 {
+            self.run_watch_ks_gc_safepoint();
+        }
     }
 
     fn run_watch_ks_gc_safepoint(&mut self) {

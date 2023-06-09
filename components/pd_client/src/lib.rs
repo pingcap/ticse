@@ -267,6 +267,7 @@ pub trait PdClient: Send + Sync {
         &self,
         _revision: i64,
     ) -> Result<ClientSStreamReceiver<WatchGcSafePointV2Response>> {
+        
         unimplemented!();
     }
 
