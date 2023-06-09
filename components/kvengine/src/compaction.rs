@@ -175,7 +175,7 @@ impl CompactionClient {
                 &req,
                 self.compression_lvl,
                 self.id_allocator.clone(),
-                self.opts.use_safe_point_v2,
+                self.opts.enable_safe_point_v2,
             )
         } else {
             let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -200,7 +200,7 @@ impl CompactionClient {
                                 &req,
                                 self.compression_lvl,
                                 self.id_allocator.clone(),
-                                self.opts.use_safe_point_v2,
+                                self.opts.enable_safe_point_v2,
                             );
                         } else {
                             warn!(
@@ -231,7 +231,7 @@ impl CompactionClient {
                                     &req,
                                     self.compression_lvl,
                                     self.id_allocator.clone(),
-                                    self.opts.use_safe_point_v2,
+                                    self.opts.enable_safe_point_v2,
                                 );
                             } else {
                                 warn!(
@@ -1136,7 +1136,7 @@ pub(crate) fn compact_l0(
     req: &CompactionRequest,
     fs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
-    use_safe_point_v2: bool,
+    enable_safe_point_v2: bool,
 ) -> Result<Vec<pb::TableCreate>> {
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
     let l0_files = load_table_files(&req.tops, fs.clone(), opts)?;
@@ -1172,7 +1172,7 @@ pub(crate) fn compact_l0(
                 );
             }
             let id = req.file_ids[id_idx];
-            let (tbl_create, data) = helper.build_one(&mut iter, id,use_safe_point_v2)?;
+            let (tbl_create, data) = helper.build_one(&mut iter, id,enable_safe_point_v2)?;
             if data.is_empty() {
                 break;
             }
@@ -1332,7 +1332,7 @@ impl CompactL0Helper {
         &mut self,
         iter: &mut Box<dyn table::Iterator + 'a>,
         id: u64,
-        use_safe_point_v2:bool,
+        enable_safe_point_v2:bool,
     ) -> Result<(pb::TableCreate, Bytes)> {
         self.builder.reset(id);
         self.last_key.clear();
@@ -1366,8 +1366,8 @@ impl CompactL0Helper {
             // transaction.
             let val = iter.value();
 
-            if use_safe_point_v2 {
-                info!("[test-yjy]use_safe_point_v2:{}",use_safe_point_v2);
+            if enable_safe_point_v2 {
+                info!("[test-yjy]enable_safe_point_v2:{}",enable_safe_point_v2);
                 self.get_safe_point_v2(key);
             }
 
@@ -1601,7 +1601,7 @@ pub async fn handle_remote_compaction(
     req: hyper::Request<hyper::Body>,
     compression_lvl: i32,
     id_allocator: Arc<dyn IdAllocator>,
-    use_safe_point_v2: bool,
+    enable_safe_point_v2: bool,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
     let result = serde_json::from_slice(req_body.chunk());
@@ -1629,7 +1629,7 @@ pub async fn handle_remote_compaction(
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         tikv_util::set_current_region(comp_req.shard_id);
-        let result = local_compact(dfs, &comp_req, compression_lvl, id_allocator, use_safe_point_v2);
+        let result = local_compact(dfs, &comp_req, compression_lvl, id_allocator, enable_safe_point_v2);
         tx.send(result).unwrap();
     });
     match rx.await.unwrap() {
@@ -1654,7 +1654,7 @@ fn local_compact(
     req: &CompactionRequest,
     compression_lvl: i32,
     id_allocator: Arc<dyn IdAllocator>,
-    use_safe_point_v2:bool,
+    enable_safe_point_v2:bool,
 ) -> Result<pb::ChangeSet> {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(req.shard_id);
@@ -1706,7 +1706,7 @@ fn local_compact(
     comp.set_level(req.level as u32);
     if req.level == 0 {
         info!("start compact L0 for {}", tag);
-        let tbls = compact_l0(req, dfs.clone(), compression_lvl,use_safe_point_v2)?;
+        let tbls = compact_l0(req, dfs.clone(), compression_lvl,enable_safe_point_v2)?;
         comp.set_table_creates(tbls.into());
         let bot_dels = req.multi_cf_bottoms.clone().into_iter().flatten().collect();
         comp.set_bottom_deletes(bot_dels);
