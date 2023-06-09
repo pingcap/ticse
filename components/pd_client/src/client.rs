@@ -343,7 +343,6 @@ impl PdClient for RpcClient {
             "Get gc safe point v2 from PD, keyspace id:{}",
             keyspace_id
         );
-        // todo : update all keyspace gc safepoint
         let timer = Instant::now();
 
         let mut req = pdpb::GetGcSafePointV2Request::default();
