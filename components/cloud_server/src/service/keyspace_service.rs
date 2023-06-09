@@ -35,25 +35,24 @@ impl KeyspaceManagerService {
                         match grpc_response {
                             Ok(r) => {
                                 self.revision = r.get_revision();
-                                info!("[test-yjy]watch update safe ts v2 !!!! OK");
                                 r.get_events().iter()
                                                 .for_each(|item| match item.get_type() {
                                                     EventType::Put => {
-                                                        let ks_id = item.get_keyspace_id();
-                                                        let ts=item.get_safe_point();
-                                                        info!("[test-yjy]watch update safe ts v2 !!!! ks_id:{},ts:{}", ks_id,ts);
-                                                        self.pd_client.update_keyspace_gc_safepoint_v2(ks_id, ts);
+                                                        let keyspace_id = item.get_keyspace_id();
+                                                        let gc_safe_point =item.get_safe_point();
+                                                        debug!("watch safe point v2 changes, keyspace_id:{},gc_safe_point:{}", ks_id,gc_safe_point);
+                                                        self.pd_client.update_keyspace_gc_safepoint_v2(ks_id, gc_safe_point);
                                                     },
                                                     EventType::Delete => {
-                                                        let ks_id = item.get_keyspace_id();
-                                                        self.pd_client.remove_keyspace_gc_safepoint_v2(ks_id);
-                                                        info!("[test-yjy]todo watch delete safe ts v2 !!!! ks_id:{}", ks_id);
+                                                        let keyspace_id = item.get_keyspace_id();
+                                                        self.pd_client.remove_keyspace_gc_safepoint_v2(keyspace_id);
+                                                        debug!("watch safe point v2 deleted, keyspace_id:{}", keyspace_id);
                                                     }
                                                 });
                             }
                             Err(err) => {
                                 error!(
-                                    "[test-yjy]failed handle_watch_ks_gc_safepoint 01 {:?}",
+                                    "watch safe point v2 response error:{:?}",
                                     err
                                 );
                             }
@@ -61,10 +60,13 @@ impl KeyspaceManagerService {
                     }
                 }
                 Err(err) => {
-                    error!("[test-yjy]failed handle_watch_ks_gc_safepoint 02 {:?}", err);
+                    error!(
+                        "watch safe point v2 error:{:?}",
+                        err
+                    );
                 }
             }
-            info!("[test-yjy] watch_gc_safepoint_v2 !!!! DONE");
+            debug!("watch gc safe point v2,done");
         }
     }
 }
