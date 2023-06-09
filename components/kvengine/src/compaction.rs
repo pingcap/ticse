@@ -392,7 +392,7 @@ pub struct L0Compaction {
     l0_tables: Vec<u64>,
     multi_cf_l1_tables: Vec<Vec<u64>>,
     sst_config: SstConfig,
-    bt_config: BlobTableConfig,
+    bt_config: Option<BlobTableConfig>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -850,6 +850,7 @@ impl Engine {
         let mut l0_tbls = vec![];
         let mut multi_cfs_l1_tbls = vec![];
         let mut total_size = 0;
+        let mut num_l0_entries = 0;
         let mut smallest = data.l0_tbls[0].smallest();
         let mut biggest = data.l0_tbls[0].biggest();
         for l0 in &data.l0_tbls {
@@ -861,7 +862,29 @@ impl Engine {
             }
             l0_tbls.push(l0.id());
             total_size += l0.size();
+            num_l0_entries += l0.entries();
         }
+        let mut bt_config = None;
+        let max_non_blob_size = num_l0_entries * self.opts.min_blob_size as u64;
+        if total_size > max_non_blob_size
+            && total_size - max_non_blob_size > self.opts.blob_table_target_size
+        {
+            info!(
+                "{} using blob store in L0 compaction, total size {} > max non blob size {}",
+                tag, total_size, max_non_blob_size
+            );
+            let bt_config = Some(BlobTableConfig {
+                max_blob_table_size: self.opts.max_blob_table_size,
+                min_blob_size: self.opts.min_blob_size,
+                compression_type: NO_COMPRESSION,
+            });
+        } else {
+            info!(
+                "{} not using blob store in L0 compaction, total size {} <= max non blob size {}",
+                tag, total_size, max_non_blob_size
+            );
+        }
+
         req.tops.extend(l0_tbls.clone());
         for cf in 0..NUM_CFS {
             let lh = data.get_cf(cf).get_level(1);
@@ -890,11 +913,6 @@ impl Engine {
             max_sst_size: self.opts.table_builder_options.max_table_size,
             compression_types: self.opts.table_builder_options.compression_tps,
             block_size: self.opts.table_builder_options.block_size,
-        };
-        let bt_config = BlobTableConfig {
-            max_blob_table_size: self.opts.max_blob_table_size,
-            min_blob_size: self.opts.min_blob_size,
-            compression_type: NO_COMPRESSION,
         };
         let estimated_num_files = total_size as usize
             / std::cmp::min(bt_config.max_blob_table_size, sst_config.max_sst_size);
