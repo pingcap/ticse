@@ -215,10 +215,15 @@ impl CloudSstReader {
     }
 
     pub fn ffi_remained(&self) -> u8 {
+        info!(
+            "cloud_sst_reader call ffi_remained: {:?}",
+            (!self.key_buf.is_empty()) as u8
+        );
         (!self.key_buf.is_empty()) as u8
     }
 
     pub fn ffi_key(&self) -> crate::BaseBuffView {
+        info!("cloud_sst_reader call ffi_key: {:?}", self.key_buf);
         self.key_buf.as_slice().into()
     }
 
@@ -229,21 +234,36 @@ impl CloudSstReader {
     fn sync_iter(&mut self) {
         self.key_buf.truncate(0);
         self.raw_key.truncate(self.inner_key_off);
+        info!("cloud_sst_reader sync_iter before loop");
         while self.iter.valid() {
             if !self.inner_end().is_empty() && self.iter.key() >= self.inner_end() {
+                info!("cloud_sst_reader sync_iter return");
                 return;
             }
             if table::is_deleted(self.iter.value().meta) {
+                info!(
+                    "cloud_sst_reader sync_iter continue, meta: {}",
+                    self.iter.value().meta
+                );
                 self.iter.next();
                 continue;
             }
             self.raw_key.extend_from_slice(self.iter.key());
+            info!(
+                "cloud_sst_reader sync_iter raw_key: {:?}",
+                self.raw_key.chunk().to_vec()
+            );
             self.key_buf
                 .encode_bytes(self.raw_key.chunk(), false)
                 .unwrap();
             let short_value = self.iter.value().get_value().to_vec();
             let user_meta = UserMeta::from_slice(self.iter.value().user_meta());
+            info!(
+                "cloud_sst_reader sync_iter commit_ts: {:?}",
+                user_meta.commit_ts
+            );
             self.key_buf.encode_u64_desc(user_meta.commit_ts).unwrap();
+            info!("cloud_sst_reader sync_iter encoded key {:?}", self.key_buf);
             let write_type = if short_value.len() > 0 {
                 WriteType::Put
             } else {
@@ -258,9 +278,11 @@ impl CloudSstReader {
 
     pub fn ffi_next(&mut self) {
         if self.iter.valid() && self.iter.next_version() {
+            info!("cloud_sst_reader ffi_next next_version");
             self.sync_iter();
             return;
         }
+        info!("cloud_sst_reader ffi_next next");
         self.iter.next();
         self.sync_iter();
     }
