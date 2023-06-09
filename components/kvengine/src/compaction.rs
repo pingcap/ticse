@@ -1355,7 +1355,7 @@ impl CompactL0Helper {
             let val = iter.value();
 
             if enable_safe_point_v2 {
-                info!("[test-yjy]enable_safe_point_v2:{}", enable_safe_point_v2);
+                debug!("config enable_safe_point_v2:{}", enable_safe_point_v2);
                 self.get_safe_point_v2(key);
             }
 
