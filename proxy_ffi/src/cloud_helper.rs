@@ -257,12 +257,16 @@ impl CloudSstReader {
                 continue;
             }
             self.raw_key.extend_from_slice(self.iter.key());
+            info!("sync_iter raw_key: {:?}", self.raw_key.chunk().to_vec());
             self.key_buf
                 .encode_bytes(self.raw_key.chunk(), false)
                 .unwrap();
+            info!("sync_iter encoded raw_key: {:?}", self.key_buf);
             let short_value = self.iter.value().get_value().to_vec();
             let user_meta = UserMeta::from_slice(self.iter.value().user_meta());
+            info!("sync_iter commit_ts: {:?}", user_meta.commit_ts);
             self.key_buf.encode_u64_desc(user_meta.commit_ts).unwrap();
+            info!("sync_iter encoded key {:?}", self.key_buf);
             let write_type = if short_value.len() > 0 {
                 WriteType::Put
             } else {
