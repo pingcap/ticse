@@ -12,6 +12,7 @@ use std::{
     u64,
 };
 
+use dashmap::DashMap;
 use futures::{
     channel::mpsc,
     compat::{Compat, Future01CompatExt},
@@ -26,6 +27,7 @@ use kvproto::{
     pdpb::{self, Member},
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
+use lazy_static::*;
 use security::SecurityManager;
 use tikv_util::{
     box_err, debug, error, info, thd_name,
@@ -42,9 +44,6 @@ use super::{
     BucketStat, Config, Error, FeatureGate, PdClient, PdFuture, RegionInfo, RegionStat, Result,
     UnixSecs, REQUEST_TIMEOUT,
 };
-
-use lazy_static::*;
-use dashmap::DashMap;
 
 pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
@@ -892,8 +891,11 @@ impl PdClient for RpcClient {
             .execute()
     }
 
-    fn get_gc_safe_point_v2(&self,keyspace_id:u32) -> PdFuture<u64> {
-        info!("[test-yjy]client v1 get_gc_safe_point_v2 ksid:{}",keyspace_id);
+    fn get_gc_safe_point_v2(&self, keyspace_id: u32) -> PdFuture<u64> {
+        info!(
+            "[test-yjy]client v1 get_gc_safe_point_v2 ksid:{}",
+            keyspace_id
+        );
         // todo : update all keyspace gc safepoint
         let timer = Instant::now();
 
@@ -939,18 +941,23 @@ impl PdClient for RpcClient {
         })
     }
 
-    fn update_keyspace_gc_safepoint_v2(&self,keyspace_id:u32, ts: u64) {
-        info!("[test-yjy]update_keyspace_gc_safepoint_v2 ksid:{};ts{}",keyspace_id,ts);
-        let ks_sp_map=KS_SAFEPOINT.clone();
+    fn update_keyspace_gc_safepoint_v2(&self, keyspace_id: u32, ts: u64) {
+        info!(
+            "[test-yjy]update_keyspace_gc_safepoint_v2 ksid:{};ts{}",
+            keyspace_id, ts
+        );
+        let ks_sp_map = KS_SAFEPOINT.clone();
         ks_sp_map.insert(keyspace_id, ts);
     }
 
-    fn remove_keyspace_gc_safepoint_v2(&self,keyspace_id:u32) {
-        info!("[test-yjy]remove_keyspace_gc_safepoint_v2 ksid:{};",keyspace_id);
-        let ks_sp_map=KS_SAFEPOINT.clone();
+    fn remove_keyspace_gc_safepoint_v2(&self, keyspace_id: u32) {
+        info!(
+            "[test-yjy]remove_keyspace_gc_safepoint_v2 ksid:{};",
+            keyspace_id
+        );
+        let ks_sp_map = KS_SAFEPOINT.clone();
         ks_sp_map.remove(&keyspace_id);
     }
-
 
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         self.get_store_and_stats(store_id).map_ok(|x| x.1).boxed()

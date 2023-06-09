@@ -10,14 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
 use kvenginepb as pb;
+use pd_client;
 use protobuf::Message;
 use slog_global::error;
 use tikv_util::mpsc;
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN,ApiV2};
-use pd_client;
 
 use crate::{
     dfs,
@@ -1172,7 +1172,7 @@ pub(crate) fn compact_l0(
                 );
             }
             let id = req.file_ids[id_idx];
-            let (tbl_create, data) = helper.build_one(&mut iter, id,enable_safe_point_v2)?;
+            let (tbl_create, data) = helper.build_one(&mut iter, id, enable_safe_point_v2)?;
             if data.is_empty() {
                 break;
             }
@@ -1299,32 +1299,47 @@ impl CompactL0Helper {
         }
     }
 
-    fn get_safe_point_v2(&mut self, key:&[u8]){
-        let mut is_apiv2_key=false;
+    fn get_safe_point_v2(&mut self, key: &[u8]) {
+        let mut is_apiv2_key = false;
 
-        info!("[test-yjy]compaction build_one key:{:?}",log_wrappers::Value::key(key));
-        
-        if key[0]==b'x' && key.len()>=KEYSPACE_PREFIX_LEN {
-            is_apiv2_key=true;
+        info!(
+            "[test-yjy]compaction build_one key:{:?}",
+            log_wrappers::Value::key(key)
+        );
+
+        if key[0] == b'x' && key.len() >= KEYSPACE_PREFIX_LEN {
+            is_apiv2_key = true;
             info!("[test-yjy] it's api v2 key");
         }
 
         if is_apiv2_key {
             // todo: get safepoint by keyspace
             let keyspace_id = ApiV2::get_keyspace_id(key);
-            info!("[test-yjy]compaction build_one keyspace_id:{:?}",keyspace_id);
+            info!(
+                "[test-yjy]compaction build_one keyspace_id:{:?}",
+                keyspace_id
+            );
             let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
-            info!("[test-yjy]compaction build_one keyspace_id:{}",keyspace_id_u32);
-            let ks_sp_map=pd_client::client::KS_SAFEPOINT.clone();
-            info!("[test-yjy]compaction build_one ks_sp_map.size:{}",ks_sp_map.len());
-            let keyspace_sp_ts=ks_sp_map.get(&keyspace_id_u32);
+            info!(
+                "[test-yjy]compaction build_one keyspace_id:{}",
+                keyspace_id_u32
+            );
+            let ks_sp_map = pd_client::client::KS_SAFEPOINT.clone();
+            info!(
+                "[test-yjy]compaction build_one ks_sp_map.size:{}",
+                ks_sp_map.len()
+            );
+            let keyspace_sp_ts = ks_sp_map.get(&keyspace_id_u32);
 
-            match keyspace_sp_ts{
-                None => self.safe_ts=0,  
-                Some(ks2sp) => self.safe_ts = *ks2sp.value(), 
+            match keyspace_sp_ts {
+                None => self.safe_ts = 0,
+                Some(ks2sp) => self.safe_ts = *ks2sp.value(),
             }
 
-            info!("[test-yjy]compaction build_one keyspace_id:{},gc safepoint:{}",keyspace_id_u32,self.safe_ts);
+            info!(
+                "[test-yjy]compaction build_one keyspace_id:{},gc safepoint:{}",
+                keyspace_id_u32, self.safe_ts
+            );
         }
     }
 
@@ -1332,7 +1347,7 @@ impl CompactL0Helper {
         &mut self,
         iter: &mut Box<dyn table::Iterator + 'a>,
         id: u64,
-        enable_safe_point_v2:bool,
+        enable_safe_point_v2: bool,
     ) -> Result<(pb::TableCreate, Bytes)> {
         self.builder.reset(id);
         self.last_key.clear();
@@ -1367,7 +1382,7 @@ impl CompactL0Helper {
             let val = iter.value();
 
             if enable_safe_point_v2 {
-                info!("[test-yjy]enable_safe_point_v2:{}",enable_safe_point_v2);
+                info!("[test-yjy]enable_safe_point_v2:{}", enable_safe_point_v2);
                 self.get_safe_point_v2(key);
             }
 
@@ -1629,7 +1644,13 @@ pub async fn handle_remote_compaction(
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         tikv_util::set_current_region(comp_req.shard_id);
-        let result = local_compact(dfs, &comp_req, compression_lvl, id_allocator, enable_safe_point_v2);
+        let result = local_compact(
+            dfs,
+            &comp_req,
+            compression_lvl,
+            id_allocator,
+            enable_safe_point_v2,
+        );
         tx.send(result).unwrap();
     });
     match rx.await.unwrap() {
@@ -1654,7 +1675,7 @@ fn local_compact(
     req: &CompactionRequest,
     compression_lvl: i32,
     id_allocator: Arc<dyn IdAllocator>,
-    enable_safe_point_v2:bool,
+    enable_safe_point_v2: bool,
 ) -> Result<pb::ChangeSet> {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(req.shard_id);
@@ -1706,7 +1727,7 @@ fn local_compact(
     comp.set_level(req.level as u32);
     if req.level == 0 {
         info!("start compact L0 for {}", tag);
-        let tbls = compact_l0(req, dfs.clone(), compression_lvl,enable_safe_point_v2)?;
+        let tbls = compact_l0(req, dfs.clone(), compression_lvl, enable_safe_point_v2)?;
         comp.set_table_creates(tbls.into());
         let bot_dels = req.multi_cf_bottoms.clone().into_iter().flatten().collect();
         comp.set_bottom_deletes(bot_dels);

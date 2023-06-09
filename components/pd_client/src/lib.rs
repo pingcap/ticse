@@ -22,7 +22,7 @@ use kvproto::{
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
-use pdpb::{QueryStats, WatchGlobalConfigResponse, WatchGcSafePointV2Response};
+use pdpb::{QueryStats, WatchGcSafePointV2Response, WatchGlobalConfigResponse};
 use tikv_util::time::{Instant, UnixSecs};
 use txn_types::TimeStamp;
 
@@ -263,15 +263,18 @@ pub trait PdClient: Send + Sync {
     }
 
     /// Watching keyspace safepoint
-    fn watch_gc_safepoint_v2(&self,_revision: i64) -> Result<ClientSStreamReceiver<WatchGcSafePointV2Response>> {
+    fn watch_gc_safepoint_v2(
+        &self,
+        _revision: i64,
+    ) -> Result<ClientSStreamReceiver<WatchGcSafePointV2Response>> {
         unimplemented!();
     }
 
-    fn update_keyspace_gc_safepoint_v2(&self,_keyspace_id:u32, _ts: u64){
+    fn update_keyspace_gc_safepoint_v2(&self, _keyspace_id: u32, _ts: u64) {
         unimplemented!();
     }
 
-    fn remove_keyspace_gc_safepoint_v2(&self,_keyspace_id:u32) {
+    fn remove_keyspace_gc_safepoint_v2(&self, _keyspace_id: u32) {
         unimplemented!();
     }
 
@@ -469,7 +472,7 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
-    fn get_gc_safe_point_v2(&self, _keyspace_id:u32) -> PdFuture<u64> {
+    fn get_gc_safe_point_v2(&self, _keyspace_id: u32) -> PdFuture<u64> {
         unimplemented!();
     }
 

@@ -48,7 +48,7 @@ pub struct Options {
 
     /// Indicate kvengine is used for restore or not.
     pub for_restore: bool,
-    
+
     pub enable_safe_point_v2: bool,
 }
 
