@@ -424,10 +424,15 @@ impl CloudLockSstReader {
     }
 
     pub fn ffi_remained(&self) -> u8 {
+        info!(
+            "cloud_sst_reader lock call ffi_remained: {:?}",
+            (!self.key_buf.is_empty()) as u8
+        );
         (!self.key_buf.is_empty()) as u8
     }
 
     pub fn ffi_key(&self) -> BaseBuffView {
+        info!("cloud_sst_reader lock call ffi_key: {:?}", self.key_buf);
         self.key_buf.as_slice().into()
     }
 
@@ -436,6 +441,7 @@ impl CloudLockSstReader {
     }
 
     pub fn ffi_next(&mut self) {
+        info!("cloud_sst_reader lock ffi_next next");
         self.iter.next();
         self.sync_iter();
     }
@@ -443,19 +449,34 @@ impl CloudLockSstReader {
     fn sync_iter(&mut self) {
         self.key_buf.truncate(0);
         self.raw_key.truncate(self.inner_key_off);
+        info!("cloud_sst_reader lock sync_iter before loop");
         while self.iter.valid() && kvengine::table::is_deleted(self.iter.value().meta) {
+            info!(
+                "cloud_sst_reader lock sync_iter continue, meta: {}",
+                self.iter.value().meta
+            );
             self.iter.next();
         }
         if !self.iter.valid() {
+            info!("cloud_sst_reader lock sync_iter invalid return");
             return;
         }
         if !self.inner_end().is_empty() && self.iter.key() >= self.inner_end() {
+            info!("cloud_sst_reader lock sync_iter end return");
             return;
         }
         self.raw_key.extend_from_slice(self.iter.key());
+        info!(
+            "cloud_sst_reader lock sync_iter raw_key: {:?}",
+            self.raw_key.chunk().to_vec()
+        );
         self.key_buf
             .encode_bytes(self.raw_key.chunk(), false)
             .unwrap();
+        info!(
+            "cloud_sst_reader lock sync_iter encoded raw_key: {:?}",
+            self.key_buf
+        );
         self.val_buf.truncate(0);
         self.val_buf
             .extend_from_slice(self.iter.value().get_value());
