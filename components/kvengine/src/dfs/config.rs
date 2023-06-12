@@ -26,7 +26,7 @@ pub struct Config {
 
     pub allow_fallback_local: bool,
 
-    pub enable_safe_point_v2: bool,
+    pub enable_safepoint_v2: bool,
 }
 
 impl Default for Config {
@@ -42,7 +42,7 @@ impl Default for Config {
             zstd_compression_level: "".to_string(),
             remote_analyzer_addr: "".to_string(),
             allow_fallback_local: true,
-            enable_safe_point_v2: false,
+            enable_safepoint_v2: false,
         }
     }
 }
