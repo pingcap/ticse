@@ -1299,7 +1299,8 @@ impl CompactL0Helper {
         }
     }
 
-    fn get_safe_point_v2(&mut self, key: &[u8]) {
+    // Get gc safe point v2 from cache.
+    fn get_gc_safe_point_v2(&mut self, key: &[u8]) {
         if key[0] == b'x' && key.len() >= KEYSPACE_PREFIX_LEN {
             let keyspace_id = ApiV2::get_keyspace_id(key);
             let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
@@ -1358,7 +1359,7 @@ impl CompactL0Helper {
 
             if enable_safepoint_v2 {
                 debug!("config enable_safepoint_v2:{}", enable_safepoint_v2);
-                self.get_safe_point_v2(key);
+                self.get_gc_safe_point_v2(key);
             }
 
             if val.version <= self.safe_ts {
