@@ -5,7 +5,7 @@
 #[allow(unused_extern_crates)]
 extern crate tikv_alloc;
 
-mod client;
+pub mod client;
 mod client_v2;
 mod feature_gate;
 pub mod metrics;
@@ -22,7 +22,7 @@ use kvproto::{
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
-use pdpb::{QueryStats, WatchGlobalConfigResponse};
+use pdpb::{QueryStats, WatchGcSafePointV2Response, WatchGlobalConfigResponse};
 use tikv_util::time::{Instant, UnixSecs};
 use txn_types::TimeStamp;
 
@@ -262,6 +262,22 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
+    /// Watching keyspace safepoint
+    fn watch_gc_safepoint_v2(
+        &self,
+        _revision: i64,
+    ) -> Result<ClientSStreamReceiver<WatchGcSafePointV2Response>> {
+        unimplemented!();
+    }
+
+    fn update_keyspace_gc_safepoint_v2(&self, _keyspace_id: u32, _ts: u64) {
+        unimplemented!();
+    }
+
+    fn remove_keyspace_gc_safepoint_v2(&self, _keyspace_id: u32) {
+        unimplemented!();
+    }
+
     /// Returns the cluster ID.
     fn get_cluster_id(&self) -> Result<u64> {
         unimplemented!();
@@ -453,6 +469,10 @@ pub trait PdClient: Send + Sync {
     }
 
     fn get_gc_safe_point(&self) -> PdFuture<u64> {
+        unimplemented!();
+    }
+
+    fn get_gc_safe_point_v2(&self, _keyspace_id: u32) -> PdFuture<u64> {
         unimplemented!();
     }
 

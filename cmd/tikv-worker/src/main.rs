@@ -148,6 +148,13 @@ fn main() {
                 .value_name("DIR")
                 .help("data dir for load_data"),
         )
+        .arg(
+            Arg::with_name("enable-safepoint-v2")
+                .long("enable-safepoint-v2")
+                .takes_value(true)
+                .value_name("ENABLESAFEPOINTV2")
+                .help("Set whether to enable safe point v2"),
+        )
         .get_matches();
 
     let mut config_file_path = None;
@@ -239,6 +246,7 @@ fn main() {
     ));
     update_native_br_config_periodically(br_manager.clone(), config_file_path);
     let server_builder = hyper::Server::builder(incoming);
+    let enable_safepoint_v2 = config.enable_safepoint_v2;
     let dfs_clone = dfs.clone();
     let pd_clone = pd.clone();
     let server = server_builder.serve(make_service_fn(move |_| {
@@ -262,8 +270,14 @@ fn main() {
                             .unwrap()),
                         "/compact" => {
                             let allocator = Arc::new(PdIdAllocator::new(pd));
-                            kvengine::handle_remote_compaction(dfs, req, compression_lvl, allocator)
-                                .await
+                            kvengine::handle_remote_compaction(
+                                dfs,
+                                req,
+                                compression_lvl,
+                                allocator,
+                                enable_safepoint_v2,
+                            )
+                            .await
                         }
                         "/analyze" => handle_remote_analysis(dfs, req).await,
                         "/load_data" => handle_load_data(load_manager, req).await,
@@ -504,6 +518,7 @@ pub struct Config {
     pub data_dir: String,
     pub register: bool,
     pub native_br: NativeBrConfig,
+    pub enable_safepoint_v2: bool,
 }
 
 impl Default for Config {
@@ -521,6 +536,7 @@ impl Default for Config {
             data_dir: String::default(),
             register: false,
             native_br: NativeBrConfig::default(),
+            enable_safepoint_v2: false,
         }
     }
 }

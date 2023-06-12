@@ -87,7 +87,7 @@ use crate::{
     raftkv::*,
     resolve,
     server::Server,
-    service::ImportSstService,
+    service::{ImportSstService, KeyspaceManagerService},
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
 };
@@ -309,6 +309,16 @@ impl TikvServer {
         self.init_metrics_flusher(fetcher);
         self.run_server(server_config);
         self.run_status_server();
+        if self.config.gc.enable_safepoint_v2 {
+            self.run_watch_ks_gc_safepoint();
+        }
+    }
+
+    fn run_watch_ks_gc_safepoint(&mut self) {
+        let mut keyspace_service = KeyspaceManagerService::new(self.pd_client.clone());
+        self.background_worker.spawn_async_task(async move {
+            keyspace_service.watch_gc_safepoint_v2().await;
+        });
     }
 
     /// Initialize and check the config
@@ -925,6 +935,7 @@ impl TikvServer {
         kv_opts.base_size = (conf.coprocessor.region_split_size.0 / 16).min(32 * 1024 * 1024);
         kv_opts.max_block_cache_size = capacity as i64;
         kv_opts.remote_compactor_addr = conf.dfs.remote_compactor_addr.clone();
+        kv_opts.enable_safepoint_v2 = conf.gc.enable_safepoint_v2;
         let cf_opt = &conf.rocksdb.writecf;
         kv_opts.table_builder_options.block_size = cf_opt.block_size.0 as usize;
         kv_opts.table_builder_options.max_table_size = cf_opt.target_file_size_base.0 as usize;

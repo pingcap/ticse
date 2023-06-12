@@ -10,9 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
 use kvenginepb as pb;
+use pd_client;
 use protobuf::Message;
 use slog_global::error;
 use tikv_util::mpsc;
@@ -74,6 +76,7 @@ pub struct CompactionClient {
     client: Option<hyper::Client<hyper::client::HttpConnector>>,
     compression_lvl: i32,
     allow_fallback_local: bool,
+    opts: Arc<Options>,
 }
 
 impl CompactionClient {
@@ -83,6 +86,7 @@ impl CompactionClient {
         compression_lvl: i32,
         allow_fallback_local: bool,
         id_allocator: Arc<dyn IdAllocator>,
+        opts: Arc<Options>,
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
         let client = hyper::Client::builder()
@@ -95,6 +99,7 @@ impl CompactionClient {
             compression_lvl,
             allow_fallback_local,
             id_allocator,
+            opts,
         }
     }
 
@@ -170,6 +175,7 @@ impl CompactionClient {
                 &req,
                 self.compression_lvl,
                 self.id_allocator.clone(),
+                self.opts.enable_safepoint_v2,
             )
         } else {
             let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -194,6 +200,7 @@ impl CompactionClient {
                                 &req,
                                 self.compression_lvl,
                                 self.id_allocator.clone(),
+                                self.opts.enable_safepoint_v2,
                             );
                         } else {
                             warn!(
@@ -224,6 +231,7 @@ impl CompactionClient {
                                     &req,
                                     self.compression_lvl,
                                     self.id_allocator.clone(),
+                                    self.opts.enable_safepoint_v2,
                                 );
                             } else {
                                 warn!(
@@ -1128,6 +1136,7 @@ pub(crate) fn compact_l0(
     req: &CompactionRequest,
     fs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
+    enable_safepoint_v2: bool,
 ) -> Result<Vec<pb::TableCreate>> {
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
     let l0_files = load_table_files(&req.tops, fs.clone(), opts)?;
@@ -1163,7 +1172,7 @@ pub(crate) fn compact_l0(
                 );
             }
             let id = req.file_ids[id_idx];
-            let (tbl_create, data) = helper.build_one(&mut iter, id)?;
+            let (tbl_create, data) = helper.build_one(&mut iter, id, enable_safepoint_v2)?;
             if data.is_empty() {
                 break;
             }
@@ -1290,10 +1299,31 @@ impl CompactL0Helper {
         }
     }
 
+    // Get gc safe point v2 from cache.
+    fn get_gc_safe_point_v2(&mut self, key: &[u8]) {
+        if key[0] == b'x' && key.len() >= KEYSPACE_PREFIX_LEN {
+            let keyspace_id = ApiV2::get_keyspace_id(key);
+            let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
+            let ks_sp_map = pd_client::client::KS_SAFEPOINT.clone();
+            let keyspace_sp_ts = ks_sp_map.get(&keyspace_id_u32);
+            match keyspace_sp_ts {
+                None => self.safe_ts = 0,
+                Some(ks2sp) => self.safe_ts = *ks2sp.value(),
+            }
+            debug!(
+                "Get safe point v2, key:{:?}, keyspace_id:{},gc safepoint:{}",
+                log_wrappers::Value::key(key),
+                keyspace_id_u32,
+                self.safe_ts
+            );
+        }
+    }
+
     fn build_one<'a>(
         &mut self,
         iter: &mut Box<dyn table::Iterator + 'a>,
         id: u64,
+        enable_safepoint_v2: bool,
     ) -> Result<(pb::TableCreate, Bytes)> {
         self.builder.reset(id);
         self.last_key.clear();
@@ -1326,6 +1356,12 @@ impl CompactL0Helper {
             // end up discarding the only valid version for a running
             // transaction.
             let val = iter.value();
+
+            if enable_safepoint_v2 {
+                debug!("config enable_safepoint_v2:{}", enable_safepoint_v2);
+                self.get_gc_safe_point_v2(key);
+            }
+
             if val.version <= self.safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the
                 // rest of the versions.
@@ -1556,6 +1592,7 @@ pub async fn handle_remote_compaction(
     req: hyper::Request<hyper::Body>,
     compression_lvl: i32,
     id_allocator: Arc<dyn IdAllocator>,
+    enable_safepoint_v2: bool,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
     let result = serde_json::from_slice(req_body.chunk());
@@ -1583,7 +1620,13 @@ pub async fn handle_remote_compaction(
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         tikv_util::set_current_region(comp_req.shard_id);
-        let result = local_compact(dfs, &comp_req, compression_lvl, id_allocator);
+        let result = local_compact(
+            dfs,
+            &comp_req,
+            compression_lvl,
+            id_allocator,
+            enable_safepoint_v2,
+        );
         tx.send(result).unwrap();
     });
     match rx.await.unwrap() {
@@ -1608,6 +1651,7 @@ fn local_compact(
     req: &CompactionRequest,
     compression_lvl: i32,
     id_allocator: Arc<dyn IdAllocator>,
+    enable_safepoint_v2: bool,
 ) -> Result<pb::ChangeSet> {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(req.shard_id);
@@ -1659,7 +1703,7 @@ fn local_compact(
     comp.set_level(req.level as u32);
     if req.level == 0 {
         info!("start compact L0 for {}", tag);
-        let tbls = compact_l0(req, dfs.clone(), compression_lvl)?;
+        let tbls = compact_l0(req, dfs.clone(), compression_lvl, enable_safepoint_v2)?;
         comp.set_table_creates(tbls.into());
         let bot_dels = req.multi_cf_bottoms.clone().into_iter().flatten().collect();
         comp.set_bottom_deletes(bot_dels);
