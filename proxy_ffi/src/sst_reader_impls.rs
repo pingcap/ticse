@@ -89,6 +89,11 @@ pub unsafe extern "C" fn ffi_sst_reader_remained(
     mut reader: SSTReaderPtr,
     type_: ColumnFamilyType,
 ) -> u8 {
+    assert!(
+        type_ == ColumnFamilyType::Default
+            || type_ == ColumnFamilyType::Write
+            || type_ == ColumnFamilyType::Lock
+    );
     match type_ {
         ColumnFamilyType::Lock => reader.as_mut_lock().ffi_remained(),
         _ => reader.as_mut().ffi_remained(),
@@ -99,6 +104,11 @@ pub unsafe extern "C" fn ffi_sst_reader_key(
     mut reader: SSTReaderPtr,
     type_: ColumnFamilyType,
 ) -> BaseBuffView {
+    assert!(
+        type_ == ColumnFamilyType::Default
+            || type_ == ColumnFamilyType::Write
+            || type_ == ColumnFamilyType::Lock
+    );
     match type_ {
         ColumnFamilyType::Lock => reader.as_mut_lock().ffi_key(),
         _ => reader.as_mut().ffi_key(),
@@ -109,6 +119,11 @@ pub unsafe extern "C" fn ffi_sst_reader_val(
     mut reader: SSTReaderPtr,
     type_: ColumnFamilyType,
 ) -> BaseBuffView {
+    assert!(
+        type_ == ColumnFamilyType::Default
+            || type_ == ColumnFamilyType::Write
+            || type_ == ColumnFamilyType::Lock
+    );
     match type_ {
         ColumnFamilyType::Lock => reader.as_mut_lock().ffi_val(),
         _ => reader.as_mut().ffi_val(),
@@ -116,6 +131,11 @@ pub unsafe extern "C" fn ffi_sst_reader_val(
 }
 
 pub unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, type_: ColumnFamilyType) {
+    assert!(
+        type_ == ColumnFamilyType::Default
+            || type_ == ColumnFamilyType::Write
+            || type_ == ColumnFamilyType::Lock
+    );
     match type_ {
         ColumnFamilyType::Lock => reader.as_mut_lock().ffi_next(),
         _ => reader.as_mut().ffi_next(),
@@ -123,6 +143,11 @@ pub unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, type_: Co
 }
 
 pub unsafe extern "C" fn ffi_gc_sst_reader(reader: SSTReaderPtr, type_: ColumnFamilyType) {
+    assert!(
+        type_ == ColumnFamilyType::Default
+            || type_ == ColumnFamilyType::Write
+            || type_ == ColumnFamilyType::Lock
+    );
     match type_ {
         ColumnFamilyType::Lock => {
             drop(Box::from_raw(reader.inner as *mut CloudLockSstReader));
