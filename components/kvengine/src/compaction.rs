@@ -1311,7 +1311,9 @@ impl CompactL0Helper {
             }
             debug!(
                 "Get safe point v2, key:{:?}, keyspace_id:{},gc safepoint:{}",
-                log_wrappers::Value::key(key),keyspace_id_u32, self.safe_ts
+                log_wrappers::Value::key(key),
+                keyspace_id_u32,
+                self.safe_ts
             );
         }
     }

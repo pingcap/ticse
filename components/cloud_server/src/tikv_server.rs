@@ -310,7 +310,7 @@ impl TikvServer {
         self.run_server(server_config);
         self.run_status_server();
         self.pd_client.get_gc_safe_point();
-        if  self.config.gc.enable_safepoint_v2 {
+        if self.config.gc.enable_safepoint_v2 {
             self.run_watch_ks_gc_safepoint();
         }
     }

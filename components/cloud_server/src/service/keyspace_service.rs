@@ -26,7 +26,6 @@ impl KeyspaceManagerService {
 }
 
 impl KeyspaceManagerService {
-
     pub async fn watch_gc_safepoint_v2(&mut self) {
         loop {
             match self.pd_client.watch_gc_safepoint_v2(self.revision) {
@@ -51,19 +50,13 @@ impl KeyspaceManagerService {
                                                 });
                             }
                             Err(err) => {
-                                error!(
-                                    "watch safe point v2 response error:{:?}",
-                                    err
-                                );
+                                error!("watch safe point v2 response error:{:?}", err);
                             }
                         }
                     }
                 }
                 Err(err) => {
-                    error!(
-                        "watch safe point v2 error:{:?}",
-                        err
-                    );
+                    error!("watch safe point v2 error:{:?}", err);
                 }
             }
             debug!("watch gc safe point v2,done");

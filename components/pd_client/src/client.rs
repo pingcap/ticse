@@ -337,12 +337,8 @@ impl PdClient for RpcClient {
         })
     }
 
-
     fn get_gc_safe_point_v2(&self, keyspace_id: u32) -> PdFuture<u64> {
-        debug!(
-            "Get gc safe point v2 from PD, keyspace id:{}",
-            keyspace_id
-        );
+        debug!("Get gc safe point v2 from PD, keyspace id:{}", keyspace_id);
         let timer = Instant::now();
 
         let mut req = pdpb::GetGcSafePointV2Request::default();
@@ -958,7 +954,6 @@ impl PdClient for RpcClient {
             .request(req, executor, LEADER_CHANGE_RETRY)
             .execute()
     }
-
 
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         self.get_store_and_stats(store_id).map_ok(|x| x.1).boxed()
