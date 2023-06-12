@@ -49,6 +49,7 @@ pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
 
 lazy_static! {
+    // KS_SAFEPOINT is to cache keyspace id and gc safepoint v2.
     pub static ref KS_SAFEPOINT: Arc<DashMap<u32, u64>> = Arc::new(DashMap::default());
 }
 
