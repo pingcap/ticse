@@ -865,7 +865,7 @@ impl Engine {
             num_l0_entries += l0.entries();
         }
         let max_non_blob_size = num_l0_entries * self.opts.min_blob_size as u64;
-        let bt_config = if self.opts.blob_table_target_size == 0
+        let mut bt_config = if self.opts.blob_table_target_size == 0
             || (total_size >= max_non_blob_size // in case of overflow
                 && (total_size - max_non_blob_size) as usize > self.opts.blob_table_target_size)
         {
@@ -908,6 +908,27 @@ impl Engine {
             }
             req.multi_cf_bottoms.push(l1_tbls.clone());
             multi_cfs_l1_tbls.push(l1_tbls);
+        }
+        if bt_config.is_none() {
+            // Reconsider blob store after involving l1 files.
+            if total_size >= max_non_blob_size // in case of overflow
+                && (total_size - max_non_blob_size) as usize > self.opts.blob_table_target_size
+            {
+                info!(
+                    "{} using blob store in L0 compaction, total size {} > max non blob size {}",
+                    tag, total_size, max_non_blob_size
+                );
+                bt_config = Some(BlobTableConfig {
+                    max_blob_table_size: self.opts.max_blob_table_size,
+                    min_blob_size: self.opts.min_blob_size,
+                    compression_type: NO_COMPRESSION,
+                });
+            } else {
+                info!(
+                    "{} not using blob store in L0 compaction even with L1 files, total size {} <= max non blob size {}",
+                    tag, total_size, max_non_blob_size
+                );
+            }
         }
 
         let sst_config = SstConfig {
