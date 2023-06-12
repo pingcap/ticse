@@ -272,12 +272,11 @@ fn handle_node_column_ref(
     rpn_nodes: &mut Vec<RpnExpressionNode>,
     max_columns: usize,
 ) -> Result<()> {
-    let offset = tree_node.get_val().read_i64().map_err(|_| {
-        other_err!(
-            "Unable to decode column reference offset from the request: {:?}",
-            tree_node
-        )
-    })? as usize;
+    let offset = tree_node
+        .get_val()
+        .read_i64()
+        .map_err(|_| other_err!("Unable to decode column reference offset from the request"))?
+        as usize;
     if offset >= max_columns {
         return Err(other_err!(
             "Invalid column offset (schema has {} columns, access index {})",
