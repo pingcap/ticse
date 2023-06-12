@@ -53,7 +53,7 @@ pub struct RaftState {
 
 impl RaftState {
     pub(crate) fn marshal(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(32);
+        let mut buf = BytesMut::with_capacity(40);
         buf.put_u64_le(self.term);
         buf.put_u64_le(self.vote);
         buf.put_u64_le(self.commit);
@@ -82,6 +82,10 @@ impl RaftState {
         self.term = hs.get_term();
         self.vote = hs.get_vote();
         self.commit = hs.get_commit();
+    }
+
+    pub fn get_last_index(&self) -> u64 {
+        self.last_index
     }
 
     pub fn get_last_preprocessed_index(&self) -> u64 {
