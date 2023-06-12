@@ -79,6 +79,10 @@ pub enum LoadTaskMsg {
         compression_type: u8,
     },
     Cleanup,
+    QueryUnhandledChunks {
+        chunk_ids: Vec<u64>,
+        cb: Box<dyn FnOnce(Vec<u64>) + Send>,
+    },
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]
@@ -124,9 +128,14 @@ impl LoadTaskScheduler {
         states.error = err;
     }
 
-    pub(crate) fn is_canceled(&self) -> bool {
+    pub fn is_canceled(&self) -> bool {
         let states = self.states.lock().unwrap();
         states.canceled
+    }
+
+    pub fn error_msg(&self) -> String {
+        let states = self.states.lock().unwrap();
+        states.error.clone()
     }
 
     pub(crate) fn add_created_files_count(&self) {
@@ -144,9 +153,17 @@ impl LoadTaskScheduler {
         states.finished = true;
     }
 
-    pub(crate) fn is_finished(&self) -> bool {
+    pub fn is_finished(&self) -> bool {
         let states = self.states.lock().unwrap();
         states.finished
+    }
+
+    pub async fn query_unhandled_chunks(&self, chunk_ids: Vec<u64>) -> Vec<u64> {
+        let (cb, fut) = tikv_util::future::paired_future_callback();
+        self.sender
+            .send(LoadTaskMsg::QueryUnhandledChunks { chunk_ids, cb })
+            .unwrap();
+        fut.await.unwrap()
     }
 }
 
@@ -222,6 +239,10 @@ impl LoadTaskWorker {
                 LoadTaskMsg::Cleanup => {
                     self.remove_local_files();
                     return;
+                }
+                LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
+                    chunk_ids.drain_filter(|x| self.handled_chunks.contains(x));
+                    cb(chunk_ids);
                 }
             }
         }
@@ -622,15 +643,19 @@ impl LoadTaskWorker {
         }
         let outer_first_key =
             new_region_key(&key_prefix, sst_metas.first().unwrap().smallest.as_slice());
-        let mut outer_last_key =
-            new_region_key(&key_prefix, sst_metas.last().unwrap().biggest.as_slice());
-        outer_last_key.push(0);
+        let outer_last_key = {
+            let mut last_key = sst_metas.last().unwrap().biggest.clone();
+            last_key.push(0);
+            new_region_key(&key_prefix, &last_key)
+        };
         let regions = self.ctx.runtime.block_on(self.ctx.pd.scan_regions(
             outer_first_key,
             outer_last_key,
             usize::MAX,
         ))?;
         info!("scanned regions {:?}", regions);
+        // TODO: verify regions. In case the regions is not intact, we will silently
+        // miss to ingest some chunks.
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut msg_cnt = 0;
         for mut pd_region in regions {

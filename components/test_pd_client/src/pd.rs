@@ -6,6 +6,7 @@ use std::{
         BTreeMap,
         Bound::{Excluded, Unbounded},
     },
+    ops::Bound::Included,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, RwLock,
@@ -23,7 +24,7 @@ use futures::{
     stream,
     stream::StreamExt,
 };
-use keys::{self, data_key, enc_end_key, enc_start_key};
+use keys::{self, data_end_key, data_key, enc_end_key, enc_start_key};
 use kvproto::{
     metapb::{self, PeerRole},
     pdpb::{
@@ -525,6 +526,24 @@ impl PdCluster {
             .range((Excluded(key), Unbounded))
             .next()
             .map(|(_, region)| region.clone())
+    }
+
+    fn scan_regions(&self, key: Vec<u8>, end_key: Vec<u8>, limit: usize) -> Vec<pdpb::Region> {
+        let mut regions = vec![];
+        for (_, region) in self.regions.range((Excluded(key), Included(end_key))) {
+            let mut pd_region = pdpb::Region::default();
+            pd_region.set_region(region.clone());
+            if let Some(p) = self.leaders.get(&region.id) {
+                pd_region.set_leader(p.clone());
+            }
+            // TODO: set down_peers, pending_peers.
+
+            regions.push(pd_region);
+            if regions.len() == limit {
+                break;
+            }
+        }
+        regions
     }
 
     fn get_region_by_id(&self, region_id: u64) -> Result<Option<metapb::Region>> {
@@ -1542,6 +1561,22 @@ impl PdClient for TestPdClient {
         })
     }
 
+    fn scan_regions(
+        &self,
+        key: Vec<u8>,
+        end_key: Vec<u8>,
+        limit: usize,
+    ) -> PdFuture<Vec<pdpb::Region>> {
+        if let Err(e) = self.check_bootstrap() {
+            return Box::pin(err(e));
+        }
+        let regions = self
+            .cluster
+            .rl()
+            .scan_regions(data_key(&key), data_end_key(&end_key), limit);
+        Box::pin(ok(regions))
+    }
+
     fn get_region_info(&self, key: &[u8]) -> Result<RegionInfo> {
         let region = self.get_region(key)?;
         let leader = self.cluster.rl().leaders.get(&region.get_id()).cloned();
@@ -1938,5 +1973,11 @@ impl PdClient for TestPdClient {
             })
             .or_insert(buckets);
         ready(Ok(())).boxed()
+    }
+
+    fn scatter_regions_by_id(&self, _regions_id: Vec<u64>) -> Result<()> {
+        self.check_bootstrap()?;
+        // TODO: implement this method
+        Ok(())
     }
 }
