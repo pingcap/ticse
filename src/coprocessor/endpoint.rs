@@ -9,10 +9,12 @@ use ::tracker::{
 };
 use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
+use bytes::Buf;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
 use futures::{channel::mpsc, prelude::*};
 use futures_executor::block_on;
+use kvengine::UserMeta;
 use kvproto::{coprocessor as coppb, errorpb, kvrpcpb};
 use protobuf::{CodedInputStream, Message};
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
@@ -860,26 +862,23 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx.bypass_locks.clone(),
                         !req_ctx.context.get_not_fill_cache(),
                     );
-                    let mut scanner = cloud_store.new_memtable_iterator(
-                        req_ctx.is_desc_scan.unwrap_or(false),
-                        &req_ctx.lower_bound,
-                        &req_ctx.upper_bound,
-                    )?;
+                    cloud_store.check_locks_in_range(&req_ctx.lower_bound, &req_ctx.upper_bound)?;
+                    let mut mem_iterator = cloud_store.new_memtable_iterator();
                     let mut rows = vec![];
                     let mut resp = coppb::DelegateResponse::default();
-                    loop {
-                        match scanner.next_with_user_meta() {
-                            Ok(r) => match r {
-                                Some((k, user_meta, v)) => {
-                                    rows.push(kvengine::table::Row {
-                                        key: k.into_raw().unwrap(),
-                                        user_meta,
-                                        value: v,
-                                    });
-                                }
-                                None => break,
-                            },
-                            Err(e) => return Err(Error::Other(e.to_string())),
+                    for (range_start, range_end) in &ranges {
+                        mem_iterator.seek(range_start.chunk());
+                        while mem_iterator.valid() {
+                            let key = mem_iterator.key();
+                            if key >= range_end.chunk() {
+                                break;
+                            }
+                            rows.push(kvengine::table::Row {
+                                key: key.to_vec(),
+                                user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
+                                value: mem_iterator.val().to_vec(),
+                            });
+                            mem_iterator.next();
                         }
                     }
                     let mem_size =
