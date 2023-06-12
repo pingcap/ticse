@@ -400,7 +400,7 @@ impl PdClient for RpcClient {
         let ks_sp_map = KS_SAFEPOINT.clone();
         ks_sp_map.remove(&keyspace_id);
     }
-    
+
     fn get_cluster_id(&self) -> Result<u64> {
         Ok(self.cluster_id)
     }
