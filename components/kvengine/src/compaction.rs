@@ -892,12 +892,13 @@ impl Engine {
         let sst_config = self.opts.table_builder_options;
 
         let mut build_blob = false;
-        let start_key_mode = ApiV2::parse_key_mode(&shard.outer_start);
-        let end_key_mode = ApiV2::parse_key_mode(&shard.outer_end);
-        if (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
-            && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
-        {
-            if shard.outer_start.len() > api_v2::KEYSPACE_PREFIX_LEN {
+        // Only opt-in users will use blob store.
+        if shard.outer_start.len() > api_v2::KEYSPACE_PREFIX_LEN {
+            let start_key_mode = ApiV2::parse_key_mode(&shard.outer_start);
+            let end_key_mode = ApiV2::parse_key_mode(&shard.outer_end);
+            if (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
+                && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
+            {
                 let keyspace_id =
                     ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&shard.outer_start));
                 build_blob = match self
