@@ -222,35 +222,24 @@ pub mod root {
                 ) -> root::DB::SSTReaderPtr,
             >,
             pub fn_remained: ::std::option::Option<
-                unsafe extern "C" fn(
-                    arg1: root::DB::SSTReaderPtr,
-                    arg2: root::DB::ColumnFamilyType,
-                ) -> u8,
+                unsafe extern "C" fn(arg1: root::DB::SSTReaderPtr, arg2: u8) -> u8,
             >,
             pub fn_key: ::std::option::Option<
                 unsafe extern "C" fn(
                     arg1: root::DB::SSTReaderPtr,
-                    arg2: root::DB::ColumnFamilyType,
+                    arg2: u8,
                 ) -> root::DB::BaseBuffView,
             >,
             pub fn_value: ::std::option::Option<
                 unsafe extern "C" fn(
                     arg1: root::DB::SSTReaderPtr,
-                    arg2: root::DB::ColumnFamilyType,
+                    arg2: u8,
                 ) -> root::DB::BaseBuffView,
             >,
-            pub fn_next: ::std::option::Option<
-                unsafe extern "C" fn(
-                    arg1: root::DB::SSTReaderPtr,
-                    arg2: root::DB::ColumnFamilyType,
-                ),
-            >,
-            pub fn_gc: ::std::option::Option<
-                unsafe extern "C" fn(
-                    arg1: root::DB::SSTReaderPtr,
-                    arg2: root::DB::ColumnFamilyType,
-                ),
-            >,
+            pub fn_next:
+                ::std::option::Option<unsafe extern "C" fn(arg1: root::DB::SSTReaderPtr, arg2: u8)>,
+            pub fn_gc:
+                ::std::option::Option<unsafe extern "C" fn(arg1: root::DB::SSTReaderPtr, arg2: u8)>,
             pub fn_kind: ::std::option::Option<
                 unsafe extern "C" fn(
                     arg1: root::DB::SSTReaderPtr,
