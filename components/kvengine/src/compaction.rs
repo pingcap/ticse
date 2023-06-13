@@ -851,8 +851,10 @@ impl Engine {
                 biggest = l0.biggest();
             }
             l0_tbls.push(l0.id());
-            if l0.size() > l0.entries() * self.opts.min_blob_size as u64 {
-                estimated_blob_size += l0.size() - l0.entries() * self.opts.min_blob_size as u64;
+            if l0.size() > l0.entries() * self.opts.blob_table_builder_options.min_blob_size as u64
+            {
+                estimated_blob_size += l0.size()
+                    - l0.entries() * self.opts.blob_table_builder_options.min_blob_size as u64;
             }
             total_size += l0.size();
         }
@@ -876,33 +878,32 @@ impl Engine {
                 }
                 l1_tbls.push(tbl.id());
                 total_size += tbl.size();
-                if tbl.size() > tbl.entries as u64 * self.opts.min_blob_size as u64 {
-                    estimated_blob_size +=
-                        tbl.size() - tbl.entries as u64 * self.opts.min_blob_size as u64;
+                if tbl.size()
+                    > tbl.entries as u64 * self.opts.blob_table_builder_options.min_blob_size as u64
+                {
+                    estimated_blob_size += tbl.size()
+                        - tbl.entries as u64
+                            * self.opts.blob_table_builder_options.min_blob_size as u64;
                 }
             }
             req.multi_cf_bottoms.push(l1_tbls.clone());
             multi_cfs_l1_tbls.push(l1_tbls);
         }
-        let build_blob = estimated_blob_size > self.opts.blob_table_target_size as u64;
+        let sst_config = self.opts.table_builder_options;
+        let keyspace_id = ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&shard.outer_start));
+        let build_blob = match self
+            .per_keyspace_configs
+            .get(&keyspace_id)
+            .map(|c| c.enable_blob_store)
+        {
+            Some(true) => estimated_blob_size > self.opts.blob_table_target_size as u64,
+            _ => false,
+        };
+        let bt_config = build_blob.then_some(self.opts.blob_table_builder_options);
         info!(
-            "{} build blob {} in L0 compaction, estimated blob size {}, target blob size {}",
+            "{} build blob in L0 compaction, enabled: {} estimated blob size {}, target blob size {}",
             tag, build_blob, estimated_blob_size, self.opts.blob_table_target_size
         );
-        let bt_config = build_blob.then_some(BlobTableConfig {
-            max_blob_table_size: self.opts.max_blob_table_size,
-            min_blob_size: self.opts.min_blob_size,
-            compression_type: NO_COMPRESSION,
-        });
-
-        let sst_config = self.opts.table_builder_options;
-        let mut bt_config = None;
-        let keyspace_id = ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&shard.outer_start));
-        self.per_keyspace_configs.get(&keyspace_id).map(|c| {
-            if c.enable_blob_store {
-                bt_config = Some(self.opts.blob_table_builder_options);
-            }
-        });
         let estimated_num_files = total_size as usize
             / bt_config.map_or(sst_config.max_table_size, |c| {
                 std::cmp::min(c.max_blob_table_size, sst_config.max_table_size)
@@ -1086,7 +1087,7 @@ impl Engine {
         req.cf = cf;
         req.level = level;
         let sst_config = self.opts.table_builder_options;
-        let estimated_num_files = (upper_size + lower_size) as usize / sst_config.max_sst_size;
+        let estimated_num_files = (upper_size + lower_size) as usize / sst_config.max_table_size;
         self.set_alloc_ids_for_request(
             &mut req,
             upper_level_table_ids.len() + lower_level_table_ids.len(),
