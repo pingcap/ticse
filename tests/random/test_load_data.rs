@@ -126,7 +126,8 @@ fn do_load_data(
         // Build.
         build(&scheduler, chunk_ids);
 
-        // TODO: Cleanup.
+        // Cleanup.
+        cleanup(&scheduler);
 
         // Verify the data consistency.
         let verified_count = client
@@ -246,4 +247,9 @@ fn build(scheduler: &LoadTaskScheduler, chunk_ids: Vec<u64>) {
         },
         10,
     );
+}
+
+fn cleanup(scheduler: &LoadTaskScheduler) {
+    scheduler.cancel("deleted".to_string());
+    scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
 }

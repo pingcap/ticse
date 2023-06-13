@@ -97,6 +97,9 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     // Build.
     build(&scheduler, chunk_ids);
 
+    // Cleanup.
+    cleanup(&scheduler);
+
     // Verify data consistency.
     let verified_count = client
         .verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
@@ -201,6 +204,11 @@ fn build(scheduler: &LoadTaskScheduler, chunk_ids: Vec<u64>) {
         },
         10,
     );
+}
+
+fn cleanup(scheduler: &LoadTaskScheduler) {
+    scheduler.cancel("deleted".to_string());
+    scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
 }
 
 fn i_to_val(i: usize) -> Vec<u8> {
