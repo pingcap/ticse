@@ -20,12 +20,14 @@ use txn_types::Key;
 use crate::{
     alloc_node_id_vec, generate_keyspace_key, prepare_dfs, random_node_restart,
     spawn_create_keyspace, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
+    test_load_data::spawn_load_data,
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, MERGE_COUNTER, MOVE_COUNTER,
-    NODE_RESTART_COUNTER, RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
+    NODE_RESTART_COUNTER, RESTORE_COUNTER, TABLE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
 };
 
 const INITIAL_KEYSPACE_COUNT: usize = 10;
+const INITIAL_TABLE_COUNT: usize = 3;
 const NODES_COUNT: usize = 4;
 const RESTORE_CONCURRENCY: usize = 2;
 
@@ -48,13 +50,25 @@ fn test_random_all() {
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
         // TODO: enable GC worker after verification error of restore is addressed.
         // spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
-        spawn_create_keyspace(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
+        spawn_create_keyspace(
+            cluster.get_pd_client(),
+            keyspace_manager.clone(),
+            INITIAL_TABLE_COUNT,
+            TIMEOUT,
+        ),
         spawn_incremental_backup(
             cluster.new_client(),
             cluster.get_pd_client(),
             dfs_config.clone(),
             keyspace_manager.clone(),
             Duration::from_secs(10),
+            TIMEOUT,
+        ),
+        spawn_load_data(
+            cluster.get_pd_client(),
+            cluster.new_keyspace_client(),
+            dfs_config.clone(),
+            keyspace_manager.clone(),
             TIMEOUT,
         ),
     ];
@@ -99,6 +113,7 @@ fn test_random_all() {
     // Statistics.
     let total_write_count = WRITE_COUNTER.load(Ordering::SeqCst);
     let total_keyspace_count = KEYSPACE_COUNTER.load(Ordering::SeqCst);
+    let total_table_count = TABLE_COUNTER.load(Ordering::SeqCst);
     let total_merge_count = MERGE_COUNTER.load(Ordering::SeqCst);
     let total_move_count = MOVE_COUNTER.load(Ordering::SeqCst);
     let total_transfer_count = TRANSFER_COUNTER.load(Ordering::SeqCst);
@@ -107,9 +122,10 @@ fn test_random_all() {
     let total_restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
-        "TEST SUCCEED: write {}, keyspace {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, verified_records {}",
+        "TEST SUCCEED: write {}, keyspace {}, table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, verified_records {}",
         total_write_count,
         total_keyspace_count,
+        total_table_count,
         region_number,
         total_merge_count,
         total_move_count,
@@ -171,8 +187,12 @@ fn prepare_cluster(
     cluster.wait_pd_region_min_count(keys.len() + 1);
     cluster
         .keyspace_manager()
-        .create_keyspaces(&keyspaces, 0, Some(&mut rng));
+        .create_keyspaces(&keyspaces, 0, INITIAL_TABLE_COUNT, Some(&mut rng));
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
+    TABLE_COUNTER.store(
+        initial_keyspace_count * INITIAL_TABLE_COUNT,
+        Ordering::Relaxed,
+    );
 
     // Scatter regions.
     let move_scheduler = cluster.new_scheduler();

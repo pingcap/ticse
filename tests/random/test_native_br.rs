@@ -313,6 +313,7 @@ pub(crate) fn spawn_incremental_backup(
                 };
 
                 keyspace_manager.ref_stores().backup(backup_name.clone());
+                // TODO: backup table metas. Use to verify no data in destroyed tables.
                 backup_meta
             };
             info!("backup done: {}: {:?}", backup_name, backup_meta);
