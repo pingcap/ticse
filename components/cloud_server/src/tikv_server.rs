@@ -309,7 +309,7 @@ impl TikvServer {
         self.init_metrics_flusher(fetcher);
         self.run_server(server_config);
         self.run_status_server();
-        if self.config.gc.enable_safepoint_v2 {
+        if self.config.gc.enable_safe_point_v2 {
             self.run_watch_ks_gc_safepoint();
         }
     }
@@ -935,7 +935,7 @@ impl TikvServer {
         kv_opts.base_size = (conf.coprocessor.region_split_size.0 / 16).min(32 * 1024 * 1024);
         kv_opts.max_block_cache_size = capacity as i64;
         kv_opts.remote_compactor_addr = conf.dfs.remote_compactor_addr.clone();
-        kv_opts.enable_safepoint_v2 = conf.gc.enable_safepoint_v2;
+        kv_opts.enable_safe_point_v2 = conf.gc.enable_safe_point_v2;
         let cf_opt = &conf.rocksdb.writecf;
         kv_opts.table_builder_options.block_size = cf_opt.block_size.0 as usize;
         kv_opts.table_builder_options.max_table_size = cf_opt.target_file_size_base.0 as usize;
