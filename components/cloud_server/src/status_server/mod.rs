@@ -620,7 +620,14 @@ impl StatusServer {
             CasualMessage::IngestFiles { cs, callback },
         );
 
-        let res = fut.await.unwrap();
+        let res = match fut.await {
+            Ok(res) => res,
+            Err(e) => {
+                let err_msg = format!("{} ingest_files channel error: {:?}", shard_id, e);
+                error!("{}", err_msg);
+                return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
+            }
+        };
         if res.response.get_header().has_error() {
             error!(
                 "{} ingest_files error: {:?}",

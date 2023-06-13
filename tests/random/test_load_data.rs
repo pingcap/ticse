@@ -245,7 +245,7 @@ fn build(scheduler: &LoadTaskScheduler, chunk_ids: Vec<u64>) {
             );
             scheduler.is_finished()
         },
-        10,
+        120,
     );
 }
 

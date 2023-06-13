@@ -648,6 +648,50 @@ impl LoadTaskWorker {
             last_key.push(0);
             new_region_key(&key_prefix, &last_key)
         };
+
+        let is_error_retryable =
+            |err: &Error| matches!(err, Error::RegionNotFound(_) | Error::LeaderNotFound(_));
+        let mut retry = 0;
+        let mut last_err = None;
+        while retry < 10 {
+            let result = self.ingest_group_to_range(
+                &key_prefix,
+                &sst_metas,
+                outer_first_key.clone(),
+                outer_last_key.clone(),
+            );
+            match result {
+                Ok(()) => {
+                    return Ok(());
+                }
+                Err(e) if is_error_retryable(&e) => {
+                    info!(
+                        "{} ingest failed {:?}, retry {}",
+                        self.task_ctx.start_ts, e, retry
+                    );
+                    last_err = Some(e);
+                    retry += 1;
+                    std::thread::sleep(std::cmp::max(
+                        MAX_SLEEP_DURATION,
+                        2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION,
+                    ));
+                }
+                Err(e) => {
+                    error!("{} ingest failed {:?}", self.task_ctx.start_ts, e);
+                    return Err(e);
+                }
+            }
+        }
+        Err(last_err.unwrap())
+    }
+
+    fn ingest_group_to_range(
+        &self,
+        key_prefix: &[u8],
+        sst_metas: &[SstMeta],
+        outer_first_key: Vec<u8>,
+        outer_last_key: Vec<u8>,
+    ) -> Result<()> {
         let regions = self.ctx.runtime.block_on(self.ctx.pd.scan_regions(
             outer_first_key,
             outer_last_key,
@@ -661,7 +705,7 @@ impl LoadTaskWorker {
         for mut pd_region in regions {
             let region = pd_region.get_region();
             let cs =
-                build_ingest_files(key_prefix.len(), region, &sst_metas, self.task_ctx.start_ts);
+                build_ingest_files(key_prefix.len(), region, sst_metas, self.task_ctx.start_ts);
             if cs.get_ingest_files().get_table_creates().is_empty() {
                 continue;
             }
