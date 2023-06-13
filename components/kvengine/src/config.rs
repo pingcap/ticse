@@ -5,7 +5,7 @@ use std::{
     error::Error,
 };
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct PerKeyspaceConfig {
@@ -13,28 +13,11 @@ pub struct PerKeyspaceConfig {
     pub enable_blob_store: bool,
 }
 
-impl Default for PerKeyspaceConfig {
-    fn default() -> Self {
-        Self {
-            keyspace: 0,
-            enable_blob_store: false,
-        }
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            per_keyspace_configs: vec![],
-        }
-    }
 }
 
 impl Config {

@@ -5806,4 +5806,21 @@ mod tests {
             Some(ReadableSize::gb(1))
         );
     }
+
+    #[test]
+    fn test_cloud_kv_engine() {
+        let content = r#"
+            [cloud-kvengine]
+            per-keyspace-configs = [
+                {keyspace = 1, enable-blob-store = true },
+                {keyspace = 2, enable-blob-store = false },
+            ]
+        "#;
+        let mut cfg: TikvConfig = toml::from_str(content).unwrap();
+        cfg.validate().unwrap();
+        let per_keyspace_configs = cfg.cloud_kvengine.get_per_keyspace_configs();
+        assert_eq!(per_keyspace_configs.len(), 2);
+        assert_eq!(per_keyspace_configs[&1].enable_blob_store, true);
+        assert_eq!(per_keyspace_configs[&2].enable_blob_store, false);
+    }
 }
