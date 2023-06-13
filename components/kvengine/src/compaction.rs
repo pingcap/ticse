@@ -850,9 +850,9 @@ impl Engine {
         let mut l0_tbls = vec![];
         let mut multi_cfs_l1_tbls = vec![];
         let mut total_size = 0;
-        let mut num_l0_entries = 0;
         let mut smallest = data.l0_tbls[0].smallest();
         let mut biggest = data.l0_tbls[0].biggest();
+        let mut estimated_blob_size = 0;
         for l0 in &data.l0_tbls {
             if smallest > l0.smallest() {
                 smallest = l0.smallest();
@@ -861,30 +861,11 @@ impl Engine {
                 biggest = l0.biggest();
             }
             l0_tbls.push(l0.id());
+            if l0.size() > l0.entries() * self.opts.min_blob_size as u64 {
+                estimated_blob_size += l0.size() - l0.entries() * self.opts.min_blob_size as u64;
+            }
             total_size += l0.size();
-            num_l0_entries += l0.entries();
         }
-        let max_non_blob_size = num_l0_entries * self.opts.min_blob_size as u64;
-        let mut bt_config = if self.opts.blob_table_target_size == 0
-            || (total_size >= max_non_blob_size // in case of overflow
-                && (total_size - max_non_blob_size) as usize > self.opts.blob_table_target_size)
-        {
-            info!(
-                "{} using blob store in L0 compaction, total size {} > max non blob size {}",
-                tag, total_size, max_non_blob_size
-            );
-            Some(BlobTableConfig {
-                max_blob_table_size: self.opts.max_blob_table_size,
-                min_blob_size: self.opts.min_blob_size,
-                compression_type: NO_COMPRESSION,
-            })
-        } else {
-            info!(
-                "{} not using blob store in L0 compaction, total size {} <= max non blob size {}",
-                tag, total_size, max_non_blob_size
-            );
-            None
-        };
 
         req.tops.extend(l0_tbls.clone());
         for cf in 0..NUM_CFS {
@@ -905,31 +886,24 @@ impl Engine {
                 }
                 l1_tbls.push(tbl.id());
                 total_size += tbl.size();
+                if tbl.size() > tbl.entries as u64 * self.opts.min_blob_size as u64 {
+                    estimated_blob_size +=
+                        tbl.size() - tbl.entries as u64 * self.opts.min_blob_size as u64;
+                }
             }
             req.multi_cf_bottoms.push(l1_tbls.clone());
             multi_cfs_l1_tbls.push(l1_tbls);
         }
-        if bt_config.is_none() {
-            // Reconsider blob store after involving l1 files.
-            if total_size >= max_non_blob_size // in case of overflow
-                && (total_size - max_non_blob_size) as usize > self.opts.blob_table_target_size
-            {
-                info!(
-                    "{} using blob store in L0 compaction, total size {} > max non blob size {}",
-                    tag, total_size, max_non_blob_size
-                );
-                bt_config = Some(BlobTableConfig {
-                    max_blob_table_size: self.opts.max_blob_table_size,
-                    min_blob_size: self.opts.min_blob_size,
-                    compression_type: NO_COMPRESSION,
-                });
-            } else {
-                info!(
-                    "{} not using blob store in L0 compaction even with L1 files, total size {} <= max non blob size {}",
-                    tag, total_size, max_non_blob_size
-                );
-            }
-        }
+        let build_blob = estimated_blob_size > self.opts.blob_table_target_size as u64;
+        info!(
+            "{} build blob {} in L0 compaction, estimated blob size {}, target blob size {}",
+            tag, build_blob, estimated_blob_size, self.opts.blob_table_target_size
+        );
+        let bt_config = build_blob.then_some(BlobTableConfig {
+            max_blob_table_size: self.opts.max_blob_table_size,
+            min_blob_size: self.opts.min_blob_size,
+            compression_type: NO_COMPRESSION,
+        });
 
         let sst_config = SstConfig {
             max_sst_size: self.opts.table_builder_options.max_table_size,
