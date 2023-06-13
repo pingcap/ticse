@@ -92,7 +92,10 @@ pub unsafe extern "C" fn ffi_sst_reader_remained(
     assert!(
         type_ == ColumnFamilyType::Default
             || type_ == ColumnFamilyType::Write
-            || type_ == ColumnFamilyType::Lock
+            || type_ == ColumnFamilyType::Lock,
+        "reader inner: {:?}, type: {:?}",
+        reader.inner,
+        type_
     );
     match type_ {
         ColumnFamilyType::Lock => reader.as_mut_lock().ffi_remained(),
@@ -107,7 +110,10 @@ pub unsafe extern "C" fn ffi_sst_reader_key(
     assert!(
         type_ == ColumnFamilyType::Default
             || type_ == ColumnFamilyType::Write
-            || type_ == ColumnFamilyType::Lock
+            || type_ == ColumnFamilyType::Lock,
+        "reader inner: {:?}, type: {:?}",
+        reader.inner,
+        type_
     );
     match type_ {
         ColumnFamilyType::Lock => reader.as_mut_lock().ffi_key(),
@@ -122,7 +128,10 @@ pub unsafe extern "C" fn ffi_sst_reader_val(
     assert!(
         type_ == ColumnFamilyType::Default
             || type_ == ColumnFamilyType::Write
-            || type_ == ColumnFamilyType::Lock
+            || type_ == ColumnFamilyType::Lock,
+        "reader inner: {:?}, type: {:?}",
+        reader.inner,
+        type_
     );
     match type_ {
         ColumnFamilyType::Lock => reader.as_mut_lock().ffi_val(),
@@ -134,7 +143,10 @@ pub unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, type_: Co
     assert!(
         type_ == ColumnFamilyType::Default
             || type_ == ColumnFamilyType::Write
-            || type_ == ColumnFamilyType::Lock
+            || type_ == ColumnFamilyType::Lock,
+        "reader inner: {:?}, type: {:?}",
+        reader.inner,
+        type_
     );
     match type_ {
         ColumnFamilyType::Lock => reader.as_mut_lock().ffi_next(),
@@ -146,7 +158,10 @@ pub unsafe extern "C" fn ffi_gc_sst_reader(reader: SSTReaderPtr, type_: ColumnFa
     assert!(
         type_ == ColumnFamilyType::Default
             || type_ == ColumnFamilyType::Write
-            || type_ == ColumnFamilyType::Lock
+            || type_ == ColumnFamilyType::Lock,
+        "reader inner: {:?}, type: {:?}",
+        reader.inner,
+        type_
     );
     match type_ {
         ColumnFamilyType::Lock => {
