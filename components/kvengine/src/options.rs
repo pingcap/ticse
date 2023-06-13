@@ -4,7 +4,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use dyn_clone::DynClone;
 
-use crate::{table::sstable, *};
+use crate::{
+    table::{blobtable, sstable},
+    *,
+};
 
 // Options are params for creating Engine object.
 //
@@ -24,6 +27,8 @@ pub struct Options {
 
     pub table_builder_options: sstable::TableBuilderOptions,
 
+    pub blob_table_builder_options: blobtable::builder::BlobTableBuilderOptions,
+
     pub remote_compactor_addr: String,
 
     pub recovery_concurrency: usize,
@@ -33,10 +38,6 @@ pub struct Options {
     pub max_mem_table_size: u64,
 
     pub allow_fallback_local: bool,
-
-    pub min_blob_size: u32,
-
-    pub max_blob_table_size: usize,
 
     pub blob_table_gc_ratio: f64,
 
@@ -62,13 +63,12 @@ impl Default for Options {
             max_block_cache_size: 0,
             num_compactors: 3,
             table_builder_options: Default::default(),
+            blob_table_builder_options: Default::default(),
             remote_compactor_addr: Default::default(),
             recovery_concurrency: Default::default(),
             preparation_concurrency: Default::default(),
             max_mem_table_size: 96 << 20,
             allow_fallback_local: true,
-            min_blob_size: 0,
-            max_blob_table_size: 64 * 1024 * 1024,
             blob_table_gc_ratio: 0.5,
             blob_prefetch_size: 256 * 1024,
             blob_table_target_size: 2 * 1024 * 1024,

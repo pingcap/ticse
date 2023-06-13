@@ -8,6 +8,7 @@ extern crate test;
 pub mod apply;
 pub mod compaction;
 mod concat_iterator;
+pub mod config;
 pub mod dfs;
 pub mod engine;
 pub mod engine_trait;
@@ -39,6 +40,7 @@ mod tests;
 pub use apply::*;
 pub use compaction::*;
 use concat_iterator::ConcatIterator;
+pub use config::Config as CloudKvEngineConfig;
 #[cfg(test)]
 pub use dfs::Tagging;
 pub use engine::*;

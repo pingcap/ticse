@@ -50,6 +50,7 @@ fn new_test_engine() -> (Engine, mpsc::Sender<ApplyTask>) {
     let engine = Engine::open(
         tester.fs.clone(),
         tester.opts.clone(),
+        tester.config.clone(),
         &mut meta_iter,
         tester.clone(),
         tester.core.clone(),
@@ -613,12 +614,14 @@ impl EngineTester {
         metas.insert(1, Arc::new(initial_meta));
         let tmp_dir = TempDir::new().unwrap();
         let opts = new_test_options(tmp_dir.path());
+        let config = Default::default();
         Self {
             core: Arc::new(EngineTesterCore {
                 _tmp_dir: tmp_dir,
                 metas,
                 fs: Arc::new(InMemFs::new()),
                 opts: Arc::new(opts),
+                config,
                 id: AtomicU64::new(0),
             }),
         }
@@ -630,6 +633,7 @@ struct EngineTesterCore {
     metas: dashmap::DashMap<u64, Arc<ShardMeta>>,
     fs: Arc<dfs::InMemFs>,
     opts: Arc<Options>,
+    config: Config,
     id: AtomicU64,
 }
 

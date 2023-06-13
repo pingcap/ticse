@@ -950,6 +950,7 @@ impl TikvServer {
         let kv_engine = kvengine::Engine::open(
             dfs,
             opts,
+            conf.cloud_kvengine.clone(),
             meta_iter,
             recoverer,
             id_allocator,

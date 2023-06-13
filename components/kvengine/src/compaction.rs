@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
 use kvenginepb as pb;
@@ -22,9 +23,12 @@ use tikv_util::mpsc;
 use crate::{
     dfs,
     table::{
-        blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
+        blobtable::{
+            blobtable::BlobTable,
+            builder::{BlobTableBuilder, BlobTableBuilderOptions},
+        },
         search,
-        sstable::{self, InMemFile, L0Builder, SsTable, NO_COMPRESSION},
+        sstable::{self, builder::TableBuilderOptions, InMemFile, L0Builder, SsTable},
         ExternalLink,
     },
     Error::{FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor, RemoteCompaction},
@@ -294,20 +298,6 @@ const CURRENT_COMPACTOR_VERSION: u32 = 3;
 
 const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 
-#[derive(Debug, Serialize, Deserialize, Default)]
-struct SstConfig {
-    compression_types: [u8; 3],
-    block_size: usize,
-    max_sst_size: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize, Default, Clone, Copy)]
-struct BlobTableConfig {
-    compression_type: u8,
-    min_blob_size: u32,
-    max_blob_table_size: usize,
-}
-
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -382,8 +372,8 @@ pub struct MajorCompaction {
     // L1 plus sstables of all cfs, map from cf id to sstables that are organized by level.
     ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>>,
     blob_tables: Vec<u64>,
-    sst_config: SstConfig,
-    bt_config: BlobTableConfig,
+    sst_config: TableBuilderOptions,
+    bt_config: BlobTableBuilderOptions,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -391,8 +381,8 @@ pub struct L0Compaction {
     safe_ts: u64,
     l0_tables: Vec<u64>,
     multi_cf_l1_tables: Vec<Vec<u64>>,
-    sst_config: SstConfig,
-    bt_config: Option<BlobTableConfig>,
+    sst_config: TableBuilderOptions,
+    bt_config: Option<BlobTableBuilderOptions>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -404,7 +394,7 @@ pub struct L1PlusCompaction {
     keep_latest_obsolete_tombstone: bool,
     upper_level: Vec<u64>,
     lower_level: Vec<u64>,
-    sst_config: SstConfig,
+    sst_config: TableBuilderOptions,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -905,14 +895,17 @@ impl Engine {
             compression_type: NO_COMPRESSION,
         });
 
-        let sst_config = SstConfig {
-            max_sst_size: self.opts.table_builder_options.max_table_size,
-            compression_types: self.opts.table_builder_options.compression_tps,
-            block_size: self.opts.table_builder_options.block_size,
-        };
+        let sst_config = self.opts.table_builder_options;
+        let mut bt_config = None;
+        let keyspace_id = ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&shard.outer_start));
+        self.per_keyspace_configs.get(&keyspace_id).map(|c| {
+            if c.enable_blob_store {
+                bt_config = Some(self.opts.blob_table_builder_options);
+            }
+        });
         let estimated_num_files = total_size as usize
-            / bt_config.map_or(sst_config.max_sst_size, |c| {
-                std::cmp::min(c.max_blob_table_size, sst_config.max_sst_size)
+            / bt_config.map_or(sst_config.max_table_size, |c| {
+                std::cmp::min(c.max_blob_table_size, sst_config.max_table_size)
             });
         self.set_alloc_ids_for_request(
             &mut req,
@@ -1092,11 +1085,7 @@ impl Engine {
         req.bottoms = lower_level_table_ids.clone();
         req.cf = cf;
         req.level = level;
-        let sst_config = SstConfig {
-            max_sst_size: self.opts.table_builder_options.max_table_size,
-            compression_types: self.opts.table_builder_options.compression_tps,
-            block_size: self.opts.table_builder_options.block_size,
-        };
+        let sst_config = self.opts.table_builder_options;
         let estimated_num_files = (upper_size + lower_size) as usize / sst_config.max_sst_size;
         self.set_alloc_ids_for_request(
             &mut req,
@@ -1144,18 +1133,10 @@ impl Engine {
         }
         total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
-        let sst_config = SstConfig {
-            compression_types: self.opts.table_builder_options.compression_tps,
-            block_size: self.opts.table_builder_options.block_size,
-            max_sst_size: self.opts.table_builder_options.max_table_size,
-        };
-        let bt_config = BlobTableConfig {
-            compression_type: NO_COMPRESSION,
-            min_blob_size: self.opts.min_blob_size,
-            max_blob_table_size: self.opts.max_blob_table_size,
-        };
+        let sst_config = self.opts.table_builder_options;
+        let bt_config = self.opts.blob_table_builder_options;
         let estimated_num_files = total_size as usize
-            / std::cmp::min(bt_config.max_blob_table_size, sst_config.max_sst_size);
+            / std::cmp::min(bt_config.max_blob_table_size, sst_config.max_table_size);
         self.set_alloc_ids_for_request(
             &mut req,
             data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
@@ -2346,8 +2327,8 @@ fn compact_for_cf(
     cf: usize,
     target_lvl: u32,
     assigned_ids: &mut Vec<u64>,
-    sst_config: &SstConfig,
-    bt_config: &Option<BlobTableConfig>,
+    sst_config: &TableBuilderOptions,
+    bt_config: &Option<BlobTableBuilderOptions>,
     keep_latest_obsolete_tombstone: bool,
     blob_tables: &HashMap<u64, BlobTable>,
 ) -> Result<(Vec<TableCreate>, Vec<BlobCreate>)> {
@@ -2359,7 +2340,7 @@ fn compact_for_cf(
     let mut sst_builder = sstable::Builder::new(
         cur_sst_id,
         sst_config.block_size,
-        sst_config.compression_types[target_lvl as usize - 1],
+        sst_config.compression_tps[target_lvl as usize - 1],
         compression_lvl,
     );
     let mut cur_blob_table_id = 0;
@@ -2404,7 +2385,7 @@ fn compact_for_cf(
             // A new key is met.
             if !last_key.is_empty() {
                 // Check if we need to rotate to a new SST or blob table.
-                if sst_builder.estimated_size() > sst_config.max_sst_size {
+                if sst_builder.estimated_size() > sst_config.max_table_size {
                     cnt += 1;
                     persist_sst(
                         cur_sst_id,

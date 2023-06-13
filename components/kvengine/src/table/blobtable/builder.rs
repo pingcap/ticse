@@ -85,6 +85,23 @@ impl BlobFooter {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+pub struct BlobTableBuilderOptions {
+    pub compression_type: u8,
+    pub min_blob_size: u32,
+    pub max_blob_table_size: usize,
+}
+
+impl Default for BlobTableBuilderOptions {
+    fn default() -> Self {
+        Self {
+            compression_type: NO_COMPRESSION,
+            min_blob_size: 500,
+            max_blob_table_size: 64 * 1024 * 1024,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct BlobTableBuilder {
     fid: u64,

@@ -42,7 +42,7 @@ use engine_traits::{
 };
 use file_system::IoRateLimiter;
 use keys::region_raft_prefix_len;
-use kvengine::dfs::DFSConfig;
+use kvengine::{dfs::DFSConfig, CloudKvEngineConfig};
 use kvproto::kvrpcpb::ApiVersion;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use pd_client::Config as PdConfig;
@@ -2932,6 +2932,9 @@ pub struct TikvConfig {
     pub rfengine: RfEngineConfig,
 
     #[online_config(skip)]
+    pub cloud_kvengine: CloudKvEngineConfig,
+
+    #[online_config(skip)]
     pub security: SecurityConfig,
 
     #[online_config(skip)]
@@ -3014,6 +3017,7 @@ impl Default for TikvConfig {
             resource_metering: ResourceMeteringConfig::default(),
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
+            cloud_kvengine: CloudKvEngineConfig::default(),
             causal_ts: CausalTsConfig::default(),
         }
     }
@@ -3147,6 +3151,7 @@ impl TikvConfig {
         self.resource_metering.validate()?;
         self.quota.validate()?;
         self.causal_ts.validate()?;
+        self.cloud_kvengine.validate()?;
 
         if self.storage.flow_control.enable {
             self.rocksdb.defaultcf.disable_write_stall = true;
