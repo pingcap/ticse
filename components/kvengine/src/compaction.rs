@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::ApiV2;
+use api_version::{api_v2, ApiV2, KeyMode, KvFormat};
 use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
 use kvenginepb as pb;
@@ -890,15 +890,26 @@ impl Engine {
             multi_cfs_l1_tbls.push(l1_tbls);
         }
         let sst_config = self.opts.table_builder_options;
-        let keyspace_id = ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&shard.outer_start));
-        let build_blob = match self
-            .per_keyspace_configs
-            .get(&keyspace_id)
-            .map(|c| c.enable_blob_store)
+
+        let mut build_blob = false;
+        let start_key_mode = ApiV2::parse_key_mode(&shard.outer_start);
+        let end_key_mode = ApiV2::parse_key_mode(&shard.outer_end);
+        if (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
+            && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
         {
-            Some(true) => estimated_blob_size > self.opts.blob_table_target_size as u64,
-            _ => false,
-        };
+            if shard.outer_start.len() > api_v2::KEYSPACE_PREFIX_LEN {
+                let keyspace_id =
+                    ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&shard.outer_start));
+                build_blob = match self
+                    .per_keyspace_configs
+                    .get(&keyspace_id)
+                    .map(|c| c.enable_blob_store)
+                {
+                    Some(true) => estimated_blob_size > self.opts.blob_table_target_size as u64,
+                    _ => false,
+                };
+            }
+        }
         let bt_config = build_blob.then_some(self.opts.blob_table_builder_options);
         info!(
             "{} build blob in L0 compaction, enabled: {} estimated blob size {}, target blob size {}",
