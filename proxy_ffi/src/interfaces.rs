@@ -227,19 +227,21 @@ pub mod root {
             pub fn_key: ::std::option::Option<
                 unsafe extern "C" fn(
                     arg1: root::DB::SSTReaderPtr,
-                    arg2: u8,
+                    arg2: u32,
                 ) -> root::DB::BaseBuffView,
             >,
             pub fn_value: ::std::option::Option<
                 unsafe extern "C" fn(
                     arg1: root::DB::SSTReaderPtr,
-                    arg2: u8,
+                    arg2: u32,
                 ) -> root::DB::BaseBuffView,
             >,
-            pub fn_next:
-                ::std::option::Option<unsafe extern "C" fn(arg1: root::DB::SSTReaderPtr, arg2: u8)>,
-            pub fn_gc:
-                ::std::option::Option<unsafe extern "C" fn(arg1: root::DB::SSTReaderPtr, arg2: u8)>,
+            pub fn_next: ::std::option::Option<
+                unsafe extern "C" fn(arg1: root::DB::SSTReaderPtr, arg2: u32),
+            >,
+            pub fn_gc: ::std::option::Option<
+                unsafe extern "C" fn(arg1: root::DB::SSTReaderPtr, arg2: u32),
+            >,
             pub fn_kind: ::std::option::Option<
                 unsafe extern "C" fn(
                     arg1: root::DB::SSTReaderPtr,

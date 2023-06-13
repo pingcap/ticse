@@ -198,11 +198,11 @@ namespace DB
   struct SSTReaderInterfaces
   {
     SSTReaderPtr (*fn_get_sst_reader)(SSTView, RaftStoreProxyPtr);
-    uint8_t (*fn_remained)(SSTReaderPtr, uint8_t);
-    BaseBuffView (*fn_key)(SSTReaderPtr, uint8_t);
-    BaseBuffView (*fn_value)(SSTReaderPtr, uint8_t);
-    void (*fn_next)(SSTReaderPtr, uint8_t);
-    void (*fn_gc)(SSTReaderPtr, uint8_t);
+    uint8_t (*fn_remained)(SSTReaderPtr, uint32_t);
+    BaseBuffView (*fn_key)(SSTReaderPtr, uint32_t);
+    BaseBuffView (*fn_value)(SSTReaderPtr, uint32_t);
+    void (*fn_next)(SSTReaderPtr, uint32_t);
+    void (*fn_gc)(SSTReaderPtr, uint32_t);
     SSTFormatKind (*fn_kind)(SSTReaderPtr, ColumnFamilyType);
     void (*fn_seek)(SSTReaderPtr, ColumnFamilyType, EngineIteratorSeekType,
                     BaseBuffView);

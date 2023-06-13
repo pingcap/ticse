@@ -85,7 +85,7 @@ pub unsafe extern "C" fn ffi_make_sst_reader(
     ptr.into()
 }
 
-pub unsafe extern "C" fn ffi_sst_reader_remained(mut reader: SSTReaderPtr, type_: u8) -> u8 {
+pub unsafe extern "C" fn ffi_sst_reader_remained(mut reader: SSTReaderPtr, type_: u32) -> u8 {
     assert!(
         type_ == 0 || type_ == 1 || type_ == 2,
         "reader inner: {:?}, type: {:?}",
@@ -98,7 +98,7 @@ pub unsafe extern "C" fn ffi_sst_reader_remained(mut reader: SSTReaderPtr, type_
     }
 }
 
-pub unsafe extern "C" fn ffi_sst_reader_key(mut reader: SSTReaderPtr, type_: u8) -> BaseBuffView {
+pub unsafe extern "C" fn ffi_sst_reader_key(mut reader: SSTReaderPtr, type_: u32) -> BaseBuffView {
     assert!(
         type_ == 0 || type_ == 1 || type_ == 2,
         "reader inner: {:?}, type: {:?}",
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn ffi_sst_reader_key(mut reader: SSTReaderPtr, type_: u8)
     }
 }
 
-pub unsafe extern "C" fn ffi_sst_reader_val(mut reader: SSTReaderPtr, type_: u8) -> BaseBuffView {
+pub unsafe extern "C" fn ffi_sst_reader_val(mut reader: SSTReaderPtr, type_: u32) -> BaseBuffView {
     assert!(
         type_ == 0 || type_ == 1 || type_ == 2,
         "reader inner: {:?}, type: {:?}",
@@ -124,7 +124,7 @@ pub unsafe extern "C" fn ffi_sst_reader_val(mut reader: SSTReaderPtr, type_: u8)
     }
 }
 
-pub unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, type_: u8) {
+pub unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, type_: u32) {
     assert!(
         type_ == 0 || type_ == 1 || type_ == 2,
         "reader inner: {:?}, type: {:?}",
@@ -137,7 +137,7 @@ pub unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, type_: u8
     }
 }
 
-pub unsafe extern "C" fn ffi_gc_sst_reader(reader: SSTReaderPtr, type_: u8) {
+pub unsafe extern "C" fn ffi_gc_sst_reader(reader: SSTReaderPtr, type_: u32) {
     assert!(
         type_ == 0 || type_ == 1 || type_ == 2,
         "reader inner: {:?}, type: {:?}",
