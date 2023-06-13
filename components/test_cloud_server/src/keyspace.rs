@@ -98,7 +98,7 @@ impl KeyspaceManager {
         &self.ref_stores
     }
 
-    pub fn get_keyspace_meta(&self, keyspace_id: u32) -> Option<Ref<u32, KeyspaceMeta>> {
+    pub fn get_keyspace_meta(&self, keyspace_id: u32) -> Option<Ref<'_, u32, KeyspaceMeta>> {
         self.keyspaces.get(&keyspace_id)
     }
 
@@ -153,7 +153,7 @@ impl KeyspaceMeta {
         table_id
     }
 
-    pub fn get_table(&self, table_id: i64) -> Option<Ref<i64, TableMeta>> {
+    pub fn get_table(&self, table_id: i64) -> Option<Ref<'_, i64, TableMeta>> {
         self.tables.get(&table_id)
     }
 }

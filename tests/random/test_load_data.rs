@@ -103,14 +103,14 @@ fn do_load_data(
         dir: temp_dir.path().to_path_buf(),
         dfs,
         pd: pd_client.clone(),
-        runtime: runtime.clone(),
+        runtime,
         max_in_mem_size: MAX_IN_MEM_SIZE,
     };
     let scheduler = init_task(load_data_ctx, start_ts, commit_ts);
 
     // Put chunks.
-    let data_count = rng.gen_range(1..=20) * 1000 as usize;
-    let data_batch_size = rng.gen_range(1..=10) * 10 as usize;
+    let data_count = rng.gen_range(1..=20) * 1000_usize;
+    let data_batch_size = rng.gen_range(1..=10) * 10_usize;
     let (chunk_ids, ref_store) = put_chunks(
         &scheduler,
         keyspace_id,

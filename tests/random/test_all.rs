@@ -22,8 +22,9 @@ use crate::{
     spawn_create_keyspace, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
     test_load_data::spawn_load_data,
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
-    TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, MERGE_COUNTER, MOVE_COUNTER,
-    NODE_RESTART_COUNTER, RESTORE_COUNTER, TABLE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
+    TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, LOAD_DATA_COUNTER, MERGE_COUNTER,
+    MOVE_COUNTER, NODE_RESTART_COUNTER, RESTORE_COUNTER, TABLE_COUNTER, TIMEOUT, TRANSFER_COUNTER,
+    WRITE_COUNTER,
 };
 
 const INITIAL_KEYSPACE_COUNT: usize = 10;
@@ -120,9 +121,10 @@ fn test_random_all() {
     let total_node_restart = NODE_RESTART_COUNTER.load(Ordering::SeqCst);
     let total_backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
     let total_restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
+    let total_load_data_count = LOAD_DATA_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, verified_records {}",
+        "TEST SUCCEED: write {}, keyspace {}, table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, verified_records {}",
         total_write_count,
         total_keyspace_count,
         total_table_count,
@@ -133,6 +135,7 @@ fn test_random_all() {
         total_node_restart,
         total_backup_count,
         total_restore_count,
+        total_load_data_count,
         verified_records_count,
     );
 }
