@@ -994,7 +994,7 @@ fn check_iterater(begin: usize, end: usize, en: &Engine) {
                 if iter.key.chunk() >= shard.outer_end.chunk() {
                     break;
                 }
-                let key = i_to_key(i as i32, en.opts.min_blob_size);
+                let key = i_to_key(i as i32, en.opts.blob_table_builder_options.min_blob_size);
                 assert_eq!(iter.key(), key.as_bytes());
                 assert_eq!(iter.val(), key.repeat(cf + 2).as_bytes());
                 i += 1;
