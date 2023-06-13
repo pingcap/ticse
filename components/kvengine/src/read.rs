@@ -243,8 +243,7 @@ impl SnapAccessCore {
         if !errors.is_empty() {
             panic!("errors is not empty: {:?}", errors);
         }
-        let mut shard =
-            Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), Some(&mem_tbls));
+        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()));
         let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs, false);
         let old_data = shard.get_data();
         let data = ShardData::new(

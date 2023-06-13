@@ -128,12 +128,7 @@ impl Shard {
         shard
     }
 
-    pub fn new_for_ingest(
-        engine_id: u64,
-        cs: &pb::ChangeSet,
-        opt: Arc<Options>,
-        _mem_tbls: Option<&[memtable::CfTable]>,
-    ) -> Self {
+    pub fn new_for_ingest(engine_id: u64, cs: &pb::ChangeSet, opt: Arc<Options>) -> Self {
         let snap = cs.get_snapshot();
         let range = ShardRange::from_snap(snap);
         let mut shard = Self::new(engine_id, snap.get_properties(), cs.shard_ver, range, opt);
