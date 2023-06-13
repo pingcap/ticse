@@ -102,10 +102,23 @@ impl Tikv for CopService {
         sink: grpcio::UnarySink<Response>,
     ) {
         let store_id = req.get_context().get_peer().get_store_id();
-        let client = self.get_client(store_id);
+        let client_res = self.get_client(store_id);
+        if let Err(err) = client_res {
+            warn!("get client failed"; "err" => ?err);
+            ctx.spawn(
+                sink.fail(RpcStatus::with_message(
+                    RpcStatusCode::INTERNAL,
+                    err.to_string(),
+                ))
+                .unwrap_or_else(|e| {
+                    warn!("failed to send rpc status"; "err" => ?e);
+                }),
+            );
+            return;
+        }
+        let client = client_res.unwrap();
         let mut delegate_req = DelegateRequest::new();
         let key_ranges = req.get_ranges().to_vec();
-        assert!(key_ranges.len() == 1);
         delegate_req.set_context(req.get_context().clone());
         delegate_req.set_ranges(key_ranges.into());
         delegate_req.set_start_ts(req.get_start_ts());
@@ -161,26 +174,26 @@ impl Tikv for CopService {
 }
 
 impl CopService {
-    fn resolve_store_addr(&mut self, store_id: u64) -> String {
+    fn resolve_store_addr(&mut self, store_id: u64) -> pd_client::Result<String> {
         let mut addrs = self.store_addrs.lock().unwrap();
         if let Some(addr) = addrs.get(&store_id) {
-            return addr.clone();
+            return Ok(addr.clone());
         }
-        let store = self.pd.get_store(store_id).unwrap();
+        let store = self.pd.get_store(store_id)?;
         addrs.insert(store_id, store.address.clone());
-        store.address
+        Ok(store.address)
     }
 
-    fn get_client(&mut self, store_id: u64) -> TikvClient {
-        let addr = self.resolve_store_addr(store_id);
+    fn get_client(&mut self, store_id: u64) -> pd_client::Result<TikvClient> {
+        let addr = self.resolve_store_addr(store_id)?;
         let mut channels = self.channels.lock().unwrap();
         if let Some(channel) = channels.get(&addr) {
-            return channel.clone();
+            return Ok(channel.clone());
         }
         let builder = ChannelBuilder::new(self.env.clone());
         let channel = builder.connect(&addr);
         let client = TikvClient::new(channel);
         channels.insert(addr, client.clone());
-        client
+        Ok(client)
     }
 }
