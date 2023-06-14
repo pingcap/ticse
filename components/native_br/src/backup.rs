@@ -36,7 +36,7 @@ const MAX_BATCH_GET_CNT: i64 = 1024;
 // 1. "/pd/$cluster_id/PD_KEYSPACE_META_PATH"
 // 2. "resource_group/"
 // 3. "/tidb/remote/worker/"
-const PD_KEY_SPACE_META_PATH: [&str; 5] = [
+const PD_KEY_SPACE_META_PATH: [&str; 6] = [
     "keyspaces/",
     "region_label/keyspaces/",
     "rules/",
