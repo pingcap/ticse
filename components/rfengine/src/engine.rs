@@ -132,7 +132,7 @@ impl RfEngineCore {
     fn open(dir: &Path, cfg: &Config) -> Result<Self> {
         let wal_size = cfg.target_file_size.0 as usize;
         let compression_threshold = cfg.batch_compression_threshold.0 as usize;
-        let wal_sync_dir = cfg.wal_sync_dir.as_ref().map(|p| PathBuf::from(p));
+        let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
         init_wal_files(dir, wal_sync_dir.as_ref())?;
         let engine_id = Arc::new(AtomicU64::new(0));
         let manifest = Manifest::open(dir, engine_id.clone())?;
@@ -855,7 +855,10 @@ impl PeerData {
             self.truncated_idx = truncated_index;
             truncated_blocks.extend(self.raft_logs.truncate(truncated_index));
         }
-        if self.truncated_idx == TRUNCATE_ALL_INDEX && truncated_index > 0 {
+        if self.truncated_idx == TRUNCATE_ALL_INDEX
+            && truncated_index > 0
+            && truncated_index != TRUNCATE_ALL_INDEX
+        {
             warn!(
                 "region: {} peer:{} restore truncate all index to index {}",
                 self.region_id, self.peer_id, truncated_index,
@@ -1411,6 +1414,9 @@ mod tests {
                             .unwrap();
                         let mut buf = [0u8; 4096];
                         fd.read_exact_at(&mut buf, *offset).unwrap();
+                        if buf[*pos] == 255 {
+                            continue;
+                        }
                         buf[*pos] += 1;
                         fd.write_all_at(buf.as_ref(), *offset).unwrap();
                         fd.sync_data().unwrap();

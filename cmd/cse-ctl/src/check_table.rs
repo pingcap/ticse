@@ -144,6 +144,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         s3fs.clone(),
         keyspace_id,
         keyspace_id,
+        cluster_backup.backup_ts,
     )
     .unwrap();
     let check_table_ts = if config.timestamp > 0 {
@@ -153,7 +154,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     };
     for keyspace_id in keyspace_ids {
         cluster
-            .reset_keyspace(&cluster_backup, keyspace_id)
+            .reset_keyspace(&cluster_backup, keyspace_id, keyspace_id)
             .unwrap();
         let kv = cluster.get_kvengine();
         let shards = cluster.get_shard_metas_before_flush();

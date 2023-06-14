@@ -11,6 +11,7 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use kvenginepb as pb;
+use kvenginepb::IngestFiles;
 use protobuf::Message;
 
 use crate::{
@@ -278,7 +279,12 @@ impl SnapAccessCore {
             .data
             .blob_tbl_map
             .get(&blob_link.fid)
-            .unwrap_or_else(|| panic!("[{}] blob table not found {:?}", self.tag, key));
+            .unwrap_or_else(|| {
+                panic!(
+                    "[{}] blob table not found {:?}, blob table id: {}",
+                    self.tag, key, blob_link.fid
+                )
+            });
         blob_table
             .get(blob_link.offset, blob_link.len)
             .unwrap_or_else(|e| panic!("[{}] blob table get failed {:?} {:?}", self.tag, key, e))
@@ -639,15 +645,25 @@ impl SnapAccessCore {
             return false;
         }
         let mut it = self.new_iterator(0, false, false, Some(u64::MAX), true);
-        it.seek(inner_prefix);
+        it.seek(prefix);
         if !it.valid() {
             return false;
         }
-        it.key().starts_with(inner_prefix)
+        it.key().starts_with(prefix)
     }
 
     pub fn has_unloaded_tables(&self) -> bool {
         !self.data.unloaded_tbls.is_empty()
+    }
+
+    // check if the ingest files overlaps with the existing data in the shard.
+    pub fn overlap_ingest_files(&self, ingest_files: &IngestFiles) -> bool {
+        let table_creates = ingest_files.get_table_creates();
+        let inner_smallest = table_creates.first().unwrap().get_smallest();
+        let inner_biggest = table_creates.last().unwrap().get_biggest();
+        let mut tbl_it = self.new_table_iterator(0, false, false);
+        tbl_it.seek(inner_smallest);
+        tbl_it.valid() && tbl_it.key() <= inner_biggest
     }
 }
 
