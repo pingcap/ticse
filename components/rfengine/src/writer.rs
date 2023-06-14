@@ -16,7 +16,7 @@ use std::{
 
 use bytes::{Buf, BufMut};
 use file_system::open_direct_file;
-use tikv_util::{info, time::Instant};
+use tikv_util::time::Instant;
 
 use crate::{write_batch::PeerBatch, *};
 

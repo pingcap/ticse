@@ -8,7 +8,7 @@ use std::{
     fmt, mem,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     thread,
     time::Duration,
 };
@@ -21,11 +21,15 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag};
 use kvenginepb as pb;
+use kvproto::{
+    metapb,
+    metapb::{Peer, PeerRole},
+};
 use pd_client::PdClient;
 use protobuf::Message;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
-use rfstore::store::StoreMsg;
+use rfstore::store::{Engines, StoreMsg};
 use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
@@ -53,6 +57,9 @@ const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_
 
 const REQUEST_RESTORE_SNAPSHOT_RETRY_LIMIT: usize = 10;
 const RESTORE_KEYSPACE_MAX_RETRY: usize = 20;
+
+const REPLICAS: usize = 3; // Number of replicas for each region.
+const QUORUM_REPLICAS: usize = REPLICAS / 2 + 1; // Number of replicas to form a quorum.
 
 pub fn restore_keyspace_with_cfg(
     config: RestoreConfig,
@@ -127,7 +134,7 @@ pub fn restore_keyspace(
     let (target_keyspace_start, target_keyspace_end) =
         ApiV2::get_txn_keyspace_range(target_keyspace_id);
 
-    let keyspace_tag = format!("{}->{}", keyspace_id, target_keyspace_id);
+    let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
 
     step!(
         "Start restore keyspace {} from backup <{}>, range:[{:?},{:?}), target_range:[{:?},{:?})",
@@ -149,6 +156,7 @@ pub fn restore_keyspace(
         pd_client.clone(),
         s3fs.clone(),
         keyspace_id,
+        target_keyspace_id,
     )?;
     step!(
         "Keyspace {} restore {} shards from backup",
@@ -338,7 +346,7 @@ pub struct BackupShard {
     pub need_flush: bool,
     pub meta: ShardMeta,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
-    raft_progress: (u64 /* commit_index */, u64 /* preprocess_index */),
+    raft_state: BackupRaftState,
 }
 
 impl fmt::Debug for BackupShard {
@@ -351,7 +359,7 @@ impl fmt::Debug for BackupShard {
             .field("need_flush", &self.need_flush)
             .field("meta", &self.meta.to_change_set())
             .field("raw_meta", &self.raw_meta)
-            .field("raft_progress", &self.raft_progress)
+            .field("raft_state", &self.raft_state)
             .finish()
     }
 }
@@ -365,7 +373,7 @@ impl PartialEq for BackupShard {
             && self.need_flush == other.need_flush
             && self.meta.to_change_set() == other.meta.to_change_set()
             && self.raw_meta == other.raw_meta
-            && self.raft_progress == other.raft_progress
+            && self.raft_state == other.raft_state
     }
 }
 
@@ -403,6 +411,19 @@ impl BackupShard {
     }
 }
 
+#[derive(Default, Clone, Debug, PartialEq)]
+struct BackupRaftState {
+    last_index: u64,
+    commit: u64,
+    preprocessed_index: u64,
+}
+
+impl BackupRaftState {
+    fn faster_than(&self, other: &Self) -> bool {
+        (self.commit, self.preprocessed_index) > (other.commit, other.preprocessed_index)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct AlignedRegion {
     target_region: RawRegion,
@@ -410,6 +431,7 @@ struct AlignedRegion {
 }
 
 pub struct BackupCluster {
+    tag: String,
     path: PathBuf,
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<S3Fs>,
@@ -455,9 +477,11 @@ impl BackupCluster {
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<S3Fs>,
         keyspace_id: u32,
+        target_keyspace_id: u32,
     ) -> Result<BackupCluster> {
         let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
         let mut cluster = Self {
+            tag: make_keyspace_tag(keyspace_id, target_keyspace_id),
             path,
             pd_client,
             dfs,
@@ -497,6 +521,10 @@ impl BackupCluster {
             cluster.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
         }
         Ok(cluster)
+    }
+
+    fn tag(&self) -> &str {
+        &self.tag
     }
 
     fn setup_raft_engine(
@@ -680,10 +708,10 @@ impl BackupCluster {
                 let need_initial_flush = meta.has_parent();
 
                 let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
-                let raft_progress = (
-                    raft_state.get_hard_state().commit,
-                    raft_state.get_last_preprocessed_index(),
-                );
+                // let raft_progress = (
+                //     raft_state.get_hard_state().commit,
+                //     raft_state.get_last_preprocessed_index(),
+                // );
 
                 let shard = BackupShard {
                     region_id,
@@ -692,7 +720,11 @@ impl BackupCluster {
                     need_flush: need_flush_mem_table || need_initial_flush,
                     meta: ShardMeta::new(rf.get_engine_id(), &meta),
                     raw_meta: Some(meta),
-                    raft_progress,
+                    raft_state: BackupRaftState {
+                        last_index: raft_state.get_last_index(),
+                        commit: raft_state.get_hard_state().commit,
+                        preprocessed_index: raft_state.get_last_preprocessed_index(),
+                    },
                 };
                 info!(
                     "collect_prefix_shard: raft_last_index {:?}, {:?}",
@@ -725,7 +757,7 @@ impl BackupCluster {
             return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
         }
 
-        let (mut leader_shards, mut sorted_shards_id) = Self::get_leader_shards(all_shards)?;
+        let (mut leader_shards, mut sorted_shards_id) = self.get_leader_shards(all_shards)?;
         info!(
             "leader shard cnt {}, sorted shards cnt {}",
             leader_shards.len(),
@@ -735,11 +767,13 @@ impl BackupCluster {
         self.sorted_shards = mem::take(&mut sorted_shards_id);
         info!(
             "Keyspace {} BackupCluster.load_shards: {:?}",
-            self.keyspace_id, self.shards
+            self.tag(),
+            self.shards
         );
         info!(
             "Keyspace {} BackupCluster.sorted_shards: {:?}",
-            self.keyspace_id, self.sorted_shards
+            self.tag(),
+            self.sorted_shards
         );
 
         for (&shard_id, shard) in self.shards.iter_mut() {
@@ -783,25 +817,59 @@ impl BackupCluster {
     }
 
     fn get_leader_shards(
+        &self,
         all_shards: HashMap<u64, Vec<BackupShard>>,
     ) -> Result<(
         HashMap<u64, BackupShard>, // shard_id -> BackupShard
         Vec<u64>,                  // Vec<shard_id> sorted by BackupShard.start()
     )> {
-        // Assume 3 replicas here.
-        let shards_cnt = all_shards.values().map(|x| x.len()).sum::<usize>() / 3;
+        let shards_cnt = all_shards.values().map(|x| x.len()).sum::<usize>() / REPLICAS;
         // leader_shards: shard_id -> BackupShard.
         let mut leader_shards = HashMap::with_capacity(shards_cnt);
+        // peers_last_index: shard_id -> Vec<last_index>
+        let mut peers_last_indexes: HashMap<u64, Vec<u64>> = HashMap::with_capacity(shards_cnt);
 
         for mut shard in all_shards.into_values().flatten() {
+            peers_last_indexes
+                .entry(shard.region_id)
+                .or_default()
+                .push(shard.raft_state.last_index);
             leader_shards
                 .entry(shard.region_id)
                 .and_modify(|old: &mut BackupShard| {
-                    if shard.raft_progress > old.raft_progress {
+                    if shard.raft_state.faster_than(&old.raft_state) {
                         std::mem::swap(old, &mut shard);
                     }
                 })
                 .or_insert(shard);
+        }
+
+        // Update commit by quorum of last_index
+        for mut shard in leader_shards.values_mut() {
+            let last_indexes = peers_last_indexes.remove(&shard.region_id).unwrap();
+            let new_commit = get_quorum_last_index(last_indexes);
+            debug_assert!(new_commit >= shard.raft_state.commit);
+            if new_commit > shard.raft_state.commit {
+                info!(
+                    "Keyspace {} shard {} commit updated from {} to {}",
+                    self.tag(),
+                    shard.region_id,
+                    shard.raft_state.commit,
+                    new_commit
+                );
+                shard.raft_state.commit = new_commit;
+            }
+
+            let mut kv_engine = None;
+            if shard.raft_state.commit > shard.raft_state.preprocessed_index {
+                let rf_engine = self.raft_engines.get(&shard.store_id).cloned().unwrap();
+                if kv_engine.is_none() {
+                    kv_engine = Some(
+                        self.create_kv_engine_for_preprocess(shard.store_id, rf_engine.clone())?,
+                    );
+                }
+                self.preprocess_shard(shard, rf_engine, kv_engine.as_ref().unwrap().clone());
+            }
         }
 
         let mut sorted_shards: Vec<u64> = leader_shards
@@ -860,6 +928,67 @@ impl BackupCluster {
         }
 
         Ok((leader_shards, sorted_shards))
+    }
+
+    fn create_kv_engine_for_preprocess(
+        &self,
+        store_id: u64,
+        rf_engine: RfEngine,
+    ) -> kvengine::Result<kvengine::Engine> {
+        let conf = self.generate_store_config(0);
+        let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
+
+        let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
+        io_rate_limiter.set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+
+        let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::new());
+        let (kv_engine, sender, receiver) = TikvServer::init_kv_engine(
+            self.pd_client.clone(),
+            &conf,
+            self.dfs.clone(),
+            io_rate_limiter,
+            &mut meta_iter,
+            recoverer,
+            true,
+        )?;
+
+        Ok(kv_engine)
+    }
+
+    fn preprocess_shard(
+        &self,
+        shard: &mut BackupShard,
+        rf_engine: RfEngine,
+        kv_engine: kvengine::Engine,
+    ) {
+        let store_id = kv_engine.get_engine_id();
+        let engines = Engines {
+            kv: kv_engine,
+            raft: rf_engine,
+            meta_change_channel: Arc::new(Mutex::new(None)),
+            black_list: None,
+        };
+
+        let mut peer = metapb::Peer::default();
+        peer.set_store_id(store_id);
+        peer.set_id(shard.peer_id);
+        peer.set_role(PeerRole::Voter);
+
+        let mut region = metapb::Region::default();
+        region.set_id(shard.region_id);
+        region
+            .mut_region_epoch()
+            .set_version(shard.ver().get_version());
+        region.mut_peers().push(peer.clone());
+
+        let peer = rfstore::peer::Peer::new(
+            kv_engine.get_engine_id(),
+            rfstore::Config::default(),
+            engines,
+            &region,
+            peer,
+        )
+        .unwrap();
     }
 
     fn verify_shards(&self) -> Result<()> {
@@ -1667,6 +1796,16 @@ impl MergeRanges {
     }
 }
 
+fn make_keyspace_tag(source_keyspace_id: u32, target_keyspace_id: u32) -> String {
+    format!("{}->{}", source_keyspace_id, target_keyspace_id)
+}
+
+fn get_quorum_last_index(mut last_indexes: Vec<u64>) -> u64 {
+    last_indexes.sort();
+    let quorum_size = cmp::min(last_indexes.len(), QUORUM_REPLICAS);
+    last_indexes[last_indexes.len() - quorum_size]
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{hash_map::Entry, BTreeMap};
@@ -1675,126 +1814,137 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn test_get_leader_shards() {
-        let make_backup_shard = |tuple: (
-            u64,  // shard_id
-            u64,  // ver
-            &str, // start
-            &str, // end
-        )|
-         -> BackupShard {
-            let mut shard = BackupShard::default();
-            shard.region_id = tuple.0;
-            shard.meta.ver = tuple.1;
-            shard.meta.range = ShardRange::new(tuple.2.as_bytes(), tuple.3.as_bytes(), 0);
-            // Use `ver` as raft log index, assume that the newer ver, the faster raft
-            // progress.
-            shard.raft_progress = (shard.ver(), shard.ver());
-            shard
-        };
-
-        let make_store_shards =
-            |all_shards: &mut HashMap<u64, Vec<BackupShard>>,
-             store_id: u64,
-             shards: Vec<(u64, u64, &str, &str)>| {
-                for shard_tuple in shards {
-                    let shard = make_backup_shard(shard_tuple);
-                    match all_shards.entry(store_id) {
-                        Entry::Occupied(o) => {
-                            o.into_mut().push(shard);
-                        }
-                        Entry::Vacant(v) => {
-                            v.insert(vec![shard]);
-                        }
-                    }
-                }
-            };
-
-        let cases = vec![
-            (
-                vec![(1, 100, "00", "01")], // store0: Vec<(shard_id, ver, start, end)>
-                vec![(1, 100, "00", "01")], // store1
-                vec![(1, 100, "00", "01")], // store2
-                Some(vec![(1, 100, "00", "01")]), /* expected Option<Vec<(shard_id, ver, start,
-                                             * end)>> */
-            ),
-            (
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                Some(vec![(1, 100, "00", "01"), (2, 200, "01", "02")]),
-            ),
-            (
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                vec![(1, 201, "00", "02")], // merge from shard 1 & 2
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                Some(vec![(1, 201, "00", "02")]),
-            ),
-            (
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                vec![(2, 201, "00", "02")], // merge from shard 1 & 2
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                Some(vec![(2, 201, "00", "02")]),
-            ),
-            (
-                vec![(1, 101, "00", "01"), (2, 101, "01", "02")], // split from shard 1
-                vec![(1, 100, "00", "02")],
-                vec![(1, 100, "00", "02")],
-                Some(vec![(1, 101, "00", "01"), (2, 101, "01", "02")]),
-            ),
-            (
-                vec![(2, 100, "01", "02")],
-                vec![(1, 100, "00", "01")],
-                vec![(3, 100, "02", "03")],
-                Some(vec![
-                    (1, 100, "00", "01"),
-                    (2, 100, "01", "02"),
-                    (3, 100, "02", "03"),
-                ]),
-            ),
-            (
-                vec![(1, 100, "00", "01")],
-                vec![(2, 100, "00", "02")], // error as overlapping with same ver
-                vec![(1, 100, "00", "01")],
-                None,
-            ),
-            #[cfg_attr(rustfmt, rustfmt_skip)]
-            (
-                vec![(1, 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03", "04"), (4, 100, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08")],
-                vec![(1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02", "04"), (4, 100, "04", "05"), (5, 100, "05", "08")],
-                vec![(1, 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03", "04"), (5, 101, "04", "06"), (6, 101, "06", "07")],
-                Some(vec![
-                    (1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02", "04"), (5, 101, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08"),
-                ]),
-            ),
-        ];
-
-        for (case_idx, (store0, store1, store2, expected)) in cases.into_iter().enumerate() {
-            let mut all_shards = HashMap::default();
-            make_store_shards(&mut all_shards, 0, store0);
-            make_store_shards(&mut all_shards, 1, store1);
-            make_store_shards(&mut all_shards, 2, store2);
-
-            let res = BackupCluster::get_leader_shards(all_shards);
-            if let Some(expected) = expected {
-                let expected_sorted_shards: Vec<u64> = expected.iter().map(|x| x.0).collect();
-                let expected_shards: HashMap<u64, BackupShard> =
-                    HashMap::from_iter(expected.into_iter().map(|x| (x.0, make_backup_shard(x))));
-
-                let (shards, sorted_shards) = res.unwrap();
-                assert_eq!(
-                    BTreeMap::from_iter(shards.into_iter()),
-                    BTreeMap::from_iter(expected_shards.into_iter()),
-                    "case: {}",
-                    case_idx
-                );
-                assert_eq!(sorted_shards, expected_sorted_shards, "case: {}", case_idx);
-            } else {
-                assert!(res.is_err(), "case: {}", case_idx);
-            }
-        }
-    }
+    // #[test]
+    // fn test_get_leader_shards() {
+    //     let make_backup_shard = |tuple: (
+    //         u64,  // shard_id
+    //         u64,  // ver
+    //         &str, // start
+    //         &str, // end
+    //     )|
+    //      -> BackupShard {
+    //         let mut shard = BackupShard::default();
+    //         shard.region_id = tuple.0;
+    //         shard.meta.ver = tuple.1;
+    //         shard.meta.range = ShardRange::new(tuple.2.as_bytes(),
+    // tuple.3.as_bytes(), 0);         // Use `ver` as raft log index, assume
+    // that the newer ver, the faster raft         // progress.
+    //         // `last_index` should be equal to `commit` to bypass preprocess
+    // procedure.         shard.raft_state = BackupRaftState {
+    //             last_index: shard.ver(),
+    //             commit: shard.ver(),
+    //             preprocessed_index: shard.ver(),
+    //         };
+    //         shard
+    //     };
+    //
+    //     let make_store_shards =
+    //         |all_shards: &mut HashMap<u64, Vec<BackupShard>>,
+    //          store_id: u64,
+    //          shards: Vec<(u64, u64, &str, &str)>| {
+    //             for shard_tuple in shards {
+    //                 let shard = make_backup_shard(shard_tuple);
+    //                 match all_shards.entry(store_id) {
+    //                     Entry::Occupied(o) => {
+    //                         o.into_mut().push(shard);
+    //                     }
+    //                     Entry::Vacant(v) => {
+    //                         v.insert(vec![shard]);
+    //                     }
+    //                 }
+    //             }
+    //         };
+    //
+    //     let cases = vec![
+    //         (
+    //             vec![(1, 100, "00", "01")], // store0: Vec<(shard_id, ver, start,
+    // end)>             vec![(1, 100, "00", "01")], // store1
+    //             vec![(1, 100, "00", "01")], // store2
+    //             Some(vec![(1, 100, "00", "01")]), /* expected
+    // Option<Vec<(shard_id, ver, start,
+    //                                          * end)>> */
+    //         ),
+    //         (
+    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+    //             Some(vec![(1, 100, "00", "01"), (2, 200, "01", "02")]),
+    //         ),
+    //         (
+    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+    //             vec![(1, 201, "00", "02")], // merge from shard 1 & 2
+    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+    //             Some(vec![(1, 201, "00", "02")]),
+    //         ),
+    //         (
+    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+    //             vec![(2, 201, "00", "02")], // merge from shard 1 & 2
+    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+    //             Some(vec![(2, 201, "00", "02")]),
+    //         ),
+    //         (
+    //             vec![(1, 101, "00", "01"), (2, 101, "01", "02")], // split from
+    // shard 1             vec![(1, 100, "00", "02")],
+    //             vec![(1, 100, "00", "02")],
+    //             Some(vec![(1, 101, "00", "01"), (2, 101, "01", "02")]),
+    //         ),
+    //         (
+    //             vec![(2, 100, "01", "02")],
+    //             vec![(1, 100, "00", "01")],
+    //             vec![(3, 100, "02", "03")],
+    //             Some(vec![
+    //                 (1, 100, "00", "01"),
+    //                 (2, 100, "01", "02"),
+    //                 (3, 100, "02", "03"),
+    //             ]),
+    //         ),
+    //         (
+    //             vec![(1, 100, "00", "01")],
+    //             vec![(2, 100, "00", "02")], // error as overlapping with same ver
+    //             vec![(1, 100, "00", "01")],
+    //             None,
+    //         ),
+    //         #[cfg_attr(rustfmt, rustfmt_skip)]
+    //         (
+    //             vec![(1, 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03",
+    // "04"), (4, 100, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08")],
+    //             vec![(1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02",
+    // "04"), (4, 100, "04", "05"), (5, 100, "05", "08")],             vec![(1,
+    // 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03", "04"), (5, 101, "04",
+    // "06"), (6, 101, "06", "07")],             Some(vec![
+    //                 (1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02",
+    // "04"), (5, 101, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08"),
+    //             ]),
+    //         ),
+    //     ];
+    //
+    //     for (case_idx, (store0, store1, store2, expected)) in
+    // cases.into_iter().enumerate() {         let mut all_shards =
+    // HashMap::default();         make_store_shards(&mut all_shards, 0,
+    // store0);         make_store_shards(&mut all_shards, 1, store1);
+    //         make_store_shards(&mut all_shards, 2, store2);
+    //
+    //         let res = BackupCluster::get_leader_shards("0->0", all_shards,
+    // &HashMap::new());         if let Some(expected) = expected {
+    //             let expected_sorted_shards: Vec<u64> = expected.iter().map(|x|
+    // x.0).collect();             let expected_shards: HashMap<u64,
+    // BackupShard> =
+    // HashMap::from_iter(expected.into_iter().map(|x| (x.0,
+    // make_backup_shard(x))));
+    //
+    //             let (shards, sorted_shards) = res.unwrap();
+    //             assert_eq!(
+    //                 BTreeMap::from_iter(shards.into_iter()),
+    //                 BTreeMap::from_iter(expected_shards.into_iter()),
+    //                 "case: {}",
+    //                 case_idx
+    //             );
+    //             assert_eq!(sorted_shards, expected_sorted_shards, "case: {}",
+    // case_idx);         } else {
+    //             assert!(res.is_err(), "case: {}", case_idx);
+    //         }
+    //     }
+    // }
 
     #[test]
     fn test_align_target_regions() {

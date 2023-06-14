@@ -395,7 +395,7 @@ impl DiskFullPeers {
     }
 }
 
-pub(crate) struct Peer {
+pub struct Peer {
     /// The ID of the Region which this Peer belongs to.
     pub(crate) region_id: u64,
 
@@ -1627,7 +1627,8 @@ impl Peer {
             }
         }
         for (pos, entry) in committed_entries.iter().enumerate() {
-            let split_entries = self.preprocess_committed_entry(ctx, pos, entry);
+            let mut preprocess_ctx = PreprocessContext::from_raft_context(ctx);
+            let split_entries = self.preprocess_committed_entry(&mut preprocess_ctx, pos, entry);
             if split_entries {
                 let (first, second) = committed_entries.split_at(pos);
                 self.build_apply_msg(ctx, first.to_vec(), None);
@@ -1689,7 +1690,7 @@ impl Peer {
 
     pub(crate) fn preprocess_committed_entry(
         &mut self,
-        ctx: &mut RaftContext,
+        ctx: &mut PreprocessContext,
         pos: usize,
         entry: &Entry,
     ) -> bool {
@@ -1745,7 +1746,7 @@ impl Peer {
         false
     }
 
-    pub(crate) fn try_advance_meta(&mut self, ctx: &mut RaftContext, entry: &Entry) {
+    pub(crate) fn try_advance_meta(&mut self, ctx: &mut PreprocessContext, entry: &Entry) {
         if entry.index != self.last_no_kv_idx + 1 {
             // There is kv raft log, reset first.
             self.first_no_kv_idx = entry.index;
@@ -1773,7 +1774,7 @@ impl Peer {
 
     pub(crate) fn preprocess_change_set(
         &mut self,
-        ctx: &mut RaftContext,
+        ctx: &mut PreprocessContext,
         entry: &Entry,
         custom_req: &CustomRequest,
     ) {
@@ -1802,7 +1803,7 @@ impl Peer {
                 "seq" => cs.get_sequence(),
             );
         }
-        ctx.global.engines.kv.meta_committed(&cs, rejected);
+        ctx.kv.meta_committed(&cs, rejected);
         if rejected {
             return;
         }
@@ -1831,7 +1832,7 @@ impl Peer {
 
     fn preprocess_restore_shard(
         &mut self,
-        ctx: &mut RaftContext,
+        ctx: &mut PreprocessContext,
         entry: &Entry,
         cs: &mut kvenginepb::ChangeSet,
     ) {
@@ -1899,7 +1900,7 @@ impl Peer {
 
     pub(crate) fn preprocess_pending_splits(
         &mut self,
-        ctx: &mut RaftContext,
+        ctx: &mut PreprocessContext,
         entry: &Entry,
         req: &RaftCmdRequest,
     ) {
@@ -1931,10 +1932,10 @@ impl Peer {
             if new_meta.id == self.region_id {
                 self.update_meta_on_version_change(ctx, new_meta, new_region, None);
             } else {
-                let raft = &ctx.global.engines.raft;
+                let raft = &ctx.raft;
                 // The peer has been created or destroyed.
                 if load_last_peer_state(raft, new_peer_id).is_some()
-                    || ctx.global.destroying.contains(&new_region.id)
+                    || ctx.destroying.contains(&new_region.id)
                     // The new region may restore snapshot in the same batch, so we should check
                     // raft_wb too.
                     || ctx
@@ -1965,16 +1966,13 @@ impl Peer {
                     region_version,
                 );
             }
-            ctx.global
-                .engines
-                .raft
-                .add_dependent(self.region_id, new_region.get_id());
+            ctx.raft.add_dependent(self.region_id, new_region.get_id());
         }
     }
 
     pub(crate) fn update_meta_on_version_change(
         &mut self,
-        ctx: &mut RaftContext,
+        ctx: &mut PreprocessContext,
         new_meta: &ShardMeta,
         new_region: &Region,
         merge_state: Option<MergeState>,
@@ -2011,7 +2009,7 @@ impl Peer {
 
     pub(crate) fn preprocess_prepare_merge(
         &mut self,
-        ctx: &mut RaftContext,
+        ctx: &mut PreprocessContext,
         entry: &Entry,
         req: &RaftCmdRequest,
     ) {
@@ -2045,7 +2043,7 @@ impl Peer {
 
     pub(crate) fn preprocess_rollback_merge(
         &mut self,
-        ctx: &mut RaftContext,
+        ctx: &mut PreprocessContext,
         entry: &Entry,
         req: &RaftCmdRequest,
     ) {
@@ -2084,7 +2082,7 @@ impl Peer {
 
     pub(crate) fn preprocess_commit_merge(
         &mut self,
-        ctx: &mut RaftContext,
+        ctx: &mut PreprocessContext,
         entry: &Entry,
         req: &RaftCmdRequest,
     ) {
@@ -2129,7 +2127,7 @@ impl Peer {
         ctx.apply_msgs.msgs.push(apply_msg);
     }
 
-    pub(crate) fn preprocess_conf_change(&mut self, ctx: &mut RaftContext, entry: &Entry) {
+    pub(crate) fn preprocess_conf_change(&mut self, ctx: &mut PreprocessContext, entry: &Entry) {
         let (cmd, _) = parse_conf_change_cmd(entry, self.tag());
         if let Err(err) = check_region_epoch(&cmd, self.get_preprocessed_region(), false) {
             warn!("preprocess pending conf change failed {:?}", err);

@@ -527,7 +527,7 @@ pub(crate) struct GlobalContext {
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
 }
 
-pub(crate) struct RaftContext {
+pub struct RaftContext {
     pub(crate) global: GlobalContext,
     pub(crate) apply_msgs: ApplyMsgs,
     pub(crate) persist_readies: Vec<PersistReady>,
@@ -535,6 +535,47 @@ pub(crate) struct RaftContext {
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
+}
+
+pub(crate) struct PreprocessContext<'a> {
+    pub(crate) store_id: u64,
+    pub(crate) kv: kvengine::Engine,
+    pub(crate) raft: rfengine::RfEngine,
+    pub(crate) raft_wb: &'a mut rfengine::WriteBatch,
+    pub(crate) apply_msgs: &'a mut ApplyMsgs,
+    pub(crate) cfg: &'a Config,
+    pub(crate) router: Option<&'a RaftRouter>,
+    pub(crate) destroying: &'a mut HashSet<u64>,
+}
+
+impl<'a> PreprocessContext<'a> {
+    pub fn from_raft_context(raft_ctx: &'a mut RaftContext) -> PreprocessContext<'a> {
+        PreprocessContext {
+            store_id: raft_ctx.store_id(),
+            kv: raft_ctx.global.engines.kv.clone(),
+            raft: raft_ctx.global.engines.raft.clone(),
+            raft_wb: &mut raft_ctx.raft_wb,
+            apply_msgs: &mut raft_ctx.apply_msgs,
+            cfg: &raft_ctx.cfg,
+            router: Some(&raft_ctx.global.router),
+            destroying: &mut raft_ctx.global.destroying,
+        }
+    }
+
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    // Region(dependent_id) depends on Region(parent_id).
+    // Note: duplicated with RaftContext::remove_dependent.
+    pub fn remove_dependent(&self, parent_id: u64, dependent_id: u64) {
+        let dependent_len = self.raft.remove_dependent(parent_id, dependent_id);
+        if dependent_len == 0 && parent_id != dependent_id {
+            if let Some(router) = self.router {
+                router.send_store(StoreMsg::DependentsEmpty(parent_id));
+            }
+        }
+    }
 }
 
 // There is only one StoreContext owned by the main raft worker.
@@ -629,6 +670,7 @@ impl RaftContext {
     }
 
     // Region(dependent_id) depends on Region(parent_id).
+    // Note: duplicated with PreprocessContext::remove_dependent.
     pub fn remove_dependent(&self, parent_id: u64, dependent_id: u64) {
         let dependent_len = self
             .global

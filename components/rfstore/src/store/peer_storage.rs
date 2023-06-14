@@ -27,8 +27,8 @@ use tikv_util::{box_err, debug, info};
 use crate::{
     errors::*,
     store::{
-        Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
-        TERM_KEY,
+        Engines, PeerTag, PreprocessContext, RaftApplyState, RaftContext, RaftState,
+        RaftTruncatedState, RegionIdVer, TERM_KEY,
     },
 };
 
@@ -74,7 +74,7 @@ pub struct RestoreSnapResult {
     pub destroyed_regions: Vec<metapb::Region>,
 }
 
-pub(crate) struct PeerStorage {
+pub struct PeerStorage {
     pub(crate) engines: Engines,
 
     pub(crate) peer_id: u64,
@@ -438,12 +438,12 @@ impl PeerStorage {
             self.raft_state.last_preprocessed_index = last_preprocessed_index;
         }
         if prev_raft_state != self.raft_state || !ready.snapshot().is_empty() {
-            self.write_raft_state(ctx);
+            self.write_raft_state(&mut PreprocessContext::from_raft_context(ctx));
         }
         res
     }
 
-    pub fn write_raft_state(&mut self, ctx: &mut RaftContext) {
+    pub fn write_raft_state(&mut self, ctx: &mut PreprocessContext) {
         // The meta's version is the latest region version, use it to persist raft
         // state.
         let meta = self.shard_meta.as_ref().unwrap();
