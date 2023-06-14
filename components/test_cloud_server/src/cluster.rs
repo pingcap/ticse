@@ -68,7 +68,7 @@ impl ServerCluster {
             security_mgr: Arc::new(SecurityManager::new(&Default::default()).unwrap()),
             dfs: None,
             channels: HashMap::new(),
-            ref_store: Arc::new(Mutex::new(HashMap::new())),
+            ref_store: Arc::new(Mutex::new(RefStore::default())),
             schedule_lock: Arc::new(DashMap::new()),
             confs: Default::default(),
             keyspace_manager: Default::default(),
@@ -76,7 +76,7 @@ impl ServerCluster {
         for node_id in nodes {
             cluster.start_node(node_id, &update_conf);
         }
-        cluster.wait_pd_region_count(1);
+        cluster.wait_pd_region_min_count(1);
         cluster
     }
 
@@ -241,7 +241,10 @@ impl ServerCluster {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        panic!("pd region count {} not match", region_count);
+        panic!(
+            "pd region count {} < min_count({})",
+            region_count, min_count
+        );
     }
 
     pub fn remove_node_peers(&mut self, node_id: u16) {
