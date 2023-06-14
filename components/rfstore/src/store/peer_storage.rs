@@ -79,7 +79,7 @@ pub(crate) struct PeerStorage {
 
     pub(crate) peer_id: u64,
     pub(crate) store_id: u64,
-    region: metapb::Region,
+    pub(crate) region: metapb::Region,
     // The preprocessed_region applies all the committed conf change, we should use it instead of
     // the current region to do preprocessed_split and preprocessed_conf_change because the current
     // region may be outdated due to slow apply.
@@ -443,7 +443,7 @@ impl PeerStorage {
         res
     }
 
-    pub fn write_raft_state(&mut self, ctx: &mut PreprocessContext) {
+    pub fn write_raft_state(&mut self, ctx: &mut PreprocessContext<'_>) {
         // The meta's version is the latest region version, use it to persist raft
         // state.
         let meta = self.shard_meta.as_ref().unwrap();
@@ -519,9 +519,9 @@ impl PeerStorage {
         self.last_term = last_entry.get_term();
     }
 
-    pub(crate) fn mut_engine_meta(&mut self) -> &mut ShardMeta {
-        self.shard_meta.as_mut().unwrap()
-    }
+    // pub(crate) fn mut_engine_meta(&mut self) -> &mut ShardMeta {
+    //     self.shard_meta.as_mut().unwrap()
+    // }
 
     pub(crate) fn parent_id(&self) -> Option<u64> {
         self.shard_meta

@@ -8,7 +8,7 @@ use std::{
     fmt, mem,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, RwLock},
     thread,
     time::Duration,
 };
@@ -21,15 +21,11 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag};
 use kvenginepb as pb;
-use kvproto::{
-    metapb,
-    metapb::{Peer, PeerRole},
-};
 use pd_client::PdClient;
 use protobuf::Message;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
-use rfstore::store::{Engines, StoreMsg};
+use rfstore::store::StoreMsg;
 use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
@@ -1876,7 +1872,7 @@ fn get_quorum_last_index(mut last_indexes: Vec<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{hash_map::Entry, BTreeMap};
+    // use std::collections::{hash_map::Entry, BTreeMap};
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 

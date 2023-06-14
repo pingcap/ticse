@@ -537,9 +537,9 @@ pub struct RaftContext {
     pub(crate) cfg: Config,
 }
 
-pub(crate) struct PreprocessContext<'a> {
+pub struct PreprocessContext<'a> {
     pub(crate) store_id: u64,
-    pub(crate) kv: kvengine::Engine,
+    pub(crate) kv: Option<kvengine::Engine>,
     pub(crate) raft: rfengine::RfEngine,
     pub(crate) raft_wb: &'a mut rfengine::WriteBatch,
     pub(crate) apply_msgs: &'a mut ApplyMsgs,
@@ -552,7 +552,7 @@ impl<'a> PreprocessContext<'a> {
     pub fn from_raft_context(raft_ctx: &'a mut RaftContext) -> PreprocessContext<'a> {
         PreprocessContext {
             store_id: raft_ctx.store_id(),
-            kv: raft_ctx.global.engines.kv.clone(),
+            kv: Some(raft_ctx.global.engines.kv.clone()),
             raft: raft_ctx.global.engines.raft.clone(),
             raft_wb: &mut raft_ctx.raft_wb,
             apply_msgs: &mut raft_ctx.apply_msgs,
