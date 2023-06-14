@@ -35,12 +35,14 @@ const MAX_BATCH_GET_CNT: i64 = 1024;
 // keyspace meta in pd are:
 // 1. "/pd/$cluster_id/PD_KEYSPACE_META_PATH"
 // 2. "resource_group/"
+// 3. "/tidb/remote/worker/"
 const PD_KEY_SPACE_META_PATH: [&str; 5] = [
     "keyspaces/",
     "region_label/keyspaces/",
     "rules/",
     "tso/keyspace_groups/membership/",
     "resource_group/",
+    "/tidb/remote/worker/"
 ];
 
 const BACKUP_GC_SERVICE_NAME: &str = "native_br";
@@ -471,7 +473,7 @@ async fn backup_pd_keyspace_meta(
     // User cannot set placement rule in serverless cluster except the tiflash
     // replica. So all placement rules are created inner, backup all of them.
     for path in PD_KEY_SPACE_META_PATH {
-        let prefix = if path.starts_with("resource_group") {
+        let prefix = if path.starts_with("resource_group") || path.starts_with("/tidb/remote/worker") {
             path.as_bytes().to_owned()
         } else {
             format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned()
