@@ -773,11 +773,6 @@ impl BackupCluster {
                 let need_initial_flush = meta.has_parent();
 
                 let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
-                // let raft_progress = (
-                //     raft_state.get_hard_state().commit,
-                //     raft_state.get_last_preprocessed_index(),
-                // );
-
                 let shard = BackupShard {
                     region_id,
                     store_id,
@@ -994,33 +989,6 @@ impl BackupCluster {
         Ok((leader_shards, sorted_shards))
     }
 
-    // fn create_kv_engine_for_preprocess(
-    //     &self,
-    //     store_id: u64,
-    //     rf_engine: RfEngine,
-    // ) -> kvengine::Result<kvengine::Engine> {
-    //     let conf = self.generate_store_config(0);
-    //     let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
-    //
-    //     let io_rate_limiter =
-    // Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
-    //     io_rate_limiter.set_io_rate_limit(conf.storage.io_rate_limit.
-    // max_bytes_per_sec.0 as usize);
-    //
-    //     let mut meta_iter = MetaIterator::new(store_id, Vec::new(),
-    // HashMap::new());     let (kv_engine, sender, receiver) =
-    // TikvServer::init_kv_engine(         self.pd_client.clone(),
-    //         &conf,
-    //         self.dfs.clone(),
-    //         io_rate_limiter,
-    //         &mut meta_iter,
-    //         recoverer,
-    //         true,
-    //     )?;
-    //
-    //     Ok(kv_engine)
-    // }
-
     fn preprocess_shard(&self, shard: &mut BackupShard, rf_engine: &RfEngine) -> Result<()> {
         let mut preprocessor = PeerPreprocessor::new_from_backup_shard(shard);
         let mut preprocess_ref = rfstore::store::peer::PeerPreprocessRef {
@@ -1084,6 +1052,8 @@ impl BackupCluster {
         for (pos, entry) in entries.into_iter().enumerate() {
             let _ = preprocess_ref.preprocess_committed_entry(&mut ctx, pos, &entry);
         }
+
+        // TODO: last_preprocessed_index, raft_wb
 
         Ok(())
     }

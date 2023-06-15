@@ -435,7 +435,11 @@ impl PeerStorage {
             if let Some(hs) = ready.hs() {
                 self.raft_state.set_hard_state(hs);
             }
-            self.raft_state.last_preprocessed_index = last_preprocessed_index;
+            // When there is snapshot, `restore_snapshot` will set `last_preprocessed_index`
+            // to the last index of snapshot.
+            if ready.snapshot().is_empty() {
+                self.raft_state.last_preprocessed_index = last_preprocessed_index;
+            }
         }
         if prev_raft_state != self.raft_state || !ready.snapshot().is_empty() {
             self.write_raft_state(&mut PreprocessContext::from_raft_context(ctx));

@@ -619,17 +619,7 @@ impl EngineCore {
         {
             // This compaction may be conflicted with initial flush, so we have to trigger
             // next compaction if needed.
-            let shard = self.get_shard(cs.shard_id);
-            if shard.is_none() {
-                let tag = ShardTag::new(self.get_engine_id(), IdVer::from_change_set(cs));
-                if self.opts.for_restore {
-                    info!("{} meta_committed: ignore shard not found for restore", tag);
-                    return;
-                } else {
-                    panic!("{} shard not found", tag);
-                }
-            }
-            let shard = shard.unwrap();
+            let shard = self.get_shard(cs.shard_id).unwrap();
             store_bool(&shard.compacting, false);
             // Notify the compaction runner otherwise the shard can't be compacted any more.
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));

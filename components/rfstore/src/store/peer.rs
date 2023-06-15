@@ -1823,7 +1823,7 @@ impl<'a> PeerPreprocessRef<'a> {
             );
         }
         if let Some(kv) = ctx.kv.as_ref() {
-            // `ctx.kv` is none only in restore. In which we don't need `meta_committed`.
+            // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
             kv.meta_committed(&cs, rejected);
         }
         if rejected {
@@ -3634,6 +3634,8 @@ pub struct PeerPreprocessRef<'a> {
     pub shard_meta: &'a mut Option<ShardMeta>,
     pub last_committed_split_idx: &'a mut u64,
     pub pending_truncate: &'a mut Option<(u64 /* term */, u64 /* index */)>,
+    // `raft_hard_state` is not reference as we don't have `Raft` during restore.
+    // Note: `raft_hard_state` should be updated before process every batch of Raft entries.
     pub raft_hard_state: eraftpb::HardState,
     pub raft_state: &'a mut RaftState,
     pub pending_merge_state: &'a mut Option<MergeState>,
@@ -3682,21 +3684,6 @@ impl<'a> PeerPreprocessRef<'a> {
             first_no_kv_idx,
             last_no_kv_idx,
         }
-        // let store = peer.mut_store();
-        // PeerPreprocessor {
-        //     preprocessed_index: &mut peer.preprocessed_index,
-        //     region: &mut store.region,
-        //     preprocessed_region: &mut store.preprocessed_region,
-        //     peer: &mut peer.peer,
-        //     shard_meta: &mut store.shard_meta,
-        //     last_committed_split_idx: &mut peer.last_committed_split_idx,
-        //     pending_truncate: &mut peer.pending_truncate,
-        //     raft_hard_state: peer.raft_group.raft.hard_state(),
-        //     raft_state: &mut store.raft_state,
-        //     pending_merge_state: &mut peer.pending_merge_state,
-        //     first_no_kv_idx: &mut peer.first_no_kv_idx,
-        //     last_no_kv_idx: &mut peer.last_no_kv_idx,
-        // }
     }
 
     fn get_preprocessed_region(&self) -> &metapb::Region {
