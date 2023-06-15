@@ -15,7 +15,7 @@ mod util;
 mod config;
 pub mod errors;
 use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Duration};
-
+use dashmap::DashMap;
 use futures::future::BoxFuture;
 use grpcio::ClientSStreamReceiver;
 use kvproto::{
@@ -275,6 +275,10 @@ pub trait PdClient: Send + Sync {
     }
 
     fn remove_keyspace_gc_safepoint_v2(&self, _keyspace_id: u32) {
+        unimplemented!();
+    }
+
+    fn get_keyspace_gc_safepoint_v2_cache(&self) -> Arc<DashMap<u32, u64>> {
         unimplemented!();
     }
 

@@ -13,6 +13,7 @@ use std::{
 };
 
 use dashmap::DashMap;
+
 use futures::{
     channel::mpsc,
     compat::{Compat, Future01CompatExt},
@@ -27,7 +28,6 @@ use kvproto::{
     pdpb::{self, Member},
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
-use lazy_static::*;
 use security::SecurityManager;
 use tikv_util::{
     box_err, debug, error, info, thd_name,
@@ -48,14 +48,12 @@ use super::{
 pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
 
-lazy_static! {
-    // KS_SAFEPOINT is to cache keyspace id and gc safepoint v2.
-    pub static ref KS_SAFEPOINT: Arc<DashMap<u32, u64>> = Arc::new(DashMap::default());
-}
 pub struct RpcClient {
     cluster_id: u64,
     pd_client: Arc<Client>,
     monitor: Arc<ThreadPool<TaskCell>>,
+    // KS_SAFEPOINT_V2 is to cache keyspace id and gc safepoint v2.
+    ks_safepoint_v2: Arc<DashMap<u32, u64>>,
 }
 
 impl RpcClient {
@@ -106,8 +104,10 @@ impl RpcClient {
                             target,
                             tso.unwrap(),
                             cfg.enable_forwarding,
+                            
                         )),
                         monitor: monitor.clone(),
+                        ks_safepoint_v2:Arc::new(DashMap::default())
                     };
 
                     // spawn a background future to update PD information periodically
@@ -388,7 +388,7 @@ impl PdClient for RpcClient {
             "update keyspace gc safe point, keyspace id:{}, gc safe point:{}",
             keyspace_id, ts
         );
-        let ks_sp_map = KS_SAFEPOINT.clone();
+        let ks_sp_map = self.ks_safepoint_v2.clone();
         ks_sp_map.insert(keyspace_id, ts);
     }
 
@@ -397,8 +397,12 @@ impl PdClient for RpcClient {
             "Remove keyspace gc safe point, keyspace id:{};",
             keyspace_id
         );
-        let ks_sp_map = KS_SAFEPOINT.clone();
+        let ks_sp_map = self.ks_safepoint_v2.clone();
         ks_sp_map.remove(&keyspace_id);
+    }
+
+    fn get_keyspace_gc_safepoint_v2_cache(&self)->Arc<DashMap<u32, u64>>  {
+        return self.ks_safepoint_v2.clone();
     }
 
     fn get_cluster_id(&self) -> Result<u64> {

@@ -269,13 +269,14 @@ fn main() {
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
                         "/compact" => {
-                            let allocator = Arc::new(PdIdAllocator::new(pd));
+                            let allocator = Arc::new(PdIdAllocator::new(pd.clone()));
                             kvengine::handle_remote_compaction(
                                 dfs,
                                 req,
                                 compression_lvl,
                                 allocator,
                                 enable_safe_point_v2,
+                                pd,
                             )
                             .await
                         }

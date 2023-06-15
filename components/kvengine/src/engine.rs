@@ -73,6 +73,7 @@ impl Engine {
         id_allocator: Arc<dyn IdAllocator>,
         meta_change_listener: Box<dyn MetaChangeListener>,
         rate_limiter: Arc<IoRateLimiter>,
+        pd: Arc<dyn pd_client::PdClient>,
     ) -> Result<Engine> {
         info!("open KVEngine");
         if !opts.local_dir.exists() {
@@ -113,6 +114,7 @@ impl Engine {
                 allow_fallback_local,
                 id_allocator.clone(),
                 opts.clone(),
+                pd,
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
