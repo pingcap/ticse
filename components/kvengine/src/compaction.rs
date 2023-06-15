@@ -1311,7 +1311,7 @@ pub(crate) fn compact_l0(
             std::mem::take(&mut mult_cf_bot_tbls[cf]),
             req.inner_start(),
         );
-        let mut helper = CompactL0Helper::new(cf, req, compression_lvl,pd.clone());
+        let mut helper = CompactL0Helper::new(cf, req, compression_lvl, pd.clone());
         loop {
             if id_idx >= req.file_ids.len() {
                 panic!(
@@ -1438,7 +1438,12 @@ struct CompactL0Helper {
 }
 
 impl CompactL0Helper {
-    fn new(cf: usize, req: &CompactionRequest, compression_lvl: i32,pd: Arc<dyn pd_client::PdClient>,) -> Self {
+    fn new(
+        cf: usize,
+        req: &CompactionRequest,
+        compression_lvl: i32,
+        pd: Arc<dyn pd_client::PdClient>,
+    ) -> Self {
         Self {
             cf,
             builder: sstable::Builder::new(0, req.block_size, req.compression_tp, compression_lvl),
@@ -1447,7 +1452,7 @@ impl CompactL0Helper {
             safe_ts: req.safe_ts,
             max_table_size: req.max_table_size,
             end: req.inner_end().to_vec(),
-            pd
+            pd,
         }
     }
 
@@ -1458,7 +1463,7 @@ impl CompactL0Helper {
             let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
 
             let keyspace_gc_sp_map = self.pd.get_keyspace_gc_safepoint_v2_cache();
-            let keyspace_sp_ts=keyspace_gc_sp_map.get(&keyspace_id_u32);
+            let keyspace_sp_ts = keyspace_gc_sp_map.get(&keyspace_id_u32);
             match keyspace_sp_ts {
                 None => self.safe_ts = 0,
                 Some(ks2sp) => self.safe_ts = *ks2sp.value(),
@@ -1910,7 +1915,7 @@ fn local_compact(
     comp.set_level(req.level as u32);
     if req.level == 0 {
         info!("start compact L0 for {}", tag);
-        let tbls = compact_l0(req, dfs.clone(), compression_lvl, enable_safe_point_v2,pd)?;
+        let tbls = compact_l0(req, dfs.clone(), compression_lvl, enable_safe_point_v2, pd)?;
         comp.set_table_creates(tbls.into());
         let bot_dels = req.multi_cf_bottoms.clone().into_iter().flatten().collect();
         comp.set_bottom_deletes(bot_dels);

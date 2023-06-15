@@ -13,7 +13,6 @@ use std::{
 };
 
 use dashmap::DashMap;
-
 use futures::{
     channel::mpsc,
     compat::{Compat, Future01CompatExt},
@@ -104,10 +103,9 @@ impl RpcClient {
                             target,
                             tso.unwrap(),
                             cfg.enable_forwarding,
-                            
                         )),
                         monitor: monitor.clone(),
-                        ks_safepoint_v2:Arc::new(DashMap::default())
+                        ks_safepoint_v2: Arc::new(DashMap::default()),
                     };
 
                     // spawn a background future to update PD information periodically
@@ -401,7 +399,7 @@ impl PdClient for RpcClient {
         ks_sp_map.remove(&keyspace_id);
     }
 
-    fn get_keyspace_gc_safepoint_v2_cache(&self)->Arc<DashMap<u32, u64>>  {
+    fn get_keyspace_gc_safepoint_v2_cache(&self) -> Arc<DashMap<u32, u64>> {
         return self.ks_safepoint_v2.clone();
     }
 

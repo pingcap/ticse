@@ -28,7 +28,6 @@ impl KeyspaceManagerService {
 impl KeyspaceManagerService {
     pub async fn watch_gc_safepoint_v2(&mut self) {
         loop {
-            
             match self.pd_client.watch_gc_safepoint_v2(self.revision) {
                 Ok(mut stream) => {
                     while let Some(grpc_response) = stream.next().await {
