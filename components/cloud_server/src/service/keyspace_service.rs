@@ -35,19 +35,19 @@ impl KeyspaceManagerService {
                             Ok(r) => {
                                 self.revision = r.get_revision();
                                 r.get_events().iter()
-                                                .for_each(|item| match item.get_type() {
-                                                    EventType::Put => {
-                                                        let keyspace_id = item.get_keyspace_id();
-                                                        let gc_safe_point =item.get_safe_point();
-                                                        debug!("watch safe point v2 changes, keyspace_id:{},gc_safe_point:{}", keyspace_id,gc_safe_point);
-                                                        self.pd_client.update_keyspace_gc_safepoint_v2(keyspace_id, gc_safe_point);
-                                                    },
-                                                    EventType::Delete => {
-                                                        let keyspace_id = item.get_keyspace_id();
-                                                        self.pd_client.remove_keyspace_gc_safepoint_v2(keyspace_id);
-                                                        debug!("watch safe point v2 deleted, keyspace_id:{}", keyspace_id);
-                                                    }
-                                                });
+                                    .for_each(|item| match item.get_type() {
+                                        EventType::Put => {
+                                            let keyspace_id = item.get_keyspace_id();
+                                            let gc_safe_point =item.get_safe_point();
+                                            debug!("watch safe point v2 changes, keyspace_id:{},gc_safe_point:{}", keyspace_id,gc_safe_point);
+                                            self.pd_client.update_keyspace_gc_safepoint_v2(keyspace_id, gc_safe_point);
+                                        },
+                                        EventType::Delete => {
+                                            let keyspace_id = item.get_keyspace_id();
+                                            self.pd_client.remove_keyspace_gc_safepoint_v2(keyspace_id);
+                                            debug!("watch safe point v2 deleted, keyspace_id:{}", keyspace_id);
+                                        }
+                                    });
                             }
                             Err(err) => {
                                 error!("watch safe point v2 response error:{:?}", err);
