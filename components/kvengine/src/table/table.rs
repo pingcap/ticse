@@ -81,7 +81,7 @@ pub const VALUE_VERSION_LEN: usize = std::mem::size_of::<u64>();
 /// else
 ///     [data as is]
 /// Link to data when the value is stored externally.
-#[derive(Default, Clone, Copy, Debug, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct ExternalLink {
     /// ID of file where the data is stored.
     pub(crate) fid: u64,
@@ -107,19 +107,35 @@ impl Version {
 }
 
 impl ExternalLink {
-    pub(crate) fn new() -> Self {
-        Default::default()
+    pub(crate) fn new(
+        fid: u64,
+        offset: BlobOffset,
+        original_len: ValueLength,
+        len: ValueLength,
+    ) -> Self {
+        Self {
+            fid,
+            offset,
+            original_len,
+            len,
+        }
     }
 
-    fn deserialize(&mut self, buf: &[u8]) {
+    fn deserialize(buf: &[u8]) -> Self {
         let mut offset: usize = 0;
-        self.fid = LittleEndian::read_u64(&buf[offset..]);
+        let fid = LittleEndian::read_u64(&buf[offset..]);
         offset += size_of::<u64>();
-        self.offset = LittleEndian::read_u32(&buf[offset..]);
+        let file_offset = LittleEndian::read_u32(&buf[offset..]);
         offset += size_of::<BlobOffset>();
-        self.original_len = LittleEndian::read_u32(&buf[offset..]);
+        let original_len = LittleEndian::read_u32(&buf[offset..]);
         offset += size_of::<ValueLength>();
-        self.len = LittleEndian::read_u32(&buf[offset..]);
+        let len = LittleEndian::read_u32(&buf[offset..]);
+        Self {
+            fid,
+            offset: file_offset,
+            original_len,
+            len,
+        }
     }
 
     fn serialize(&self, buf: &mut [u8]) {
@@ -328,9 +344,7 @@ impl Value {
 
     pub fn get_external_link(&self) -> ExternalLink {
         assert!(self.is_external_link());
-        let mut external_link: ExternalLink = Default::default();
-        external_link.deserialize(self.get_value());
-        external_link
+        ExternalLink::deserialize(self.get_value())
     }
 
     #[inline(always)]

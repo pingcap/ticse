@@ -323,11 +323,8 @@ mod tests {
             let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
             let value = Value::decode(encoded.as_slice());
             // In this test assume that all values are converted to external links.
-            let mut external_link = ExternalLink::new();
             let (offset, len) = builder.add(key.as_bytes(), &value);
-            external_link.len = len;
-            external_link.offset = offset;
-
+            let external_link = ExternalLink::new(0, offset, value.value_len() as u32, len);
             test_data.push(TestData {
                 blob,
                 external_link,
