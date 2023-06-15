@@ -430,7 +430,11 @@ mod tests {
         assert!(v.is_external_link());
         let external_link = v.get_external_link();
         assert_eq!(bt.id(), external_link.fid);
-        bt.get(external_link.offset, external_link.len)
+        bt.get(
+            external_link.offset,
+            external_link.len,
+            external_link.original_len,
+        )
     }
 
     #[cfg(test)]

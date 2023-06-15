@@ -2500,6 +2500,7 @@ fn compact_for_cf(
                         .get_from_preloaded(
                             link.offset,
                             link.len,
+                            link.original_len,
                             need_recompress_blob,
                             &mut decompressed_blob_buf,
                         )
