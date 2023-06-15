@@ -281,7 +281,7 @@ fn main() {
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
                         "/compact" => {
-                            let allocator = Arc::new(PdIdAllocator::new(pd));
+                            let allocator = Arc::new(PdIdAllocator::new(pd.clone()));
                             kvengine::handle_remote_compaction(
                                 s3fs,
                                 req,
