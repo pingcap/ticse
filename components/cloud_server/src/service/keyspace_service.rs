@@ -1,18 +1,19 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use futures::StreamExt;
+use futures::{compat::Future01CompatExt, StreamExt};
 use kvproto::pdpb::EventType;
 use pd_client::PdClient;
-use tikv_util::error;
-
+use tikv_util::{error, timer::GLOBAL_TIMER_HANDLE};
 #[derive(Clone)]
 pub struct KeyspaceManagerService {
     pd_client: Arc<dyn PdClient>,
     // record watch revision
     revision: i64,
 }
+
+const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
 
 impl KeyspaceManagerService {
     /// Constructs a new `Service` with `KeyspaceManagerService` and a
@@ -51,12 +52,20 @@ impl KeyspaceManagerService {
                             }
                             Err(err) => {
                                 error!("watch safe point v2 response error:{:?}", err);
+                                let _ = GLOBAL_TIMER_HANDLE
+                                    .delay(std::time::Instant::now() + RETRY_INTERVAL)
+                                    .compat()
+                                    .await;
                             }
                         }
                     }
                 }
                 Err(err) => {
                     error!("watch safe point v2 error:{:?}", err);
+                    let _ = GLOBAL_TIMER_HANDLE
+                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
+                        .compat()
+                        .await;
                 }
             }
             debug!("watch gc safe point v2,done");
