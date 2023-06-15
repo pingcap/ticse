@@ -43,7 +43,10 @@ impl SSTReaderPtr {
 
 impl From<RawVoidPtr> for SSTReaderPtr {
     fn from(pre: RawVoidPtr) -> Self {
-        Self { inner: pre }
+        Self {
+            inner: pre,
+            kind: SSTFormatKind::KIND_SST,
+        }
     }
 }
 
@@ -52,6 +55,7 @@ impl Clone for SSTReaderPtr {
     fn clone(&self) -> SSTReaderPtr {
         SSTReaderPtr {
             inner: self.inner.clone(),
+            kind: self.kind.clone(),
         }
     }
 }
