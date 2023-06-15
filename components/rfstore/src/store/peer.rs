@@ -33,7 +33,7 @@ use raft::{
     StateRole, Storage, INVALID_ID, INVALID_INDEX,
 };
 use raft_proto::{
-    eraftpb::{ConfChangeType, Entry, HardState, MessageType},
+    eraftpb::{ConfChangeType, Entry, MessageType},
     *,
 };
 use raftstore::{
@@ -62,7 +62,7 @@ use txn_types::Key;
 use uuid::Uuid;
 
 use super::*;
-use crate::errors::*;
+use crate::{errors::*, RaftRouter};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
@@ -1701,13 +1701,13 @@ impl Peer {
         pos: usize,
         entry: &Entry,
     ) -> bool {
-        let mut preprocessor = PeerRef::from_peer(self);
+        let mut preprocessor = PeerPreprocessRef::from_peer(self);
         preprocessor.preprocess_committed_entry(ctx, pos, entry)
     }
 }
 
 // TODO: move to individual file.
-impl<'a> PeerRef<'a> {
+impl<'a> PeerPreprocessRef<'a> {
     pub fn preprocess_committed_entry(
         &mut self,
         ctx: &mut PreprocessContext<'_>,
@@ -3620,23 +3620,29 @@ pub(crate) fn new_merged_region(source: &Region, target: &Region) -> Region {
 }
 
 // TODO: move to individual file.
-pub struct PeerRef<'a> {
-    preprocessed_index: &'a mut u64,
-    region: &'a mut metapb::Region,
-    preprocessed_region: &'a mut Option<metapb::Region>,
-    peer: &'a mut metapb::Peer,
-    shard_meta: &'a mut Option<ShardMeta>,
-    last_committed_split_idx: &'a mut u64,
-    pending_truncate: &'a mut Option<(u64 /* term */, u64 /* index */)>,
-    raft_hard_state: HardState,
-    raft_state: &'a mut RaftState,
-    pending_merge_state: &'a mut Option<MergeState>,
-    first_no_kv_idx: &'a mut u64,
-    last_no_kv_idx: &'a mut u64,
+/// `PeerPreprocessRef` is a reference of `Peer`, including only necessary
+/// fields and methods for preprocess.
+///
+/// The main purpose of `PeerPreprocessRef` is to separate the preprocess logic
+/// from the `Peer`, and reuse for remote recover procedures (e.g. restore
+/// keyspace).
+pub struct PeerPreprocessRef<'a> {
+    pub preprocessed_index: &'a mut u64,
+    pub region: &'a mut metapb::Region,
+    pub preprocessed_region: &'a mut Option<metapb::Region>,
+    pub peer: &'a mut metapb::Peer,
+    pub shard_meta: &'a mut Option<ShardMeta>,
+    pub last_committed_split_idx: &'a mut u64,
+    pub pending_truncate: &'a mut Option<(u64 /* term */, u64 /* index */)>,
+    pub raft_hard_state: eraftpb::HardState,
+    pub raft_state: &'a mut RaftState,
+    pub pending_merge_state: &'a mut Option<MergeState>,
+    pub first_no_kv_idx: &'a mut u64,
+    pub last_no_kv_idx: &'a mut u64,
 }
 
-impl<'a> PeerRef<'a> {
-    pub(crate) fn from_peer(peer: &'a mut Peer) -> PeerRef<'a> {
+impl<'a> PeerPreprocessRef<'a> {
+    pub(crate) fn from_peer(peer: &'a mut Peer) -> PeerPreprocessRef<'a> {
         let raft_hard_state = peer.raft_group.raft.hard_state();
         let store = peer.raft_group.mut_store();
         let (
@@ -3662,7 +3668,7 @@ impl<'a> PeerRef<'a> {
             &mut store.shard_meta,
             &mut store.raft_state,
         );
-        PeerRef {
+        Self {
             preprocessed_index,
             region,
             preprocessed_region,
@@ -3739,5 +3745,46 @@ impl<'a> PeerRef<'a> {
         let key = raft_state_key(meta.ver);
         ctx.raft_wb
             .set_state(self.peer_id(), meta.id, &key, &self.raft_state.marshal());
+    }
+}
+
+pub struct PreprocessContext<'a> {
+    pub store_id: u64,
+    pub kv: Option<&'a kvengine::Engine>,
+    pub raft: &'a rfengine::RfEngine,
+    pub raft_wb: &'a mut rfengine::WriteBatch,
+    pub apply_msgs: &'a mut ApplyMsgs,
+    pub cfg: &'a Config,
+    pub router: Option<&'a RaftRouter>,
+    pub destroying: &'a mut std::collections::HashSet<u64>,
+}
+
+impl<'a> PreprocessContext<'a> {
+    pub fn from_raft_context(raft_ctx: &'a mut RaftContext) -> PreprocessContext<'a> {
+        PreprocessContext {
+            store_id: raft_ctx.store_id(),
+            kv: Some(&raft_ctx.global.engines.kv),
+            raft: &raft_ctx.global.engines.raft,
+            raft_wb: &mut raft_ctx.raft_wb,
+            apply_msgs: &mut raft_ctx.apply_msgs,
+            cfg: &raft_ctx.cfg,
+            router: Some(&raft_ctx.global.router),
+            destroying: &mut raft_ctx.global.destroying,
+        }
+    }
+
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    // Region(dependent_id) depends on Region(parent_id).
+    // Note: duplicated with RaftContext::remove_dependent.
+    pub fn remove_dependent(&self, parent_id: u64, dependent_id: u64) {
+        let dependent_len = self.raft.remove_dependent(parent_id, dependent_id);
+        if dependent_len == 0 && parent_id != dependent_id {
+            if let Some(router) = self.router {
+                router.send_store(StoreMsg::DependentsEmpty(parent_id));
+            }
+        }
     }
 }

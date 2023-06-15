@@ -3740,6 +3740,7 @@ dependencies = [
  "lazy_static",
  "pd_client",
  "protobuf",
+ "raft",
  "regex",
  "rfengine",
  "rfenginepb",

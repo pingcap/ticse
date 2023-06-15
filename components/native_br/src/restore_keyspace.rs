@@ -5,7 +5,7 @@ use std::{
     cmp,
     collections::{HashMap, HashSet, VecDeque},
     default::Default,
-    fmt, mem,
+    fmt, mem, ops,
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, RwLock},
@@ -21,11 +21,15 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{dfs::S3Fs, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag};
 use kvenginepb as pb;
+use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
 use pd_client::PdClient;
 use protobuf::Message;
+use raft::eraftpb;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
-use rfstore::store::StoreMsg;
+use rfstore::store::{
+    state::RaftState, ApplyMsgs, PreprocessContext, StoreMsg, INIT_EPOCH_CONF_VER,
+};
 use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
@@ -461,15 +465,26 @@ impl BackupShard {
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
-struct BackupRaftState {
-    last_index: u64,
-    commit: u64,
-    preprocessed_index: u64,
+struct BackupRaftState(pub RaftState);
+
+impl ops::Deref for BackupRaftState {
+    type Target = RaftState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl ops::DerefMut for BackupRaftState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl BackupRaftState {
     fn faster_than(&self, other: &Self) -> bool {
-        (self.commit, self.preprocessed_index) > (other.commit, other.preprocessed_index)
+        (self.get_commit(), self.get_last_preprocessed_index())
+            > (other.get_commit(), other.get_last_preprocessed_index())
     }
 }
 
@@ -770,11 +785,7 @@ impl BackupCluster {
                     need_flush: need_flush_mem_table || need_initial_flush,
                     meta: ShardMeta::new(rf.get_engine_id(), &meta),
                     raw_meta: Some(meta),
-                    raft_state: BackupRaftState {
-                        last_index: raft_state.get_last_index(),
-                        commit: raft_state.get_hard_state().commit,
-                        preprocessed_index: raft_state.get_last_preprocessed_index(),
-                    },
+                    raft_state: BackupRaftState(raft_state),
                 };
                 info!(
                     "collect_prefix_shard: raft_last_index {:?}, {:?}",
@@ -883,7 +894,7 @@ impl BackupCluster {
             peers_last_indexes
                 .entry(shard.region_id)
                 .or_default()
-                .push(shard.raft_state.last_index);
+                .push(shard.raft_state.get_last_index());
             leader_shards
                 .entry(shard.region_id)
                 .and_modify(|old: &mut BackupShard| {
@@ -895,32 +906,34 @@ impl BackupCluster {
         }
 
         // Update commit by quorum of last_index
-        for mut shard in leader_shards.values_mut() {
+        for shard in leader_shards.values_mut() {
             let last_indexes = peers_last_indexes.remove(&shard.region_id).unwrap();
             let new_commit = get_quorum_last_index(last_indexes);
-            debug_assert!(new_commit >= shard.raft_state.commit);
-            if new_commit > shard.raft_state.commit {
+            debug_assert!(new_commit >= shard.raft_state.get_commit());
+            if new_commit > shard.raft_state.get_commit() {
                 info!(
-                    "Keyspace {} shard {} commit updated from {} to {}",
+                    "Keyspace {} shard {} commit update {} -> {}",
                     self.tag(),
                     shard.region_id,
-                    shard.raft_state.commit,
+                    shard.raft_state.get_commit(),
                     new_commit
                 );
-                shard.raft_state.commit = new_commit;
+                let mut hs = shard.raft_state.get_hard_state();
+                hs.set_commit(new_commit);
+                shard.raft_state.set_hard_state(&hs);
             }
 
-            // let mut kv_engine = None;
-            // if shard.raft_state.commit > shard.raft_state.preprocessed_index
-            // {     let rf_engine =
-            // self.raft_engines.get(&shard.store_id).cloned().unwrap();
-            //     if kv_engine.is_none() {
-            //         kv_engine = Some(
-            //             self.create_kv_engine_for_preprocess(shard.store_id,
-            // rf_engine.clone())?,         );
-            //     }
-            //     self.preprocess_shard(shard, rf_engine,
-            // kv_engine.as_ref().unwrap().clone()); }
+            if shard.raft_state.get_commit() > shard.raft_state.get_last_preprocessed_index() {
+                info!(
+                    "Keyspace {} shard {} need preprocess, commit {}, last_preprocessed_index {}",
+                    self.tag(),
+                    shard.region_id,
+                    shard.raft_state.get_commit(),
+                    shard.raft_state.get_last_preprocessed_index()
+                );
+
+                self.preprocess_shard(shard, self.raft_engines.get(&shard.store_id).unwrap())?;
+            }
         }
 
         let mut sorted_shards: Vec<u64> = leader_shards
@@ -1007,42 +1020,73 @@ impl BackupCluster {
     //
     //     Ok(kv_engine)
     // }
-    //
-    // fn preprocess_shard(
-    //     &self,
-    //     shard: &mut BackupShard,
-    //     rf_engine: RfEngine,
-    //     kv_engine: kvengine::Engine,
-    // ) {
-    //     let store_id = kv_engine.get_engine_id();
-    //     let engines = Engines {
-    //         kv: kv_engine,
-    //         raft: rf_engine,
-    //         meta_change_channel: Arc::new(Mutex::new(None)),
-    //         black_list: None,
-    //     };
-    //
-    //     let mut peer = metapb::Peer::default();
-    //     peer.set_store_id(store_id);
-    //     peer.set_id(shard.peer_id);
-    //     peer.set_role(PeerRole::Voter);
-    //
-    //     let mut region = metapb::Region::default();
-    //     region.set_id(shard.region_id);
-    //     region
-    //         .mut_region_epoch()
-    //         .set_version(shard.ver().get_version());
-    //     region.mut_peers().push(peer.clone());
-    //
-    //     let peer = rfstore::peer::Peer::new(
-    //         kv_engine.get_engine_id(),
-    //         rfstore::Config::default(),
-    //         engines,
-    //         &region,
-    //         peer,
-    //     )
-    //     .unwrap();
-    // }
+
+    fn preprocess_shard(&self, shard: &mut BackupShard, rf_engine: &RfEngine) -> Result<()> {
+        let mut preprocessor = PeerPreprocessor::new_from_backup_shard(shard);
+        let mut preprocess_ref = rfstore::store::peer::PeerPreprocessRef {
+            preprocessed_index: &mut preprocessor.preprocessed_index,
+            region: &mut preprocessor.region,
+            preprocessed_region: &mut preprocessor.preprocessed_region,
+            peer: &mut preprocessor.peer,
+            shard_meta: &mut preprocessor.shard_meta,
+            last_committed_split_idx: &mut preprocessor.last_committed_split_idx,
+            pending_truncate: &mut preprocessor.pending_truncate,
+            raft_hard_state: preprocessor.raft_hard_state.clone(),
+            raft_state: &mut preprocessor.raft_state,
+            pending_merge_state: &mut preprocessor.pending_merge_state,
+            first_no_kv_idx: &mut preprocessor.first_no_kv_idx,
+            last_no_kv_idx: &mut preprocessor.last_no_kv_idx,
+        };
+
+        let low_idx = shard.raft_state.get_last_preprocessed_index() + 1;
+        let high_idx = shard.raft_state.get_commit() + 1;
+        info!(
+            "Keyspace {} shard {} preprocess Raft log [{}, {})",
+            self.tag(),
+            shard.tag(),
+            low_idx,
+            high_idx
+        );
+
+        let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
+        let peer_id = shard.peer_id;
+        rf_engine
+            .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries)
+            .map_err(|e| -> Error {
+                let stats = rf_engine.get_peer_stats(peer_id);
+                let truncated_state = rfstore::store::load_raft_truncated_state(rf_engine, peer_id);
+                box_err!(
+                    "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
+                    shard.tag(),
+                    e,
+                    stats,
+                    truncated_state,
+                    low_idx,
+                    high_idx
+                )
+            })?;
+
+        let mut raft_wb = rfengine::WriteBatch::new();
+        let mut apply_msgs = ApplyMsgs::default();
+        let raft_cfg = rfstore::store::Config::default();
+        let mut destroying = HashSet::new();
+        let mut ctx = PreprocessContext {
+            store_id: shard.store_id,
+            kv: None,
+            raft: rf_engine,
+            raft_wb: &mut raft_wb,
+            apply_msgs: &mut apply_msgs,
+            cfg: &raft_cfg,
+            router: None,
+            destroying: &mut destroying,
+        };
+
+        for (pos, entry) in entries.into_iter().enumerate() {
+            let _ = preprocess_ref.preprocess_committed_entry(&mut ctx, pos, &entry);
+        }
+
+        Ok(())
+    }
 
     fn verify_shards(&self) -> Result<()> {
         debug_assert!(!self.sorted_shards.is_empty());
@@ -1868,6 +1912,59 @@ fn get_quorum_last_index(mut last_indexes: Vec<u64>) -> u64 {
     last_indexes.sort();
     let quorum_size = cmp::min(last_indexes.len(), QUORUM_REPLICAS);
     last_indexes[last_indexes.len() - quorum_size]
+}
+
+struct PeerPreprocessor {
+    preprocessed_index: u64,
+    region: metapb::Region,
+    preprocessed_region: Option<metapb::Region>,
+    peer: metapb::Peer,
+    shard_meta: Option<ShardMeta>,
+    last_committed_split_idx: u64,
+    pending_truncate: Option<(u64 /* term */, u64 /* index */)>,
+    raft_hard_state: eraftpb::HardState,
+    raft_state: RaftState,
+    pending_merge_state: Option<MergeState>,
+    first_no_kv_idx: u64,
+    last_no_kv_idx: u64,
+}
+
+impl PeerPreprocessor {
+    fn new_from_backup_shard(shard: &mut BackupShard) -> Self {
+        let peer = metapb::Peer {
+            id: shard.peer_id,
+            store_id: shard.store_id,
+            role: PeerRole::Voter,
+            ..Default::default()
+        };
+        let mut region = metapb::Region {
+            id: shard.region_id,
+            start_key: shard.start().to_vec(),
+            end_key: shard.end().to_vec(),
+            peers: vec![peer.clone()].into(),
+            ..Default::default()
+        };
+        region.set_region_epoch(metapb::RegionEpoch {
+            conf_ver: INIT_EPOCH_CONF_VER,
+            version: shard.ver(),
+            ..Default::default()
+        });
+        Self {
+            preprocessed_index: shard.raft_state.get_last_preprocessed_index(),
+            region,
+            preprocessed_region: None,
+            peer,
+            shard_meta: Some(shard.meta.clone()), // TODO: mem::take()
+            last_committed_split_idx: 0,
+            pending_truncate: None,
+            raft_hard_state: shard.raft_state.get_hard_state(),
+            raft_state: shard.raft_state.0,
+            pending_merge_state: None, /* get from RaftLocalState. See
+                                        * RecoverHandler::load_engine_meta. */
+            first_no_kv_idx: 0, // truncated ?
+            last_no_kv_idx: 0,  // truncated ?
+        }
+    }
 }
 
 #[cfg(test)]

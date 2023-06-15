@@ -78,10 +78,14 @@ impl RaftState {
         hs
     }
 
-    pub(crate) fn set_hard_state(&mut self, hs: &eraftpb::HardState) {
+    pub fn set_hard_state(&mut self, hs: &eraftpb::HardState) {
         self.term = hs.get_term();
         self.vote = hs.get_vote();
         self.commit = hs.get_commit();
+    }
+
+    pub fn get_commit(&self) -> u64 {
+        self.commit
     }
 
     pub fn get_last_index(&self) -> u64 {
@@ -94,7 +98,7 @@ impl RaftState {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct RaftTruncatedState {
+pub struct RaftTruncatedState {
     pub(crate) truncated_index: u64,
     pub(crate) truncated_index_term: u64,
 }
