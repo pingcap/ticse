@@ -2517,6 +2517,7 @@ fn compact_for_cf(
                             bt_builder.add_blob(key, blob_or_compressed_blob, need_recompress_blob);
                         let mut external_link = ExternalLink::new();
                         external_link.fid = bt_builder.get_fid();
+                        external_link.original_len = link.original_len;
                         external_link.len = len;
                         external_link.offset = offset;
                         sst_builder.add(key, &val, Some(external_link));
@@ -2529,6 +2530,7 @@ fn compact_for_cf(
                 let (offset, len) = bt_builder.add(key, &val);
                 let mut external_link = ExternalLink::new();
                 external_link.fid = bt_builder.get_fid();
+                external_link.original_len = val.value_len() as u32;
                 external_link.len = len;
                 external_link.offset = offset;
                 val.set_external_link();
