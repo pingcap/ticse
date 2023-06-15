@@ -411,13 +411,13 @@ impl PeerStorage {
         &mut self,
         ctx: &mut RaftContext,
         ready: &mut raft::Ready,
-        last_preprocessed_index: u64,
+        mut last_preprocessed_index: u64,
     ) -> Option<RestoreSnapResult> {
         let mut res = None;
         let prev_raft_state = self.raft_state;
         if !ready.snapshot().is_empty() {
             let prev_region = self.region().clone();
-            self.restore_snapshot(ready, ctx).unwrap();
+            last_preprocessed_index = self.restore_snapshot(ready, ctx).unwrap();
             let region = self.region.clone();
             res = Some(RestoreSnapResult {
                 prev_region,
@@ -429,7 +429,7 @@ impl PeerStorage {
             self.append(ready.take_entries(), &mut ctx.raft_wb);
         }
 
-        // Last index is 0 means the peer is created from raft message
+        // Not initialized means the peer is created from raft message
         // and has not applied snapshot yet, so skip persistent hard state.
         if self.is_initialized() {
             if let Some(hs) = ready.hs() {
@@ -455,7 +455,11 @@ impl PeerStorage {
             .set_state(self.peer_id, meta.id, &key, &self.raft_state.marshal());
     }
 
-    fn restore_snapshot(&mut self, ready: &Ready, ctx: &mut RaftContext) -> Result<()> {
+    fn restore_snapshot(
+        &mut self,
+        ready: &Ready,
+        ctx: &mut RaftContext,
+    ) -> Result<u64 /* last_preprocessed_index */> {
         info!(
             "{} peer storage restore snapshot, ready_number {}",
             self.tag(),
@@ -504,7 +508,7 @@ impl PeerStorage {
         self.region = region;
         self.snap_state = SnapState::Applying;
         self.restored_snapshot = Some((change_set, ready.number()));
-        Ok(())
+        Ok(self.raft_state.last_preprocessed_index)
     }
 
     fn append(&mut self, entries: Vec<eraftpb::Entry>, raft_wb: &mut rfengine::WriteBatch) {
