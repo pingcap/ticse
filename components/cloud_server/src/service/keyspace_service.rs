@@ -59,6 +59,7 @@ impl KeyspaceManagerService {
                             }
                         }
                     }
+                    debug!("watch gc safe point v2,done 01");
                 }
                 Err(err) => {
                     error!("watch safe point v2 error:{:?}", err);
