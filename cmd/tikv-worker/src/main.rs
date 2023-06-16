@@ -235,7 +235,7 @@ fn main() {
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
-        cache_fs.clone(),
+        s3fs.clone(),
         thread_pool.clone(),
         MAX_IN_MEM_SIZE,
     ));
