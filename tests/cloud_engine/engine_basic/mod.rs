@@ -116,18 +116,22 @@ fn test_cloud_store_reverse_scan() {
     let region_id = client.get_region_id(&[]);
     let engine = cluster.get_kvengine(node_id);
     let snapshot = engine.get_snap_access(region_id).unwrap();
-    let iter = snapshot.new_iterator(0, true, false, None, true);
-    let lower_bound = Some(i_to_key(2).into());
-    let upper_bound = Some(i_to_key(5).into());
-    let mut scanner =
-        CloudStoreScanner::new(iter, Statistics::default(), lower_bound, upper_bound, false);
-    let (key, _) = scanner.next().unwrap().unwrap();
-    assert_eq!(key.into_raw().unwrap(), i_to_key(4));
-    let (key, _) = scanner.next().unwrap().unwrap();
-    assert_eq!(key.into_raw().unwrap(), i_to_key(3));
-    let (key, _) = scanner.next().unwrap().unwrap();
-    assert_eq!(key.into_raw().unwrap(), i_to_key(2));
-    assert!(scanner.next().unwrap().is_none());
+    for rev in vec![true, false] {
+        let iter = snapshot.new_iterator(0, rev, false, None, true);
+        let lower_bound = Some(i_to_key(2).into());
+        let upper_bound = Some(i_to_key(5).into());
+        let mut scanner =
+            CloudStoreScanner::new(iter, Statistics::default(), lower_bound, upper_bound, false);
+        let mut indices = vec![2, 3, 4];
+        if rev {
+            indices.reverse();
+        }
+        for i in indices {
+            let (key, _) = scanner.next().unwrap().unwrap();
+            assert_eq!(key.into_raw().unwrap(), i_to_key(i));
+        }
+        assert!(scanner.next().unwrap().is_none());
+    }
 }
 
 fn sleep() {
