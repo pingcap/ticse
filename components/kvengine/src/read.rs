@@ -209,7 +209,8 @@ impl SnapAccessCore {
                 let tx = result_tx.clone();
                 runtime.spawn(async move {
                     let res = fs.read_file(id, opts).await;
-                    tx.send(res.map(|data| (id, level, Some(data)))).unwrap();
+                    tx.send(res.map(|data| (id, level, Some(data))))
+                        .expect("send file data failed");
                 });
             }
             msg_count += 1;
