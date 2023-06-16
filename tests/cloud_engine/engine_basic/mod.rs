@@ -116,7 +116,7 @@ fn test_cloud_store_reverse_scan() {
     let region_id = client.get_region_id(&[]);
     let engine = cluster.get_kvengine(node_id);
     let snapshot = engine.get_snap_access(region_id).unwrap();
-    for rev in vec![true, false] {
+    for rev in [true, false] {
         let iter = snapshot.new_iterator(0, rev, false, None, true);
         let lower_bound = Some(i_to_key(2).into());
         let upper_bound = Some(i_to_key(5).into());
