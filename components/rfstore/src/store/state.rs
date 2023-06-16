@@ -95,6 +95,10 @@ impl RaftState {
     pub fn get_last_preprocessed_index(&self) -> u64 {
         self.last_preprocessed_index
     }
+
+    pub fn set_last_preprocessed_index(&mut self, last_preprocessed_index: u64) {
+        self.last_preprocessed_index = last_preprocessed_index;
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]

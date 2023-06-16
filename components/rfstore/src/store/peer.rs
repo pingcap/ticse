@@ -1634,8 +1634,7 @@ impl Peer {
             }
         }
         for (pos, entry) in committed_entries.iter().enumerate() {
-            let mut preprocess_ctx = PreprocessContext::from_raft_context(ctx);
-            let split_entries = self.preprocess_committed_entry(&mut preprocess_ctx, pos, entry);
+            let split_entries = self.preprocess_committed_entry(ctx, pos, entry);
             if split_entries {
                 let (first, second) = committed_entries.split_at(pos);
                 self.build_apply_msg(ctx, first.to_vec(), None);
@@ -1697,12 +1696,13 @@ impl Peer {
 
     pub(crate) fn preprocess_committed_entry(
         &mut self,
-        ctx: &mut PreprocessContext<'_>,
+        ctx: &mut RaftContext,
         pos: usize,
         entry: &Entry,
     ) -> bool {
+        let mut preprocess_ctx = PreprocessContext::from_raft_context(ctx);
         let mut preprocessor = PeerPreprocessRef::from_peer(self);
-        preprocessor.preprocess_committed_entry(ctx, pos, entry)
+        preprocessor.preprocess_committed_entry(&mut preprocess_ctx, pos, entry)
     }
 }
 
@@ -3722,7 +3722,7 @@ impl<'a> PeerPreprocessRef<'a> {
     }
 
     // Note: duplicated with `PeerStorage::write_raft_state`.
-    fn write_raft_state(&mut self, ctx: &mut PreprocessContext<'_>) {
+    pub fn write_raft_state(&mut self, ctx: &mut PreprocessContext<'_>) {
         // The meta's version is the latest region version, use it to persist raft
         // state.
         let meta = self.shard_meta.as_ref().unwrap();

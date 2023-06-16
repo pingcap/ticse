@@ -27,9 +27,7 @@ use protobuf::Message;
 use raft::eraftpb;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
-use rfstore::store::{
-    state::RaftState, ApplyMsgs, PreprocessContext, StoreMsg, INIT_EPOCH_CONF_VER,
-};
+use rfstore::store::{state::RaftState, ApplyMsgs, PreprocessContext, StoreMsg};
 use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
@@ -483,8 +481,15 @@ impl ops::DerefMut for BackupRaftState {
 
 impl BackupRaftState {
     fn faster_than(&self, other: &Self) -> bool {
-        (self.get_commit(), self.get_last_preprocessed_index())
-            > (other.get_commit(), other.get_last_preprocessed_index())
+        (
+            self.get_last_index(),
+            self.get_commit(),
+            self.get_last_preprocessed_index(),
+        ) > (
+            other.get_last_index(),
+            other.get_commit(),
+            other.get_last_preprocessed_index(),
+        )
     }
 }
 
@@ -765,31 +770,60 @@ impl BackupCluster {
                     first_inner_key_off = Some(snap.inner_key_off);
                 }
 
-                let raft_last_index = rf.get_last_index(peer_id);
-                let need_flush_mem_table = raft_last_index.map_or(false, |last_idx| {
-                    assert!(last_idx >= snap.get_data_sequence());
-                    last_idx > snap.get_data_sequence()
-                });
-                let need_initial_flush = meta.has_parent();
-
-                let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
-                let shard = BackupShard {
-                    region_id,
-                    store_id,
-                    peer_id,
-                    need_flush: need_flush_mem_table || need_initial_flush,
-                    meta: ShardMeta::new(rf.get_engine_id(), &meta),
-                    raw_meta: Some(meta),
-                    raft_state: BackupRaftState(raft_state),
-                };
-                info!(
-                    "collect_prefix_shard: raft_last_index {:?}, {:?}",
-                    raft_last_index, shard
-                );
+                // let raft_last_index = rf.get_last_index(peer_id);
+                // let need_flush_mem_table = raft_last_index.map_or(false, |last_idx| {
+                //     assert!(last_idx >= snap.get_data_sequence());
+                //     last_idx > snap.get_data_sequence()
+                // });
+                // let need_initial_flush = meta.has_parent();
+                //
+                // let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
+                // let shard = BackupShard {
+                //     region_id,
+                //     store_id,
+                //     peer_id,
+                //     need_flush: need_flush_mem_table || need_initial_flush,
+                //     meta: ShardMeta::new(rf.get_engine_id(), &meta),
+                //     raw_meta: Some(meta),
+                //     raft_state: BackupRaftState(raft_state),
+                // };
+                let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta);
                 prefix_shards.push(shard);
             }
         }
         prefix_shards
+    }
+
+    fn create_backup_shard(
+        rf: &RfEngine,
+        store_id: u64,
+        region_id: u64,
+        peer_id: u64,
+        meta: kvenginepb::ChangeSet,
+    ) -> BackupShard {
+        let snap = meta.get_snapshot();
+        let raft_last_index = rf.get_last_index(peer_id);
+        let need_flush_mem_table = raft_last_index.map_or(false, |last_idx| {
+            assert!(last_idx >= snap.get_data_sequence());
+            last_idx > snap.get_data_sequence()
+        });
+        let need_initial_flush = meta.has_parent();
+
+        let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
+        let shard = BackupShard {
+            region_id,
+            store_id,
+            peer_id,
+            need_flush: need_flush_mem_table || need_initial_flush,
+            meta: ShardMeta::new(rf.get_engine_id(), &meta),
+            raw_meta: Some(meta),
+            raft_state: BackupRaftState(raft_state),
+        };
+        info!(
+            "create_backup_shard: raft_last_index {:?}, {:?}",
+            raft_last_index, shard
+        );
+        shard
     }
 
     fn load_shards(&mut self) -> Result<()> {
@@ -900,24 +934,28 @@ impl BackupCluster {
                 .or_insert(shard);
         }
 
-        // Update commit by quorum of last_index
         for shard in leader_shards.values_mut() {
-            let last_indexes = peers_last_indexes.remove(&shard.region_id).unwrap();
-            let new_commit = get_quorum_last_index(last_indexes);
-            debug_assert!(new_commit >= shard.raft_state.get_commit());
-            if new_commit > shard.raft_state.get_commit() {
+            let mut last_indexes = peers_last_indexes.remove(&shard.region_id).unwrap();
+
+            // There is chance that `raft_state.commit` is not up-to-date.
+            // We infer the real commit index by quorum of `last_index`.
+            let mut commit_idx_updated = false;
+            let quorum_last_idx = get_quorum_last_index(last_indexes.as_mut_slice());
+            if quorum_last_idx > shard.raft_state.get_commit() {
                 info!(
-                    "Keyspace {} shard {} commit update {} -> {}",
+                    "Keyspace {} shard {} update commit_index by quorum: {} -> {}",
                     self.tag(),
                     shard.region_id,
                     shard.raft_state.get_commit(),
-                    new_commit
+                    quorum_last_idx
                 );
                 let mut hs = shard.raft_state.get_hard_state();
-                hs.set_commit(new_commit);
+                hs.set_commit(quorum_last_idx);
                 shard.raft_state.set_hard_state(&hs);
+                commit_idx_updated = true;
             }
 
+            // Preprocess if needed.
             if shard.raft_state.get_commit() > shard.raft_state.get_last_preprocessed_index() {
                 info!(
                     "Keyspace {} shard {} need preprocess, commit {}, last_preprocessed_index {}",
@@ -926,8 +964,8 @@ impl BackupCluster {
                     shard.raft_state.get_commit(),
                     shard.raft_state.get_last_preprocessed_index()
                 );
-
-                self.preprocess_shard(shard, self.raft_engines.get(&shard.store_id).unwrap())?;
+                let rf_engine = self.raft_engines.get(&shard.store_id).unwrap();
+                self.preprocess_shard(rf_engine, shard, commit_idx_updated)?;
             }
         }
 
@@ -989,8 +1027,13 @@ impl BackupCluster {
         Ok((leader_shards, sorted_shards))
     }
 
-    fn preprocess_shard(&self, shard: &mut BackupShard, rf_engine: &RfEngine) -> Result<()> {
-        let mut preprocessor = PeerPreprocessor::new_from_backup_shard(shard);
+    fn preprocess_shard(
+        &self,
+        rf_engine: &RfEngine,
+        shard: &mut BackupShard,
+        commit_idx_updated: bool,
+    ) -> Result<()> {
+        let mut preprocessor = PeerPreprocessor::new_from_backup_shard(rf_engine, shard);
         let mut preprocess_ref = rfstore::store::peer::PeerPreprocessRef {
             preprocessed_index: &mut preprocessor.preprocessed_index,
             region: &mut preprocessor.region,
@@ -1009,11 +1052,12 @@ impl BackupCluster {
         let low_idx = shard.raft_state.get_last_preprocessed_index() + 1;
         let high_idx = shard.raft_state.get_commit() + 1;
         info!(
-            "Keyspace {} shard {} preprocess Raft log [{}, {})",
+            "Keyspace {} shard {} preprocess Raft log [{}, {}), raft_state {:?}",
             self.tag(),
             shard.tag(),
             low_idx,
-            high_idx
+            high_idx,
+            preprocess_ref.raft_state,
         );
 
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
@@ -1049,12 +1093,47 @@ impl BackupCluster {
             destroying: &mut destroying,
         };
 
+        if commit_idx_updated {
+            preprocess_ref.write_raft_state(&mut ctx); // update `commit` to rf_engine.
+        }
+
         for (pos, entry) in entries.into_iter().enumerate() {
             let _ = preprocess_ref.preprocess_committed_entry(&mut ctx, pos, &entry);
         }
+        preprocess_ref
+            .raft_state
+            .set_last_preprocessed_index(*preprocess_ref.preprocessed_index);
+        preprocess_ref.write_raft_state(&mut ctx); // update `last_preprocessed_index` to rf_engine.
+        rf_engine.apply(&mut raft_wb); // Do not need persist.
 
-        // TODO: last_preprocessed_index, raft_wb
+        // In-place update shard, other than get a new one from rf_engine.
+        let meta = load_rf_engine_meta(rf_engine, peer_id).unwrap();
+        let new_shard =
+            Self::create_backup_shard(rf_engine, shard.store_id, shard.region_id, peer_id, meta);
 
+        info!(
+            "Keyspace {} preprocessed shard {}, old {:?}, new {:?}",
+            self.tag(),
+            shard.tag(),
+            shard,
+            new_shard
+        );
+        assert_eq!(
+            shard.raft_state.get_commit(),
+            new_shard.raft_state.get_commit(),
+            "Keyspace {} shard {} preprocess: commit_index not match",
+            self.tag(),
+            shard.tag(),
+        );
+        assert_eq!(
+            new_shard.raft_state.get_commit(),
+            new_shard.raft_state.get_last_preprocessed_index(),
+            "Keyspace {} shard {} preprocess: last_preprocessed_index not match",
+            self.tag(),
+            shard.tag(),
+        );
+
+        *shard = new_shard;
         Ok(())
     }
 
@@ -1878,7 +1957,7 @@ fn make_keyspace_tag(source_keyspace_id: u32, target_keyspace_id: u32) -> String
     format!("{}->{}", source_keyspace_id, target_keyspace_id)
 }
 
-fn get_quorum_last_index(mut last_indexes: Vec<u64>) -> u64 {
+fn get_quorum_last_index(last_indexes: &mut [u64]) -> u64 {
     last_indexes.sort();
     let quorum_size = cmp::min(last_indexes.len(), QUORUM_REPLICAS);
     last_indexes[last_indexes.len() - quorum_size]
@@ -1900,25 +1979,22 @@ struct PeerPreprocessor {
 }
 
 impl PeerPreprocessor {
-    fn new_from_backup_shard(shard: &mut BackupShard) -> Self {
+    fn new_from_backup_shard(rf_engine: &RfEngine, shard: &mut BackupShard) -> Self {
         let peer = metapb::Peer {
             id: shard.peer_id,
             store_id: shard.store_id,
             role: PeerRole::Voter,
             ..Default::default()
         };
-        let mut region = metapb::Region {
-            id: shard.region_id,
-            start_key: shard.start().to_vec(),
-            end_key: shard.end().to_vec(),
-            peers: vec![peer.clone()].into(),
-            ..Default::default()
-        };
-        region.set_region_epoch(metapb::RegionEpoch {
-            conf_ver: INIT_EPOCH_CONF_VER,
-            version: shard.ver(),
-            ..Default::default()
-        });
+        let mut region_state = rf_engine
+            .load_region_state(shard.peer_id, shard.ver())
+            .unwrap_or_else(|| {
+                panic!("failed to load region state for peer {}", shard.peer_id);
+            });
+        let region = region_state.take_region();
+        let merge_state = region_state
+            .has_merge_state()
+            .then(|| region_state.take_merge_state());
         Self {
             preprocessed_index: shard.raft_state.get_last_preprocessed_index(),
             region,
@@ -1929,8 +2005,7 @@ impl PeerPreprocessor {
             pending_truncate: None,
             raft_hard_state: shard.raft_state.get_hard_state(),
             raft_state: shard.raft_state.0,
-            pending_merge_state: None, /* get from RaftLocalState. See
-                                        * RecoverHandler::load_engine_meta. */
+            pending_merge_state: merge_state,
             first_no_kv_idx: 0, // truncated ?
             last_no_kv_idx: 0,  // truncated ?
         }
@@ -2284,6 +2359,31 @@ mod tests {
             insert(&mut mr, 53, 54);
             insert(&mut mr, 0, 42);
             assert_eq!(mr, new_ranges(&[(0, 43), (50, 51), (53, 54)]));
+        }
+    }
+
+    #[test]
+    fn test_get_quorum_last_index() {
+        let cases = vec![
+            (vec![1], 1),
+            (vec![2, 1], 1),
+            (vec![1, 2], 1),
+            (vec![2, 2], 2),
+            (vec![1, 2, 3], 2),
+            (vec![3, 2, 1], 2),
+            (vec![3, 1, 3], 3),
+            (vec![3, 3, 3], 3),
+            (vec![4, 3, 3], 3),
+            (vec![4, 3, 4, 3], 4), // replicas = 3, quorum = 2
+        ];
+
+        for (i, (mut last_indexes, quorum_idx)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                get_quorum_last_index(last_indexes.as_mut_slice()),
+                quorum_idx,
+                "#{}",
+                i
+            );
         }
     }
 }
