@@ -3,6 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use futures::{compat::Future01CompatExt, StreamExt};
+use futures::{future, select, FutureExt};
 use kvproto::pdpb::EventType;
 use pd_client::PdClient;
 use tikv_util::{error, timer::GLOBAL_TIMER_HANDLE};
@@ -68,6 +69,68 @@ impl KeyspaceManagerService {
                         .compat()
                         .await;
                 }
+            }
+            debug!("watch gc safe point v2,done");
+        }
+    }
+
+    pub async fn watch_gc_safepoint_v3(&mut self) {
+        let mut is_shutdown = false;
+        loop {
+            match self.pd_client.watch_gc_safepoint_v2(self.revision) {
+                Ok(mut stream) => {
+                    loop {
+                        select! {
+                            result = stream.next().fuse() => {
+                                if let Some(result) = result {
+                                    match result {
+                                        Ok(r) => {
+                                            self.revision = r.get_revision();
+                                            r.get_events().iter()
+                                            .for_each(|item| match item.get_type() {
+                                                EventType::Put => {
+                                                    let keyspace_id = item.get_keyspace_id();
+                                                    let gc_safe_point =item.get_safe_point();
+                                                    debug!("watch safe point v2 changes, keyspace_id:{},gc_safe_point:{}", keyspace_id,gc_safe_point);
+                                                    self.pd_client.update_keyspace_gc_safepoint_v2(keyspace_id, gc_safe_point);
+                                                },
+                                                EventType::Delete => {
+                                                    let keyspace_id = item.get_keyspace_id();
+                                                    self.pd_client.remove_keyspace_gc_safepoint_v2(keyspace_id);
+                                                    debug!("watch safe point v2 deleted, keyspace_id:{}", keyspace_id);
+                                                }
+                                            });
+                                        },
+                                        Err(err) => {
+                                            error!("watch safe point v2 response error:{:?}", err);
+                                            let _ = GLOBAL_TIMER_HANDLE
+                                                .delay(std::time::Instant::now() + RETRY_INTERVAL)
+                                                .compat()
+                                                .await;
+                                        }
+                                    }
+                                }
+                            },
+                            _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
+                                if tikv_util::thread_group::is_shutdown(!cfg!(test)) {
+                                    is_shutdown=true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    debug!("watch gc safe point v2,done 01");
+                }
+                Err(err) => {
+                    error!("watch safe point v2 error:{:?}", err);
+                    let _ = GLOBAL_TIMER_HANDLE
+                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
+                        .compat()
+                        .await;
+                }
+            }
+            if is_shutdown {
+                break;
             }
             debug!("watch gc safe point v2,done");
         }
