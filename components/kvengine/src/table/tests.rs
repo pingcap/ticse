@@ -447,7 +447,7 @@ mod tests {
         assert!(v.value_len() > size_of::<ExternalLink>() + v.user_meta_len());
         v.set_external_link();
         let (offset, len) = blob_builder.add(k.as_bytes(), v);
-        ExternalLink::new(blob_fid, offset, v.value_len() as u32, len)
+        ExternalLink::new(blob_fid, offset, len, v.value_len() as u32)
     }
 
     #[cfg(test)]

@@ -87,10 +87,10 @@ pub struct ExternalLink {
     pub(crate) fid: u64,
     /// Absolute offset within the file. Apparently SST max size is <= 4GB.
     pub(crate) offset: BlobOffset,
-    /// Original value length.
-    pub(crate) original_len: ValueLength,
     /// Compressed value length.
     pub(crate) len: ValueLength,
+    /// Original value length.
+    pub(crate) original_len: ValueLength,
 }
 
 pub struct Version(pub u64);
@@ -110,8 +110,8 @@ impl ExternalLink {
     pub(crate) fn new(
         fid: u64,
         offset: BlobOffset,
-        original_len: ValueLength,
         len: ValueLength,
+        original_len: ValueLength,
     ) -> Self {
         Self {
             fid,
@@ -127,14 +127,14 @@ impl ExternalLink {
         offset += size_of::<u64>();
         let file_offset = LittleEndian::read_u32(&buf[offset..]);
         offset += size_of::<BlobOffset>();
-        let original_len = LittleEndian::read_u32(&buf[offset..]);
-        offset += size_of::<ValueLength>();
         let len = LittleEndian::read_u32(&buf[offset..]);
+        offset += size_of::<ValueLength>();
+        let original_len = LittleEndian::read_u32(&buf[offset..]);
         Self {
             fid,
             offset: file_offset,
-            original_len,
             len,
+            original_len,
         }
     }
 
@@ -144,9 +144,9 @@ impl ExternalLink {
         offset += size_of::<u64>();
         LittleEndian::write_u32(&mut buf[offset..], self.offset);
         offset += size_of::<BlobOffset>();
-        LittleEndian::write_u32(&mut buf[offset..], self.original_len);
-        offset += size_of::<ValueLength>();
         LittleEndian::write_u32(&mut buf[offset..], self.len);
+        offset += size_of::<ValueLength>();
+        LittleEndian::write_u32(&mut buf[offset..], self.original_len);
     }
 
     fn size_of() -> usize {
