@@ -72,6 +72,7 @@ pub struct RestoreSnapResult {
     pub prev_region: metapb::Region,
     pub region: metapb::Region,
     pub destroyed_regions: Vec<metapb::Region>,
+    pub snap_last_index: u64,
 }
 
 pub(crate) struct PeerStorage {
@@ -423,6 +424,7 @@ impl PeerStorage {
                 prev_region,
                 region,
                 destroyed_regions: vec![],
+                snap_last_index: ready.snapshot().get_metadata().get_index(),
             })
         }
         if !ready.entries().is_empty() {
