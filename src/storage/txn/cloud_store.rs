@@ -108,6 +108,10 @@ impl<S: Snapshot> CloudStore<S> {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.snapshot.get_start_key().is_empty() && self.snapshot.get_end_key().is_empty()
+    }
+
     fn get_inner<'a>(
         user_key: &Key,
         snap: &'a kvengine::SnapAccess,
@@ -157,21 +161,7 @@ impl<S: Snapshot> CloudStore<S> {
         upper_bound: Option<Bytes>,
         stats: &mut Statistics,
     ) -> mvcc::Result<()> {
-        if lock_iter.is_reverse() {
-            if let Some(lower) = lower_bound {
-                lock_iter.set_bound(lower, false);
-            }
-            if let Some(upper) = upper_bound {
-                lock_iter.seek(upper.chunk());
-            }
-        } else {
-            if let Some(upper) = upper_bound {
-                lock_iter.set_bound(upper, false);
-            }
-            if let Some(lower) = lower_bound {
-                lock_iter.seek(lower.chunk());
-            }
-        }
+        CloudStoreScanner::init_iter(&mut lock_iter, &lower_bound, &upper_bound);
         stats.lock.seek += 1;
         while lock_iter.valid() {
             let raw_key = lock_iter.key();
@@ -195,6 +185,25 @@ impl<S: Snapshot> CloudStore<S> {
         Ok(())
     }
 
+    pub fn check_locks_in_range(&self, lower_bound: &[u8], upper_bound: &[u8]) -> Result<()> {
+        let lower_bound = txn_types::Key::from_raw_maybe_unbounded(lower_bound);
+        let upper_bound = txn_types::Key::from_raw_maybe_unbounded(upper_bound);
+        let lower_bound = lower_bound.map(|k| Bytes::from(k.to_raw().unwrap()));
+        let upper_bound = upper_bound.map(|k| Bytes::from(k.to_raw().unwrap()));
+        self.verify_range(&lower_bound, &upper_bound)?;
+        let mut stats = Statistics::default();
+        let iter =
+            self.snapshot
+                .new_iterator(LOCK_CF, false, false, Some(self.start_ts), self.fill_cache);
+        self.check_locks(iter, lower_bound, upper_bound, &mut stats)?;
+        Ok(())
+    }
+
+    pub fn new_memtable_iterator(&self) -> kvengine::read::Iterator {
+        self.snapshot
+            .new_memtable_iterator(WRITE_CF, false, false, Some(self.start_ts))
+    }
+
     fn scanner_inner(
         &self,
         desc: bool,
@@ -202,8 +211,14 @@ impl<S: Snapshot> CloudStore<S> {
         upper_bound: Option<Key>,
         output_delete: bool,
     ) -> Result<CloudStoreScanner> {
-        let lower_bound = lower_bound.map(|k| Bytes::from(k.to_raw().unwrap()));
-        let upper_bound = upper_bound.map(|k| Bytes::from(k.to_raw().unwrap()));
+        let (lower_bound, upper_bound) = if !self.is_empty() {
+            (
+                lower_bound.map(|k| Bytes::from(k.to_raw().unwrap())),
+                upper_bound.map(|k| Bytes::from(k.to_raw().unwrap())),
+            )
+        } else {
+            (None, None)
+        };
         self.verify_range(&lower_bound, &upper_bound)?;
         let mut stats = Statistics::default();
         let lock_iter = self
@@ -218,15 +233,13 @@ impl<S: Snapshot> CloudStore<S> {
         let iter =
             self.snapshot
                 .new_iterator(WRITE_CF, desc, false, Some(self.start_ts), self.fill_cache);
-        Ok(CloudStoreScanner {
+        Ok(CloudStoreScanner::new(
             iter,
-            desc,
             stats,
-            is_started: false,
             lower_bound,
             upper_bound,
             output_delete,
-        })
+        ))
     }
 
     fn verify_range(&self, lower_bound: &Option<Bytes>, upper_bound: &Option<Bytes>) -> Result<()> {
@@ -268,32 +281,61 @@ pub struct CloudStoreScanner {
     is_started: bool,
     lower_bound: Option<Bytes>,
     upper_bound: Option<Bytes>,
-    desc: bool,
     output_delete: bool,
 }
 
 impl CloudStoreScanner {
-    fn init(&mut self) {
-        self.stats.write.seek += 1;
-        if self.desc {
-            if let Some(lower) = &self.lower_bound {
-                self.iter.set_bound(lower.clone(), false);
+    pub fn new(
+        iter: kvengine::read::Iterator,
+        stats: Statistics,
+        lower_bound: Option<Bytes>,
+        upper_bound: Option<Bytes>,
+        output_delete: bool,
+    ) -> Self {
+        Self {
+            iter,
+            stats,
+            is_started: false,
+            lower_bound,
+            upper_bound,
+            output_delete,
+        }
+    }
+
+    fn init_iter(
+        iter: &mut kvengine::read::Iterator,
+        lower_bound: &Option<Bytes>,
+        upper_bound: &Option<Bytes>,
+    ) {
+        if iter.is_reverse() {
+            if let Some(lower) = lower_bound {
+                // the lower bound is always inclusive even in reverse scan.
+                iter.set_bound(lower.clone(), true);
             }
-            if let Some(upper) = &self.upper_bound {
-                self.iter.seek(upper.chunk());
+            if let Some(upper) = upper_bound {
+                iter.seek(upper.chunk());
+                // the upper bound is exclusive, so we need to skip it
+                if iter.valid() && iter.key().chunk() == upper.chunk() {
+                    iter.next();
+                }
             } else {
-                self.iter.rewind();
+                iter.rewind();
             }
         } else {
-            if let Some(upper) = &self.upper_bound {
-                self.iter.set_bound(upper.clone(), false);
+            if let Some(upper) = upper_bound {
+                iter.set_bound(upper.clone(), false);
             }
-            if let Some(lower) = &self.lower_bound {
-                self.iter.seek(lower.chunk());
+            if let Some(lower) = lower_bound {
+                iter.seek(lower.chunk());
             } else {
-                self.iter.rewind();
+                iter.rewind();
             }
         }
+    }
+
+    fn init(&mut self) {
+        self.stats.write.seek += 1;
+        Self::init_iter(&mut self.iter, &self.lower_bound, &self.upper_bound);
     }
 
     fn next_inner(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
@@ -325,6 +367,12 @@ impl CloudStoreScanner {
             self.iter.next();
             continue;
         }
+    }
+
+    pub fn next_with_user_meta(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
+        Ok(self
+            .next_inner()?
+            .map(|(key, user_meta, val)| (key, user_meta, val)))
     }
 }
 
