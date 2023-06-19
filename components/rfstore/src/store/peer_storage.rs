@@ -27,8 +27,8 @@ use tikv_util::{box_err, debug, info};
 use crate::{
     errors::*,
     store::{
-        Engines, PeerTag, PreprocessContext, RaftApplyState, RaftContext, RaftState,
-        RaftTruncatedState, RegionIdVer, TERM_KEY,
+        Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
+        TERM_KEY,
     },
 };
 
@@ -72,7 +72,6 @@ pub struct RestoreSnapResult {
     pub prev_region: metapb::Region,
     pub region: metapb::Region,
     pub destroyed_regions: Vec<metapb::Region>,
-    pub snap_last_index: u64,
 }
 
 pub(crate) struct PeerStorage {
@@ -424,7 +423,6 @@ impl PeerStorage {
                 prev_region,
                 region,
                 destroyed_regions: vec![],
-                snap_last_index: ready.snapshot().get_metadata().get_index(),
             })
         }
         if !ready.entries().is_empty() {
@@ -437,28 +435,34 @@ impl PeerStorage {
             if let Some(hs) = ready.hs() {
                 self.raft_state.set_hard_state(hs);
             }
-            // When there is snapshot, `restore_snapshot` will set `last_preprocessed_index`
-            // to the last index of snapshot.
-            if ready.snapshot().is_empty() {
-                self.raft_state.last_preprocessed_index = last_preprocessed_index;
-            }
+            self.raft_state.last_preprocessed_index = last_preprocessed_index;
         }
         if prev_raft_state != self.raft_state || !ready.snapshot().is_empty() {
-            self.write_raft_state(&mut PreprocessContext::from_raft_context(ctx));
+            self.write_raft_state(ctx);
         }
         res
     }
 
-    pub fn write_raft_state(&mut self, ctx: &mut PreprocessContext<'_>) {
+    pub fn write_raft_state(&mut self, ctx: &mut RaftContext) {
+        debug!("{} write raft state {:?}", self.tag(), self.raft_state);
+        Self::write_raft_state_impl(
+            &mut ctx.raft_wb,
+            self.peer_id,
+            self.shard_meta.as_ref().unwrap(),
+            &self.raft_state,
+        );
+    }
+
+    pub(crate) fn write_raft_state_impl(
+        raft_wb: &mut rfengine::WriteBatch,
+        peer_id: u64,
+        meta: &ShardMeta,
+        raft_state: &RaftState,
+    ) {
         // The meta's version is the latest region version, use it to persist raft
         // state.
-        let meta = self.shard_meta.as_ref().unwrap();
-        let id_ver = RegionIdVer::new(meta.id, meta.ver);
-        let tag = PeerTag::new(ctx.store_id(), id_ver);
-        info!("{} write raft state {:?}", tag, self.raft_state);
         let key = raft_state_key(meta.ver);
-        ctx.raft_wb
-            .set_state(self.peer_id, meta.id, &key, &self.raft_state.marshal());
+        raft_wb.set_state(peer_id, meta.id, &key, &raft_state.marshal());
     }
 
     fn restore_snapshot(&mut self, ready: &Ready, ctx: &mut RaftContext) -> Result<()> {
@@ -524,10 +528,6 @@ impl PeerStorage {
         self.raft_state.last_index = last_entry.get_index();
         self.last_term = last_entry.get_term();
     }
-
-    // pub(crate) fn mut_engine_meta(&mut self) -> &mut ShardMeta {
-    //     self.shard_meta.as_mut().unwrap()
-    // }
 
     pub(crate) fn parent_id(&self) -> Option<u64> {
         self.shard_meta
@@ -741,7 +741,7 @@ pub fn load_last_peer_state(raft: &rfengine::RfEngine, peer_id: u64) -> Option<R
         })
 }
 
-pub fn load_raft_truncated_state(
+pub(crate) fn load_raft_truncated_state(
     raft: &rfengine::RfEngine,
     peer_id: u64,
 ) -> Option<RaftTruncatedState> {
