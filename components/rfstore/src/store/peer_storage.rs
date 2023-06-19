@@ -72,6 +72,8 @@ pub struct RestoreSnapResult {
     pub prev_region: metapb::Region,
     pub region: metapb::Region,
     pub destroyed_regions: Vec<metapb::Region>,
+    // `snap_last_index` is the last index of snapshot.
+    pub snap_last_index: u64,
 }
 
 pub(crate) struct PeerStorage {
@@ -411,18 +413,19 @@ impl PeerStorage {
         &mut self,
         ctx: &mut RaftContext,
         ready: &mut raft::Ready,
-        mut last_preprocessed_index: u64,
+        last_preprocessed_index: u64,
     ) -> Option<RestoreSnapResult> {
         let mut res = None;
         let prev_raft_state = self.raft_state;
         if !ready.snapshot().is_empty() {
             let prev_region = self.region().clone();
-            last_preprocessed_index = self.restore_snapshot(ready, ctx).unwrap();
+            self.restore_snapshot(ready, ctx).unwrap();
             let region = self.region.clone();
             res = Some(RestoreSnapResult {
                 prev_region,
                 region,
                 destroyed_regions: vec![],
+                snap_last_index: ready.snapshot().get_metadata().get_index(),
             })
         }
         if !ready.entries().is_empty() {
@@ -435,7 +438,11 @@ impl PeerStorage {
             if let Some(hs) = ready.hs() {
                 self.raft_state.set_hard_state(hs);
             }
-            self.raft_state.last_preprocessed_index = last_preprocessed_index;
+            // When there is snapshot, `self.restore_snapshot` will set
+            // `last_preprocessed_index` to the last index of snapshot.
+            if ready.snapshot().is_empty() {
+                self.raft_state.last_preprocessed_index = last_preprocessed_index;
+            }
         }
         if prev_raft_state != self.raft_state || !ready.snapshot().is_empty() {
             self.write_raft_state(ctx);
@@ -455,11 +462,7 @@ impl PeerStorage {
             .set_state(self.peer_id, meta.id, &key, &self.raft_state.marshal());
     }
 
-    fn restore_snapshot(
-        &mut self,
-        ready: &Ready,
-        ctx: &mut RaftContext,
-    ) -> Result<u64 /* last_preprocessed_index */> {
+    fn restore_snapshot(&mut self, ready: &Ready, ctx: &mut RaftContext) -> Result<()> {
         info!(
             "{} peer storage restore snapshot, ready_number {}",
             self.tag(),
@@ -508,7 +511,7 @@ impl PeerStorage {
         self.region = region;
         self.snap_state = SnapState::Applying;
         self.restored_snapshot = Some((change_set, ready.number()));
-        Ok(self.raft_state.last_preprocessed_index)
+        Ok(())
     }
 
     fn append(&mut self, entries: Vec<eraftpb::Entry>, raft_wb: &mut rfengine::WriteBatch) {
