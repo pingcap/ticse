@@ -195,6 +195,7 @@ fn main() {
         dfs_config.s3_bucket,
     ));
 
+    // CacheFs is only used for remote coprocessor.
     let cache_fs = {
         Arc::new(kvengine::dfs::CacheFs::new(
             config.cop_cache_size.0,
