@@ -73,6 +73,8 @@ jobs:
           arch=$(uname -m)
           if [ "$arch" = "x86_64" ]; then
             echo "ARCH=amd64" >> $GITHUB_ENV
+          elif [ "$arch" = "aarch64" ]; then
+            echo "ARCH=arm64" >> $GITHUB_ENV
           else
             echo "ARCH=$arch" >> $GITHUB_ENV
           fi
