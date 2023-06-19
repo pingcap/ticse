@@ -445,24 +445,12 @@ impl PeerStorage {
 
     pub fn write_raft_state(&mut self, ctx: &mut RaftContext) {
         debug!("{} write raft state {:?}", self.tag(), self.raft_state);
-        Self::write_raft_state_impl(
+        write_raft_state(
             &mut ctx.raft_wb,
             self.peer_id,
             self.shard_meta.as_ref().unwrap(),
             &self.raft_state,
         );
-    }
-
-    pub(crate) fn write_raft_state_impl(
-        raft_wb: &mut rfengine::WriteBatch,
-        peer_id: u64,
-        meta: &ShardMeta,
-        raft_state: &RaftState,
-    ) {
-        // The meta's version is the latest region version, use it to persist raft
-        // state.
-        let key = raft_state_key(meta.ver);
-        raft_wb.set_state(peer_id, meta.id, &key, &raft_state.marshal());
     }
 
     fn restore_snapshot(&mut self, ready: &Ready, ctx: &mut RaftContext) -> Result<()> {
@@ -694,6 +682,18 @@ pub fn write_peer_state(
 pub fn write_engine_meta(raft_wb: &mut rfengine::WriteBatch, peer_id: u64, meta: &ShardMeta) {
     info!("{} write engine meta, sequence: {}", meta.tag(), meta.seq);
     raft_wb.set_state(peer_id, meta.id, KV_ENGINE_META_KEY, &meta.marshal());
+}
+
+pub(crate) fn write_raft_state(
+    raft_wb: &mut rfengine::WriteBatch,
+    peer_id: u64,
+    meta: &ShardMeta,
+    raft_state: &RaftState,
+) {
+    // The meta's version is the latest region version, use it to persist raft
+    // state.
+    let key = raft_state_key(meta.ver);
+    raft_wb.set_state(peer_id, meta.id, &key, &raft_state.marshal());
 }
 
 pub fn load_engine_meta(

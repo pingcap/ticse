@@ -1928,9 +1928,8 @@ impl<'a> PreprocessRef<'a> {
             if new_meta.id == self.region_id() {
                 self.update_meta_on_version_change(ctx, new_meta, new_region, None);
             } else {
-                let raft = &ctx.raft;
                 // The peer has been created or destroyed.
-                if load_last_peer_state(raft, new_peer_id).is_some()
+                if load_last_peer_state(ctx.raft, new_peer_id).is_some()
                     || ctx.destroying.contains(&new_region.id)
                     // The new region may restore snapshot in the same batch, so we should check
                     // raft_wb too.
@@ -3623,7 +3622,7 @@ pub(crate) fn new_merged_region(source: &Region, target: &Region) -> Region {
 /// `PreprocessRef` is a reference of `Peer`, including only necessary fields
 /// and methods for preprocess.
 ///
-/// The main purpose of `PeerPreprocessRef` is to separate the preprocess logic
+/// The main purpose of `PreprocessRef` is to separate the preprocess logic
 /// from the `Peer`, and reuse for remote recover procedures (e.g. restore
 /// keyspace).
 pub struct PreprocessRef<'a> {
@@ -3633,7 +3632,7 @@ pub struct PreprocessRef<'a> {
 
     pub shard_meta: &'a mut Option<ShardMeta>,
     pub raft_state: &'a mut RaftState,
-    // `raft_hard_state` is not reference as we don't have `Raft` during restore.
+    // `raft_hard_state` is not reference as we don't have `raft::Raft` during restore.
     // Note: `raft_hard_state` should be updated before handle every batch of Raft entries.
     pub raft_hard_state: eraftpb::HardState,
 
@@ -3729,7 +3728,7 @@ impl<'a> PreprocessRef<'a> {
 
     pub fn write_raft_state(&mut self, ctx: &mut PreprocessContext<'_>) {
         debug!("{} write raft state {:?}", self.tag(), self.raft_state);
-        PeerStorage::write_raft_state_impl(
+        write_raft_state(
             ctx.raft_wb,
             self.peer_id(),
             self.shard_meta(),
@@ -3763,10 +3762,6 @@ impl<'a> PreprocessContext<'a> {
             kv: Some(&raft_ctx.global.engines.kv),
             router: Some(&raft_ctx.global.router),
         }
-    }
-
-    pub fn store_id(&self) -> u64 {
-        self.store_id
     }
 
     // Region(dependent_id) depends on Region(parent_id).
