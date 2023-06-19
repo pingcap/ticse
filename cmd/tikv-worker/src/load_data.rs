@@ -141,6 +141,7 @@ pub(crate) async fn handle_load_data(
 
 pub(crate) struct LoadDataManager {
     running_tasks: Arc<dashmap::DashMap<u64, LoadTaskScheduler>>,
+    task_thread_handles: Arc<dashmap::DashMap<u64, std::thread::JoinHandle<()>>>,
     ctx: LoadDataContext,
 }
 
@@ -161,7 +162,23 @@ impl LoadDataManager {
         };
         Self {
             running_tasks: Arc::new(dashmap::DashMap::default()),
+            task_thread_handles: Arc::new(dashmap::DashMap::default()),
             ctx: context,
+        }
+    }
+
+    pub(crate) fn run_tasks_thread_state_check(&self) {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            for (start_ts, thread_handle) in self.task_thread_handles.into_iter() {
+                if thread_handle.is_finished() {
+                    warn!("task {} thread finished unexpectedly", start_ts);
+                    if let Some((_, scheduler)) = self.running_tasks.remove(&start_ts) {
+                        scheduler.cancel("task thread finished unexpectedly".to_string());
+                    }
+                    self.task_thread_handles.remove(&start_ts);
+                }
+            }
         }
     }
 
@@ -185,10 +202,11 @@ impl LoadDataManager {
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
         let mut worker = LoadTaskWorker::new(self.ctx.clone(), task_ctx.clone());
         let scheduler = worker.get_scheduler();
-        std::thread::spawn(move || {
+        let thread_handle = std::thread::spawn(move || {
             worker.run();
         });
         self.running_tasks.insert(task_ctx.start_ts, scheduler);
+        self.task_thread_handles.insert(task_ctx.start_ts, thread_handle);
     }
 
     pub(crate) fn build(&self, start_ts: u64, compression: &str, chunk_ids: Vec<u64>) {
@@ -221,6 +239,7 @@ impl LoadDataManager {
     pub(crate) fn delete(&self, start_ts: u64) {
         if let Some((_, scheduler)) = self.running_tasks.remove(&start_ts) {
             scheduler.cancel("deleted".to_string());
+            self.task_thread_handles.remove(&start_ts);
             scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
         }
     }

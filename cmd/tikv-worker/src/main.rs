@@ -240,6 +240,9 @@ fn main() {
         thread_pool.clone(),
         MAX_IN_MEM_SIZE,
     ));
+    std::thread::spawn(move || {
+        load_manager.run_tasks_thread_state_check();
+    });
     let br_manager = Arc::new(NativeBrManger::new(
         thread_pool.clone(),
         pd.clone(),
