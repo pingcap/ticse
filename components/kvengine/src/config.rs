@@ -8,13 +8,12 @@ use tikv_util::config::ReadableDuration;
 pub struct Config {
     /// The maximum delay duration for delete range.
     pub max_del_range_delay: ReadableDuration,
-    // TODO: move enable_inner_key_offset here.
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            max_del_range_delay: ReadableDuration::hours(1),
+            max_del_range_delay: ReadableDuration::secs(3600),
         }
     }
 }
