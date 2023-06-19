@@ -240,9 +240,8 @@ fn main() {
         thread_pool.clone(),
         MAX_IN_MEM_SIZE,
     ));
-    std::thread::spawn(move || {
-        load_manager.run_tasks_thread_state_check();
-    });
+    check_tasks_thread_state_periodically(load_manager.clone());
+
     let br_manager = Arc::new(NativeBrManger::new(
         thread_pool.clone(),
         pd.clone(),
@@ -368,6 +367,30 @@ fn update_native_br_config_periodically(br_manager: Arc<NativeBrManger>, path: O
                 Err(e) => error!("failed to read config file {:?}", e),
             }
             std::thread::sleep(UPDATE_NATIVE_BR_CONFIG_INTERVAL);
+        }
+    });
+}
+
+fn check_tasks_thread_state_periodically(load_manager: Arc<LoadDataManager>) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let mut need_remove = vec![];
+            for kv in load_manager.task_thread_handles.iter() {
+                let (start_ts, thread_handle) = kv.pair();
+                if thread_handle.is_finished() {
+                    info!("task {} thread finished unexpectedly", start_ts);
+                    if let Some(scheduler) = load_manager.running_tasks.get(start_ts) {
+                        if !scheduler.is_canceled() {
+                            scheduler.cancel("task thread finished unexpectedly".to_string());
+                        }
+                    }
+                    need_remove.push(*start_ts);
+                }
+            }
+            for start_ts in need_remove {
+                load_manager.task_thread_handles.remove(&start_ts);
+            }
         }
     });
 }
