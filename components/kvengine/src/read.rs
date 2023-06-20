@@ -918,12 +918,6 @@ impl Iterator {
         if self.is_reset_monotonic_range(&inner_lower_bound, &inner_upper_bound) {
             // If inner is not valid, the iterator has reached the end, there is no more
             // data to return, we can avoid the seek.
-            info!(
-                "set_range {:?} {:?}, key {:?}",
-                inner_lower_bound,
-                inner_upper_bound,
-                self.inner.key()
-            );
             if self.inner.valid() {
                 if self.reversed {
                     // If the new inner_upper_bound is greater than the current key, we can
