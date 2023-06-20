@@ -2,8 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use futures::{compat::Future01CompatExt, StreamExt};
-use futures::{future, select, FutureExt};
+use futures::{compat::Future01CompatExt, future, select, FutureExt, StreamExt};
 use kvproto::pdpb::EventType;
 use pd_client::PdClient;
 use tikv_util::{error, timer::GLOBAL_TIMER_HANDLE};
