@@ -1,19 +1,19 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     convert::TryInto,
     sync::{Arc, RwLock},
 };
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BytesMut};
-use collections::HashMap;
 use engine_tiflash::RocksEngine;
 use engine_traits::{Peekable, CF_RAFT};
-use kvengine::{dfs::Dfs, meta::GLOBAL_SHARD_END_KEY, table, table::sstable::InMemFile, ChangeSet};
-use kvproto::{metapb, raft_serverpb::RegionLocalState};
-use log::debug;
-use protobuf::Message;
+use kvengine::{
+    dfs::Dfs, meta::GLOBAL_SHARD_END_KEY, table, table::sstable::InMemFile, ChangeSet, FileMeta,
+};
+use kvproto::raft_serverpb::RegionLocalState;
 use tikv_util::{
     codec::{bytes::BytesEncoder, number::NumberEncoder},
     error, info,
@@ -37,31 +37,37 @@ impl CloudHelper {
         cs: kvenginepb::ChangeSet,
         cf: usize,
     ) -> kvengine::Result<ChangeSet> {
-        let mut ids = HashMap::default();
+        let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut cs = ChangeSet::new(cs);
         if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             for l0 in snap.get_l0_creates() {
-                ids.insert(l0.id, 0);
+                ids.insert(l0.id, FileMeta::from_l0_table(l0));
             }
-            for ln in snap.get_table_creates() {
-                if ln.cf as usize == cf {
-                    ids.insert(ln.id, ln.get_level());
+            for tbl in snap.get_table_creates() {
+                if tbl.cf as usize == cf {
+                    ids.insert(tbl.id, FileMeta::from_table(tbl));
                 }
+            }
+            for blob in snap.get_blob_creates() {
+                ids.insert(blob.id, FileMeta::from_blob_table(blob));
             }
         }
         if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
             for l0 in ingest_files.get_l0_creates() {
-                ids.insert(l0.id, 0);
+                ids.insert(l0.id, FileMeta::from_l0_table(l0));
             }
             for tbl in ingest_files.get_table_creates() {
                 if tbl.cf as usize == cf {
-                    ids.insert(tbl.id, tbl.get_level());
+                    ids.insert(tbl.id, FileMeta::from_table(tbl));
                 }
             }
+            for blob in ingest_files.get_blob_creates() {
+                ids.insert(blob.id, FileMeta::from_blob_table(blob));
+            }
         }
-        self.load_tables_by_ids(cs.shard_id, cs.shard_ver, ids, &mut cs)?;
+        self.load_tables_by_ids(cs.shard_id, cs.shard_ver, &ids, &mut cs)?;
         Ok(cs)
     }
 
@@ -69,16 +75,17 @@ impl CloudHelper {
         &self,
         shard_id: u64,
         shard_ver: u64,
-        ids: HashMap<u64, u32>,
+        ids: &HashMap<u64, FileMeta>,
         cs: &mut ChangeSet,
     ) -> kvengine::Result<()> {
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
         let runtime = self.dfs.get_runtime();
         let opts = kvengine::dfs::Options::new(shard_id, shard_ver);
         let mut msg_count = 0;
-        for (&id, &level) in &ids {
+        for (&id, tb) in ids {
             let fs = self.dfs.clone();
             let tx = result_tx.clone();
+            let level = tb.get_level();
             runtime.spawn(async move {
                 let res = fs.read_file(id, opts).await;
                 tx.send(res.map(|data| (id, level, data))).unwrap();

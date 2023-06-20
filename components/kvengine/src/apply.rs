@@ -82,7 +82,10 @@ impl ChangeSet {
         level: u32,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     ) -> Result<()> {
-        if level == 0 {
+        if is_blob_file(level) {
+            let blob_create = BlobTable::new(file)?;
+            self.blob_tables.insert(id, blob_create);
+        } else if level == 0 {
             let l0_table = L0Table::new(file, cache, false)?;
             self.l0_tables.insert(id, l0_table);
         } else {
