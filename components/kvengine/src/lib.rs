@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+#![feature(hash_drain_filter)]
 #![cfg_attr(test, feature(test))]
 #[cfg(test)]
 extern crate test;
@@ -7,6 +8,8 @@ extern crate test;
 pub mod apply;
 pub mod compaction;
 mod concat_iterator;
+mod config;
+pub use config::Config as KvEngineConfig;
 pub mod dfs;
 pub mod engine;
 pub mod engine_trait;
