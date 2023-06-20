@@ -801,7 +801,7 @@ impl Iterator {
         if self.val.is_blob_ref() {
             if let Some(prefetcher) = &mut self.blob_prefetcher {
                 let blob_ref = self.val.get_blob_ref();
-                return prefetcher.get(&&blob_ref).unwrap_or_else(|e| {
+                return prefetcher.get(&blob_ref).unwrap_or_else(|e| {
                     panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
                 });
             }
