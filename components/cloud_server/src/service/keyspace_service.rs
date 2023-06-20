@@ -114,8 +114,7 @@ impl KeyspaceManagerService {
                                 }
                             },
                             _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
-                                if  self.test_flag>=9 {
-                                    debug!("watch gc safe point v2,test_flag >=9 ");
+                                if  self.test_flag>=3 {
                                     //tikv_util::thread_group::is_shutdown(!cfg!(test))
                                     is_shutdown=true;
                                     break;
@@ -134,9 +133,11 @@ impl KeyspaceManagerService {
                 }
             }
             if is_shutdown {
+                debug!("watch gc safe point v2, loop break by server is shutdown.");
                 break;
             }
             debug!("watch gc safe point v2,done");
         }
+        debug!("watch gc safe point v2, exit.");
     }
 }
