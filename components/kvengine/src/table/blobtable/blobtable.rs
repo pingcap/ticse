@@ -93,7 +93,7 @@ impl BlobTable {
                 blob_ref.offset as u64,
                 blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
             )?;
-        let mut decompressed = Vec::with_capacity(blob_ref.len as usize);
+        let mut decompressed = Vec::with_capacity(blob_ref.original_len as usize);
         if self.decompress(
             &data,
             blob_ref.len,
@@ -144,7 +144,7 @@ impl BlobTable {
             NO_COMPRESSION => Ok(false), // in place decoding
             LZ4_COMPRESSION => unsafe {
                 if decompressed_buf.capacity() < original_len as usize {
-                    decompressed_buf.reserve(original_len as usize - decompressed_buf.capacity());
+                    decompressed_buf.reserve(original_len as usize - decompressed_buf.len());
                 }
                 lz4::block::decompress_to_buffer(
                     compressed_data,
@@ -156,7 +156,7 @@ impl BlobTable {
             },
             ZSTD_COMPRESSION => unsafe {
                 if decompressed_buf.capacity() < original_len as usize {
-                    decompressed_buf.reserve(original_len as usize - decompressed_buf.capacity());
+                    decompressed_buf.reserve(original_len as usize - decompressed_buf.len());
                 }
                 let result = zstd_sys::ZSTD_decompress(
                     decompressed_buf.as_mut_ptr() as *mut libc::c_void,

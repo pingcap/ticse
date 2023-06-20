@@ -1,10 +1,11 @@
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+
+pub mod blobtable;
+pub mod builder;
+
 use std::mem::size_of;
 
 use byteorder::{ByteOrder, LittleEndian};
-
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
-pub mod blobtable;
-pub mod builder;
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct BlobRef {
