@@ -108,10 +108,6 @@ impl<S: Snapshot> CloudStore<S> {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.snapshot.get_start_key().is_empty() && self.snapshot.get_end_key().is_empty()
-    }
-
     fn get_inner<'a>(
         user_key: &Key,
         snap: &'a kvengine::SnapAccess,
@@ -228,6 +224,8 @@ fn verify_range(
     upper_bound: Option<Key>,
 ) -> Result<(Bytes, Bytes)> {
     if snap.get_start_key().is_empty() && snap.get_end_key().is_empty() {
+        // remote coprocessor may create empty snapshot, return full range for
+        // simplicity.
         return Ok((Bytes::new(), Bytes::from(kvengine::GLOBAL_SHARD_END_KEY)));
     }
     let lower = if let Some(lower_key) = &lower_bound {
