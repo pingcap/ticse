@@ -11,7 +11,6 @@ pub struct KeyspaceManagerService {
     pd_client: Arc<dyn PdClient>,
     // record watch revision
     revision: i64,
-    test_flag: i64,
 }
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
@@ -23,7 +22,6 @@ impl KeyspaceManagerService {
         KeyspaceManagerService {
             pd_client,
             revision: 0,
-            test_flag: 0,
         }
     }
 }
@@ -101,7 +99,6 @@ impl KeyspaceManagerService {
                                                     debug!("watch safe point v2 deleted, keyspace_id:{}", keyspace_id);
                                                 }
                                             });
-                                            self.test_flag=self.test_flag+1;
                                         },
                                         Err(err) => {
                                             error!("watch safe point v2 response error:{:?}", err);
@@ -114,8 +111,8 @@ impl KeyspaceManagerService {
                                 }
                             },
                             _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
-                                if  self.test_flag>=3 {
-                                    //tikv_util::thread_group::is_shutdown(!cfg!(test))
+                                if  tikv_util::thread_group::is_shutdown(!cfg!(test)) {
+                                    //
                                     is_shutdown=true;
                                     break;
                                 }

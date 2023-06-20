@@ -374,7 +374,7 @@ impl PdClient for RpcClient {
     ) -> Result<grpcio::ClientSStreamReceiver<pdpb::WatchGcSafePointV2Response>> {
         use kvproto::pdpb::WatchGcSafePointV2Request;
         let mut req = WatchGcSafePointV2Request::default();
-        info!("[gc safepoint watch] start watch gc safepoint v2"; "revision" => revision);
+        info!("[gc safepoint watch] 'start watch gc safepoin't v2"; "revision" => revision);
         req.set_revision(revision);
         sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, _| {
             client.watch_gc_safe_point_v2(&req)
@@ -400,7 +400,7 @@ impl PdClient for RpcClient {
     }
 
     fn get_keyspace_gc_safepoint_v2_cache(&self) -> Arc<DashMap<u32, u64>> {
-        return self.ks_safepoint_v2.clone();
+        self.ks_safepoint_v2.clone()
     }
 
     fn get_cluster_id(&self) -> Result<u64> {
