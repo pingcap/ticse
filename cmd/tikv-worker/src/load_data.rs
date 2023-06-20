@@ -140,8 +140,7 @@ pub(crate) async fn handle_load_data(
 }
 
 pub(crate) struct LoadDataManager {
-    pub running_tasks: Arc<dashmap::DashMap<u64, LoadTaskScheduler>>,
-    pub task_thread_handles: Arc<dashmap::DashMap<u64, std::thread::JoinHandle<()>>>,
+    running_tasks: Arc<dashmap::DashMap<u64, LoadTaskScheduler>>,
     ctx: LoadDataContext,
 }
 
@@ -162,21 +161,42 @@ impl LoadDataManager {
         };
         Self {
             running_tasks: Arc::new(dashmap::DashMap::default()),
-            task_thread_handles: Arc::new(dashmap::DashMap::default()),
             ctx: context,
         }
     }
 
     pub(crate) fn get_task_states(&self, start_ts: u64) -> Option<LoadTaskStates> {
-        self.running_tasks
-            .get(&start_ts)
-            .map(|x| x.states.lock().unwrap().clone())
+        self.running_tasks.get(&start_ts).map(|x| {
+            let thread_finished = x
+                .thread_handle
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_finished();
+            if thread_finished {
+                x.cancel("task thread finished unexpectedly".to_string());
+            }
+            x.states.lock().unwrap().clone()
+        })
     }
 
     pub(crate) fn list_tasks(&self) -> Vec<LoadTaskStates> {
         self.running_tasks
             .iter()
-            .map(|x| x.states.lock().unwrap().clone())
+            .map(|x| {
+                let thread_finished = x
+                    .thread_handle
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .is_finished();
+                if thread_finished {
+                    x.cancel("task thread finished unexpectedly".to_string());
+                }
+                x.states.lock().unwrap().clone()
+            })
             .collect()
     }
 
@@ -186,13 +206,12 @@ impl LoadDataManager {
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
         let mut worker = LoadTaskWorker::new(self.ctx.clone(), task_ctx.clone());
-        let scheduler = worker.get_scheduler();
+        let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
             worker.run();
         });
+        scheduler.set_thread_handle(thread_handle);
         self.running_tasks.insert(task_ctx.start_ts, scheduler);
-        self.task_thread_handles
-            .insert(task_ctx.start_ts, thread_handle);
     }
 
     pub(crate) fn build(&self, start_ts: u64, compression: &str, chunk_ids: Vec<u64>) {
