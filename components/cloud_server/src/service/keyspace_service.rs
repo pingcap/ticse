@@ -28,52 +28,6 @@ impl KeyspaceManagerService {
 
 impl KeyspaceManagerService {
     pub async fn watch_gc_safepoint_v2(&mut self) {
-        loop {
-            match self.pd_client.watch_gc_safepoint_v2(self.revision) {
-                Ok(mut stream) => {
-                    while let Some(grpc_response) = stream.next().await {
-                        match grpc_response {
-                            Ok(r) => {
-                                self.revision = r.get_revision();
-                                r.get_events().iter()
-                                    .for_each(|item| match item.get_type() {
-                                        EventType::Put => {
-                                            let keyspace_id = item.get_keyspace_id();
-                                            let gc_safe_point =item.get_safe_point();
-                                            debug!("watch safe point v2 changes, keyspace_id:{},gc_safe_point:{}", keyspace_id,gc_safe_point);
-                                            self.pd_client.update_keyspace_gc_safepoint_v2(keyspace_id, gc_safe_point);
-                                        },
-                                        EventType::Delete => {
-                                            let keyspace_id = item.get_keyspace_id();
-                                            self.pd_client.remove_keyspace_gc_safepoint_v2(keyspace_id);
-                                            debug!("watch safe point v2 deleted, keyspace_id:{}", keyspace_id);
-                                        }
-                                    });
-                            }
-                            Err(err) => {
-                                error!("watch safe point v2 response error:{:?}", err);
-                                let _ = GLOBAL_TIMER_HANDLE
-                                    .delay(std::time::Instant::now() + RETRY_INTERVAL)
-                                    .compat()
-                                    .await;
-                            }
-                        }
-                    }
-                    debug!("watch gc safe point v2,done 01");
-                }
-                Err(err) => {
-                    error!("watch safe point v2 error:{:?}", err);
-                    let _ = GLOBAL_TIMER_HANDLE
-                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
-                        .compat()
-                        .await;
-                }
-            }
-            debug!("watch gc safe point v2,done");
-        }
-    }
-
-    pub async fn watch_gc_safepoint_v3(&mut self) {
         let mut is_shutdown = false;
         loop {
             match self.pd_client.watch_gc_safepoint_v2(self.revision) {
