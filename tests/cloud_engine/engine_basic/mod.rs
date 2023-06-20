@@ -224,7 +224,7 @@ fn test_cloud_store_reset_range() {
     for ((lower, upper), is_err, seeked) in lock_cases {
         reset_range(&mut scanner, false, lower, upper);
         if is_err {
-            assert!(scanner.next().is_err());
+            scanner.next().unwrap_err();
         } else {
             scanner.next().unwrap();
         }
@@ -245,7 +245,7 @@ fn test_cloud_store_reset_range() {
     for ((lower, upper), is_err, seeked) in desc_lock_cases {
         reset_range(&mut desc_scanner, true, lower, upper);
         if is_err {
-            assert!(desc_scanner.next().is_err());
+            desc_scanner.next().unwrap_err();
         } else {
             desc_scanner.next().unwrap();
         }
