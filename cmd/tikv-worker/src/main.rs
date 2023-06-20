@@ -379,9 +379,9 @@ fn check_tasks_thread_state_periodically(load_manager: Arc<LoadDataManager>) {
             for kv in load_manager.task_thread_handles.iter() {
                 let (start_ts, thread_handle) = kv.pair();
                 if thread_handle.is_finished() {
-                    info!("task {} thread finished unexpectedly", start_ts);
                     if let Some(scheduler) = load_manager.running_tasks.get(start_ts) {
                         if !scheduler.is_canceled() {
+                            info!("task {} thread finished unexpectedly", start_ts);
                             scheduler.cancel("task thread finished unexpectedly".to_string());
                         }
                     }
