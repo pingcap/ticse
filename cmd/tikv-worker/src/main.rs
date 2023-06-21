@@ -150,7 +150,14 @@ fn main() {
                 .help("data dir for load_data"),
         )
         .arg(
-            Arg::with_name("enable-safe-point-v2")
+            Arg::with_name("cop-addr")
+                .long("cop-addr")
+                .takes_value(true)
+                .value_name("IP:PORT")
+                .help("Set the coprocessor listening address"),
+        )
+        .arg(
+              Arg::with_name("enable-safe-point-v2")
                 .long("enable-safe-point-v2")
                 .takes_value(true)
                 .value_name("ENABLESAFEPOINTV2")
@@ -562,9 +569,9 @@ impl Default for Config {
             data_dir: String::default(),
             register: false,
             native_br: NativeBrConfig::default(),
-            enable_safe_point_v2: false,
-            cop_addr: String::default(),
+            cop_addr: String::from("0.0.0.0:9500"),
             cop_cache_size: ReadableSize::gb(1),
+            enable_safe_point_v2: false,
         }
     }
 }
@@ -648,5 +655,9 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
 
     if let Some(log_level) = matches.value_of("log-level") {
         config.log_level = log_level.to_string();
+    }
+
+    if let Some(cop_addr) = matches.value_of("cop-addr") {
+        config.cop_addr = cop_addr.to_string();
     }
 }
