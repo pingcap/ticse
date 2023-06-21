@@ -5,7 +5,7 @@ use std::{
     convert::TryInto,
     fmt,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -55,7 +55,7 @@ pub struct RpcClient {
     monitor: Arc<ThreadPool<TaskCell>>,
     // KS_SAFEPOINT_V2 is to cache keyspace id and gc safepoint v2.
     ks_safepoint_v2: Arc<DashMap<u32, u64>>,
-    revision: i64,
+    revision: AtomicI64,
 }
 
 impl RpcClient {
@@ -109,7 +109,7 @@ impl RpcClient {
                         )),
                         monitor: monitor.clone(),
                         ks_safepoint_v2: Arc::new(DashMap::default()),
-                        revision: 0,
+                        revision: AtomicI64::new(0),
                     };
 
                     // spawn a background future to update PD information periodically
@@ -387,11 +387,11 @@ impl PdClient for RpcClient {
     }
 
     // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
-    fn keep_watch_gc_safepoint_v2(&mut self) {
+    fn keep_watch_gc_safepoint_v2(&self) {
         futures::executor::block_on(async {
             let mut is_shutdown = false;
             'outer: loop {
-                match self.watch_gc_safepoint_v2(self.revision) {
+                match self.watch_gc_safepoint_v2(self.revision.load(Ordering::SeqCst)) {
                     Ok(stream) => {
                         is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream);
                         debug!("watch gc safe point v2,done 01");
@@ -421,7 +421,7 @@ impl PdClient for RpcClient {
     // handle_watch_gc_safepoint_v2 is used to handle
     // ClientSStreamReceiver<WatchGcSafePointV2Response>.
     fn handle_watch_gc_safepoint_v2_stream(
-        &mut self,
+        &self,
         mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
     ) -> bool {
         let mut is_shutdown = false;
@@ -432,7 +432,7 @@ impl PdClient for RpcClient {
                         if let Some(result) = result {
                             match result {
                                 Ok(r) => {
-                                    self.revision = r.get_revision();
+                                    self.revision.store(r.get_revision(), Ordering::SeqCst);
                                     self.handle_watch_gc_safepoint_v2_response(r);
                                     is_shutdown=false;
                                 },
@@ -452,6 +452,7 @@ impl PdClient for RpcClient {
                     _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
                         if  tikv_util::thread_group::is_shutdown(!cfg!(test)) {
                             is_shutdown=true;
+                            break;
                         }else{
                             is_shutdown=false;
                         }

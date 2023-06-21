@@ -113,7 +113,6 @@ impl Engine {
                 compression_lvl,
                 allow_fallback_local,
                 id_allocator.clone(),
-                opts.clone(),
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),

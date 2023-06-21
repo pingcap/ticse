@@ -263,7 +263,7 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
-    fn keep_watch_gc_safepoint_v2(&mut self) {
+    fn keep_watch_gc_safepoint_v2(&self) {
         unimplemented!();
     }
 
@@ -276,7 +276,7 @@ pub trait PdClient: Send + Sync {
     }
 
     fn handle_watch_gc_safepoint_v2_stream(
-        &mut self,
+        &self,
         mut _stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
     ) -> bool {
         unimplemented!();

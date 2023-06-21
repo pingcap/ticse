@@ -157,7 +157,7 @@ fn main() {
                 .help("Set the coprocessor listening address"),
         )
         .arg(
-              Arg::with_name("enable-safe-point-v2")
+            Arg::with_name("enable-safe-point-v2")
                 .long("enable-safe-point-v2")
                 .takes_value(true)
                 .value_name("ENABLESAFEPOINTV2")

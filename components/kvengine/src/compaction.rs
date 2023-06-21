@@ -16,7 +16,6 @@ use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
 use kvenginepb as pb;
 use pb::{BlobCreate, TableCreate};
-use pd_client;
 use protobuf::Message;
 use slog_global::error;
 use tikv_util::mpsc;
@@ -77,7 +76,6 @@ pub struct CompactionClient {
     client: Option<hyper::Client<hyper::client::HttpConnector>>,
     compression_lvl: i32,
     allow_fallback_local: bool,
-    opts: Arc<Options>,
 }
 
 impl CompactionClient {
@@ -87,7 +85,6 @@ impl CompactionClient {
         compression_lvl: i32,
         allow_fallback_local: bool,
         id_allocator: Arc<dyn IdAllocator>,
-        opts: Arc<Options>,
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
         let client = hyper::Client::builder()
@@ -100,7 +97,6 @@ impl CompactionClient {
             compression_lvl,
             allow_fallback_local,
             id_allocator,
-            opts,
         }
     }
 
@@ -454,13 +450,13 @@ impl Engine {
 
     pub fn get_keyspace_gc_safepoint_v2(&self, key: &[u8]) -> u64 {
         // Api v2 key.
-        if key[0] == b'x' && key.len() >= KEYSPACE_PREFIX_LEN {
+        if self.enable_safe_point_v2 && key[0] == b'x' && key.len() >= KEYSPACE_PREFIX_LEN {
             let keyspace_id = ApiV2::get_keyspace_id(key);
             let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
 
             let keyspace_sp_ts = self.ks_safepoint_v2.get(&keyspace_id_u32);
             match keyspace_sp_ts {
-                None => return 0,
+                None => 0,
                 Some(ks2sp) => {
                     let ks_gc_sp = *ks2sp.value();
                     debug!(
@@ -469,12 +465,12 @@ impl Engine {
                         keyspace_id_u32,
                         ks_gc_sp
                     );
-                    return ks_gc_sp;
+                    ks_gc_sp
                 }
             }
         } else {
             // Api v1 key.
-            return load_u64(&self.managed_safe_ts);
+            load_u64(&self.managed_safe_ts)
         }
     }
 
