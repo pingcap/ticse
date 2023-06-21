@@ -388,7 +388,7 @@ impl PdClient for RpcClient {
 
     // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
     fn keep_watch_gc_safepoint_v2(&self) {
-        futures::executor::block_on(async {
+        block_on(async{
             let mut is_shutdown = false;
             'outer: loop {
                 match self.watch_gc_safepoint_v2(self.revision.load(Ordering::SeqCst)) {
@@ -414,8 +414,8 @@ impl PdClient for RpcClient {
                 }
                 debug!("watch gc safe point v2,done");
             }
-            debug!("watch gc safe point v2, exit.");
         });
+        debug!("watch gc safe point v2, exit.");
     }
 
     // handle_watch_gc_safepoint_v2 is used to handle
@@ -425,7 +425,7 @@ impl PdClient for RpcClient {
         mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
     ) -> bool {
         let mut is_shutdown = false;
-        futures::executor::block_on(async {
+        block_on(async{
             loop {
                 select! {
                     result = stream.next().fuse() => {
@@ -434,7 +434,6 @@ impl PdClient for RpcClient {
                                 Ok(r) => {
                                     self.revision.store(r.get_revision(), Ordering::SeqCst);
                                     self.handle_watch_gc_safepoint_v2_response(r);
-                                    is_shutdown=false;
                                 },
                                 Err(err) => {
                                     error!("watch safe point v2 response error:{:?}", err);
@@ -442,19 +441,14 @@ impl PdClient for RpcClient {
                                         .delay(std::time::Instant::now() + RETRY_INTERVAL)
                                         .compat()
                                         .await;
-                                    is_shutdown=false;
                                 }
                             }
-                        } else {
-                            is_shutdown=false;
-                        }
+                        } 
                     },
                     _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
                         if  tikv_util::thread_group::is_shutdown(!cfg!(test)) {
                             is_shutdown=true;
                             break;
-                        }else{
-                            is_shutdown=false;
                         }
                     }
                 }

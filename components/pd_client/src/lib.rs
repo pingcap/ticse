@@ -263,15 +263,15 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
-    fn keep_watch_gc_safepoint_v2(&self) {
-        unimplemented!();
-    }
-
     /// Watching keyspace safepoint
     fn watch_gc_safepoint_v2(
         &self,
         _revision: i64,
     ) -> Result<ClientSStreamReceiver<WatchGcSafePointV2Response>> {
+        unimplemented!();
+    }
+
+    fn keep_watch_gc_safepoint_v2(&self) {
         unimplemented!();
     }
 
@@ -285,7 +285,7 @@ pub trait PdClient: Send + Sync {
     fn handle_watch_gc_safepoint_v2_response(&self, mut _result: WatchGcSafePointV2Response) {
         unimplemented!();
     }
-
+    
     fn update_keyspace_gc_safepoint_v2(&self, _keyspace_id: u32, _ts: u64) {
         unimplemented!();
     }
