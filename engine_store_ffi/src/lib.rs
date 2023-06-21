@@ -42,7 +42,7 @@ use self::interfaces::root::DB::{
     SSTReaderInterfaces, SSTView, SSTViewVec, RAFT_STORE_PROXY_MAGIC_NUMBER,
     RAFT_STORE_PROXY_VERSION,
 };
-use crate::cloud_helper::{CloudHelper, CloudLockSstReader, CloudSstReader};
+use crate::cloud_helper::{CloudHelper, CloudSstReader};
 
 pub type TiFlashEngine = engine_tiflash::RocksEngine;
 
@@ -546,10 +546,6 @@ pub extern "C" fn ffi_handle_link_file(
 }
 
 impl SSTReaderPtr {
-    unsafe fn as_mut_lock(&mut self) -> &mut CloudLockSstReader {
-        &mut *(self.inner as *mut CloudLockSstReader)
-    }
-
     unsafe fn as_mut(&mut self) -> &mut CloudSstReader {
         &mut *(self.inner as *mut CloudSstReader)
     }
@@ -582,50 +578,31 @@ unsafe extern "C" fn ffi_make_sst_reader(
 
 unsafe extern "C" fn ffi_sst_reader_remained(
     mut reader: SSTReaderPtr,
-    type_: ColumnFamilyType,
+    _type_: ColumnFamilyType,
 ) -> u8 {
-    match type_ {
-        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_remained(),
-        _ => reader.as_mut().ffi_remained(),
-    }
+    reader.as_mut().ffi_remained()
 }
 
 unsafe extern "C" fn ffi_sst_reader_key(
     mut reader: SSTReaderPtr,
-    type_: ColumnFamilyType,
+    _type_: ColumnFamilyType,
 ) -> BaseBuffView {
-    match type_ {
-        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_key(),
-        _ => reader.as_mut().ffi_key(),
-    }
+    reader.as_mut().ffi_key()
 }
 
 unsafe extern "C" fn ffi_sst_reader_val(
     mut reader: SSTReaderPtr,
-    type_: ColumnFamilyType,
+    _type_: ColumnFamilyType,
 ) -> BaseBuffView {
-    match type_ {
-        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_val(),
-        _ => reader.as_mut().ffi_val(),
-    }
+    reader.as_mut().ffi_val()
 }
 
-unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, type_: ColumnFamilyType) {
-    match type_ {
-        ColumnFamilyType::Lock => reader.as_mut_lock().ffi_next(),
-        _ => reader.as_mut().ffi_next(),
-    }
+unsafe extern "C" fn ffi_sst_reader_next(mut reader: SSTReaderPtr, _type_: ColumnFamilyType) {
+    reader.as_mut().ffi_next()
 }
 
-unsafe extern "C" fn ffi_gc_sst_reader(reader: SSTReaderPtr, type_: ColumnFamilyType) {
-    match type_ {
-        ColumnFamilyType::Lock => {
-            drop(Box::from_raw(reader.inner as *mut CloudLockSstReader));
-        }
-        _ => {
-            drop(Box::from_raw(reader.inner as *mut CloudSstReader));
-        }
-    }
+unsafe extern "C" fn ffi_gc_sst_reader(reader: SSTReaderPtr, _type_: ColumnFamilyType) {
+    drop(Box::from_raw(reader.inner as *mut CloudSstReader))
 }
 
 impl RaftStoreProxyFFIHelper {
