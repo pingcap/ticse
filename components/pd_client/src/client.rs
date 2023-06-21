@@ -284,7 +284,7 @@ impl RpcClient {
 
     // handle_watch_gc_safepoint_v2 is used to handle
     // ClientSStreamReceiver<WatchGcSafePointV2Response>.
-    async fn handle_watch_gc_safepoint_v2_stream(
+    async fn handle_watch_gc_safepoint_v2_stream_rpcclient(
         &self,
         mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
     ) -> bool {
@@ -431,6 +431,8 @@ impl PdClient for RpcClient {
                 match self.watch_gc_safepoint_v2(self.revision.load(Ordering::SeqCst)) {
                     Ok(stream) => {
                         is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await;
+
+                        //is_shutdown = self.handle_watch_gc_safepoint_v2_stream_rpcclient(stream).await;
                         debug!("watch gc safe point v2,done 01");
                     }
                     Err(Error::DataCompacted(msg)) => {
@@ -455,7 +457,42 @@ impl PdClient for RpcClient {
         debug!("watch gc safe point v2, exit.");
     }
 
-
+    // handle_watch_gc_safepoint_v2 is used to handle
+    // ClientSStreamReceiver<WatchGcSafePointV2Response>.
+    fn handle_watch_gc_safepoint_v2_stream(
+        &self,
+        mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
+    ) -> bool {
+        let mut is_shutdown = false;
+            loop {
+                select! {
+                    result = stream.next().fuse() => {
+                        if let Some(result) = result {
+                            match result {
+                                Ok(r) => {
+                                    self.revision.store(r.get_revision(), Ordering::SeqCst);
+                                    self.handle_watch_gc_safepoint_v2_response(r);
+                                },
+                                Err(err) => {
+                                    error!("watch safe point v2 response error:{:?}", err);
+                                    let _ = GLOBAL_TIMER_HANDLE
+                                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
+                                        .compat()
+                                        .await;
+                                }
+                            }
+                        } 
+                    },
+                    _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
+                        if  tikv_util::thread_group::is_shutdown(!cfg!(test)) {
+                            is_shutdown=true;
+                            break;
+                        }
+                    }
+                }
+            }
+        is_shutdown
+    }
 
     // handle_watch_response is used to handle WatchGcSafePointV2Response.
     fn handle_watch_gc_safepoint_v2_response(&self, result: WatchGcSafePointV2Response) {
