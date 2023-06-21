@@ -426,11 +426,12 @@ impl PdClient for RpcClient {
 
     // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
     async fn keep_watch_gc_safepoint_v2(&self) {
+        debug!("start keep_watch_gc_safepoint_v2");
             'outer: loop {
                 let mut is_shutdown = false;
                 match self.watch_gc_safepoint_v2(self.revision.load(Ordering::SeqCst)) {
                     Ok(stream) => {
-                        is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await           ;
+                        is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await;
                         //is_shutdown = self.handle_watch_gc_safepoint_v2_stream_rpcclient(stream).await;
                         debug!("watch gc safe point v2,done 01");
                     }
@@ -461,6 +462,7 @@ impl PdClient for RpcClient {
         &self,
         mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
     ) -> bool {
+        debug!("start handle_watch_gc_safepoint_v2_stream");
         let mut is_shutdown = false;
             loop {
                 select! {
@@ -494,6 +496,7 @@ impl PdClient for RpcClient {
 
     // handle_watch_response is used to handle WatchGcSafePointV2Response.
     fn handle_watch_gc_safepoint_v2_response(&self, result: WatchGcSafePointV2Response) {
+        debug!("start handle_watch_gc_safepoint_v2_response");
         result
             .get_events()
             .iter()
