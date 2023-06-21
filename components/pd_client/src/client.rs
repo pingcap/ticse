@@ -281,6 +281,45 @@ impl RpcClient {
             .request(req, executor, LEADER_CHANGE_RETRY)
             .execute()
     }
+
+    // handle_watch_gc_safepoint_v2 is used to handle
+    // ClientSStreamReceiver<WatchGcSafePointV2Response>.
+    async fn handle_watch_gc_safepoint_v2_stream(
+        &self,
+        mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
+    ) -> bool {
+        let mut is_shutdown = false;
+        block_on(async{
+            loop {
+                select! {
+                    result = stream.next().fuse() => {
+                        if let Some(result) = result {
+                            match result {
+                                Ok(r) => {
+                                    self.revision.store(r.get_revision(), Ordering::SeqCst);
+                                    self.handle_watch_gc_safepoint_v2_response(r);
+                                },
+                                Err(err) => {
+                                    error!("watch safe point v2 response error:{:?}", err);
+                                    let _ = GLOBAL_TIMER_HANDLE
+                                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
+                                        .compat()
+                                        .await;
+                                }
+                            }
+                        } 
+                    },
+                    _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
+                        if  tikv_util::thread_group::is_shutdown(!cfg!(test)) {
+                            is_shutdown=true;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        is_shutdown
+    }
 }
 
 impl fmt::Debug for RpcClient {
@@ -418,44 +457,7 @@ impl PdClient for RpcClient {
         debug!("watch gc safe point v2, exit.");
     }
 
-    // handle_watch_gc_safepoint_v2 is used to handle
-    // ClientSStreamReceiver<WatchGcSafePointV2Response>.
-    fn handle_watch_gc_safepoint_v2_stream(
-        &self,
-        mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
-    ) -> bool {
-        let mut is_shutdown = false;
-        block_on(async{
-            loop {
-                select! {
-                    result = stream.next().fuse() => {
-                        if let Some(result) = result {
-                            match result {
-                                Ok(r) => {
-                                    self.revision.store(r.get_revision(), Ordering::SeqCst);
-                                    self.handle_watch_gc_safepoint_v2_response(r);
-                                },
-                                Err(err) => {
-                                    error!("watch safe point v2 response error:{:?}", err);
-                                    let _ = GLOBAL_TIMER_HANDLE
-                                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
-                                        .compat()
-                                        .await;
-                                }
-                            }
-                        } 
-                    },
-                    _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
-                        if  tikv_util::thread_group::is_shutdown(!cfg!(test)) {
-                            is_shutdown=true;
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        is_shutdown
-    }
+
 
     // handle_watch_response is used to handle WatchGcSafePointV2Response.
     fn handle_watch_gc_safepoint_v2_response(&self, result: WatchGcSafePointV2Response) {
