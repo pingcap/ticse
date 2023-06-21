@@ -11,7 +11,8 @@ use std::{
     time::Duration,
     u64,
 };
-
+use std::future::Future;
+use async_trait::async_trait;
 use dashmap::DashMap;
 use futures::{
     channel::mpsc,
@@ -330,7 +331,7 @@ impl fmt::Debug for RpcClient {
 }
 
 const LEADER_CHANGE_RETRY: usize = 10;
-
+#[async_trait]
 impl PdClient for RpcClient {
     fn load_global_config(&self, list: Vec<String>) -> PdFuture<HashMap<String, String>> {
         use kvproto::pdpb::LoadGlobalConfigRequest;
@@ -424,14 +425,12 @@ impl PdClient for RpcClient {
     }
 
     // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
-    fn keep_watch_gc_safepoint_v2(&self) {
-        block_on(async{
-            let mut is_shutdown = false;
+    async fn keep_watch_gc_safepoint_v2(&self) {
             'outer: loop {
+                let mut is_shutdown = false;
                 match self.watch_gc_safepoint_v2(self.revision.load(Ordering::SeqCst)) {
                     Ok(stream) => {
-                        is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await;
-
+                        is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await           ;
                         //is_shutdown = self.handle_watch_gc_safepoint_v2_stream_rpcclient(stream).await;
                         debug!("watch gc safe point v2,done 01");
                     }
@@ -453,13 +452,12 @@ impl PdClient for RpcClient {
                 }
                 debug!("watch gc safe point v2,done");
             }
-        });
         debug!("watch gc safe point v2, exit.");
     }
 
     // handle_watch_gc_safepoint_v2 is used to handle
     // ClientSStreamReceiver<WatchGcSafePointV2Response>.
-    fn handle_watch_gc_safepoint_v2_stream(
+    async fn handle_watch_gc_safepoint_v2_stream(
         &self,
         mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
     ) -> bool {

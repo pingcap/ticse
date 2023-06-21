@@ -15,9 +15,10 @@ mod util;
 mod config;
 pub mod errors;
 use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Duration};
-
+use async_trait::async_trait;
 use dashmap::DashMap;
 use futures::future::BoxFuture;
+use std::future::Future;
 use grpcio::ClientSStreamReceiver;
 use kvproto::{
     metapb, pdpb,
@@ -247,6 +248,7 @@ pub const INVALID_ID: u64 = 0;
 /// cluster id in trait interface every time, so passing the cluster id when
 /// creating the PdClient is enough and the PdClient will use this cluster id
 /// all the time.
+#[async_trait]
 pub trait PdClient: Send + Sync {
     /// Load a list of GlobalConfig
     fn load_global_config(&self, _list: Vec<String>) -> PdFuture<HashMap<String, String>> {
@@ -271,11 +273,11 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
-    fn keep_watch_gc_safepoint_v2(&self) {
+    async fn keep_watch_gc_safepoint_v2(&self) {
         unimplemented!();
     }
 
-    fn handle_watch_gc_safepoint_v2_stream(
+    async fn handle_watch_gc_safepoint_v2_stream(
         &self,
         mut _stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
     ) -> bool {
@@ -285,7 +287,7 @@ pub trait PdClient: Send + Sync {
     fn handle_watch_gc_safepoint_v2_response(&self, mut _result: WatchGcSafePointV2Response) {
         unimplemented!();
     }
-    
+
     fn update_keyspace_gc_safepoint_v2(&self, _keyspace_id: u32, _ts: u64) {
         unimplemented!();
     }
