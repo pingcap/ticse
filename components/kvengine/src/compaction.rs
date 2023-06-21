@@ -1325,7 +1325,7 @@ pub(crate) fn compact_l0(
             std::mem::take(&mut mult_cf_bot_tbls[cf]),
             req.inner_start(),
         );
-        let mut helper = CompactL0Helper::new(cf, req, compression_lvl); //, pd.clone()
+        let mut helper = CompactL0Helper::new(cf, req, compression_lvl);
         loop {
             if id_idx >= req.file_ids.len() {
                 panic!(
@@ -1451,11 +1451,7 @@ struct CompactL0Helper {
 }
 
 impl CompactL0Helper {
-    fn new(
-        cf: usize,
-        req: &CompactionRequest,
-        compression_lvl: i32,
-    ) -> Self {
+    fn new(cf: usize, req: &CompactionRequest, compression_lvl: i32) -> Self {
         Self {
             cf,
             builder: sstable::Builder::new(0, req.block_size, req.compression_tp, compression_lvl),
@@ -1464,7 +1460,6 @@ impl CompactL0Helper {
             safe_ts: req.safe_ts,
             max_table_size: req.max_table_size,
             end: req.inner_end().to_vec(),
-            // pd,
         }
     }
 
