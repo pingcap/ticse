@@ -1,7 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
     convert::TryInto,
     sync::{Arc, RwLock},
 };
@@ -9,16 +8,11 @@ use std::{
 use byteorder::{ByteOrder, LittleEndian};
 use engine_tiflash::RocksEngine;
 use engine_traits::{Peekable, CF_RAFT};
-use kvengine::{
-    dfs::Dfs,
-    read::SnapAccess,
-    table::{is_deleted, sstable::InMemFile},
-    ChangeSet, FileMeta,
-};
+use kvengine::{dfs::Dfs, read::SnapAccess, table::is_deleted};
 use kvproto::raft_serverpb::RegionLocalState;
 use tikv_util::{
     codec::{bytes::BytesEncoder, number::NumberEncoder},
-    error, info,
+    info,
 };
 use txn_types::{Key, WriteType};
 
@@ -58,7 +52,7 @@ impl CloudHelper {
         CloudSstReader::new(&snap_access, 1)
     }
 
-    pub fn transform_ingest_files_cs(
+    fn transform_ingest_files_cs(
         cs_pb: kvenginepb::ChangeSet,
         kv_engine: &RwLock<Option<RocksEngine>>,
     ) -> kvenginepb::ChangeSet {
