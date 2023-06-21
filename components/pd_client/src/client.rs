@@ -289,7 +289,6 @@ impl RpcClient {
         mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
     ) -> bool {
         let mut is_shutdown = false;
-        block_on(async{
             loop {
                 select! {
                     result = stream.next().fuse() => {
@@ -317,7 +316,6 @@ impl RpcClient {
                     }
                 }
             }
-        });
         is_shutdown
     }
 }
@@ -432,7 +430,7 @@ impl PdClient for RpcClient {
             'outer: loop {
                 match self.watch_gc_safepoint_v2(self.revision.load(Ordering::SeqCst)) {
                     Ok(stream) => {
-                        is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream);
+                        is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await;
                         debug!("watch gc safe point v2,done 01");
                     }
                     Err(Error::DataCompacted(msg)) => {
