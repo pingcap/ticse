@@ -607,12 +607,14 @@ pub(crate) struct RestoreTask {
 }
 
 struct RestoreProgressReporter {
+    restore_id: u64,
     step: Mutex<RestoreStep>,
 }
 
 impl RestoreProgressReporter {
-    fn new(step: RestoreStep) -> Self {
+    fn new(restore_id: u64, step: RestoreStep) -> Self {
         Self {
+            restore_id,
             step: Mutex::new(step),
         }
     }
@@ -621,6 +623,7 @@ impl RestoreProgressReporter {
         match step {
             // The difference value between this and next step is the estimated time cost of current
             // step.
+            // Note: the message will be seen by customers.
             RestoreStep::Pending => (0, "pending"),
             RestoreStep::Init => (5, "init"),
             RestoreStep::InstantBackup => (10, "instant backup"),
@@ -632,7 +635,7 @@ impl RestoreProgressReporter {
             RestoreStep::SplitRegions => (50, "split regions"),
             RestoreStep::AlignRegions => (60, "align regions"),
             RestoreStep::RestoreSnapshotsToServers => (65, "restore snapshots to servers"),
-            RestoreStep::RetainSstFiles => (85, "retain sst files"),
+            RestoreStep::RetainSstFiles => (85, "retain files"),
             RestoreStep::Finalize => (90, "finalize"), // Wait for ClusterCR become normal.
         }
     }
@@ -648,8 +651,15 @@ impl RestoreProgressReporter {
 }
 
 impl ReportRestoreStepTrait for RestoreProgressReporter {
-    fn report_step(&self, step: RestoreStep) {
-        *self.step.lock().unwrap() = step;
+    fn report_step_in_retry(&self, step: RestoreStep, retry_index: usize) {
+        info!(
+            "restore {} report_step: {:?}, retry_index: {}",
+            self.restore_id, step, retry_index
+        );
+        // Only handle the first retry, to avoid the progress jumping back and forth.
+        if retry_index == 0 {
+            *self.step.lock().unwrap() = step;
+        }
     }
 }
 
@@ -693,7 +703,10 @@ impl BrContext {
                     end: None,
                     restore_type,
                     restore_bytes,
-                    progress_reporter: Arc::new(RestoreProgressReporter::new(RestoreStep::Init)),
+                    progress_reporter: Arc::new(RestoreProgressReporter::new(
+                        restore_id,
+                        RestoreStep::Init,
+                    )),
                 },
             );
             Ok(())

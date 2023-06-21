@@ -471,5 +471,5 @@ pub(crate) fn spawn_restore_keyspace(
 struct DummyStepReporter {}
 
 impl ReportRestoreStepTrait for DummyStepReporter {
-    fn report_step(&self, _step: RestoreStep) {}
+    fn report_step_in_retry(&self, _step: RestoreStep, _retry_index: usize) {}
 }

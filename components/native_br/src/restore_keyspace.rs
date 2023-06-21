@@ -74,7 +74,7 @@ pub struct RestoredShard {
     pub restore_bytes: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum RestoreStep {
     Pending,
     Init,
@@ -92,7 +92,13 @@ pub enum RestoreStep {
 }
 
 pub trait ReportRestoreStepTrait {
-    fn report_step(&self, step: RestoreStep);
+    fn report_step(&self, step: RestoreStep) {
+        self.report_step_in_retry(step, 0);
+    }
+
+    /// Report step in retry loop.
+    /// `retry_index` indicates the index of retry, start from 0.
+    fn report_step_in_retry(&self, step: RestoreStep, retry_index: usize);
 }
 
 pub fn restore_keyspace_with_cfg(
@@ -168,6 +174,7 @@ pub fn restore_keyspace(
     }
     .unwrap();
     let working_path = working_dir.path().to_path_buf();
+    let mut reporter = ReporterWrapper::new(reporter);
 
     let inplace_restore = target_keyspace_id == keyspace_id;
 
@@ -238,6 +245,7 @@ pub fn restore_keyspace(
     }
 
     let inner_split_keys = cluster.get_region_split_keys(&target_keyspace_start);
+
     let mut success_ranges = MergeRanges::default();
     let mut retry = 0;
     let mut last_error = None;
@@ -246,7 +254,7 @@ pub fn restore_keyspace(
         if retry > RESTORE_KEYSPACE_MAX_RETRY {
             return Err(RetryLimitExceeded(Box::new(last_error.unwrap())));
         }
-        retry += 1; // Note: retry must start from 1
+        retry += 1; // Note: retry must start from 1, see `split_target_keyspace`.
 
         let mut target_regions = match runtime.block_on(get_target_regions(
             &pd_client,
@@ -268,7 +276,7 @@ pub fn restore_keyspace(
             // needed.
             // No need check keyspace split in retry.
             if retry == 1 {
-                reporter.report_step(RestoreStep::SplitRegions);
+                reporter.report_step_in_retry(RestoreStep::SplitRegions);
                 split_target_keyspace(
                     &inner_split_keys,
                     &target_regions,
@@ -306,9 +314,7 @@ pub fn restore_keyspace(
         );
 
         // Align target regions.
-        if retry == 1 {
-            reporter.report_step(RestoreStep::AlignRegions);
-        }
+        reporter.report_step_in_retry(RestoreStep::AlignRegions);
         let (aligned_regions, trimmed_shards_cnt) = cluster.align_target_regions(target_regions)?;
         step!(
             "Keyspace {} align {} backup shards to {} target regions and trim {} over bound shards",
@@ -327,9 +333,7 @@ pub fn restore_keyspace(
             target_shards.len(),
         );
 
-        if retry == 1 {
-            reporter.report_step(RestoreStep::RestoreSnapshotsToServers);
-        }
+        reporter.report_step_in_retry(RestoreStep::RestoreSnapshotsToServers);
         let snapshots = cluster.generate_snapshots(target_shards);
         let snapshots_count = snapshots.len();
         let ret = restore_snapshots(
@@ -1765,9 +1769,42 @@ impl MergeRanges {
     }
 }
 
+struct ReporterWrapper {
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    retry_indexes: HashMap<RestoreStep, usize>,
+}
+
+impl ReporterWrapper {
+    fn new(reporter: Arc<dyn ReportRestoreStepTrait>) -> Self {
+        Self {
+            reporter,
+            retry_indexes: HashMap::default(),
+        }
+    }
+
+    fn report_step(&self, step: RestoreStep) {
+        self.reporter.report_step(step);
+    }
+
+    fn report_step_in_retry(&mut self, step: RestoreStep) {
+        let retry_index = self.get_retry_index(step.clone());
+        self.reporter.report_step_in_retry(step, retry_index);
+    }
+
+    fn get_retry_index(&mut self, step: RestoreStep) -> usize {
+        let index = self.retry_indexes.entry(step).or_default();
+        let current = *index;
+        *index = current + 1;
+        current
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::{hash_map::Entry, BTreeMap};
+    use std::{
+        collections::{hash_map::Entry, BTreeMap},
+        sync::Mutex,
+    };
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 
@@ -2102,5 +2139,43 @@ mod tests {
             insert(&mut mr, 0, 42);
             assert_eq!(mr, new_ranges(&[(0, 43), (50, 51), (53, 54)]));
         }
+    }
+
+    #[derive(Default)]
+    struct DummyStepReporter {
+        reports: Mutex<Vec<(RestoreStep, usize)>>,
+    }
+
+    impl ReportRestoreStepTrait for DummyStepReporter {
+        fn report_step_in_retry(&self, step: RestoreStep, retry_index: usize) {
+            self.reports.lock().unwrap().push((step, retry_index));
+        }
+    }
+
+    #[test]
+    fn test_reporter_wrapper() {
+        let dummy_reporter = Arc::new(DummyStepReporter::default());
+        let mut reporter = ReporterWrapper::new(dummy_reporter.clone());
+        reporter.report_step(RestoreStep::Pending);
+        reporter.report_step(RestoreStep::Pending);
+        reporter.report_step(RestoreStep::Init);
+        reporter.report_step_in_retry(RestoreStep::SplitRegions);
+        reporter.report_step_in_retry(RestoreStep::RestoreSnapshotsToServers);
+        reporter.report_step_in_retry(RestoreStep::SplitRegions);
+        reporter.report_step_in_retry(RestoreStep::RestoreSnapshotsToServers);
+        reporter.report_step(RestoreStep::Finalize);
+
+        let reports = dummy_reporter.reports.lock().unwrap();
+        let expected = vec![
+            (RestoreStep::Pending, 0),
+            (RestoreStep::Pending, 0),
+            (RestoreStep::Init, 0),
+            (RestoreStep::SplitRegions, 0),
+            (RestoreStep::RestoreSnapshotsToServers, 0),
+            (RestoreStep::SplitRegions, 1),
+            (RestoreStep::RestoreSnapshotsToServers, 1),
+            (RestoreStep::Finalize, 0),
+        ];
+        assert_eq!(*reports, expected);
     }
 }
