@@ -5,6 +5,8 @@ use std::{
     error::Error,
 };
 
+use tikv_util::config::ReadableDuration;
+
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -13,11 +15,22 @@ pub struct PerKeyspaceConfig {
     pub enable_blob_store: bool,
 }
 
-#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
+    /// The maximum delay duration for delete range.
+    pub max_del_range_delay: ReadableDuration,
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            max_del_range_delay: ReadableDuration::secs(3600),
+            per_keyspace_configs: vec![],
+        }
+    }
 }
 
 impl Config {
