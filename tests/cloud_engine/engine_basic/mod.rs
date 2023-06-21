@@ -148,10 +148,15 @@ fn test_cloud_store_reverse_scan() {
 
 #[test]
 fn test_cloud_store_reset_range() {
+    test_cloud_store_reset_range_with_opt(true);
+    test_cloud_store_reset_range_with_opt(false);
+}
+
+fn test_cloud_store_reset_range_with_opt(enable_inner_key: bool) {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.enable_inner_key_offset = true;
+        conf.enable_inner_key_offset = enable_inner_key;
     });
     let mut client = cluster.new_client();
 
