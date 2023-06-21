@@ -32,9 +32,9 @@ During iteration, you can choose to dereference the blob or not. If dereferencin
 
 ## GC Blob
 
-Each SST has a property called `in_use_total_blob_size` that records the length of the blobs referenced by that SST. Additionally, Each shard keeps track of all referenced blob tables. Whenever the shard's state changes and `refresh_compaction_priority(`)` is called, the following condition is checked:
+Each SST has a property called `in_use_total_blob_size` that records the length of the blobs referenced by that SST. Additionally, Each shard keeps track of all referenced blob tables. Whenever the shard's state changes and `refresh_compaction_priority()` is called, the following condition is checked:
 
-$$\frac{\sum^{all\ ssts}{in\_use\_total\_blob\_size}}{\sum^{all\ blob\ tables}{file\_size}} \lt {blob\_table\_gc\_ratio}$$
+$$\frac{\sum_{}^{all\ ssts}{in\_use\_total\_blob\_size}}{\sum_{}^{all\ blob\ tables}{file\_size}} \lt {blob\_table\_gc\_ratio}$$
 
 If the condition is met, a major compaction is triggered, combining all persisted SST files based on column families into the lowest level. At the same time, all blobs are reorganized by reading them from the original blob tables and writing them into the new blob tables.
 
