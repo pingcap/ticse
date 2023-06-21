@@ -98,7 +98,6 @@ impl CloudHelper {
             snap.set_table_creates(ingest_files.get_table_creates().into());
             snap.set_blob_creates(ingest_files.get_blob_creates().into());
             snap.set_properties(ingest_files.get_properties().clone());
-            // TODO: max_ts?
             cs.set_snapshot(snap);
             cs
         } else {

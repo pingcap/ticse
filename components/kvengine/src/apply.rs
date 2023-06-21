@@ -74,26 +74,6 @@ impl ChangeSet {
         }
         Ok(())
     }
-
-    pub fn add_file_legacy(
-        &mut self,
-        id: u64,
-        file: Arc<dyn File>,
-        level: u32,
-        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
-    ) -> Result<()> {
-        if is_blob_file(level) {
-            let blob_create = BlobTable::new(file)?;
-            self.blob_tables.insert(id, blob_create);
-        } else if level == 0 {
-            let l0_table = L0Table::new(file, cache, false)?;
-            self.l0_tables.insert(id, l0_table);
-        } else {
-            let ln_table = SsTable::new(file, cache, level == 1)?;
-            self.ln_tables.insert(id, ln_table);
-        }
-        Ok(())
-    }
 }
 
 pub(crate) fn create_snapshot_tables(
