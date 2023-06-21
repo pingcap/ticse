@@ -29,7 +29,6 @@ use crate::{
         },
         search,
         sstable::{self, builder::TableBuilderOptions, InMemFile, L0Builder, SsTable},
-        ExternalLink,
     },
     Error::{FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor, RemoteCompaction},
     Iterator, EXTRA_CF, LOCK_CF, WRITE_CF, *,
