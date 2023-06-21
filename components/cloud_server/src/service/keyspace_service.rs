@@ -30,7 +30,7 @@ impl KeyspaceManagerService {
 impl KeyspaceManagerService {
     pub async fn watch_gc_safepoint_v2(&mut self) {
 
-        // self.pd_client.keep_watch_gc_safepoint_v2();
+//         self.pd_client.keep_watch_gc_safepoint_v2();
     }
 
     pub async fn watch_gc_safepoint_v2_bak(&mut self) {

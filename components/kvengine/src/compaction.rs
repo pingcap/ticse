@@ -78,7 +78,6 @@ pub struct CompactionClient {
     compression_lvl: i32,
     allow_fallback_local: bool,
     opts: Arc<Options>,
-    // pd: Arc<dyn pd_client::PdClient>,
 }
 
 impl CompactionClient {
@@ -1449,7 +1448,6 @@ struct CompactL0Helper {
     safe_ts: u64,
     max_table_size: usize,
     end: Vec<u8>,
-    // pd: Arc<dyn pd_client::PdClient>,
 }
 
 impl CompactL0Helper {
@@ -1457,7 +1455,6 @@ impl CompactL0Helper {
         cf: usize,
         req: &CompactionRequest,
         compression_lvl: i32,
-        // pd: Arc<dyn pd_client::PdClient>,
     ) -> Self {
         Self {
             cf,
@@ -1528,12 +1525,6 @@ impl CompactL0Helper {
             // end up discarding the only valid version for a running
             // transaction.
             let val = iter.value();
-
-            // if enable_safe_point_v2 {
-            //     debug!("config enable_safe_point_v2:{}", enable_safe_point_v2);
-            //     self.get_gc_safe_point_v2_cache(key);
-            // }
-
             if val.version <= self.safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the
                 // rest of the versions.
@@ -1832,7 +1823,6 @@ pub async fn handle_remote_compaction(
             return;
         }
         let result = local_compact(dfs, &comp_req, compression_lvl, id_allocator);
-
         tx.send(result).unwrap();
     });
     match rx.await.unwrap() {
@@ -1857,7 +1847,6 @@ fn local_compact(
     req: &CompactionRequest,
     compression_lvl: i32,
     id_allocator: Arc<dyn IdAllocator>,
-    // pd: Arc<dyn pd_client::PdClient>,
 ) -> Result<pb::ChangeSet> {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(req.shard_id);
@@ -1919,7 +1908,7 @@ fn local_compact(
     comp.set_level(req.level as u32);
     if req.level == 0 {
         info!("start compact L0 for {}", tag);
-        let tbls = compact_l0(req, dfs.clone(), compression_lvl)?; //, pd
+        let tbls = compact_l0(req, dfs.clone(), compression_lvl)?;
         comp.set_table_creates(tbls.into());
         let bot_dels = req.multi_cf_bottoms.clone().into_iter().flatten().collect();
         comp.set_bottom_deletes(bot_dels);
