@@ -3,8 +3,9 @@
 use std::{sync::Arc, time::Duration};
 
 use futures::{compat::Future01CompatExt, future, select, FutureExt, StreamExt};
-use kvproto::pdpb::EventType;
-use pd_client::PdClient;
+use grpcio::ClientSStreamReceiver;
+use kvproto::pdpb::{EventType, WatchGcSafePointV2Response};
+use pd_client::{Error as PdError, PdClient};
 use tikv_util::{error, timer::GLOBAL_TIMER_HANDLE};
 #[derive(Clone)]
 pub struct KeyspaceManagerService {
@@ -18,7 +19,7 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with p
 impl KeyspaceManagerService {
     /// Constructs a new `Service` with `KeyspaceManagerService` and a
     /// `RpcClient`
-    pub fn new(pd_client: Arc<dyn PdClient>) -> KeyspaceManagerService {
+    pub fn new(mut pd_client: Arc<dyn PdClient>) -> KeyspaceManagerService {
         KeyspaceManagerService {
             pd_client,
             revision: 0,
@@ -28,6 +29,11 @@ impl KeyspaceManagerService {
 
 impl KeyspaceManagerService {
     pub async fn watch_gc_safepoint_v2(&mut self) {
+
+        // self.pd_client.keep_watch_gc_safepoint_v2();
+    }
+
+    pub async fn watch_gc_safepoint_v2_bak(&mut self) {
         let mut is_shutdown = false;
         loop {
             match self.pd_client.watch_gc_safepoint_v2(self.revision) {

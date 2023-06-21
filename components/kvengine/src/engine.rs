@@ -114,7 +114,6 @@ impl Engine {
                 allow_fallback_local,
                 id_allocator.clone(),
                 opts.clone(),
-                pd,
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
@@ -124,6 +123,8 @@ impl Engine {
             loaded: AtomicBool::new(false),
             file_locks,
             shutting_down: AtomicBool::new(false),
+            ks_safepoint_v2: pd.clone().get_keyspace_gc_safepoint_v2_cache(),
+            enable_safe_point_v2: opts.enable_safe_point_v2,
         };
         let en = Engine {
             core: Arc::new(core),
@@ -266,6 +267,8 @@ pub struct EngineCore {
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
     pub(crate) shutting_down: AtomicBool,
+    pub(crate) ks_safepoint_v2: Arc<DashMap<u32, u64>>,
+    pub(crate) enable_safe_point_v2: bool,
 }
 
 impl Drop for EngineCore {

@@ -263,11 +263,26 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
+    fn keep_watch_gc_safepoint_v2(&mut self) {
+        unimplemented!();
+    }
+
     /// Watching keyspace safepoint
     fn watch_gc_safepoint_v2(
         &self,
         _revision: i64,
     ) -> Result<ClientSStreamReceiver<WatchGcSafePointV2Response>> {
+        unimplemented!();
+    }
+
+    fn handle_watch_gc_safepoint_v2_stream(
+        &mut self,
+        mut _stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
+    ) -> bool {
+        unimplemented!();
+    }
+
+    fn handle_watch_gc_safepoint_v2_response(&self, mut _result: WatchGcSafePointV2Response) {
         unimplemented!();
     }
 

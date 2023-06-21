@@ -256,7 +256,6 @@ fn main() {
     ));
     update_native_br_config_periodically(br_manager.clone(), config_file_path);
     let server_builder = hyper::Server::builder(incoming);
-    let enable_safe_point_v2 = config.enable_safe_point_v2;
     let s3fs_clone = s3fs.clone();
     let cache_fs_clone = cache_fs.clone();
     let pd_clone = pd.clone();
@@ -282,14 +281,12 @@ fn main() {
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
                         "/compact" => {
-                            let allocator = Arc::new(PdIdAllocator::new(pd.clone()));
+                            let allocator = Arc::new(PdIdAllocator::new(pd));
                             kvengine::handle_remote_compaction(
                                 s3fs,
                                 req,
                                 compression_lvl,
                                 allocator,
-                                enable_safe_point_v2,
-                                pd,
                             )
                             .await
                         }

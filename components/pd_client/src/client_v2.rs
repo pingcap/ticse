@@ -547,12 +547,6 @@ pub trait PdClient {
         &mut self,
     ) -> Result<grpcio::ClientSStreamReceiver<pdpb::WatchGlobalConfigResponse>>;
 
-    // Watching keyspace safepoint
-    fn watch_gc_safepoint_v2(
-        &mut self,
-        _revision: i64,
-    ) -> Result<grpcio::ClientSStreamReceiver<pdpb::WatchGcSafePointV2Response>>;
-
     fn bootstrap_cluster(
         &mut self,
         stores: metapb::Store,
@@ -829,16 +823,6 @@ impl PdClient for RpcClient {
         let req = pdpb::WatchGlobalConfigRequest::default();
         block_on(self.raw_client.wait_for_ready())?;
         Ok(self.raw_client.stub().watch_global_config(&req)?)
-    }
-
-    // Watching keyspace safepoint
-    fn watch_gc_safepoint_v2(
-        &mut self,
-        _revision: i64,
-    ) -> Result<grpcio::ClientSStreamReceiver<pdpb::WatchGcSafePointV2Response>> {
-        let req = pdpb::WatchGcSafePointV2Request::default();
-        block_on(self.raw_client.wait_for_ready())?;
-        Ok(self.raw_client.stub().watch_gc_safe_point_v2(&req)?)
     }
 
     fn fetch_cluster_id(&mut self) -> Result<u64> {

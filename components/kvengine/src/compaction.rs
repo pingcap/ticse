@@ -79,7 +79,7 @@ pub struct CompactionClient {
     compression_lvl: i32,
     allow_fallback_local: bool,
     opts: Arc<Options>,
-    pd: Arc<dyn pd_client::PdClient>,
+    // pd: Arc<dyn pd_client::PdClient>,
 }
 
 impl CompactionClient {
@@ -90,7 +90,6 @@ impl CompactionClient {
         allow_fallback_local: bool,
         id_allocator: Arc<dyn IdAllocator>,
         opts: Arc<Options>,
-        pd: Arc<dyn pd_client::PdClient>,
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
         let client = hyper::Client::builder()
@@ -104,7 +103,6 @@ impl CompactionClient {
             allow_fallback_local,
             id_allocator,
             opts,
-            pd,
         }
     }
 
@@ -183,8 +181,6 @@ impl CompactionClient {
                 &req,
                 self.compression_lvl,
                 self.id_allocator.clone(),
-                self.opts.enable_safe_point_v2,
-                self.pd.clone(),
             )
         } else {
             let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -216,8 +212,6 @@ impl CompactionClient {
                                 &req,
                                 self.compression_lvl,
                                 self.id_allocator.clone(),
-                                self.opts.enable_safe_point_v2,
-                                self.pd.clone(),
                             );
                         } else {
                             warn!(
@@ -248,8 +242,6 @@ impl CompactionClient {
                                     &req,
                                     self.compression_lvl,
                                     self.id_allocator.clone(),
-                                    self.opts.enable_safe_point_v2,
-                                    self.pd.clone(),
                                 );
                             } else {
                                 warn!(
@@ -462,6 +454,32 @@ impl Engine {
         }
     }
 
+    pub fn get_keyspace_gc_safepoint_v2(&self, key: &[u8]) -> u64 {
+        // Api v2 key.
+        if key[0] == b'x' && key.len() >= KEYSPACE_PREFIX_LEN {
+            let keyspace_id = ApiV2::get_keyspace_id(key);
+            let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
+
+            let keyspace_sp_ts = self.ks_safepoint_v2.get(&keyspace_id_u32);
+            match keyspace_sp_ts {
+                None => return 0,
+                Some(ks2sp) => {
+                    let ks_gc_sp = *ks2sp.value();
+                    debug!(
+                        "Get safe point v2, key:{:?}, keyspace_id:{}, gc safepoint:{}",
+                        log_wrappers::Value::key(key),
+                        keyspace_id_u32,
+                        ks_gc_sp
+                    );
+                    return ks_gc_sp;
+                }
+            }
+        } else {
+            // Api v1 key.
+            return load_u64(&self.managed_safe_ts);
+        }
+    }
+
     pub(crate) fn run_compaction(&self, compact_rx: mpsc::Receiver<CompactMsg>) {
         let mut runner = CompactRunner::new(self.clone(), compact_rx);
         runner.run();
@@ -567,7 +585,7 @@ impl Engine {
             trim_over_bound: false,
             cf,
             level,
-            safe_ts: load_u64(&self.managed_safe_ts),
+            safe_ts: self.get_keyspace_gc_safepoint_v2(range.outer_start.chunk()),
             block_size: self.opts.table_builder_options.block_size,
             max_table_size: self.opts.table_builder_options.max_table_size,
             compression_tp: self.opts.table_builder_options.compression_tps[level],
@@ -934,7 +952,7 @@ impl Engine {
             estimated_num_files,
         );
         let l0_compaction = L0Compaction {
-            safe_ts: load_u64(&self.managed_safe_ts),
+            safe_ts: self.get_keyspace_gc_safepoint_v2(&req.outer_start),
             l0_tables: l0_tbls,
             multi_cf_l1_tables: multi_cfs_l1_tbls,
             sst_config,
@@ -1120,7 +1138,7 @@ impl Engine {
         let l1_plus: L1PlusCompaction = L1PlusCompaction {
             cf,
             level,
-            safe_ts: load_u64(&self.managed_safe_ts),
+            safe_ts: self.get_keyspace_gc_safepoint_v2(&req.outer_start),
             keep_latest_obsolete_tombstone: has_overlap,
             upper_level: upper_level_table_ids,
             lower_level: lower_level_table_ids,
@@ -1176,7 +1194,7 @@ impl Engine {
             estimated_num_files,
         );
         let major_compaction = MajorCompaction {
-            safe_ts: load_u64(&self.managed_safe_ts),
+            safe_ts: self.get_keyspace_gc_safepoint_v2(&req.outer_start),
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
             blob_tables: data.blob_tbl_map.keys().copied().collect(),
@@ -1285,8 +1303,6 @@ pub(crate) fn compact_l0(
     req: &CompactionRequest,
     fs: Arc<dyn dfs::Dfs>,
     compression_lvl: i32,
-    enable_safe_point_v2: bool,
-    pd: Arc<dyn pd_client::PdClient>,
 ) -> Result<Vec<pb::TableCreate>> {
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
     let l0_files = load_table_files(&req.tops, fs.clone(), opts)?;
@@ -1311,7 +1327,7 @@ pub(crate) fn compact_l0(
             std::mem::take(&mut mult_cf_bot_tbls[cf]),
             req.inner_start(),
         );
-        let mut helper = CompactL0Helper::new(cf, req, compression_lvl, pd.clone());
+        let mut helper = CompactL0Helper::new(cf, req, compression_lvl); //, pd.clone()
         loop {
             if id_idx >= req.file_ids.len() {
                 panic!(
@@ -1322,7 +1338,7 @@ pub(crate) fn compact_l0(
                 );
             }
             let id = req.file_ids[id_idx];
-            let (tbl_create, data) = helper.build_one(&mut iter, id, enable_safe_point_v2)?;
+            let (tbl_create, data) = helper.build_one(&mut iter, id)?;
             if data.is_empty() {
                 break;
             }
@@ -1434,7 +1450,7 @@ struct CompactL0Helper {
     safe_ts: u64,
     max_table_size: usize,
     end: Vec<u8>,
-    pd: Arc<dyn pd_client::PdClient>,
+    // pd: Arc<dyn pd_client::PdClient>,
 }
 
 impl CompactL0Helper {
@@ -1442,7 +1458,7 @@ impl CompactL0Helper {
         cf: usize,
         req: &CompactionRequest,
         compression_lvl: i32,
-        pd: Arc<dyn pd_client::PdClient>,
+        // pd: Arc<dyn pd_client::PdClient>,
     ) -> Self {
         Self {
             cf,
@@ -1452,36 +1468,35 @@ impl CompactL0Helper {
             safe_ts: req.safe_ts,
             max_table_size: req.max_table_size,
             end: req.inner_end().to_vec(),
-            pd,
+            // pd,
         }
     }
 
-    // Get gc safe point v2 from cache.
-    fn get_gc_safe_point_v2_cache(&mut self, key: &[u8]) {
-        if key[0] == b'x' && key.len() >= KEYSPACE_PREFIX_LEN {
-            let keyspace_id = ApiV2::get_keyspace_id(key);
-            let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
+    // // Get gc safe point v2 from cache.
+    // fn get_gc_safe_point_v2_cache(&mut self, key: &[u8]) {
+    //     if key[0] == b'x' && key.len() >= KEYSPACE_PREFIX_LEN {
+    //         let keyspace_id = ApiV2::get_keyspace_id(key);
+    //         let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
 
-            let keyspace_gc_sp_map = self.pd.get_keyspace_gc_safepoint_v2_cache();
-            let keyspace_sp_ts = keyspace_gc_sp_map.get(&keyspace_id_u32);
-            match keyspace_sp_ts {
-                None => self.safe_ts = 0,
-                Some(ks2sp) => self.safe_ts = *ks2sp.value(),
-            }
-            debug!(
-                "Get safe point v2, key:{:?}, keyspace_id:{},gc safepoint:{}",
-                log_wrappers::Value::key(key),
-                keyspace_id_u32,
-                self.safe_ts
-            );
-        }
-    }
+    //         let keyspace_gc_sp_map =
+    // self.pd.get_keyspace_gc_safepoint_v2_cache();         let keyspace_sp_ts
+    // = keyspace_gc_sp_map.get(&keyspace_id_u32);         match keyspace_sp_ts
+    // {             None => self.safe_ts = 0,
+    //             Some(ks2sp) => self.safe_ts = *ks2sp.value(),
+    //         }
+    //         debug!(
+    //             "Get safe point v2, key:{:?}, keyspace_id:{},gc safepoint:{}",
+    //             log_wrappers::Value::key(key),
+    //             keyspace_id_u32,
+    //             self.safe_ts
+    //         );
+    //     }
+    // }
 
     fn build_one<'a>(
         &mut self,
         iter: &mut Box<dyn table::Iterator + 'a>,
         id: u64,
-        enable_safe_point_v2: bool,
     ) -> Result<(pb::TableCreate, Bytes)> {
         self.builder.reset(id);
         self.last_key.clear();
@@ -1515,10 +1530,10 @@ impl CompactL0Helper {
             // transaction.
             let val = iter.value();
 
-            if enable_safe_point_v2 {
-                debug!("config enable_safe_point_v2:{}", enable_safe_point_v2);
-                self.get_gc_safe_point_v2_cache(key);
-            }
+            // if enable_safe_point_v2 {
+            //     debug!("config enable_safe_point_v2:{}", enable_safe_point_v2);
+            //     self.get_gc_safe_point_v2_cache(key);
+            // }
 
             if val.version <= self.safe_ts {
                 // key is the latest readable version of this key, so we simply discard all the
@@ -1785,8 +1800,6 @@ pub async fn handle_remote_compaction(
     req: hyper::Request<hyper::Body>,
     compression_lvl: i32,
     id_allocator: Arc<dyn IdAllocator>,
-    enable_safe_point_v2: bool,
-    pd: Arc<dyn pd_client::PdClient>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
     let result = serde_json::from_slice(req_body.chunk());
@@ -1819,14 +1832,7 @@ pub async fn handle_remote_compaction(
             tx.send(result).unwrap();
             return;
         }
-        let result = local_compact(
-            dfs,
-            &comp_req,
-            compression_lvl,
-            id_allocator,
-            enable_safe_point_v2,
-            pd,
-        );
+        let result = local_compact(dfs, &comp_req, compression_lvl, id_allocator);
 
         tx.send(result).unwrap();
     });
@@ -1852,8 +1858,7 @@ fn local_compact(
     req: &CompactionRequest,
     compression_lvl: i32,
     id_allocator: Arc<dyn IdAllocator>,
-    enable_safe_point_v2: bool,
-    pd: Arc<dyn pd_client::PdClient>,
+    // pd: Arc<dyn pd_client::PdClient>,
 ) -> Result<pb::ChangeSet> {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(req.shard_id);
@@ -1915,7 +1920,7 @@ fn local_compact(
     comp.set_level(req.level as u32);
     if req.level == 0 {
         info!("start compact L0 for {}", tag);
-        let tbls = compact_l0(req, dfs.clone(), compression_lvl, enable_safe_point_v2, pd)?;
+        let tbls = compact_l0(req, dfs.clone(), compression_lvl)?; //, pd
         comp.set_table_creates(tbls.into());
         let bot_dels = req.multi_cf_bottoms.clone().into_iter().flatten().collect();
         comp.set_bottom_deletes(bot_dels);

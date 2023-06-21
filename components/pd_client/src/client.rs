@@ -18,13 +18,14 @@ use futures::{
     compat::{Compat, Future01CompatExt},
     executor::block_on,
     future::{self, BoxFuture, FutureExt, TryFutureExt},
+    select,
     sink::SinkExt,
     stream::StreamExt,
 };
-use grpcio::{EnvBuilder, Environment, WriteFlags};
+use grpcio::{ClientSStreamReceiver, EnvBuilder, Environment, WriteFlags};
 use kvproto::{
     metapb,
-    pdpb::{self, Member},
+    pdpb::{self, EventType, Member, WatchGcSafePointV2Response},
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
 use security::SecurityManager;
@@ -46,6 +47,7 @@ use super::{
 
 pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
+const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
 
 pub struct RpcClient {
     cluster_id: u64,
@@ -53,6 +55,7 @@ pub struct RpcClient {
     monitor: Arc<ThreadPool<TaskCell>>,
     // KS_SAFEPOINT_V2 is to cache keyspace id and gc safepoint v2.
     ks_safepoint_v2: Arc<DashMap<u32, u64>>,
+    revision: i64,
 }
 
 impl RpcClient {
@@ -106,6 +109,7 @@ impl RpcClient {
                         )),
                         monitor: monitor.clone(),
                         ks_safepoint_v2: Arc::new(DashMap::default()),
+                        revision: 0,
                     };
 
                     // spawn a background future to update PD information periodically
@@ -368,10 +372,11 @@ impl PdClient for RpcClient {
             .execute()
     }
 
+    // watch_gc_safepoint_v2 is used to request pd.
     fn watch_gc_safepoint_v2(
         &self,
         revision: i64,
-    ) -> Result<grpcio::ClientSStreamReceiver<pdpb::WatchGcSafePointV2Response>> {
+    ) -> Result<grpcio::ClientSStreamReceiver<WatchGcSafePointV2Response>> {
         use kvproto::pdpb::WatchGcSafePointV2Request;
         let mut req = WatchGcSafePointV2Request::default();
         info!("[gc safepoint watch] 'start watch gc safepoin't v2"; "revision" => revision);
@@ -379,6 +384,108 @@ impl PdClient for RpcClient {
         sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, _| {
             client.watch_gc_safe_point_v2(&req)
         })
+    }
+
+    // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
+    fn keep_watch_gc_safepoint_v2(&mut self) {
+        futures::executor::block_on(async {
+            let mut is_shutdown = false;
+            'outer: loop {
+                match self.watch_gc_safepoint_v2(self.revision) {
+                    Ok(stream) => {
+                        is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream);
+                        debug!("watch gc safe point v2,done 01");
+                    }
+                    Err(Error::DataCompacted(msg)) => {
+                        error!("required revision has been compacted"; "err" => ?msg);
+                        continue 'outer;
+                    }
+                    Err(err) => {
+                        error!("watch safe point v2 error:{:?}", err);
+                        let _ = GLOBAL_TIMER_HANDLE
+                            .delay(std::time::Instant::now() + RETRY_INTERVAL)
+                            .compat()
+                            .await;
+                    }
+                }
+                if is_shutdown {
+                    debug!("watch gc safe point v2, loop break by server is shutdown.");
+                    break;
+                }
+                debug!("watch gc safe point v2,done");
+            }
+            debug!("watch gc safe point v2, exit.");
+        });
+    }
+
+    // handle_watch_gc_safepoint_v2 is used to handle
+    // ClientSStreamReceiver<WatchGcSafePointV2Response>.
+    fn handle_watch_gc_safepoint_v2_stream(
+        &mut self,
+        mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
+    ) -> bool {
+        let mut is_shutdown = false;
+        futures::executor::block_on(async {
+            loop {
+                select! {
+                    result = stream.next().fuse() => {
+                        if let Some(result) = result {
+                            match result {
+                                Ok(r) => {
+                                    self.revision = r.get_revision();
+                                    self.handle_watch_gc_safepoint_v2_response(r);
+                                    is_shutdown=false;
+                                },
+                                Err(err) => {
+                                    error!("watch safe point v2 response error:{:?}", err);
+                                    let _ = GLOBAL_TIMER_HANDLE
+                                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
+                                        .compat()
+                                        .await;
+                                    is_shutdown=false;
+                                }
+                            }
+                        } else {
+                            is_shutdown=false;
+                        }
+                    },
+                    _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
+                        if  tikv_util::thread_group::is_shutdown(!cfg!(test)) {
+                            is_shutdown=true;
+                        }else{
+                            is_shutdown=false;
+                        }
+                    }
+                }
+            }
+        });
+        is_shutdown
+    }
+
+    // handle_watch_response is used to handle WatchGcSafePointV2Response.
+    fn handle_watch_gc_safepoint_v2_response(&self, result: WatchGcSafePointV2Response) {
+        result
+            .get_events()
+            .iter()
+            .for_each(|item| match item.get_type() {
+                EventType::Put => {
+                    let keyspace_id = item.get_keyspace_id();
+                    let gc_safe_point = item.get_safe_point();
+                    self.ks_safepoint_v2.insert(keyspace_id, gc_safe_point);
+                    debug!(
+                        "updated keyspace gc safe point, keyspace id:{}, gc safe point:{}",
+                        keyspace_id, gc_safe_point
+                    );
+                }
+                EventType::Delete => {
+                    let keyspace_id = item.get_keyspace_id();
+                    self.ks_safepoint_v2.remove(&keyspace_id);
+                    debug!(
+                        "Removed keyspace gc safe point, keyspace id:{};",
+                        keyspace_id
+                    );
+                }
+            });
     }
 
     fn update_keyspace_gc_safepoint_v2(&self, keyspace_id: u32, ts: u64) {
