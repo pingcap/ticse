@@ -1468,27 +1468,6 @@ impl CompactL0Helper {
         }
     }
 
-    // // Get gc safe point v2 from cache.
-    // fn get_gc_safe_point_v2_cache(&mut self, key: &[u8]) {
-    //     if key[0] == b'x' && key.len() >= KEYSPACE_PREFIX_LEN {
-    //         let keyspace_id = ApiV2::get_keyspace_id(key);
-    //         let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
-
-    //         let keyspace_gc_sp_map =
-    // self.pd.get_keyspace_gc_safepoint_v2_cache();         let keyspace_sp_ts
-    // = keyspace_gc_sp_map.get(&keyspace_id_u32);         match keyspace_sp_ts
-    // {             None => self.safe_ts = 0,
-    //             Some(ks2sp) => self.safe_ts = *ks2sp.value(),
-    //         }
-    //         debug!(
-    //             "Get safe point v2, key:{:?}, keyspace_id:{},gc safepoint:{}",
-    //             log_wrappers::Value::key(key),
-    //             keyspace_id_u32,
-    //             self.safe_ts
-    //         );
-    //     }
-    // }
-
     fn build_one<'a>(
         &mut self,
         iter: &mut Box<dyn table::Iterator + 'a>,
