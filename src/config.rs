@@ -3018,7 +3018,6 @@ impl Default for TikvConfig {
             resource_metering: ResourceMeteringConfig::default(),
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
-            cloud_kvengine: CloudKvEngineConfig::default(),
             causal_ts: CausalTsConfig::default(),
         }
     }
@@ -3152,7 +3151,6 @@ impl TikvConfig {
         self.resource_metering.validate()?;
         self.quota.validate()?;
         self.causal_ts.validate()?;
-        self.cloud_kvengine.validate()?;
 
         if self.storage.flow_control.enable {
             self.rocksdb.defaultcf.disable_write_stall = true;
@@ -5809,9 +5807,9 @@ mod tests {
     }
 
     #[test]
-    fn test_cloud_kv_engine() {
+    fn test_kv_engine() {
         let content = r#"
-            [cloud-kvengine]
+            [kvengine]
             per-keyspace-configs = [
                 {keyspace = 1, enable-blob-store = true },
                 {keyspace = 2, enable-blob-store = false },
@@ -5819,7 +5817,7 @@ mod tests {
         "#;
         let mut cfg: TikvConfig = toml::from_str(content).unwrap();
         cfg.validate().unwrap();
-        let per_keyspace_configs = cfg.cloud_kvengine.get_per_keyspace_configs();
+        let per_keyspace_configs = cfg.kvengine.get_per_keyspace_configs();
         assert_eq!(per_keyspace_configs.len(), 2);
         assert_eq!(per_keyspace_configs[&1].enable_blob_store, true);
         assert_eq!(per_keyspace_configs[&2].enable_blob_store, false);

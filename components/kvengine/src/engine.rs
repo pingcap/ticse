@@ -69,7 +69,7 @@ impl Engine {
     pub fn open(
         fs: Arc<dyn dfs::Dfs>,
         opts: Arc<Options>,
-        config: CloudKvEngineConfig,
+        config: KvEngineConfig,
         meta_iter: &mut impl MetaIterator,
         recoverer: impl RecoverHandler + 'static,
         id_allocator: Arc<dyn IdAllocator>,
