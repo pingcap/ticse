@@ -44,6 +44,8 @@ pub enum Error {
     KeyspaceInnerKeyOffNotEnabled(u32 /* region id */),
     #[error("Backup for keyspace {0} is empty")]
     BackupEmptyForKeyspace(u32 /* keyspace id */),
+    #[error("New shard after preprocess peer")]
+    NewShardAfterPreprocess,
 }
 
 impl From<dfs::Error> for Error {

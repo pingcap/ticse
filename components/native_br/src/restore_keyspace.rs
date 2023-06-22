@@ -158,14 +158,13 @@ pub fn restore_keyspace(
     let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
     let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
     step!(
-        "Start restore keyspace {} from backup <{}>, range:[{:?},{:?}), target_range:[{:?},{:?}),\n
-        backup ts: {}, safe ts: {} truncate ts {:?}",
+        "Start restore keyspace {} from backup <{}>, range:[{},{}), target_range:[{},{}), backup ts:{}, safe ts:{} truncate ts{:?}",
         keyspace_tag,
         backup_name,
-        keyspace_start,
-        keyspace_end,
-        target_keyspace_start,
-        target_keyspace_end,
+        log_wrappers::hex_encode_upper(keyspace_start),
+        log_wrappers::hex_encode_upper(keyspace_end),
+        log_wrappers::hex_encode_upper(&target_keyspace_start),
+        log_wrappers::hex_encode_upper(&target_keyspace_end),
         cluster_backup.backup_ts,
         cluster_backup.safe_ts,
         truncate_ts,
@@ -810,27 +809,40 @@ impl BackupCluster {
     }
 
     fn load_shards(&mut self) -> Result<()> {
-        let all_shards =
-            HashMap::from_iter(self.raft_engines.iter().map(|(store_id, rf_engine)| {
-                (
-                    *store_id,
-                    Self::collect_keyspace_shards(
+        // Will need to retry when `get_leader_shards_and_preprocess` produce new shards
+        // after preprocess.
+        let mut leader_shards = HashMap::new();
+        loop {
+            let all_shards =
+                HashMap::from_iter(self.raft_engines.iter().map(|(store_id, rf_engine)| {
+                    (
                         *store_id,
-                        rf_engine,
-                        &self.keyspace_start,
-                        &self.keyspace_end,
-                    ),
-                )
-            }));
+                        Self::collect_keyspace_shards(
+                            *store_id,
+                            rf_engine,
+                            &self.keyspace_start,
+                            &self.keyspace_end,
+                        ),
+                    )
+                }));
 
-        // Check whether backup is empty (for this keyspace).
-        // Empty backup should be invalid or before the creation of this
-        // keyspace, so the restore is not allowed.
-        if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
-            return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
+            // Check whether backup is empty (for this keyspace).
+            // Empty backup should be invalid or before the creation of this
+            // keyspace, so the restore is not allowed.
+            if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
+                return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
+            }
+
+            match self.get_leader_shards_and_preprocess(all_shards) {
+                Ok(shards) => {
+                    let _ = mem::replace(&mut leader_shards, shards);
+                    break;
+                }
+                Err(Error::NewShardAfterPreprocess) => continue,
+                Err(err) => return Err(err),
+            }
         }
 
-        let mut leader_shards = self.get_leader_shards_and_preprocess(all_shards)?;
         let mut sorted_shards_id = Self::handle_overlapping_shards(&mut leader_shards)?;
         info!(
             "leader shard cnt {}, sorted shards cnt {}",
@@ -1117,7 +1129,18 @@ impl BackupCluster {
             new_last_preprocessed_index,
         );
 
-        // TODO: Get new shards by region split.
+        // When new shard has smaller range, there must be new shard due to split.
+        // Raise error to retry from `load_shards` for simplicity, as it is a very rare
+        // case.
+        // Do not need to care about region merge, and `handle_overlapping_shards` will
+        // handle the overlapping caused by merge.
+        if old_shard.start() < new_shard.start() || new_shard.end() < old_shard.end() {
+            info!(
+                "{} split detected, retry load_shards, old_shard {:?}, new_shard {:?}",
+                self.tag, old_shard, new_shard
+            );
+            return Err(Error::NewShardAfterPreprocess);
+        }
 
         *old_shard = new_shard;
         Ok(())
