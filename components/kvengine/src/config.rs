@@ -7,6 +7,8 @@ use std::{
 
 use tikv_util::config::ReadableDuration;
 
+use crate::table::blobtable::builder::BlobTableBuilderOptions;
+
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -22,6 +24,7 @@ pub struct Config {
     /// The maximum delay duration for delete range.
     pub max_del_range_delay: ReadableDuration,
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
+    pub blob_table_builder_options: BlobTableBuilderOptions,
 }
 
 impl Default for Config {
@@ -29,6 +32,7 @@ impl Default for Config {
         Self {
             max_del_range_delay: ReadableDuration::secs(3600),
             per_keyspace_configs: vec![],
+            blob_table_builder_options: BlobTableBuilderOptions::default(),
         }
     }
 }

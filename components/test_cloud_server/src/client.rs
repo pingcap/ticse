@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use futures::executor::block_on;
 use grpcio::Channel;
 use kvproto::{
@@ -34,9 +35,11 @@ use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
+    info,
     time::Instant,
     warn,
 };
+use txn_types::Key;
 
 // use fail::fail_point;
 use crate::try_wait;
@@ -701,13 +704,46 @@ impl ClusterClient {
     }
 
     pub fn split_keyspace(&mut self, keyspace_id: u32) {
-        let (start_key, end_key) = api_version::ApiV2::get_txn_keyspace_range(keyspace_id);
-        let encoded_start = encode_bytes(&start_key);
-        let encoded_end = encode_bytes(&end_key);
-        let region = self.pd_client.get_region(&encoded_start).unwrap();
-        let keys = vec![encoded_start, encoded_end];
-        self.pd_client
-            .must_split_region(region, kvproto::pdpb::CheckPolicy::Usekey, keys);
+        let keys = vec![
+            ApiV2::get_txn_keyspace_prefix(keyspace_id),
+            ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+        ];
+        let mut split_keys = keys
+            .into_iter()
+            .map(|k| Key::from_raw(&k).into_encoded())
+            .collect::<Vec<_>>();
+        let region_key = split_keys[0].clone();
+
+        let ok = try_wait(
+            || {
+                let region = self.pd_client.get_region(&split_keys[0]).unwrap();
+                if region.get_start_key() == split_keys[0] {
+                    split_keys.remove(0);
+                }
+                if split_keys
+                    .last()
+                    .map_or(false, |last| region.get_end_key() == last.as_slice())
+                {
+                    split_keys.pop();
+                }
+                if split_keys.is_empty() {
+                    return true;
+                }
+                self.pd_client.split_region(
+                    region,
+                    kvproto::pdpb::CheckPolicy::Usekey,
+                    split_keys.clone(),
+                );
+                false
+            },
+            10,
+        );
+        let new_region = self.pd_client.get_region(&region_key).unwrap();
+        assert!(ok, "split region failed: {:?}", new_region);
+        info!(
+            "split region for keyspace {}: {:?}",
+            keyspace_id, new_region
+        );
     }
 
     pub fn merge(&mut self, source_key: &[u8], target_key: &[u8]) {

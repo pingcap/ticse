@@ -86,7 +86,7 @@ impl BlobFooter {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
 pub struct BlobTableBuilderOptions {
     pub compression_type: u8,
     pub min_blob_size: u32,

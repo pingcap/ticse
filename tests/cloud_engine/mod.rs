@@ -55,11 +55,17 @@ pub(crate) fn is_region_belongs_to_keyspace(
     let keypsace_next_prefix = get_keyspace_prefix(keyspace_id + 1);
     let start_key = region.get_start_key();
     let end_key = region.get_end_key();
+    info!(
+        "--=============={:?}, {:?}, {:?}, {:?}",
+        start_key, end_key, keyspace_prefix, keypsace_next_prefix
+    );
     if start_key.is_empty() || end_key.is_empty() {
         return false;
     }
-    start_key.starts_with(&keyspace_prefix)
-        && (end_key.starts_with(&keyspace_prefix) || end_key == keypsace_next_prefix.as_slice())
+    let ret = start_key.starts_with(&keyspace_prefix)
+        && (end_key.starts_with(&keyspace_prefix) || end_key.starts_with(&keypsace_next_prefix));
+    info!("--=============={:?}", ret);
+    ret
 }
 
 pub(crate) fn i_to_key(i: usize) -> Vec<u8> {

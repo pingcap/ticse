@@ -1,10 +1,12 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod test_kvengine;
 mod test_remote_coprocessor;
 mod test_stats;
 
 use std::{thread, time::Duration};
 
+use api_version::ApiV2;
 use futures::executor::block_on;
 use kvengine::SnapAccess;
 use kvproto::kvrpcpb::{Mutation, Op};
@@ -35,7 +37,13 @@ fn test_engine_auto_switch() {
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {
-    format!("x123key_{:05}", i).into_bytes()
+    keyspace_and_i_to_key(123, i)
+}
+
+fn keyspace_and_i_to_key(keyspace_id: u32, i: usize) -> Vec<u8> {
+    let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    key.extend_from_slice(format!("key_{:05}", i).as_bytes());
+    key
 }
 
 fn i_to_val(i: usize) -> Vec<u8> {
