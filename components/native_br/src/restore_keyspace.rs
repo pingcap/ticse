@@ -770,23 +770,6 @@ impl BackupCluster {
                     first_inner_key_off = Some(snap.inner_key_off);
                 }
 
-                // let raft_last_index = rf.get_last_index(peer_id);
-                // let need_flush_mem_table = raft_last_index.map_or(false, |last_idx| {
-                //     assert!(last_idx >= snap.get_data_sequence());
-                //     last_idx > snap.get_data_sequence()
-                // });
-                // let need_initial_flush = meta.has_parent();
-                //
-                // let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
-                // let shard = BackupShard {
-                //     region_id,
-                //     store_id,
-                //     peer_id,
-                //     need_flush: need_flush_mem_table || need_initial_flush,
-                //     meta: ShardMeta::new(rf.get_engine_id(), &meta),
-                //     raw_meta: Some(meta),
-                //     raft_state: BackupRaftState(raft_state),
-                // };
                 let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta);
                 prefix_shards.push(shard);
             }
@@ -847,7 +830,8 @@ impl BackupCluster {
             return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
         }
 
-        let (mut leader_shards, mut sorted_shards_id) = self.get_leader_shards(all_shards)?;
+        let mut leader_shards = self.get_leader_shards_and_preprocess(all_shards)?;
+        let mut sorted_shards_id = Self::handle_overlapping_shards(&mut leader_shards)?;
         info!(
             "leader shard cnt {}, sorted shards cnt {}",
             leader_shards.len(),
@@ -906,13 +890,12 @@ impl BackupCluster {
         files
     }
 
-    fn get_leader_shards(
+    fn get_leader_shards_and_preprocess(
         &self,
         all_shards: HashMap<u64, Vec<BackupShard>>,
-    ) -> Result<(
+    ) -> Result<
         HashMap<u64, BackupShard>, // shard_id -> BackupShard
-        Vec<u64>,                  // Vec<shard_id> sorted by BackupShard.start()
-    )> {
+    > {
         let shards_cnt = all_shards.values().map(|x| x.len()).sum::<usize>() / REPLICAS;
         // leader_shards: shard_id -> BackupShard.
         let mut leader_shards = HashMap::with_capacity(shards_cnt);
@@ -968,16 +951,23 @@ impl BackupCluster {
                 self.preprocess_shard(rf_engine, shard, commit_idx_updated)?;
             }
         }
+        Ok(leader_shards)
+    }
 
+    /// Handle overlapping shards.
+    /// Shards overlap will happen when some followers had not finished split or
+    /// merge.
+    fn handle_overlapping_shards(
+        leader_shards: &mut HashMap<u64, BackupShard>,
+    ) -> Result<
+        Vec<u64>, // Vec<shard_id> sorted by BackupShard.start()
+    > {
         let mut sorted_shards: Vec<u64> = leader_shards
             .values()
             .sorted_by(|a, b| a.start().cmp(b.start()))
             .map(|x| x.region_id)
             .collect();
 
-        // Handle overlapping shards.
-        // Shards overlap will happen when some followers had not finished split or
-        // merge.
         if sorted_shards.len() > 1 {
             let mut shards_to_remove: HashSet<u64> = HashSet::default();
 
@@ -1024,44 +1014,32 @@ impl BackupCluster {
             }
         }
 
-        Ok((leader_shards, sorted_shards))
+        Ok(sorted_shards)
     }
 
     fn preprocess_shard(
         &self,
         rf_engine: &RfEngine,
-        shard: &mut BackupShard,
+        old_shard: &mut BackupShard,
         commit_idx_updated: bool,
     ) -> Result<()> {
-        let mut preprocessor = PeerPreprocessor::new_from_backup_shard(rf_engine, shard);
-        let mut preprocess_ref = rfstore::store::peer::PreprocessRef {
-            preprocessed_index: &mut preprocessor.preprocessed_index,
-            region: &mut preprocessor.region,
-            preprocessed_region: &mut preprocessor.preprocessed_region,
-            peer: &mut preprocessor.peer,
-            shard_meta: &mut preprocessor.shard_meta,
-            last_committed_split_idx: &mut preprocessor.last_committed_split_idx,
-            pending_truncate: &mut preprocessor.pending_truncate,
-            raft_hard_state: preprocessor.raft_hard_state.clone(),
-            raft_state: &mut preprocessor.raft_state,
-            pending_merge_state: &mut preprocessor.pending_merge_state,
-            first_no_kv_idx: &mut preprocessor.first_no_kv_idx,
-            last_no_kv_idx: &mut preprocessor.last_no_kv_idx,
-        };
+        let mut preprocessor = PeerPreprocessor::new(rf_engine, old_shard);
+        let mut preprocess_ref = preprocessor.as_ref();
 
-        let low_idx = shard.raft_state.get_last_preprocessed_index() + 1;
-        let high_idx = shard.raft_state.get_commit() + 1;
+        // Get raft logs.
+        let low_idx = old_shard.raft_state.get_last_preprocessed_index() + 1;
+        let high_idx = old_shard.raft_state.get_commit() + 1;
         info!(
             "Keyspace {} shard {} preprocess Raft log [{}, {}), raft_state {:?}",
             self.tag(),
-            shard.tag(),
+            old_shard.tag(),
             low_idx,
             high_idx,
             preprocess_ref.raft_state,
         );
 
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
-        let peer_id = shard.peer_id;
+        let peer_id = old_shard.peer_id;
         rf_engine
             .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries)
             .map_err(|e| -> Error {
@@ -1069,7 +1047,7 @@ impl BackupCluster {
                 let truncated_state = rfstore::store::load_raft_truncated_state(rf_engine, peer_id);
                 box_err!(
                     "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
-                    shard.tag(),
+                    old_shard.tag(),
                     e,
                     stats,
                     truncated_state,
@@ -1078,12 +1056,13 @@ impl BackupCluster {
                 )
             })?;
 
+        // Prepare context.
         let mut raft_wb = rfengine::WriteBatch::new();
         let mut apply_msgs = ApplyMsgs::default();
         let raft_cfg = rfstore::store::Config::default();
         let mut destroying = HashSet::new();
         let mut ctx = PreprocessContext {
-            store_id: shard.store_id,
+            store_id: old_shard.store_id,
             kv: None,
             raft: rf_engine,
             raft_wb: &mut raft_wb,
@@ -1093,10 +1072,10 @@ impl BackupCluster {
             destroying: &mut destroying,
         };
 
+        // Preprocess
         if commit_idx_updated {
             preprocess_ref.write_raft_state(&mut ctx); // update `commit` to rf_engine.
         }
-
         for (pos, entry) in entries.into_iter().enumerate() {
             let _ = preprocess_ref.preprocess_committed_entry(&mut ctx, pos, &entry);
         }
@@ -1104,36 +1083,43 @@ impl BackupCluster {
             .raft_state
             .set_last_preprocessed_index(*preprocess_ref.preprocessed_index);
         preprocess_ref.write_raft_state(&mut ctx); // update `last_preprocessed_index` to rf_engine.
-        rf_engine.apply(&mut raft_wb); // Do not need persist.
+        rf_engine.apply(ctx.raft_wb); // Do not need persist.
 
-        // In-place update shard, other than get a new one from rf_engine.
+        // Get new shard.
+        // TODO: In-place update `old_shard`, other than get a new one from rf_engine.
         let meta = load_rf_engine_meta(rf_engine, peer_id).unwrap();
-        let new_shard =
-            Self::create_backup_shard(rf_engine, shard.store_id, shard.region_id, peer_id, meta);
-
+        let new_shard = Self::create_backup_shard(
+            rf_engine,
+            old_shard.store_id,
+            old_shard.region_id,
+            peer_id,
+            meta,
+        );
         info!(
             "Keyspace {} preprocessed shard {}, old {:?}, new {:?}",
             self.tag(),
-            shard.tag(),
-            shard,
+            old_shard.tag(),
+            old_shard,
             new_shard
         );
-        assert_eq!(
-            shard.raft_state.get_commit(),
-            new_shard.raft_state.get_commit(),
-            "Keyspace {} shard {} preprocess: commit_index not match",
+
+        // Verify.
+        let old_commit = old_shard.raft_state.get_commit();
+        let new_commit = new_shard.raft_state.get_commit();
+        let new_last_preprocessed_index = new_shard.raft_state.get_last_preprocessed_index();
+        assert!(
+            old_commit == new_commit && new_commit == new_last_preprocessed_index,
+            "Keyspace {} shard {} preprocess: commit_index(old:{}, new:{})/last_preprocessed_index({}) not match",
             self.tag(),
-            shard.tag(),
-        );
-        assert_eq!(
-            new_shard.raft_state.get_commit(),
-            new_shard.raft_state.get_last_preprocessed_index(),
-            "Keyspace {} shard {} preprocess: last_preprocessed_index not match",
-            self.tag(),
-            shard.tag(),
+            old_shard.tag(),
+            old_commit,
+            new_commit,
+            new_last_preprocessed_index,
         );
 
-        *shard = new_shard;
+        // TODO: Get new shards by region split.
+
+        *old_shard = new_shard;
         Ok(())
     }
 
@@ -1958,9 +1944,9 @@ fn make_keyspace_tag(source_keyspace_id: u32, target_keyspace_id: u32) -> String
 }
 
 fn get_quorum_last_index(last_indexes: &mut [u64]) -> u64 {
-    last_indexes.sort();
+    last_indexes.sort_by(|a, b| b.cmp(a)); // Reverse compare.
     let quorum_size = cmp::min(last_indexes.len(), QUORUM_REPLICAS);
-    last_indexes[last_indexes.len() - quorum_size]
+    last_indexes[quorum_size - 1]
 }
 
 struct PeerPreprocessor {
@@ -1979,7 +1965,7 @@ struct PeerPreprocessor {
 }
 
 impl PeerPreprocessor {
-    fn new_from_backup_shard(rf_engine: &RfEngine, shard: &mut BackupShard) -> Self {
+    fn new(rf_engine: &RfEngine, shard: &mut BackupShard) -> Self {
         let peer = metapb::Peer {
             id: shard.peer_id,
             store_id: shard.store_id,
@@ -2010,147 +1996,152 @@ impl PeerPreprocessor {
             last_no_kv_idx: 0,  // truncated ?
         }
     }
+
+    fn as_ref(&mut self) -> rfstore::store::peer::PreprocessRef<'_> {
+        rfstore::store::peer::PreprocessRef {
+            preprocessed_index: &mut self.preprocessed_index,
+            region: &mut self.region,
+            preprocessed_region: &mut self.preprocessed_region,
+            peer: &mut self.peer,
+            shard_meta: &mut self.shard_meta,
+            last_committed_split_idx: &mut self.last_committed_split_idx,
+            pending_truncate: &mut self.pending_truncate,
+            raft_hard_state: self.raft_hard_state.clone(),
+            raft_state: &mut self.raft_state,
+            pending_merge_state: &mut self.pending_merge_state,
+            first_no_kv_idx: &mut self.first_no_kv_idx,
+            last_no_kv_idx: &mut self.last_no_kv_idx,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    // use std::collections::{hash_map::Entry, BTreeMap};
+    use std::collections::{hash_map::Entry, BTreeMap};
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 
     use super::*;
 
-    // #[test]
-    // fn test_get_leader_shards() {
-    //     let make_backup_shard = |tuple: (
-    //         u64,  // shard_id
-    //         u64,  // ver
-    //         &str, // start
-    //         &str, // end
-    //     )|
-    //      -> BackupShard {
-    //         let mut shard = BackupShard::default();
-    //         shard.region_id = tuple.0;
-    //         shard.meta.ver = tuple.1;
-    //         shard.meta.range = ShardRange::new(tuple.2.as_bytes(),
-    // tuple.3.as_bytes(), 0);         // Use `ver` as raft log index, assume
-    // that the newer ver, the faster raft         // progress.
-    //         // `last_index` should be equal to `commit` to bypass preprocess
-    // procedure.         shard.raft_state = BackupRaftState {
-    //             last_index: shard.ver(),
-    //             commit: shard.ver(),
-    //             preprocessed_index: shard.ver(),
-    //         };
-    //         shard
-    //     };
-    //
-    //     let make_store_shards =
-    //         |all_shards: &mut HashMap<u64, Vec<BackupShard>>,
-    //          store_id: u64,
-    //          shards: Vec<(u64, u64, &str, &str)>| {
-    //             for shard_tuple in shards {
-    //                 let shard = make_backup_shard(shard_tuple);
-    //                 match all_shards.entry(store_id) {
-    //                     Entry::Occupied(o) => {
-    //                         o.into_mut().push(shard);
-    //                     }
-    //                     Entry::Vacant(v) => {
-    //                         v.insert(vec![shard]);
-    //                     }
-    //                 }
-    //             }
-    //         };
-    //
-    //     let cases = vec![
-    //         (
-    //             vec![(1, 100, "00", "01")], // store0: Vec<(shard_id, ver, start,
-    // end)>             vec![(1, 100, "00", "01")], // store1
-    //             vec![(1, 100, "00", "01")], // store2
-    //             Some(vec![(1, 100, "00", "01")]), /* expected
-    // Option<Vec<(shard_id, ver, start,
-    //                                          * end)>> */
-    //         ),
-    //         (
-    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-    //             Some(vec![(1, 100, "00", "01"), (2, 200, "01", "02")]),
-    //         ),
-    //         (
-    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-    //             vec![(1, 201, "00", "02")], // merge from shard 1 & 2
-    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-    //             Some(vec![(1, 201, "00", "02")]),
-    //         ),
-    //         (
-    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-    //             vec![(2, 201, "00", "02")], // merge from shard 1 & 2
-    //             vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-    //             Some(vec![(2, 201, "00", "02")]),
-    //         ),
-    //         (
-    //             vec![(1, 101, "00", "01"), (2, 101, "01", "02")], // split from
-    // shard 1             vec![(1, 100, "00", "02")],
-    //             vec![(1, 100, "00", "02")],
-    //             Some(vec![(1, 101, "00", "01"), (2, 101, "01", "02")]),
-    //         ),
-    //         (
-    //             vec![(2, 100, "01", "02")],
-    //             vec![(1, 100, "00", "01")],
-    //             vec![(3, 100, "02", "03")],
-    //             Some(vec![
-    //                 (1, 100, "00", "01"),
-    //                 (2, 100, "01", "02"),
-    //                 (3, 100, "02", "03"),
-    //             ]),
-    //         ),
-    //         (
-    //             vec![(1, 100, "00", "01")],
-    //             vec![(2, 100, "00", "02")], // error as overlapping with same ver
-    //             vec![(1, 100, "00", "01")],
-    //             None,
-    //         ),
-    //         #[cfg_attr(rustfmt, rustfmt_skip)]
-    //         (
-    //             vec![(1, 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03",
-    // "04"), (4, 100, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08")],
-    //             vec![(1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02",
-    // "04"), (4, 100, "04", "05"), (5, 100, "05", "08")],             vec![(1,
-    // 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03", "04"), (5, 101, "04",
-    // "06"), (6, 101, "06", "07")],             Some(vec![
-    //                 (1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02",
-    // "04"), (5, 101, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08"),
-    //             ]),
-    //         ),
-    //     ];
-    //
-    //     for (case_idx, (store0, store1, store2, expected)) in
-    // cases.into_iter().enumerate() {         let mut all_shards =
-    // HashMap::default();         make_store_shards(&mut all_shards, 0,
-    // store0);         make_store_shards(&mut all_shards, 1, store1);
-    //         make_store_shards(&mut all_shards, 2, store2);
-    //
-    //         let res = BackupCluster::get_leader_shards("0->0", all_shards,
-    // &HashMap::new());         if let Some(expected) = expected {
-    //             let expected_sorted_shards: Vec<u64> = expected.iter().map(|x|
-    // x.0).collect();             let expected_shards: HashMap<u64,
-    // BackupShard> =
-    // HashMap::from_iter(expected.into_iter().map(|x| (x.0,
-    // make_backup_shard(x))));
-    //
-    //             let (shards, sorted_shards) = res.unwrap();
-    //             assert_eq!(
-    //                 BTreeMap::from_iter(shards.into_iter()),
-    //                 BTreeMap::from_iter(expected_shards.into_iter()),
-    //                 "case: {}",
-    //                 case_idx
-    //             );
-    //             assert_eq!(sorted_shards, expected_sorted_shards, "case: {}",
-    // case_idx);         } else {
-    //             assert!(res.is_err(), "case: {}", case_idx);
-    //         }
-    //     }
-    // }
+    #[test]
+    fn test_handle_overlapping_shards() {
+        let make_backup_shard = |tuple: (
+            u64,  // shard_id
+            u64,  // ver
+            &str, // start
+            &str, // end
+        )|
+         -> BackupShard {
+            let mut shard = BackupShard::default();
+            shard.region_id = tuple.0;
+            shard.meta.ver = tuple.1;
+            shard.meta.range = ShardRange::new(tuple.2.as_bytes(), tuple.3.as_bytes(), 0);
+            shard
+        };
+
+        let get_leader_shards_by_ver =
+            |leader_shards: &mut HashMap<u64, BackupShard>,
+             _store_id: u64,
+             shards: Vec<(u64, u64, &str, &str)>| {
+                for shard_tuple in shards {
+                    let shard = make_backup_shard(shard_tuple);
+                    match leader_shards.entry(shard.region_id) {
+                        Entry::Occupied(mut o) => {
+                            if shard.ver() > o.get().ver() {
+                                o.insert(shard);
+                            }
+                        }
+                        Entry::Vacant(v) => {
+                            v.insert(shard);
+                        }
+                    }
+                }
+            };
+
+        let cases = vec![
+            (
+                vec![(1, 100, "00", "01")], // store0: Vec<(shard_id, ver, start, end)>
+                vec![(1, 100, "00", "01")], // store1
+                vec![(1, 100, "00", "01")], // store2
+                // expected: Option<Vec<(shard_id, ver, start,end)>>, None means error
+                Some(vec![(1, 100, "00", "01")]),
+            ),
+            (
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                Some(vec![(1, 100, "00", "01"), (2, 200, "01", "02")]),
+            ),
+            (
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                vec![(1, 201, "00", "02")], // merge from shard 1 & 2
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                Some(vec![(1, 201, "00", "02")]),
+            ),
+            (
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                vec![(2, 201, "00", "02")], // merge from shard 1 & 2
+                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
+                Some(vec![(2, 201, "00", "02")]),
+            ),
+            (
+                vec![(1, 101, "00", "01"), (2, 101, "01", "02")], // split from shard 1
+                vec![(1, 100, "00", "02")],
+                vec![(1, 100, "00", "02")],
+                Some(vec![(1, 101, "00", "01"), (2, 101, "01", "02")]),
+            ),
+            (
+                vec![(2, 100, "01", "02")],
+                vec![(1, 100, "00", "01")],
+                vec![(3, 100, "02", "03")],
+                Some(vec![
+                    (1, 100, "00", "01"),
+                    (2, 100, "01", "02"),
+                    (3, 100, "02", "03"),
+                ]),
+            ),
+            (
+                vec![(1, 100, "00", "01")],
+                vec![(2, 100, "00", "02")], // error as overlapping with same ver
+                vec![(1, 100, "00", "01")],
+                None,
+            ),
+            #[cfg_attr(rustfmt, rustfmt_skip)]
+            (
+                vec![(1, 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03", "04"), (4, 100, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08")],
+                vec![(1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02", "04"), (4, 100, "04", "05"), (5, 100, "05", "08")],
+                vec![(1, 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03", "04"), (5, 101, "04", "06"), (6, 101, "06", "07")],
+                Some(vec![
+                    (1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02", "04"), (5, 101, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08"),
+                ]),
+            ),
+        ];
+
+        for (case_idx, (store0, store1, store2, expected)) in cases.into_iter().enumerate() {
+            let mut leader_shards = HashMap::default();
+            get_leader_shards_by_ver(&mut leader_shards, 0, store0);
+            get_leader_shards_by_ver(&mut leader_shards, 1, store1);
+            get_leader_shards_by_ver(&mut leader_shards, 2, store2);
+
+            let res = BackupCluster::handle_overlapping_shards(&mut leader_shards);
+            if let Some(expected) = expected {
+                let expected_sorted_shards: Vec<u64> = expected.iter().map(|x| x.0).collect();
+                let expected_leader_shards: HashMap<u64, BackupShard> =
+                    HashMap::from_iter(expected.into_iter().map(|x| (x.0, make_backup_shard(x))));
+
+                let sorted_shards = res.unwrap();
+                assert_eq!(
+                    BTreeMap::from_iter(leader_shards.into_iter()),
+                    BTreeMap::from_iter(expected_leader_shards.into_iter()),
+                    "case: {}",
+                    case_idx
+                );
+                assert_eq!(sorted_shards, expected_sorted_shards, "case: {}", case_idx);
+            } else {
+                assert!(res.is_err(), "case: {}", case_idx);
+            }
+        }
+    }
 
     #[test]
     fn test_align_target_regions() {
