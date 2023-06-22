@@ -1034,7 +1034,7 @@ impl BackupCluster {
         commit_idx_updated: bool,
     ) -> Result<()> {
         let mut preprocessor = PeerPreprocessor::new_from_backup_shard(rf_engine, shard);
-        let mut preprocess_ref = rfstore::store::peer::PeerPreprocessRef {
+        let mut preprocess_ref = rfstore::store::peer::PreprocessRef {
             preprocessed_index: &mut preprocessor.preprocessed_index,
             region: &mut preprocessor.region,
             preprocessed_region: &mut preprocessor.preprocessed_region,

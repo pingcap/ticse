@@ -527,7 +527,7 @@ pub(crate) struct GlobalContext {
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
 }
 
-pub struct RaftContext {
+pub(crate) struct RaftContext {
     pub(crate) global: GlobalContext,
     pub(crate) apply_msgs: ApplyMsgs,
     pub(crate) persist_readies: Vec<PersistReady>,

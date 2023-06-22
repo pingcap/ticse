@@ -49,7 +49,7 @@ use raftstore::{
         TxnExt,
     },
 };
-use rfengine::{raft_state_key, KV_ENGINE_META_KEY};
+use rfengine::KV_ENGINE_META_KEY;
 use tikv_util::{
     box_err, debug, error, info,
     time::{duration_to_sec, monotonic_raw_now, InstantExt},
@@ -1702,13 +1702,13 @@ impl Peer {
         entry: &Entry,
     ) -> bool {
         let mut preprocess_ctx = PreprocessContext::from_raft_context(ctx);
-        let mut preprocessor = PeerPreprocessRef::from_peer(self);
-        preprocessor.preprocess_committed_entry(&mut preprocess_ctx, pos, entry)
+        let mut preprocess_ref = PreprocessRef::from_peer(self);
+        preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, pos, entry)
     }
 }
 
 // TODO: move to individual file.
-impl<'a> PeerPreprocessRef<'a> {
+impl<'a> PreprocessRef<'a> {
     pub fn preprocess_committed_entry(
         &mut self,
         ctx: &mut PreprocessContext<'_>,
@@ -1929,9 +1929,8 @@ impl<'a> PeerPreprocessRef<'a> {
             if new_meta.id == self.region_id() {
                 self.update_meta_on_version_change(ctx, new_meta, new_region, None);
             } else {
-                let raft = &ctx.raft;
                 // The peer has been created or destroyed.
-                if load_last_peer_state(raft, new_peer_id).is_some()
+                if load_last_peer_state(ctx.raft, new_peer_id).is_some()
                     || ctx.destroying.contains(&new_region.id)
                     // The new region may restore snapshot in the same batch, so we should check
                     // raft_wb too.
@@ -3621,69 +3620,75 @@ pub(crate) fn new_merged_region(source: &Region, target: &Region) -> Region {
 }
 
 // TODO: move to individual file.
-/// `PeerPreprocessRef` is a reference of `Peer`, including only necessary
-/// fields and methods for preprocess.
+/// `PreprocessRef` is a reference of `Peer`, including only necessary fields
+/// and methods for preprocess.
 ///
-/// The main purpose of `PeerPreprocessRef` is to separate the preprocess logic
+/// The main purpose of `PreprocessRef` is to separate the preprocess logic
 /// from the `Peer`, and reuse for remote recover procedures (e.g. restore
 /// keyspace).
-pub struct PeerPreprocessRef<'a> {
-    pub preprocessed_index: &'a mut u64,
+pub struct PreprocessRef<'a> {
     pub region: &'a mut metapb::Region,
     pub preprocessed_region: &'a mut Option<metapb::Region>,
     pub peer: &'a mut metapb::Peer,
+
     pub shard_meta: &'a mut Option<ShardMeta>,
-    pub last_committed_split_idx: &'a mut u64,
-    pub pending_truncate: &'a mut Option<(u64 /* term */, u64 /* index */)>,
-    // `raft_hard_state` is not reference as we don't have `Raft` during restore.
-    // Note: `raft_hard_state` should be updated before process every batch of Raft entries.
-    pub raft_hard_state: eraftpb::HardState,
     pub raft_state: &'a mut RaftState,
-    pub pending_merge_state: &'a mut Option<MergeState>,
+    // `raft_hard_state` is not reference as we don't have `raft::Raft` during restore.
+    // Note: `raft_hard_state` should be updated before handle every batch of Raft entries.
+    pub raft_hard_state: eraftpb::HardState,
+
+    pub preprocessed_index: &'a mut u64,
     pub first_no_kv_idx: &'a mut u64,
     pub last_no_kv_idx: &'a mut u64,
+
+    pub last_committed_split_idx: &'a mut u64,
+    pub pending_truncate: &'a mut Option<(u64 /* term */, u64 /* index */)>,
+    pub pending_merge_state: &'a mut Option<MergeState>,
 }
 
-impl<'a> PeerPreprocessRef<'a> {
-    pub(crate) fn from_peer(peer: &'a mut Peer) -> PeerPreprocessRef<'a> {
+impl<'a> PreprocessRef<'a> {
+    pub(crate) fn from_peer(peer: &'a mut Peer) -> PreprocessRef<'a> {
         let raft_hard_state = peer.raft_group.raft.hard_state();
-        let store = peer.raft_group.mut_store();
+
         let (
-            preprocessed_index,
-            peer,
+            pb_peer,
             last_committed_split_idx,
             pending_truncate,
             pending_merge_state,
+            preprocessed_index,
             first_no_kv_idx,
             last_no_kv_idx,
         ) = (
-            &mut peer.preprocessed_index,
             &mut peer.peer,
             &mut peer.last_committed_split_idx,
             &mut peer.pending_truncate,
             &mut peer.pending_merge_state,
+            &mut peer.preprocessed_index,
             &mut peer.first_no_kv_idx,
             &mut peer.last_no_kv_idx,
         );
+
+        let store = peer.raft_group.mut_store();
         let (region, preprocessed_region, shard_meta, raft_state) = (
             &mut store.region,
             &mut store.preprocessed_region,
             &mut store.shard_meta,
             &mut store.raft_state,
         );
+
         Self {
-            preprocessed_index,
             region,
             preprocessed_region,
-            peer,
+            peer: pb_peer,
             shard_meta,
-            last_committed_split_idx,
-            pending_truncate,
-            raft_hard_state,
             raft_state,
-            pending_merge_state,
+            raft_hard_state,
+            preprocessed_index,
             first_no_kv_idx,
             last_no_kv_idx,
+            last_committed_split_idx,
+            pending_truncate,
+            pending_merge_state,
         }
     }
 
@@ -3722,47 +3727,42 @@ impl<'a> PeerPreprocessRef<'a> {
         self.shard_meta.as_mut().unwrap()
     }
 
-    // Note: duplicated with `PeerStorage::write_raft_state`.
     pub fn write_raft_state(&mut self, ctx: &mut PreprocessContext<'_>) {
-        // The meta's version is the latest region version, use it to persist raft
-        // state.
-        let meta = self.shard_meta.as_ref().unwrap();
-        let id_ver = RegionIdVer::new(meta.id, meta.ver);
-        let tag = PeerTag::new(ctx.store_id(), id_ver);
-        info!("{} write raft state {:?}", tag, self.raft_state);
-        let key = raft_state_key(meta.ver);
-        ctx.raft_wb
-            .set_state(self.peer_id(), meta.id, &key, &self.raft_state.marshal());
+        debug!("{} write raft state {:?}", self.tag(), self.raft_state);
+        write_raft_state(
+            ctx.raft_wb,
+            self.peer_id(),
+            self.shard_meta(),
+            self.raft_state,
+        );
     }
 }
 
 pub struct PreprocessContext<'a> {
     pub store_id: u64,
-    pub kv: Option<&'a kvengine::Engine>,
     pub raft: &'a rfengine::RfEngine,
     pub raft_wb: &'a mut rfengine::WriteBatch,
     pub apply_msgs: &'a mut ApplyMsgs,
     pub cfg: &'a Config,
-    pub router: Option<&'a RaftRouter>,
     pub destroying: &'a mut std::collections::HashSet<u64>,
+
+    // Following fields are `None` for restore scenario.
+    pub kv: Option<&'a kvengine::Engine>,
+    pub router: Option<&'a RaftRouter>,
 }
 
 impl<'a> PreprocessContext<'a> {
-    pub fn from_raft_context(raft_ctx: &'a mut RaftContext) -> PreprocessContext<'a> {
+    pub(crate) fn from_raft_context(raft_ctx: &'a mut RaftContext) -> PreprocessContext<'a> {
         PreprocessContext {
             store_id: raft_ctx.store_id(),
-            kv: Some(&raft_ctx.global.engines.kv),
             raft: &raft_ctx.global.engines.raft,
             raft_wb: &mut raft_ctx.raft_wb,
             apply_msgs: &mut raft_ctx.apply_msgs,
             cfg: &raft_ctx.cfg,
-            router: Some(&raft_ctx.global.router),
             destroying: &mut raft_ctx.global.destroying,
+            kv: Some(&raft_ctx.global.engines.kv),
+            router: Some(&raft_ctx.global.router),
         }
-    }
-
-    pub fn store_id(&self) -> u64 {
-        self.store_id
     }
 
     // Region(dependent_id) depends on Region(parent_id).
