@@ -34,7 +34,6 @@ use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
-    info,
     time::Instant,
     warn,
 };
@@ -329,7 +328,6 @@ impl ClusterClient {
                 return;
             }
             let ctx = ctx.unwrap();
-            let tag = Self::tag_from_ctx(&ctx);
             let store_id = ctx.get_peer().get_store_id();
             let kv_client = self.get_kv_client(store_id);
             let mut prewrite_req = PrewriteRequest::default();
@@ -339,7 +337,6 @@ impl ClusterClient {
             prewrite_req.start_version = ts.into_inner();
             prewrite_req.lock_ttl = 3000;
             prewrite_req.min_commit_ts = prewrite_req.start_version + 1;
-            info!("{} prewrite request: {:?}", tag, prewrite_req);
             let result = kv_client.kv_prewrite(&prewrite_req);
             if result.is_err() {
                 store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
@@ -403,7 +400,6 @@ impl ClusterClient {
                 return;
             }
             let ctx = ctx.unwrap();
-            let tag = Self::tag_from_ctx(&ctx);
             let store_id = ctx.get_peer().get_store_id();
             let kv_client = self.get_kv_client(store_id);
             let mut commit_req = CommitRequest::default();
@@ -411,7 +407,6 @@ impl ClusterClient {
             commit_req.start_version = start_ts.into_inner();
             commit_req.set_keys(keys.clone().into());
             commit_req.commit_version = commit_ts.into_inner();
-            info!("{} commit req {:?}", tag, commit_req);
             let result = kv_client.kv_commit(&commit_req);
             if result.is_err() {
                 store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));

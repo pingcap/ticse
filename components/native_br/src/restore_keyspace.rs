@@ -801,7 +801,7 @@ impl BackupCluster {
             raw_meta: Some(meta),
             raft_state: BackupRaftState(raft_state),
         };
-        info!(
+        debug!(
             "create_backup_shard: raft_last_index {:?}, {:?}",
             raft_last_index, shard
         );
@@ -860,12 +860,12 @@ impl BackupCluster {
         );
         self.shards = mem::take(&mut leader_shards);
         self.sorted_shards = mem::take(&mut sorted_shards_id);
-        info!(
+        debug!(
             "Keyspace {} BackupCluster.load_shards: {:?}",
             self.tag(),
             self.shards
         );
-        info!(
+        debug!(
             "Keyspace {} BackupCluster.sorted_shards: {:?}",
             self.tag(),
             self.sorted_shards

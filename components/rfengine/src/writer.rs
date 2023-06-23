@@ -376,15 +376,6 @@ impl WalWriter {
 
     pub(crate) fn write_batch(&mut self, wb: &WriteBatch) -> Result<(usize, bool)> {
         for peer_batch in wb.peers.values() {
-            // for (k, v) in &peer_batch.meta.states {
-            //     info!(
-            //         "{},{} write_batch states, {} -> {}",
-            //         peer_batch.meta.region_id,
-            //         peer_batch.peer_id,
-            //         log_wrappers::hex_encode_upper(k.chunk()),
-            //         log_wrappers::hex_encode_upper(v.chunk())
-            //     );
-            // }
             self.append_region_data(peer_batch);
         }
         self.flush()
