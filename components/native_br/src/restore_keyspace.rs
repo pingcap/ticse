@@ -812,6 +812,7 @@ impl BackupCluster {
         // Will need to retry when `get_leader_shards_and_preprocess` produce new shards
         // after preprocess.
         let mut leader_shards = HashMap::new();
+        let mut retry = 0_usize;
         loop {
             let all_shards =
                 HashMap::from_iter(self.raft_engines.iter().map(|(store_id, rf_engine)| {
@@ -833,13 +834,21 @@ impl BackupCluster {
                 return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
             }
 
-            match self.get_leader_shards_and_preprocess(all_shards) {
-                Ok(shards) => {
+            match self.get_leader_shards_and_preprocess(all_shards)? {
+                (_, true) => {
+                    if retry > 20 {
+                        // Should never happen. Just a safe guard to avoid infinite loop.
+                        return Err(box_err!(
+                            "get_leader_shards_and_preprocess retry too many times"
+                        ));
+                    }
+                    retry += 1;
+                    continue;
+                }
+                (shards, false) => {
                     let _ = mem::replace(&mut leader_shards, shards);
                     break;
                 }
-                Err(Error::NewShardAfterPreprocess) => continue,
-                Err(err) => return Err(err),
             }
         }
 
@@ -905,9 +914,10 @@ impl BackupCluster {
     fn get_leader_shards_and_preprocess(
         &self,
         all_shards: HashMap<u64, Vec<BackupShard>>,
-    ) -> Result<
-        HashMap<u64, BackupShard>, // shard_id -> BackupShard
-    > {
+    ) -> Result<(
+        HashMap<u64, BackupShard>, // leader_shards, shard_id -> BackupShard
+        bool,                      // has_new_peer
+    )> {
         let shards_cnt = all_shards.values().map(|x| x.len()).sum::<usize>() / REPLICAS;
         // leader_shards: shard_id -> BackupShard.
         let mut leader_shards = HashMap::with_capacity(shards_cnt);
@@ -929,6 +939,7 @@ impl BackupCluster {
                 .or_insert(shard);
         }
 
+        let mut has_new_peer = false;
         for shard in leader_shards.values_mut() {
             let mut last_indexes = peers_last_indexes.remove(&shard.region_id).unwrap();
 
@@ -960,10 +971,12 @@ impl BackupCluster {
                     shard.raft_state.get_last_preprocessed_index()
                 );
                 let rf_engine = self.raft_engines.get(&shard.store_id).unwrap();
-                self.preprocess_shard(rf_engine, shard, commit_idx_updated)?;
+                if self.preprocess_shard(rf_engine, shard, commit_idx_updated)? {
+                    has_new_peer = true;
+                }
             }
         }
-        Ok(leader_shards)
+        Ok((leader_shards, has_new_peer))
     }
 
     /// Handle overlapping shards.
@@ -1034,7 +1047,7 @@ impl BackupCluster {
         rf_engine: &RfEngine,
         old_shard: &mut BackupShard,
         commit_idx_updated: bool,
-    ) -> Result<()> {
+    ) -> Result<bool /* has_new_peer */> {
         let mut preprocessor = PeerPreprocessor::new(rf_engine, old_shard);
         let mut preprocess_ref = preprocessor.as_ref();
 
@@ -1129,21 +1142,25 @@ impl BackupCluster {
             new_last_preprocessed_index,
         );
 
-        // When new shard has smaller range, there must be new shard due to split.
+        // When new shard has smaller range, there must be new peer due to split.
         // Raise error to retry from `load_shards` for simplicity, as it is a very rare
         // case.
         // Do not need to care about region merge, and `handle_overlapping_shards` will
         // handle the overlapping caused by merge.
-        if old_shard.start() < new_shard.start() || new_shard.end() < old_shard.end() {
+        let has_new_peer =
+            old_shard.start() < new_shard.start() || new_shard.end() < old_shard.end();
+        if has_new_peer {
             info!(
-                "{} split detected, retry load_shards, old_shard {:?}, new_shard {:?}",
-                self.tag, old_shard, new_shard
+                "{} split detected, retry load_shards, {} old_shard {:?}, new_shard {:?}",
+                self.tag,
+                old_shard.tag(),
+                old_shard,
+                new_shard
             );
-            return Err(Error::NewShardAfterPreprocess);
         }
 
-        *old_shard = new_shard;
-        Ok(())
+        let _ = mem::replace(old_shard, new_shard);
+        Ok(has_new_peer)
     }
 
     fn verify_shards(&self) -> Result<()> {
