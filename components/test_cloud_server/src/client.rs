@@ -721,7 +721,7 @@ impl ClusterClient {
             .split_region(region, kvproto::pdpb::CheckPolicy::Usekey, keys.clone());
         must_wait(
             || {
-                let region = self.pd_client.get_region(&keys.first().unwrap()).unwrap();
+                let region = self.pd_client.get_region(keys.first().unwrap()).unwrap();
                 region.get_end_key() == keys.get(1).unwrap()
             },
             20,
