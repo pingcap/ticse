@@ -320,10 +320,6 @@ impl TikvServer {
         self.background_worker.remote().spawn(async move {
             keyspace_service.watch_gc_safepoint_v2().await;
         });
-
-        // self.background_worker.spawn_async_task(async move {
-        //     keyspace_service.watch_gc_safepoint_v2().await;
-        // });
     }
 
     /// Initialize and check the config
