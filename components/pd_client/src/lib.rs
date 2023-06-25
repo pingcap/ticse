@@ -289,7 +289,7 @@ pub trait PdClient: Send + Sync {
     }
 
     fn get_keyspace_gc_safepoint_v2_cache(&self) -> Arc<DashMap<u32, u64>> {
-        unimplemented!();
+        Arc::new(DashMap::default())
     }
 
     /// Returns the cluster ID.
