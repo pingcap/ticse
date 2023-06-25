@@ -24,7 +24,7 @@ use kvproto::{
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
-use pdpb::{QueryStats, WatchGcSafePointV2Response, WatchGlobalConfigResponse};
+use pdpb::{QueryStats, WatchGlobalConfigResponse};
 use tikv_util::time::{Instant, UnixSecs};
 use txn_types::TimeStamp;
 
@@ -265,26 +265,7 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
-    /// Watching keyspace safepoint
-    fn watch_gc_safepoint_v2(
-        &self,
-        _revision: i64,
-    ) -> Result<ClientSStreamReceiver<WatchGcSafePointV2Response>> {
-        unimplemented!();
-    }
-
-    async fn keep_watch_gc_safepoint_v2(&self) {
-        unimplemented!();
-    }
-
-    async fn handle_watch_gc_safepoint_v2_stream(
-        &self,
-        mut _stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
-    ) -> bool {
-        unimplemented!();
-    }
-
-    fn handle_watch_gc_safepoint_v2_response(&self, mut _result: WatchGcSafePointV2Response) {
+    async fn watch_gc_safepoint_v2(&self) {
         unimplemented!();
     }
 
@@ -483,10 +464,6 @@ pub trait PdClient: Send + Sync {
     }
 
     fn get_gc_safe_point(&self) -> PdFuture<u64> {
-        unimplemented!();
-    }
-
-    fn get_gc_safe_point_v2(&self, _keyspace_id: u32) -> PdFuture<u64> {
         unimplemented!();
     }
 

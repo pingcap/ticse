@@ -282,99 +282,9 @@ impl RpcClient {
             .request(req, executor, LEADER_CHANGE_RETRY)
             .execute()
     }
-}
-
-impl fmt::Debug for RpcClient {
-    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt.debug_struct("RpcClient")
-            .field("cluster_id", &self.cluster_id)
-            .field("leader", &self.get_leader())
-            .finish()
-    }
-}
-
-const LEADER_CHANGE_RETRY: usize = 10;
-#[async_trait]
-impl PdClient for RpcClient {
-    fn load_global_config(&self, list: Vec<String>) -> PdFuture<HashMap<String, String>> {
-        use kvproto::pdpb::LoadGlobalConfigRequest;
-        let mut req = LoadGlobalConfigRequest::new();
-        req.set_names(list.into());
-        let executor = |client: &Client, req| match client
-            .inner
-            .rl()
-            .client_stub
-            .clone()
-            .load_global_config_async(&req)
-        {
-            Ok(grpc_response) => Box::pin(async move {
-                match grpc_response.await {
-                    Ok(grpc_response) => {
-                        let mut res = HashMap::with_capacity(grpc_response.get_items().len());
-                        for c in grpc_response.get_items() {
-                            if c.has_error() {
-                                error!("failed to load global config with key {:?}", c.get_error());
-                            } else {
-                                res.insert(c.get_name().to_owned(), c.get_value().to_owned());
-                            }
-                        }
-                        Ok(res)
-                    }
-                    Err(err) => Err(box_err!("{:?}", err)),
-                }
-            }) as PdFuture<_>,
-            Err(err) => Box::pin(async move { Err(box_err!("{:?}", err)) }) as PdFuture<_>,
-        };
-        self.pd_client
-            .request(req, executor, LEADER_CHANGE_RETRY)
-            .execute()
-    }
-
-    fn watch_global_config(
-        &self,
-    ) -> Result<grpcio::ClientSStreamReceiver<pdpb::WatchGlobalConfigResponse>> {
-        use kvproto::pdpb::WatchGlobalConfigRequest;
-        let req = WatchGlobalConfigRequest::default();
-        sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, _| {
-            client.watch_global_config(&req)
-        })
-    }
-
-    fn get_gc_safe_point_v2(&self, keyspace_id: u32) -> PdFuture<u64> {
-        debug!("Get gc safe point v2 from PD, keyspace id:{}", keyspace_id);
-        let timer = Instant::now();
-
-        let mut req = pdpb::GetGcSafePointV2Request::default();
-        req.set_header(self.header());
-        req.set_keyspace_id(keyspace_id);
-
-        let executor = move |client: &Client, req: pdpb::GetGcSafePointV2Request| {
-            let handler = {
-                let inner = client.inner.rl();
-                inner
-                    .client_stub
-                    .get_gc_safe_point_v2_async_opt(&req, call_option_inner(&inner))
-                    .unwrap_or_else(|e| {
-                        panic!("fail to request PD {} err {:?}", "get_gc_saft_point", e)
-                    })
-            };
-            Box::pin(async move {
-                let resp = handler.await?;
-                PD_REQUEST_HISTOGRAM_VEC
-                    .with_label_values(&["get_gc_safe_point"])
-                    .observe(duration_to_sec(timer.saturating_elapsed()));
-                check_resp_header(resp.get_header())?;
-                Ok(resp.get_safe_point())
-            }) as PdFuture<_>
-        };
-
-        self.pd_client
-            .request(req, executor, LEADER_CHANGE_RETRY)
-            .execute()
-    }
 
     // watch_gc_safepoint_v2 is used to request pd.
-    fn watch_gc_safepoint_v2(
+    fn watch_gc_safepoint_v2_from_pd(
         &self,
         revision: i64,
     ) -> Result<grpcio::ClientSStreamReceiver<WatchGcSafePointV2Response>> {
@@ -385,37 +295,6 @@ impl PdClient for RpcClient {
         sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, _| {
             client.watch_gc_safe_point_v2(&req)
         })
-    }
-
-    // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
-    async fn keep_watch_gc_safepoint_v2(&self) {
-        debug!("start keep_watch_gc_safepoint_v2");
-        'outer: loop {
-            let mut is_shutdown = false;
-            match self.watch_gc_safepoint_v2(self.revision.load(Ordering::SeqCst)) {
-                Ok(stream) => {
-                    is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await;
-                    debug!("watch gc safe point v2 stream done.");
-                }
-                Err(Error::DataCompacted(msg)) => {
-                    error!("watch gc safe point v2 required revision has been compacted"; "err" => ?msg);
-                    continue 'outer;
-                }
-                Err(err) => {
-                    error!("watch safe point v2 error:{:?}", err);
-                    let _ = GLOBAL_TIMER_HANDLE
-                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
-                        .compat()
-                        .await;
-                }
-            }
-            if is_shutdown {
-                debug!("watch gc safe point v2, loop break by server is shutdown.");
-                break;
-            }
-            debug!("watch gc safe point v2,done.");
-        }
-        debug!("watch gc safe point v2, exit.");
     }
 
     // handle_watch_gc_safepoint_v2 is used to handle
@@ -478,6 +357,94 @@ impl PdClient for RpcClient {
                     );
                 }
             });
+    }
+}
+
+impl fmt::Debug for RpcClient {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.debug_struct("RpcClient")
+            .field("cluster_id", &self.cluster_id)
+            .field("leader", &self.get_leader())
+            .finish()
+    }
+}
+
+const LEADER_CHANGE_RETRY: usize = 10;
+#[async_trait]
+impl PdClient for RpcClient {
+    fn load_global_config(&self, list: Vec<String>) -> PdFuture<HashMap<String, String>> {
+        use kvproto::pdpb::LoadGlobalConfigRequest;
+        let mut req = LoadGlobalConfigRequest::new();
+        req.set_names(list.into());
+        let executor = |client: &Client, req| match client
+            .inner
+            .rl()
+            .client_stub
+            .clone()
+            .load_global_config_async(&req)
+        {
+            Ok(grpc_response) => Box::pin(async move {
+                match grpc_response.await {
+                    Ok(grpc_response) => {
+                        let mut res = HashMap::with_capacity(grpc_response.get_items().len());
+                        for c in grpc_response.get_items() {
+                            if c.has_error() {
+                                error!("failed to load global config with key {:?}", c.get_error());
+                            } else {
+                                res.insert(c.get_name().to_owned(), c.get_value().to_owned());
+                            }
+                        }
+                        Ok(res)
+                    }
+                    Err(err) => Err(box_err!("{:?}", err)),
+                }
+            }) as PdFuture<_>,
+            Err(err) => Box::pin(async move { Err(box_err!("{:?}", err)) }) as PdFuture<_>,
+        };
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
+    }
+
+    fn watch_global_config(
+        &self,
+    ) -> Result<grpcio::ClientSStreamReceiver<pdpb::WatchGlobalConfigResponse>> {
+        use kvproto::pdpb::WatchGlobalConfigRequest;
+        let req = WatchGlobalConfigRequest::default();
+        sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, _| {
+            client.watch_global_config(&req)
+        })
+    }
+
+    // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
+    async fn watch_gc_safepoint_v2(&self) {
+        debug!("start keep_watch_gc_safepoint_v2");
+        'outer: loop {
+            let mut is_shutdown = false;
+            match self.watch_gc_safepoint_v2_from_pd(self.revision.load(Ordering::SeqCst)) {
+                Ok(stream) => {
+                    is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await;
+                    debug!("watch gc safe point v2 stream done.");
+                }
+                Err(Error::DataCompacted(msg)) => {
+                    error!("watch gc safe point v2 required revision has been compacted"; "err" => ?msg);
+                    continue 'outer;
+                }
+                Err(err) => {
+                    error!("watch safe point v2 error:{:?}", err);
+                    let _ = GLOBAL_TIMER_HANDLE
+                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
+                        .compat()
+                        .await;
+                }
+            }
+            if is_shutdown {
+                debug!("watch gc safe point v2, loop break by server is shutdown.");
+                break;
+            }
+            debug!("watch gc safe point v2,done.");
+        }
+        debug!("watch gc safe point v2, exit.");
     }
 
     fn get_keyspace_gc_safepoint_v2_cache(&self) -> Arc<DashMap<u32, u64>> {

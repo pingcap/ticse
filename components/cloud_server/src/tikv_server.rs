@@ -87,7 +87,7 @@ use crate::{
     raftkv::*,
     resolve,
     server::Server,
-    service::{ImportSstService, KeyspaceManagerService},
+    service::ImportSstService,
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
 };
@@ -315,10 +315,9 @@ impl TikvServer {
     }
 
     fn run_watch_ks_gc_safepoint(&mut self) {
-        let mut keyspace_service = KeyspaceManagerService::new(self.pd_client.clone());
-
+        let pd_clone = self.pd_client.clone();
         self.background_worker.remote().spawn(async move {
-            keyspace_service.watch_gc_safepoint_v2().await;
+            pd_clone.watch_gc_safepoint_v2().await;
         });
     }
 
