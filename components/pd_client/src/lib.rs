@@ -288,14 +288,6 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
-    fn update_keyspace_gc_safepoint_v2(&self, _keyspace_id: u32, _ts: u64) {
-        unimplemented!();
-    }
-
-    fn remove_keyspace_gc_safepoint_v2(&self, _keyspace_id: u32) {
-        unimplemented!();
-    }
-
     fn get_keyspace_gc_safepoint_v2_cache(&self) -> Arc<DashMap<u32, u64>> {
         unimplemented!();
     }

@@ -480,24 +480,6 @@ impl PdClient for RpcClient {
             });
     }
 
-    fn update_keyspace_gc_safepoint_v2(&self, keyspace_id: u32, ts: u64) {
-        debug!(
-            "update keyspace gc safe point, keyspace id:{}, gc safe point:{}",
-            keyspace_id, ts
-        );
-        let ks_sp_map = self.ks_safepoint_v2.clone();
-        ks_sp_map.insert(keyspace_id, ts);
-    }
-
-    fn remove_keyspace_gc_safepoint_v2(&self, keyspace_id: u32) {
-        debug!(
-            "Remove keyspace gc safe point, keyspace id:{};",
-            keyspace_id
-        );
-        let ks_sp_map = self.ks_safepoint_v2.clone();
-        ks_sp_map.remove(&keyspace_id);
-    }
-
     fn get_keyspace_gc_safepoint_v2_cache(&self) -> Arc<DashMap<u32, u64>> {
         self.ks_safepoint_v2.clone()
     }
