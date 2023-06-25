@@ -40,7 +40,7 @@ mod tests;
 
 pub use apply::*;
 pub use compaction::*;
-pub use concat_iterator::ConcatIterator;
+use concat_iterator::ConcatIterator;
 #[cfg(test)]
 pub use dfs::Tagging;
 pub use engine::*;
@@ -57,6 +57,6 @@ pub use stats::*;
 pub use table::table::Iterator;
 pub use write::*;
 
-pub const NUM_CFS: usize = 3;
-pub const CF_LEVELS: [usize; NUM_CFS] = [3, 2, 1];
-pub const CF_MANAGED: [bool; NUM_CFS] = [true, false, true];
+const NUM_CFS: usize = 3;
+const CF_LEVELS: [usize; NUM_CFS] = [3, 2, 1];
+const CF_MANAGED: [bool; NUM_CFS] = [true, false, true];

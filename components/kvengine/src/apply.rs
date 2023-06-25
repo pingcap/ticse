@@ -16,7 +16,7 @@ use crate::{
     table::{
         blobtable::blobtable::BlobTable,
         memtable::CfTable,
-        sstable::{BlockCacheKey, File, L0Table, LocalFile, SsTable},
+        sstable::{BlockCacheKey, L0Table, LocalFile, SsTable},
     },
     *,
 };
