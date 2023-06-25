@@ -945,9 +945,15 @@ impl BackupCluster {
 
             // There is chance that `raft_state.commit` is not up-to-date.
             // We infer the real commit index by quorum of `last_index`.
-            let mut commit_idx_updated = false;
             let quorum_last_idx = get_quorum_last_index(last_indexes.as_mut_slice());
             if quorum_last_idx > shard.raft_state.get_commit() {
+                // NOTE: we don't update the new `commit_index` to rf_engine here because:
+                // 1. If shard version is not changed after `preprocess_shard`, the new
+                // `commit_index` will be overwritten together with new
+                // `last_preprocessed_index`.
+                // 2. If shard version is changed after `preprocess_shard`, the new
+                // `commit_index` only affects recover of parent shard, and it's
+                // useless in this scenario.
                 info!(
                     "Keyspace {} shard {} update commit_index by quorum: {} -> {}",
                     self.tag(),
@@ -958,7 +964,6 @@ impl BackupCluster {
                 let mut hs = shard.raft_state.get_hard_state();
                 hs.set_commit(quorum_last_idx);
                 shard.raft_state.set_hard_state(&hs);
-                commit_idx_updated = true;
             }
 
             // Preprocess if needed.
@@ -971,7 +976,7 @@ impl BackupCluster {
                     shard.raft_state.get_last_preprocessed_index()
                 );
                 let rf_engine = self.raft_engines.get(&shard.store_id).unwrap();
-                if self.preprocess_shard(rf_engine, shard, commit_idx_updated)? {
+                if self.preprocess_shard(rf_engine, shard)? {
                     has_new_peer = true;
                 }
             }
@@ -1046,7 +1051,6 @@ impl BackupCluster {
         &self,
         rf_engine: &RfEngine,
         old_shard: &mut BackupShard,
-        commit_idx_updated: bool,
     ) -> Result<bool /* has_new_peer */> {
         let mut preprocessor = PeerPreprocessor::new(rf_engine, old_shard);
         let mut preprocess_ref = preprocessor.as_ref();
@@ -1098,9 +1102,6 @@ impl BackupCluster {
         };
 
         // Preprocess
-        if commit_idx_updated {
-            preprocess_ref.write_raft_state(&mut ctx); // update `commit` to rf_engine.
-        }
         for (pos, entry) in entries.into_iter().enumerate() {
             let _ = preprocess_ref.preprocess_committed_entry(&mut ctx, pos, &entry);
         }
