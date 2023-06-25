@@ -11,7 +11,7 @@ use std::{
     time::Duration,
     u64,
 };
-use std::future::Future;
+
 use async_trait::async_trait;
 use dashmap::DashMap;
 use futures::{
@@ -282,43 +282,6 @@ impl RpcClient {
             .request(req, executor, LEADER_CHANGE_RETRY)
             .execute()
     }
-
-    // handle_watch_gc_safepoint_v2 is used to handle
-    // ClientSStreamReceiver<WatchGcSafePointV2Response>.
-    async fn handle_watch_gc_safepoint_v2_stream_rpcclient(
-        &self,
-        mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
-    ) -> bool {
-        let mut is_shutdown = false;
-            loop {
-                select! {
-                    result = stream.next().fuse() => {
-                        if let Some(result) = result {
-                            match result {
-                                Ok(r) => {
-                                    self.revision.store(r.get_revision(), Ordering::SeqCst);
-                                    self.handle_watch_gc_safepoint_v2_response(r);
-                                },
-                                Err(err) => {
-                                    error!("watch safe point v2 response error:{:?}", err);
-                                    let _ = GLOBAL_TIMER_HANDLE
-                                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
-                                        .compat()
-                                        .await;
-                                }
-                            }
-                        } 
-                    },
-                    _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
-                        if  tikv_util::thread_group::is_shutdown(!cfg!(test)) {
-                            is_shutdown=true;
-                            break;
-                        }
-                    }
-                }
-            }
-        is_shutdown
-    }
 }
 
 impl fmt::Debug for RpcClient {
@@ -427,32 +390,31 @@ impl PdClient for RpcClient {
     // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
     async fn keep_watch_gc_safepoint_v2(&self) {
         debug!("start keep_watch_gc_safepoint_v2");
-            'outer: loop {
-                let mut is_shutdown = false;
-                match self.watch_gc_safepoint_v2(self.revision.load(Ordering::SeqCst)) {
-                    Ok(stream) => {
-                        is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await;
-                        //is_shutdown = self.handle_watch_gc_safepoint_v2_stream_rpcclient(stream).await;
-                        debug!("watch gc safe point v2,done 01");
-                    }
-                    Err(Error::DataCompacted(msg)) => {
-                        error!("required revision has been compacted"; "err" => ?msg);
-                        continue 'outer;
-                    }
-                    Err(err) => {
-                        error!("watch safe point v2 error:{:?}", err);
-                        let _ = GLOBAL_TIMER_HANDLE
-                            .delay(std::time::Instant::now() + RETRY_INTERVAL)
-                            .compat()
-                            .await;
-                    }
+        'outer: loop {
+            let mut is_shutdown = false;
+            match self.watch_gc_safepoint_v2(self.revision.load(Ordering::SeqCst)) {
+                Ok(stream) => {
+                    is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await;
+                    debug!("watch gc safe point v2 stream done.");
                 }
-                if is_shutdown {
-                    debug!("watch gc safe point v2, loop break by server is shutdown.");
-                    break;
+                Err(Error::DataCompacted(msg)) => {
+                    error!("watch gc safe point v2 required revision has been compacted"; "err" => ?msg);
+                    continue 'outer;
                 }
-                debug!("watch gc safe point v2,done");
+                Err(err) => {
+                    error!("watch safe point v2 error:{:?}", err);
+                    let _ = GLOBAL_TIMER_HANDLE
+                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
+                        .compat()
+                        .await;
+                }
             }
+            if is_shutdown {
+                debug!("watch gc safe point v2, loop break by server is shutdown.");
+                break;
+            }
+            debug!("watch gc safe point v2,done.");
+        }
         debug!("watch gc safe point v2, exit.");
     }
 
@@ -463,35 +425,32 @@ impl PdClient for RpcClient {
         mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
     ) -> bool {
         debug!("start handle_watch_gc_safepoint_v2_stream");
-        let mut is_shutdown = false;
-            loop {
-                select! {
-                    result = stream.next().fuse() => {
-                        if let Some(result) = result {
-                            match result {
-                                Ok(r) => {
-                                    self.revision.store(r.get_revision(), Ordering::SeqCst);
-                                    self.handle_watch_gc_safepoint_v2_response(r);
-                                },
-                                Err(err) => {
-                                    error!("watch safe point v2 response error:{:?}", err);
-                                    let _ = GLOBAL_TIMER_HANDLE
-                                        .delay(std::time::Instant::now() + RETRY_INTERVAL)
-                                        .compat()
-                                        .await;
-                                }
+        loop {
+            select! {
+                result = stream.next().fuse() => {
+                    if let Some(result) = result {
+                        match result {
+                            Ok(r) => {
+                                self.revision.store(r.get_revision(), Ordering::SeqCst);
+                                self.handle_watch_gc_safepoint_v2_response(r);
+                            },
+                            Err(err) => {
+                                error!("watch safe point v2 response error:{:?}", err);
+                                let _ = GLOBAL_TIMER_HANDLE
+                                    .delay(std::time::Instant::now() + RETRY_INTERVAL)
+                                    .compat()
+                                    .await;
                             }
-                        } 
-                    },
-                    _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
-                        if  tikv_util::thread_group::is_shutdown(!cfg!(test)) {
-                            is_shutdown=true;
-                            break;
                         }
+                    }
+                },
+                _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
+                    if  tikv_util::thread_group::is_shutdown(!cfg!(test)) {
+                        return true;
                     }
                 }
             }
-        is_shutdown
+        }
     }
 
     // handle_watch_response is used to handle WatchGcSafePointV2Response.

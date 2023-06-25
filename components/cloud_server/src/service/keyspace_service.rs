@@ -19,7 +19,6 @@ impl KeyspaceManagerService {
 
 impl KeyspaceManagerService {
     pub async fn watch_gc_safepoint_v2(&mut self) {
-        info!("start watch_gc_safepoint_v2");
         self.pd_client.keep_watch_gc_safepoint_v2().await;
     }
 }

@@ -499,7 +499,7 @@ impl Worker {
             }
         });
     }
-    
+
     pub fn spawn_async_task<F>(&self, f: F)
     where
         F: Future<Output = ()> + Send + 'static,

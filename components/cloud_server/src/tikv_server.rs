@@ -309,21 +309,17 @@ impl TikvServer {
         self.init_metrics_flusher(fetcher);
         self.run_server(server_config);
         self.run_status_server();
-        info!("before run_watch_ks_gc_safepoint:{}",self.config.gc.enable_safe_point_v2);
         if self.config.gc.enable_safe_point_v2 {
             self.run_watch_ks_gc_safepoint();
         }
     }
 
     fn run_watch_ks_gc_safepoint(&mut self) {
-        info!("start run_watch_ks_gc_safepoint");
         let mut keyspace_service = KeyspaceManagerService::new(self.pd_client.clone());
-        
+
         self.background_worker.spawn_async_task(async move {
-            info!("before watch_gc_safepoint_v2");
             keyspace_service.watch_gc_safepoint_v2().await;
         });
-       
     }
 
     /// Initialize and check the config

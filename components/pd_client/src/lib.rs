@@ -15,10 +15,10 @@ mod util;
 mod config;
 pub mod errors;
 use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Duration};
+
 use async_trait::async_trait;
 use dashmap::DashMap;
 use futures::future::BoxFuture;
-use std::future::Future;
 use grpcio::ClientSStreamReceiver;
 use kvproto::{
     metapb, pdpb,
