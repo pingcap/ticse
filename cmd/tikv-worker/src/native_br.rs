@@ -651,14 +651,11 @@ impl RestoreProgressReporter {
 }
 
 impl ReportRestoreStepTrait for RestoreProgressReporter {
-    fn report_step_in_retry(&self, step: RestoreStep, retry_index: usize) {
-        info!(
-            "restore {} report_step: {:?}, retry_index: {}",
-            self.restore_id, step, retry_index
-        );
-        // Only handle the first retry, to avoid the progress jumping back and forth.
-        if retry_index == 0 {
-            *self.step.lock().unwrap() = step;
+    fn report_step(&self, step: RestoreStep) {
+        info!("restore {} report_step: {:?}", self.restore_id, step);
+        let mut current_step = self.step.lock().unwrap();
+        if *current_step < step {
+            *current_step = step;
         }
     }
 }

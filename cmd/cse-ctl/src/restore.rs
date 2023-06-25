@@ -246,7 +246,7 @@ pub fn get_restore_keyspace_config_from_args(args: &RestoreKeyspaceArgs) -> Rest
 struct CliRestoreStepReporter {}
 
 impl ReportRestoreStepTrait for CliRestoreStepReporter {
-    fn report_step_in_retry(&self, _step: RestoreStep, _retry_index: usize) {
+    fn report_step(&self, _step: RestoreStep) {
         // TODO: friendly output for cli use.
     }
 }
