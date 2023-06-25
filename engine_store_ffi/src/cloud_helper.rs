@@ -16,6 +16,9 @@ use tikv_util::{
 };
 use txn_types::{Key, WriteType};
 
+const CF_WRITE_IDX: usize = 0;
+const CF_LOCK_IDX: usize = 1;
+
 #[derive(Clone)]
 pub struct CloudHelper {
     dfs: Arc<dyn Dfs>,
@@ -33,11 +36,11 @@ impl CloudHelper {
         cs_pb: kvenginepb::ChangeSet,
         kv_engine: &RwLock<Option<RocksEngine>>,
     ) -> CloudSstReader {
-        let cs_pb = Self::transform_ingest_files_cs(cs_pb, kv_engine);
+        let cs_pb = Self::transform_cs(cs_pb, kv_engine, CF_WRITE_IDX);
         let runtime = self.dfs.get_runtime();
         let snap_access =
             runtime.block_on(SnapAccess::from_change_set(self.dfs.clone(), cs_pb, false));
-        CloudSstReader::new(&snap_access, 0)
+        CloudSstReader::new(&snap_access, CF_WRITE_IDX)
     }
 
     pub fn make_lock_sst_reader(
@@ -45,16 +48,17 @@ impl CloudHelper {
         cs_pb: kvenginepb::ChangeSet,
         kv_engine: &RwLock<Option<RocksEngine>>,
     ) -> CloudSstReader {
-        let cs_pb = Self::transform_ingest_files_cs(cs_pb, kv_engine);
+        let cs_pb = Self::transform_cs(cs_pb, kv_engine, CF_LOCK_IDX);
         let runtime = self.dfs.get_runtime();
         let snap_access =
             runtime.block_on(SnapAccess::from_change_set(self.dfs.clone(), cs_pb, false));
-        CloudSstReader::new(&snap_access, 1)
+        CloudSstReader::new(&snap_access, CF_LOCK_IDX)
     }
 
-    fn transform_ingest_files_cs(
+    fn transform_cs(
         cs_pb: kvenginepb::ChangeSet,
         kv_engine: &RwLock<Option<RocksEngine>>,
+        cf: usize,
     ) -> kvenginepb::ChangeSet {
         if cs_pb.has_ingest_files() {
             let ingest_files = cs_pb.get_ingest_files();
@@ -89,13 +93,47 @@ impl CloudHelper {
             snap.set_outer_end(outter_end);
             snap.set_inner_key_off(inner_key_off as u32);
             snap.set_l0_creates(ingest_files.get_l0_creates().into());
-            snap.set_table_creates(ingest_files.get_table_creates().into());
-            snap.set_blob_creates(ingest_files.get_blob_creates().into());
+
+            // Filter tables in cf, avoid useless table downloads
+            snap.set_table_creates(
+                ingest_files
+                    .get_table_creates()
+                    .iter()
+                    .filter(|tc| tc.get_cf() == cf as i32)
+                    .cloned()
+                    .collect(),
+            );
+
+            // Blob only used in write cf
+            if cf == CF_WRITE_IDX {
+                snap.set_blob_creates(ingest_files.get_blob_creates().into());
+            }
+
             snap.set_properties(ingest_files.get_properties().clone());
             cs.set_snapshot(snap);
             cs
         } else {
-            cs_pb
+            assert!(cs_pb.has_snapshot());
+
+            let mut cs = cs_pb.clone();
+            let mut snap = cs.take_snapshot();
+            let table_creates = snap.take_table_creates();
+
+            // Filter tables in cf, avoid useless table downloads
+            snap.set_table_creates(
+                table_creates
+                    .iter()
+                    .filter(|tc| tc.get_cf() == cf as i32)
+                    .cloned()
+                    .collect(),
+            );
+
+            // Blob only used in write cf, remove from snapshot if cf is lock
+            if cf == CF_LOCK_IDX {
+                _ = snap.take_blob_creates();
+            }
+            cs.set_snapshot(snap);
+            cs
         }
     }
 }
