@@ -86,7 +86,6 @@ impl BackupRunner {
 
     fn handle_backup_requests(&mut self) {
         let backup_requests = mem::take(&mut self.backup_request_queue);
-        info!("handle_backup_requests, size {}", backup_requests.len());
         if backup_requests.is_empty() {
             return;
         }
