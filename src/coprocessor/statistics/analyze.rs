@@ -75,14 +75,13 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 );
                 kv_ranges.push(kv_range)
             }
-            snap.get_kvengine_snap()
-                .unwrap()
-                .marshal(kv_ranges.as_slice(), false)
-                .map(|(key, snap_bytes)| {
-                    ctx.remote_req.key = key;
-                    ctx.remote_req.snap_bytes = snap_bytes;
-                    ctx
-                })
+            let (key, snap_bytes) =
+                snap.get_kvengine_snap()
+                    .unwrap()
+                    .marshal(kv_ranges.as_slice(), false, true);
+            ctx.remote_req.key = key;
+            ctx.remote_req.snap_bytes = snap_bytes;
+            Some(ctx)
         });
         let store = CloudStore::new(
             snap,
