@@ -38,7 +38,7 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 pub(crate) type SharedResult<T> = std::result::Result<T, SharedError>;
 
 const MIN_PITR_INTERVAL_GAP_SECONDS: i64 = 1; // 1s
-const MAX_RESTORE_CONCURRENCY: usize = 128;
+pub(crate) const MAX_RESTORE_CONCURRENCY: usize = 128;
 const MAX_BACKUP_COUNT_PER_PAGE: usize = 1000; // Same with dfs list.
 const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
 const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
@@ -633,13 +633,13 @@ impl RestoreProgressReporter {
             // Note: the message will be seen by customers.
             RestoreStep::Pending => (0, "pending"),
             RestoreStep::Init => (5, "init"),
-            RestoreStep::InstantBackup => (10, "instant backup"),
-            RestoreStep::RemoveTiFlashReplicas => (20, "remove tiflash replicas"),
-            RestoreStep::LoadBackupMeta => (25, "load backup meta"),
-            RestoreStep::ExtractBackupShards => (30, "extract backup shards"),
-            RestoreStep::FlushShards => (40, "flush shards"),
-            RestoreStep::TruncateTs => (45, "truncate ts"),
-            RestoreStep::SplitRegions => (50, "split regions"),
+            RestoreStep::InstantBackup => (10, "prepare backup"),
+            RestoreStep::RemoveTiFlashReplicas => (30, "remove tiflash replicas"),
+            RestoreStep::LoadBackupMeta => (35, "load backup meta"),
+            RestoreStep::ExtractBackupShards => (40, "extract backup shards"),
+            RestoreStep::FlushShards => (50, "flush shards"),
+            RestoreStep::TruncateTs => (52, "truncate ts"),
+            RestoreStep::SplitRegions => (55, "split regions"),
             RestoreStep::AlignRegions => (60, "align regions"),
             RestoreStep::RestoreSnapshotsToServers => (65, "restore snapshots to servers"),
             RestoreStep::RetainSstFiles => (85, "retain files"),
@@ -752,6 +752,58 @@ impl BrContext {
             .map(|task| task.progress_reporter.clone())
     }
 
+    fn restore_keyspace_core(
+        &self,
+        config: Config,
+        keyspace_name: &str,
+        target_keyspace_name: &str,
+        restore_source: RestoreSource,
+        restore_type: RestoreType,
+        progress_reporter: Arc<RestoreProgressReporter>,
+    ) -> Result<RestoredKeyspace> {
+        // Instant backup must be performed before every restore.
+        // Otherwise the data from previous backup to now will be lost, and can not be
+        // restored by PiTR.
+        progress_reporter.report_step(RestoreStep::InstantBackup);
+        let instant_backup = self.runtime.block_on(self.backup_worker.instant_backup())?;
+
+        let get_truncate_ts =
+            |utc_time: Option<DateTime<Utc>>, restore_type: RestoreType| -> Option<u64> {
+                match utc_time {
+                    Some(t) => {
+                        debug_assert!(restore_type == RestoreType::Pitr);
+                        let tso = TimeStamp::compose(t.timestamp_millis() as u64, 0);
+                        Some(tso.into_inner())
+                    }
+                    None => {
+                        debug_assert!(restore_type == RestoreType::Normal);
+                        None
+                    }
+                }
+            };
+
+        let (backup_file, truncate_ts) = match restore_source {
+            RestoreSource::ExistFile((f, utc_time)) => (f, get_truncate_ts(utc_time, restore_type)),
+            RestoreSource::InstantBackup(utc_time) => (
+                instant_backup.deref().clone(),
+                get_truncate_ts(Some(utc_time), restore_type),
+            ),
+        };
+
+        Ok(restore_keyspace_with_cfg(
+            config.to_restore_config(),
+            keyspace_name,
+            target_keyspace_name,
+            backup_file.name(),
+            self.working_path.as_deref(),
+            self.s3fs.clone(),
+            self.pd_client.clone(),
+            &self.runtime,
+            truncate_ts,
+            progress_reporter,
+        )?)
+    }
+
     fn restore_keyspace(
         &self,
         config: Config,
@@ -823,58 +875,6 @@ impl BrContext {
             return Err(e);
         }
         Ok(())
-    }
-
-    fn restore_keyspace_core(
-        &self,
-        config: Config,
-        keyspace_name: &str,
-        target_keyspace_name: &str,
-        restore_source: RestoreSource,
-        restore_type: RestoreType,
-        progress_reporter: Arc<RestoreProgressReporter>,
-    ) -> Result<RestoredKeyspace> {
-        // Instant backup must be performed before every restore.
-        // Otherwise the data from previous backup to now will be lost, and can not be
-        // restored by PiTR.
-        progress_reporter.report_step(RestoreStep::InstantBackup);
-        let instant_backup = self.runtime.block_on(self.backup_worker.instant_backup())?;
-
-        let get_truncate_ts =
-            |utc_time: Option<DateTime<Utc>>, restore_type: RestoreType| -> Option<u64> {
-                match utc_time {
-                    Some(t) => {
-                        debug_assert!(restore_type == RestoreType::Pitr);
-                        let tso = TimeStamp::compose(t.timestamp_millis() as u64, 0);
-                        Some(tso.into_inner())
-                    }
-                    None => {
-                        debug_assert!(restore_type == RestoreType::Normal);
-                        None
-                    }
-                }
-            };
-
-        let (backup_file, truncate_ts) = match restore_source {
-            RestoreSource::ExistFile((f, utc_time)) => (f, get_truncate_ts(utc_time, restore_type)),
-            RestoreSource::InstantBackup(utc_time) => (
-                instant_backup.deref().clone(),
-                get_truncate_ts(Some(utc_time), restore_type),
-            ),
-        };
-
-        Ok(restore_keyspace_with_cfg(
-            config.to_restore_config(),
-            keyspace_name,
-            target_keyspace_name,
-            backup_file.name(),
-            self.working_path.as_deref(),
-            self.s3fs.clone(),
-            self.pd_client.clone(),
-            &self.runtime,
-            truncate_ts,
-            progress_reporter,
-        )?)
     }
 }
 

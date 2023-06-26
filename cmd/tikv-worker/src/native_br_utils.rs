@@ -15,10 +15,8 @@ use tikv_util::{
 
 use crate::{
     error::{Error, SharedError},
-    native_br::{Result, SharedResult},
+    native_br::{Result, SharedResult, MAX_RESTORE_CONCURRENCY},
 };
-
-const MAX_BACKUP_CONCURRENCY: usize = 128;
 
 type InstantBackupCallback = Box<dyn FnOnce(SharedResult<Arc<IncrementalBackupFile>>) + Send>;
 
@@ -88,6 +86,7 @@ impl BackupRunner {
 
     fn handle_backup_requests(&mut self) {
         let backup_requests = mem::take(&mut self.backup_request_queue);
+        info!("handle_backup_requests, size {}", backup_requests.len());
         if backup_requests.is_empty() {
             return;
         }
@@ -149,10 +148,10 @@ impl Runnable for BackupRunner {
     fn run(&mut self, task: BackupTask) {
         match task {
             BackupTask::InstantBackup { cb } => {
-                if self.backup_request_queue.len() >= MAX_BACKUP_CONCURRENCY {
+                if self.backup_request_queue.len() >= MAX_RESTORE_CONCURRENCY {
                     error!("Too many backup requests, drop this one");
                     cb(Err(SharedError::from(Error::ReachConcurrencyLimit(
-                        MAX_BACKUP_CONCURRENCY,
+                        MAX_RESTORE_CONCURRENCY,
                     ))));
                     return;
                 }
