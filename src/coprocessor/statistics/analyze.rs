@@ -66,7 +66,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         quota_limiter: Arc<QuotaLimiter>,
         remote_ctx: Option<RemoteContext>,
     ) -> Result<Self> {
-        let remote_ctx = remote_ctx.and_then(|mut ctx| {
+        let remote_ctx = remote_ctx.map(|mut ctx| {
             let mut kv_ranges = Vec::new();
             for range in ranges.clone() {
                 let kv_range = (
@@ -81,7 +81,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                     .marshal(kv_ranges.as_slice(), false, true);
             ctx.remote_req.key = key;
             ctx.remote_req.snap_bytes = snap_bytes;
-            Some(ctx)
+            ctx
         });
         let store = CloudStore::new(
             snap,
