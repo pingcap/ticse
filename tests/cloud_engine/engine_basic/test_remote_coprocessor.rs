@@ -2372,7 +2372,9 @@ fn handle_select(
 fn init_with_data<'a>(tbl: &'a ProductTable, rows: &[(i64, Option<&str>, i64)]) -> DagTest<'a> {
     test_util::init_log_for_test();
     let mut dag_test = DagTest::new(tbl);
-    dag_test.insert_and_commit(rows);
+    if !rows.is_empty() {
+        dag_test.insert_and_commit(rows);
+    }
     dag_test
 }
 

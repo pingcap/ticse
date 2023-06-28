@@ -5,11 +5,15 @@ mod test_stats;
 
 use std::{thread, time::Duration};
 
+use bytes::Bytes;
 use futures::executor::block_on;
 use kvengine::SnapAccess;
+use kvenginepb::ChangeSet;
 use kvproto::kvrpcpb::{Mutation, Op};
 use pd_client::PdClient;
-use test_cloud_server::{try_wait, ServerCluster};
+use protobuf::Message;
+use test_cloud_server::{must_wait, try_wait, ServerCluster};
+use test_util::init_log_for_test;
 use tikv::storage::{txn::CloudStoreScanner, Scanner};
 use tikv_util::config::ReadableSize;
 use txn_types::{Key, TsSet};
@@ -144,6 +148,44 @@ fn test_cloud_store_reverse_scan() {
         }
         assert!(scanner.next().unwrap().is_none());
     }
+}
+
+#[test]
+fn test_snap_marshal() {
+    test_snap_marshal_with_opt(true);
+    test_snap_marshal_with_opt(false);
+}
+
+fn test_snap_marshal_with_opt(enable_inner_key_offset: bool) {
+    init_log_for_test();
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.enable_inner_key_offset = enable_inner_key_offset;
+    });
+    let mut client = cluster.new_client();
+    let keyspace_id_array = api_version::ApiV2::get_keyspace_id("x123".as_bytes());
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id(keyspace_id_array);
+    client.split_keyspace(keyspace_id);
+    client.put_kv(0..100, i_to_key, i_to_val);
+    client.put_kv(100..200, i_to_key, i_to_val);
+    let region_id = client.get_region_id(&i_to_key(0));
+    let kvengine = cluster.get_kvengine(node_id);
+    must_wait(
+        || {
+            let snap = kvengine.get_snap_access(region_id).unwrap();
+            let start = Bytes::from(i_to_key(0));
+            let end = Bytes::from(i_to_key(200));
+            let (_, cs_bin) = snap.marshal(&[(start, end)], false, false);
+            let mut cs = ChangeSet::default();
+            cs.merge_from_bytes(&cs_bin).unwrap();
+            let cs_snap = cs.get_snapshot();
+            let table_count = cs_snap.get_table_creates().len() + cs_snap.get_l0_creates().len();
+            table_count > 0
+        },
+        10,
+        "snapshot table count is zero",
+    );
+    cluster.stop();
 }
 
 #[test]
