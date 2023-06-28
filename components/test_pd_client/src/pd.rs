@@ -983,8 +983,8 @@ impl TestPdClient {
     }
 
     pub fn must_have_peer(&self, region_id: u64, peer: metapb::Peer) {
-        for _ in 1..500 {
-            sleep_ms(10);
+        for _ in 1..50 {
+            sleep_ms(100);
             let region = match block_on(self.get_region_by_id(region_id)).unwrap() {
                 Some(region) => region,
                 None => continue,
