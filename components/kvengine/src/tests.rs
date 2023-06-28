@@ -120,7 +120,9 @@ fn test_destroy_range() {
         !engine
             .get_shard(1)
             .unwrap()
-            .get_data()
+            .pending_ops
+            .read()
+            .unwrap()
             .del_prefixes
             .is_empty()
     );
@@ -133,11 +135,12 @@ fn test_destroy_range() {
     let wait_for_destroying_range = || {
         for _ in 0..30 {
             let shard = engine.get_shard(1).unwrap();
-            let shard_data = shard.get_data();
-            if shard_data.del_prefixes.is_empty() {
+            let data = shard.get_data();
+            let del_prefixes = shard.pending_ops.read().unwrap().del_prefixes.clone();
+            if del_prefixes.is_empty() {
                 break;
             }
-            if shard_data.ready_to_destroy_range() {
+            if Shard::ready_to_destroy_range(&del_prefixes, &data) {
                 engine.trigger_compact(shard.id_ver());
             }
             thread::sleep(Duration::from_millis(100));
@@ -265,7 +268,13 @@ fn test_truncate_ts_request() {
     write_data(wb, &applier_tx);
     assert_eq!(
         Some(truncate_ts),
-        engine.get_shard(1).unwrap().get_data().truncate_ts
+        engine
+            .get_shard(1)
+            .unwrap()
+            .pending_ops
+            .read()
+            .unwrap()
+            .truncate_ts
     );
     assert_eq!(
         truncate_ts.marshal().as_slice(),
@@ -290,7 +299,13 @@ fn test_truncate_ts_request() {
     ret.unwrap();
     assert_eq!(
         Some(truncate_ts),
-        engine.get_shard(1).unwrap().get_data().truncate_ts
+        engine
+            .get_shard(1)
+            .unwrap()
+            .pending_ops
+            .read()
+            .unwrap()
+            .truncate_ts
     );
 
     // truncated_ts is equal than current truncate ts, remove truncate ts in shard.
@@ -299,7 +314,16 @@ fn test_truncate_ts_request() {
     cs.set_property_value(truncated_ts.marshal().to_vec());
     let ret = engine.apply_change_set(apply::ChangeSet::new(cs));
     ret.unwrap();
-    assert_eq!(None, engine.get_shard(1).unwrap().get_data().truncate_ts);
+    assert_eq!(
+        None,
+        engine
+            .get_shard(1)
+            .unwrap()
+            .pending_ops
+            .read()
+            .unwrap()
+            .truncate_ts
+    );
 }
 
 #[test]
@@ -314,7 +338,13 @@ fn test_truncate_ts() {
         write_data(wb, &applier_tx);
         assert_eq!(
             Some(truncate_ts),
-            engine.get_shard(1).unwrap().get_data().truncate_ts
+            engine
+                .get_shard(1)
+                .unwrap()
+                .pending_ops
+                .read()
+                .unwrap()
+                .truncate_ts
         );
         assert_eq!(
             truncate_ts.marshal().as_slice(),
@@ -332,7 +362,9 @@ fn test_truncate_ts() {
                 engine
                     .get_shard(1)
                     .unwrap()
-                    .get_data()
+                    .pending_ops
+                    .read()
+                    .unwrap()
                     .truncate_ts
                     .is_none()
             },
@@ -557,9 +589,6 @@ fn test_lost_tombstone_issue() {
     cf_builder.add_table(new_table(13, 120, 200, 103, false), 1);
     let data = ShardData::new(
         shard.range.clone(),
-        DeletePrefixes::new_with_inner_key_off(0),
-        None,
-        false,
         vec![CfTable::new()],
         vec![],
         Arc::new(HashMap::default()),
