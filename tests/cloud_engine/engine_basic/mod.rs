@@ -185,6 +185,15 @@ fn test_snap_marshal_with_opt(enable_inner_key_offset: bool) {
         10,
         "snapshot table count is zero",
     );
+    let snap = kvengine.get_snap_access(region_id).unwrap();
+    let start = Bytes::from("x123");
+    let end = Bytes::from("x124");
+    let (_, cs_bin) = snap.marshal(&[(start, end)], false, false);
+    let mut cs = ChangeSet::default();
+    cs.merge_from_bytes(&cs_bin).unwrap();
+    let cs_snap = cs.get_snapshot();
+    let table_count = cs_snap.get_table_creates().len() + cs_snap.get_l0_creates().len();
+    assert!(table_count > 0);
     cluster.stop();
 }
 
