@@ -33,17 +33,19 @@ const DEFAULT_LOOP_COUNT: usize = 3;
 #[test]
 fn test_restore_keyspace() {
     test_util::init_log_for_test();
-    // wal sync dir does not matter with pitr, no need to do parameter matrix
-    test_restore_keyspace_opt(false, false); // TODO: remove when wal sync dir is enabled by default.
-    test_restore_keyspace_opt(true, true);
-}
-
-fn test_restore_keyspace_opt(enable_wal_sync_dir: bool, pitr: bool) {
     let loop_count = std::env::var("LOOP")
         .unwrap_or_default()
         .parse::<usize>()
         .unwrap_or(DEFAULT_LOOP_COUNT);
 
+    for &enable_pitr in &[true, false] {
+        test_restore_keyspace_opt(loop_count, true, enable_pitr);
+        // Regression test for `enable_inner_key_off` = false, 3 times only.
+        test_restore_keyspace_opt(3, false, enable_pitr);
+    }
+}
+
+fn test_restore_keyspace_opt(loop_count: usize, enable_inner_key_off: bool, enable_pitr: bool) {
     let cases = vec![
         // keyspace_id, data_count, shuffle_regions, has_learner, loop_count
         (1, 1, None, false, 1),
@@ -64,11 +66,11 @@ fn test_restore_keyspace_opt(enable_wal_sync_dir: bool, pitr: bool) {
     oss.start_server();
 
     let dfs_config = DFSConfig {
-        prefix: "test_restore_keyspace_".to_string(),
+        prefix: "pfx".to_string(),
         s3_endpoint: format!("http://127.0.0.1:{}", oss.port()),
         s3_key_id: "admin".to_string(),
         s3_secret_key: "admin".to_string(),
-        s3_bucket: "test_restore_keyspace_".to_string(),
+        s3_bucket: "bkt".to_string(),
         s3_region: "local".to_string(),
         zstd_compression_level: "3".to_string(),
         ..Default::default()
@@ -84,13 +86,7 @@ fn test_restore_keyspace_opt(enable_wal_sync_dir: bool, pitr: bool) {
             conf.coprocessor.region_split_size = ReadableSize::kb(128); // kv_opts.base_size = 8kb
             conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
             conf.rfengine.target_file_size = ReadableSize::mb(1);
-            conf.rfengine.wal_sync_dir = enable_wal_sync_dir
-                .then(|| {
-                    let dir = format!("{}/wal_sync/{}", base_dir_str, node_id);
-                    step!("enable wal sync dir: {}", dir);
-                    dir
-                })
-                .unwrap_or_default();
+            conf.enable_inner_key_offset = enable_inner_key_off;
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -143,7 +139,7 @@ fn test_restore_keyspace_opt(enable_wal_sync_dir: bool, pitr: bool) {
                 shuffle_regions,
                 has_learner,
                 &runtime,
-                pitr,
+                enable_pitr,
             );
         }
     }
@@ -162,7 +158,7 @@ fn test_restore_keyspace_impl(
     shuffle_regions: Option<usize>,
     has_learner: bool,
     runtime: &Runtime,
-    pitr: bool,
+    enable_pitr: bool,
 ) {
     step!("case: {case_name}");
     let mut client = cluster.new_client();
@@ -183,7 +179,7 @@ fn test_restore_keyspace_impl(
         skip_keyspace_meta: true,
         ..Default::default()
     };
-    let truncate_ts = if pitr {
+    let truncate_ts = if enable_pitr {
         let ts = client.get_ts();
         client.put_kv(0..data_count, &i_to_key, i_to_val_142);
         step!("another writes for pitr done");
