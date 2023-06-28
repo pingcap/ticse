@@ -214,6 +214,8 @@ pub fn backup_cluster_with_ts(
         dfs_conf.s3_bucket,
     );
     let mut cluster_backup_meta = if let Some(meta) = last_backup_meta {
+        // Cluster topology may be changed between two loop, so it's necessary to check
+        // consistency.
         check_backup_meta_consistency(&meta, &stores)?;
         meta
     } else if !incremental {
@@ -376,15 +378,14 @@ pub async fn get_all_incremental_backups(
 
     let mut reach_limit = false;
     loop {
+        // TODO: pass in `max_count` for limit.
         match s3fs.list(&start_key, Some(prefix), None).await {
             Ok((backup_files, more, next_start_after)) => {
-                // let mut file_keys = backup_files.into_iter().map(|f|
-                // f.key).collect::<Vec<_>>();
-                let mut file = backup_files
+                let mut inc_files = backup_files
                     .into_iter()
                     .filter_map(|f| IncrementalBackupFile::try_from_full_path(&f.key))
                     .collect::<Vec<_>>();
-                files.append(&mut file);
+                files.append(&mut inc_files);
                 if files.len() > max_count {
                     files.truncate(max_count);
                     reach_limit = true;
@@ -409,14 +410,14 @@ async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterB
     if files.is_empty() {
         return Err(Error::MetaNotFound(cluster_id));
     }
-    // Incremental backup file name is generated with `backup_file_full_path`.
-    // The last should be the latest one in most cases.
+    // Incremental backup file name is generated with `backup_file_full_path` named
+    // by creation time. The last should be the latest one.
     let last_file = files.last().unwrap();
     let full_path = last_file.full_path(&s3fs.get_prefix());
     let object = s3fs
         .get_object(
             full_path.clone(),
-            full_path,
+            full_path.clone(),
             engine_traits::GetObjectOptions::default(),
         )
         .await?;
@@ -426,9 +427,9 @@ async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterB
         return Err(Error::MetaNotFound(cluster_id));
     }
     info!(
-        "Get cluster {} latest backup meta {:?}, store cnt {}",
+        "Get cluster {} latest backup meta {}, store cnt {}",
         meta.cluster_id,
-        last_file,
+        full_path,
         meta.stores.len()
     );
     Ok(meta)
@@ -768,15 +769,15 @@ mod tests {
         oss.start_server();
 
         let s3fs = S3Fs::new(
-            "prefix4test".to_string(),
+            "pfx".to_string(),
             format!("http://127.0.0.1:{}", oss.port()),
             "admin".to_string(),
             "admin".to_string(),
             "local".to_string(),
-            "bucket4test".to_string(),
+            "bkt".to_string(),
         );
 
-        // Use cluster_id to distinguish different backup meta.
+        // Use cluster_id to distinguish with different backup meta.
         const CLUSTER_ID_INCREMENTAL: u64 = 1;
         const CLUSTER_ID_MANUAL: u64 = 2;
 
@@ -804,6 +805,8 @@ mod tests {
                     .unwrap();
             }
 
+            // `check_table` will be the latest one if we don't filter incremental backup
+            // metas.
             let (objects, ..) = s3fs.list("", Some("backup/"), None).await.unwrap();
             assert_eq!(objects.len(), 2);
             assert_eq!(

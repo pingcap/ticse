@@ -100,7 +100,7 @@ impl ObjectStorageService {
     }
 
     fn make_file_path(store_path: &Path, uri: &str) -> PathBuf {
-        store_path.join(uri.strip_prefix('/').unwrap_or(uri))
+        store_path.join(uri.strip_prefix('/').unwrap())
     }
 
     async fn handle_put_object(
@@ -326,11 +326,15 @@ impl ObjectStorageService {
     }
 
     /// Ref: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
-    /// Note:
-    ///   prefix: list keys begin with `prefix`, e.g. `backup/`.
-    ///   start-after: list keys after `start-after` key, e.g.
+    ///
+    /// list-type: must be 2.
+    ///
+    /// prefix: list keys begin with `prefix`, e.g. `backup/`.
+    ///
+    /// start-after: list keys after `start-after` key, e.g.
     /// `backup/20230701/000000.meta`.
-    ///   `bucket` is not contained in key.
+    ///
+    /// Note: "bucket" should not be included in key.
     async fn handle_list_objects(
         ctx: Arc<Mutex<ServiceContext>>,
         req: Request<Body>,
@@ -339,7 +343,7 @@ impl ObjectStorageService {
         let params = form_urlencoded::parse(query.as_bytes())
             .into_owned()
             .collect::<HashMap<String, String>>();
-        info!("handle_list_objects: params {:?}", params);
+        info!("handle_list_objects: request: {:?}", params);
 
         assert_eq!(params.get("list-type").unwrap(), "2"); // Support ListObjectsV2 only.
         let prefix = params.get("prefix").cloned().unwrap_or_default();
@@ -351,24 +355,23 @@ impl ObjectStorageService {
 
         let path = ctx.lock().unwrap().store_path.to_owned();
         let bucket_path = Self::make_file_path(&path, req.uri().path());
-        let list_path = bucket_path.join(&prefix);
+        let list_path = bucket_path.join(prefix);
         let list_pattern = list_path.to_str().unwrap().to_owned() + "*";
 
         let mut files = vec![];
         let mut add_file = |file: PathBuf| {
             files.push(file);
         };
-        glob(&list_pattern)
-            .expect(&format!("invalid pattern {}", list_pattern))
+        glob(&list_pattern) // use `glob` to support prefix when it's not a directory.
+            .unwrap_or_else(|e| panic!("invalid pattern {}, {:?}", list_pattern, e))
             .filter_map(|x| x.ok())
-            .for_each(|x| visit_dirs(&x, &mut add_file));
+            .for_each(|x| visit_path(x, &mut add_file));
         files.sort_unstable();
         let start = if let Some(start_after) = start_after {
             let start_after = bucket_path.join(start_after);
-            let start_after = start_after.to_str().unwrap();
             files
                 .iter()
-                .position(|x| x.to_str().unwrap() > start_after)
+                .position(|x| x > &start_after)
                 .unwrap_or(files.len())
         } else {
             0
@@ -376,7 +379,7 @@ impl ObjectStorageService {
 
         let end = cmp::min(start + max_keys, files.len());
         let contents = files[start..end]
-            .into_iter()
+            .iter()
             .map(|x| {
                 let metadata = x.metadata().unwrap();
                 let last_modified: DateTime<Utc> = metadata.modified().unwrap().into();
@@ -395,12 +398,9 @@ impl ObjectStorageService {
             .collect::<Vec<_>>();
         let list_objects = ListObjects {
             contents,
-            is_truncated: start + max_keys < files.len(),
+            is_truncated: end < files.len(),
         };
-        info!(
-            "List objects: prefix {}, start_after {:?}, objects: {:?}",
-            prefix, start_after, list_objects
-        );
+        info!("handle_list_objects: result: {:?}", list_objects);
         let list_objects_xml = quick_xml::se::to_string(&list_objects).unwrap();
         Ok(Response::new(Body::from(list_objects_xml)))
     }
@@ -502,19 +502,13 @@ impl ObjectStorageService {
 }
 
 // Ref: https://doc.rust-lang.org/std/fs/fn.read_dir.html
-fn visit_dirs(dir: &Path, cb: &mut dyn FnMut(PathBuf)) {
-    if dir.is_dir() {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let entry = entry.unwrap();
-            let path = entry.path();
-            if path.is_dir() {
-                visit_dirs(&path, cb);
-            } else {
-                cb(path);
-            }
+fn visit_path(path: PathBuf, cb: &mut dyn FnMut(PathBuf)) {
+    if path.is_dir() {
+        for entry in std::fs::read_dir(&path).unwrap() {
+            visit_path(entry.unwrap().path(), cb);
         }
     } else {
-        cb(dir.to_path_buf());
+        cb(path);
     }
 }
 
@@ -660,7 +654,7 @@ mod tests {
         test_util::init_log_for_test();
 
         let base_dir = tempfile::Builder::new()
-            .prefix("test_oss_list_")
+            .prefix("test_oss_list_objects_")
             .tempdir()
             .unwrap();
 
@@ -668,12 +662,12 @@ mod tests {
         oss.start_server();
 
         let s3fs = S3Fs::new(
-            "prefix4test".to_string(),
+            "pfx".to_string(),
             format!("http://127.0.0.1:{}", oss.port()),
             "admin".to_string(),
             "admin".to_string(),
             "local".to_string(),
-            "bucket4test".to_string(),
+            "bkt".to_string(),
         );
 
         let prefix = s3fs.get_prefix();
@@ -688,7 +682,7 @@ mod tests {
 
             let mut keys_a = Vec::new();
             for i in 0..10 {
-                let key = format!("{}/A/{:04}.meta", prefix, i);
+                let key = format!("{}/A_{:04}.meta", prefix, i);
                 keys_a.push(key.clone());
                 s3fs.put_object(
                     key.clone(),
