@@ -593,7 +593,7 @@ impl SnapAccessCore {
             let mut overlap = false;
             for (outer_start, outer_end) in outer_ranges {
                 let inner_start = &outer_start[self.data.range.inner_key_off..];
-                let inner_end = get_inner_end_key(&outer_end, self.data.range.inner_key_off);
+                let inner_end = get_inner_end_key(outer_end, self.data.range.inner_key_off);
                 if v.has_data_in_range(inner_start, inner_end) {
                     overlap = true;
                     break;
@@ -631,8 +631,8 @@ impl SnapAccessCore {
                 let mut overlap = false;
                 for (outer_start, outer_end) in outer_ranges {
                     let inner_start = &outer_start[self.data.range.inner_key_off..];
-                    let inner_end = get_inner_end_key(&outer_end, self.data.range.inner_key_off);
-                    if v.has_overlap(inner_start.as_ref(), inner_end.as_ref(), false) {
+                    let inner_end = get_inner_end_key(outer_end, self.data.range.inner_key_off);
+                    if v.has_overlap(inner_start, inner_end, false) {
                         overlap = true;
                         break;
                     }

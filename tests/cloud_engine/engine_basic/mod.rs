@@ -177,9 +177,9 @@ fn test_snap_marshal_with_opt(enable_inner_key_offset: bool) {
         cs.merge_from_bytes(&cs_bin).unwrap();
         let cs_snap = cs.get_snapshot();
         if check_l0 {
-            cs_snap.get_l0_creates().len() > 0
+            !cs_snap.get_l0_creates().is_empty()
         } else {
-            cs_snap.get_table_creates().len() > 0
+            !cs_snap.get_table_creates().is_empty()
         }
     };
     must_wait(
