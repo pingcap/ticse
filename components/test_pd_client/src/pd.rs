@@ -53,6 +53,9 @@ use super::*;
 pub const INIT_EPOCH_CONF_VER: u64 = 1;
 pub const INIT_EPOCH_VER: u64 = 1;
 
+const CHECK_LOOP_COUNT: usize = 50;
+const CHECK_LOOP_SLEEP_MS: u64 = 100;
+
 struct Store {
     store: metapb::Store,
     region_ids: HashSet<u64>,
@@ -983,8 +986,8 @@ impl TestPdClient {
     }
 
     pub fn must_have_peer(&self, region_id: u64, peer: metapb::Peer) {
-        for _ in 1..50 {
-            sleep_ms(100);
+        for _ in 1..CHECK_LOOP_COUNT {
+            sleep_ms(CHECK_LOOP_SLEEP_MS);
             let region = match block_on(self.get_region_by_id(region_id)).unwrap() {
                 Some(region) => region,
                 None => continue,
@@ -1001,8 +1004,8 @@ impl TestPdClient {
     }
 
     pub fn must_none_peer(&self, region_id: u64, peer: metapb::Peer) {
-        for _ in 1..500 {
-            sleep_ms(10);
+        for _ in 1..CHECK_LOOP_COUNT {
+            sleep_ms(CHECK_LOOP_SLEEP_MS);
             let region = match block_on(self.get_region_by_id(region_id)).unwrap() {
                 Some(region) => region,
                 None => continue,
@@ -1018,8 +1021,8 @@ impl TestPdClient {
     }
 
     pub fn must_none_pending_peer(&self, peer: metapb::Peer) {
-        for _ in 1..500 {
-            sleep_ms(10);
+        for _ in 1..CHECK_LOOP_COUNT {
+            sleep_ms(CHECK_LOOP_SLEEP_MS);
             if self.cluster.rl().pending_peers.contains_key(&peer.get_id()) {
                 continue;
             }
@@ -1034,8 +1037,8 @@ impl TestPdClient {
         add_peers: Vec<metapb::Peer>,
         remove_peers: Vec<metapb::Peer>,
     ) {
-        for _ in 1..500 {
-            sleep_ms(10);
+        for _ in 1..CHECK_LOOP_COUNT {
+            sleep_ms(CHECK_LOOP_SLEEP_MS);
             let region = match block_on(self.get_region_by_id(region_id)).unwrap() {
                 Some(region) => region,
                 None => continue,
@@ -1058,8 +1061,8 @@ impl TestPdClient {
     }
 
     pub fn must_not_in_joint(&self, region_id: u64) {
-        for _ in 1..500 {
-            sleep_ms(10);
+        for _ in 1..CHECK_LOOP_COUNT {
+            sleep_ms(CHECK_LOOP_SLEEP_MS);
             let region = match block_on(self.get_region_by_id(region_id)).unwrap() {
                 Some(region) => region,
                 None => continue,
@@ -1219,13 +1222,13 @@ impl TestPdClient {
                 1
             };
         self.split_region(region.clone(), policy, keys.clone());
-        for i in 1..500 {
-            sleep_ms(10);
+        for i in 1..CHECK_LOOP_COUNT {
+            sleep_ms(CHECK_LOOP_SLEEP_MS);
             if self.get_regions_number() == expect_region_count {
                 return;
             }
-            if i % 20 == 0 {
-                // retry every 200ms
+            if i % 5 == 0 {
+                // retry every 500ms
                 region = block_on(self.must_get_region_by_id(region.get_id())).unwrap();
                 self.split_region(region.clone(), policy, keys.clone());
             }
@@ -1297,13 +1300,13 @@ impl TestPdClient {
             } else {
                 return;
             }
-            sleep_ms(10);
+            sleep_ms(CHECK_LOOP_SLEEP_MS);
         }
     }
 
     pub fn region_leader_must_be(&self, region_id: u64, peer: metapb::Peer) {
-        for _ in 0..500 {
-            sleep_ms(10);
+        for _ in 0..CHECK_LOOP_COUNT {
+            sleep_ms(CHECK_LOOP_SLEEP_MS);
             if let Some(p) = self.cluster.rl().leaders.get(&region_id) {
                 if *p == peer {
                     return;
@@ -1547,8 +1550,8 @@ impl PdClient for TestPdClient {
     fn get_region(&self, key: &[u8]) -> Result<metapb::Region> {
         self.check_bootstrap()?;
 
-        for _ in 1..500 {
-            sleep_ms(10);
+        for _ in 1..CHECK_LOOP_COUNT {
+            sleep_ms(CHECK_LOOP_SLEEP_MS);
             if let Some(region) = self.cluster.rl().get_region(data_key(key)) {
                 if check_key_in_region(key, &region) {
                     return Ok(region);
