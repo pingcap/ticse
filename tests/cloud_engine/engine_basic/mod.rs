@@ -170,30 +170,31 @@ fn test_snap_marshal_with_opt(enable_inner_key_offset: bool) {
     client.put_kv(100..200, i_to_key, i_to_val);
     let region_id = client.get_region_id(&i_to_key(0));
     let kvengine = cluster.get_kvengine(node_id);
+    let check_table_count = |start: Bytes, end: Bytes, check_l0: bool| -> bool {
+        let snap = kvengine.get_snap_access(region_id).unwrap();
+        let (_, cs_bin) = snap.marshal(&[(start, end)], false, false);
+        let mut cs = ChangeSet::default();
+        cs.merge_from_bytes(&cs_bin).unwrap();
+        let cs_snap = cs.get_snapshot();
+        if check_l0 {
+            cs_snap.get_l0_creates().len() > 0
+        } else {
+            cs_snap.get_table_creates().len() > 0
+        }
+    };
     must_wait(
-        || {
-            let snap = kvengine.get_snap_access(region_id).unwrap();
-            let start = Bytes::from(i_to_key(0));
-            let end = Bytes::from(i_to_key(200));
-            let (_, cs_bin) = snap.marshal(&[(start, end)], false, false);
-            let mut cs = ChangeSet::default();
-            cs.merge_from_bytes(&cs_bin).unwrap();
-            let cs_snap = cs.get_snapshot();
-            let table_count = cs_snap.get_table_creates().len() + cs_snap.get_l0_creates().len();
-            table_count > 0
-        },
+        || check_table_count(Bytes::from(i_to_key(0)), Bytes::from(i_to_key(500)), true),
         10,
         "snapshot table count is zero",
     );
-    let snap = kvengine.get_snap_access(region_id).unwrap();
-    let start = Bytes::from("x123");
-    let end = Bytes::from("x124");
-    let (_, cs_bin) = snap.marshal(&[(start, end)], false, false);
-    let mut cs = ChangeSet::default();
-    cs.merge_from_bytes(&cs_bin).unwrap();
-    let cs_snap = cs.get_snapshot();
-    let table_count = cs_snap.get_table_creates().len() + cs_snap.get_l0_creates().len();
-    assert!(table_count > 0);
+    client.put_kv(200..300, i_to_key, i_to_val);
+    client.put_kv(300..400, i_to_key, i_to_val);
+    client.put_kv(400..500, i_to_key, i_to_val);
+    must_wait(
+        || check_table_count(Bytes::from("x123"), Bytes::from("x124"), false),
+        10,
+        "snapshot table count is zero",
+    );
     cluster.stop();
 }
 
