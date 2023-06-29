@@ -561,6 +561,14 @@ impl Shard {
         self.pending_ops.read().unwrap().trim_over_bound
     }
 
+    pub fn get_del_prefixes(&self) -> Arc<DeletePrefixes> {
+        self.pending_ops.read().unwrap().del_prefixes.clone()
+    }
+
+    pub fn get_truncate_ts(&self) -> Option<TruncateTs> {
+        self.pending_ops.read().unwrap().truncate_ts.clone()
+    }
+
     pub fn data_all_persisted(&self) -> bool {
         self.data.read().unwrap().all_presisted()
     }
@@ -606,27 +614,6 @@ impl Shard {
             return &self.outer_start[0..self.inner_key_off];
         }
         &[]
-    }
-
-    pub fn need_to_switch_mem_table(&self) -> bool {
-        let data = self.get_data();
-        let mem_tbl = data.get_writable_mem_table();
-        let writable_mem_table_has_data_in_deleted_prefix = self
-            .pending_ops
-            .read()
-            .unwrap()
-            .del_prefixes
-            .inner_delete_ranges()
-            .any(|(start, end)| mem_tbl.has_data_in_range(start, end));
-        let writable_mem_table_need_truncate_ts = mem_tbl.data_max_ts()
-            > self
-                .pending_ops
-                .read()
-                .unwrap()
-                .truncate_ts
-                .unwrap()
-                .inner();
-        writable_mem_table_has_data_in_deleted_prefix || writable_mem_table_need_truncate_ts
     }
 }
 

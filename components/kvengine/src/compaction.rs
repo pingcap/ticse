@@ -561,7 +561,7 @@ impl Engine {
     }
 
     fn destroy_range(&self, shard: &Shard) -> Result<pb::ChangeSet> {
-        let del_prefixes = shard.pending_ops.read().unwrap().del_prefixes.clone();
+        let del_prefixes = shard.get_del_prefixes();
         let data = shard.get_data();
         assert!(!del_prefixes.is_empty());
         // Tables that full covered by delete-prefixes.
@@ -639,10 +639,7 @@ impl Engine {
     }
 
     pub(crate) fn truncate_ts(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
-        self.truncate_with_ts(
-            shard,
-            shard.pending_ops.read().unwrap().truncate_ts.unwrap(),
-        )
+        self.truncate_with_ts(shard, shard.get_truncate_ts().unwrap())
     }
 
     // Also used by keyspace restore
@@ -702,7 +699,7 @@ impl Engine {
 
     fn trim_over_bound(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
         let data = shard.get_data();
-        if !shard.pending_ops.read().unwrap().trim_over_bound {
+        if !shard.get_trim_over_bound() {
             // `data.trim_over_bound is possible to be false.
             // See https://github.com/tidbcloud/cloud-storage-engine/issues/663.
             info!(

@@ -167,7 +167,7 @@ impl SnapAccessCore {
             data,
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
-            deleting_prefixes: shard.pending_ops.read().unwrap().del_prefixes.clone(),
+            deleting_prefixes: shard.get_del_prefixes(),
         }
     }
 
