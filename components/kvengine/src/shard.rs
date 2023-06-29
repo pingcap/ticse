@@ -59,6 +59,7 @@ pub struct Shard {
     pub(crate) active: AtomicBool,
 
     pub(crate) properties: Properties,
+    pub(crate) pending_ops: RwLock<ShardPendingOperations>,
     pub(crate) compacting: AtomicBool, // for statistics only
     pub(crate) initial_flushed: AtomicBool,
 
@@ -116,6 +117,7 @@ impl Shard {
             opt,
             active: Default::default(),
             properties: Properties::new().apply_pb(props),
+            pending_ops: Default::default(),
             compacting: Default::default(),
             initial_flushed: Default::default(),
             base_version: Default::default(),
@@ -651,9 +653,6 @@ impl ShardData {
 
     pub(crate) fn new(
         range: ShardRange,
-        del_prefixes: DeletePrefixes,
-        truncate_ts: Option<TruncateTs>,
-        trim_over_bound: bool,
         mem_tbls: Vec<memtable::CfTable>,
         l0_tbls: Vec<L0Table>,
         blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
@@ -665,9 +664,6 @@ impl ShardData {
         Self {
             core: Arc::new(ShardDataCore {
                 range,
-                del_prefixes,
-                truncate_ts,
-                trim_over_bound,
                 mem_tbls,
                 l0_tbls,
                 blob_tbl_map,
@@ -1146,7 +1142,7 @@ pub fn get_splitting_start_end<'a: 'b, 'b>(
     (start_key, end_key)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct DeletePrefixes {
     pub(crate) prefixes: Vec<Vec<u8>>,
     // prefixes_nexts are prefix-next keys of prefixes, i.e., [prefixes[i], prefixes_nexts[i]) is
