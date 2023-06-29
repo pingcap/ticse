@@ -155,18 +155,19 @@ impl Engine {
                 .put_batch(wb.get_cf_mut(cf), Some(&snap), cf);
         }
         let mut need_refresh_shard_states = false;
+        let mut need_switch_mem_table = false;
         for (k, v) in std::mem::take(&mut wb.properties) {
-            need_refresh_shard_states |= shard.set_pending_op_and_property(k.as_str(), v.chunk());
+            let (op_need_refresh_shard_states, op_need_switch_mem_table) =
+                shard.set_pending_op_and_property(k.as_str(), v.chunk());
+            need_refresh_shard_states |= op_need_refresh_shard_states;
+            need_switch_mem_table |= op_need_switch_mem_table;
         }
         if need_refresh_shard_states {
             shard.refresh_states();
-            if shard.need_to_switch_mem_table() {
-                wb.set_switch_mem_table();
-            }
         }
         store_u64(&shard.write_sequence, wb.sequence);
         let size = mem_tbl.size();
-        if wb.switch_mem_table || size > self.opts.max_mem_table_size {
+        if wb.switch_mem_table || need_switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, version);
             self.trigger_flush(&shard);
             0
