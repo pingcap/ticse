@@ -53,8 +53,8 @@ use super::*;
 pub const INIT_EPOCH_CONF_VER: u64 = 1;
 pub const INIT_EPOCH_VER: u64 = 1;
 
-const CHECK_LOOP_COUNT: usize = 50;
-const CHECK_LOOP_SLEEP_MS: u64 = 100;
+const CHECK_LOOP_COUNT: usize = 500;
+const CHECK_LOOP_SLEEP_MS: u64 = 10;
 
 struct Store {
     store: metapb::Store,
@@ -674,7 +674,7 @@ impl PdCluster {
                 && overlaps[0].get_end_key() == end_key
         };
         if !same_region {
-            debug!("region changed"; "from" => ?overlaps, "to" => ?region, "leader" => ?leader);
+            info!("region changed"; "from" => ?overlaps, "to" => ?region, "leader" => ?leader);
             // remove overlap regions
             for r in overlaps {
                 self.remove_region(&r);
