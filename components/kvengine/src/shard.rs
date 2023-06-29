@@ -36,10 +36,10 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) trim_over_bound: bool,
 }
 
-impl Default for ShardPendingOperations {
-    fn default() -> Self {
+impl ShardPendingOperations {
+    fn new(inner_key_off: usize) -> Self {
         Self {
-            del_prefixes: Arc::new(DeletePrefixes::default()),
+            del_prefixes: Arc::new(DeletePrefixes::new_with_inner_key_off(inner_key_off)),
             truncate_ts: None,
             trim_over_bound: false,
         }
@@ -113,11 +113,11 @@ impl Shard {
             ver,
             range: range.clone(),
             parent_id: 0,
+            pending_ops: RwLock::new(ShardPendingOperations::new(range.inner_key_off)),
             data: RwLock::new(ShardData::new_empty(range)),
             opt,
             active: Default::default(),
             properties: Properties::new().apply_pb(props),
-            pending_ops: Default::default(),
             compacting: Default::default(),
             initial_flushed: Default::default(),
             base_version: Default::default(),
@@ -236,8 +236,8 @@ impl Shard {
             DEL_PREFIXES_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
                 let mut del_prefixes = if merge_del_prefix {
-                    pending_ops.del_prefixes.merge(val);
-                    (*pending_ops.del_prefixes).clone()
+                    let del_prefixes = (*pending_ops.del_prefixes).clone();
+                    del_prefixes.merge(val)
                 } else {
                     DeletePrefixes::unmarshal(val, self.inner_key_off)
                 };
@@ -688,9 +688,6 @@ impl ShardData {
 
 pub(crate) struct ShardDataCore {
     pub(crate) range: ShardRange,
-    // pub(crate) del_prefixes: DeletePrefixes,
-    // pub(crate) truncate_ts: Option<TruncateTs>,
-    // pub(crate) trim_over_bound: bool,
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
     pub(crate) l0_tbls: Vec<L0Table>,
     pub(crate) blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
@@ -1154,7 +1151,7 @@ pub fn get_splitting_start_end<'a: 'b, 'b>(
     (start_key, end_key)
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DeletePrefixes {
     pub(crate) prefixes: Vec<Vec<u8>>,
     // prefixes_nexts are prefix-next keys of prefixes, i.e., [prefixes[i], prefixes_nexts[i]) is

@@ -506,8 +506,8 @@ impl EngineCore {
         );
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.inner_key_off);
-        let lock = shard.pending_ops.write().unwrap();
-        lock.del_prefixes.split(&done);
+        let mut lock = shard.pending_ops.write().unwrap();
+        lock.del_prefixes = Arc::new(lock.del_prefixes.split(&done));
         let new_del_prefixes = lock.del_prefixes.marshal();
         shard.set_data(new_data);
         shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
