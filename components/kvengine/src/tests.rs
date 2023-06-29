@@ -330,13 +330,7 @@ fn test_truncate_ts() {
 
     let wait_for_truncate_ts = || {
         let ok = try_wait(
-            || {
-                engine
-                    .get_shard(1)
-                    .unwrap()
-                    .get_truncate_ts()
-                    .is_none()
-            },
+            || engine.get_shard(1).unwrap().get_truncate_ts().is_none(),
             10,
         );
         assert!(
