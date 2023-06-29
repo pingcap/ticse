@@ -347,8 +347,6 @@ pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
     config.server.status_addr = node_status_addr(node_id);
     config.server.grpc_keepalive_time = ReadableDuration::secs(1);
     config.server.grpc_keepalive_timeout = ReadableDuration::secs(1);
-    config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
-    config.server.raft_client_max_backoff = ReadableDuration::millis(250);
     config.dfs.s3_endpoint = "memory".to_string();
     config.dfs.zstd_compression_level = "3".to_string();
     config.raft_store.raft_base_tick_interval = ReadableDuration::millis(10);
@@ -366,6 +364,11 @@ pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
     config.rocksdb.max_sub_compactions = 1;
     config.rfengine.target_file_size = ReadableSize::kb(128);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
+
+    // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
+    config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
+    config.server.raft_client_max_backoff = ReadableDuration::millis(250);
+
     config
 }
 
