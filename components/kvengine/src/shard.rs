@@ -566,7 +566,7 @@ impl Shard {
     }
 
     pub fn get_truncate_ts(&self) -> Option<TruncateTs> {
-        self.pending_ops.read().unwrap().truncate_ts.clone()
+        self.pending_ops.read().unwrap().truncate_ts
     }
 
     pub fn data_all_persisted(&self) -> bool {
