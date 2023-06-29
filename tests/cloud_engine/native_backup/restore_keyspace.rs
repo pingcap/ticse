@@ -42,7 +42,7 @@ const KEYSPACE_COUNT: usize = 3;
 const DEFAULT_LOOP_COUNT: usize = 5;
 
 // The numbers have no special meaning, just to make them different.
-// Required to larger than 136, see `i_to_val`.
+// Require to be larger than 136, see `i_to_val`.
 const BASIC_DATA_LEN: usize = 140;
 const IMPORT_DATA_LEN: usize = 142;
 const PRE_BACKUP_DATA_LEN: usize = 144;
@@ -104,9 +104,6 @@ fn test_restore_keyspace_opt(loop_count: usize, enable_inner_key_off: bool) {
             conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
             conf.rfengine.target_file_size = ReadableSize::mb(1);
             conf.enable_inner_key_offset = enable_inner_key_off;
-
-            conf.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
-            conf.server.raft_client_max_backoff = ReadableDuration::millis(250);
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -346,7 +343,6 @@ fn test_restore_keyspace_impl(
     step!("restore done");
 
     // Verify restored data.
-    // Retry as shard restore is asynchronously applied.
     {
         let mut verify_options: Vec<(Option<(&[u8], &[u8])>, RequestOptions)> =
             vec![(None, RequestOptions::default())];
