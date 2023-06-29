@@ -297,7 +297,7 @@ impl RpcClient {
         })
     }
 
-    // handle_watch_gc_safepoint_v2 is used to handle
+    // handle_watch_gc_safepoint_v2_stream is used to handle
     // ClientSStreamReceiver<WatchGcSafePointV2Response>.
     async fn handle_watch_gc_safepoint_v2_stream(
         &self,
@@ -332,7 +332,7 @@ impl RpcClient {
         }
     }
 
-    // handle_watch_response is used to handle WatchGcSafePointV2Response.
+    // handle_watch_gc_safepoint_v2_response is used to handle WatchGcSafePointV2Response.
     fn handle_watch_gc_safepoint_v2_response(&self, result: WatchGcSafePointV2Response) {
         debug!("start handle_watch_gc_safepoint_v2_response");
         result
@@ -414,6 +414,19 @@ impl PdClient for RpcClient {
         sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, _| {
             client.watch_global_config(&req)
         })
+    }
+
+    fn load_all_gc_safe_point_v2(
+        &self,
+    ) -> Result<(Vec<pdpb::GcSafePointV2>, i64)> {
+        let mut req = pdpb::GetAllGcSafePointV2Request::default();
+        req.set_header(self.header());
+
+        let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+            client.get_all_gc_safe_point_v2_opt(&req, option)
+        })?;
+        check_resp_header(resp.get_header())?;
+        Ok((resp.take_gc_safe_points().into(),1))
     }
 
     // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.

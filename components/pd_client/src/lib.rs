@@ -255,6 +255,13 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
+
+    fn load_all_gc_safe_point_v2(
+        &self,
+    ) -> Result<(Vec<pdpb::GcSafePointV2>, i64)> {
+        unimplemented!();
+    }
+
     /// Store a list of GlobalConfig
     fn store_global_config(&self, _list: HashMap<String, String>) -> PdFuture<()> {
         unimplemented!();
