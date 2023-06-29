@@ -535,7 +535,7 @@ impl EngineCore {
         // if applied truncate_ts is smaller than truncate ts in shard, remove it.
         let mut lock = shard.pending_ops.write().unwrap();
         if need_update_truncate_ts(lock.truncate_ts, truncated_ts) {
-            (*lock).truncate_ts = None;
+            lock.truncate_ts = None;
             shard.set_property(TRUNCATE_TS_KEY, b"");
         }
         self.remove_dfs_files(shard, del_files);
@@ -558,7 +558,7 @@ impl EngineCore {
         );
         shard.set_data(new_data);
         let mut lock = shard.pending_ops.write().unwrap();
-        (*lock).trim_over_bound = false;
+        lock.trim_over_bound = false;
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
         self.remove_dfs_files(shard, del_files);
     }

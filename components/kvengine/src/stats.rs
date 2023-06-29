@@ -389,9 +389,9 @@ impl super::Shard {
             compaction_level,
             compaction_score,
             has_over_bound_data: data.has_over_bound_data(),
-            has_del_prefixes: !(&pending_ops.del_prefixes).is_empty(),
+            has_del_prefixes: !pending_ops.del_prefixes.is_empty(),
             ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data),
-            truncate_ts: (&pending_ops.truncate_ts).map(|x| x.inner()),
+            truncate_ts: pending_ops.truncate_ts.map(|x| x.inner()),
             trim_over_bound: pending_ops.trim_over_bound,
         }
     }

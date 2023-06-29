@@ -63,7 +63,7 @@ impl Engine {
                 new_shard.inner_key_off,
             );
             // TODO: May not need to truncate ts on the new shard.
-            (*new_shard.pending_ops.write().unwrap()).del_prefixes = Arc::new(new_del_prefixes);
+            new_shard.pending_ops.write().unwrap().del_prefixes = Arc::new(new_del_prefixes);
             new_shard.parent_id = old_shard.id;
             {
                 let mut guard = new_shard.parent_snap.write().unwrap();

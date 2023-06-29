@@ -29,11 +29,21 @@ use crate::{
     Iterator as TableIterator, *,
 };
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
     pub(crate) del_prefixes: Arc<DeletePrefixes>,
     pub(crate) truncate_ts: Option<TruncateTs>,
     pub(crate) trim_over_bound: bool,
+}
+
+impl Default for ShardPendingOperations {
+    fn default() -> Self {
+        Self {
+            del_prefixes: Arc::new(DeletePrefixes::default()),
+            truncate_ts: None,
+            trim_over_bound: false,
+        }
+    }
 }
 
 pub struct Shard {
@@ -230,8 +240,8 @@ impl Shard {
                     DeletePrefixes::unmarshal(val, self.inner_key_off)
                 };
                 del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
-                (*pending_ops).del_prefixes = Arc::new(del_prefixes);
-                return true;
+                pending_ops.del_prefixes = Arc::new(del_prefixes);
+                true
             }
             TRUNCATE_TS_KEY => {
                 if !val.is_empty() {
@@ -243,21 +253,21 @@ impl Shard {
                             return false;
                         } else {
                             warn!("overwrite truncate_ts";"current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts, "shard" => ?self.tag());
-                            (*pending_ops).truncate_ts = Some(truncate_ts);
+                            pending_ops.truncate_ts = Some(truncate_ts);
                         }
                     }
                 }
-                return false;
+                false
             }
             TRIM_OVER_BOUND => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
                 if !val.is_empty() {
-                    (*pending_ops).trim_over_bound = true;
+                    pending_ops.trim_over_bound = true;
                     return true;
                 }
-                return false;
+                false
             }
-            _ => return true,
+            _ => true,
         }
     }
 
@@ -587,12 +597,19 @@ impl Shard {
     pub fn need_to_switch_mem_table(&self) -> bool {
         let data = self.get_data();
         let mem_tbl = data.get_writable_mem_table();
-        let writable_mem_table_has_data_in_deleted_prefix =
-            (&self.pending_ops.read().unwrap().del_prefixes)
-                .inner_delete_ranges()
-                .any(|(start, end)| mem_tbl.has_data_in_range(start, end));
+        let writable_mem_table_has_data_in_deleted_prefix = self
+            .pending_ops
+            .read()
+            .unwrap()
+            .del_prefixes
+            .inner_delete_ranges()
+            .any(|(start, end)| mem_tbl.has_data_in_range(start, end));
         let writable_mem_table_need_truncate_ts = mem_tbl.data_max_ts()
-            > (&self.pending_ops.read().unwrap().truncate_ts)
+            > self
+                .pending_ops
+                .read()
+                .unwrap()
+                .truncate_ts
                 .unwrap()
                 .inner();
         writable_mem_table_has_data_in_deleted_prefix || writable_mem_table_need_truncate_ts
