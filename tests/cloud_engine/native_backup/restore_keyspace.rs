@@ -25,12 +25,7 @@ use test_cloud_server::{
     try_wait, ServerCluster,
 };
 use tikv::config::TikvConfig;
-use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
-    debug, info,
-    store::new_learner_peer,
-    warn,
-};
+use tikv_util::{config::ReadableSize, debug, info, store::new_learner_peer, warn};
 use tokio::runtime::Runtime;
 
 use crate::alloc_node_id_vec;
