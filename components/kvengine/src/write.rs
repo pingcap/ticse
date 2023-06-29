@@ -163,7 +163,7 @@ impl Engine {
             need_switch_mem_table |= op_need_switch_mem_table;
         }
         if need_refresh_shard_states {
-            shard.refresh_states();
+            self.refresh_shard_states(&shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
         let size = mem_tbl.size();
