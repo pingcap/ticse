@@ -19,7 +19,12 @@ use test_cloud_server::{
     try_wait, ServerCluster,
 };
 use tikv::config::TikvConfig;
-use tikv_util::{config::ReadableSize, debug, info, store::new_learner_peer, warn};
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize},
+    debug, info,
+    store::new_learner_peer,
+    warn,
+};
 use tokio::runtime::Runtime;
 
 use crate::alloc_node_id_vec;
@@ -59,7 +64,6 @@ fn test_restore_keyspace_opt(loop_count: usize, enable_inner_key_off: bool, enab
         .prefix("test_restore_keyspace_")
         .tempdir()
         .unwrap();
-    let base_dir_str = base_dir.path().to_str().unwrap();
 
     let oss_dir = base_dir.path().join("oss");
     let mut oss = ObjectStorageService::new(oss_dir);
@@ -78,7 +82,7 @@ fn test_restore_keyspace_opt(loop_count: usize, enable_inner_key_off: bool, enab
 
     let mut cluster = ServerCluster::new(
         alloc_node_id_vec(NODES_COUNT),
-        |node_id: u16, conf: &mut TikvConfig| {
+        |_, conf: &mut TikvConfig| {
             conf.dfs = dfs_config.clone();
             // Set small mem-table size to make data reach L1 and generate over bound
             // shards.
@@ -87,6 +91,9 @@ fn test_restore_keyspace_opt(loop_count: usize, enable_inner_key_off: bool, enab
             conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
             conf.rfengine.target_file_size = ReadableSize::mb(1);
             conf.enable_inner_key_offset = enable_inner_key_off;
+
+            conf.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
+            conf.server.raft_client_max_backoff = ReadableDuration::millis(250);
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -104,7 +111,7 @@ fn test_restore_keyspace_opt(loop_count: usize, enable_inner_key_off: bool, enab
         client.put_kv(
             0..BASIC_DATA_COUNT,
             gen_keyspace_key(keyspace_id as u32),
-            i_to_val_138,
+            i_to_val(138),
         );
     }
 
@@ -169,8 +176,19 @@ fn test_restore_keyspace_impl(
     );
 
     // Import data.
-    client.put_kv(0..data_count, &i_to_key, i_to_val_140);
+    client.put_kv(0..data_count, &i_to_key, i_to_val(140));
     let origin_ref_store = client.dump_ref_store();
+
+    // For PiTR.
+    let truncate_ts = if enable_pitr {
+        let ts = client.get_ts();
+        client.put_kv(0..data_count, &i_to_key, i_to_val(146));
+        step!("another writes for pitr done");
+        client.verify_data_with_ref_store();
+        Some(ts.into_inner())
+    } else {
+        None
+    };
 
     // Execute backup.
     let backup_name = format!("restore_keyspace_test_{}", rand::thread_rng().gen::<u64>());
@@ -179,18 +197,9 @@ fn test_restore_keyspace_impl(
         skip_keyspace_meta: true,
         ..Default::default()
     };
-    let truncate_ts = if enable_pitr {
-        let ts = client.get_ts();
-        client.put_kv(0..data_count, &i_to_key, i_to_val_142);
-        step!("another writes for pitr done");
-        client.verify_data_with_ref_store();
-        Some(ts.into_inner())
-    } else {
-        None
-    };
     let backup_ts = client.get_ts().into_inner();
     // Put more data before backup to verify truncate ts take affect.
-    client.put_kv(0..data_count, &i_to_key, i_to_val_142);
+    client.put_kv(0..data_count, &i_to_key, i_to_val(142));
     step!("another writes done");
     client.verify_data_with_ref_store();
     assert!(
@@ -252,7 +261,7 @@ fn test_restore_keyspace_impl(
     }
 
     // Put another data.
-    client.put_kv(0..data_count, &i_to_key, i_to_val_142);
+    client.put_kv(0..data_count, &i_to_key, i_to_val(142));
     step!("another writes done");
     client.verify_data_with_ref_store();
     assert!(
@@ -330,7 +339,7 @@ fn test_restore_keyspace_impl(
         } else {
             BASIC_DATA_COUNT
         };
-        client.put_kv(0..count, gen_keyspace_key(id as u32), i_to_val_138);
+        client.put_kv(0..count, gen_keyspace_key(id as u32), i_to_val(138));
     }
     client.verify_data_with_ref_store();
     step!("verify more writes done");
@@ -346,23 +355,23 @@ fn random_val() -> Vec<u8> {
     bytes.to_vec()
 }
 
-// Distinguish different values by length.
-fn i_to_val_138(i: usize) -> Vec<u8> {
-    let mut val = format!("A_{:08}", i).into_bytes();
-    val.append(&mut random_val());
-    val
-}
-
-fn i_to_val_140(i: usize) -> Vec<u8> {
-    let mut val = format!("B_{:010}", i).into_bytes();
-    val.append(&mut random_val());
-    val
-}
-
-fn i_to_val_142(i: usize) -> Vec<u8> {
-    let mut val = format!("C_{:012}", i).into_bytes();
-    val.append(&mut random_val());
-    val
+// Generate `i_to_val` by specifying expected length of value, to make it easier
+// to know where the data is written.
+// `expected_len` must be > 136
+// `expected_len` = 128(random_val) + i(8) + padding
+fn i_to_val(expected_len: usize) -> impl Fn(usize) -> Vec<u8> {
+    assert!(
+        expected_len > 8 + RANDOM_VALUE_LEN,
+        "expected_len: {} is not larger than 136",
+        expected_len
+    );
+    move |i: usize| -> Vec<u8> {
+        let mut val = format!("{:08}", i).into_bytes();
+        let mut padding = vec![b'0'; expected_len - 8 - RANDOM_VALUE_LEN];
+        val.append(&mut padding);
+        val.append(&mut random_val());
+        val
+    }
 }
 
 fn get_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
