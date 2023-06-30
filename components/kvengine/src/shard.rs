@@ -1311,7 +1311,7 @@ impl DeletePrefixes {
                 if inner_key_off >= p.len() {
                     InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY)
                 } else {
-                    InnerKey::from_outer_key(p, inner_key_off)
+                    InnerKey::from_outer_end_key(p, inner_key_off)
                 }
             }))
     }

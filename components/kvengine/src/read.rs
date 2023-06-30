@@ -793,7 +793,7 @@ pub struct Iterator {
     pub(crate) inner: Box<dyn table::Iterator>,
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
-    range: Option<(Bytes, Bytes)>, // [lower_bound, upper_bound)
+    range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
 }
 
 impl Iterator {
@@ -914,32 +914,32 @@ impl Iterator {
         outer_lower_bound_include: Bytes,
         outer_upper_bound_exclude: Bytes,
     ) -> bool {
-        let inner_lower_bound = outer_lower_bound_include.slice(self.data.inner_key_off..);
-        let inner_upper_bound = outer_upper_bound_exclude.slice(self.data.inner_key_off..);
+        let inner_lower_bound =
+            InnerKey::from_outer_key(&outer_lower_bound_include, self.data.inner_key_off);
+        let inner_upper_bound =
+            InnerKey::from_outer_end_key(&outer_upper_bound_exclude, self.data.inner_key_off);
         let mut seeked = false;
         // reset monotonic range can be optimized to avoid seek.
-        if self.is_reset_monotonic_range(&inner_lower_bound, &inner_upper_bound) {
+        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound) {
             // If inner is not valid, the iterator has reached the end, there is no more
             // data to return, we can avoid the seek.
             if self.inner.valid() {
                 if self.reversed {
                     // If the new inner_upper_bound is greater than the current key, we can
                     // continue to use the current key to iterate backward, avoid the seek.
-                    if self.inner.key().deref() > inner_upper_bound.chunk() {
-                        self.inner
-                            .seek(InnerKey::from_inner_buf(inner_upper_bound.chunk()));
+                    if self.inner.key() > inner_upper_bound {
+                        self.inner.seek(inner_upper_bound);
                         seeked = true;
                     }
                     // the upper bound is exclusive, so we need to skip the current key.
-                    if self.inner.key().deref() == inner_upper_bound.chunk() {
+                    if self.inner.key() == inner_upper_bound {
                         self.inner.next();
                     }
                 } else {
                     // If the new inner_lower_bound is greater than or equal to the current key,
                     // we can continue to use the current key to iterate forward, avoid the seek.
-                    if self.inner.key().deref() < inner_lower_bound.chunk() {
-                        self.inner
-                            .seek(InnerKey::from_inner_buf(inner_lower_bound.chunk()));
+                    if self.inner.key() < inner_lower_bound {
+                        self.inner.seek(inner_lower_bound);
                         seeked = true;
                     }
                 }
@@ -947,28 +947,32 @@ impl Iterator {
         } else {
             // always seek if not reset monotonic range.
             if self.reversed {
-                self.inner
-                    .seek(InnerKey::from_inner_buf(inner_upper_bound.chunk()));
-                if self.inner.key().deref() == inner_upper_bound.chunk() {
+                self.inner.seek(inner_upper_bound);
+                if self.inner.key() == inner_upper_bound {
                     self.inner.next();
                 }
             } else {
-                self.inner
-                    .seek(InnerKey::from_inner_buf(inner_lower_bound.chunk()));
+                self.inner.seek(inner_lower_bound);
             }
             seeked = true;
         }
-        self.range = Some((inner_lower_bound, inner_upper_bound));
+        self.range = Some((outer_lower_bound_include, outer_upper_bound_exclude));
         self.parse_item();
         seeked
     }
 
-    fn is_reset_monotonic_range(&self, inner_lower_bound: &[u8], inner_upper_bound: &[u8]) -> bool {
-        if let Some((old_lower, old_upper)) = &self.range {
+    fn is_reset_monotonic_range(
+        &self,
+        inner_lower_bound: InnerKey<'_>,
+        inner_upper_bound: InnerKey<'_>,
+    ) -> bool {
+        if let Some((outer_old_lower, outer_old_upper)) = &self.range {
             if self.reversed {
-                inner_upper_bound <= old_lower.chunk()
+                inner_upper_bound
+                    <= InnerKey::from_outer_key(outer_old_lower, self.data.inner_key_off)
             } else {
-                old_upper <= inner_lower_bound.chunk()
+                InnerKey::from_outer_end_key(outer_old_upper, self.data.inner_key_off)
+                    <= inner_lower_bound
             }
         } else {
             false
@@ -976,12 +980,14 @@ impl Iterator {
     }
 
     pub(crate) fn is_inner_key_over_bound(&self) -> bool {
-        if let Some((lower, upper)) = &self.range {
+        if let Some((outer_lower, outer_upper)) = &self.range {
             if self.inner.valid() {
                 if self.reversed {
-                    self.inner.key().deref() < lower.chunk()
+                    self.inner.key()
+                        < InnerKey::from_outer_key(outer_lower, self.data.inner_key_off)
                 } else {
-                    self.inner.key().deref() >= upper.chunk()
+                    self.inner.key()
+                        >= InnerKey::from_outer_end_key(outer_upper, self.data.inner_key_off)
                 }
             } else {
                 true
