@@ -56,7 +56,7 @@ pub struct RpcClient {
     monitor: Arc<ThreadPool<TaskCell>>,
     // KS_SAFEPOINT_V2 is to cache keyspace id and gc safepoint v2.
     ks_safepoint_v2: Arc<DashMap<u32, u64>>,
-    revision: AtomicI64,
+    ks_gc_sp_revision: AtomicI64,
 }
 
 impl RpcClient {
@@ -110,7 +110,7 @@ impl RpcClient {
                         )),
                         monitor: monitor.clone(),
                         ks_safepoint_v2: Arc::new(DashMap::default()),
-                        revision: AtomicI64::new(0),
+                        ks_gc_sp_revision: AtomicI64::new(0),
                     };
 
                     // spawn a background future to update PD information periodically
@@ -310,7 +310,7 @@ impl RpcClient {
                     if let Some(result) = result {
                         match result {
                             Ok(r) => {
-                                self.revision.store(r.get_revision(), Ordering::SeqCst);
+                                self.ks_gc_sp_revision.store(r.get_revision(), Ordering::SeqCst);
                                 self.handle_watch_gc_safepoint_v2_response(r);
                             },
                             Err(err) => {
@@ -357,6 +357,36 @@ impl RpcClient {
                     );
                 }
             });
+    }
+
+    async fn load_all_gc_safe_point_v2(
+        &self,
+    ) {
+        let mut req = pdpb::GetAllGcSafePointV2Request::default();
+        req.set_header(self.header());
+
+        let sync_resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+            client.get_all_gc_safe_point_v2_opt(&req, option)
+        });
+        match sync_resp {
+            Ok(mut resp)=>{
+                for gc_safe_point in resp.take_gc_safe_points().iter() {
+                    self.ks_safepoint_v2.insert(gc_safe_point.keyspace_id, gc_safe_point.gc_safe_point);
+                    debug!(
+                        "load keyspace gc safe point v2, update cache keyspace id:{}, gc safe point:{}",
+                        gc_safe_point.keyspace_id, gc_safe_point.gc_safe_point
+                    );
+                }
+                self.ks_gc_sp_revision.store(resp.get_revision(), Ordering::SeqCst);
+                debug!(
+                    "load all keyspace gc safe point v2, revision:{}",
+                    resp.get_revision()
+                );
+            },
+            Err(err)=>{
+                error!("failed to load all gc safe point v2 {:?}", err);
+            }
+        }
     }
 }
 
@@ -416,25 +446,15 @@ impl PdClient for RpcClient {
         })
     }
 
-    fn load_all_gc_safe_point_v2(
-        &self,
-    ) -> Result<(Vec<pdpb::GcSafePointV2>, i64)> {
-        let mut req = pdpb::GetAllGcSafePointV2Request::default();
-        req.set_header(self.header());
 
-        let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
-            client.get_all_gc_safe_point_v2_opt(&req, option)
-        })?;
-        check_resp_header(resp.get_header())?;
-        Ok((resp.take_gc_safe_points().into(),1))
-    }
 
     // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
     async fn watch_gc_safepoint_v2(&self) {
         debug!("start keep_watch_gc_safepoint_v2");
         'outer: loop {
+            self.load_all_gc_safe_point_v2().await;
             let mut is_shutdown = false;
-            match self.watch_gc_safepoint_v2_from_pd(self.revision.load(Ordering::SeqCst)) {
+            match self.watch_gc_safepoint_v2_from_pd(self.ks_gc_sp_revision.load(Ordering::SeqCst)) {
                 Ok(stream) => {
                     is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await;
                     debug!("watch gc safe point v2 stream done.");

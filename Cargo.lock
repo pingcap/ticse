@@ -3206,7 +3206,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=yjy_all_ks_gc_safepoint#f5bb587921f40330a608455ec284ce79f3efc8dc"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=yjy_all_ks_gc_safepoint#09fcff7d5309338730df086c91b1537e0d123ce2"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
