@@ -15,8 +15,7 @@ use bytes::Buf;
 use fail::fail_point;
 use kvengine::{
     mvcc, ChangeSet, Engine, SnapAccess, UserMeta, MANUAL_MAJOR_COMPACTION,
-    MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE, TRIM_OVER_BOUND,
-    TRIM_OVER_BOUND_ENABLE,
+    MANUAL_MAJOR_COMPACTION_ENABLE, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE,
 };
 use kvproto::{
     metapb,
@@ -184,6 +183,7 @@ pub(crate) struct Proposal {
     pub must_pass_epoch_check: bool,
 }
 
+#[derive(Default)]
 pub struct ApplyMsgs {
     pub(crate) msgs: Vec<ApplyMsg>,
 }
@@ -257,6 +257,8 @@ pub(crate) struct Applier {
     last_property_term: u64,
 
     buckets: Option<BucketStat>,
+
+    inner_key_offset: Option<usize>,
 }
 
 impl Applier {
@@ -497,7 +499,17 @@ impl Applier {
         ctx: &mut ApplyContext,
         cl: &CustomRaftLog<'_>,
     ) -> Result<(RaftCmdResponse, ApplyResult)> {
-        let wb = ctx.wb.get_engine_wb(self.region.get_id());
+        if self.inner_key_offset.is_none() {
+            self.inner_key_offset = Some(
+                ctx.engine
+                    .get_shard(self.region.get_id())
+                    .unwrap()
+                    .inner_key_off,
+            );
+        }
+        let wb = ctx
+            .wb
+            .get_engine_wb(self.region.get_id(), self.inner_key_offset.unwrap());
         let engine = &ctx.engine;
         let log_index = ctx.exec_log_index;
         wb.set_sequence(log_index);
@@ -562,7 +574,7 @@ impl Applier {
             }
             TYPE_TRIGGER_MAJOR_COMPACTION => {
                 let shard = engine.get_shard(self.region_id()).unwrap();
-                if !shard.get_pending_major_compaction() {
+                if !shard.get_manual_major_compaction() {
                     wb.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE);
                 }
             }

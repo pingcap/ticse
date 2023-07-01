@@ -340,6 +340,8 @@ impl ServerCluster {
 pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
     let mut config = TikvConfig::default();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
+    config.storage.api_version = 2;
+    config.storage.enable_ttl = true;
     config.server.cluster_id = 1;
     config.server.addr = node_addr(node_id);
     config.server.status_addr = node_status_addr(node_id);
@@ -362,6 +364,11 @@ pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
     config.rocksdb.max_sub_compactions = 1;
     config.rfengine.target_file_size = ReadableSize::kb(128);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
+
+    // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
+    config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
+    config.server.raft_client_max_backoff = ReadableDuration::millis(250);
+
     config
 }
 

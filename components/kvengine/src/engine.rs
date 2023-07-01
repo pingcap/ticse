@@ -30,6 +30,7 @@ use crate::{
     table::{
         memtable::CfTable,
         sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},
+        InnerKey,
     },
     *,
 };
@@ -328,12 +329,8 @@ impl EngineCore {
         let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone());
         let (l0s, blob_tbls, scfs) =
             create_snapshot_tables(cs.get_snapshot(), &cs, self.opts.for_restore);
-        let old_data = shard.get_data();
         let data = ShardData::new(
             shard.range.clone(),
-            old_data.del_prefixes.clone(),
-            old_data.truncate_ts,
-            old_data.trim_over_bound,
             vec![CfTable::new()],
             l0s,
             Arc::new(blob_tbls),
@@ -485,7 +482,6 @@ impl EngineCore {
         meta: ShardMeta,
     ) -> Result<kvenginepb::ChangeSet> {
         let shard = self.get_shard_with_ver(shard_id, shard_ver)?;
-        let inner_key_off = shard.inner_key_off;
         let l0_version = shard.load_mem_table_version();
         let mut cs = new_change_set(shard_id, shard_ver);
         let ingest_files = cs.mut_ingest_files();
@@ -521,13 +517,16 @@ impl EngineCore {
             let id = fids.pop().unwrap();
             builder.reset(id);
             while iter.valid() {
-                builder.add(&iter.key()[inner_key_off..], &iter.value(), None);
+                builder.add(iter.key(), &iter.value(), None);
                 iter.next();
                 if builder.estimated_size() > max_table_size || !iter.valid() {
                     info!("builder estimated_size {}", builder.estimated_size());
                     let mut buf = BytesMut::with_capacity(builder.estimated_size());
                     let res = builder.finish(0, &mut buf);
-                    let level = meta.get_ingest_level(&res.smallest, &res.biggest);
+                    let level = meta.get_ingest_level(
+                        InnerKey::from_inner_buf(&res.smallest),
+                        InnerKey::from_inner_buf(&res.biggest),
+                    );
                     assert!(!is_blob_file(level));
                     if level == 0 {
                         let mut offsets = vec![buf.len() as u32; NUM_CFS];
@@ -646,7 +645,7 @@ impl EngineCore {
         shard.refresh_states();
 
         fail::fail_point!("before_engine_trigger_compact", |_| ());
-        if shard.ready_to_compact() {
+        if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());
         }
     }

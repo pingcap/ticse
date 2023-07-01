@@ -350,6 +350,7 @@ impl super::Shard {
         let compaction_cf = priority.as_ref().map_or(0, |x| x.cf());
         let compaction_level = priority.as_ref().map_or(0, |x| x.level());
         let compaction_score = priority.as_ref().map_or(0f64, |x| x.score());
+        let del_prefixes = self.get_del_prefixes();
         ShardStats {
             id: self.id,
             ver: self.ver,
@@ -388,10 +389,10 @@ impl super::Shard {
             compaction_level,
             compaction_score,
             has_over_bound_data: data.has_over_bound_data(),
-            has_del_prefixes: !data.del_prefixes.is_empty(),
-            ready_to_destroy_range: data.ready_to_destroy_range(),
-            truncate_ts: data.truncate_ts.map(|x| x.inner()),
-            trim_over_bound: data.trim_over_bound,
+            has_del_prefixes: !del_prefixes.is_empty(),
+            ready_to_destroy_range: Self::ready_to_destroy_range(&del_prefixes, &data),
+            truncate_ts: self.get_truncate_ts().map(|x| x.inner()),
+            trim_over_bound: self.get_trim_over_bound(),
         }
     }
 }
