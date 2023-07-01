@@ -73,6 +73,10 @@ pub const TRIM_OVER_BOUND: &str = "_trim_over_bound";
 pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 
+pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
+pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
+pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
+
 impl Deref for Shard {
     type Target = ShardRange;
 
