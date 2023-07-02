@@ -8,11 +8,17 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error(transparent)]
-pub struct SharedError(pub(crate) Arc<Error>);
+pub struct SharedError(pub Arc<Error>);
 
 impl From<Error> for SharedError {
     fn from(e: Error) -> Self {
         Self(Arc::new(e))
+    }
+}
+
+impl SharedError {
+    pub fn inner(&self) -> &Error {
+        &self.0
     }
 }
 

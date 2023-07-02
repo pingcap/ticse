@@ -313,11 +313,11 @@ pub(crate) fn spawn_incremental_backup(
             let backup_file = match block_on(backup_worker.instant_backup()) {
                 Ok(backup_file) => backup_file,
                 Err(err) if is_backup_error_retryable(&err) => {
-                    warn!("backup failed, retry full backup: {}", err);
+                    warn!("backup failed, retry: {:?}", err);
                     continue;
                 }
                 Err(err) => {
-                    panic!("backup failed: {}", err);
+                    panic!("backup failed: {:?}", err);
                 }
             };
             keyspace_manager.ref_stores().add_backup(
@@ -338,7 +338,11 @@ pub(crate) fn spawn_incremental_backup(
 }
 
 fn is_backup_error_retryable(err: &Error) -> bool {
-    matches!(err, Error::TopoChanged(_) | Error::HttpError(_))
+    match err {
+        Error::TopoChanged(_) | Error::MetaNotFound(_) | Error::HttpError(_) => true,
+        Error::SharedError(err) => is_backup_error_retryable(err.inner()),
+        _ => false,
+    }
 }
 
 pub(crate) fn check_br() {
