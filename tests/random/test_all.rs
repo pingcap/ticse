@@ -70,7 +70,7 @@ fn test_random_all() {
         spawn_incremental_backup(
             cluster.new_client(),
             keyspace_manager.clone(),
-            backup_worker.clone(),
+            backup_worker,
             Duration::from_secs(10),
             TIMEOUT,
         ),

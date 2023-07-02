@@ -2097,7 +2097,9 @@ fn compact_truncate_ts(
                         let value = iter.value();
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                         // TODO: handle async commit
-                        if cf == LOCK_CF || value.version <= truncate_ts {
+                        // TODO: keep entries of LOCK_CF
+                        // if cf == LOCK_CF || value.version <= truncate_ts {
+                        if value.version <= truncate_ts {
                             builder.add(cf, key, &value, None);
                         }
                         iter.next_all_version();
@@ -2121,7 +2123,9 @@ fn compact_truncate_ts(
                 let value = iter.value();
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                 // TODO: handle async commit
-                if cf as usize == LOCK_CF || value.version <= truncate_ts {
+                // TODO: keep entries of LOCK_CF
+                // if cf as usize == LOCK_CF || value.version <= truncate_ts {
+                if value.version <= truncate_ts {
                     builder.add(key, &value, None);
                 }
                 iter.next_all_version();
