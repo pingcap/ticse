@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::{
         Bound::{Excluded, Included, Unbounded},
         Deref, DerefMut, Range,
@@ -16,9 +16,9 @@ use std::{
 
 use futures::executor::block_on;
 use grpcio::Channel;
+use kvengine::ShardTag;
 use kvproto::{
-    coprocessor as coppb,
-    errorpb::Error,
+    coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{
         ApiVersion, CommitRequest, Context, GetRequest, IsolationLevel, Mutation, Op,
         PrewriteRequest, SplitRegionRequest,
@@ -34,14 +34,32 @@ use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
+    info,
     time::Instant,
     warn,
 };
 
-// use fail::fail_point;
-use crate::{must_wait, try_wait};
+use crate::{
+    must_wait, try_wait,
+    txnlock::{
+        lock::Lock,
+        lock_resolver::{LockResolver, ResolveLocksOptions},
+    },
+};
 
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Other error {0}")]
+    Other(#[from] Box<dyn std::error::Error + Send + Sync>),
+    #[error("Pd error {0}")]
+    Pd(#[from] pd_client::Error),
+    #[error("Write conflict {0:?}")]
+    WriteConflict(kvrpcpb::WriteConflict),
+    #[error("Transaction not found {0:?}")]
+    TxnNotFound(kvrpcpb::TxnNotFound),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Default, Clone)]
 pub struct RefStore(HashMap<Vec<u8>, Option<Vec<u8>>>); // `None` means the key has been deleted.
@@ -79,6 +97,7 @@ pub struct ClusterClient {
     pub(crate) regions: HashMap<u64, RawRegion>,
     pub(crate) ref_store: Arc<Mutex<RefStore>>,
     pub(crate) max_ts: AtomicU64,
+    pub(crate) lock_resolver: Box<LockResolver>,
 }
 
 // Named as `RequestPeerRole` to avoid conflict with `metapb::PeerRole`.
@@ -328,6 +347,7 @@ impl ClusterClient {
                 return;
             }
             let ctx = ctx.unwrap();
+            let tag = Self::tag_from_ctx(&ctx);
             let store_id = ctx.get_peer().get_store_id();
             let kv_client = self.get_kv_client(store_id);
             let mut prewrite_req = PrewriteRequest::default();
@@ -344,7 +364,7 @@ impl ClusterClient {
                 self.update_cache_by_id(region_id, None);
                 continue;
             }
-            let resp = result.unwrap();
+            let mut resp = result.unwrap();
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
                 if self.handle_retryable_error(region_id, region_err) {
@@ -357,13 +377,11 @@ impl ClusterClient {
                 }
                 panic!("unexpected error {:?}", region_err);
             }
-            let key_errors = resp.get_errors();
+            let key_errors = resp.take_errors();
             if !key_errors.is_empty() {
-                // TODO: resolve locks
-                panic!(
-                    "{} prewrite failed with key errors {:?}",
-                    region_id, key_errors
-                );
+                info!("{} prewrite: get key_errors: {:?}", tag, key_errors);
+                self.handle_key_errors(&tag, prewrite_req.start_version, key_errors.into_vec())
+                    .expect("handle_key_errors");
             }
             return;
         }
@@ -434,6 +452,229 @@ impl ClusterClient {
             return;
         }
         panic!("{} commit failed {:?}", region_id, store_id_errors,);
+    }
+
+    // TODO: eliminate duplicated codes for handling request & region errors.
+    pub fn kv_check_txn_status(
+        &mut self,
+        txn_id: u64,
+        primary: &[u8],
+        caller_start_ts: u64,
+        current_ts: u64,
+        rollback_if_not_exist: bool,
+        force_sync_commit: bool,
+        resolving_pessimistic_lock: bool,
+    ) -> Result<kvrpcpb::CheckTxnStatusResponse> {
+        let stat_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+        let mut last_err: Option<Error> = None;
+        let mut tag = None;
+        while stat_time.saturating_elapsed() < timeout {
+            let region_id = self.get_region_id(primary);
+            let ctx = self.new_rpc_ctx(region_id).unwrap();
+            tag = Some(Self::tag_from_ctx(&ctx));
+            let client = self.get_kv_client(ctx.get_peer().get_store_id());
+            let mut req = kvrpcpb::CheckTxnStatusRequest::default();
+            req.set_context(ctx);
+            req.set_primary_key(primary.to_vec());
+            req.set_lock_ts(txn_id);
+            req.set_caller_start_ts(caller_start_ts);
+            req.set_current_ts(current_ts);
+            req.set_rollback_if_not_exist(rollback_if_not_exist);
+            req.set_force_sync_commit(force_sync_commit);
+            req.set_resolving_pessimistic_lock(resolving_pessimistic_lock);
+            let result = client.kv_check_txn_status(&req);
+            if result.is_err() {
+                let err_msg = format!(
+                    "{} kv_check_txn_status error: {:?}",
+                    tag.unwrap(),
+                    result.unwrap_err(),
+                );
+                warn!("{}", err_msg);
+                last_err = Some(box_err!("{}", err_msg));
+                sleep(Duration::from_millis(100));
+                self.update_cache_by_id(region_id, None);
+                continue;
+            }
+
+            let resp = result.unwrap();
+            if resp.has_region_error() {
+                let region_err = resp.get_region_error();
+                let err_msg = format!(
+                    "{} kv_check_txn_status: region_err {:?}",
+                    tag.unwrap(),
+                    region_err
+                );
+                warn!("{}", err_msg);
+                last_err = Some(box_err!("{}", err_msg));
+                if self.handle_retryable_error(region_id, region_err) {
+                    continue;
+                }
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
+                    continue;
+                }
+                panic!("{}", err_msg);
+            }
+
+            return Ok(resp);
+        }
+        panic!(
+            "{} kv_check_txn_status failed {:?}",
+            tag.unwrap(),
+            last_err.unwrap()
+        );
+    }
+
+    // TODO: eliminate duplicated codes for handling request & region errors.
+    pub fn kv_resolve_pessimistic_lock(
+        &mut self,
+        start_version: u64,
+        for_update_ts: u64,
+        key: Vec<u8>,
+    ) -> Result<()> {
+        let stat_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+        let mut last_err: Option<Error> = None;
+        let mut tag = None;
+        while stat_time.saturating_elapsed() < timeout {
+            let region_id = self.get_region_id(&key);
+            let ctx = self.new_rpc_ctx(region_id).unwrap();
+            tag = Some(Self::tag_from_ctx(&ctx));
+            let client = self.get_kv_client(ctx.get_peer().get_store_id());
+            let mut req = kvrpcpb::PessimisticRollbackRequest::default();
+            req.set_context(ctx);
+            req.set_start_version(start_version);
+            req.set_for_update_ts(for_update_ts);
+            req.set_keys(vec![key.clone()].into());
+            let result = client.kv_pessimistic_rollback(&req);
+            if result.is_err() {
+                let err_msg = format!(
+                    "{} kv_resolve_pessimistic_lock error: {:?}",
+                    tag.unwrap(),
+                    result.unwrap_err(),
+                );
+                warn!("{}", err_msg);
+                last_err = Some(box_err!("{}", err_msg));
+                sleep(Duration::from_millis(100));
+                self.update_cache_by_id(region_id, None);
+                continue;
+            }
+
+            let resp = result.unwrap();
+            if resp.has_region_error() {
+                let region_err = resp.get_region_error();
+                let err_msg = format!(
+                    "{} kv_resolve_pessimistic_lock: region_err {:?}",
+                    tag.unwrap(),
+                    region_err
+                );
+                warn!("{}", err_msg);
+                last_err = Some(box_err!("{}", err_msg));
+                if self.handle_retryable_error(region_id, region_err) {
+                    continue;
+                }
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
+                    continue;
+                }
+                panic!("{}", err_msg);
+            }
+
+            if !resp.get_errors().is_empty() {
+                panic!(
+                    "{} kv_resolve_pessimistic_lock failed, start_version {}, errors {:?}",
+                    tag.unwrap(),
+                    start_version,
+                    resp.get_errors()
+                );
+            }
+
+            return Ok(());
+        }
+        panic!(
+            "{} kv_resolve_pessimistic_lock failed {:?}",
+            tag.unwrap(),
+            last_err.unwrap()
+        );
+    }
+
+    // TODO: eliminate duplicated codes for handling request & region errors.
+    // TODO: support lite: resolve single lock when number of keys is small.
+    pub fn kv_resolve_lock(
+        &mut self,
+        start_version: u64,
+        commit_version: Option<u64>,
+        key: Vec<u8>,
+        clean_regions: &mut HashSet<RegionIdVer>,
+    ) -> Result<()> {
+        let stat_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+        let mut last_err: Option<Error> = None;
+        let mut tag = None;
+        while stat_time.saturating_elapsed() < timeout {
+            let region = self.get_region_by_key(&key);
+            if clean_regions.contains(&region.id_ver()) {
+                return Ok(());
+            }
+
+            let ctx = self.new_rpc_ctx(region.id()).unwrap();
+            tag = Some(Self::tag_from_ctx(&ctx));
+            let client = self.get_kv_client(ctx.get_peer().get_store_id());
+            let mut req = kvrpcpb::ResolveLockRequest::default();
+            req.set_context(ctx);
+            req.set_start_version(start_version);
+            if let Some(commit_version) = commit_version {
+                req.set_commit_version(commit_version);
+            }
+            let result = client.kv_resolve_lock(&req);
+            if result.is_err() {
+                let err_msg = format!(
+                    "{} kv_resolve_lock error: {:?}",
+                    tag.unwrap(),
+                    result.unwrap_err(),
+                );
+                warn!("{}", err_msg);
+                last_err = Some(box_err!("{}", err_msg));
+                sleep(Duration::from_millis(100));
+                self.update_cache_by_id(region.id(), None);
+                continue;
+            }
+
+            let resp = result.unwrap();
+            if resp.has_region_error() {
+                let region_err = resp.get_region_error();
+                let err_msg = format!(
+                    "{} kv_resolve_lock: region_err {:?}",
+                    tag.unwrap(),
+                    region_err
+                );
+                warn!("{}", err_msg);
+                last_err = Some(box_err!("{}", err_msg));
+                if self.handle_retryable_error(region.id(), region_err) {
+                    continue;
+                }
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
+                    continue;
+                }
+                panic!("{}", err_msg);
+            }
+
+            if resp.has_error() {
+                panic!(
+                    "{} kv_resolve_lock failed, start_version {}, error {:?}",
+                    tag.unwrap(),
+                    start_version,
+                    resp.get_error()
+                );
+            }
+
+            clean_regions.insert(region.id_ver());
+            return Ok(());
+        }
+        panic!(
+            "{} kv_resolve_lock failed {:?}",
+            tag.unwrap(),
+            last_err.unwrap()
+        );
     }
 
     fn group_mutations_by_region(
@@ -542,7 +783,7 @@ impl ClusterClient {
             .collect()
     }
 
-    fn handle_retryable_error(&mut self, region_id: u64, region_err: &Error) -> bool {
+    fn handle_retryable_error(&mut self, region_id: u64, region_err: &errorpb::Error) -> bool {
         if region_err.has_not_leader() {
             let region = self.regions.get_mut(&region_id).unwrap();
             if region_err.get_not_leader().has_leader() {
@@ -585,7 +826,7 @@ impl ClusterClient {
         false
     }
 
-    fn handle_region_epoch_not_match_or_not_found(&mut self, region_err: &Error) -> bool {
+    fn handle_region_epoch_not_match_or_not_found(&mut self, region_err: &errorpb::Error) -> bool {
         if region_err.has_epoch_not_match() {
             let not_match = region_err.get_epoch_not_match();
             for region in not_match.get_current_regions() {
@@ -601,6 +842,74 @@ impl ClusterClient {
             return true;
         }
         false
+    }
+
+    fn handle_key_errors(
+        &mut self,
+        tag: &ShardTag,
+        start_ts: u64,
+        key_errors: Vec<kvrpcpb::KeyError>,
+    ) -> Result<()> {
+        let mut locks: Vec<Lock> = Vec::with_capacity(key_errors.len());
+        for key_err in key_errors {
+            let lock = self.handle_single_key_error(tag, start_ts, key_err)?;
+            locks.push(lock);
+        }
+        let opts = ResolveLocksOptions {
+            caller_start_ts: start_ts,
+            locks,
+        };
+        let res = self.lock_resolver.resolve_locks(opts)?;
+        if res.ttl > 0 {
+            sleep(Duration::from_millis(res.ttl));
+        }
+        Ok(())
+    }
+
+    fn handle_single_key_error(
+        &self,
+        tag: &ShardTag,
+        start_ts: u64,
+        mut key_err: kvrpcpb::KeyError,
+    ) -> Result<Lock> {
+        if key_err.has_already_exist() {
+            return Err(box_err!(
+                "{} key already exist {:?}",
+                tag,
+                key_err.get_already_exist()
+            ));
+        }
+
+        if key_err.has_locked() {
+            let lock = Lock::from(key_err.take_locked());
+            info!(
+                "{} prewrite encounters lock, start_ts {}, lock {:?}",
+                tag, start_ts, lock
+            );
+
+            if lock.txn_id > start_ts {
+                // If an optimistic transaction encounters a lock with larger TS, this
+                // transaction will certainly fail due to a WriteConflict error.
+                // So we can construct and return an error here early.
+                // Pessimistic transactions don't need such an optimization. If this key needs a
+                // pessimistic lock, TiKV will return a PessimisticLockNotFound
+                // error directly if it encounters a different lock. Otherwise,
+                // TiKV returns lock.TTL = 0, and we still need to resolve the lock.
+                let write_conflict = kvrpcpb::WriteConflict {
+                    start_ts,
+                    conflict_ts: lock.txn_id,
+                    key: lock.key,
+                    conflict_commit_ts: 0,
+                    reason: kvrpcpb::WriteConflictReason::Optimistic,
+                    ..Default::default()
+                };
+                return Err(Error::WriteConflict(write_conflict));
+            }
+
+            return Ok(lock);
+        }
+
+        Err(box_err!("{} unexpected key error {:?}", tag, key_err))
     }
 
     pub fn get_kv_client(&self, store_id: u64) -> TikvClient {
@@ -694,11 +1003,15 @@ impl ClusterClient {
                     sleep(Duration::from_millis(100));
                     continue;
                 }
-                return Err(format!("failed to split key {:?} error {:?}", key, region_err).into());
+                return Err(box_err!(
+                    "failed to split key {:?} error {:?}",
+                    key,
+                    region_err
+                ));
             }
             return Ok(());
         }
-        Err(format!("failed to split key {:?}", key).into())
+        Err(box_err!("failed to split key {:?}", key))
     }
 
     pub fn split_keyspace(&mut self, keyspace_id: u32) {
@@ -774,11 +1087,10 @@ impl ClusterClient {
         let raw_end_key = rfstore::store::raw_end_key(&source_region);
         if let Some(prefix) = boundary_prefix {
             if !raw_end_key.starts_with(prefix) {
-                return Err(format!(
+                return Err(box_err!(
                     "adjacent region out of boundary prefix, raw_end_key: {:?}",
-                    raw_end_key,
-                )
-                .into());
+                    raw_end_key
+                ));
             }
         }
 
@@ -796,7 +1108,7 @@ impl ClusterClient {
                 break;
             }
             if start.saturating_elapsed() >= timeout {
-                return Err(format!("region {:?} is still not merged.", source_region).into());
+                return Err(box_err!("region {:?} is still not merged.", source_region));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -1015,14 +1327,13 @@ impl ClusterClient {
         let val = val.as_deref();
         let expect_val = expect_val.map(|v| v.as_ref());
         if val != expect_val {
-            return Err(format!(
+            return Err(box_err!(
                 "{} val not equal for key {}, db: {:?}, ref store {:?}",
                 Self::tag_from_ctx(&ctx),
                 log_wrappers::hex_encode_upper(key),
                 val.map(|v| (v.len(), log_wrappers::hex_encode_upper(v))),
-                expect_val.map(|v| (v.len(), log_wrappers::hex_encode_upper(v))),
-            )
-            .into());
+                expect_val.map(|v| (v.len(), log_wrappers::hex_encode_upper(v)))
+            ));
         }
         Ok(())
     }
