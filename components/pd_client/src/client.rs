@@ -445,7 +445,7 @@ impl PdClient for RpcClient {
         })
     }
 
-    // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
+    // watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
     async fn watch_gc_safepoint_v2(&self) {
         'outer: loop {
             self.load_all_gc_safe_point_v2().await;

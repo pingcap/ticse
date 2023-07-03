@@ -157,13 +157,6 @@ fn main() {
                 .value_name("IP:PORT")
                 .help("Set the coprocessor listening address"),
         )
-        .arg(
-            Arg::with_name("enable-safe-point-v2")
-                .long("enable-safe-point-v2")
-                .takes_value(true)
-                .value_name("ENABLESAFEPOINTV2")
-                .help("Set whether to enable safe point v2"),
-        )
         .get_matches();
 
     let mut config_file_path = None;
@@ -552,7 +545,6 @@ pub struct Config {
     pub native_br: NativeBrConfig,
     pub cop_addr: String,
     pub cop_cache_size: ReadableSize,
-    pub enable_safe_point_v2: bool,
 }
 
 impl Default for Config {
@@ -572,7 +564,6 @@ impl Default for Config {
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
             cop_cache_size: ReadableSize::gb(1),
-            enable_safe_point_v2: false,
         }
     }
 }
