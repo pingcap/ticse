@@ -74,7 +74,7 @@ impl Engine {
         id_allocator: Arc<dyn IdAllocator>,
         meta_change_listener: Box<dyn MetaChangeListener>,
         rate_limiter: Arc<IoRateLimiter>,
-        pd: Arc<dyn pd_client::PdClient>,
+        ks_gc_sp_map: Arc<DashMap<u32, u64>>,
     ) -> Result<Engine> {
         info!("open KVEngine");
         if !opts.local_dir.exists() {
@@ -123,7 +123,7 @@ impl Engine {
             loaded: AtomicBool::new(false),
             file_locks,
             shutting_down: AtomicBool::new(false),
-            ks_safepoint_v2: pd.clone().get_keyspace_gc_safepoint_v2_cache(),
+            ks_safepoint_v2: ks_gc_sp_map,
             enable_safe_point_v2: opts.enable_safe_point_v2,
         };
         let en = Engine {

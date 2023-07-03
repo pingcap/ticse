@@ -13,10 +13,10 @@ use std::{
 };
 
 use bytes::{Buf, BytesMut};
+use dashmap::DashMap;
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
 use tempfile::TempDir;
-use test_pd_client::TestPdClient;
 use tikv_util::{mpsc, time::Instant};
 
 use crate::{
@@ -57,7 +57,7 @@ fn new_test_engine() -> (Engine, mpsc::Sender<ApplyTask>) {
         tester.core.clone(),
         meta_change_listener,
         rate_limiter,
-        Arc::new(TestPdClient::new(1, false)),
+        Arc::new(DashMap::default()),
     )
     .unwrap();
     {

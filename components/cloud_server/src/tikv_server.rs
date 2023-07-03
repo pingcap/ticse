@@ -952,6 +952,7 @@ impl TikvServer {
         kv_opts.for_restore = for_restore;
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
+
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let meta_change_listener = Box::new(MetaChangeListener {
             sender: sender.clone(),
@@ -964,7 +965,7 @@ impl TikvServer {
             id_allocator,
             meta_change_listener,
             rate_limiter,
-            pd.clone(),
+            pd.get_keyspace_gc_safepoint_v2_cache(),
         )?;
         Ok((kv_engine, sender, receiver))
     }
