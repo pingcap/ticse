@@ -290,7 +290,7 @@ impl RpcClient {
     ) -> Result<grpcio::ClientSStreamReceiver<WatchGcSafePointV2Response>> {
         use kvproto::pdpb::WatchGcSafePointV2Request;
         let mut req = WatchGcSafePointV2Request::default();
-        info!("[gc safepoint watch] 'start watch gc safepoin't v2"; "revision" => revision);
+        info!("[gc safepoint watch] start watch gc safepoin't v2"; "revision" => revision);
         req.set_revision(revision);
         sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, _| {
             client.watch_gc_safe_point_v2(&req)
@@ -303,7 +303,6 @@ impl RpcClient {
         &self,
         mut stream: ClientSStreamReceiver<WatchGcSafePointV2Response>,
     ) -> bool {
-        debug!("start handle_watch_gc_safepoint_v2_stream");
         loop {
             select! {
                 result = stream.next().fuse() => {
@@ -332,9 +331,9 @@ impl RpcClient {
         }
     }
 
-    // handle_watch_gc_safepoint_v2_response is used to handle WatchGcSafePointV2Response.
+    // handle_watch_gc_safepoint_v2_response is used to handle
+    // WatchGcSafePointV2Response.
     fn handle_watch_gc_safepoint_v2_response(&self, result: WatchGcSafePointV2Response) {
-        debug!("start handle_watch_gc_safepoint_v2_response");
         result
             .get_events()
             .iter()
@@ -359,9 +358,7 @@ impl RpcClient {
             });
     }
 
-    async fn load_all_gc_safe_point_v2(
-        &self,
-    ) {
+    async fn load_all_gc_safe_point_v2(&self) {
         let mut req = pdpb::GetAllGcSafePointV2Request::default();
         req.set_header(self.header());
 
@@ -369,21 +366,23 @@ impl RpcClient {
             client.get_all_gc_safe_point_v2_opt(&req, option)
         });
         match sync_resp {
-            Ok(mut resp)=>{
+            Ok(mut resp) => {
                 for gc_safe_point in resp.take_gc_safe_points().iter() {
-                    self.ks_safepoint_v2.insert(gc_safe_point.keyspace_id, gc_safe_point.gc_safe_point);
+                    self.ks_safepoint_v2
+                        .insert(gc_safe_point.keyspace_id, gc_safe_point.gc_safe_point);
                     debug!(
                         "load keyspace gc safe point v2, update cache keyspace id:{}, gc safe point:{}",
                         gc_safe_point.keyspace_id, gc_safe_point.gc_safe_point
                     );
                 }
-                self.ks_gc_sp_revision.store(resp.get_revision(), Ordering::SeqCst);
+                self.ks_gc_sp_revision
+                    .store(resp.get_revision(), Ordering::SeqCst);
                 debug!(
                     "load all keyspace gc safe point v2, revision:{}",
                     resp.get_revision()
                 );
-            },
-            Err(err)=>{
+            }
+            Err(err) => {
                 error!("failed to load all gc safe point v2 {:?}", err);
             }
         }
@@ -446,15 +445,13 @@ impl PdClient for RpcClient {
         })
     }
 
-
-
     // keep_watch_gc_safepoint_v2 is used to start watch gc safepoint v2.
     async fn watch_gc_safepoint_v2(&self) {
-        debug!("start keep_watch_gc_safepoint_v2");
         'outer: loop {
             self.load_all_gc_safe_point_v2().await;
             let mut is_shutdown = false;
-            match self.watch_gc_safepoint_v2_from_pd(self.ks_gc_sp_revision.load(Ordering::SeqCst)) {
+            match self.watch_gc_safepoint_v2_from_pd(self.ks_gc_sp_revision.load(Ordering::SeqCst))
+            {
                 Ok(stream) => {
                     is_shutdown = self.handle_watch_gc_safepoint_v2_stream(stream).await;
                     debug!("watch gc safe point v2 stream done.");
