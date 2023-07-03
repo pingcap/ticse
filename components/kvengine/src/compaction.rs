@@ -447,28 +447,36 @@ impl Engine {
     }
 
     pub fn get_keyspace_gc_safepoint_v2(&self, key: &[u8]) -> u64 {
-        // Api v2 key.
-        if self.enable_safe_point_v2 && key[0] == b'x' && key.len() >= KEYSPACE_PREFIX_LEN {
-            let keyspace_id = ApiV2::get_keyspace_id(key);
-            let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
+        match &self.ks_safepoint_v2 {
+            Some(sp_map) => {
+                if key[0] == b'x' && key.len() >= KEYSPACE_PREFIX_LEN {
+                    // Api v2 key.
+                    let keyspace_id = ApiV2::get_keyspace_id(key);
+                    let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
 
-            let keyspace_sp_ts = self.ks_safepoint_v2.get(&keyspace_id_u32);
-            match keyspace_sp_ts {
-                None => 0,
-                Some(ks2sp) => {
-                    let ks_gc_sp = *ks2sp.value();
-                    debug!(
-                        "Get safe point v2, key:{:?}, keyspace_id:{}, gc safepoint:{}",
-                        log_wrappers::Value::key(key),
-                        keyspace_id_u32,
-                        ks_gc_sp
-                    );
-                    ks_gc_sp
+                    let keyspace_sp_ts = sp_map.get(&keyspace_id_u32);
+                    match keyspace_sp_ts {
+                        None => 0,
+                        Some(ks2sp) => {
+                            let ks_gc_sp = *ks2sp.value();
+                            debug!(
+                                "Get safe point v2, key:{:?}, keyspace_id:{}, gc safepoint:{}",
+                                log_wrappers::Value::key(key),
+                                keyspace_id_u32,
+                                ks_gc_sp
+                            );
+                            ks_gc_sp
+                        }
+                    }
+                } else {
+                    // Api v1 key.
+                    load_u64(&self.managed_safe_ts)
                 }
             }
-        } else {
-            // Api v1 key.
-            load_u64(&self.managed_safe_ts)
+            None => {
+                // Api v1 key.
+                load_u64(&self.managed_safe_ts)
+            }
         }
     }
 

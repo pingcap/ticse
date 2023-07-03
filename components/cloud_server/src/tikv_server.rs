@@ -957,6 +957,11 @@ impl TikvServer {
         let meta_change_listener = Box::new(MetaChangeListener {
             sender: sender.clone(),
         });
+
+        let mut opt_ks_gc_sp_cache = None;
+        if conf.gc.enable_safe_point_v2 {
+            opt_ks_gc_sp_cache = Some(pd.get_keyspace_gc_safepoint_v2_cache());
+        }
         let kv_engine = kvengine::Engine::open(
             dfs,
             opts,
@@ -965,7 +970,7 @@ impl TikvServer {
             id_allocator,
             meta_change_listener,
             rate_limiter,
-            pd.get_keyspace_gc_safepoint_v2_cache(),
+            opt_ks_gc_sp_cache,
         )?;
         Ok((kv_engine, sender, receiver))
     }

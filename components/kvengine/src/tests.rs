@@ -13,7 +13,6 @@ use std::{
 };
 
 use bytes::{Buf, BytesMut};
-use dashmap::DashMap;
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
 use tempfile::TempDir;
@@ -57,7 +56,7 @@ fn new_test_engine() -> (Engine, mpsc::Sender<ApplyTask>) {
         tester.core.clone(),
         meta_change_listener,
         rate_limiter,
-        Arc::new(DashMap::default()),
+        None,
     )
     .unwrap();
     {
