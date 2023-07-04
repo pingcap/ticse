@@ -778,8 +778,8 @@ impl SnapAccessCore {
             let inner_smallest = table_create.get_smallest();
             let inner_biggest = table_create.get_smallest();
             let mut tbl_it = self.new_table_iterator(0, false, false);
-            tbl_it.seek(inner_smallest);
-            if tbl_it.valid() && tbl_it.key() <= inner_biggest {
+            tbl_it.seek(InnerKey::from_inner_buf(inner_smallest));
+            if tbl_it.valid() && tbl_it.key().deref() <= inner_biggest {
                 return true;
             }
         }

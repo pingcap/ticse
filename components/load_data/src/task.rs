@@ -534,12 +534,6 @@ impl LoadTaskWorker {
     fn read_batch(&mut self, merge_iter: &mut MergeIterator) -> Result<BytesMut> {
         let mut buf = BytesMut::with_capacity(SST_FILE_SIZE);
         let mut pre_table_id = 0;
-        // For old keyspace before enabling inner key, the `inner_key_off` is zero.
-        // So we use `KEYSPACE_PREFIX_LEN` as `inner_key_off` to get raw key.
-        let mut inner_key_off = self.task_ctx.inner_key_off.unwrap();
-        if inner_key_off == 0 {
-            inner_key_off = KEYSPACE_PREFIX_LEN;
-        }
         while merge_iter.valid() {
             let key = merge_iter.key();
             let key_len = key.len();
@@ -548,7 +542,11 @@ impl LoadTaskWorker {
             if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
                 return Ok(buf);
             }
-            let table_id = table::decode_table_id(&key[inner_key_off..]).unwrap();
+            let table_id = if key.starts_with(table::TABLE_PREFIX) {
+                table::decode_table_id(key).unwrap()
+            } else {
+                table::decode_table_id(&key[KEYSPACE_PREFIX_LEN..]).unwrap()
+            };
             if pre_table_id != 0 && pre_table_id != table_id {
                 return Ok(buf);
             }
