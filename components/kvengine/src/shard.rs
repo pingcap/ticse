@@ -227,7 +227,7 @@ impl Shard {
     pub(crate) fn merge_del_prefix(&self, val: &[u8]) {
         let mut pending_ops = self.pending_ops.write().unwrap();
         let mut del_prefixes = (*pending_ops.del_prefixes).clone();
-        del_prefixes.merge(val);
+        del_prefixes = del_prefixes.merge(val);
         del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
         pending_ops.del_prefixes = Arc::new(del_prefixes);
     }
