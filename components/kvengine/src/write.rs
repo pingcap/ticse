@@ -153,19 +153,50 @@ impl Engine {
                 .put_batch(wb.get_cf_mut(cf), Some(&snap), cf);
         }
         let mut need_refresh_shard_states = false;
-        let mut need_switch_mem_table = false;
         for (k, v) in std::mem::take(&mut wb.properties) {
-            let (op_need_refresh_shard_states, op_need_switch_mem_table) =
-                shard.set_pending_op_and_property(k.as_str(), v.chunk());
-            need_refresh_shard_states |= op_need_refresh_shard_states;
-            need_switch_mem_table |= op_need_switch_mem_table;
+            match k.as_str() {
+                DEL_PREFIXES_KEY => {
+                    shard.merge_del_prefix(v.chunk());
+                    let del_prefixes = shard.get_del_prefixes();
+                    let data = shard.get_data();
+                    let mem_tbl = data.get_writable_mem_table();
+                    if del_prefixes
+                        .inner_delete_ranges()
+                        .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
+                    {
+                        wb.set_switch_mem_table();
+                    }
+                    need_refresh_shard_states = true;
+                    shard.properties.set(k.as_str(), &del_prefixes.marshal());
+                }
+                TRUNCATE_TS_KEY => {
+                    if shard.set_truncate_ts(v.chunk()) {
+                        wb.set_switch_mem_table();
+                        let data = shard.get_data();
+                        let mem_tbl = data.get_writable_mem_table();
+                        if mem_tbl.data_max_ts() > shard.get_truncate_ts().unwrap().inner() {
+                            wb.set_switch_mem_table();
+                        }
+                        need_refresh_shard_states = true;
+                        shard.properties.set(k.as_str(), v.chunk());
+                    }
+                }
+                TRIM_OVER_BOUND => {
+                    shard.set_trim_over_bound(v.chunk());
+                    need_refresh_shard_states = true;
+                    shard.properties.set(k.as_str(), v.chunk());
+                }
+                _ => {
+                    shard.properties.set(k.as_str(), v.chunk());
+                }
+            }
         }
         if need_refresh_shard_states {
             self.refresh_shard_states(&shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
         let size = mem_tbl.size();
-        if wb.switch_mem_table || need_switch_mem_table || size > self.opts.max_mem_table_size {
+        if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, version);
             self.trigger_flush(&shard);
             0
