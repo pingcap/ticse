@@ -25,3 +25,5 @@ slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global
 thiserror = "1.0"
 tikv_util = { path = "../tikv_util" }
 tokio = { version = "1.12", features = ["full"] }
+api_version = { path = "../api_version" }
+tidb_query_datatype = { path = "../tidb_query_datatype" }
