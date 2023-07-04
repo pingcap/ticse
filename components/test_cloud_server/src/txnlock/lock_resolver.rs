@@ -9,7 +9,7 @@ use std::{
 use kvproto::kvrpcpb;
 use rfstore::store::RegionIdVer;
 use tikv::storage::mvcc::TimeStamp;
-use tikv_util::{box_err, error, info, time::Instant};
+use tikv_util::{box_err, debug, error, time::Instant};
 
 use crate::{
     client::{ClusterClient, Error, Result},
@@ -66,18 +66,23 @@ pub struct ResolveLocksOptions {
 
 #[derive(Default)]
 pub struct ResolveLockResult {
-    pub ttl: u64,
+    /// Minimum duration until one lock expire.
+    until_expire_ms: Option<i64>,
     // TODO: ignore_locks, access_locks.
 }
 
 impl ResolveLockResult {
-    pub fn update(&mut self, mut lock_expire: i64) {
-        if lock_expire < 0 {
-            lock_expire = 0;
+    pub fn update(&mut self, mut until_lock_expire_ms: i64) {
+        if until_lock_expire_ms < 0 {
+            until_lock_expire_ms = 0;
         }
-        if (lock_expire as u64) < self.ttl {
-            self.ttl = lock_expire as u64;
+        if until_lock_expire_ms < self.until_expire_ms.unwrap_or(i64::MAX) {
+            self.until_expire_ms = Some(until_lock_expire_ms);
         }
+    }
+
+    pub fn until_expire_ms(&self) -> u64 {
+        self.until_expire_ms.unwrap_or(0) as u64
     }
 }
 
@@ -99,18 +104,18 @@ impl LockResolver {
 
     pub fn resolve_locks(&mut self, opts: ResolveLocksOptions) -> Result<ResolveLockResult> {
         let mut res = ResolveLockResult::default();
-
         // TODO: put it in LockResolver and share by all txns.
         let mut clean_txns: CleanTxnsMap = CleanTxnsMap::new();
+
         // TODO: optimize for read.
         for lock in opts.locks {
             let status = self.resolve_single_lock(&lock, opts.caller_start_ts, &mut clean_txns)?;
+            debug!("resolve_single_lock: lock {:?}, status {:?}", lock, status);
             if status.ttl != 0 {
-                let expire_ttl = self.lock_until_expired(lock.txn_id, status.ttl);
-                res.update(expire_ttl);
+                let until_expire = self.lock_until_expired(lock.txn_id, status.ttl);
+                res.update(until_expire);
             }
         }
-
         Ok(res)
     }
 
@@ -121,7 +126,7 @@ impl LockResolver {
         // TODO: force_sync_commit: bool,
         clean_txns: &mut CleanTxnsMap,
     ) -> Result<TxnStatus> {
-        let status = self.get_txn_status_from_lock(lock, caller_start_ts, false)?;
+        let status = self.get_txn_status_from_lock(lock, caller_start_ts)?;
 
         // TODO: handle primary mismatch error.
 
@@ -132,11 +137,11 @@ impl LockResolver {
         // ttl == 0 means lock is committed or rollbacked, do resolve lock.
         let clean_regions = clean_txns.entry(lock.txn_id).or_default();
         if status.primary_lock.is_some() && status.primary_lock.as_ref().unwrap().use_async_commit {
-            // TODO: resolve_async_commit_lock
-            panic!("resolve_async_commit_lock not implemented");
+            // TODO: resolve async commit lock
+            panic!("resolve async commit lock not implemented");
         }
         if lock.lock_type == kvrpcpb::Op::PessimisticLock {
-            // TODO: resolve_pessimistic_lock
+            // TODO: resolve pessimistic lock
             panic!("resolve pessimistic lock not implemented");
         } else {
             // TODO: optimize for read
@@ -156,7 +161,7 @@ impl LockResolver {
         &mut self,
         lock: &Lock,
         caller_start_ts: u64,
-        force_sync_commit: bool,
+        // TODO: force_sync_commit: bool,
     ) -> Result<TxnStatus> {
         let current_ts = if lock.ttl == 0 {
             // NOTE: lock.ttl == 0 is a special protocol!!!
@@ -180,7 +185,6 @@ impl LockResolver {
                 caller_start_ts,
                 current_ts,
                 rollback_if_not_exist,
-                force_sync_commit,
                 Some(lock),
             ) {
                 Ok(status) => return Ok(status),
@@ -227,7 +231,7 @@ impl LockResolver {
         caller_start_ts: u64,
         current_ts: u64,
         rollback_if_not_exist: bool,
-        force_sync_commit: bool,
+        // TODO: force_sync_commit: bool,
         lock_info: Option<&Lock>,
     ) -> Result<TxnStatus> {
         if let Some(txn_status) = self.get_resolved_txn(txn_id) {
@@ -250,7 +254,7 @@ impl LockResolver {
             caller_start_ts,
             current_ts,
             rollback_if_not_exist,
-            force_sync_commit,
+            false,
             resolving_pessimistic_lock,
         )?;
         if resp.has_error() {
@@ -272,13 +276,9 @@ impl LockResolver {
             primary_lock: resp.has_lock_info().then_some(resp.take_lock_info()),
             ..Default::default()
         };
-        if status.primary_lock.is_some()
-            && status.primary_lock.as_ref().unwrap().use_async_commit
-            && !force_sync_commit
-        {
-            if !self.lock_is_expired(txn_id, resp.lock_ttl) {
-                status.ttl = resp.lock_ttl
-            }
+        if status.primary_lock.is_some() && status.primary_lock.as_ref().unwrap().use_async_commit {
+            // TODO: support async commit
+            panic!("async commit not implemented");
         } else if resp.lock_ttl != 0 {
             status.ttl = resp.lock_ttl
         } else {
@@ -287,7 +287,7 @@ impl LockResolver {
                 self.save_resolved_txn(txn_id, status.clone());
             }
         }
-        info!("txn {} txn_status: {:?}", txn_id, status);
+        debug!("txn {} get_txn_status: {:?}", txn_id, status);
         Ok(status)
     }
 

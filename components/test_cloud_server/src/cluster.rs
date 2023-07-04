@@ -297,7 +297,11 @@ impl ServerCluster {
     }
 
     pub fn new_client(&self) -> ClusterClient {
-        let lock_resolver = Box::new(self.new_lock_resolver());
+        self.new_client_opt(true)
+    }
+
+    fn new_client_opt(&self, with_lock_resolver: bool) -> ClusterClient {
+        let lock_resolver = with_lock_resolver.then(|| Box::new(self.new_lock_resolver()));
         ClusterClient {
             pd_client: self.pd_client.clone(),
             channels: self.channels.clone(),
@@ -326,7 +330,8 @@ impl ServerCluster {
     }
 
     pub fn new_lock_resolver(&self) -> LockResolver {
-        LockResolver::new(self.new_client())
+        // `with_lock_resolver` must be false, otherwise it will cause dead loop.
+        LockResolver::new(self.new_client_opt(false))
     }
 
     pub fn get_data_stats(&self) -> ClusterDataStats {
