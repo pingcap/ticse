@@ -460,7 +460,7 @@ impl Engine {
                         Some(ks2sp) => {
                             let ks_gc_sp = *ks2sp.value();
                             debug!(
-                                "Get safe point v2, key:{:?}, keyspace_id:{}, gc safepoint:{}",
+                                "Get gc safe point v2, key:{:?}, keyspace_id:{}, gc safepoint:{}",
                                 log_wrappers::Value::key(key),
                                 keyspace_id_u32,
                                 ks_gc_sp
@@ -470,12 +470,24 @@ impl Engine {
                     }
                 } else {
                     // Api v1 key.
-                    load_u64(&self.managed_safe_ts)
+                    let gc_safe_point_ts = load_u64(&self.managed_safe_ts);
+                    debug!(
+                        "Get gc safe point v1, key:{:?}, gc safepoint:{}",
+                        log_wrappers::Value::key(key),
+                        gc_safe_point_ts,
+                    );
+                    gc_safe_point_ts
                 }
             }
             None => {
                 // Api v1 key.
-                load_u64(&self.managed_safe_ts)
+                let gc_safe_point_ts = load_u64(&self.managed_safe_ts);
+                debug!(
+                    "Get gc safe point v1, key:{:?}, gc safepoint:{}",
+                    log_wrappers::Value::key(key),
+                    gc_safe_point_ts,
+                );
+                gc_safe_point_ts
             }
         }
     }
