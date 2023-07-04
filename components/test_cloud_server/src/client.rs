@@ -379,9 +379,15 @@ impl ClusterClient {
             }
             let key_errors = resp.take_errors();
             if !key_errors.is_empty() {
-                info!("{} prewrite: get key_errors: {:?}", tag, key_errors);
-                self.handle_key_errors(&tag, prewrite_req.start_version, key_errors.into_vec())
-                    .expect("handle_key_errors");
+                info!("{} prewrite: encounters key_errors: {:?}", tag, key_errors);
+                self.handle_key_errors(
+                    &tag,
+                    prewrite_req.start_version,
+                    false,
+                    key_errors.into_vec(),
+                )
+                .expect("handle_key_errors");
+                continue;
             }
             return;
         }
@@ -457,8 +463,8 @@ impl ClusterClient {
     // TODO: eliminate duplicated codes for handling request & region errors.
     pub fn kv_check_txn_status(
         &mut self,
-        txn_id: u64,
-        primary: &[u8],
+        primary_key: &[u8],
+        lock_ts: u64,
         caller_start_ts: u64,
         current_ts: u64,
         rollback_if_not_exist: bool,
@@ -470,19 +476,20 @@ impl ClusterClient {
         let mut last_err: Option<Error> = None;
         let mut tag = None;
         while stat_time.saturating_elapsed() < timeout {
-            let region_id = self.get_region_id(primary);
+            let region_id = self.get_region_id(primary_key);
             let ctx = self.new_rpc_ctx(region_id).unwrap();
             tag = Some(Self::tag_from_ctx(&ctx));
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
             let mut req = kvrpcpb::CheckTxnStatusRequest::default();
             req.set_context(ctx);
-            req.set_primary_key(primary.to_vec());
-            req.set_lock_ts(txn_id);
+            req.set_primary_key(primary_key.to_vec());
+            req.set_lock_ts(lock_ts);
             req.set_caller_start_ts(caller_start_ts);
             req.set_current_ts(current_ts);
             req.set_rollback_if_not_exist(rollback_if_not_exist);
             req.set_force_sync_commit(force_sync_commit);
             req.set_resolving_pessimistic_lock(resolving_pessimistic_lock);
+            // TODO: req.set_verify_is_primary
             let result = client.kv_check_txn_status(&req);
             if result.is_err() {
                 let err_msg = format!(
@@ -520,78 +527,6 @@ impl ClusterClient {
         }
         panic!(
             "{} kv_check_txn_status failed {:?}",
-            tag.unwrap(),
-            last_err.unwrap()
-        );
-    }
-
-    // TODO: eliminate duplicated codes for handling request & region errors.
-    pub fn kv_resolve_pessimistic_lock(
-        &mut self,
-        start_version: u64,
-        for_update_ts: u64,
-        key: Vec<u8>,
-    ) -> Result<()> {
-        let stat_time = Instant::now();
-        let timeout = Duration::from_secs(15);
-        let mut last_err: Option<Error> = None;
-        let mut tag = None;
-        while stat_time.saturating_elapsed() < timeout {
-            let region_id = self.get_region_id(&key);
-            let ctx = self.new_rpc_ctx(region_id).unwrap();
-            tag = Some(Self::tag_from_ctx(&ctx));
-            let client = self.get_kv_client(ctx.get_peer().get_store_id());
-            let mut req = kvrpcpb::PessimisticRollbackRequest::default();
-            req.set_context(ctx);
-            req.set_start_version(start_version);
-            req.set_for_update_ts(for_update_ts);
-            req.set_keys(vec![key.clone()].into());
-            let result = client.kv_pessimistic_rollback(&req);
-            if result.is_err() {
-                let err_msg = format!(
-                    "{} kv_resolve_pessimistic_lock error: {:?}",
-                    tag.unwrap(),
-                    result.unwrap_err(),
-                );
-                warn!("{}", err_msg);
-                last_err = Some(box_err!("{}", err_msg));
-                sleep(Duration::from_millis(100));
-                self.update_cache_by_id(region_id, None);
-                continue;
-            }
-
-            let resp = result.unwrap();
-            if resp.has_region_error() {
-                let region_err = resp.get_region_error();
-                let err_msg = format!(
-                    "{} kv_resolve_pessimistic_lock: region_err {:?}",
-                    tag.unwrap(),
-                    region_err
-                );
-                warn!("{}", err_msg);
-                last_err = Some(box_err!("{}", err_msg));
-                if self.handle_retryable_error(region_id, region_err) {
-                    continue;
-                }
-                if self.handle_region_epoch_not_match_or_not_found(region_err) {
-                    continue;
-                }
-                panic!("{}", err_msg);
-            }
-
-            if !resp.get_errors().is_empty() {
-                panic!(
-                    "{} kv_resolve_pessimistic_lock failed, start_version {}, errors {:?}",
-                    tag.unwrap(),
-                    start_version,
-                    resp.get_errors()
-                );
-            }
-
-            return Ok(());
-        }
-        panic!(
-            "{} kv_resolve_pessimistic_lock failed {:?}",
             tag.unwrap(),
             last_err.unwrap()
         );
@@ -844,15 +779,20 @@ impl ClusterClient {
         false
     }
 
+    // Note: we only handle optimistic transactions by now.
+    // TODO: support pessimistic transactions.
     fn handle_key_errors(
         &mut self,
         tag: &ShardTag,
         start_ts: u64,
+        is_pessimistic: bool,
         key_errors: Vec<kvrpcpb::KeyError>,
     ) -> Result<()> {
+        debug_assert!(!is_pessimistic);
+
         let mut locks: Vec<Lock> = Vec::with_capacity(key_errors.len());
         for key_err in key_errors {
-            let lock = self.handle_single_key_error(tag, start_ts, key_err)?;
+            let lock = self.handle_single_key_error(tag, start_ts, is_pessimistic, key_err)?;
             locks.push(lock);
         }
         let opts = ResolveLocksOptions {
@@ -861,6 +801,10 @@ impl ClusterClient {
         };
         let res = self.lock_resolver.resolve_locks(opts)?;
         if res.ttl > 0 {
+            info!(
+                "{} txn {} handle_key_errors: wait {}ms for locks",
+                tag, start_ts, res.ttl
+            );
             sleep(Duration::from_millis(res.ttl));
         }
         Ok(())
@@ -870,31 +814,24 @@ impl ClusterClient {
         &self,
         tag: &ShardTag,
         start_ts: u64,
+        is_pessimistic: bool,
         mut key_err: kvrpcpb::KeyError,
     ) -> Result<Lock> {
-        if key_err.has_already_exist() {
-            return Err(box_err!(
-                "{} key already exist {:?}",
-                tag,
-                key_err.get_already_exist()
-            ));
-        }
-
         if key_err.has_locked() {
             let lock = Lock::from(key_err.take_locked());
             info!(
-                "{} prewrite encounters lock, start_ts {}, lock {:?}",
+                "{} encounters lock, start_ts {}, lock {:?}",
                 tag, start_ts, lock
             );
 
-            if lock.txn_id > start_ts {
-                // If an optimistic transaction encounters a lock with larger TS, this
-                // transaction will certainly fail due to a WriteConflict error.
-                // So we can construct and return an error here early.
-                // Pessimistic transactions don't need such an optimization. If this key needs a
-                // pessimistic lock, TiKV will return a PessimisticLockNotFound
-                // error directly if it encounters a different lock. Otherwise,
-                // TiKV returns lock.TTL = 0, and we still need to resolve the lock.
+            // If an optimistic transaction encounters a lock with larger TS, this
+            // transaction will certainly fail due to a WriteConflict error.
+            // So we can construct and return an error here early.
+            // Pessimistic transactions don't need such an optimization. If this key needs a
+            // pessimistic lock, TiKV will return a PessimisticLockNotFound
+            // error directly if it encounters a different lock. Otherwise,
+            // TiKV returns lock.TTL = 0, and we still need to resolve the lock.
+            if lock.txn_id > start_ts && !is_pessimistic {
                 let write_conflict = kvrpcpb::WriteConflict {
                     start_ts,
                     conflict_ts: lock.txn_id,
@@ -909,6 +846,7 @@ impl ClusterClient {
             return Ok(lock);
         }
 
+        // TODO: handle already_exist error
         Err(box_err!("{} unexpected key error {:?}", tag, key_err))
     }
 

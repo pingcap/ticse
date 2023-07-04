@@ -61,11 +61,13 @@ impl TxnStatus {
 pub struct ResolveLocksOptions {
     pub caller_start_ts: u64,
     pub locks: Vec<Lock>,
+    // TODO: lite, for_read.
 }
 
 #[derive(Default)]
 pub struct ResolveLockResult {
     pub ttl: u64,
+    // TODO: ignore_locks, access_locks.
 }
 
 impl ResolveLockResult {
@@ -84,6 +86,7 @@ pub struct LockResolver {
     resolved: Mutex<HashMap<u64 /* txn_id */, TxnStatus>>,
 }
 
+/// `CleanTxnsMap` records resolved regions.
 type CleanTxnsMap = HashMap<u64 /* txn_id */, HashSet<RegionIdVer>>;
 
 impl LockResolver {
@@ -97,13 +100,11 @@ impl LockResolver {
     pub fn resolve_locks(&mut self, opts: ResolveLocksOptions) -> Result<ResolveLockResult> {
         let mut res = ResolveLockResult::default();
 
-        // TxnID -> []Region, record resolved Regions.
-        // TODO: Maybe put it in LockResolver and share by all txns.
+        // TODO: put it in LockResolver and share by all txns.
         let mut clean_txns: CleanTxnsMap = CleanTxnsMap::new();
         // TODO: optimize for read.
         for lock in opts.locks {
-            let status =
-                self.resolve_single_lock(&lock, opts.caller_start_ts, false, &mut clean_txns)?;
+            let status = self.resolve_single_lock(&lock, opts.caller_start_ts, &mut clean_txns)?;
             if status.ttl != 0 {
                 let expire_ttl = self.lock_until_expired(lock.txn_id, status.ttl);
                 res.update(expire_ttl);
@@ -117,45 +118,29 @@ impl LockResolver {
         &mut self,
         lock: &Lock,
         caller_start_ts: u64,
-        force_sync_commit: bool,
+        // TODO: force_sync_commit: bool,
         clean_txns: &mut CleanTxnsMap,
     ) -> Result<TxnStatus> {
-        let status = self.get_txn_status_from_lock(lock, caller_start_ts, force_sync_commit)?;
+        let status = self.get_txn_status_from_lock(lock, caller_start_ts, false)?;
+
+        // TODO: handle primary mismatch error.
+
         if status.ttl != 0 {
             return Ok(status);
         }
 
-        // If the lock is committed or rollbacked, resolve lock.
+        // ttl == 0 means lock is committed or rollbacked, do resolve lock.
         let clean_regions = clean_txns.entry(lock.txn_id).or_default();
-        if status.primary_lock.is_some()
-            && status.primary_lock.as_ref().unwrap().use_async_commit
-            && !force_sync_commit
-        {
-            // resolveAsyncCommitLock will resolve all locks of the transaction, so we
-            // needn't resolve it again if it has been resolved once.
-            if !clean_regions.is_empty() {
-                return Ok(status);
-            }
+        if status.primary_lock.is_some() && status.primary_lock.as_ref().unwrap().use_async_commit {
             // TODO: resolve_async_commit_lock
             panic!("resolve_async_commit_lock not implemented");
         }
         if lock.lock_type == kvrpcpb::Op::PessimisticLock {
-            // The primary lock has been resolved by getTxnStatusFromLock.
-            if lock.key != lock.primary {
-                let for_update_ts = if lock.lock_for_update_ts == 0 {
-                    u64::MAX
-                } else {
-                    lock.lock_for_update_ts
-                };
-                self.cluster_client.kv_resolve_pessimistic_lock(
-                    lock.txn_id,
-                    for_update_ts,
-                    lock.key.clone(),
-                )?;
-            }
-            Ok(status)
+            // TODO: resolve_pessimistic_lock
+            panic!("resolve pessimistic lock not implemented");
         } else {
-            // TODO: async resolve for read
+            // TODO: optimize for read
+            // TODO: support lite resolve lock on keys.
             let commit_version = status.is_committed().then_some(status.commit_ts);
             self.cluster_client.kv_resolve_lock(
                 lock.txn_id,
@@ -174,7 +159,7 @@ impl LockResolver {
         force_sync_commit: bool,
     ) -> Result<TxnStatus> {
         let current_ts = if lock.ttl == 0 {
-            // NOTE: l.TTL = 0 is a special protocol!!!
+            // NOTE: lock.ttl == 0 is a special protocol!!!
             // When the pessimistic txn prewrite meets locks of a txn, it should resolve the
             // lock **unconditionally**. In this case, TiKV use lock TTL = 0 to
             // notify TiDB, and TiDB should resolve the lock! Set currentTS to
@@ -234,7 +219,7 @@ impl LockResolver {
 
     /// `get_txn_status` sends the CheckTxnStatus request to the TiKV server.
     /// When rollbackIfNotExist is false, the caller should be careful with the
-    /// txnNotFoundErr error.
+    /// TxnNotFound error.
     fn get_txn_status(
         &mut self,
         txn_id: u64,
@@ -245,8 +230,8 @@ impl LockResolver {
         force_sync_commit: bool,
         lock_info: Option<&Lock>,
     ) -> Result<TxnStatus> {
-        if let Some(txn_status) = self.resolved.lock().unwrap().get(&txn_id) {
-            return Ok(txn_status.clone());
+        if let Some(txn_status) = self.get_resolved_txn(txn_id) {
+            return Ok(txn_status);
         }
 
         // CheckTxnStatus may meet the following cases:
@@ -257,12 +242,11 @@ impl LockResolver {
         // 2.1 Txn Committed
         // 2.2 Txn Rollbacked -- rollback itself, rollback by others, GC tomb etc.
         // 2.3 No lock -- pessimistic lock rollback, concurrence prewrite.
-
         let resolving_pessimistic_lock =
             lock_info.map_or(false, |l| l.lock_type == kvrpcpb::Op::PessimisticLock);
         let mut resp = self.cluster_client.kv_check_txn_status(
-            txn_id,
             primary,
+            txn_id,
             caller_start_ts,
             current_ts,
             rollback_if_not_exist,
@@ -300,7 +284,7 @@ impl LockResolver {
         } else {
             status.commit_ts = resp.commit_version;
             if status.is_cacheable() {
-                self.resolved.lock().unwrap().insert(txn_id, status.clone());
+                self.save_resolved_txn(txn_id, status.clone());
             }
         }
         info!("txn {} txn_status: {:?}", txn_id, status);
@@ -319,5 +303,13 @@ impl LockResolver {
         let last_ts = self.cluster_client.get_ts();
         let lock_ts = TimeStamp::from(lock_ts);
         lock_ts.physical() as i64 + ttl as i64 - last_ts.physical() as i64
+    }
+
+    fn get_resolved_txn(&self, txn_id: u64) -> Option<TxnStatus> {
+        self.resolved.lock().unwrap().get(&txn_id).cloned()
+    }
+
+    fn save_resolved_txn(&mut self, txn_id: u64, txn_status: TxnStatus) {
+        self.resolved.lock().unwrap().insert(txn_id, txn_status);
     }
 }
