@@ -214,19 +214,23 @@ impl Shard {
 
     pub(crate) fn set_pending_op_and_property(&self, key: &str, val: &[u8]) -> (bool, bool) {
         let (need_refresh_state, need_switch_mem_table) = self.set_pending_op_inner(key, val, true);
-        match key {
-            DEL_PREFIXES_KEY => {
-                self.properties.set(
-                    key,
-                    &self.pending_ops.read().unwrap().del_prefixes.marshal(),
-                );
+        if need_refresh_state {
+            match key {
+                DEL_PREFIXES_KEY => {
+                    self.properties.set(
+                        key,
+                        &self.pending_ops.read().unwrap().del_prefixes.marshal(),
+                    );
+                }
+                _ => self.properties.set(key, val),
             }
-            _ => self.properties.set(key, val),
         }
         (need_refresh_state, need_switch_mem_table)
     }
 
-    // Returns true if the pending op is set
+    // Returns 2 bools. The first bool indicates whether the there is a real change
+    // refreshed. The second bool indicates whether the mem table needs to be
+    // switched.
     pub(crate) fn set_pending_op_inner(
         &self,
         key: &str,
