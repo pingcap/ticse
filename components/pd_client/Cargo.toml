@@ -10,6 +10,7 @@ testexport = []
 
 [dependencies]
 async-trait = "0.1"
+cloud_encryption = { workspace = true }
 collections = { workspace = true }
 dashmap = "4.0"
 error_code = { workspace = true }

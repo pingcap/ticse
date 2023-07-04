@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use cloud_encryption::MasterKey;
 use futures::{FutureExt, TryFutureExt};
 use grpcio::{ChannelBuilder, EnvBuilder, Environment, RpcStatus, RpcStatusCode, ServerBuilder};
 use kvengine::dfs::Dfs;
@@ -32,7 +33,12 @@ pub struct RemoteCopServer {
 }
 
 impl RemoteCopServer {
-    pub fn new(pd: Arc<pd_client::RpcClient>, dfs: Arc<dyn Dfs>, cfg: Config) -> RemoteCopServer {
+    pub fn new(
+        pd: Arc<pd_client::RpcClient>,
+        dfs: Arc<dyn Dfs>,
+        cfg: Config,
+        encryption_mgr: MasterKey,
+    ) -> RemoteCopServer {
         let env = Arc::new(
             EnvBuilder::new()
                 .cq_count(16)
@@ -50,7 +56,7 @@ impl RemoteCopServer {
             .build_args();
         let addr = SocketAddr::from_str(&cfg.addr).unwrap();
         let ip = format!("{}", addr.ip());
-        let cop_service = CopService::new(pd, dfs, env.clone(), cfg);
+        let cop_service = CopService::new(pd, dfs, env.clone(), cfg, encryption_mgr);
         let sb = ServerBuilder::new(env)
             .channel_args(channel_args)
             .register_service(create_tikv(cop_service))
@@ -73,6 +79,7 @@ pub struct CopService {
     channels: Arc<Mutex<HashMap<String, TikvClient>>>,
     cfg: Config,
     quota_limiter: Arc<QuotaLimiter>,
+    encryption_mgr: MasterKey,
 }
 
 impl CopService {
@@ -81,6 +88,7 @@ impl CopService {
         dfs: Arc<dyn Dfs>,
         env: Arc<Environment>,
         cfg: Config,
+        encryption_mgr: MasterKey,
     ) -> Self {
         Self {
             pd,
@@ -90,6 +98,7 @@ impl CopService {
             channels: Arc::new(Mutex::new(HashMap::new())),
             cfg,
             quota_limiter: Arc::new(QuotaLimiter::default()),
+            encryption_mgr,
         }
     }
 }
@@ -126,6 +135,7 @@ impl Tikv for CopService {
         let quota_limit = self.quota_limiter.clone();
         let peer = Some(ctx.peer());
         let dfs = self.dfs.clone();
+        let encryption_mgr = self.encryption_mgr.clone();
         let future = async move {
             let mut resp = client
                 .delegate_coprocessor_async(&delegate_req)
@@ -136,6 +146,7 @@ impl Tikv for CopService {
                 dfs,
                 &resp.take_mem_table_data(),
                 &resp.take_snapshot(),
+                &encryption_mgr,
             )
             .await
             .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;

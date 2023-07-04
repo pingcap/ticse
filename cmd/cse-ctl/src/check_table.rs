@@ -13,6 +13,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
 use clap::Args;
+use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
@@ -114,6 +115,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         dfs_cfg.s3_region,
         dfs_cfg.s3_bucket,
     ));
+    let encryption_mgr = config.security.new_encryption_manager();
     let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
     let keyspace_ids = if config.all {
         let mut all_keyspace_ids = vec![];
@@ -158,7 +160,13 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
             .unwrap();
         let kv = cluster.get_kvengine();
         let shards = cluster.get_shard_metas_before_flush();
-        let backup_reader = Arc::new(BackupReader::new(check_table_ts, kv, shards, s3fs.clone()));
+        let backup_reader = Arc::new(BackupReader::new(
+            check_table_ts,
+            kv,
+            shards,
+            s3fs.clone(),
+            encryption_mgr.clone(),
+        ));
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let dbs = block_on(schema::load_schema(backup_reader.clone(), &keyspace_prefix)).unwrap();
         let tasks = create_check_table_tasks(&dbs);
@@ -420,16 +428,24 @@ pub(crate) struct BackupReader {
     metas: Arc<Vec<ShardMeta>>,
     s3fs: Arc<S3Fs>,
     snap_cache: Arc<Mutex<Option<SnapAccess>>>,
+    encryption_mgr: MasterKey,
 }
 
 impl BackupReader {
-    pub(crate) fn new(ts: u64, kv: Engine, metas: Vec<ShardMeta>, s3fs: Arc<S3Fs>) -> Self {
+    pub(crate) fn new(
+        ts: u64,
+        kv: Engine,
+        metas: Vec<ShardMeta>,
+        s3fs: Arc<S3Fs>,
+        encryption_mgr: MasterKey,
+    ) -> Self {
         Self {
             ts,
             kv,
             metas: Arc::new(metas),
             s3fs,
             snap_cache: Arc::new(Mutex::new(None)),
+            encryption_mgr,
         }
     }
 
@@ -496,6 +512,7 @@ impl BackupReader {
             self.s3fs.clone(),
             meta.to_change_set(),
             false,
+            &self.encryption_mgr,
         ));
         let mut guard = self.snap_cache.lock().unwrap();
         *guard = Some(snap.clone());

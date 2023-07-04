@@ -1167,6 +1167,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloud_encryption"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hmac",
+ "openssl",
+ "rand 0.8.5",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "cloud_server"
 version = "6.5.0"
 dependencies = [
@@ -1178,6 +1192,7 @@ dependencies = [
  "cdc",
  "chrono",
  "clap 2.33.0",
+ "cloud_encryption",
  "collections",
  "concurrency_manager",
  "crossbeam",
@@ -1565,6 +1580,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap 3.2.22",
+ "cloud_encryption",
  "farmhash",
  "futures 0.3.15",
  "hex 0.4.2",
@@ -3139,6 +3155,7 @@ dependencies = [
  "bstr",
  "byteorder",
  "bytes",
+ "cloud_encryption",
  "crc32c",
  "dashmap 4.0.2",
  "dyn-clone",
@@ -3403,6 +3420,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "bytes",
+ "cloud_encryption",
  "futures 0.3.15",
  "http",
  "hyper",
@@ -4323,6 +4341,7 @@ name = "pd_client"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "cloud_encryption",
  "collections",
  "dashmap 4.0.2",
  "error_code",
@@ -5436,11 +5455,13 @@ dependencies = [
  "bitflags",
  "byteorder",
  "bytes",
+ "cloud_encryption",
  "collections",
  "concurrency_manager",
  "crc32c",
  "crossbeam",
  "dashmap 4.0.2",
+ "derivative",
  "dyn-clone",
  "encryption",
  "engine_rocks",
@@ -5853,6 +5874,7 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 name = "security"
 version = "0.0.1"
 dependencies = [
+ "cloud_encryption",
  "collections",
  "encryption",
  "grpcio",
@@ -6786,6 +6808,7 @@ name = "test_pd_client"
 version = "0.0.1"
 dependencies = [
  "api_version",
+ "cloud_encryption",
  "collections",
  "fail 0.5.0",
  "futures 0.3.15",
@@ -6910,6 +6933,7 @@ dependencies = [
  "bytes",
  "causal_ts",
  "cdc",
+ "cloud_encryption",
  "codec",
  "collections",
  "concurrency_manager",
@@ -7520,6 +7544,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap 2.33.0",
+ "cloud_encryption",
  "dashmap 4.0.2",
  "file_system",
  "flate2",

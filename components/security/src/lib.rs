@@ -11,6 +11,7 @@ use std::{
     time::SystemTime,
 };
 
+use cloud_encryption::MasterKey;
 use collections::HashSet;
 use encryption::EncryptionConfig;
 use grpcio::{
@@ -33,6 +34,7 @@ pub struct SecurityConfig {
     pub cert_allowed_cn: HashSet<String>,
     pub redact_info_log: Option<bool>,
     pub encryption: EncryptionConfig,
+    pub master_key: cloud_encryption::MasterKeyConfig,
 }
 
 /// Checks and opens key file. Returns `Ok(None)` if the path is empty.
@@ -124,6 +126,12 @@ impl SecurityConfig {
         }
         *last = Some(this);
         Ok(true)
+    }
+
+    pub fn new_encryption_manager(&self) -> MasterKey {
+        // use a fixed master key for test.
+        let master_key = vec![1u8; 32];
+        MasterKey::new(&master_key)
     }
 }
 

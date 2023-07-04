@@ -20,7 +20,9 @@ use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
 use itertools::Itertools;
-use kvengine::{dfs::S3Fs, table::InnerKey, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag};
+use kvengine::{
+    dfs::S3Fs, table::InnerKey, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
+};
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
 use pd_client::PdClient;
@@ -1458,7 +1460,9 @@ impl BackupCluster {
                 region.target_region.get_end_key(),
                 inner_key_off,
             );
-
+            if let Some(encryption_key) = self.get_keyspace_encryption_key() {
+                meta.set_property(ENCRYPTION_KEY, encryption_key.as_slice());
+            }
             for shard_id in region.backup_shards_id {
                 let shard = self.get_shard(shard_id).unwrap();
                 for (&file_id, file_meta) in shard.meta.all_files() {
@@ -1621,6 +1625,13 @@ impl BackupCluster {
             self.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
         }
         Ok(())
+    }
+
+    fn get_keyspace_encryption_key(&self) -> Option<Vec<u8>> {
+        self.get_sorted_shard(0)
+            .meta
+            .get_property(ENCRYPTION_KEY)
+            .map(|x| x.to_vec())
     }
 }
 
