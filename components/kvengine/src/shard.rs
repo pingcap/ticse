@@ -246,7 +246,7 @@ impl Shard {
         } else {
             pending_ops.truncate_ts = Some(truncate_ts);
         }
-        return true;
+        true
     }
 
     pub(crate) fn set_trim_over_bound(&self, val: &[u8]) -> bool {
