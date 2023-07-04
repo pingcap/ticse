@@ -212,6 +212,9 @@ impl Shard {
         }
     }
 
+    // Returns 2 bools. The first bool indicates whether the shard state needs to be
+    // refreshed, e.g. compaction priority. The second bool indicates whether
+    // the mem table needs to be switched.
     pub(crate) fn set_pending_op_and_property(&self, key: &str, val: &[u8]) -> (bool, bool) {
         let (need_refresh_state, need_switch_mem_table) = self.set_pending_op_inner(key, val, true);
         if need_refresh_state {
@@ -228,9 +231,10 @@ impl Shard {
         (need_refresh_state, need_switch_mem_table)
     }
 
-    // Returns 2 bools. The first bool indicates whether the there is a real change
-    // refreshed. The second bool indicates whether the mem table needs to be
-    // switched.
+    // Returns 2 bools. The first bool indicates whether the there is a real change,
+    // so that the corresponding "property" needs to be refreshed, and the state of
+    // the shard also needs to be refreshed (e.g. compaction priority). The second
+    // bool indicates whether the mem table needs to be switched.
     pub(crate) fn set_pending_op_inner(
         &self,
         key: &str,
