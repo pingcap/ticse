@@ -210,6 +210,7 @@ fn i_to_val(i: usize) -> Vec<u8> {
 
 fn i_to_key_with_prefix(prefix: &[u8], i: usize) -> Vec<u8> {
     let mut key = prefix.to_vec();
-    key.extend_from_slice(&format!("key_{:06}", i).into_bytes());
+    // load_data will parse table id from key
+    key.extend_from_slice(&format!("t_{:08}_key_{:06}", i, i).into_bytes());
     key
 }
