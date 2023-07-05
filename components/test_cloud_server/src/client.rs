@@ -465,7 +465,7 @@ impl ClusterClient {
         panic!("{} commit failed {:?}", region_id, store_id_errors,);
     }
 
-    // TODO: eliminate duplicated codes for handling request & region errors.
+    // TODO: eliminate duplicated codes for handling network & region errors.
     pub fn kv_check_txn_status(
         &mut self,
         primary_key: &[u8],
@@ -497,13 +497,12 @@ impl ClusterClient {
             // TODO: req.set_verify_is_primary
             let result = client.kv_check_txn_status(&req);
             if result.is_err() {
-                let err_msg = format!(
+                last_err = Some(box_err!(
                     "{} kv_check_txn_status error: {:?}",
                     tag,
-                    result.unwrap_err(),
-                );
-                warn!("{}", err_msg);
-                last_err = Some(box_err!("{}", err_msg));
+                    result.unwrap_err()
+                ));
+                warn!("{:?}", last_err);
                 sleep(Duration::from_millis(100));
                 self.update_cache_by_id(region_id, None);
                 continue;
@@ -512,16 +511,19 @@ impl ClusterClient {
             let resp = result.unwrap();
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
-                let err_msg = format!("{} kv_check_txn_status: region_err {:?}", tag, region_err);
-                warn!("{}", err_msg);
-                last_err = Some(box_err!("{}", err_msg));
+                last_err = Some(box_err!(
+                    "{} kv_check_txn_status: region_err {:?}",
+                    tag,
+                    region_err
+                ));
+                warn!("{:?}", last_err);
                 if self.handle_retryable_error(region_id, region_err) {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     continue;
                 }
-                panic!("{}", err_msg);
+                panic!("{:?}", last_err);
             }
 
             return Ok(resp);
@@ -529,7 +531,7 @@ impl ClusterClient {
         panic!("{} kv_check_txn_status failed {:?}", tag, last_err.unwrap());
     }
 
-    // TODO: eliminate duplicated codes for handling request & region errors.
+    // TODO: eliminate duplicated codes for handling network & region errors.
     // TODO: support lite: resolve single lock when number of keys is small.
     pub fn kv_resolve_lock(
         &mut self,
@@ -559,9 +561,12 @@ impl ClusterClient {
             }
             let result = client.kv_resolve_lock(&req);
             if result.is_err() {
-                let err_msg = format!("{} kv_resolve_lock error: {:?}", tag, result.unwrap_err(),);
-                warn!("{}", err_msg);
-                last_err = Some(box_err!("{}", err_msg));
+                last_err = Some(box_err!(
+                    "{} kv_resolve_lock error: {:?}",
+                    tag,
+                    result.unwrap_err()
+                ));
+                warn!("{:?}", last_err);
                 sleep(Duration::from_millis(100));
                 self.update_cache_by_id(region.id(), None);
                 continue;
@@ -570,16 +575,19 @@ impl ClusterClient {
             let resp = result.unwrap();
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
-                let err_msg = format!("{} kv_resolve_lock: region_err {:?}", tag, region_err);
-                warn!("{}", err_msg);
-                last_err = Some(box_err!("{}", err_msg));
+                last_err = Some(box_err!(
+                    "{} kv_resolve_lock: region_err {:?}",
+                    tag,
+                    region_err
+                ));
+                warn!("{:?}", last_err);
                 if self.handle_retryable_error(region.id(), region_err) {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     continue;
                 }
-                panic!("{}", err_msg);
+                panic!("{:?}", last_err);
             }
 
             if resp.has_error() {
@@ -768,7 +776,7 @@ impl ClusterClient {
         self.lock_resolver.as_mut().unwrap()
     }
 
-    // Note: we only support optimistic transactions by now.
+    // Note: only support optimistic transactions by now.
     // TODO: support pessimistic transactions.
     fn handle_key_errors(
         &mut self,
@@ -820,13 +828,13 @@ impl ClusterClient {
                 tag, start_ts, lock
             );
 
-            // If an optimistic transaction encounters a lock with larger TS, this
+            // If an optimistic transaction encounters a lock with larger ts, this
             // transaction will certainly fail due to a WriteConflict error.
             // So we can construct and return an error here early.
             // Pessimistic transactions don't need such an optimization. If this key needs a
             // pessimistic lock, TiKV will return a PessimisticLockNotFound
             // error directly if it encounters a different lock. Otherwise,
-            // TiKV returns lock.TTL = 0, and we still need to resolve the lock.
+            // TiKV returns lock.ttl = 0, and we still need to resolve the lock.
             if lock.txn_id > start_ts && !is_pessimistic {
                 let write_conflict = kvrpcpb::WriteConflict {
                     start_ts,

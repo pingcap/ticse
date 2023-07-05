@@ -22,7 +22,7 @@ fn test_resolve_lock() {
     }
     cluster.wait_pd_region_min_count(split_keys.len() + 1);
 
-    // Test for prewrite.
+    // Test for kv_prewrite.
     {
         let mut mutations = vec![];
         for i in 0..10 {
@@ -62,6 +62,7 @@ fn test_resolve_lock() {
         let mut client1 = cluster.new_client();
         let key0 = keys[5].clone();
         let handle = thread::spawn(move || {
+            // `get_key` should wait until committed, and get the committed value.
             let (val, _) = client1.must_get_key(&key0, put_time);
             assert_eq!(val, i_to_val(35));
         });

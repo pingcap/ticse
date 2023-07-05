@@ -9,7 +9,7 @@ use std::{
 use kvproto::kvrpcpb;
 use rfstore::store::RegionIdVer;
 use tikv::storage::mvcc::TimeStamp;
-use tikv_util::{box_err, debug, error, time::Instant};
+use tikv_util::{box_err, debug, time::Instant};
 
 use crate::{
     client::{ClusterClient, Error, Result},
@@ -29,18 +29,18 @@ impl TxnStatus {
         self.ttl == 0 && self.commit_ts > 0
     }
 
-    /// `is_cacheable` checks whether the transaction status is certain. True
-    /// will be returned if its status is certain:
+    /// `is_cacheable` checks whether the transaction status is certain, and can
+    /// be cached.
     ///
     /// If transaction is already committed, the result could be cached.
     /// Otherwise:
-    ///   If l.LockType is pessimistic lock type:
-    ///   - if its primary lock is pessimistic too, the check txn status result
+    ///   If l.lock_type is pessimistic lock type:
+    ///   - If its primary lock is pessimistic too, the check txn status result
     ///     should not be cached.
-    ///   - if its primary lock is prewrite lock type, the check txn status
+    ///   - If its primary lock is prewrite lock type, the check txn status
     ///     could be cached.
-    ///   If l.lockType is prewrite lock type:
-    ///   - always cache the check txn status result.
+    ///   If l.lock_type is prewrite lock type:
+    ///   - Always cache the check txn status result.
     ///
     /// For prewrite locks, their primary keys should ALWAYS be the correct one
     /// and will NOT change.
@@ -56,6 +56,13 @@ impl TxnStatus {
                     | kvrpcpb::Action::TtlExpireRollback
             )
     }
+
+    pub fn use_async_commit(&self) -> bool {
+        match self.primary_lock.as_ref() {
+            Some(primary_lock) => primary_lock.use_async_commit,
+            None => false,
+        }
+    }
 }
 
 pub struct ResolveLocksOptions {
@@ -66,7 +73,7 @@ pub struct ResolveLocksOptions {
 
 #[derive(Default)]
 pub struct ResolveLockResult {
-    /// Minimum duration until one lock expire.
+    /// Minimum duration until locks expire.
     until_expire_ms: Option<i64>,
     // TODO: ignore_locks, access_locks.
 }
@@ -104,13 +111,14 @@ impl LockResolver {
 
     pub fn resolve_locks(&mut self, opts: ResolveLocksOptions) -> Result<ResolveLockResult> {
         let mut res = ResolveLockResult::default();
-        // TODO: put it in LockResolver and share by all txns.
+        // TODO: use a LRU cache and put it in LockResolver to share with all txns.
         let mut clean_txns: CleanTxnsMap = CleanTxnsMap::new();
 
         // TODO: optimize for read.
         for lock in opts.locks {
             let status = self.resolve_single_lock(&lock, opts.caller_start_ts, &mut clean_txns)?;
             debug!("resolve_single_lock: lock {:?}, status {:?}", lock, status);
+            // `status.ttl != 0` means the lock is not resolved.
             if status.ttl != 0 {
                 let until_expire = self.lock_until_expired(lock.txn_id, status.ttl);
                 res.update(until_expire);
@@ -134,9 +142,9 @@ impl LockResolver {
             return Ok(status);
         }
 
-        // ttl == 0 means lock is committed or rollbacked, do resolve lock.
+        // `ttl == 0` means lock is committed or rollbacked, do resolve lock.
         let clean_regions = clean_txns.entry(lock.txn_id).or_default();
-        if status.primary_lock.is_some() && status.primary_lock.as_ref().unwrap().use_async_commit {
+        if status.use_async_commit() {
             // TODO: resolve async commit lock
             panic!("resolve async commit lock not implemented");
         }
@@ -166,8 +174,8 @@ impl LockResolver {
         let current_ts = if lock.ttl == 0 {
             // NOTE: lock.ttl == 0 is a special protocol!!!
             // When the pessimistic txn prewrite meets locks of a txn, it should resolve the
-            // lock **unconditionally**. In this case, TiKV use lock TTL = 0 to
-            // notify TiDB, and TiDB should resolve the lock! Set currentTS to
+            // lock **unconditionally**. In this case, TiKV use lock.ttl = 0 to
+            // notify that we should resolve the lock! Set current_ts to
             // max uint64 to make the lock expired.
             u64::MAX
         } else {
@@ -192,16 +200,17 @@ impl LockResolver {
                     last_err = Some(err);
                     if self.lock_is_expired(lock.txn_id, lock.ttl) {
                         // For pessimistic lock resolving, if the primary lock does not exist and
-                        // rollbackIfNotExist is true, the Action_LockNotExistDoNothing will be
+                        // rollback_if_not_exist is true, the Action::LockNotExistDoNothing will be
                         // returned as the status.
                         rollback_if_not_exist = true;
                         continue;
                     } else {
                         // For the Rollback statement from user, the pessimistic locks will be
                         // rollbacked and the primary key in store has no related information. There
-                        // are possibilities that some other transactions do checkTxnStatus on these
-                        // locks and they will be blocked ttl time, so let the transaction retries
-                        // to do pessimistic lock if txn not found and the lock does not expire yet.
+                        // are possibilities that some other transactions do check_txn_status on
+                        // these locks and they will be blocked by waiting ttl time, so let the
+                        // transaction retries to do pessimistic lock if txn
+                        // not found and the lock does not expire yet.
                         if lock.lock_type == kvrpcpb::Op::PessimisticLock {
                             return Ok(TxnStatus {
                                 ttl: lock.ttl,
@@ -222,8 +231,8 @@ impl LockResolver {
     }
 
     /// `get_txn_status` sends the CheckTxnStatus request to the TiKV server.
-    /// When rollbackIfNotExist is false, the caller should be careful with the
-    /// TxnNotFound error.
+    /// When rollback_if_not_exist is false, the caller should be careful with
+    /// the TxnNotFound error.
     fn get_txn_status(
         &mut self,
         txn_id: u64,
@@ -266,9 +275,11 @@ impl LockResolver {
             // TODO: Handle primary mismatch error.
             // Current version of kvproto don't have this kind of error.
 
-            let err_msg = format!("txn {} get_txn_status error: {:?}", txn_id, key_err);
-            error!("{}", err_msg);
-            return Err(box_err!("{}", err_msg));
+            return Err(box_err!(
+                "txn {} get_txn_status error: {:?}",
+                txn_id,
+                key_err
+            ));
         }
 
         let mut status = TxnStatus {
@@ -276,7 +287,7 @@ impl LockResolver {
             primary_lock: resp.has_lock_info().then_some(resp.take_lock_info()),
             ..Default::default()
         };
-        if status.primary_lock.is_some() && status.primary_lock.as_ref().unwrap().use_async_commit {
+        if status.use_async_commit() {
             // TODO: support async commit
             panic!("async commit not implemented");
         } else if resp.lock_ttl != 0 {
@@ -297,7 +308,7 @@ impl LockResolver {
         last_ts.physical() >= lock_ts.physical() + ttl
     }
 
-    // Seconds until lock expired.
+    // Milliseconds until lock expired.
     // <= 0 when lock has expired.
     fn lock_until_expired(&self, lock_ts: u64, ttl: u64) -> i64 {
         let last_ts = self.cluster_client.get_ts();

@@ -1927,6 +1927,7 @@ impl PdClient for TestPdClient {
                 (current_physical, (count - 1) as u64)
             } else {
                 // Add to logical part if in the same physical millisecond.
+                // Also tolerate system clock fall back.
                 (old_ts.physical(), old_ts.logical() + count as u64)
             };
 
