@@ -114,7 +114,7 @@ impl Shard {
         range: ShardRange,
         opt: Arc<Options>,
     ) -> Self {
-        let mut shard = Self {
+        let shard = Self {
             engine_id,
             id: props.shard_id,
             ver,
@@ -137,7 +137,25 @@ impl Shard {
             compaction_priority: RwLock::new(None),
             parent_snap: RwLock::new(None),
         };
-        shard.init_pending_ops();
+        {
+            let mut pending_ops = shard.pending_ops.write().unwrap();
+            if let Some(val) = get_shard_property(DEL_PREFIXES_KEY, props) {
+                let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.inner_key_off);
+                del_prefixes.schedule_at = shard.gen_rand_schedule_del_range_time();
+                pending_ops.del_prefixes = Arc::new(del_prefixes);
+            }
+            if let Some(val) = get_shard_property(TRUNCATE_TS_KEY, props) {
+                // when load shard from Meta, the value maybe empty.
+                if !val.is_empty() {
+                    pending_ops.truncate_ts = Some(TruncateTs::unmarshal(&val));
+                }
+            }
+            if let Some(val) = get_shard_property(TRIM_OVER_BOUND, props) {
+                if !val.is_empty() {
+                    pending_ops.trim_over_bound = true;
+                }
+            }
+        }
         shard
     }
 
@@ -212,96 +230,46 @@ impl Shard {
         now + delay
     }
 
-    pub(crate) fn init_pending_ops(&mut self) {
-        for property in self.properties.m.iter() {
-            self.set_pending_op_inner(property.key(), property.value(), false);
-        }
+    pub(crate) fn merge_del_prefix(&self, val: &[u8]) {
+        let mut pending_ops = self.pending_ops.write().unwrap();
+        let mut del_prefixes = (*pending_ops.del_prefixes).merge(val);
+        del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
+        pending_ops.del_prefixes = Arc::new(del_prefixes);
     }
 
-    pub(crate) fn set_pending_op_and_property(&self, key: &str, val: &[u8]) -> (bool, bool) {
-        let (need_refresh_state, need_switch_mem_table) = self.set_pending_op_inner(key, val, true);
-        if need_refresh_state {
-            match key {
-                DEL_PREFIXES_KEY => {
-                    self.properties.set(
-                        key,
-                        &self.pending_ops.read().unwrap().del_prefixes.marshal(),
-                    );
-                }
-                _ => self.properties.set(key, val),
+    pub(crate) fn set_truncate_ts(&self, val: &[u8]) -> bool {
+        let mut pending_ops = self.pending_ops.write().unwrap();
+        let truncate_ts = TruncateTs::unmarshal(val);
+        if let Some(curr_truncate_ts) = pending_ops.truncate_ts {
+            if curr_truncate_ts <= truncate_ts {
+                warn!("ignore another PiTR before the current one has completed"; "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts, "shard" => ?self.tag());
+                return false;
+            } else {
+                warn!("overwrite truncate_ts";"current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts, "shard" => ?self.tag());
+                pending_ops.truncate_ts = Some(truncate_ts);
             }
+        } else {
+            pending_ops.truncate_ts = Some(truncate_ts);
         }
-        (need_refresh_state, need_switch_mem_table)
+        true
     }
 
-    // Returns 2 bools. The first bool indicates whether the there is a real change
-    // refreshed. The second bool indicates whether the mem table needs to be
-    // switched.
-    pub(crate) fn set_pending_op_inner(
-        &self,
-        key: &str,
-        val: &[u8],
-        merge_del_prefix: bool,
-    ) -> (bool, bool) {
-        match key {
-            DEL_PREFIXES_KEY => {
-                let mut pending_ops = self.pending_ops.write().unwrap();
-                let mut del_prefixes = if merge_del_prefix {
-                    let del_prefixes = (*pending_ops.del_prefixes).clone();
-                    del_prefixes.merge(val)
-                } else {
-                    DeletePrefixes::unmarshal(val, self.inner_key_off)
-                };
-                del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
-                let data = self.get_data();
-                let mem_tbl = data.get_writable_mem_table();
-                let writable_mem_table_has_data_in_deleted_prefix = del_prefixes
-                    .inner_delete_ranges()
-                    .any(|(start, end)| mem_tbl.has_data_in_range(start, end));
-                pending_ops.del_prefixes = Arc::new(del_prefixes);
-                (true, writable_mem_table_has_data_in_deleted_prefix)
-            }
-            TRUNCATE_TS_KEY => {
-                if !val.is_empty() {
-                    let mut pending_ops = self.pending_ops.write().unwrap();
-                    let truncate_ts = TruncateTs::unmarshal(val);
-                    if let Some(curr_truncate_ts) = pending_ops.truncate_ts {
-                        if curr_truncate_ts <= truncate_ts {
-                            warn!("ignore another PiTR before the current one has completed"; "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts, "shard" => ?self.tag());
-                            return (false, false);
-                        } else {
-                            warn!("overwrite truncate_ts";"current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts, "shard" => ?self.tag());
-                            pending_ops.truncate_ts = Some(truncate_ts);
-                        }
-                    } else {
-                        pending_ops.truncate_ts = Some(truncate_ts);
-                    }
-                    let data = self.get_data();
-                    let mem_tbl = data.get_writable_mem_table();
-                    let writable_mem_table_need_truncate_ts =
-                        mem_tbl.data_max_ts() > truncate_ts.inner();
-                    return (true, writable_mem_table_need_truncate_ts);
-                }
-                (false, false)
-            }
-            TRIM_OVER_BOUND => {
-                let mut pending_ops = self.pending_ops.write().unwrap();
-                if !val.is_empty() {
-                    pending_ops.trim_over_bound = true;
-                    return (true, false);
-                }
-                (false, false)
-            }
-            MANUAL_MAJOR_COMPACTION => {
-                let mut pending_ops = self.pending_ops.write().unwrap();
-                if !val.is_empty() {
-                    pending_ops.manual_major_compaction = true;
-                    return (true, false);
-                }
-                (false, false)
-            }
-            _ => (false, false),
+    pub(crate) fn set_trim_over_bound(&self, val: &[u8]) -> bool {
+        let mut pending_ops = self.pending_ops.write().unwrap();
+        if !val.is_empty() {
+            pending_ops.trim_over_bound = true;
+            return true;
         }
+        false
+    }
+
+    pub(crate) fn set_manual_major_compaction(&self, val: &[u8]) -> bool {
+        let mut pending_ops = self.pending_ops.write().unwrap();
+        if !val.is_empty() {
+            pending_ops.manual_major_compaction = true;
+            return true;
+        }
+        false
     }
 
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
