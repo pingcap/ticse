@@ -18,9 +18,9 @@ After `rfstore` initialization, `TikvServer` will save the `RaftRouter` and pass
 
 The main task of start is to run three types of workers:
 
-- RaftWorker: runs the raftstore thread, which is responsible for handling primary tasks of rfstore. See [raftstore](https://github.com/tidbcloud/cloud-storage-engine/blob/78cff98b979e041edb71b2b5057f5f3029ba6d8c/components/rfstore/src/store/store_fsm.rs#L203)
+- RaftWorker: runs the raftstore thread, which is responsible for handling primary tasks of rfstore and sending leader peer messages to follower peers. See [raftstore](https://github.com/tidbcloud/cloud-storage-engine/blob/78cff98b979e041edb71b2b5057f5f3029ba6d8c/components/rfstore/src/store/store_fsm.rs#L203)
 - ApplyWorker: runs the apply thread, which is responsible for applying committed raft log to kvengine(data). See [apply](https://github.com/tidbcloud/cloud-storage-engine/blob/78cff98b979e041edb71b2b5057f5f3029ba6d8c/components/rfstore/src/store/store_fsm.rs#L216)
-- IoWorker: runs the raft_io thread, which is responsible for persisting raft log and transmit raft messages to other peers. See [raft_io](https://github.com/tidbcloud/cloud-storage-engine/blob/78cff98b979e041edb71b2b5057f5f3029ba6d8c/components/rfstore/src/store/store_fsm.rs#L186).
+- IoWorker: runs the raft_io thread, which is responsible for persisting raft log and send follower peer messages to leader peer. See [raft_io](https://github.com/tidbcloud/cloud-storage-engine/blob/78cff98b979e041edb71b2b5057f5f3029ba6d8c/components/rfstore/src/store/store_fsm.rs#L186).
 
 # 3. RaftWorker main loop
 
@@ -48,10 +48,9 @@ Process the `PeerMsg` messages in the inboxes. `PeerMsgHandler` will be created 
 - `RaftMessage` to step raft state.
 - `RaftCommand` to propose raft command.
 - `ApplyResult` is a post-process after apply, see [Applier::handle_raft_committed_entries](https://github.com/tidbcloud/cloud-storage-engine/blob/83524f9c95e5cac9898aca345136c519abdcb4aa/components/rfstore/src/store/apply.rs#L1038). If shard meta changes (split/merge/conf change) or if the peer already has pending messages, the apply result will be pushed to the `pending_apply_result` and send the result to store FSM for handling. Otherwise, [Peer::post_apply](https://github.com/tidbcloud/cloud-storage-engine/blob/d6c209b873cd250af2f0000e2c66fd134c0207f6/components/rfstore/src/store/peer.rs#L2192) will be called to update the raft committed index and update stale read progress.
-- `CasualMessage` to implement custom functions through raft, such as restore shard or split region.
+- `CasualMessage` to implement custom functions through raft, such as restore shard, split region or trim overbound.
 - ChangeSet related messages.
 - `Persisted` is callbacks messages from IoWorker after message sent to peer.
-- `TriggerTrimOverBound` to proposes a new raft trim_over_bound command. 
 
 ## 3.4 handle_raft_ready
 
@@ -83,4 +82,4 @@ Main loop see [ApplyWorker::run](https://github.com/tidbcloud/cloud-storage-engi
 raft_io thread loop receives ready messages from channel and create `IoTask` to handle them. See [IoWorker::run](https://github.com/tidbcloud/cloud-storage-engine/blob/78cff98b979e041edb71b2b5057f5f3029ba6d8c/components/rfstore/src/store/peer_worker.rs#L390).
 
 - Persist task.raft_wb to WAL. See [RfEngineCore::persist](https://github.com/tidbcloud/cloud-storage-engine/blob/78cff98b979e041edb71b2b5057f5f3029ba6d8c/components/rfstore/src/store/peer_worker.rs#L416)
-- Transmit raft messages to other peers and send `PeerMsg::Persisted` to raftworker to save raft state. See [PeerMsgHandler::on_persisted](https://github.com/tidbcloud/cloud-storage-engine/blob/6106a6b05c0965d7adbdbd5b033fae52cd694a0b/components/rfstore/src/store/peer_fsm.rs#L1454).
+- Transmit follower peer messages to leader peer and send `PeerMsg::Persisted` to raftworker to update raft state. See [PeerMsgHandler::on_persisted](https://github.com/tidbcloud/cloud-storage-engine/blob/6106a6b05c0965d7adbdbd5b033fae52cd694a0b/components/rfstore/src/store/peer_fsm.rs#L1454).
