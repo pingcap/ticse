@@ -13,7 +13,7 @@ use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
 };
-use tikv_util::HandyRwLock;
+use tikv_util::{info, HandyRwLock};
 
 use crate::client::{ClusterClient, RefStore, RequestOptions, Result};
 
@@ -390,9 +390,14 @@ impl KeyspaceRefStores {
         if let Some(keyspace_backup) = keyspace_backup {
             *target_ref_store = keyspace_backup.clone();
         } else {
-            // TODO: test for key not found. Clear ref store will not do the verification
-            // actually.
+            info!(
+                "keyspace {} not found in backup {}, set target_ref_store to all none",
+                source_keyspace_id, backup_name
+            );
             target_ref_store.clear();
+            for v in target_ref_store.values_mut() {
+                *v = None;
+            }
         }
     }
 
