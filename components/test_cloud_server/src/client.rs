@@ -97,6 +97,10 @@ pub struct ClusterClient {
     pub(crate) regions: HashMap<u64, RawRegion>,
     pub(crate) ref_store: Arc<Mutex<RefStore>>,
     pub(crate) max_ts: AtomicU64,
+
+    // `lock_resolver` embed a `ClusterClient` to reuse methods to communicate with tikv-server.
+    // So we need the `Option<Box>` to resolve circular dependency.
+    // TODO: separate methods of RPCs (kv_xxx) from ClusterClient.
     pub(crate) lock_resolver: Option<Box<LockResolver>>,
 }
 
