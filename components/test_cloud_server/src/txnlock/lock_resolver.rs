@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Mutex,
+    thread,
     time::Duration,
 };
 
@@ -215,6 +216,14 @@ impl LockResolver {
                             });
                         }
                     }
+
+                    // Handle TxnNotFound error.
+                    // get_txn_status() returns it when the secondary locks exist while the primary
+                    // lock doesn't. This is likely to happen in the concurrently prewrite when
+                    // secondary regions success before the primary region.
+                    // Backoff and retry.
+                    // TODO: use a backoff object through the whole process.
+                    thread::sleep(Duration::from_millis(100));
                 }
                 Err(err) => return Err(err),
             }
