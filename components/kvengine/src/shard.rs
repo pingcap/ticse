@@ -269,6 +269,7 @@ impl Shard {
             pending_ops.manual_major_compaction = true;
             return true;
         }
+        pending_ops.manual_major_compaction = false;
         false
     }
 
