@@ -2138,17 +2138,6 @@ fn compact_truncate_ts(
     .map(|file| (file.id, file))
     .collect();
 
-    let get_value_ts = |cf: usize, value: &table::Value| -> u64 {
-        if cf == LOCK_CF && !value.is_deleted() {
-            let lock = txn_types::Lock::parse(value.get_value()).unwrap_or_else(|err| {
-                panic!("failed to parse lock from value {:?}: {:?}", value, err);
-            });
-            lock.ts.into_inner()
-        } else {
-            value.version
-        }
-    };
-
     let mut deletes = vec![];
     let mut creates = vec![];
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
@@ -2173,9 +2162,7 @@ fn compact_truncate_ts(
                         let value = iter.value();
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                         // TODO: handle async commit
-                        // TODO: keep entries of LOCK_CF
-                        // if cf == LOCK_CF || value.version <= truncate_ts {
-                        if get_value_ts(cf, &value) <= truncate_ts {
+                        if cf == LOCK_CF || value.version <= truncate_ts {
                             builder.add(cf, key, &value, None);
                         }
                         iter.next_all_version();
@@ -2199,9 +2186,7 @@ fn compact_truncate_ts(
                 let value = iter.value();
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                 // TODO: handle async commit
-                // TODO: keep entries of LOCK_CF
-                // if cf as usize == LOCK_CF || value.version <= truncate_ts {
-                if get_value_ts(cf as usize, &value) <= truncate_ts {
+                if cf as usize == LOCK_CF || value.version <= truncate_ts {
                     builder.add(key, &value, None);
                 }
                 iter.next_all_version();
