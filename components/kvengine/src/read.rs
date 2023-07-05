@@ -833,11 +833,13 @@ impl Iterator {
     }
 
     pub fn next(&mut self) {
-        if self.all_versions && self.valid() && self.inner.next_version() {
-            if !self.inner.value().is_deleted() {
-                self.update_item();
-                return;
-            }
+        if self.all_versions
+            && self.valid()
+            && self.inner.next_version()
+            && !self.inner.value().is_deleted()
+        {
+            self.update_item();
+            return;
         }
         self.inner.next();
         self.parse_item();
