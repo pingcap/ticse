@@ -834,8 +834,10 @@ impl Iterator {
 
     pub fn next(&mut self) {
         if self.all_versions && self.valid() && self.inner.next_version() {
-            self.update_item();
-            return;
+            if !self.inner.value().is_deleted() {
+                self.update_item();
+                return;
+            }
         }
         self.inner.next();
         self.parse_item();
@@ -857,11 +859,11 @@ impl Iterator {
                 self.inner.next();
                 continue;
             }
-            self.update_item();
-            if !self.all_versions && self.val.is_deleted() {
+            if self.val.is_deleted() {
                 self.inner.next();
                 continue;
             }
+            self.update_item();
             return;
         }
         self.val = table::Value::new();
