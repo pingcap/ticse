@@ -3,5 +3,4 @@
 //! Handle transactional locks.
 //! Port from https://github.com/tikv/client-go/tree/master/txnkv/txnlock.
 
-pub(crate) mod lock;
 pub(crate) mod lock_resolver;

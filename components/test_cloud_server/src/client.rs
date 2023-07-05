@@ -41,10 +41,7 @@ use tikv_util::{
 
 use crate::{
     must_wait, try_wait,
-    txnlock::{
-        lock::Lock,
-        lock_resolver::{LockResolver, ResolveLocksOptions},
-    },
+    txnlock::lock_resolver::{LockResolver, ResolveLocksOptions},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -787,7 +784,7 @@ impl ClusterClient {
     ) -> Result<()> {
         debug_assert!(!is_pessimistic);
 
-        let mut locks: Vec<Lock> = Vec::with_capacity(key_errors.len());
+        let mut locks: Vec<kvrpcpb::LockInfo> = Vec::with_capacity(key_errors.len());
         for key_err in key_errors {
             let lock = self.handle_single_key_error(tag, start_ts, is_pessimistic, key_err)?;
             locks.push(lock);
@@ -820,9 +817,9 @@ impl ClusterClient {
         start_ts: u64,
         is_pessimistic: bool,
         mut key_err: kvrpcpb::KeyError,
-    ) -> Result<Lock> {
+    ) -> Result<kvrpcpb::LockInfo> {
         if key_err.has_locked() {
-            let lock = Lock::from(key_err.take_locked());
+            let lock = key_err.take_locked();
             debug!(
                 "{} encounters lock, start_ts {}, lock {:?}",
                 tag, start_ts, lock
@@ -834,11 +831,11 @@ impl ClusterClient {
             // Pessimistic transactions don't need such an optimization. If this key needs a
             // pessimistic lock, TiKV will return a PessimisticLockNotFound
             // error directly if it encounters a different lock. Otherwise,
-            // TiKV returns lock.ttl = 0, and we still need to resolve the lock.
-            if lock.txn_id > start_ts && !is_pessimistic {
+            // TiKV returns lock.lock_ttl = 0, and we still need to resolve the lock.
+            if lock.lock_version > start_ts && !is_pessimistic {
                 let write_conflict = kvrpcpb::WriteConflict {
                     start_ts,
-                    conflict_ts: lock.txn_id,
+                    conflict_ts: lock.lock_version,
                     key: lock.key,
                     conflict_commit_ts: 0,
                     reason: kvrpcpb::WriteConflictReason::Optimistic,
