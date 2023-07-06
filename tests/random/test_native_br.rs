@@ -41,6 +41,8 @@ const KEYSPACE_COUNT: usize = 10;
 // file name has a precision of 1 second.
 const INSTANT_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
 
+// TODO: remove `test_random_br` after `test_random_all` implements "data
+// branching".
 #[test]
 fn test_random_br() {
     test_random_br_helper(false, false);
