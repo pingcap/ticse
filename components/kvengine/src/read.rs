@@ -846,7 +846,7 @@ impl Iterator {
                 self.inner.next();
                 continue;
             }
-            if self.val.is_deleted() {
+            if self.inner.value().is_deleted() {
                 self.inner.next();
                 continue;
             }
