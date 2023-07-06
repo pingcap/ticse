@@ -71,6 +71,14 @@ Additionally, it is important to be aware that frequent restore operations can m
 
 See `native_br::backup_worker`.
 
+#### Progress Report
+
+To provide users with restore progress updates, the frontend will generate a progress reporter and pass it to the client-side. During each step of the process, the client-side will invoke the progress reporter's callback function, allowing the frontend to obtain and display the latest progress to users.
+
+Moreover, the frontend will calculate a completion percentage, based on an empirical estimation for the duration of each step.
+
+See `tikv_worker::native_br::RestoreProgressReporter`.
+
 ### Client Side
 
 The client-side code required for restoring a keyspace resides in [`native_br::restore_keyspace`](https://github.com/tidbcloud/cloud-storage-engine/blob/cloud-engine/components/native_br/src/restore_keyspace.rs).
