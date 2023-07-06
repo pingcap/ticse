@@ -1293,7 +1293,6 @@ impl<'a> PeerMsgHandler<'a> {
         } else {
             cs.set_property_value(MANUAL_MAJOR_COMPACTION_DISABLE.to_vec());
         }
-        cs.set_property_merge(true);
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());

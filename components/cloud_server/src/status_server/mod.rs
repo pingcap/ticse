@@ -839,9 +839,10 @@ impl StatusServer {
         rf: RfEngine,
         router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
+        info!("major compact request: {:?}", req);
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
         let path = req.uri().path();
-        if path != "/major_compact" {
+        if path != "/major-compact" {
             return Ok(bad_request_resp("bad request URI"));
         }
         let query = req.uri().query().unwrap_or("");
@@ -1785,13 +1786,4 @@ pub struct TruncateTsConfig {
     pub cluster_id: u64,
     pub ts: u64,
     pub range: Option<(Vec<u8>, Vec<u8>)>, // None means apply to all keyspaces.
-}
-
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-pub struct MajorCompactConfig {
-    pub major_compact: bool,
-    pub keyspace_id: u64,
-    pub region_id: Option<u64>, // If region_id is set, cluster_id will be ignored.
 }
