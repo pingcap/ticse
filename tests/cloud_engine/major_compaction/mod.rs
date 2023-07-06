@@ -15,11 +15,11 @@ use pd_client::PdClient;
 use rand::Rng;
 use rfstore::store::CustomBuilder;
 use test_cloud_server::ServerCluster;
-use tikv_util::{info, time::Instant};
+use tikv_util::time::Instant;
 
 use crate::alloc_node_id;
 
-async fn request_major_compact_on_store(store: Store, query: &str) {
+async fn request_major_compact_on_store(store: &Store, query: &str) {
     let uri = Uri::from_str(&format!(
         "http://{}/major-compact?{}",
         &store.status_address, query
@@ -136,7 +136,9 @@ fn test_major_compaction() {
         .enable_all()
         .build()
         .unwrap();
-    for store in stores {
+
+    // Trigger major compaction on one region.
+    for store in &stores {
         let query = format!(
             "major_compact=true&keyspace_id=1&region_id={}",
             ks1_r1.get_id()
@@ -195,6 +197,25 @@ fn test_major_compaction() {
     assert!(!major_compacted(&cluster, &nodes, ks1_r2.get_id()));
     assert!(!major_compacted(&cluster, &nodes, ks2_r1.get_id()));
     assert!(!major_compacted(&cluster, &nodes, ks2_r2.get_id()));
+
+    // Trigger major compaction on one keyspace.
+    for store in &stores {
+        let query = format!("major_compact=true&keyspace_id=2");
+        runtime.block_on(request_major_compact_on_store(store, &query));
+    }
+    assert!(wait_for_major_compaction(
+        &cluster,
+        &nodes,
+        ks2_r1.get_id(),
+        Duration::from_secs(6)
+    ));
+    assert!(wait_for_major_compaction(
+        &cluster,
+        &nodes,
+        ks2_r2.get_id(),
+        Duration::from_secs(6)
+    ));
+    assert!(!major_compacted(&cluster, &nodes, ks1_r2.get_id()));
 
     cluster.stop();
 }
