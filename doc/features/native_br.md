@@ -65,7 +65,9 @@ Before performing any restore operations, the frontend initiates an **instant ba
 
    To resolve this issue, we must perform an instant backup, say `Bi`, at `T2` before restoring to `B0`. This way, when we restore to the point in time `Tr` (`T1 < Tr < T2`), we can retrieve data `D` from `Bi`.
 
-In addition, it is important to note that instant backups can be expensive if there are frequent restore operations. Therefore, we have a frequency limitation that allows for a maximum of one instant backup per minute.
+In addition, it is important to note that instant backups can be expensive if there are frequent restore operations. Therefore, we have a frequency limitation that allows for a maximum of one instant backup per minute. Restore request will need to wait less than a minute for next instant backup is created.
+
+Additionally, it is important to be aware that frequent restore operations can make instant backups costly. To address this, we have imposed a frequency limitation, allowing for a maximum of one instant backup per minute. Restore requests need to wait for less than a minute for the next instant backup to be created.
 
 See `native_br::backup_worker`.
 
