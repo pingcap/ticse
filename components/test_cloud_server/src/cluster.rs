@@ -35,6 +35,7 @@ use crate::{
     client::{ClusterClient, RefStore},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
+    txnlock::lock_resolver::LockResolver,
 };
 
 #[allow(dead_code)]
@@ -78,6 +79,10 @@ impl ServerCluster {
         }
         cluster.wait_pd_region_min_count(1);
         cluster
+    }
+
+    pub fn get_dfs(&self) -> Option<Arc<dyn Dfs>> {
+        self.dfs.clone()
     }
 
     fn prepare_dfs(config: &TikvConfig) -> Arc<dyn Dfs> {
@@ -292,6 +297,11 @@ impl ServerCluster {
     }
 
     pub fn new_client(&self) -> ClusterClient {
+        self.new_client_opt(true)
+    }
+
+    fn new_client_opt(&self, with_lock_resolver: bool) -> ClusterClient {
+        let lock_resolver = with_lock_resolver.then(|| Box::new(self.new_lock_resolver()));
         ClusterClient {
             pd_client: self.pd_client.clone(),
             channels: self.channels.clone(),
@@ -299,6 +309,7 @@ impl ServerCluster {
             regions: Default::default(),
             ref_store: self.ref_store.clone(),
             max_ts: Default::default(),
+            lock_resolver,
         }
     }
 
@@ -316,6 +327,11 @@ impl ServerCluster {
             store_ids: self.get_stores(),
             lock: self.schedule_lock.clone(),
         }
+    }
+
+    pub fn new_lock_resolver(&self) -> LockResolver {
+        // `with_lock_resolver` must be false, otherwise it will cause dead loop.
+        LockResolver::new(self.new_client_opt(false))
     }
 
     pub fn get_data_stats(&self) -> ClusterDataStats {
@@ -336,6 +352,8 @@ impl ServerCluster {
 pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
     let mut config = TikvConfig::default();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
+    config.storage.api_version = 2;
+    config.storage.enable_ttl = true;
     config.server.cluster_id = 1;
     config.server.addr = node_addr(node_id);
     config.server.status_addr = node_status_addr(node_id);
@@ -358,6 +376,11 @@ pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
     config.rocksdb.max_sub_compactions = 1;
     config.rfengine.target_file_size = ReadableSize::kb(128);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
+
+    // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
+    config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
+    config.server.raft_client_max_backoff = ReadableDuration::millis(250);
+
     config
 }
 

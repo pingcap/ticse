@@ -26,10 +26,10 @@ use rusoto_s3::{
     CopyObjectError, DeleteObjectError, DeleteObjectTaggingError, GetObjectError,
     GetObjectTaggingError, ListObjectsV2Error, PutObjectError, PutObjectTaggingError,
 };
-use tikv_util::{box_err, time::Instant};
+use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
-use crate::dfs::{self, metrics::*, Dfs, Options};
+use crate::dfs::{self, metrics::*, Dfs, Error, Options};
 
 const MAX_RETRY_COUNT: u32 = 9;
 const RETRY_SLEEP_MS: u64 = 500;
@@ -224,7 +224,7 @@ impl S3FsCore {
             RusotoError::Service(_) => true,
             RusotoError::HttpDispatch(_) => true,
             RusotoError::InvalidDnsName(_) => false,
-            RusotoError::Credentials(_) => false,
+            RusotoError::Credentials(cred) => cred.message.contains("Timeout"),
             RusotoError::Validation(_) => false,
             RusotoError::ParseError(_) => false,
             RusotoError::Unknown(resp) => resp.status.is_server_error(),
@@ -272,6 +272,7 @@ impl S3FsCore {
         &self,
         start_after: &str,
         prefix: Option<&str>,
+        max_keys: Option<u32>,
     ) -> crate::dfs::Result<(
         Vec<ListObjectContent>,
         bool,           // has_more. Deprecated, use `next_start_after`
@@ -286,6 +287,9 @@ impl S3FsCore {
             params.put("list-type", "2");
             params.put("start-after", &start_after);
             params.put("prefix", &prefix);
+            if let Some(max_keys) = max_keys {
+                params.put("max-keys", &max_keys.to_string());
+            }
             req.set_params(params);
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
@@ -891,10 +895,10 @@ impl Dfs for S3Fs {
     /// This method should be used by `DfsGc` ONLY to meet GC rules.
     async fn permanently_remove(&self, file_id: u64, _opts: Options) -> crate::dfs::Result<()> {
         if self.is_on_aws() {
-            return Err(box_err!(
+            return Err(Error::Other(format!(
                 "{} permanently_remove is forbidden on AWS",
                 file_id
-            ));
+            )));
         }
 
         self.delete_object(self.file_key(file_id), file_id.to_string())
@@ -909,9 +913,9 @@ impl Dfs for S3Fs {
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
-struct ListObjects {
-    contents: Vec<ListObjectContent>,
-    is_truncated: bool,
+pub struct ListObjects {
+    pub contents: Vec<ListObjectContent>,
+    pub is_truncated: bool,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]

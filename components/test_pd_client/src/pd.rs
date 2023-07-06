@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, RwLock,
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use collections::{HashMap, HashMapEntry, HashSet};
@@ -1208,7 +1208,7 @@ impl TestPdClient {
 
     pub fn must_split_region(
         &self,
-        region: metapb::Region,
+        mut region: metapb::Region,
         policy: pdpb::CheckPolicy,
         keys: Vec<Vec<u8>>,
     ) {
@@ -1218,11 +1218,16 @@ impl TestPdClient {
             } else {
                 1
             };
-        self.split_region(region.clone(), policy, keys);
-        for _ in 1..500 {
+        self.split_region(region.clone(), policy, keys.clone());
+        for i in 1..500 {
             sleep_ms(10);
             if self.get_regions_number() == expect_region_count {
                 return;
+            }
+            if i % 50 == 0 {
+                // Region epoch may have been changed. Refresh every 500ms.
+                region = block_on(self.must_get_region_by_id(region.get_id())).unwrap();
+                self.split_region(region.clone(), policy, keys.clone());
             }
         }
         panic!("region {:?} is still not split.", region);
@@ -1466,6 +1471,21 @@ impl TestPdClient {
 
     pub fn get_all_regions(&self) -> Vec<metapb::Region> {
         self.cluster.rl().regions.values().cloned().collect()
+    }
+
+    fn must_get_region_by_id(&self, region_id: u64) -> PdFuture<metapb::Region> {
+        self.check_bootstrap().unwrap();
+        let region = self
+            .cluster
+            .rl()
+            .get_region_by_id(region_id)
+            .unwrap_or_else(|e| {
+                panic!("failed to get region {}: {:?}", region_id, e);
+            })
+            .unwrap_or_else(|| {
+                panic!("region {} not found", region_id);
+            });
+        Box::pin(ok(region))
     }
 }
 
@@ -1894,12 +1914,22 @@ impl PdClient for TestPdClient {
         assert!(count > 0);
         assert!(count < (1 << TSO_PHYSICAL_SHIFT_BITS));
 
+        let current_physical = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         let mut old_tso = self.tso.load(Ordering::SeqCst);
         loop {
-            let ts: TimeStamp = old_tso.into();
+            let old_ts: TimeStamp = old_tso.into();
 
-            // Add to logical part first.
-            let (mut physical, mut logical) = (ts.physical(), ts.logical() + count as u64);
+            let (mut physical, mut logical) = if current_physical > old_ts.physical() {
+                // Assign to physical part.
+                (current_physical, (count - 1) as u64)
+            } else {
+                // Add to logical part if in the same physical millisecond.
+                // Also tolerate system clock fall back.
+                (old_ts.physical(), old_ts.logical() + count as u64)
+            };
 
             // When logical part is overflow, add to physical part.
             // Moreover, logical part must not less than `count-1`, as the

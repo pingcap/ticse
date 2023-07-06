@@ -1,11 +1,22 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod test_remote_coprocessor;
 mod test_stats;
 
 use std::{thread, time::Duration};
 
-use test_cloud_server::{try_wait, ServerCluster};
+use bytes::Bytes;
+use futures::executor::block_on;
+use kvengine::SnapAccess;
+use kvenginepb::ChangeSet;
+use kvproto::kvrpcpb::{Mutation, Op};
+use pd_client::PdClient;
+use protobuf::Message;
+use test_cloud_server::{must_wait, try_wait, ServerCluster};
+use test_util::init_log_for_test;
+use tikv::storage::{txn::CloudStoreScanner, Scanner};
 use tikv_util::config::ReadableSize;
+use txn_types::{Key, TsSet};
 
 use crate::alloc_node_id;
 
@@ -28,11 +39,11 @@ fn test_engine_auto_switch() {
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {
-    format!("key_{:03}", i).into_bytes()
+    format!("x123key_{:05}", i).into_bytes()
 }
 
 fn i_to_val(i: usize) -> Vec<u8> {
-    format!("val_{:03}", i).into_bytes().repeat(100)
+    format!("val_{:05}", i).into_bytes().repeat(100)
 }
 
 #[test]
@@ -101,6 +112,264 @@ fn test_increasing_put_and_split() {
         }
     }
     cluster.stop()
+}
+
+#[test]
+fn test_cloud_store_reverse_scan() {
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node_id], |_, _| {});
+    let mut client = cluster.new_client();
+    client.put_kv(1..6, i_to_key, i_to_val);
+    let region_id = client.get_region_id(&[]);
+    let engine = cluster.get_kvengine(node_id);
+    let snapshot = engine.get_snap_access(region_id).unwrap();
+    for rev in [true, false] {
+        let lower_bound = Some(Key::from_raw(&i_to_key(2)));
+        let upper_bound = Some(Key::from_raw(&i_to_key(5)));
+        let mut scanner = CloudStoreScanner::new(
+            snapshot.clone(),
+            rev,
+            true,
+            TsSet::Empty,
+            u64::MAX,
+            lower_bound,
+            upper_bound,
+            false,
+        )
+        .unwrap();
+        let mut indices = vec![2, 3, 4];
+        if rev {
+            indices.reverse();
+        }
+        for i in indices {
+            let (key, _) = scanner.next().unwrap().unwrap();
+            assert_eq!(key.into_raw().unwrap(), i_to_key(i));
+        }
+        assert!(scanner.next().unwrap().is_none());
+    }
+}
+
+#[test]
+fn test_snap_marshal() {
+    test_snap_marshal_with_opt(true);
+    test_snap_marshal_with_opt(false);
+}
+
+fn test_snap_marshal_with_opt(enable_inner_key_offset: bool) {
+    init_log_for_test();
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.enable_inner_key_offset = enable_inner_key_offset;
+    });
+    let mut client = cluster.new_client();
+    let keyspace_id_array = api_version::ApiV2::get_keyspace_id("x123".as_bytes());
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id(keyspace_id_array);
+    client.split_keyspace(keyspace_id);
+    client.put_kv(0..100, i_to_key, i_to_val);
+    client.put_kv(100..200, i_to_key, i_to_val);
+    let region_id = client.get_region_id(&i_to_key(0));
+    let kvengine = cluster.get_kvengine(node_id);
+    let check_table_count = |start: Bytes, end: Bytes, check_l0: bool| -> bool {
+        let snap = kvengine.get_snap_access(region_id).unwrap();
+        let (_, cs_bin) = snap.marshal(&[(start, end)], false, false);
+        let mut cs = ChangeSet::default();
+        cs.merge_from_bytes(&cs_bin).unwrap();
+        let cs_snap = cs.get_snapshot();
+        if check_l0 {
+            !cs_snap.get_l0_creates().is_empty()
+        } else {
+            !cs_snap.get_table_creates().is_empty()
+        }
+    };
+    must_wait(
+        || check_table_count(Bytes::from(i_to_key(0)), Bytes::from(i_to_key(500)), true),
+        10,
+        "snapshot table count is zero",
+    );
+    client.put_kv(200..300, i_to_key, i_to_val);
+    client.put_kv(300..400, i_to_key, i_to_val);
+    client.put_kv(400..500, i_to_key, i_to_val);
+    must_wait(
+        || check_table_count(Bytes::from("x123"), Bytes::from("x124"), false),
+        10,
+        "snapshot table count is zero",
+    );
+    cluster.stop();
+}
+
+#[test]
+fn test_cloud_store_reset_range() {
+    test_cloud_store_reset_range_with_opt(true);
+    test_cloud_store_reset_range_with_opt(false);
+}
+
+fn test_cloud_store_reset_range_with_opt(enable_inner_key: bool) {
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.enable_inner_key_offset = enable_inner_key;
+    });
+    let mut client = cluster.new_client();
+
+    let keyspace_id_array = api_version::ApiV2::get_keyspace_id("x123".as_bytes());
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id(keyspace_id_array);
+    client.split_keyspace(keyspace_id);
+
+    client.put_kv(3..10, i_to_key, i_to_val);
+    client.put_kv(30..40, i_to_key, i_to_val);
+
+    let region_id = client.get_region_id("x123".as_bytes());
+    let engine = cluster.get_kvengine(node_id);
+    let snap = engine.get_snap_access(region_id).unwrap();
+    let read_ts = block_on(cluster.get_pd_client().get_tso())
+        .unwrap()
+        .into_inner();
+    let mut scanner = new_scanner(&snap, false, read_ts);
+    let cases = vec![
+        ((9, 10), Some(9), true), // old range is not set should seek.
+        ((10, 19), None, true),   // inner is smaller, should seek.
+        ((19, 25), None, false),
+        ((23, 27), None, true), // none monotonic reset range do not skip seek.
+        ((28, 35), Some(30), false),
+        ((37, 39), Some(37), true),
+        ((40, 70), None, true),  // inner is smaller, should seek.
+        ((70, 80), None, false), // inner is invalid, should not seek.
+    ];
+    for ((start, end), key, seek) in cases {
+        check_scanner(&mut scanner, false, start, end, key, seek);
+    }
+    let mut desc_scanner = new_scanner(&snap, true, read_ts);
+    let desc_cases = vec![
+        ((40, 70), None, true),      // old range is not set should seek.
+        ((37, 40), Some(39), false), // inner is equal to upper, skip seek.
+        ((36, 38), Some(37), true),  // none monotonic reset range do not skip seek.
+        ((23, 27), None, true),      // inner is greater should seek.
+        ((15, 20), None, false),     // inner is at 9, skip seek.
+        ((5, 9), Some(8), false),
+        ((2, 3), None, true),  // inner is greater, should seek.
+        ((0, 2), None, false), // inner is invalid, should not seek.
+    ];
+    for ((start, end), key, seek) in desc_cases {
+        check_scanner(&mut desc_scanner, true, start, end, key, seek);
+    }
+
+    // test lock.
+    let keys_nums = vec![21, 31, 51];
+    let mutations: Vec<Mutation> = keys_nums
+        .iter()
+        .map(|&k_num| {
+            let mut m = Mutation::new();
+            m.key = i_to_key(k_num);
+            m.value = i_to_val(k_num);
+            m.op = Op::Put;
+            m
+        })
+        .collect();
+    let start_ts = block_on(cluster.get_pd_client().get_tso()).unwrap();
+    client.kv_prewrite(mutations, i_to_key(21), start_ts);
+
+    let snap = engine.get_snap_access(region_id).unwrap();
+    let (locked, seeked) = (true, true);
+    let read_ts = block_on(cluster.get_pd_client().get_tso())
+        .unwrap()
+        .into_inner();
+    let mut scanner = new_scanner(&snap, false, read_ts);
+    let lock_cases = vec![
+        ((0, 10), false, seeked),
+        ((10, 20), false, false),
+        ((20, 25), locked, false),
+        ((25, 30), false, seeked),
+        ((30, 40), locked, false),
+        ((55, 60), false, seeked),
+        ((60, 65), false, false),
+        ((70, 85), false, false),
+    ];
+    for ((lower, upper), is_err, seeked) in lock_cases {
+        reset_range(&mut scanner, false, lower, upper);
+        if is_err {
+            scanner.next().unwrap_err();
+        } else {
+            scanner.next().unwrap();
+        }
+        assert_eq!(scanner.take_statistics().lock.seek, seeked as usize);
+    }
+
+    let mut desc_scanner = new_scanner(&snap, true, read_ts);
+    let desc_lock_cases = vec![
+        ((70, 85), false, seeked),
+        ((60, 65), false, false),
+        ((55, 60), false, false),
+        ((30, 40), locked, seeked), // locked(31)
+        ((25, 30), false, seeked),
+        ((20, 25), locked, false), // locked(21)
+        ((10, 20), false, seeked),
+        ((0, 10), false, false),
+    ];
+    for ((lower, upper), is_err, seeked) in desc_lock_cases {
+        reset_range(&mut desc_scanner, true, lower, upper);
+        if is_err {
+            desc_scanner.next().unwrap_err();
+        } else {
+            desc_scanner.next().unwrap();
+        }
+        assert_eq!(desc_scanner.take_statistics().lock.seek, seeked as usize);
+    }
+}
+
+fn new_scanner(snap: &SnapAccess, desc: bool, read_ts: u64) -> CloudStoreScanner {
+    CloudStoreScanner::new(
+        snap.clone(),
+        desc,
+        true,
+        TsSet::Empty,
+        read_ts,
+        None,
+        None,
+        false,
+    )
+    .unwrap()
+}
+
+fn check_scanner(
+    scanner: &mut CloudStoreScanner,
+    desc: bool,
+    start: usize,
+    end: usize,
+    key: Option<usize>,
+    seek: bool,
+) {
+    reset_range(scanner, desc, start, end);
+    if let Some(key) = key {
+        assert_eq!(next_key(scanner), i_to_key(key));
+    } else {
+        assert!(scanner.next().unwrap().is_none());
+    }
+    let stats = scanner.take_statistics();
+    if seek {
+        assert_eq!(stats.write.seek, 1);
+    } else {
+        assert_eq!(stats.write.seek, 0);
+        assert_eq!(stats.lock.seek, 0);
+    }
+}
+
+fn reset_range(scanner: &mut CloudStoreScanner, desc: bool, lower: usize, upper: usize) {
+    scanner
+        .reset_range(
+            desc,
+            Some(Key::from_raw(&i_to_key(lower))),
+            Some(Key::from_raw(&i_to_key(upper))),
+        )
+        .unwrap();
+}
+
+fn next_key(scanner: &mut CloudStoreScanner) -> Vec<u8> {
+    scanner
+        .next()
+        .unwrap()
+        .map(|(k, _)| k.into_raw().unwrap())
+        .unwrap()
 }
 
 fn sleep() {

@@ -17,12 +17,14 @@ use protobuf::Message;
 use crate::{
     table::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
-        memtable::{CfTable, Hint},
+        memtable::{CfTable, Hint, WriteBatch},
         sstable::{InMemFile, L0Table, SsTable},
-        table,
+        table, InnerKey,
     },
     *,
 };
+
+const MEM_DATA_FORMAT_V1: u32 = 1;
 
 pub struct Item<'a> {
     val: table::Value,
@@ -80,8 +82,47 @@ impl SnapAccess {
         change_set: pb::ChangeSet,
         ignore_lock: bool,
     ) -> Self {
-        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, ignore_lock).await);
+        let core =
+            Arc::new(SnapAccessCore::from_change_set(dfs, change_set, None, ignore_lock).await);
         Self { core }
+    }
+
+    pub async fn from_change_set_and_memtable_data(
+        dfs: Arc<dyn dfs::Dfs>,
+        change_set: pb::ChangeSet,
+        wb: &mut WriteBatch,
+    ) -> Self {
+        let wb = if wb.is_empty() { None } else { Some(wb) };
+        let core = Arc::new(SnapAccessCore::from_change_set(dfs, change_set, wb, true).await);
+        Self { core }
+    }
+
+    pub async fn construct_snapshot<'a>(
+        dfs: Arc<dyn dfs::Dfs>,
+        mut mem_table_data: &[u8],
+        snapshot: &[u8],
+    ) -> Result<Self> {
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.merge_from_bytes(snapshot).unwrap();
+        let inner_key_off = change_set.get_snapshot().get_inner_key_off() as usize;
+        let mut wb = crate::table::memtable::WriteBatch::new();
+        if !mem_table_data.is_empty() {
+            let format_version = mem_table_data.get_u32();
+            if format_version != MEM_DATA_FORMAT_V1 {
+                return Err(Error::RemoteRead(format!(
+                    "unsupported mem data format {}",
+                    format_version
+                )));
+            }
+            let rows: Vec<table::Row> = bincode::deserialize(mem_table_data).map_err(|e| {
+                Error::RemoteRead(format!("failed to deserialize mem table data: {}", e))
+            })?;
+            for row in rows {
+                let key = InnerKey::from_outer_key(&row.key, inner_key_off);
+                wb.put(key, 0, &row.user_meta.to_array(), 0, &row.value);
+            }
+        }
+        Ok(Self::from_change_set_and_memtable_data(dfs, change_set, &mut wb).await)
     }
 }
 
@@ -108,6 +149,7 @@ pub struct SnapAccessCore {
     data: ShardData,
     get_hint: Mutex<Hint>,
     blob_table_prefetch_size: usize,
+    deleting_prefixes: Arc<DeletePrefixes>,
 }
 
 impl SnapAccessCore {
@@ -125,16 +167,27 @@ impl SnapAccessCore {
             data,
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
+            deleting_prefixes: shard.get_del_prefixes(),
         }
     }
 
     pub async fn from_change_set(
         dfs: Arc<dyn dfs::Dfs>,
         change_set: pb::ChangeSet,
+        wb: Option<&mut WriteBatch>,
         ignore_lock: bool,
     ) -> Self {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
+        let mem_tbls = vec![CfTable::new()];
+        // FIXME: Iterate over all memtables
+        if let Some(wb) = wb {
+            let mem_tbl = mem_tbls[0].get_cf(WRITE_CF);
+            mem_tbl.put_batch(wb, None, WRITE_CF);
+            // Insert a dummy record, that should be ignored, so that we
+            // don't have to fiddle too much with the code below.
+            ids.insert(0, 0);
+        }
         if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             for l0 in snap.get_l0_creates() {
@@ -152,18 +205,29 @@ impl SnapAccessCore {
         let opts = dfs::Options::new(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
         for (&id, &level) in &ids {
-            let fs = dfs.clone();
             let tx = result_tx.clone();
-            runtime.spawn(async move {
-                let res = fs.read_file(id, opts).await;
-                tx.send(res.map(|data| (id, level, data))).unwrap();
-            });
+            if id == 0 {
+                tx.send(Ok((0, 0, None))).unwrap();
+            } else {
+                let fs = dfs.clone();
+                let tx = result_tx.clone();
+                runtime.spawn(async move {
+                    let res = fs.read_file(id, opts).await;
+                    tx.send(res.map(|data| (id, level, Some(data))))
+                        .map_err(|_| "send file data failed")
+                        .unwrap();
+                });
+            }
             msg_count += 1;
         }
         let mut errors = vec![];
         for _ in 0..msg_count {
             match result_rx.recv().await.unwrap() {
-                Ok((id, level, data)) => {
+                Ok((id, _, None)) => {
+                    assert_eq!(id, 0);
+                }
+                Ok((id, level, Some(data))) => {
+                    assert!(id != 0);
                     let file = InMemFile::new(id, data);
                     if is_blob_file(level) {
                         let blob_table = BlobTable::new(Arc::new(file)).unwrap();
@@ -183,17 +247,13 @@ impl SnapAccessCore {
             }
         }
         if !errors.is_empty() {
-            panic!("errors is not empty");
+            panic!("errors is not empty: {:?}", errors);
         }
         let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()));
         let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs, false);
-        let old_data = shard.get_data();
         let data = ShardData::new(
             shard.range.clone(),
-            old_data.del_prefixes.clone(),
-            old_data.truncate_ts,
-            old_data.trim_over_bound,
-            vec![CfTable::new()],
+            mem_tbls,
             l0s,
             Arc::new(blob_tbls),
             scfs,
@@ -229,10 +289,9 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             inner: self.new_table_iterator(cf, reversed, fill_cache),
-            bound: None,
-            bound_include: false,
             blob_prefetcher: None,
             data,
+            range: None,
         }
     }
 
@@ -244,13 +303,6 @@ impl SnapAccessCore {
         read_ts: Option<u64>,
         fill_cache: bool,
     ) -> Iterator {
-        let read_ts = if let Some(ts) = read_ts {
-            ts
-        } else if CF_MANAGED[cf] && self.managed_ts != 0 {
-            self.managed_ts
-        } else {
-            u64::MAX
-        };
         let blob_prefetcher = Some(BlobPrefetcher::new(
             self.data.blob_tbl_map.clone(),
             self.blob_table_prefetch_size,
@@ -261,32 +313,64 @@ impl SnapAccessCore {
         Iterator {
             all_versions,
             reversed,
-            read_ts,
+            read_ts: self.get_read_ts(cf, read_ts),
             key,
             val: table::Value::new(),
             inner: self.new_table_iterator(cf, reversed, fill_cache),
-            bound: None,
-            bound_include: false,
             blob_prefetcher,
             data,
+            range: None,
         }
     }
 
-    fn fetch_blob(&self, key: &[u8], val: &table::Value) -> Vec<u8> {
-        assert!(val.is_external_link());
-        let blob_link = val.get_external_link();
+    pub fn new_memtable_iterator(
+        &self,
+        cf: usize,
+        reversed: bool,
+        all_versions: bool,
+        read_ts: Option<u64>,
+    ) -> Iterator {
+        let data = self.data.clone();
+        let mut key = BytesMut::new();
+        key.extend_from_slice(data.prefix());
+        Iterator {
+            all_versions,
+            reversed,
+            read_ts: self.get_read_ts(cf, read_ts),
+            key,
+            val: table::Value::new(),
+            inner: self.new_mem_table_iterator(cf, reversed),
+            blob_prefetcher: None,
+            data,
+            range: None,
+        }
+    }
+
+    fn get_read_ts(&self, cf: usize, read_ts: Option<u64>) -> u64 {
+        if let Some(ts) = read_ts {
+            ts
+        } else if CF_MANAGED[cf] && self.managed_ts != 0 {
+            self.managed_ts
+        } else {
+            u64::MAX
+        }
+    }
+
+    fn fetch_blob(&self, key: InnerKey<'_>, val: &table::Value) -> Vec<u8> {
+        assert!(val.is_blob_ref());
+        let blob_ref = val.get_blob_ref();
         let blob_table = self
             .data
             .blob_tbl_map
-            .get(&blob_link.fid)
+            .get(&blob_ref.fid)
             .unwrap_or_else(|| {
                 panic!(
                     "[{}] blob table not found {:?}, blob table id: {}",
-                    self.tag, key, blob_link.fid
+                    self.tag, key, blob_ref.fid
                 )
             });
         blob_table
-            .get(blob_link.offset, blob_link.len)
+            .get(&blob_ref)
             .unwrap_or_else(|e| panic!("[{}] blob table get failed {:?} {:?}", self.tag, key, e))
     }
 
@@ -300,7 +384,7 @@ impl SnapAccessCore {
         }
 
         debug_assert_eq!(self.data.prefix(), &key[..self.data.inner_key_off]);
-        let inner_key = &key[self.data.inner_key_off..];
+        let inner_key = InnerKey::from_outer_key(key, self.data.inner_key_off);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
         item.val = self.get_value(
@@ -310,7 +394,7 @@ impl SnapAccessCore {
             &mut item.path,
             item.owned_val.as_mut().unwrap(),
         );
-        if item.val.is_external_link() {
+        if item.val.is_blob_ref() {
             item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
@@ -320,7 +404,7 @@ impl SnapAccessCore {
     fn get_value(
         &self,
         cf: usize,
-        inner_key: &[u8],
+        inner_key: InnerKey<'_>,
         version: u64,
         path: &mut AccessPath,
         out_val_owner: &mut Vec<u8>,
@@ -330,9 +414,9 @@ impl SnapAccessCore {
             let v = if i == 0 && cf == 0 {
                 // only use hint for the first mem-table and cf 0.
                 let mut hint = self.get_hint.lock().unwrap();
-                tbl.get_with_hint(inner_key, version, &mut hint)
+                tbl.get_with_hint(inner_key.deref(), version, &mut hint)
             } else {
-                tbl.get(inner_key, version)
+                tbl.get(inner_key.deref(), version)
             };
             path.mem_table += 1;
             if v.is_valid() {
@@ -341,7 +425,7 @@ impl SnapAccessCore {
                 return table::Value::decode(out_val_owner.as_slice());
             }
         }
-        let key_hash = farmhash::fingerprint64(inner_key);
+        let key_hash = farmhash::fingerprint64(inner_key.deref());
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
                 let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
@@ -408,6 +492,14 @@ impl SnapAccessCore {
         table::new_merge_iterator(iters, reversed)
     }
 
+    pub fn new_mem_table_iterator(&self, cf: usize, reversed: bool) -> Box<dyn table::Iterator> {
+        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+        for mem_tbl in &self.data.mem_tbls {
+            iters.push(Box::new(mem_tbl.get_cf(cf).new_iterator(reversed)));
+        }
+        table::new_merge_iterator(iters, reversed)
+    }
+
     pub fn get_write_sequence(&self) -> u64 {
         self.write_sequence
     }
@@ -436,10 +528,10 @@ impl SnapAccessCore {
         self.tag.id_ver.ver
     }
 
-    pub(crate) fn contains_in_older_table(&self, key: &[u8], cf: usize) -> bool {
-        let key_hash = farmhash::fingerprint64(key);
+    pub(crate) fn contains_in_older_table(&self, key: InnerKey<'_>, cf: usize) -> bool {
+        let key_hash = farmhash::fingerprint64(key.deref());
         for tbl in &self.data.mem_tbls[1..] {
-            let val = tbl.get_cf(cf).get(key, u64::MAX);
+            let val = tbl.get_cf(cf).get(key.deref(), u64::MAX);
             if val.is_valid() {
                 return !val.is_deleted();
             }
@@ -468,9 +560,9 @@ impl SnapAccessCore {
         false
     }
 
-    fn to_change_set(&self, ranges: &[(Bytes, Bytes)]) -> pb::ChangeSet {
+    fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
-        let mut snap = pb::Snapshot::new();
+        let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
         let data_sequence = if !self.data.l0_tbls.is_empty() {
@@ -487,9 +579,22 @@ impl SnapAccessCore {
         let mut overlapped_count = 0;
         for v in &self.data.l0_tbls {
             count += 1;
+            if ignore_locks {
+                if let Some(cf) = v.get_cf(WRITE_CF) {
+                    if cf.size() == 0 {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
             let mut overlap = false;
-            for (start, end) in ranges {
-                if v.has_data_in_range(start.as_ref(), end.as_ref()) {
+            for (outer_start, outer_end) in outer_ranges {
+                let inner_start =
+                    InnerKey::from_outer_key(outer_start, self.data.range.inner_key_off);
+                let inner_end =
+                    InnerKey::from_outer_end_key(outer_end, self.data.range.inner_key_off);
+                if v.has_data_in_range(inner_start, inner_end) {
                     overlap = true;
                     break;
                 }
@@ -520,9 +625,16 @@ impl SnapAccessCore {
             }
             for v in lh.tables.iter() {
                 count += 1;
+                if ignore_locks && cf == WRITE_CF && v.size() == 0 {
+                    continue;
+                }
                 let mut overlap = false;
-                for (start, end) in ranges {
-                    if v.has_overlap(start.as_ref(), end.as_ref(), false) {
+                for (outer_start, outer_end) in outer_ranges {
+                    let inner_start =
+                        InnerKey::from_outer_key(outer_start, self.data.range.inner_key_off);
+                    let inner_end =
+                        InnerKey::from_outer_end_key(outer_end, self.data.range.inner_key_off);
+                    if v.has_overlap(inner_start, inner_end, false) {
                         overlap = true;
                         break;
                     }
@@ -547,31 +659,34 @@ impl SnapAccessCore {
             count,
             overlapped_count,
         );
-        if overlapped_count > 0 {
-            cs.set_snapshot(snap);
-        }
         cs
     }
 
-    pub fn marshal(&self, ranges: &[(Bytes, Bytes)]) -> Option<(String, Vec<u8>)> {
-        let cs = self.to_change_set(ranges);
-        if !cs.has_snapshot() {
-            return None;
-        }
-        let mut ranges_bytes = Vec::new();
-        for (start, end) in ranges {
-            ranges_bytes.append(start.to_vec().as_mut());
-            ranges_bytes.append(end.to_vec().as_mut());
-        }
-        let ranges_key = hex::encode(ranges_bytes);
-        let key = format!(
-            "{}:{}:{}:{}",
-            cs.shard_id,
-            cs.shard_ver,
-            cs.get_snapshot().data_sequence,
-            ranges_key,
-        );
-        Some((key, cs.write_to_bytes().unwrap()))
+    pub fn marshal(
+        &self,
+        ranges: &[(Bytes, Bytes)],
+        ignore_locks: bool,
+        cache_key: bool,
+    ) -> (String, Vec<u8>) {
+        let cs = self.to_change_set(ranges, ignore_locks);
+        let key = if cache_key {
+            let mut ranges_bytes = Vec::new();
+            for (start, end) in ranges {
+                ranges_bytes.append(start.to_vec().as_mut());
+                ranges_bytes.append(end.to_vec().as_mut());
+            }
+            let ranges_key = hex::encode(ranges_bytes);
+            format!(
+                "{}:{}:{}:{}",
+                cs.shard_id,
+                cs.shard_ver,
+                cs.get_snapshot().data_sequence,
+                ranges_key,
+            )
+        } else {
+            "".to_string()
+        };
+        (key, cs.write_to_bytes().unwrap())
     }
 
     pub fn get_all_files(&self) -> Vec<u64> {
@@ -579,11 +694,11 @@ impl SnapAccessCore {
     }
 
     pub fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
-        let inner_key = &key[self.data.inner_key_off..];
+        let inner_key = InnerKey::from_outer_key(key, self.data.inner_key_off);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
         item.val = self.get_newer_val(cf, inner_key, version, item.owned_val.as_mut().unwrap());
-        if item.val.is_external_link() {
+        if item.val.is_blob_ref() {
             item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
@@ -593,14 +708,14 @@ impl SnapAccessCore {
     fn get_newer_val(
         &self,
         cf: usize,
-        inner_key: &[u8],
+        inner_key: InnerKey<'_>,
         version: u64,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
-        let key_hash = farmhash::fingerprint64(inner_key);
+        let key_hash = farmhash::fingerprint64(inner_key.deref());
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
-            let v = tbl.get_newer(inner_key, version);
+            let v = tbl.get_newer(inner_key.deref(), version);
             if v.is_valid() {
                 out_val_owner.resize(v.encoded_size(), 0);
                 v.encode(out_val_owner.as_mut_slice());
@@ -640,8 +755,8 @@ impl SnapAccessCore {
             }
         }
 
-        let inner_prefix = &prefix[self.data.inner_key_off..];
-        if self.data.del_prefixes.cover_prefix(inner_prefix) {
+        let inner_prefix = InnerKey::from_outer_key(prefix, self.data.inner_key_off);
+        if self.deleting_prefixes.cover_prefix(inner_prefix) {
             return false;
         }
         let mut it = self.new_iterator(0, false, false, Some(u64::MAX), true);
@@ -659,11 +774,16 @@ impl SnapAccessCore {
     // check if the ingest files overlaps with the existing data in the shard.
     pub fn overlap_ingest_files(&self, ingest_files: &IngestFiles) -> bool {
         let table_creates = ingest_files.get_table_creates();
-        let inner_smallest = table_creates.first().unwrap().get_smallest();
-        let inner_biggest = table_creates.last().unwrap().get_biggest();
         let mut tbl_it = self.new_table_iterator(0, false, false);
-        tbl_it.seek(inner_smallest);
-        tbl_it.valid() && tbl_it.key() <= inner_biggest
+        for table_create in table_creates {
+            let inner_smallest = table_create.get_smallest();
+            let inner_biggest = table_create.get_biggest();
+            tbl_it.seek(InnerKey::from_inner_buf(inner_smallest));
+            if tbl_it.valid() && tbl_it.key().deref() <= inner_biggest {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -671,13 +791,12 @@ pub struct Iterator {
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
-    pub key: BytesMut,
+    pub(crate) key: BytesMut,
     val: table::Value,
-    pub inner: Box<dyn table::Iterator>,
-    pub bound: Option<Bytes>,
-    pub bound_include: bool,
+    pub(crate) inner: Box<dyn table::Iterator>,
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
+    range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
 }
 
 impl Iterator {
@@ -690,17 +809,12 @@ impl Iterator {
     }
 
     pub fn val(&mut self) -> &[u8] {
-        if self.val.is_external_link() {
+        if self.val.is_blob_ref() {
             if let Some(prefetcher) = &mut self.blob_prefetcher {
-                let blob_link = self.val.get_external_link();
-                return prefetcher
-                    .get(blob_link.fid, blob_link.offset, blob_link.len)
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "failed to get blob for fid {}, offset {}, len {}, err {:?}",
-                            blob_link.fid, blob_link.offset, blob_link.len, e
-                        )
-                    });
+                let blob_ref = self.val.get_blob_ref();
+                return prefetcher.get(&blob_ref).unwrap_or_else(|e| {
+                    panic!("failed to get blob, blob_ref: {:?}, err: {:?}", blob_ref, e)
+                });
             }
         }
         self.val.get_value()
@@ -719,7 +833,11 @@ impl Iterator {
     }
 
     pub fn next(&mut self) {
-        if self.all_versions && self.valid() && self.inner.next_version() {
+        if self.all_versions
+            && self.valid()
+            && self.inner.next_version()
+            && !self.inner.value().is_deleted()
+        {
             self.update_item();
             return;
         }
@@ -729,7 +847,7 @@ impl Iterator {
 
     fn update_item(&mut self) {
         self.key.truncate(self.data.inner_key_off);
-        self.key.extend_from_slice(self.inner.key());
+        self.key.extend_from_slice(self.inner.key().deref());
         self.val = self.inner.value();
     }
 
@@ -743,11 +861,11 @@ impl Iterator {
                 self.inner.next();
                 continue;
             }
-            self.update_item();
-            if !self.all_versions && self.val.is_deleted() {
+            if self.inner.value().is_deleted() {
                 self.inner.next();
                 continue;
             }
+            self.update_item();
             return;
         }
         self.val = table::Value::new();
@@ -760,7 +878,8 @@ impl Iterator {
         if key.len() <= self.data.inner_key_off {
             self.inner.rewind();
         } else {
-            self.inner.seek(&key[self.data.inner_key_off..]);
+            self.inner
+                .seek(InnerKey::from_outer_key(key, self.data.inner_key_off));
         }
         self.parse_item();
     }
@@ -794,23 +913,91 @@ impl Iterator {
         self.reversed
     }
 
-    pub fn set_bound(&mut self, bound: Bytes, bound_include: bool) {
-        self.bound = Some(bound.slice(self.data.inner_key_off..));
-        self.bound_include = bound_include;
+    // set the new range of the iterator, it the range is monotonic, we can avoid
+    // seek. return true if seek is performed.
+    #[allow(clippy::collapsible_else_if)]
+    pub fn set_range(
+        &mut self,
+        outer_lower_bound_include: Bytes,
+        outer_upper_bound_exclude: Bytes,
+    ) -> bool {
+        let inner_lower_bound =
+            InnerKey::from_outer_key(&outer_lower_bound_include, self.data.inner_key_off);
+        let inner_upper_bound =
+            InnerKey::from_outer_end_key(&outer_upper_bound_exclude, self.data.inner_key_off);
+        let mut seeked = false;
+        // reset monotonic range can be optimized to avoid seek.
+        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound) {
+            // If inner is not valid, the iterator has reached the end, there is no more
+            // data to return, we can avoid the seek.
+            if self.inner.valid() {
+                if self.reversed {
+                    // If the new inner_upper_bound is greater than the current key, we can
+                    // continue to use the current key to iterate backward, avoid the seek.
+                    if self.inner.key() > inner_upper_bound {
+                        self.inner.seek(inner_upper_bound);
+                        seeked = true;
+                    }
+                    // the upper bound is exclusive, so we need to skip the current key.
+                    if self.inner.key() == inner_upper_bound {
+                        self.inner.next();
+                    }
+                } else {
+                    // If the new inner_lower_bound is greater than or equal to the current key,
+                    // we can continue to use the current key to iterate forward, avoid the seek.
+                    if self.inner.key() < inner_lower_bound {
+                        self.inner.seek(inner_lower_bound);
+                        seeked = true;
+                    }
+                }
+            }
+        } else {
+            // always seek if not reset monotonic range.
+            if self.reversed {
+                self.inner.seek(inner_upper_bound);
+                if self.inner.key() == inner_upper_bound {
+                    self.inner.next();
+                }
+            } else {
+                self.inner.seek(inner_lower_bound);
+            }
+            seeked = true;
+        }
+        self.range = Some((outer_lower_bound_include, outer_upper_bound_exclude));
+        self.parse_item();
+        seeked
     }
 
-    pub fn is_inner_key_over_bound(&self) -> bool {
-        if let Some(bound) = &self.bound {
+    fn is_reset_monotonic_range(
+        &self,
+        inner_lower_bound: InnerKey<'_>,
+        inner_upper_bound: InnerKey<'_>,
+    ) -> bool {
+        if let Some((outer_old_lower, outer_old_upper)) = &self.range {
             if self.reversed {
-                if self.bound_include {
-                    self.inner.key() < bound.chunk()
-                } else {
-                    self.inner.key() <= bound.chunk()
-                }
-            } else if self.bound_include {
-                self.inner.key() > bound.chunk()
+                inner_upper_bound
+                    <= InnerKey::from_outer_key(outer_old_lower, self.data.inner_key_off)
             } else {
-                self.inner.key() >= bound.chunk()
+                InnerKey::from_outer_end_key(outer_old_upper, self.data.inner_key_off)
+                    <= inner_lower_bound
+            }
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn is_inner_key_over_bound(&self) -> bool {
+        if let Some((outer_lower, outer_upper)) = &self.range {
+            if self.inner.valid() {
+                if self.reversed {
+                    self.inner.key()
+                        < InnerKey::from_outer_key(outer_lower, self.data.inner_key_off)
+                } else {
+                    self.inner.key()
+                        >= InnerKey::from_outer_end_key(outer_upper, self.data.inner_key_off)
+                }
+            } else {
+                true
             }
         } else if self.reversed {
             self.inner.key() < self.data.inner_start()

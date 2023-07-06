@@ -62,9 +62,13 @@ impl CloudReader {
             if data_iter.key() != raw_key {
                 break;
             }
+
+            debug_assert!(!kvengine::table::is_deleted(data_iter.meta()));
+            // TODO: remove this check, iterator should not return deleted records.
             if kvengine::table::is_deleted(data_iter.meta()) {
                 break;
             }
+
             let user_meta = UserMeta::from_slice(data_iter.user_meta());
             if user_meta.commit_ts < start_ts.into_inner() {
                 // A transaction's commit_ts must be greater than start_ts, if current commit_ts
@@ -205,19 +209,19 @@ impl CloudReader {
         let mut lock_iter =
             self.snapshot
                 .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
-        let bound = if let Some(k) = end {
-            Bytes::from(k.to_raw().unwrap())
+        let lower_bound: Bytes = if let Some(start) = start {
+            Bytes::from(start.to_raw()?)
+        } else {
+            Bytes::copy_from_slice(self.snapshot.get_start_key())
+        };
+        let upper_bound = if let Some(k) = end {
+            Bytes::from(k.to_raw()?)
         } else {
             self.snapshot.clone_end_key()
         };
-        lock_iter.set_bound(bound, false);
-        if let Some(start) = start {
-            let raw_start = start.to_raw()?;
-            lock_iter.seek(&raw_start);
-        } else {
-            lock_iter.seek(self.snapshot.get_start_key());
+        if lock_iter.set_range(lower_bound, upper_bound) {
+            self.statistics.lock.seek += 1;
         }
-        self.statistics.lock.seek += 1;
         while lock_iter.valid() {
             let key = Key::from_raw(lock_iter.key());
             if let Some(end) = end {
@@ -259,6 +263,8 @@ impl CloudReader {
             .new_iterator(WRITE_CF, false, true, None, self.fill_cache);
         it.rewind();
         while it.valid() {
+            debug_assert!(!kvengine::table::is_deleted(it.meta()));
+            // TODO: remove this check, iterator should not return deleted records.
             if kvengine::table::is_deleted(it.meta()) {
                 it.next();
                 continue;
