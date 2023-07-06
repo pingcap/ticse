@@ -610,7 +610,7 @@ fn test_read_iterator_all_versions() {
     let mut expected_keys_iter = expected_keys.iter();
 
     while iter.valid() {
-        let key = i_to_key(expected_keys_iter.next().unwrap().to_owned() as i32, 0);
+        let key = i_to_key(expected_keys_iter.next().unwrap().to_owned(), 0);
         assert_eq!(iter.key(), key.as_bytes());
         assert_eq!(iter.val(), key.repeat(2).as_bytes());
         iter.next();
