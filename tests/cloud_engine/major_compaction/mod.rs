@@ -200,8 +200,8 @@ fn test_major_compaction() {
 
     // Trigger major compaction on one keyspace.
     for store in &stores {
-        let query = format!("major_compact=true&keyspace_id=2");
-        runtime.block_on(request_major_compact_on_store(store, &query));
+        let query = "major_compact=true&keyspace_id=2";
+        runtime.block_on(request_major_compact_on_store(store, query));
     }
     assert!(wait_for_major_compaction(
         &cluster,
