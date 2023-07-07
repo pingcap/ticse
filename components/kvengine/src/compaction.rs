@@ -2508,7 +2508,7 @@ fn compact_for_cf(
 
         // Only consider the versions which are below the minReadTs, otherwise, we might
         // end up discarding the only valid version for a running transaction.
-        if cf == LOCK_CF || val.version <= safe_ts {
+        if (cf == LOCK_CF && !target_lvl != 1) || val.version <= safe_ts {
             // key is the latest readable version of this key, so we simply discard all the
             // rest of the versions.
 
