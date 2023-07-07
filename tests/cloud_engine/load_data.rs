@@ -238,9 +238,7 @@ fn verify_table_creates(cluster: &ServerCluster) {
     let end_key = i_to_key_with_prefix(&keyspace_prefix, DATA_COUNT);
     let encoded_start_key = encode_bytes(&start_key);
     let encoded_end_key = encode_bytes(&end_key);
-    let regions =
-        block_on(pd_client.scan_regions(encoded_start_key.clone(), encoded_end_key.clone(), 0))
-            .unwrap();
+    let regions = block_on(pd_client.scan_regions(encoded_start_key, encoded_end_key, 0)).unwrap();
     for region in regions {
         let node = store_ids.get(&region.get_leader().get_store_id()).unwrap();
         let kvengine = cluster.get_kvengine(*node);
