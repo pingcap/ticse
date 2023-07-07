@@ -256,17 +256,10 @@ fn verify_table_creates(cluster: &ServerCluster) {
         let table_creates = cs_snap.get_table_creates();
         for table_create in table_creates {
             let smallest = table_create.get_smallest();
-            let smallest_table_id = if smallest.starts_with(table::TABLE_PREFIX) {
-                table::decode_table_id(smallest).unwrap()
-            } else {
-                table::decode_table_id(&smallest[KEYSPACE_PREFIX_LEN..]).unwrap()
-            };
+            let smallest_table_id =
+                table::decode_table_id(&smallest[KEYSPACE_PREFIX_LEN..]).unwrap();
             let biggest = table_create.get_biggest();
-            let biggest_table_id = if biggest.starts_with(table::TABLE_PREFIX) {
-                table::decode_table_id(biggest).unwrap()
-            } else {
-                table::decode_table_id(&biggest[KEYSPACE_PREFIX_LEN..]).unwrap()
-            };
+            let biggest_table_id = table::decode_table_id(&biggest[KEYSPACE_PREFIX_LEN..]).unwrap();
             assert_eq!(smallest_table_id, biggest_table_id);
         }
     }
