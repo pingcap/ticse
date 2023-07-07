@@ -109,7 +109,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     assert_eq!(verified_count, DATA_COUNT);
 
     // Verify that a `table create` contains only one table id
-    verify_table_creates(&cluster);
+    verify_table_creates(&cluster, enable_inner_key_off);
 
     cluster.stop();
 }
@@ -224,7 +224,7 @@ fn i_to_key_with_prefix(prefix: &[u8], i: usize) -> Vec<u8> {
 
 // verify_table_creats will verify that a `table create` contains only one table
 // id.
-fn verify_table_creates(cluster: &ServerCluster) {
+fn verify_table_creates(cluster: &ServerCluster, enable_inner_key_off: bool) {
     let pd_client = cluster.get_pd_client();
     let nodes = cluster.get_nodes();
     let mut store_ids: HashMap<u64, u16> = HashMap::new();
@@ -256,16 +256,17 @@ fn verify_table_creates(cluster: &ServerCluster) {
         let table_creates = cs_snap.get_table_creates();
         for table_create in table_creates {
             let smallest = table_create.get_smallest();
-            let smallest_table_id = if smallest.starts_with(table::TABLE_PREFIX) {
-                table::decode_table_id(smallest).unwrap()
-            } else {
-                table::decode_table_id(&smallest[KEYSPACE_PREFIX_LEN..]).unwrap()
-            };
             let biggest = table_create.get_biggest();
-            let biggest_table_id = if biggest.starts_with(table::TABLE_PREFIX) {
-                table::decode_table_id(biggest).unwrap()
+            let (smallest_table_id, biggest_table_id) = if enable_inner_key_off {
+                (
+                    table::decode_table_id(smallest).unwrap(),
+                    table::decode_table_id(biggest).unwrap(),
+                )
             } else {
-                table::decode_table_id(&biggest[KEYSPACE_PREFIX_LEN..]).unwrap()
+                (
+                    table::decode_table_id(&smallest[KEYSPACE_PREFIX_LEN..]).unwrap(),
+                    table::decode_table_id(&biggest[KEYSPACE_PREFIX_LEN..]).unwrap(),
+                )
             };
             assert_eq!(smallest_table_id, biggest_table_id);
         }
