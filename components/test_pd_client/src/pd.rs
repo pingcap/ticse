@@ -1809,6 +1809,7 @@ impl PdClient for TestPdClient {
             for (region, keys) in region_map.into_values() {
                 self.split_region(region, CheckPolicy::Usekey, keys);
             }
+            std::thread::sleep(Duration::from_millis(100));
         }
 
         if !keys_set.is_empty() {

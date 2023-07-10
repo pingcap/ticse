@@ -43,7 +43,7 @@ fn it_works() {
 #[test]
 fn test_split_regions() {
     test_util::init_log_for_test();
-    let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
 
@@ -110,6 +110,8 @@ fn test_split_regions() {
         all_regions.sort();
         assert_eq!(all_regions[1..], expected);
     }
+
+    cluster.stop();
 }
 
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
