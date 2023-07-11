@@ -1779,8 +1779,8 @@ impl PdClient for TestPdClient {
     }
 
     // The number of returned region_ids would be less then number of keys.
-    // Since split_regions is not an atomic operation, a latter split region
-    // would has the same region id with an former one.
+    // Since split_regions is not an atomic operation, a latter splitted region
+    // would has the same region id with a former one.
     fn split_regions(&self, keys: Vec<Vec<u8>>) -> PdFuture<Vec<u64>> {
         let mut keys_set: HashSet<Vec<u8>> = HashSet::from_iter(keys.into_iter());
         let mut region_ids: HashSet<u64> = HashSet::default();
@@ -1809,6 +1809,7 @@ impl PdClient for TestPdClient {
             for (region, keys) in region_map.into_values() {
                 self.split_region(region, CheckPolicy::Usekey, keys);
             }
+            std::thread::sleep(Duration::from_millis(100));
         }
 
         if !keys_set.is_empty() {
@@ -1962,6 +1963,10 @@ impl PdClient for TestPdClient {
                 Err(x) => old_tso = x,
             }
         }
+    }
+
+    fn get_min_tso(&self) -> Result<TimeStamp> {
+        block_on(self.get_tso())
     }
 
     fn update_service_safe_point(

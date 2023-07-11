@@ -17,7 +17,7 @@ use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
 };
-use tikv_util::HandyRwLock;
+use tikv_util::{info, HandyRwLock};
 
 use crate::{
     client::{ClusterClient, RefStore, RequestOptions, Result},
@@ -405,10 +405,15 @@ pub fn make_key(keyspace_id: u32, table_id: i64, user_key: &[u8]) -> Vec<u8> {
     buf.freeze().to_vec()
 }
 
+pub struct KeyspaceBackup {
+    pub backup_ts: u64,
+    pub ref_stores: HashMap<u32 /* keyspace_id */, RefStore>,
+}
+
 #[derive(Default)]
 pub struct KeyspaceRefStores {
     ref_stores: DashMap<u32 /* keyspace_id */, Arc<Mutex<RefStore>>>,
-    backups: DashMap<String /* backup_name */, HashMap<u32 /* keyspace_id */, RefStore>>,
+    backups: DashMap<String /* backup_name */, KeyspaceBackup>,
 }
 
 impl KeyspaceRefStores {
@@ -423,17 +428,42 @@ impl KeyspaceRefStores {
         }
     }
 
-    pub fn backup(&self, backup_name: String) {
-        let backup = HashMap::from_iter(self.ref_stores.iter().map(|r| {
+    pub fn dump(&self) -> HashMap<u32, RefStore> {
+        HashMap::from_iter(self.ref_stores.iter().map(|r| {
             let (&keyspace_id, ref_store) = r.pair();
             let ref_store = ref_store.lock().unwrap();
             (keyspace_id, ref_store.clone())
-        }));
-        self.backups.insert(backup_name, backup);
+        }))
     }
 
-    pub fn get_random_backup(&self, rng: &mut ThreadRng) -> Option<String> {
-        self.backups.iter().map(|r| r.key().clone()).choose(rng)
+    pub fn add_backup(
+        &self,
+        backup_name: String,
+        backup_ts: u64,
+        ref_stores: HashMap<u32, RefStore>,
+    ) {
+        self.backups.insert(
+            backup_name,
+            KeyspaceBackup {
+                backup_ts,
+                ref_stores,
+            },
+        );
+    }
+
+    pub fn backup(&self, backup_name: String, backup_ts: u64) {
+        let ref_stores = self.dump();
+        self.add_backup(backup_name, backup_ts, ref_stores);
+    }
+
+    pub fn get_random_backup(
+        &self,
+        rng: &mut ThreadRng,
+    ) -> Option<(String /* backup_name */, u64 /* backup_ts */)> {
+        self.backups
+            .iter()
+            .choose(rng)
+            .map(|r| (r.key().clone(), r.backup_ts))
     }
 
     pub fn restore_keyspace(
@@ -443,15 +473,21 @@ impl KeyspaceRefStores {
         target_keyspace_id: u32,
     ) {
         let backup = self.backups.get(backup_name).unwrap();
-        let keyspace_backup = backup.get(&source_keyspace_id);
+        let keyspace_backup = backup.ref_stores.get(&source_keyspace_id);
         let target_ref_store = self.get_keyspace_ref_store(target_keyspace_id);
         let mut target_ref_store = target_ref_store.lock().unwrap();
         if let Some(keyspace_backup) = keyspace_backup {
             *target_ref_store = keyspace_backup.clone();
         } else {
-            // TODO: test for key not found. Clear ref store will not do the verification
-            // actually.
-            target_ref_store.clear();
+            // Keyspace will not be found in backup if it has never been written after
+            // created.
+            info!(
+                "keyspace {} not found in backup {}, set target_ref_store to all none",
+                source_keyspace_id, backup_name
+            );
+            for v in target_ref_store.values_mut() {
+                *v = None;
+            }
         }
     }
 
