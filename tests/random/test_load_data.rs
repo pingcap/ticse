@@ -1,24 +1,20 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    mem,
     sync::{atomic::Ordering, Arc},
     thread::{sleep, JoinHandle},
     time::Duration,
 };
 
-use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
 use kvengine::{dfs, dfs::DFSConfig, table::sstable::ZSTD_COMPRESSION};
-use load_data::task::{
-    LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker, TaskContext,
-};
+use load_data::task::LoadDataContext;
 use pd_client::PdClient;
 use rand::{rngs::ThreadRng, Rng};
 use test_cloud_server::{
-    client::{RefStore, RequestOptions},
+    client::RequestOptions,
     keyspace::{make_key, ClusterKeyspaceClient, KeyspaceManager},
-    try_wait,
+    load_data::{build, cleanup, init_task, put_chunks},
 };
 use tikv_util::{info, time::Instant};
 use tokio::runtime::Runtime;
@@ -41,7 +37,7 @@ pub(crate) fn spawn_load_data(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .enable_all()
-                .thread_name("restore-keyspace")
+                .thread_name("load-data")
                 .build()
                 .unwrap(),
         );
@@ -111,12 +107,14 @@ fn do_load_data(
     // Put chunks.
     let data_count = rng.gen_range(1..=20) * 1000_usize;
     let data_batch_size = rng.gen_range(1..=10) * 10_usize;
+    let generate_key = move |i: usize| -> Vec<u8> { make_key(keyspace_id, table_id, &i_to_key(i)) };
     let (chunk_ids, ref_store) = put_chunks(
         &scheduler,
-        keyspace_id,
-        table_id,
         data_count,
         data_batch_size,
+        generate_key,
+        i_to_val,
+        Duration::from_secs(10),
     );
 
     {
@@ -124,7 +122,12 @@ fn do_load_data(
         let _guard = lock.lock_for_load_data();
 
         // Build.
-        build(&scheduler, chunk_ids);
+        build(
+            &scheduler,
+            chunk_ids,
+            COMPRESSION_TYPE,
+            Duration::from_secs(10),
+        );
 
         // Cleanup.
         cleanup(&scheduler);
@@ -143,113 +146,4 @@ fn do_load_data(
             .unwrap()
             .set_available(true);
     }
-}
-
-// TODO: eliminate duplicated codes with tests::cloud_engine::load_data.
-fn init_task(ctx: LoadDataContext, start_ts: u64, commit_ts: u64) -> LoadTaskScheduler {
-    let task_ctx = TaskContext {
-        start_ts,
-        commit_ts,
-        inner_key_off: None,
-        key_prefix: vec![],
-    };
-
-    let mut worker = LoadTaskWorker::new(ctx, task_ctx);
-    let scheduler = worker.get_scheduler();
-    std::thread::spawn(move || {
-        worker.run();
-    });
-
-    assert!(
-        !scheduler.is_canceled(),
-        "task canceled: {}",
-        scheduler.error_msg()
-    );
-    scheduler
-}
-
-fn put_chunks(
-    scheduler: &LoadTaskScheduler,
-    keyspace_id: u32,
-    table_id: i64,
-    data_count: usize,
-    data_batch_size: usize,
-) -> (Vec<u64>, RefStore) {
-    let mut chunk_ids =
-        Vec::with_capacity((data_count as f64 / data_batch_size as f64).ceil() as usize);
-    let mut ref_store = RefStore::default();
-
-    let capacity =
-        (2 + make_key(keyspace_id, table_id, &i_to_key(0)).len() + 4 + i_to_val(0).len())
-            * data_batch_size;
-    for i in (0..data_count).step_by(data_batch_size) {
-        let mut buf = BytesMut::with_capacity(capacity);
-
-        for j in 0..data_batch_size {
-            let key = make_key(keyspace_id, table_id, &i_to_key(i + j));
-            let val = i_to_val(i + j);
-
-            buf.put_u16_le(key.len() as u16);
-            buf.put_slice(&key);
-            buf.put_u32_le(val.len() as u32);
-            buf.put_slice(&val);
-
-            ref_store.put_kv(key, val);
-        }
-
-        let chunk_id = i as u64;
-        scheduler
-            .sender
-            .send(LoadTaskMsg::AddChunk {
-                chunk_id,
-                chunk_data: buf.freeze(),
-            })
-            .unwrap();
-
-        chunk_ids.push(chunk_id)
-    }
-
-    let mut unhandled_chunk_ids = chunk_ids.clone();
-    try_wait(
-        || {
-            assert!(
-                !scheduler.is_canceled(),
-                "task canceled: {}",
-                scheduler.error_msg()
-            );
-            let mut res = block_on(scheduler.query_unhandled_chunks(unhandled_chunk_ids.clone()));
-            unhandled_chunk_ids = mem::take(&mut res);
-            unhandled_chunk_ids.is_empty()
-        },
-        10,
-    );
-
-    (chunk_ids, ref_store)
-}
-
-fn build(scheduler: &LoadTaskScheduler, chunk_ids: Vec<u64>) {
-    scheduler
-        .sender
-        .send(LoadTaskMsg::Build {
-            chunk_ids,
-            compression_type: COMPRESSION_TYPE,
-        })
-        .unwrap();
-
-    try_wait(
-        || {
-            assert!(
-                !scheduler.is_canceled(),
-                "task canceled: {}",
-                scheduler.error_msg()
-            );
-            scheduler.is_finished()
-        },
-        120,
-    );
-}
-
-fn cleanup(scheduler: &LoadTaskScheduler) {
-    scheduler.cancel("deleted".to_string());
-    scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
 }

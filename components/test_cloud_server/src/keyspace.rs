@@ -141,8 +141,7 @@ impl KeyspaceMeta {
     pub fn get_random_available_table(&self, rng: &mut ThreadRng) -> Option<i64> {
         self.tables
             .iter()
-            .filter(|x| x.is_available())
-            .map(|x| *x.key())
+            .filter_map(|x| x.is_available().then_some(*x.key()))
             .choose(rng)
     }
 

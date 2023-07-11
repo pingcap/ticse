@@ -29,6 +29,7 @@ use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table;
 use tikv_util::{
+    box_err,
     codec::bytes::{decode_bytes, encode_bytes},
     error, info,
     mpsc::{Receiver, Sender},
@@ -472,7 +473,26 @@ impl LoadTaskWorker {
             return Err(errs.pop().unwrap());
         }
         info!("{} finish build", self.task_ctx.start_ts);
-        self.ingest(sst_metas)
+
+        let mut last_err: Option<Error> = None;
+        for retry in 0..10 {
+            match self.ingest(sst_metas.clone()) {
+                Ok(()) => return Ok(()),
+                Err(err @ Error::RegionEpochNotMatch(_)) => {
+                    // TODO: retry from the very beginning is not efficient, we should gather the
+                    // affected regions and only retry on them.
+                    info!(
+                        "{} ingest retry {} for region epoch not match: {:?}",
+                        self.task_ctx.start_ts, retry, err
+                    );
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(last_err.unwrap())
     }
 
     fn spawn_build_file(
@@ -785,7 +805,8 @@ async fn ingest_files_to_leader(
     mut leader: metapb::Peer,
 ) -> Result<()> {
     let http_client = hyper::client::Client::new();
-    loop {
+    let mut last_err: Option<Error> = None;
+    for _ in 0..10 {
         let store_id = if leader.store_id > 0 {
             leader.store_id
         } else {
@@ -800,11 +821,20 @@ async fn ingest_files_to_leader(
         .unwrap();
         let body = cs.write_to_bytes().unwrap();
         let req = Request::post(uri).body(Body::from(body))?;
-        let resp = http_client.request(req).await?;
+        let resp = match http_client.request(req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                last_err = Some(Error::HyperError(err));
+                warn!("ingest file request failed: {:?}", last_err);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
         if !resp.status().is_success() {
             let body = hyper::body::to_bytes(resp.into_body()).await?;
             let mut errpb = kvproto::errorpb::Error::new();
             errpb.merge_from_bytes(&body).unwrap();
+            last_err = Some(box_err!("ingest file response error: {:?}", errpb));
             if errpb.has_region_not_initialized() {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
@@ -814,12 +844,17 @@ async fn ingest_files_to_leader(
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 continue;
+            } else if errpb.has_epoch_not_match() {
+                return Err(Error::RegionEpochNotMatch(
+                    errpb.mut_epoch_not_match().take_current_regions().to_vec(),
+                ));
             } else {
                 return Err(Error::IngestFiles(format!("{:?}", errpb)));
             }
         }
         return Ok(());
     }
+    Err(last_err.unwrap())
 }
 
 async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardStats> {
@@ -827,10 +862,7 @@ async fn get_shard_stats(pd: &Arc<dyn PdClient>, shard_id: u64) -> Result<ShardS
     let mut retry = 0;
     loop {
         if retry > MAX_RETRY_TIMES {
-            return Err(Error::Other(format!(
-                "get_shard_stats failed, shard_id: {}",
-                shard_id
-            )));
+            return Err(box_err!("get_shard_stats failed, shard_id: {}", shard_id));
         }
         if retry > 0 {
             tokio::time::sleep(Duration::from_secs(6)).await;

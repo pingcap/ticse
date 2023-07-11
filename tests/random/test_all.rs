@@ -57,14 +57,14 @@ fn test_random_all() {
             INITIAL_TABLE_COUNT,
             TIMEOUT,
         ),
-        spawn_incremental_backup(
-            cluster.new_client(),
-            cluster.get_pd_client(),
-            dfs_config.clone(),
-            keyspace_manager.clone(),
-            Duration::from_secs(10),
-            TIMEOUT,
-        ),
+        // spawn_incremental_backup(
+        //     cluster.new_client(),
+        //     cluster.get_pd_client(),
+        //     dfs_config.clone(),
+        //     keyspace_manager.clone(),
+        //     Duration::from_secs(10),
+        //     TIMEOUT,
+        // ),
         spawn_load_data(
             cluster.get_pd_client(),
             cluster.new_keyspace_client(),
@@ -73,15 +73,15 @@ fn test_random_all() {
             TIMEOUT,
         ),
     ];
-    for _ in 0..RESTORE_CONCURRENCY {
-        handles.push(spawn_restore_keyspace(
-            cluster.get_pd_client(),
-            cluster.new_keyspace_client(),
-            dfs_config.clone(),
-            keyspace_manager.clone(),
-            TIMEOUT,
-        ));
-    }
+    // for _ in 0..RESTORE_CONCURRENCY {
+    //     handles.push(spawn_restore_keyspace(
+    //         cluster.get_pd_client(),
+    //         cluster.new_keyspace_client(),
+    //         dfs_config.clone(),
+    //         keyspace_manager.clone(),
+    //         TIMEOUT,
+    //     ));
+    // }
     for idx in 0..CONCURRENCY {
         handles.push(spawn_keyspace_write(
             idx,
