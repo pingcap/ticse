@@ -1,4 +1,4 @@
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Test for test_cloud_server & test_pd_client themselves.
 
@@ -72,7 +72,7 @@ fn test_split_regions() {
             .map(|mut r| r.take_region().take_start_key())
             .collect::<Vec<_>>();
         all_regions.sort();
-        assert_eq!(all_regions[1..], keys0[..]);
+        assert_eq!(all_regions[1..], keys0[..]); // Skip first region with empty start key.
     }
 
     let mut keys1: Vec<Vec<u8>> = [5, 10, 15, 25, 30, 40, 50]
@@ -108,7 +108,7 @@ fn test_split_regions() {
             expected
         };
         all_regions.sort();
-        assert_eq!(all_regions[1..], expected);
+        assert_eq!(all_regions[1..], expected); // Skip first region with empty start key.
     }
 
     cluster.stop();
