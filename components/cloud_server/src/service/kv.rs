@@ -24,6 +24,7 @@ use kvproto::{
     raft_serverpb::*,
     tikvpb::*,
 };
+use log_wrappers::hex_encode;
 use rfstore::{
     router::RaftStoreRouter,
     store::{Callback, CasualMessage},
@@ -48,7 +49,6 @@ use tikv_util::{
     mpsc::future::{unbounded, BatchReceiver, Sender, WakePolicy},
     time::{duration_to_ms, duration_to_sec, Instant},
 };
-use log_wrappers::hex_encode;
 use txn_types::{self, Key};
 
 use super::batch::{BatcherBuilder, ReqBatcher};
