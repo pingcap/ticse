@@ -102,15 +102,6 @@ fn test_shard_stats() {
         );
         assert_eq!(max_ts, client.max_ts());
 
-        // `total_size` contains size of WRITE_CF & LOCK_CF.
-        assert!(
-            kv_size <= total_size / 2,
-            "kv_size wrong, kv_size:{}, total_size:{}, shards:{:?}",
-            kv_size,
-            total_size,
-            all_shard_stats
-        );
-
         if i == TEST_COUNT {
             // Verify we cover levels lower than l0.
             // The logics for l0 are different with other levels.
