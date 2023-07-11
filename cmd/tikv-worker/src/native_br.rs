@@ -1075,12 +1075,15 @@ impl NativeBrManager {
             let tasks = self.context.restore_tasks.rl();
             tasks
                 .iter()
-                .filter_map(|(&restore_id, task)| task.ttl_expired(ttl).then_some(restore_id))
+                .filter_map(|(&restore_id, task)| {
+                    task.ttl_expired(ttl)
+                        .then_some((restore_id, task.keyspace_name.clone()))
+                })
                 .collect::<Vec<_>>()
         };
-        for restore_id in restores {
-            if let Some(task) = self.context.restore_tasks.wl().remove(&restore_id) {
-                info!("{}({}) expired and removed", task.keyspace_name, restore_id);
+        for (restore_id, keyspace_name) in restores {
+            if let Ok(Some(true)) = self.delete_restore(restore_id, &keyspace_name) {
+                info!("{}({}) expired and removed", keyspace_name, restore_id);
             }
         }
     }
