@@ -396,7 +396,7 @@ grpcio-health = { version = "0.10.4", default-features = false, features = ["pro
 tipb = { git = "https://github.com/pingcap/tipb.git" }
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
-moka = { version = "0.10", features = ["future"] }
+moka = { version = "0.9.6", features = ["future"] }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix" }
 
 [profile.dev.package.grpcio-sys]
