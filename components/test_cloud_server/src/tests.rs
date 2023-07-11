@@ -13,7 +13,8 @@ use crate::ServerCluster;
 #[test]
 fn it_works() {
     test_util::init_log_for_test();
-    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
+    let node_ids = alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let stores = cluster.get_stores();
     assert_eq!(stores.len(), 3);
     let mut client = cluster.new_client();
@@ -26,10 +27,10 @@ fn it_works() {
     }
     cluster.wait_pd_region_count(4);
     cluster.get_pd_client().disable_default_operator();
-    cluster.remove_node_peers(1);
-    cluster.stop_node(1);
+    cluster.remove_node_peers(node_ids[0]);
+    cluster.stop_node(node_ids[0]);
     std::thread::sleep(Duration::from_millis(100));
-    cluster.start_node(1, |_, _| {});
+    cluster.start_node(node_ids[0], |_, _| {});
     cluster.get_pd_client().enable_default_operator();
     info!("enable replica operator");
     cluster.wait_region_replicated(&[], 3);
