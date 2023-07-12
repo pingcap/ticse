@@ -572,7 +572,7 @@ impl Engine {
             inner_key_off: range.inner_key_off,
             file_ids: vec![],
             compaction_tp: CompactionType::Unknown,
-            compactor_version: CURRENT_COMPACTOR_VERSION,
+            compactor_version: 2,
             // all fields below will be deprecated in v3.
             destroy_range: false,
             del_prefixes: vec![],
