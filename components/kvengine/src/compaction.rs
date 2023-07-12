@@ -934,7 +934,8 @@ impl Engine {
             req.multi_cf_bottoms.push(l1_tbls.clone());
             multi_cfs_l1_tbls.push(l1_tbls);
         }
-        let build_blob = estimated_blob_size > self.opts.blob_table_target_size as u64;
+        let build_blob = self.opts.min_blob_size != 0
+            && estimated_blob_size > self.opts.blob_table_target_size as u64;
         info!(
             "{} build blob {} in L0 compaction, estimated blob size {}, target blob size {}",
             tag, build_blob, estimated_blob_size, self.opts.blob_table_target_size
