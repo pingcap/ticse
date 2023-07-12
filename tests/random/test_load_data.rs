@@ -103,6 +103,10 @@ fn do_load_data(
         max_in_mem_size: MAX_IN_MEM_SIZE,
     };
     let scheduler = init_task(load_data_ctx, start_ts, commit_ts);
+    info!(
+        "load_data.init_task: keyspace {}, table {}, start_ts {}, commit_ts {}",
+        keyspace_id, table_id, start_ts, commit_ts
+    );
 
     // Put chunks.
     let data_count = rng.gen_range(1..=20) * 1000_usize;
@@ -116,6 +120,10 @@ fn do_load_data(
         i_to_val,
         Duration::from_secs(10),
     );
+    info!(
+        "load_data.put_chunks: keyspace {}, table {}, data_count {}",
+        keyspace_id, table_id, data_count
+    );
 
     {
         let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
@@ -128,6 +136,10 @@ fn do_load_data(
             COMPRESSION_TYPE,
             Duration::from_secs(10),
         );
+        info!(
+            "load_data: build finished, keyspace {}, table {}",
+            keyspace_id, table_id
+        );
 
         // Cleanup.
         cleanup(&scheduler);
@@ -137,6 +149,10 @@ fn do_load_data(
             .verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
             .expect("verify data of load_data failed");
         assert_eq!(verified_count, data_count);
+        info!(
+            "load_data: verified ok, keyspace {}, table {}, verified_count {}",
+            keyspace_id, table_id, verified_count
+        );
 
         keyspace_manager.ref_stores().ingest(keyspace_id, ref_store);
         keyspace_manager

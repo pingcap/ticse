@@ -833,7 +833,12 @@ async fn ingest_files_to_leader(
         if !resp.status().is_success() {
             let body = hyper::body::to_bytes(resp.into_body()).await?;
             let mut errpb = kvproto::errorpb::Error::new();
-            errpb.merge_from_bytes(&body).unwrap();
+            errpb.merge_from_bytes(&body).unwrap_or_else(|e| {
+                panic!(
+                    "parse ingest file response body failed {:?}, body {:?}",
+                    e, body
+                )
+            });
             last_err = Some(box_err!("ingest file response error: {:?}", errpb));
             if errpb.has_region_not_initialized() {
                 tokio::time::sleep(Duration::from_secs(1)).await;
