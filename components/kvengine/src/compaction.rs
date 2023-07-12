@@ -1930,16 +1930,14 @@ fn local_compact_v3(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     };
     let id_allocator = ctx.id_allocator.clone();
     let mut allocate_id = move || {
-        if file_ids.len() == 0 {
-            if num_files_quota > 0 {
-                let allocated = id_allocator
-                    .alloc_id(std::cmp::min(64, num_files_quota))
-                    .unwrap_or_else(|e| {
-                        panic!("failed to allocate id: {:?}", e);
-                    });
-                file_ids.extend_from_slice(&allocated);
-                num_files_quota -= allocated.len();
-            }
+        if file_ids.is_empty() && num_files_quota > 0 {
+            let allocated = id_allocator
+                .alloc_id(std::cmp::min(64, num_files_quota))
+                .unwrap_or_else(|e| {
+                    panic!("failed to allocate id: {:?}", e);
+                });
+            file_ids.extend_from_slice(&allocated);
+            num_files_quota -= allocated.len();
         }
         file_ids.pop().unwrap_or_else(|| {
             panic!("compaction runs out of file ids");
