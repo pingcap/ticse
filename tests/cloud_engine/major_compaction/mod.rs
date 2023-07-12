@@ -36,7 +36,6 @@ async fn request_major_compact_on_store(store: &Store, query: &str) {
     hyper::body::to_bytes(resp.into_body()).await.unwrap();
 }
 
-#[ignore = "ignore until the compaction request upgrade to v3"]
 #[test]
 fn test_major_compaction() {
     test_util::init_log_for_test();
@@ -45,7 +44,9 @@ fn test_major_compaction() {
     for _ in 0..node_cnt {
         nodes.push(alloc_node_id());
     }
-    let mut cluster = ServerCluster::new(nodes.clone(), |_, _| {});
+    let mut cluster = ServerCluster::new(nodes.clone(), |_, conf| {
+        conf.kvengine.compaction_request_version = 3;
+    });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
     let pd_client = cluster.get_pd_client();
