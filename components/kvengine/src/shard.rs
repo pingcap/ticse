@@ -260,28 +260,32 @@ impl Shard {
 
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
         let data = self.get_data();
-        let max_level = data
+        let (max_level, left, right) = data
             .get_cf(0)
             .levels
             .iter()
-            .max_by_key(|level| level.tables.len())?;
-        if max_level.tables.len() == 0 {
+            .map(|level| {
+                let (left, right) =
+                    level.overlapping_tables_exclusive_end(data.inner_start(), data.inner_end());
+                (level, left, right)
+            })
+            .max_by_key(|(_, left, right)| right - left)?;
+        let tables = &max_level.tables.as_slice()[left..right];
+        if tables.is_empty() {
             return None;
         }
-        if max_level.tables.len() == 1 {
-            if let Some(key) = max_level.tables[0].get_suggest_split_key() {
+        if tables.len() == 1 {
+            if let Some(key) = tables[0].get_suggest_split_key(data.inner_start(), data.inner_end())
+            {
                 return Some([self.key_prefix(), key.to_vec().as_slice()].concat().into());
             }
             return None;
         }
-        let tbl_idx = max_level.tables.len() * 2 / 3;
+        let tbl_idx = tables.len() * 2 / 3;
         Some(
-            [
-                self.key_prefix(),
-                max_level.tables[tbl_idx].smallest().deref(),
-            ]
-            .concat()
-            .into(),
+            [self.key_prefix(), tables[tbl_idx].smallest().deref()]
+                .concat()
+                .into(),
         )
     }
 
@@ -929,6 +933,14 @@ impl LevelHandler {
 
     pub(crate) fn overlapping_tables(&self, key_range: &KeyRange) -> (usize, usize) {
         get_tables_in_range(&self.tables, key_range.left_key(), key_range.right_key())
+    }
+
+    pub(crate) fn overlapping_tables_exclusive_end(
+        &self,
+        start: InnerKey<'_>,
+        exclusive_end: InnerKey<'_>,
+    ) -> (usize, usize) {
+        get_tables_in_range_exclusive_end(&self.tables, start, exclusive_end)
     }
 
     pub fn get(
