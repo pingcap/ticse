@@ -451,13 +451,15 @@ impl SsTableCore {
         InnerKey::from_inner_buf(self.biggest_buf.chunk())
     }
 
-    pub fn get_suggest_split_key(&self) -> Option<Bytes> {
+    pub fn get_suggest_split_key(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> Option<Bytes> {
         let idx = self.load_index();
-        let num_blocks = idx.num_blocks();
+        let left = idx.seek_block(start.deref());
+        let right = idx.seek_block(end.deref());
+        let num_blocks = right.saturating_sub(left);
         if num_blocks <= 1 {
             return None;
         }
-        let block_idx = num_blocks * 2 / 3;
+        let block_idx = num_blocks * 2 / 3 + left;
         let diff_key = idx.block_diff_key(block_idx);
         let mut split_key = BytesMut::new();
         split_key.extend_from_slice(idx.common_prefix.chunk());
