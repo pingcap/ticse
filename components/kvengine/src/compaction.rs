@@ -209,7 +209,7 @@ impl CompactionClient {
                     }
                     Err(e) => {
                         retry_cnt += 1;
-                        let tag = ShardTag::from_comp_req(&req);
+                        let tag = ShardTag::from_comp_req(req);
                         error!(
                             "shard {}, req {:?}, remote compaction failed {:?}, retrying {} remote compactor {}",
                             tag, req, e, retry_cnt, remote_compactor.remote_url
