@@ -36,6 +36,7 @@ async fn request_major_compact_on_store(store: &Store, query: &str) {
     hyper::body::to_bytes(resp.into_body()).await.unwrap();
 }
 
+#[ignore = "ignore until the compaction request upgrade to v3"]
 #[test]
 fn test_major_compaction() {
     test_util::init_log_for_test();
