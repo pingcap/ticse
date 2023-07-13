@@ -333,15 +333,6 @@ impl Shard {
             tbl_idx += step;
         }
         Some(split_keys)
-        // let step = (tables.len() / count).max(1);
-        // Some(
-        //     tables
-        //         .iter()
-        //         .step_by(step)
-        //         .skip(1)
-        //         .map(|tbl| [self.key_prefix(),
-        // tbl.smallest().deref()].concat().into())         .collect(),
-        // )
     }
 
     pub(crate) fn overlap_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {

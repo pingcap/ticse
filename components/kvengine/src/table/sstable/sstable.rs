@@ -454,31 +454,30 @@ impl SsTableCore {
         InnerKey::from_inner_buf(self.biggest_buf.chunk())
     }
 
-    // pub fn get_suggest_split_key(
-    //     &self,
-    //     start: Option<InnerKey<'_>>,
-    //     end: Option<InnerKey<'_>>,
-    // ) -> Option<Bytes> {
-    //     // get the key at 2/3 as split key.
-    //     let split_keys = self.get_evenly_split_keys(start, end, 3);
-    //     split_keys.into_iter().skip(1).last()
-    // }
-
+    /// Get evenly split keys by blocks.
+    ///
+    /// Length of return vector would be less than count when number of blocks
+    /// less than count.
+    ///
+    /// The first value of return is the first key of first
+    /// block in range.
     pub fn get_evenly_split_keys(
         &self,
         start: Option<InnerKey<'_>>,
         end: Option<InnerKey<'_>>,
         count: usize,
     ) -> Vec<Bytes> {
+        debug_assert!(count > 0);
         let idx = self.load_index();
         let left = start.map_or(0, |start| idx.seek_block(start.deref()));
         let right = end.map_or(idx.num_blocks(), |end| {
             idx.seek_block_exclusive(end.deref())
         });
-        let num_blocks = right - left; // left <= right if start < end
+        debug_assert!(left <= right); // `left` must <= `right` if `start` < `end`
+        let num_blocks = right - left;
         let steps = evenly_distribute(num_blocks, count);
         let mut block_idx = left;
-        let mut split_keys = Vec::with_capacity(count);
+        let mut split_keys = Vec::with_capacity(steps.len());
         for step in steps {
             let diff_key = idx.block_diff_key(block_idx);
             let mut split_key = BytesMut::new();
@@ -1128,7 +1127,6 @@ mod tests {
 
     #[test]
     fn test_get_split_keys() {
-        let prefix = "key";
         let cases = vec![
             (
                 10000,               // number of kvs
@@ -1174,11 +1172,21 @@ mod tests {
                 8,
                 vec![0, 438, 870, 1072, 1277, 1482, 1687, 1892],
             ),
+            (2000, 10, Some(2000), Some(3000), 4, vec![]), // with range
+            (
+                2000,
+                10,
+                Some(1000),
+                Some(3000),
+                4,
+                vec![1072, 1482, 1687, 1892],
+            ),
         ];
 
+        let prefix = "key";
         for (i, (n, blocks, start, end, count, evenly_split_keys)) in cases.into_iter().enumerate()
         {
-            let (sst, _) = create_sst_table("key", n, true);
+            let (sst, _) = create_sst_table(prefix, n, true);
             assert_eq!(sst.load_index().num_blocks(), blocks);
 
             let start = start.map(|x| get_test_key(prefix, x));

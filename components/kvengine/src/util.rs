@@ -22,6 +22,7 @@ mod tests {
 
     #[test]
     fn test_evenly_distribute() {
+        assert_eq!(evenly_distribute(0, 1), Vec::<usize>::new());
         assert_eq!(evenly_distribute(10, 1), vec![10]);
         assert_eq!(evenly_distribute(10, 2), vec![5, 5]);
         assert_eq!(evenly_distribute(10, 3), vec![4, 3, 3]);
