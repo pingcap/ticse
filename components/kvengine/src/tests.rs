@@ -41,9 +41,18 @@ macro_rules! unwrap_or_return {
     };
 }
 
-fn new_test_engine(enable_inner_key_off: bool) -> (Engine, mpsc::Sender<ApplyTask>) {
+const DEF_BLOCK_SIZE: usize = 4 << 10;
+
+fn new_test_engine() -> (Engine, mpsc::Sender<ApplyTask>) {
+    new_test_engine_opt(false, DEF_BLOCK_SIZE)
+}
+
+fn new_test_engine_opt(
+    enable_inner_key_off: bool,
+    block_size: usize,
+) -> (Engine, mpsc::Sender<ApplyTask>) {
     let (listener_tx, listener_rx) = mpsc::unbounded();
-    let tester = EngineTester::new(enable_inner_key_off);
+    let tester = EngineTester::new(enable_inner_key_off, block_size);
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
     });
@@ -79,7 +88,7 @@ fn new_test_engine(enable_inner_key_off: bool) -> (Engine, mpsc::Sender<ApplyTas
 #[test]
 fn test_engine() {
     init_logger();
-    let (engine, applier_tx) = new_test_engine(false);
+    let (engine, applier_tx) = new_test_engine();
     // FIXME(youjiali1995): split has bugs.
     //
     // let mut keys = vec![];
@@ -109,7 +118,7 @@ fn test_engine() {
 #[test]
 fn test_destroy_range() {
     init_logger();
-    let (engine, applier_tx) = new_test_engine(false);
+    let (engine, applier_tx) = new_test_engine();
     let mem_table_count = engine.get_shard_stat(1).mem_table_count;
     load_data(10, 50, 1, applier_tx.clone(), engine.opts.min_blob_size);
     // Unsafe destroy keys [10, 30).
@@ -246,7 +255,7 @@ fn test_destroy_range() {
 fn test_truncate_ts_request() {
     init_logger();
     // TODO: disable compaction, otherwise this case would be unstable.
-    let (engine, applier_tx) = new_test_engine(false);
+    let (engine, applier_tx) = new_test_engine();
     let version = 1000;
     load_data(
         10,
@@ -255,6 +264,8 @@ fn test_truncate_ts_request() {
         applier_tx.clone(),
         engine.opts.min_blob_size,
     );
+    // In case auto truncate_ts compaction finishes too fast.
+    engine.get_shard(1).unwrap().set_active(false);
     // truncate ts.
     let mut wb = WriteBatch::new(1, 0);
     let truncate_ts = TruncateTs::from(version + 10);
@@ -302,7 +313,7 @@ fn test_truncate_ts_request() {
 #[test]
 fn test_truncate_ts() {
     init_logger();
-    let (engine, applier_tx) = new_test_engine(false);
+    let (engine, applier_tx) = new_test_engine();
 
     // `tolerate_none`: set `true` when there is no data to be truncated.
     // In this scene, truncate ts may have been done before we check
@@ -521,15 +532,24 @@ fn test_truncate_ts() {
 #[test]
 fn test_lost_tombstone_issue() {
     init_logger();
-    let (engine, _) = new_test_engine(false);
+    let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
 
     let mut cf_builder = ShardCfBuilder::new(0);
     let mut saved_vals: Vec<Rc<String>> = Vec::new();
 
-    cf_builder.add_table(new_table(11, 0, 100, 101, false, &mut saved_vals), 3);
-    cf_builder.add_table(new_table(12, 50, 150, 102, true, &mut saved_vals), 2);
-    cf_builder.add_table(new_table(13, 120, 200, 103, false, &mut saved_vals), 1);
+    cf_builder.add_table(
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
+        3,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 12, 50, 150, 102, true, &mut saved_vals),
+        2,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 13, 120, 200, 103, false, &mut saved_vals),
+        1,
+    );
     let data = ShardData::new(
         shard.range.clone(),
         vec![CfTable::new()],
@@ -559,7 +579,7 @@ fn test_lost_tombstone_issue() {
 #[test]
 fn test_read_iterator_all_versions() {
     init_logger();
-    let (engine, _) = new_test_engine(false);
+    let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
     let cf = 0;
 
@@ -571,9 +591,18 @@ fn test_read_iterator_all_versions() {
     // 70..90 has version 103 marked deleted, and older version 101 and 102
     // 90..100 has version 101 and 102
     // 100..150 has version 102
-    cf_builder.add_table(new_table(11, 0, 100, 101, false, &mut saved_vals), 3);
-    cf_builder.add_table(new_table(12, 50, 150, 102, false, &mut saved_vals), 2);
-    cf_builder.add_table(new_table(13, 70, 90, 103, true, &mut saved_vals), 1);
+    cf_builder.add_table(
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
+        3,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
+        2,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
+        1,
+    );
 
     let data = ShardData::new(
         shard.range.clone(),
@@ -625,7 +654,7 @@ fn test_level_overlapping_tables() {
 }
 
 fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine(enable_inner_key_off);
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE);
     let shard = engine.get_shard(1).unwrap();
 
     let mut cf_builder = ShardCfBuilder::new(0);
@@ -634,15 +663,14 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
     let table_ranges: Vec<(usize, usize)> = vec![(10, 20), (50, 100), (120, 200)];
     for (i, (start, end)) in table_ranges.into_iter().enumerate() {
         cf_builder.add_table(
-            new_table_opt(
+            new_table(
+                &engine,
                 i as u64,
                 start,
                 end,
                 i as u64 + 100,
                 false,
                 &mut saved_vals,
-                None,
-                enable_inner_key_off,
             ),
             1, // level
         );
@@ -689,7 +717,7 @@ fn test_get_suggest_split_key() {
 }
 
 fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine(enable_inner_key_off);
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 10);
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
@@ -779,22 +807,20 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
         ),
     ];
 
-    let block_size = Some(10);
     for (idx, (table_ranges, expect_split_key)) in cases.into_iter().enumerate() {
         let mut cf_builder = ShardCfBuilder::new(0);
         let mut saved_vals: Vec<Rc<String>> = Vec::new();
 
         for (i, (start, end)) in table_ranges.into_iter().enumerate() {
             cf_builder.add_table(
-                new_table_opt(
+                new_table(
+                    &engine,
                     i as u64 + 1,
                     start as usize,
                     end as usize,
                     100 + i as u64,
                     false,
                     &mut saved_vals,
-                    block_size,
-                    enable_inner_key_off,
                 ),
                 1,
             );
@@ -845,13 +871,13 @@ impl Deref for EngineTester {
 }
 
 impl EngineTester {
-    fn new(enable_inner_key_off: bool) -> Self {
+    fn new(enable_inner_key_off: bool, block_size: usize) -> Self {
         let initial_cs = new_initial_cs();
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
         let tmp_dir = TempDir::new().unwrap();
-        let opts = new_test_options(tmp_dir.path(), enable_inner_key_off);
+        let opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
         Self {
             core: Arc::new(EngineTesterCore {
                 _tmp_dir: tmp_dir,
@@ -1082,7 +1108,11 @@ fn new_initial_cs() -> pb::ChangeSet {
     cs
 }
 
-fn new_test_options(path: impl AsRef<Path>, enable_inner_key_off: bool) -> Options {
+fn new_test_options(
+    path: impl AsRef<Path>,
+    enable_inner_key_off: bool,
+    block_size: usize,
+) -> Options {
     let min_blob_size: u32 = match env::var("MIN_BLOB_SIZE") {
         Ok(val) => match val.trim().parse() {
             Ok(n) => n,
@@ -1097,7 +1127,7 @@ fn new_test_options(path: impl AsRef<Path>, enable_inner_key_off: bool) -> Optio
     let mut opts = Options::default();
     opts.local_dir = path.as_ref().to_path_buf();
     opts.base_size = 64 << 10;
-    opts.table_builder_options.block_size = 4 << 10;
+    opts.table_builder_options.block_size = block_size;
     opts.table_builder_options.max_table_size = 16 << 10;
     opts.max_mem_table_size = 16 << 10;
     opts.num_compactors = 2;
@@ -1117,6 +1147,7 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
 }
 
 fn new_table(
+    engine: &Engine,
     id: u64,
     begin: usize,
     end: usize,
@@ -1124,21 +1155,7 @@ fn new_table(
     del: bool,
     saved_vals: &mut Vec<Rc<String>>,
 ) -> SsTable {
-    new_table_opt(id, begin, end, version, del, saved_vals, None, false)
-}
-
-fn new_table_opt(
-    id: u64,
-    begin: usize,
-    end: usize,
-    version: u64,
-    del: bool,
-    saved_vals: &mut Vec<Rc<String>>,
-    block_size: Option<usize>,
-    enable_inner_key_off: bool,
-) -> SsTable {
-    let (engine, _) = new_test_engine(enable_inner_key_off);
-    let block_size = block_size.unwrap_or(engine.opts.table_builder_options.block_size);
+    let block_size = engine.opts.table_builder_options.block_size;
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
     let comp_lvl = engine.opts.table_builder_options.compression_lvl;
     let fs = engine.fs.clone();
