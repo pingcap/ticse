@@ -241,10 +241,10 @@ fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref 
         res,
         data_stats
     );
-    // cluster.wait_region_version_match();
-    // data_stats
-    //     .check_buckets(&cluster.get_pd_client(), REGION_BUCKET_SIZE.0)
-    //     .unwrap();
+    cluster.wait_region_version_match();
+    data_stats
+        .check_buckets(&cluster.get_pd_client(), REGION_BUCKET_SIZE.0)
+        .unwrap();
 
     // Verify data.
     let mut handles = vec![];
