@@ -260,39 +260,9 @@ impl Shard {
     }
 
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
-        let data = self.get_data();
-        let (max_level, left, right) = data
-            .get_cf(0)
-            .levels
-            .iter()
-            .map(|level| {
-                let (left, right) =
-                    level.overlapping_tables_exclusive_end(data.inner_start(), data.inner_end());
-                (level, left, right)
-            })
-            .max_by_key(|(_, left, right)| right - left)?;
-        let tables = &max_level.tables.as_slice()[left..right];
-        if tables.is_empty() {
-            return None;
-        }
-        if tables.len() == 1 {
-            if let Some(inner_key) =
-                tables[0].get_suggest_split_key(Some(data.inner_start()), Some(data.inner_end()))
-            {
-                return Some(
-                    [self.key_prefix(), inner_key.to_vec().as_slice()]
-                        .concat()
-                        .into(),
-                );
-            }
-            return None;
-        }
-        let tbl_idx = tables.len() * 2 / 3;
-        Some(
-            [self.key_prefix(), tables[tbl_idx].smallest().deref()]
-                .concat()
-                .into(),
-        )
+        // get the split key at 2/3 (or 1/2 if split_keys.len() is 2).
+        let split_keys = self.get_evenly_split_keys(3)?;
+        split_keys.into_iter().last()
     }
 
     pub fn get_evenly_split_keys(&self, count: usize) -> Option<Vec<Bytes>> {
@@ -300,6 +270,8 @@ impl Shard {
             return None;
         }
         let data = self.get_data();
+
+        // Get tables in shard range.
         let (max_level, left, right) = data
             .get_cf(0)
             .levels
@@ -314,6 +286,8 @@ impl Shard {
         if tables.is_empty() {
             return None;
         }
+
+        // Split at block boundaries when there are not enough tables.
         if tables.len() < count {
             let mut inner_keys = Vec::with_capacity(count);
             let counts_in_table = evenly_distribute(count, tables.len());
@@ -331,15 +305,28 @@ impl Shard {
                     .collect(),
             );
         }
-        let step = (tables.len() / count).max(1);
-        Some(
-            tables
-                .iter()
-                .step_by(step)
-                .skip(1)
-                .map(|tbl| [self.key_prefix(), tbl.smallest().deref()].concat().into())
-                .collect(),
-        )
+
+        // Split at table boundaries.
+        let steps = evenly_distribute(tables.len(), count);
+        let mut split_keys = Vec::with_capacity(count - 1);
+        let mut tbl_idx = steps[0];
+        for step in steps.into_iter().skip(1) {
+            let tbl = &tables[tbl_idx];
+            let split_key = [self.key_prefix(), tbl.smallest().deref()].concat().into();
+            split_keys.push(split_key);
+
+            tbl_idx += step;
+        }
+        Some(split_keys)
+        // let step = (tables.len() / count).max(1);
+        // Some(
+        //     tables
+        //         .iter()
+        //         .step_by(step)
+        //         .skip(1)
+        //         .map(|tbl| [self.key_prefix(),
+        // tbl.smallest().deref()].concat().into())         .collect(),
+        // )
     }
 
     pub(crate) fn overlap_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {

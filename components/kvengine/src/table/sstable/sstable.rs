@@ -455,15 +455,15 @@ impl SsTableCore {
         InnerKey::from_inner_buf(self.biggest_buf.chunk())
     }
 
-    pub fn get_suggest_split_key(
-        &self,
-        start: Option<InnerKey<'_>>,
-        end: Option<InnerKey<'_>>,
-    ) -> Option<Bytes> {
-        // get the key at 2/3 as split key.
-        let split_keys = self.get_evenly_split_keys(start, end, 3);
-        split_keys.into_iter().skip(1).last()
-    }
+    // pub fn get_suggest_split_key(
+    //     &self,
+    //     start: Option<InnerKey<'_>>,
+    //     end: Option<InnerKey<'_>>,
+    // ) -> Option<Bytes> {
+    //     // get the key at 2/3 as split key.
+    //     let split_keys = self.get_evenly_split_keys(start, end, 3);
+    //     split_keys.into_iter().skip(1).last()
+    // }
 
     pub fn get_evenly_split_keys(
         &self,
@@ -1213,14 +1213,14 @@ mod tests {
                 i
             );
 
-            let suggest_split_key = suggest_split_key
-                .map(|x| Bytes::copy_from_slice(get_test_key(prefix, x).as_bytes()));
-            assert_eq!(
-                sst.get_suggest_split_key(start, end),
-                suggest_split_key,
-                "{}",
-                i
-            );
+            // let suggest_split_key = suggest_split_key
+            //     .map(|x| Bytes::copy_from_slice(get_test_key(prefix,
+            // x).as_bytes())); assert_eq!(
+            //     sst.get_suggest_split_key(start, end),
+            //     suggest_split_key,
+            //     "{}",
+            //     i
+            // );
         }
     }
 

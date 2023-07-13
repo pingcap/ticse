@@ -705,11 +705,11 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
         engine.opts.clone(),
     );
 
-    let cases: Vec<(Vec<(i32, i32)>, Option<i32>)> = vec![
-        (
-            vec![(0, 20), (20, 50), (50, 100)], // table ranges
-            None,                               // expected split key
-        ),
+    let cases: Vec<(
+        Vec<(i32, i32)>, // table ranges
+        Option<i32>,     // expected suggest split key,
+    )> = vec![
+        (vec![(0, 20), (20, 50), (50, 100)], None),
         (vec![(0, 20), (20, 50), (100, 150), (150, 180)], Some(150)),
         (
             vec![
@@ -733,7 +733,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
                 (500, 600),
                 (700, 800),
             ],
-            Some(133),
+            Some(134),
         ),
         (
             vec![
