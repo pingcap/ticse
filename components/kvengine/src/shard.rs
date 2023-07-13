@@ -27,6 +27,7 @@ use crate::{
         sstable::{L0Table, SsTable},
         InnerKey,
     },
+    util::evenly_distribute,
     Iterator as TableIterator, *,
 };
 
@@ -35,6 +36,7 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) del_prefixes: Arc<DeletePrefixes>,
     pub(crate) truncate_ts: Option<TruncateTs>,
     pub(crate) trim_over_bound: bool,
+    pub(crate) manual_major_compaction: bool,
 }
 
 impl ShardPendingOperations {
@@ -43,6 +45,7 @@ impl ShardPendingOperations {
             del_prefixes: Arc::new(DeletePrefixes::new_with_inner_key_off(inner_key_off)),
             truncate_ts: None,
             trim_over_bound: false,
+            manual_major_compaction: false,
         }
     }
 }
@@ -91,6 +94,10 @@ pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
 pub const TRIM_OVER_BOUND: &str = "_trim_over_bound";
 pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
+
+pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
+pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
+pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
 impl Deref for Shard {
     type Target = ShardRange;
@@ -226,8 +233,7 @@ impl Shard {
 
     pub(crate) fn merge_del_prefix(&self, val: &[u8]) {
         let mut pending_ops = self.pending_ops.write().unwrap();
-        let mut del_prefixes = (*pending_ops.del_prefixes).clone();
-        del_prefixes = del_prefixes.merge(val);
+        let mut del_prefixes = (*pending_ops.del_prefixes).merge(val);
         del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
         pending_ops.del_prefixes = Arc::new(del_prefixes);
     }
@@ -258,8 +264,29 @@ impl Shard {
         false
     }
 
+    pub(crate) fn set_manual_major_compaction(&self, val: &[u8]) -> bool {
+        let mut pending_ops = self.pending_ops.write().unwrap();
+        if !val.is_empty() {
+            pending_ops.manual_major_compaction = true;
+            return true;
+        }
+        pending_ops.manual_major_compaction = false;
+        false
+    }
+
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
+        // get the split key at 2/3 (or 1/2 if split_keys.len() is 2).
+        let split_keys = self.get_evenly_split_keys(3)?;
+        split_keys.into_iter().last()
+    }
+
+    pub fn get_evenly_split_keys(&self, count: usize) -> Option<Vec<Bytes>> {
+        if count <= 1 {
+            return None;
+        }
         let data = self.get_data();
+
+        // Get tables in shard range.
         let (max_level, left, right) = data
             .get_cf(0)
             .levels
@@ -274,48 +301,38 @@ impl Shard {
         if tables.is_empty() {
             return None;
         }
-        if tables.len() == 1 {
-            if let Some(key) = tables[0].get_suggest_split_key(data.inner_start(), data.inner_end())
-            {
-                return Some([self.key_prefix(), key.to_vec().as_slice()].concat().into());
+
+        // Split at block boundaries when there are not enough tables.
+        if tables.len() < count {
+            let mut inner_keys = Vec::with_capacity(count);
+            let counts_in_table = evenly_distribute(count, tables.len());
+            debug_assert_eq!(counts_in_table.len(), tables.len());
+            for (i, tbl) in tables.iter().enumerate() {
+                let start = (i == 0).then_some(data.inner_start());
+                let end = (i == tables.len() - 1).then_some(data.inner_end());
+                inner_keys.extend(tbl.get_evenly_split_keys(start, end, counts_in_table[i]));
             }
-            return None;
-        }
-        let tbl_idx = tables.len() * 2 / 3;
-        Some(
-            [self.key_prefix(), tables[tbl_idx].smallest().deref()]
-                .concat()
-                .into(),
-        )
-    }
-
-    pub fn get_evenly_split_keys(&self, count: usize) -> Option<Vec<Bytes>> {
-        if count <= 1 {
-            return None;
-        }
-        let data = self.get_data();
-        let max_level = data
-            .get_cf(0)
-            .levels
-            .iter()
-            .max_by_key(|level| level.tables.len())?;
-        if max_level.tables.len() <= 1 {
-            return None;
+            return Some(
+                inner_keys
+                    .into_iter()
+                    .skip(1)
+                    .map(|inner_key| [self.key_prefix(), inner_key.deref()].concat().into())
+                    .collect(),
+            );
         }
 
-        let step = (max_level.tables.len() / count).max(1);
-        Some(
-            max_level
-                .tables
-                .iter()
-                .step_by(step)
-                .skip(1)
-                .filter_map(|tbl| {
-                    (self.overlap_key(tbl.smallest()))
-                        .then(|| [self.key_prefix(), tbl.smallest().deref()].concat().into())
-                })
-                .collect(),
-        )
+        // Split at table boundaries.
+        let steps = evenly_distribute(tables.len(), count);
+        let mut split_keys = Vec::with_capacity(count - 1);
+        let mut tbl_idx = steps[0];
+        for step in steps.into_iter().skip(1) {
+            let tbl = &tables[tbl_idx];
+            let split_key = [self.key_prefix(), tbl.smallest().deref()].concat().into();
+            split_keys.push(split_key);
+
+            tbl_idx += step;
+        }
+        Some(split_keys)
     }
 
     pub(crate) fn overlap_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {
@@ -326,6 +343,7 @@ impl Shard {
         self.inner_start() <= smallest && biggest < self.inner_end()
     }
 
+    #[cfg(test)]
     pub(crate) fn overlap_key(&self, inner_key: InnerKey<'_>) -> bool {
         self.inner_start() <= inner_key && inner_key < self.inner_end()
     }
@@ -432,6 +450,12 @@ impl Shard {
         } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
             return;
+        } else if pending_ops.manual_major_compaction {
+            // Set major compaction priority to 2.0 to make it less likely to be picked up
+            // when there are other shards waiting to be compacted.
+            *self.compaction_priority.write().unwrap() =
+                Some(CompactionPriority::Major { score: 2.0 });
+            return;
         }
         if !data.blob_tbl_map.is_empty() {
             let blob_table_utilization = {
@@ -459,7 +483,7 @@ impl Shard {
             };
             if blob_table_utilization < self.opt.blob_table_gc_ratio {
                 let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::Major);
+                *lock = Some(CompactionPriority::Major { score: f64::MAX });
                 return;
             }
         }
@@ -547,6 +571,10 @@ impl Shard {
 
     pub fn get_truncate_ts(&self) -> Option<TruncateTs> {
         self.pending_ops.read().unwrap().truncate_ts
+    }
+
+    pub fn get_manual_major_compaction(&self) -> bool {
+        self.pending_ops.read().unwrap().manual_major_compaction
     }
 
     pub fn data_all_persisted(&self) -> bool {
