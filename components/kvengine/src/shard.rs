@@ -27,6 +27,7 @@ use crate::{
         sstable::{L0Table, SsTable},
         InnerKey,
     },
+    util::evenly_distribute,
     Iterator as TableIterator, *,
 };
 
@@ -275,9 +276,14 @@ impl Shard {
             return None;
         }
         if tables.len() == 1 {
-            if let Some(key) = tables[0].get_suggest_split_key(data.inner_start(), data.inner_end())
+            if let Some(inner_key) =
+                tables[0].get_suggest_split_key(Some(data.inner_start()), Some(data.inner_end()))
             {
-                return Some([self.key_prefix(), key.to_vec().as_slice()].concat().into());
+                return Some(
+                    [self.key_prefix(), inner_key.to_vec().as_slice()]
+                        .concat()
+                        .into(),
+                );
             }
             return None;
         }
@@ -294,26 +300,44 @@ impl Shard {
             return None;
         }
         let data = self.get_data();
-        let max_level = data
+        let (max_level, left, right) = data
             .get_cf(0)
             .levels
             .iter()
-            .max_by_key(|level| level.tables.len())?;
-        if max_level.tables.len() <= 1 {
+            .map(|level| {
+                let (left, right) =
+                    level.overlapping_tables_exclusive_end(data.inner_start(), data.inner_end());
+                (level, left, right)
+            })
+            .max_by_key(|(_, left, right)| right - left)?;
+        let tables = &max_level.tables.as_slice()[left..right];
+        if tables.is_empty() {
             return None;
         }
-
-        let step = (max_level.tables.len() / count).max(1);
+        if tables.len() < count {
+            let mut inner_keys = Vec::with_capacity(count);
+            let counts_in_table = evenly_distribute(count, tables.len());
+            debug_assert_eq!(counts_in_table.len(), tables.len());
+            for (i, tbl) in tables.iter().enumerate() {
+                let start = (i == 0).then_some(data.inner_start());
+                let end = (i == tables.len() - 1).then_some(data.inner_end());
+                inner_keys.extend(tbl.get_evenly_split_keys(start, end, counts_in_table[i]));
+            }
+            return Some(
+                inner_keys
+                    .into_iter()
+                    .skip(1)
+                    .map(|inner_key| [self.key_prefix(), inner_key.deref()].concat().into())
+                    .collect(),
+            );
+        }
+        let step = (tables.len() / count).max(1);
         Some(
-            max_level
-                .tables
+            tables
                 .iter()
                 .step_by(step)
                 .skip(1)
-                .filter_map(|tbl| {
-                    (self.overlap_key(tbl.smallest()))
-                        .then(|| [self.key_prefix(), tbl.smallest().deref()].concat().into())
-                })
+                .map(|tbl| [self.key_prefix(), tbl.smallest().deref()].concat().into())
                 .collect(),
         )
     }

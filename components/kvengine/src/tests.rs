@@ -749,7 +749,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
         (
             vec![
                 (20, 50),
-                (100, 500), // in range, key in block, should be 366 if range is not considered
+                (100, 500), // would be 366 if shard range is not considered
                 (500, 600),
                 (700, 800),
             ],
@@ -763,6 +763,19 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
                 (700, 800),
             ],
             None,
+        ),
+        (
+            vec![(20, 50), (197, 200), (500, 600), (700, 800)],
+            Some(199),
+        ),
+        (
+            vec![
+                (20, 50),
+                (198, 201), // would be 200 if shard range is not considered
+                (500, 600),
+                (700, 800),
+            ],
+            Some(199),
         ),
     ];
 
