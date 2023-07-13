@@ -352,6 +352,7 @@ impl Shard {
         self.inner_start() <= smallest && biggest < self.inner_end()
     }
 
+    #[cfg(test)]
     pub(crate) fn overlap_key(&self, inner_key: InnerKey<'_>) -> bool {
         self.inner_start() <= inner_key && inner_key < self.inner_end()
     }

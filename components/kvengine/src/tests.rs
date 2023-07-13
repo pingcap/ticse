@@ -846,6 +846,152 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
     }
 }
 
+#[test]
+fn test_get_evenly_split_keys() {
+    init_logger();
+    test_get_evenly_split_keys_impl(false);
+    test_get_evenly_split_keys_impl(true);
+}
+
+fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 10);
+    let shard = engine.get_shard(1).unwrap();
+
+    let range = ShardRange::new(
+        &i_to_key(100, 0).into_bytes(),
+        &i_to_key(200, 0).into_bytes(),
+        shard.inner_key_off,
+    );
+    let shard = Shard::new(
+        shard.engine_id,
+        &shard.properties.to_pb(shard.id),
+        shard.ver,
+        range.clone(),
+        engine.opts.clone(),
+    );
+
+    let cases: Vec<(
+        Vec<(i32, i32)>,  // table ranges
+        usize,            // split count
+        Option<Vec<i32>>, // expected evenly split keys,
+    )> = vec![
+        (vec![(0, 20), (20, 50), (50, 100)], 1, None),
+        (vec![(0, 20), (20, 50), (50, 100)], 2, None),
+        (
+            vec![(0, 20), (20, 50), (100, 150), (150, 180)],
+            2,
+            Some(vec![150]),
+        ),
+        (
+            vec![
+                (20, 50),
+                (100, 150), // in range
+                (150, 180), // in range
+                (180, 300), // in range
+                (300, 400),
+            ],
+            1,
+            None,
+        ),
+        (
+            vec![
+                (20, 50),
+                (100, 150), // in range
+                (150, 180), // in range
+                (180, 300), // in range
+                (300, 400),
+            ],
+            2,
+            Some(vec![180]),
+        ),
+        (
+            vec![
+                (20, 50),
+                (100, 150), // in range
+                (150, 180), // in range
+                (180, 300), // in range
+                (300, 400),
+            ],
+            3,
+            Some(vec![150, 180]),
+        ),
+        (
+            vec![
+                (20, 50),
+                (100, 150), // in range
+                (150, 180), // in range
+                (180, 300), // in range
+                (300, 400),
+            ],
+            4,
+            Some(vec![126, 150, 180]),
+        ),
+        (
+            vec![
+                (20, 50),
+                (100, 150), // in range
+                (150, 180), // in range
+                (180, 300), // in range
+                (300, 400),
+            ],
+            5,
+            Some(vec![126, 150, 165, 180]),
+        ),
+        (
+            vec![
+                (20, 50),
+                (100, 150), // in range
+                (150, 180), // in range
+                (180, 300), // in range
+                (300, 400),
+            ],
+            6,
+            Some(vec![126, 150, 165, 180, 190]),
+        ),
+    ];
+
+    for (idx, (table_ranges, split_count, expect_split_keys)) in cases.into_iter().enumerate() {
+        let mut cf_builder = ShardCfBuilder::new(0);
+        let mut saved_vals: Vec<Rc<String>> = Vec::new();
+
+        for (i, (start, end)) in table_ranges.into_iter().enumerate() {
+            cf_builder.add_table(
+                new_table(
+                    &engine,
+                    i as u64 + 1,
+                    start as usize,
+                    end as usize,
+                    100 + i as u64,
+                    false,
+                    &mut saved_vals,
+                ),
+                1,
+            );
+        }
+
+        let data = ShardData::new(
+            range.clone(),
+            vec![CfTable::new()],
+            vec![],
+            Arc::new(HashMap::default()),
+            [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
+            HashMap::new(),
+        );
+        shard.set_data(data);
+
+        let split_keys = shard.get_evenly_split_keys(split_count);
+        assert_eq!(
+            split_keys.map(|keys| keys.into_iter().map(|k| k.to_vec()).collect::<Vec<_>>()),
+            expect_split_keys.map(|keys| keys
+                .into_iter()
+                .map(|i| i_to_key(i, 0).into_bytes())
+                .collect::<Vec<_>>()),
+            "case {}",
+            idx
+        );
+    }
+}
+
 #[derive(Clone)]
 struct TestMetaChangeListener {
     sender: mpsc::Sender<pb::ChangeSet>,
