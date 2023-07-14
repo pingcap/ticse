@@ -1319,16 +1319,6 @@ pub(crate) fn get_tables_in_range(
     (left, right)
 }
 
-pub(crate) fn get_tables_in_range_exclusive_end(
-    tables: &[SsTable],
-    start: InnerKey<'_>,
-    exclusive_end: InnerKey<'_>,
-) -> (usize, usize) {
-    let left = search(tables.len(), |i| start <= tables[i].biggest());
-    let right = search(tables.len(), |i| exclusive_end <= tables[i].smallest());
-    (left, right)
-}
-
 pub(crate) fn compact_l0(ctx: &CompactionCtx) -> Result<Vec<pb::TableCreate>> {
     let req = &ctx.req;
     let fs = &ctx.dfs;

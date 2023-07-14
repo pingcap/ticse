@@ -761,7 +761,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
                 (500, 600),
                 (700, 800),
             ],
-            Some(134),
+            Some(125),
         ),
         (
             vec![
@@ -772,7 +772,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
                 (500, 600),
                 (700, 800),
             ],
-            Some(167),
+            Some(150),
         ),
         (
             vec![
@@ -781,7 +781,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
                 (500, 600),
                 (700, 800),
             ],
-            Some(167),
+            Some(150),
         ),
         (
             vec![
@@ -924,7 +924,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             4,
-            Some(vec![126, 150, 180]),
+            Some(vec![125, 150, 180]),
         ),
         (
             vec![
@@ -935,7 +935,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             5,
-            Some(vec![126, 150, 165, 180]),
+            Some(vec![125, 150, 165, 180]),
         ),
         (
             vec![
@@ -946,7 +946,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             6,
-            Some(vec![126, 150, 165, 180, 190]),
+            Some(vec![125, 150, 165, 180, 190]),
         ),
     ];
 

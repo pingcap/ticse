@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Ordering,
+    iter::Iterator as StdIterator,
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
@@ -454,6 +455,17 @@ impl SsTableCore {
         InnerKey::from_inner_buf(self.biggest_buf.chunk())
     }
 
+    pub fn get_suggest_split_key(
+        &self,
+        start: Option<InnerKey<'_>>,
+        end: Option<InnerKey<'_>>,
+    ) -> Option<Bytes> {
+        // Get the key at 1/2 as split key.
+        // Use `test_get_split_keys` to see the result when just the split point.
+        let split_keys = self.get_evenly_split_keys(start, end, 2);
+        split_keys.into_iter().skip(1).last() // skip(1): to return None when there is only one key.
+    }
+
     /// Get evenly split keys by blocks.
     ///
     /// Length of return vector would be less than count when number of blocks
@@ -469,11 +481,10 @@ impl SsTableCore {
     ) -> Vec<Bytes> {
         debug_assert!(count > 0);
         let idx = self.load_index();
-        let left = start.map_or(0, |start| idx.seek_block(start.deref()));
+        let left = start.map_or(0, |start| idx.seek_block_bigger_or_equal(start.deref()));
         let right = end.map_or(idx.num_blocks(), |end| {
-            idx.seek_block_exclusive(end.deref())
+            idx.seek_block_bigger_or_equal(end.deref())
         });
-        debug_assert!(left <= right); // `left` must <= `right` if `start` < `end`
         let num_blocks = right - left;
         let steps = evenly_distribute(num_blocks, count);
         let mut block_idx = left;
@@ -559,9 +570,9 @@ impl Index {
     }
 
     /// Returns the block index of the first block whose key >= `key`.
-    pub fn seek_block_exclusive(&self, key: &[u8]) -> usize {
-        if key.len() < self.common_prefix.len() {
-            if key < self.common_prefix.chunk() {
+    pub fn seek_block_bigger_or_equal(&self, key: &[u8]) -> usize {
+        if key.len() <= self.common_prefix.len() {
+            if key <= self.common_prefix.chunk() {
                 return 0;
             }
             return self.num_blocks();
@@ -1135,6 +1146,7 @@ mod tests {
                 None,                // range end,
                 3,                   // split count
                 vec![0, 3514, 6767], // expected evenly split keys
+                Some(5136),          // expected suggest split key
             ),
             (
                 10000,
@@ -1143,6 +1155,7 @@ mod tests {
                 None,
                 10,
                 vec![0, 1072, 2088, 3104, 4120, 5136, 6152, 7168, 8184, 9209],
+                Some(5136),
             ),
             (
                 10000,
@@ -1151,19 +1164,28 @@ mod tests {
                 Some(8000),
                 10,
                 vec![2088, 2703, 3309, 3924, 4530, 5136, 5751, 6357, 6972, 7578],
+                Some(5136),
             ),
-            (1, 1, None, None, 1, vec![0]), // 1 block
-            (1, 1, None, None, 2, vec![0]),
-            (1, 1, None, None, 3, vec![0]),
-            (300, 2, None, None, 1, vec![0]), // 2 blocks
-            (300, 2, None, None, 2, vec![0, 222]),
-            (300, 2, None, None, 3, vec![0, 222]),
-            (500, 3, None, None, 1, vec![0]), // 3 blocks
-            (500, 3, None, None, 2, vec![0, 438]),
-            (500, 3, None, None, 3, vec![0, 222, 438]),
-            (500, 3, None, None, 4, vec![0, 222, 438]),
-            (2000, 10, None, None, 3, vec![0, 870, 1482]), // 10 blocks
-            (2000, 10, None, None, 4, vec![0, 654, 1277, 1687]),
+            (1, 1, None, None, 1, vec![0], None), // 1 block
+            (1, 1, None, None, 2, vec![0], None),
+            (1, 1, None, None, 3, vec![0], None),
+            (300, 2, None, None, 1, vec![0], Some(222)), // 2 blocks
+            (300, 2, None, None, 2, vec![0, 222], Some(222)),
+            (300, 2, None, None, 3, vec![0, 222], Some(222)),
+            (500, 3, None, None, 1, vec![0], Some(438)), // 3 blocks
+            (500, 3, None, None, 2, vec![0, 438], Some(438)),
+            (500, 3, None, None, 3, vec![0, 222, 438], Some(438)),
+            (500, 3, None, None, 4, vec![0, 222, 438], Some(438)),
+            (2000, 10, None, None, 3, vec![0, 870, 1482], Some(1072)), // 10 blocks
+            (
+                2000,
+                10,
+                None,
+                None,
+                4,
+                vec![0, 654, 1277, 1687],
+                Some(1072),
+            ),
             (
                 2000,
                 10,
@@ -1171,8 +1193,9 @@ mod tests {
                 None,
                 8,
                 vec![0, 438, 870, 1072, 1277, 1482, 1687, 1892],
+                Some(1072),
             ),
-            (2000, 10, Some(2000), Some(3000), 4, vec![]), // with range
+            (2000, 10, Some(2000), Some(3000), 4, vec![], None), // with range
             (
                 2000,
                 10,
@@ -1180,11 +1203,13 @@ mod tests {
                 Some(3000),
                 4,
                 vec![1072, 1482, 1687, 1892],
+                Some(1687),
             ),
         ];
 
         let prefix = "key";
-        for (i, (n, blocks, start, end, count, evenly_split_keys)) in cases.into_iter().enumerate()
+        for (i, (n, blocks, start, end, count, evenly_split_keys, suggest_split_key)) in
+            cases.into_iter().enumerate()
         {
             let (sst, _) = create_sst_table(prefix, n, true);
             assert_eq!(sst.load_index().num_blocks(), blocks);
@@ -1204,6 +1229,15 @@ mod tests {
                 sst.get_evenly_split_keys(start, end, count),
                 evenly_split_keys,
                 "case {}",
+                i
+            );
+
+            let suggest_split_key = suggest_split_key
+                .map(|x| Bytes::copy_from_slice(get_test_key(prefix, x).as_bytes()));
+            assert_eq!(
+                sst.get_suggest_split_key(start, end),
+                suggest_split_key,
+                "{}",
                 i
             );
         }
