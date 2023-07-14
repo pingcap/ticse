@@ -128,7 +128,7 @@ impl SecurityConfig {
         Ok(true)
     }
 
-    pub fn new_encryption_manager(&self) -> MasterKey {
+    pub fn new_master_key(&self) -> MasterKey {
         // use a fixed master key for test.
         let master_key = vec![1u8; 32];
         MasterKey::new(&master_key)

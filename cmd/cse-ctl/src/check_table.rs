@@ -115,7 +115,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         dfs_cfg.s3_region,
         dfs_cfg.s3_bucket,
     ));
-    let encryption_mgr = config.security.new_encryption_manager();
+    let master_key = config.security.new_master_key();
     let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
     let keyspace_ids = if config.all {
         let mut all_keyspace_ids = vec![];
@@ -165,7 +165,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
             kv,
             shards,
             s3fs.clone(),
-            encryption_mgr.clone(),
+            master_key.clone(),
         ));
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let dbs = block_on(schema::load_schema(backup_reader.clone(), &keyspace_prefix)).unwrap();
@@ -428,7 +428,7 @@ pub(crate) struct BackupReader {
     metas: Arc<Vec<ShardMeta>>,
     s3fs: Arc<S3Fs>,
     snap_cache: Arc<Mutex<Option<SnapAccess>>>,
-    encryption_mgr: MasterKey,
+    master_key: MasterKey,
 }
 
 impl BackupReader {
@@ -437,7 +437,7 @@ impl BackupReader {
         kv: Engine,
         metas: Vec<ShardMeta>,
         s3fs: Arc<S3Fs>,
-        encryption_mgr: MasterKey,
+        master_key: MasterKey,
     ) -> Self {
         Self {
             ts,
@@ -445,7 +445,7 @@ impl BackupReader {
             metas: Arc::new(metas),
             s3fs,
             snap_cache: Arc::new(Mutex::new(None)),
-            encryption_mgr,
+            master_key,
         }
     }
 
@@ -512,7 +512,7 @@ impl BackupReader {
             self.s3fs.clone(),
             meta.to_change_set(),
             false,
-            &self.encryption_mgr,
+            &self.master_key,
         ));
         let mut guard = self.snap_cache.lock().unwrap();
         *guard = Some(snap.clone());

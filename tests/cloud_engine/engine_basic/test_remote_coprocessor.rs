@@ -2127,7 +2127,7 @@ struct DagTest<'a> {
     table: &'a ProductTable,
     cluster: ServerCluster,
     pub client: ClusterClient,
-    encryption_mgr: MasterKey,
+    master_key: MasterKey,
 }
 
 #[cfg(test)]
@@ -2146,13 +2146,13 @@ impl<'a> DagTest<'a> {
 
         let mut client = cluster.new_client();
         client.split_keyspace(1);
-        let encryption_mgr = cluster.get_kvengine(node_id).get_master_key();
+        let master_key = cluster.get_kvengine(node_id).get_master_key();
 
         Self {
             table,
             cluster,
             client,
-            encryption_mgr,
+            master_key,
         }
     }
 
@@ -2330,7 +2330,7 @@ impl<'a> DagTest<'a> {
                 self.cluster.get_dfs().unwrap(),
                 &snapshot.memtable_rows,
                 &snapshot.cs,
-                &self.encryption_mgr,
+                &self.master_key,
             )
             .await
             .unwrap();
