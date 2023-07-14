@@ -415,7 +415,7 @@ pub(crate) fn i_to_key(i: usize) -> Vec<u8> {
 
 pub(crate) fn i_to_val(i: usize) -> Vec<u8> {
     let mut rng = rand::thread_rng();
-    let mut buf = vec![0; i % 256 + 1];
+    let mut buf = vec![0; i % 512 + 1];
     rng.fill_bytes(&mut buf);
     buf
 }
