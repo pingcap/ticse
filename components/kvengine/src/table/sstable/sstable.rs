@@ -461,18 +461,17 @@ impl SsTableCore {
         end: Option<InnerKey<'_>>,
     ) -> Option<Bytes> {
         // Get the key at 1/2 as split key.
-        // Use `test_get_split_keys` to see the result when just the split point.
+        // Use `test_get_split_keys` to see the result when adjust the split point.
         let split_keys = self.get_evenly_split_keys(start, end, 2);
-        split_keys.into_iter().skip(1).last() // skip(1): to return None when there is only one key.
+        split_keys.into_iter().nth(1)
     }
 
     /// Get evenly split keys by blocks.
     ///
-    /// Length of return vector would be less than count when number of blocks
+    /// Length of return vector would be less than `count` when number of blocks
     /// less than count.
     ///
-    /// The first value of return is the first key of first
-    /// block in range.
+    /// The first value of return is the first key of the first block in range.
     pub fn get_evenly_split_keys(
         &self,
         start: Option<InnerKey<'_>>,
