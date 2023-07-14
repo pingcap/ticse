@@ -756,9 +756,12 @@ impl LoadTaskWorker {
             let pd_cli = self.ctx.pd.clone();
             let tx = tx.clone();
             self.ctx.runtime.spawn(async move {
-                info!("ingest file {:?}", cs);
                 let region = pd_region.take_region();
                 let leader = pd_region.take_leader();
+                info!(
+                    "ingest_group_to_range: region: {:?}, leader: {:?}, cs: {:?}",
+                    region, leader, cs
+                );
                 let res = ingest_files_to_leader(pd_cli, cs, region, leader).await;
                 let _ = tx.send(res);
             });

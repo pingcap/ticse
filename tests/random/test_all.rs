@@ -244,7 +244,18 @@ fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref 
     cluster.wait_region_version_match();
     data_stats
         .check_buckets(&cluster.get_pd_client(), REGION_BUCKET_SIZE.0)
-        .unwrap();
+        .unwrap_or_else(|(region_id, expect_bucket_count, err_msg)| {
+            for node_id in cluster.get_nodes() {
+                let kvengine = cluster.get_kvengine(node_id);
+                if let Some(shard) = kvengine.get_shard(region_id) {
+                    let bucket_keys = shard.get_evenly_split_keys(expect_bucket_count as usize);
+                    info!("{} bucket keys: {:?}", shard.tag(), bucket_keys);
+                    shard.show_tables();
+                }
+            }
+
+            panic!("region {} check_buckets failed: {}", region_id, err_msg)
+        });
 
     // Verify data.
     let mut handles = vec![];

@@ -501,7 +501,7 @@ impl SsTableCore {
 
 #[derive(Clone)]
 pub struct Index {
-    common_prefix: Bytes,
+    pub(crate) common_prefix: Bytes,
     block_key_offs: Bytes,
     block_addrs: Bytes,
     block_keys: Bytes,
@@ -577,7 +577,7 @@ impl Index {
         }
     }
 
-    fn block_diff_key(&self, i: usize) -> &[u8] {
+    pub(crate) fn block_diff_key(&self, i: usize) -> &[u8] {
         let off = self.get_block_key_off(i);
         let end_off = if i + 1 < self.num_blocks() {
             self.get_block_key_off(i + 1)

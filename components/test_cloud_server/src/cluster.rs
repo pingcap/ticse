@@ -543,7 +543,18 @@ impl ClusterDataStats {
         Ok(())
     }
 
-    pub fn check_buckets(&self, pd_client: &TestPdClient, bucket_size: u64) -> Result<(), String> {
+    pub fn check_buckets(
+        &self,
+        pd_client: &TestPdClient,
+        bucket_size: u64,
+    ) -> Result<
+        (),
+        (
+            u64, // region_id
+            u64, // expected_bucket_count
+            String,
+        ),
+    > {
         let regions = pd_client.get_all_regions();
         for region in regions {
             let region_id = region.get_id();
@@ -564,15 +575,25 @@ impl ClusterDataStats {
                 let actual_bucket_count = buckets.meta.sizes.len() as u64;
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
-                    return Err(format!(
-                        "region {} buckets {:?}, shard size {}, expected {}, actual {}",
-                        region_id, buckets, shard_size, expected_bucket_count, actual_bucket_count
+                    info!("region {} stats {:?}", region_id, region_shard_stats);
+                    return Err((
+                        region_id,
+                        expected_bucket_count,
+                        format!(
+                            "region {} buckets {:?}, shard size {}, expected {}, actual {}",
+                            region_id,
+                            buckets,
+                            shard_size,
+                            expected_bucket_count,
+                            actual_bucket_count
+                        ),
                     ));
                 };
             } else {
-                return Err(format!(
-                    "region {} no buckets, shard size {}",
-                    region_id, shard_size
+                return Err((
+                    region_id,
+                    0,
+                    format!("region {} no buckets, shard size {}", region_id, shard_size),
                 ));
             }
         }
