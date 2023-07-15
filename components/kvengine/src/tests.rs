@@ -127,7 +127,7 @@ fn test_destroy_range() {
     );
     // Unsafe destroy keys [10, 30).
     for prefix in [10, 20] {
-        let mut wb = WriteBatch::new(1);
+        let mut wb = WriteBatch::new(1, 0);
         let key = i_to_key(prefix, engine.opts.blob_table_builder_options.min_blob_size);
         wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 1].as_bytes());
         write_data(wb, &applier_tx);
@@ -206,7 +206,7 @@ fn test_destroy_range() {
     }
     assert!(engine.get_shard_stat(1).l0_table_count < 10);
     // Unsafe destroy keys [100, 150).
-    let mut wb = WriteBatch::new(1);
+    let mut wb = WriteBatch::new(1, 0);
     let key = i_to_key(100, engine.opts.blob_table_builder_options.min_blob_size);
     wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 2].as_bytes());
     write_data(wb, &applier_tx);
