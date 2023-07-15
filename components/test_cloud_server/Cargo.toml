@@ -7,10 +7,12 @@ edition = "2021"
 [dependencies]
 api_version = { path = "../api_version" }
 bytes = "1"
+chrono = "0.4"
 cloud_server = { path = "../cloud_server" }
 dashmap = "4.0"
 engine_traits = { path = "../engine_traits", default-features = false }
 futures = "0.3"
+glob = "0.3"
 grpcio = { version = "0.10", default-features = false, features = ["openssl-vendored", "protobuf-codec"] }
 hex = "0.4"
 hyper = { version = "0.14", features = ["full"] }
@@ -32,6 +34,7 @@ tempfile = "3.0"
 test_pd_client = { path = "../test_pd_client" }
 test_raftstore = { path = "../test_raftstore" }
 test_util = { path = "../test_util" }
+thiserror = "1.0"
 tikv = { path = "../.." }
 tikv_util = { path = "../tikv_util" }
 tokio = { version = "1", features = ["full"] }

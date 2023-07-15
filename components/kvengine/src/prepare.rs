@@ -101,7 +101,7 @@ impl EngineCore {
         if let Some(table_filter) = table_filter {
             info!(
                 "[{}:{}] is preparing change set (before table filter)", cs.shard_id, cs.shard_ver;
-                "ids" => ?ids,
+                "ids" => ?ids.keys(),
             );
             cs.unloaded_tables = ids
                 .drain_filter(|_, tb| !table_filter(cs.shard_id, tb)) // !table_filter: table will not load
@@ -110,7 +110,7 @@ impl EngineCore {
 
         info!(
             "[{}:{}] is preparing change set, loading file by ids", cs.shard_id, cs.shard_ver;
-            "ids" => ?ids,
+            "ids" => ?ids.keys(),
         );
         self.load_tables_by_ids(cs.shard_id, cs.shard_ver, &ids, &mut cs, use_direct_io)?;
         Ok(cs)
@@ -209,7 +209,7 @@ impl EngineCore {
         let load_tables = data
             .unloaded_tbls
             .iter()
-            .filter(|&(_, tbl)| shard.overlap_table(tbl.smallest.chunk(), tbl.biggest.chunk()))
+            .filter(|&(_, tbl)| shard.overlap_table(tbl.smallest(), tbl.biggest()))
             .map(|(id, tbl)| (*id, tbl.clone()))
             .collect();
         info!("{} load_unloaded_tables: {:?}", shard.tag(), load_tables);
@@ -259,9 +259,6 @@ impl EngineCore {
 
         let new_data = ShardData::new(
             data.range.clone(),
-            data.del_prefixes.clone(),
-            data.truncate_ts,
-            data.trim_over_bound,
             data.mem_tbls.clone(),
             new_l0s,
             Arc::new(new_blob_tbl_map),

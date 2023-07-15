@@ -3,8 +3,10 @@
 use std::{
     collections::HashMap,
     env,
+    iter::Iterator,
     ops::Deref,
     path::Path,
+    rc::Rc,
     sync::{atomic::AtomicU64, Arc},
     thread,
     time::Duration,
@@ -22,7 +24,7 @@ use crate::{
     table::{
         memtable::CfTable,
         sstable::{InMemFile, SsTable},
-        BIT_DELETE,
+        InnerKey, BIT_DELETE,
     },
     *,
 };
@@ -56,6 +58,7 @@ fn new_test_engine() -> (Engine, mpsc::Sender<ApplyTask>) {
         tester.core.clone(),
         meta_change_listener,
         rate_limiter,
+        None,
     )
     .unwrap();
     {
@@ -129,14 +132,7 @@ fn test_destroy_range() {
         wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 1].as_bytes());
         write_data(wb, &applier_tx);
     }
-    assert!(
-        !engine
-            .get_shard(1)
-            .unwrap()
-            .get_data()
-            .del_prefixes
-            .is_empty()
-    );
+    assert!(!engine.get_shard(1).unwrap().get_del_prefixes().is_empty());
     // Memtable is switched because it contains data covered by the delete-prefixes.
     let stats = engine.get_shard_stat(1);
     assert_eq!(
@@ -146,11 +142,12 @@ fn test_destroy_range() {
     let wait_for_destroying_range = || {
         for _ in 0..30 {
             let shard = engine.get_shard(1).unwrap();
-            let shard_data = shard.get_data();
-            if shard_data.del_prefixes.is_empty() {
+            let data = shard.get_data();
+            let del_prefixes = shard.get_del_prefixes();
+            if del_prefixes.is_empty() {
                 break;
             }
-            if shard_data.ready_to_destroy_range() {
+            if Shard::ready_to_destroy_range(&del_prefixes, &data) {
                 engine.trigger_compact(shard.id_ver());
             }
             thread::sleep(Duration::from_millis(100));
@@ -196,7 +193,7 @@ fn test_destroy_range() {
             applier_tx.clone(),
             engine.opts.blob_table_builder_options.min_blob_size,
         );
-        let mut wb = WriteBatch::new(1);
+        let mut wb = WriteBatch::new(1, 0);
         wb.set_switch_mem_table();
         write_data(wb, &applier_tx);
     }
@@ -236,7 +233,7 @@ fn test_destroy_range() {
     );
 
     // Clean all data.
-    let mut wb = WriteBatch::new(1);
+    let mut wb = WriteBatch::new(1, 0);
     wb.set_property(DEL_PREFIXES_KEY, b"key");
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
@@ -252,7 +249,7 @@ fn test_destroy_range() {
     );
 
     // No data exists and delete-prefixes can be cleaned too.
-    let mut wb = WriteBatch::new(1);
+    let mut wb = WriteBatch::new(1, 0);
     wb.set_property(DEL_PREFIXES_KEY, b"key");
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
@@ -271,14 +268,16 @@ fn test_truncate_ts_request() {
         applier_tx.clone(),
         engine.opts.blob_table_builder_options.min_blob_size,
     );
+    // In case auto truncate_ts compaction finishes too fast.
+    engine.get_shard(1).unwrap().set_active(false);
     // truncate ts.
-    let mut wb = WriteBatch::new(1);
+    let mut wb = WriteBatch::new(1, 0);
     let truncate_ts = TruncateTs::from(version + 10);
     wb.set_property(TRUNCATE_TS_KEY, truncate_ts.marshal().as_slice());
     write_data(wb, &applier_tx);
     assert_eq!(
         Some(truncate_ts),
-        engine.get_shard(1).unwrap().get_data().truncate_ts
+        engine.get_shard(1).unwrap().get_truncate_ts()
     );
     assert_eq!(
         truncate_ts.marshal().as_slice(),
@@ -303,7 +302,7 @@ fn test_truncate_ts_request() {
     ret.unwrap();
     assert_eq!(
         Some(truncate_ts),
-        engine.get_shard(1).unwrap().get_data().truncate_ts
+        engine.get_shard(1).unwrap().get_truncate_ts()
     );
 
     // truncated_ts is equal than current truncate ts, remove truncate ts in shard.
@@ -312,7 +311,7 @@ fn test_truncate_ts_request() {
     cs.set_property_value(truncated_ts.marshal().to_vec());
     let ret = engine.apply_change_set(apply::ChangeSet::new(cs));
     ret.unwrap();
-    assert_eq!(None, engine.get_shard(1).unwrap().get_data().truncate_ts);
+    assert_eq!(None, engine.get_shard(1).unwrap().get_truncate_ts());
 }
 
 #[test]
@@ -320,35 +319,35 @@ fn test_truncate_ts() {
     init_logger();
     let (engine, applier_tx) = new_test_engine();
 
-    let set_truncate_ts = |ts: u64| {
-        let mut wb = WriteBatch::new(1);
+    // `tolerate_none`: set `true` when there is no data to be truncated.
+    // In this scene, truncate ts may have been done before we check
+    // `ShardData.truncate_ts`.
+    let set_truncate_ts = |ts: u64, tolerate_none: bool| {
+        let mut wb = WriteBatch::new(1, 0);
         let truncate_ts = TruncateTs::from(ts);
         wb.set_property(TRUNCATE_TS_KEY, truncate_ts.marshal().as_slice());
         write_data(wb, &applier_tx);
-        assert_eq!(
-            Some(truncate_ts),
-            engine.get_shard(1).unwrap().get_data().truncate_ts
-        );
-        assert_eq!(
-            truncate_ts.marshal().as_slice(),
-            engine
-                .get_shard(1)
-                .unwrap()
-                .get_property(TRUNCATE_TS_KEY)
-                .unwrap()
-        );
+
+        let res = engine.get_shard(1).unwrap().get_truncate_ts();
+        if res.is_none() && tolerate_none {
+            return;
+        }
+        assert_eq!(Some(truncate_ts), res);
+
+        let res_bin = engine
+            .get_shard(1)
+            .unwrap()
+            .get_property(TRUNCATE_TS_KEY)
+            .unwrap();
+        if res_bin.is_empty() && tolerate_none {
+            return;
+        }
+        assert_eq!(truncate_ts.marshal().as_slice(), res_bin);
     };
 
     let wait_for_truncate_ts = || {
         let ok = try_wait(
-            || {
-                engine
-                    .get_shard(1)
-                    .unwrap()
-                    .get_data()
-                    .truncate_ts
-                    .is_none()
-            },
+            || engine.get_shard(1).unwrap().get_truncate_ts().is_none(),
             10,
         );
         assert!(
@@ -391,7 +390,7 @@ fn test_truncate_ts() {
 
     {
         // No truncate.
-        set_truncate_ts(3000);
+        set_truncate_ts(3000, true);
         thread::sleep(Duration::from_secs(1));
         wait_for_truncate_ts();
         check_get(
@@ -446,8 +445,8 @@ fn test_truncate_ts() {
         );
     }
 
-    for truncate_ts in [2999, 2000] {
-        set_truncate_ts(truncate_ts);
+    for (i, truncate_ts) in [2999, 2000].iter().enumerate() {
+        set_truncate_ts(*truncate_ts as u64, i > 0);
         wait_for_truncate_ts();
         check_get(
             0,
@@ -491,8 +490,8 @@ fn test_truncate_ts() {
         );
     }
 
-    for truncate_ts in [1999, 1000] {
-        set_truncate_ts(truncate_ts as u64);
+    for (i, truncate_ts) in [1999, 1000].iter().enumerate() {
+        set_truncate_ts(*truncate_ts as u64, i > 0);
         wait_for_truncate_ts();
         check_get(
             0,
@@ -518,7 +517,7 @@ fn test_truncate_ts() {
 
     {
         // Truncate all.
-        set_truncate_ts(999);
+        set_truncate_ts(999, false);
         wait_for_truncate_ts();
         check_get(
             0,
@@ -545,40 +544,24 @@ fn test_lost_tombstone_issue() {
     init_logger();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
-    let block_size = engine.opts.table_builder_options.block_size;
-    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
-    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
-    let fs = engine.fs.clone();
-    let new_table = |id: u64, begin: usize, end: usize, version: u64, del: bool| {
-        let mut builder = table::sstable::builder::Builder::new(id, block_size, comp_tp, comp_lvl);
-        for i in begin..end {
-            let key = i_to_key(i as i32, 0);
-            let val = if del {
-                table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
-            } else {
-                let val_str = key.repeat(2);
-                table::Value::new_with_meta_version(0, version, 0, val_str.as_bytes())
-            };
-            builder.add(key.as_bytes(), &val, None);
-        }
-        let mut data_buf = BytesMut::new();
-        builder.finish(0, &mut data_buf);
-        let data = data_buf.freeze();
-        let opts = dfs::Options::new(1, 1);
-        let runtime = fs.get_runtime();
-        runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
-        let file = InMemFile::new(id, data);
-        SsTable::new(Arc::new(file), None, true).unwrap()
-    };
+
     let mut cf_builder = ShardCfBuilder::new(0);
-    cf_builder.add_table(new_table(11, 0, 100, 101, false), 3);
-    cf_builder.add_table(new_table(12, 50, 150, 102, true), 2);
-    cf_builder.add_table(new_table(13, 120, 200, 103, false), 1);
+    let mut saved_vals: Vec<Rc<String>> = Vec::new();
+
+    cf_builder.add_table(
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
+        3,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 12, 50, 150, 102, true, &mut saved_vals),
+        2,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 13, 120, 200, 103, false, &mut saved_vals),
+        1,
+    );
     let data = ShardData::new(
         shard.range.clone(),
-        DeletePrefixes::new_with_inner_key_off(0),
-        None,
-        false,
         vec![CfTable::new()],
         vec![],
         Arc::new(HashMap::default()),
@@ -598,6 +581,79 @@ fn test_lost_tombstone_issue() {
     engine.trigger_compact(IdVer::new(1, 1));
     thread::sleep(Duration::from_secs(1));
     check_get(50, 100, 104, &[0], &engine, false, None, 0);
+}
+
+// This test case consturct a three level LSM tree and with different version
+// and add tombstone with latest version. Iterator should return all versions of
+// the key, excluding the tombstoned key.
+#[test]
+fn test_read_iterator_all_versions() {
+    init_logger();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let cf = 0;
+
+    let mut cf_builder = ShardCfBuilder::new(cf);
+    let mut saved_vals: Vec<Rc<String>> = Vec::new();
+
+    // 0..50 has only version 101
+    // 50..70 has version 101 and 102
+    // 70..90 has version 103 marked deleted, and older version 101 and 102
+    // 90..100 has version 101 and 102
+    // 100..150 has version 102
+    cf_builder.add_table(
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
+        3,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
+        2,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
+        1,
+    );
+
+    let data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::default()),
+        [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
+        HashMap::new(),
+    );
+    shard.set_data(data);
+
+    let snap = SnapAccess::new(&shard);
+    let mut iter = snap.new_iterator(cf, false, true, None, false);
+    iter.seek(shard.outer_start.chunk());
+
+    let mut expected_keys = Vec::with_capacity(160);
+    for i in 0..50 {
+        expected_keys.push(i);
+    }
+    for i in 50..70 {
+        expected_keys.push(i);
+        expected_keys.push(i);
+    }
+
+    // 70..90 should not returned
+
+    for i in 90..100 {
+        expected_keys.push(i);
+        expected_keys.push(i);
+    }
+    for i in 100..150 {
+        expected_keys.push(i);
+    }
+    let mut expected_keys_iter = expected_keys.iter();
+
+    while iter.valid() {
+        let key = i_to_key(expected_keys_iter.next().unwrap().to_owned(), 0);
+        assert_eq!(iter.key(), key.as_bytes());
+        assert_eq!(iter.val(), key.repeat(2).as_bytes());
+        iter.next();
+    }
 }
 
 #[derive(Clone)]
@@ -898,6 +954,44 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
     }
 }
 
+fn new_table(
+    engine: &Engine,
+    id: u64,
+    begin: usize,
+    end: usize,
+    version: u64,
+    del: bool,
+    saved_vals: &mut Vec<Rc<String>>,
+) -> SsTable {
+    let block_size = engine.opts.table_builder_options.block_size;
+    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
+    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
+    let fs = engine.fs.clone();
+
+    let mut builder = table::sstable::builder::Builder::new(id, block_size, comp_tp, comp_lvl);
+    for i in begin..end {
+        let key = i_to_key(i as i32, 0);
+        let val = if del {
+            table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
+        } else {
+            let val = Rc::new(key.repeat(2));
+            // Save the val with Rc, make sure the val_rc stay valid during the iterator
+            // liftcycle.
+            saved_vals.push(val.clone());
+            table::Value::new_with_meta_version(0, version, 0, val.as_bytes())
+        };
+        builder.add(InnerKey::from_inner_buf(key.as_bytes()), &val, None);
+    }
+    let mut data_buf = BytesMut::new();
+    builder.finish(0, &mut data_buf);
+    let data = data_buf.freeze();
+    let opts = dfs::Options::new(1, 1);
+    let runtime = fs.get_runtime();
+    runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
+    let file = InMemFile::new(id, data);
+    SsTable::new(Arc::new(file), None, true).unwrap()
+}
+
 fn load_data(
     begin: usize,
     end: usize,
@@ -905,7 +999,7 @@ fn load_data(
     tx: mpsc::Sender<ApplyTask>,
     min_blob_size: u32,
 ) {
-    let mut wb = WriteBatch::new(1);
+    let mut wb = WriteBatch::new(1, 0);
     for i in begin..end {
         let key = i_to_key(i as i32, min_blob_size);
         for cf in 0..3 {
@@ -916,7 +1010,7 @@ fn load_data(
         if i % 100 == 99 {
             info!("load data {}:{}", i - 99, i);
             write_data(wb, &tx);
-            wb = WriteBatch::new(1);
+            wb = WriteBatch::new(1, 0);
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1008,7 +1102,7 @@ fn check_iterater(begin: usize, end: usize, en: &Engine) {
 fn get_shard_for_key(key: &[u8], en: &Engine) -> Arc<Shard> {
     for id in 1_u64..=5 {
         if let Some(shard) = en.get_shard(id) {
-            if shard.overlap_key(key) {
+            if shard.overlap_key(InnerKey::from_inner_buf(key)) {
                 return shard;
             }
         }

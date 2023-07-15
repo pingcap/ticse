@@ -6,11 +6,12 @@ use std::{
         BTreeMap,
         Bound::{Excluded, Unbounded},
     },
+    iter::FromIterator,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, RwLock,
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use collections::{HashMap, HashMapEntry, HashSet};
@@ -1208,7 +1209,7 @@ impl TestPdClient {
 
     pub fn must_split_region(
         &self,
-        region: metapb::Region,
+        mut region: metapb::Region,
         policy: pdpb::CheckPolicy,
         keys: Vec<Vec<u8>>,
     ) {
@@ -1218,11 +1219,16 @@ impl TestPdClient {
             } else {
                 1
             };
-        self.split_region(region.clone(), policy, keys);
-        for _ in 1..500 {
+        self.split_region(region.clone(), policy, keys.clone());
+        for i in 1..500 {
             sleep_ms(10);
             if self.get_regions_number() == expect_region_count {
                 return;
+            }
+            if i % 50 == 0 {
+                // Region epoch may have been changed. Refresh every 500ms.
+                region = block_on(self.must_get_region_by_id(region.get_id())).unwrap();
+                self.split_region(region.clone(), policy, keys.clone());
             }
         }
         panic!("region {:?} is still not split.", region);
@@ -1466,6 +1472,21 @@ impl TestPdClient {
 
     pub fn get_all_regions(&self) -> Vec<metapb::Region> {
         self.cluster.rl().regions.values().cloned().collect()
+    }
+
+    fn must_get_region_by_id(&self, region_id: u64) -> PdFuture<metapb::Region> {
+        self.check_bootstrap().unwrap();
+        let region = self
+            .cluster
+            .rl()
+            .get_region_by_id(region_id)
+            .unwrap_or_else(|e| {
+                panic!("failed to get region {}: {:?}", region_id, e);
+            })
+            .unwrap_or_else(|| {
+                panic!("region {} not found", region_id);
+            });
+        Box::pin(ok(region))
     }
 }
 
@@ -1757,35 +1778,45 @@ impl PdClient for TestPdClient {
         Box::pin(ok(resp))
     }
 
+    // The number of returned region_ids would be less then number of keys.
+    // Since split_regions is not an atomic operation, a latter splitted region
+    // would has the same region id with a former one.
     fn split_regions(&self, keys: Vec<Vec<u8>>) -> PdFuture<Vec<u64>> {
-        let mut region_map = HashMap::default();
+        let mut keys_set: HashSet<Vec<u8>> = HashSet::from_iter(keys.into_iter());
+        let mut region_ids: HashSet<u64> = HashSet::default();
 
-        // Group split keys by region.
-        for key in keys {
-            let region = self.get_region(&key).unwrap();
-            // if key is already the boundary of the region, skip.
-            if key.as_slice() == region.get_start_key() {
-                continue;
-            }
-            match region_map.entry(region.get_id()) {
-                HashMapEntry::Occupied(mut e) => {
-                    let v: &mut Vec<Vec<u8>> = e.get_mut();
-                    v.push(key);
+        let start = Instant::now();
+        while !keys_set.is_empty() && start.saturating_elapsed() < Duration::from_secs(10) {
+            let mut region_map: HashMap<
+                u64, // region_id
+                (metapb::Region, Vec<Vec<u8>> /* keys */),
+            > = HashMap::default();
+            for key in keys_set.clone() {
+                let region = self.get_region(&key).unwrap();
+                if key.as_slice() == region.get_start_key() {
+                    keys_set.remove(&key);
+                    region_ids.insert(region.get_id());
+                    continue;
                 }
-                HashMapEntry::Vacant(e) => {
-                    e.insert(vec![key]);
-                }
+                // Group split keys by region.
+                region_map
+                    .entry(region.get_id())
+                    .or_insert((region, vec![]))
+                    .1
+                    .push(key);
             }
+
+            for (region, keys) in region_map.into_values() {
+                self.split_region(region, CheckPolicy::Usekey, keys);
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
 
-        let mut region_ids = Vec::with_capacity(region_map.len());
-        for (region_id, keys) in region_map.into_iter() {
-            let region = self.get_region(&keys[0]).unwrap();
-            self.must_split_region(region, CheckPolicy::Usekey, keys);
-            region_ids.push(region_id);
+        if !keys_set.is_empty() {
+            panic!("split_regions timeout, rest of keys: {:?}", keys_set);
         }
 
-        Box::pin(ok(region_ids))
+        Box::pin(ok(region_ids.into_iter().collect()))
     }
 
     fn store_heartbeat(
@@ -1894,12 +1925,22 @@ impl PdClient for TestPdClient {
         assert!(count > 0);
         assert!(count < (1 << TSO_PHYSICAL_SHIFT_BITS));
 
+        let current_physical = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         let mut old_tso = self.tso.load(Ordering::SeqCst);
         loop {
-            let ts: TimeStamp = old_tso.into();
+            let old_ts: TimeStamp = old_tso.into();
 
-            // Add to logical part first.
-            let (mut physical, mut logical) = (ts.physical(), ts.logical() + count as u64);
+            let (mut physical, mut logical) = if current_physical > old_ts.physical() {
+                // Assign to physical part.
+                (current_physical, (count - 1) as u64)
+            } else {
+                // Add to logical part if in the same physical millisecond.
+                // Also tolerate system clock fall back.
+                (old_ts.physical(), old_ts.logical() + count as u64)
+            };
 
             // When logical part is overflow, add to physical part.
             // Moreover, logical part must not less than `count-1`, as the
@@ -1922,6 +1963,10 @@ impl PdClient for TestPdClient {
                 Err(x) => old_tso = x,
             }
         }
+    }
+
+    fn get_min_tso(&self) -> Result<TimeStamp> {
+        block_on(self.get_tso())
     }
 
     fn update_service_safe_point(

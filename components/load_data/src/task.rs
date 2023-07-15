@@ -5,12 +5,14 @@ use std::{
     fs,
     io::Write,
     mem,
+    ops::Deref,
     path::PathBuf,
     str::FromStr,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::{Request, Uri};
 use hyper::Body;
@@ -18,13 +20,14 @@ use kvengine::{
     dfs,
     dfs::Options,
     stats::ShardStats,
-    table::{sstable::Builder, Value},
+    table::{sstable::Builder, InnerKey, Value},
 };
 use kvproto::metapb;
 use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
+use tidb_query_datatype::codec::table;
 use tikv_util::{
     codec::bytes::{decode_bytes, encode_bytes},
     error, info,
@@ -501,7 +504,9 @@ impl LoadTaskWorker {
                 offset += 4;
                 let val = &batch[offset..offset + val_len];
                 offset += val_len;
-                builder.add(key, &Value::decode(val), None);
+                // The key is already trimmed prefix, so we can use `from_inner_buf` here.
+                let inner_key = InnerKey::from_inner_buf(key);
+                builder.add(inner_key, &Value::decode(val), None);
                 entries += 1;
             }
             batch.clear();
@@ -528,6 +533,7 @@ impl LoadTaskWorker {
 
     fn read_batch(&mut self, merge_iter: &mut MergeIterator) -> Result<BytesMut> {
         let mut buf = BytesMut::with_capacity(SST_FILE_SIZE);
+        let mut pre_table_id = 0;
         while merge_iter.valid() {
             let key = merge_iter.key();
             let key_len = key.len();
@@ -536,6 +542,15 @@ impl LoadTaskWorker {
             if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
                 return Ok(buf);
             }
+            let table_id = if key.starts_with(table::TABLE_PREFIX) {
+                table::decode_table_id(key).unwrap()
+            } else {
+                table::decode_table_id(&key[KEYSPACE_PREFIX_LEN..]).unwrap()
+            };
+            if pre_table_id != 0 && pre_table_id != table_id {
+                return Ok(buf);
+            }
+            pre_table_id = table_id;
             buf.put_u16_le(key_len as u16);
             buf.extend_from_slice(key);
             buf.put_u32_le(val_len as u32);
@@ -615,8 +630,8 @@ impl LoadTaskWorker {
             let raw_start_key = decode_bytes(&mut encoded_start_key, false).unwrap();
             let mut encoded_end_key = coarse_split_keys[i + 1].as_slice();
             let raw_end_key = decode_bytes(&mut encoded_end_key, false).unwrap();
-            let inner_start_key = &raw_start_key[inner_key_off..];
-            let inner_end_key = &raw_end_key[inner_key_off..];
+            let inner_start_key = InnerKey::from_outer_key(&raw_start_key, inner_key_off);
+            let inner_end_key = InnerKey::from_outer_end_key(&raw_end_key, inner_key_off);
             let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
             assert!(
                 !group_ssts.is_empty(),
@@ -913,14 +928,14 @@ fn new_region_key(key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
     encode_bytes(&key)
 }
 
-fn get_ssts_in_range(ssts: &[SstMeta], start: &[u8], end: &[u8]) -> Vec<SstMeta> {
+fn get_ssts_in_range(ssts: &[SstMeta], start: InnerKey<'_>, end: InnerKey<'_>) -> Vec<SstMeta> {
     let position = ssts
-        .binary_search_by(|sst| sst.smallest.as_slice().cmp(start))
+        .binary_search_by(|sst| sst.smallest.as_slice().cmp(start.deref()))
         .unwrap();
     let mut matched = vec![];
     for i in position..ssts.len() {
         let sst = &ssts[i];
-        if !end.is_empty() && sst.smallest.as_slice() >= end {
+        if !end.is_empty() && sst.smallest.as_slice() >= end.deref() {
             break;
         }
         matched.push(sst.clone())

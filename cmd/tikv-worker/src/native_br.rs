@@ -3,8 +3,10 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    sync::{Arc, RwLock},
+    ops::Deref,
+    sync::{Arc, Mutex, RwLock},
     thread,
+    time::Duration,
 };
 
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -13,8 +15,11 @@ use hyper::{Body, Response};
 use kvengine::dfs::S3Fs;
 use native_br::{
     backup,
-    backup::{BackupConfig, IncrementalBackupFile},
-    restore_keyspace::restore_keyspace_with_cfg,
+    backup::IncrementalBackupFile,
+    backup_worker::BackupWorker,
+    restore_keyspace::{
+        restore_keyspace_with_cfg, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
+    },
 };
 use pd_client::PdClient;
 use serde::Deserialize;
@@ -29,13 +34,14 @@ use crate::{
     Config,
 };
 
-type Result<T> = std::result::Result<T, Error>;
+pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 const MIN_PITR_INTERVAL_GAP_SECONDS: i64 = 1; // 1s
-const MAX_RESTORE_CONCURRENCY: usize = 20;
+pub(crate) const MAX_RESTORE_CONCURRENCY: usize = 128;
 const MAX_BACKUP_COUNT_PER_PAGE: usize = 1000; // Same with dfs list.
 const JSON_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f"; // e.g. 2006-01-02 15:04:05.000
 const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
+const INSTANT_BACKUP_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
 pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
 pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
@@ -59,7 +65,7 @@ pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
 ///   * GET    /api/v1/native_br/whitelist/<keyspace>?cluster_id=%d
 
 pub(crate) async fn handle_backup(
-    manager: Arc<NativeBrManger>,
+    manager: Arc<NativeBrManager>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let query = req.uri().query().unwrap_or("");
@@ -148,7 +154,7 @@ fn parse_restore_type(query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>) -> Resu
 }
 
 async fn get_backup_from_query(
-    manager: &Arc<NativeBrManger>,
+    manager: &Arc<NativeBrManager>,
     query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
     restore_type: RestoreType,
 ) -> Result<RestoreSource> {
@@ -198,7 +204,7 @@ async fn get_backup_from_query(
 }
 
 pub(crate) async fn handle_restore_keyspace(
-    manager: Arc<NativeBrManger>,
+    manager: Arc<NativeBrManager>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let query = req.uri().query().unwrap_or("");
@@ -298,6 +304,8 @@ pub(crate) async fn handle_restore_keyspace(
                         "{} restore keyspace started, restore_id {}, backup {:?}",
                         keyspace_tag, restore_id, backup
                     );
+                    let (progress, step_name) =
+                        RestoreProgressReporter::step_to_progress(&RestoreStep::Pending);
                     let resp = RestoreProgressResponse {
                         status: RestoreState::Pending,
                         error: String::new(),
@@ -306,6 +314,10 @@ pub(crate) async fn handle_restore_keyspace(
                         keyspace: target_keyspace,
                         restore_type,
                         restore_bytes: 0,
+                        progress: RestoreProgress {
+                            step: step_name.to_string(),
+                            progress,
+                        },
                     };
                     Ok(make_json_response(StatusCode::CREATED, &resp))
                 }
@@ -384,7 +396,7 @@ pub(crate) async fn handle_restore_keyspace(
     }
 }
 
-fn handle_get_all_restore_task(manager: &Arc<NativeBrManger>) -> hyper::Result<Response<Body>> {
+fn handle_get_all_restore_task(manager: &Arc<NativeBrManager>) -> hyper::Result<Response<Body>> {
     let resp_vec: Vec<RestoreProgressResponse> = manager
         .get_all_restore_task()
         .into_iter()
@@ -394,7 +406,7 @@ fn handle_get_all_restore_task(manager: &Arc<NativeBrManger>) -> hyper::Result<R
 }
 
 fn handle_restore_status(
-    manager: &Arc<NativeBrManger>,
+    manager: &Arc<NativeBrManager>,
     restore_id: u64,
     keyspace: &str,
 ) -> hyper::Result<Response<Body>> {
@@ -428,7 +440,7 @@ fn handle_error(err: Error) -> hyper::Result<Response<Body>> {
 }
 
 pub(crate) async fn handle_native_br_whitelist(
-    manager: Arc<NativeBrManger>,
+    manager: Arc<NativeBrManager>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let query = req.uri().query().unwrap_or("");
@@ -508,6 +520,13 @@ struct ListBackupResponse {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
+struct RestoreProgress {
+    step: String,
+    progress: i32,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
 struct RestoreProgressResponse {
     status: RestoreState,
     error: String,
@@ -516,6 +535,7 @@ struct RestoreProgressResponse {
     keyspace: String,
     restore_type: RestoreType,
     restore_bytes: u64,
+    progress: RestoreProgress,
 }
 
 impl RestoreProgressResponse {
@@ -532,6 +552,7 @@ impl RestoreProgressResponse {
             keyspace: status.keyspace_name,
             restore_type: status.restore_type,
             restore_bytes: status.restore_bytes,
+            progress: status.progress_reporter.get_progress(),
         }
     }
 }
@@ -588,6 +609,71 @@ pub(crate) struct RestoreTask {
     end: Option<DateTime<Utc>>,
     restore_type: RestoreType,
     restore_bytes: u64,
+    progress_reporter: Arc<RestoreProgressReporter>,
+}
+
+impl RestoreTask {
+    fn ttl_expired(&self, ttl: Duration) -> bool {
+        self.state.is_final()
+            && Utc::now()
+                .signed_duration_since(self.end.unwrap())
+                .num_seconds()
+                >= ttl.as_secs() as i64
+    }
+}
+
+struct RestoreProgressReporter {
+    restore_id: u64,
+    step: Mutex<RestoreStep>,
+}
+
+impl RestoreProgressReporter {
+    fn new(restore_id: u64, step: RestoreStep) -> Self {
+        Self {
+            restore_id,
+            step: Mutex::new(step),
+        }
+    }
+
+    fn step_to_progress(step: &RestoreStep) -> (i32, &'static str) {
+        match step {
+            // The difference value between this and next step is the estimated time cost of current
+            // step.
+            // Note: the message will be seen by customers.
+            RestoreStep::Pending => (0, "pending"),
+            RestoreStep::Init => (5, "init"),
+            RestoreStep::InstantBackup => (10, "prepare backup"),
+            RestoreStep::RemoveTiFlashReplicas => (30, "remove tiflash replicas"),
+            RestoreStep::LoadBackupMeta => (35, "load backup meta"),
+            RestoreStep::ExtractBackupShards => (40, "extract backup shards"),
+            RestoreStep::FlushShards => (50, "flush shards"),
+            RestoreStep::TruncateTs => (52, "truncate ts"),
+            RestoreStep::SplitRegions => (55, "split regions"),
+            RestoreStep::AlignRegions => (60, "align regions"),
+            RestoreStep::RestoreSnapshotsToServers => (65, "restore snapshots to servers"),
+            RestoreStep::RetainSstFiles => (85, "retain files"),
+            RestoreStep::Finalize => (90, "finalize"), // Wait for ClusterCR become normal.
+        }
+    }
+
+    fn get_progress(&self) -> RestoreProgress {
+        let step = self.step.lock().unwrap();
+        let (progress, step_name) = Self::step_to_progress(&step);
+        RestoreProgress {
+            step: step_name.to_string(),
+            progress,
+        }
+    }
+}
+
+impl ReportRestoreStepTrait for RestoreProgressReporter {
+    fn report_step(&self, step: RestoreStep) {
+        info!("restore {} report_step: {:?}", self.restore_id, step);
+        let mut current_step = self.step.lock().unwrap();
+        if *current_step < step {
+            *current_step = step;
+        }
+    }
 }
 
 type TasksMap = HashMap<u64 /* restore_id */, RestoreTask>;
@@ -601,6 +687,7 @@ pub(crate) struct BrContext {
     pub runtime: Arc<Runtime>,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
+    pub backup_worker: BackupWorker,
 }
 
 impl BrContext {
@@ -630,6 +717,10 @@ impl BrContext {
                     end: None,
                     restore_type,
                     restore_bytes,
+                    progress_reporter: Arc::new(RestoreProgressReporter::new(
+                        restore_id,
+                        RestoreStep::Init,
+                    )),
                 },
             );
             Ok(())
@@ -663,6 +754,65 @@ impl BrContext {
         Ok(true)
     }
 
+    fn get_progress_reporter(&self, restore_id: u64) -> Option<Arc<RestoreProgressReporter>> {
+        let tasks = self.restore_tasks.read().unwrap();
+        tasks
+            .get(&restore_id)
+            .map(|task| task.progress_reporter.clone())
+    }
+
+    fn restore_keyspace_core(
+        &self,
+        config: Config,
+        keyspace_name: &str,
+        target_keyspace_name: &str,
+        restore_source: RestoreSource,
+        restore_type: RestoreType,
+        progress_reporter: Arc<RestoreProgressReporter>,
+    ) -> Result<RestoredKeyspace> {
+        // Instant backup must be performed before every restore.
+        // Otherwise the data from previous backup to now will be lost, and can not be
+        // restored by PiTR.
+        progress_reporter.report_step(RestoreStep::InstantBackup);
+        let instant_backup = self.runtime.block_on(self.backup_worker.instant_backup())?;
+
+        let get_truncate_ts =
+            |utc_time: Option<DateTime<Utc>>, restore_type: RestoreType| -> Option<u64> {
+                match utc_time {
+                    Some(t) => {
+                        debug_assert!(restore_type == RestoreType::Pitr);
+                        let tso = TimeStamp::compose(t.timestamp_millis() as u64, 0);
+                        Some(tso.into_inner())
+                    }
+                    None => {
+                        debug_assert!(restore_type == RestoreType::Normal);
+                        None
+                    }
+                }
+            };
+
+        let (backup_file, truncate_ts) = match restore_source {
+            RestoreSource::ExistFile((f, utc_time)) => (f, get_truncate_ts(utc_time, restore_type)),
+            RestoreSource::InstantBackup(utc_time) => (
+                instant_backup.deref().clone(),
+                get_truncate_ts(Some(utc_time), restore_type),
+            ),
+        };
+
+        Ok(restore_keyspace_with_cfg(
+            config.to_restore_config(),
+            keyspace_name,
+            target_keyspace_name,
+            backup_file.name(),
+            self.working_path.as_deref(),
+            self.s3fs.clone(),
+            self.pd_client.clone(),
+            &self.runtime,
+            truncate_ts,
+            progress_reporter,
+        )?)
+    }
+
     fn restore_keyspace(
         &self,
         config: Config,
@@ -682,41 +832,15 @@ impl BrContext {
             None,
             0,
         )?;
+        let progress_reporter = self.get_progress_reporter(restore_id).unwrap();
 
-        let get_truncate_ts =
-            |utc_time: Option<DateTime<Utc>>, restore_type: RestoreType| -> Option<u64> {
-                match utc_time {
-                    Some(t) => {
-                        debug_assert!(restore_type == RestoreType::Pitr);
-                        let tso = TimeStamp::compose(t.timestamp_millis() as u64, 0);
-                        Some(tso.into_inner())
-                    }
-                    None => {
-                        debug_assert!(restore_type == RestoreType::Normal);
-                        None
-                    }
-                }
-            };
-
-        let (backup_file, truncate_ts) = match restore_source {
-            RestoreSource::ExistFile((f, utc_time)) => (f, get_truncate_ts(utc_time, restore_type)),
-            RestoreSource::InstantBackup(utc_time) => {
-                let backup_config = config.to_backup_config();
-                let backup = self.trigger_backup(backup_config)?;
-                (backup, get_truncate_ts(Some(utc_time), restore_type))
-            }
-        };
-
-        let res = match restore_keyspace_with_cfg(
-            config.to_restore_config(),
+        let res = match self.restore_keyspace_core(
+            config,
             &keyspace_name,
             &target_keyspace_name,
-            backup_file.name(),
-            self.working_path.as_deref(),
-            self.s3fs.clone(),
-            self.pd_client.clone(),
-            &self.runtime,
-            truncate_ts,
+            restore_source,
+            restore_type,
+            progress_reporter.clone(),
         ) {
             Ok(ret) => {
                 NATIVE_BR_COUNTER_VEC
@@ -725,6 +849,7 @@ impl BrContext {
                 NATIVE_BR_HISTOGRAM_VEC
                     .with_label_values(&["restore_keyspace"])
                     .observe(ob_start_time.saturating_elapsed_secs());
+                progress_reporter.report_step(RestoreStep::Finalize);
                 self.change_restore_state(
                     restore_id,
                     &target_keyspace_name,
@@ -747,7 +872,7 @@ impl BrContext {
                     &target_keyspace_name,
                     restore_type,
                     RestoreState::Error,
-                    Some(err.into()),
+                    Some(err),
                     0,
                 )
             }
@@ -760,36 +885,11 @@ impl BrContext {
         }
         Ok(())
     }
+}
 
-    // TODO: Add frequency limit, like at most 1 backup per minute.
-    fn trigger_backup(&self, config: BackupConfig) -> Result<IncrementalBackupFile> {
-        let pd_client = self.pd_client.clone();
-        let exec_backup = |incremental: bool| -> native_br::error::Result<IncrementalBackupFile> {
-            backup::backup_cluster(
-                config.clone(),
-                incremental,
-                "".to_string(),
-                pd_client.as_ref(),
-                None,
-            )
-            .map_or_else(
-                |e| {
-                    error!("Backup failed with {:?}", e);
-                    Err(e)
-                },
-                |(backup, _)| Ok(IncrementalBackupFile::try_from_full_path(&backup).unwrap()),
-            )
-        };
-        match exec_backup(true) {
-            Ok(f) => Ok(f),
-            Err(e) => {
-                if backup::need_full_backup(&e) {
-                    exec_backup(false).map_err(|e| Error::NativeBackupRestoreError(e))
-                } else {
-                    Err(Error::NativeBackupRestoreError(e))
-                }
-            }
-        }
+impl Drop for BrContext {
+    fn drop(&mut self) {
+        self.backup_worker.stop();
     }
 }
 
@@ -814,12 +914,12 @@ pub struct NativeBrConfig {
     whitelist: WhiteList,
 }
 
-pub(crate) struct NativeBrManger {
+pub(crate) struct NativeBrManager {
     pub context: Arc<BrContext>,
     pub config: RwLock<Config>,
 }
 
-impl NativeBrManger {
+impl NativeBrManager {
     pub(crate) fn new(
         runtime: Arc<Runtime>,
         pd_client: Arc<dyn PdClient>,
@@ -827,6 +927,13 @@ impl NativeBrManger {
         working_path: Option<String>,
         config: Config,
     ) -> Self {
+        let backup_config = config.to_backup_config();
+        let backup_worker = BackupWorker::new(
+            backup_config,
+            pd_client.clone(),
+            INSTANT_BACKUP_INTERVAL,
+            MAX_RESTORE_CONCURRENCY,
+        );
         Self {
             context: Arc::new(BrContext {
                 pd_client,
@@ -835,6 +942,7 @@ impl NativeBrManger {
                 runtime,
                 restore_tasks: Default::default(),
                 keyspace_tasks: Default::default(),
+                backup_worker,
             }),
             config: RwLock::new(config),
         }
@@ -863,10 +971,6 @@ impl NativeBrManger {
             max_count,
         )
         .await?;
-        let backups = backups
-            .into_iter()
-            .filter_map(|file_path| IncrementalBackupFile::try_from_full_path(&file_path))
-            .collect::<Vec<_>>();
         Ok((backups, has_more))
     }
 
@@ -886,7 +990,7 @@ impl NativeBrManger {
         restore_source: RestoreSource,
         restore_type: RestoreType,
     ) -> Result<bool> {
-        if self.get_all_restore_task().len() >= MAX_RESTORE_CONCURRENCY {
+        if self.get_not_final_task_count() >= MAX_RESTORE_CONCURRENCY {
             return Err(Error::ReachConcurrencyLimit(MAX_RESTORE_CONCURRENCY));
         }
 
@@ -935,6 +1039,16 @@ impl NativeBrManger {
         self.context.restore_tasks.rl().clone()
     }
 
+    /// Return number of tasks which are in not final state.
+    fn get_not_final_task_count(&self) -> usize {
+        self.context
+            .restore_tasks
+            .rl()
+            .values()
+            .filter(|task| !task.state.is_final())
+            .count()
+    }
+
     /// Return:
     ///   Ok(Some(true)): deleted.
     ///   Ok(Some(false)): ignored due state is not final.
@@ -952,6 +1066,25 @@ impl NativeBrManger {
             }
         } else {
             Ok(None)
+        }
+    }
+
+    pub fn cleanup_expired_restores(&self) {
+        let ttl = self.config.rl().restore_task_ttl.0;
+        let restores = {
+            let tasks = self.context.restore_tasks.rl();
+            tasks
+                .iter()
+                .filter_map(|(&restore_id, task)| {
+                    task.ttl_expired(ttl)
+                        .then_some((restore_id, task.keyspace_name.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (restore_id, keyspace_name) in restores {
+            if let Ok(Some(true)) = self.delete_restore(restore_id, &keyspace_name) {
+                info!("{}({}) expired and removed", keyspace_name, restore_id);
+            }
         }
     }
 
@@ -981,4 +1114,94 @@ fn check_task(task: &RestoreTask, keyspace_name: &str) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use kvengine::dfs::test_util::new_test_s3fs;
+    use tikv_util::config::ReadableDuration;
+
+    use super::*;
+    use crate::native_br::RestoreState::{Init, Running, Succeed};
+
+    #[test]
+    fn test_restore_task_state() {
+        let br_manager = new_test_br_manager("2s");
+
+        // TODO: test for illegal state transition.
+        let states_cases = vec![
+            vec![Init],
+            vec![Init, Running],
+            vec![Init, Running, Succeed],
+            vec![Init, Running, RestoreState::Error],
+            vec![Init, Running, RestoreState::Error, Init],
+        ];
+
+        for (restore_id, states) in states_cases.into_iter().enumerate() {
+            for state in states {
+                assert!(
+                    br_manager
+                        .context
+                        .change_restore_state(
+                            restore_id as u64,
+                            &format!("ks{}", restore_id),
+                            RestoreType::Normal,
+                            state,
+                            None,
+                            0
+                        )
+                        .unwrap()
+                );
+            }
+        }
+
+        assert_eq!(br_manager.get_not_final_task_count(), 3);
+        assert_eq!(br_manager.get_all_restore_task().len(), 5);
+
+        thread::sleep(Duration::from_secs(2));
+        br_manager.cleanup_expired_restores();
+        assert_eq!(br_manager.get_not_final_task_count(), 3);
+        assert_eq!(br_manager.get_all_restore_task().len(), 3);
+
+        assert!(
+            br_manager
+                .context
+                .change_restore_state(1, "ks1", RestoreType::Normal, Succeed, None, 0)
+                .unwrap()
+        );
+        br_manager.cleanup_expired_restores();
+        assert_eq!(br_manager.get_not_final_task_count(), 2);
+        assert_eq!(br_manager.get_all_restore_task().len(), 3);
+    }
+
+    fn new_test_br_manager(restore_task_ttl: &str) -> NativeBrManager {
+        let thread_pool = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(1)
+                .thread_name("br_manager_test")
+                .build()
+                .unwrap(),
+        );
+
+        let file_data = "abcdefgh".to_string().into_bytes();
+        let s3fs = Arc::new(new_test_s3fs(&file_data));
+
+        NativeBrManager::new(
+            thread_pool,
+            Arc::new(MockPdClient {}),
+            s3fs,
+            None,
+            Config {
+                restore_task_ttl: ReadableDuration::from_str(restore_task_ttl).unwrap(),
+                ..Default::default()
+            },
+        )
+    }
+
+    struct MockPdClient {}
+
+    impl PdClient for MockPdClient {}
 }

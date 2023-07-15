@@ -23,6 +23,7 @@ pub struct PerKeyspaceConfig {
 pub struct Config {
     /// The maximum delay duration for delete range.
     pub max_del_range_delay: ReadableDuration,
+    pub compaction_request_version: u32,
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
     pub blob_table_builder_options: BlobTableBuilderOptions,
 }
@@ -31,6 +32,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             max_del_range_delay: ReadableDuration::secs(3600),
+            compaction_request_version: 2,
             per_keyspace_configs: vec![],
             blob_table_builder_options: BlobTableBuilderOptions::default(),
         }

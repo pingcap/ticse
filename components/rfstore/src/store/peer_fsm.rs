@@ -15,7 +15,10 @@ use std::{
 use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
-use kvengine::{IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY, TRUNCATE_TS_KEY};
+use kvengine::{
+    IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION,
+    MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE, TRUNCATE_TS_KEY,
+};
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
@@ -225,9 +228,6 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::PrepareCommitMergeResult(res, commit_index) => {
                     self.on_prepared_commit_merge(res, commit_index);
                 }
-                PeerMsg::TriggerTrimOverBound(parameter) => {
-                    self.trigger_trim_over_bound(parameter.target_shard.unwrap().ver, parameter);
-                }
             }
         }
     }
@@ -262,6 +262,13 @@ impl<'a> PeerMsgHandler<'a> {
             } => self.on_truncate_ts(ts, shard_ver, callback),
             CasualMessage::IngestFiles { cs, callback } => self.on_ingest_files(cs, callback),
             CasualMessage::RestoreShard { cs, callback } => self.on_restore_shard(cs, callback),
+            CasualMessage::TriggerTrimOverBound(parameter) => {
+                self.trigger_trim_over_bound(parameter.target_shard.unwrap().ver, parameter)
+            }
+            CasualMessage::MajorCompact {
+                major_compact,
+                callback,
+            } => self.on_manual_major_compact(major_compact, callback),
         }
     }
 
@@ -1272,6 +1279,26 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, callback, None);
     }
 
+    fn on_manual_major_compact(&mut self, major_compact: bool, callback: Callback) {
+        if !self.peer.is_leader() {
+            callback.invoke_with_response(RaftCmdResponse::default());
+            return;
+        }
+        let id_ver = self.peer.tag().id_ver;
+        let mut cmd = self.new_raft_cmd_request();
+        let mut cs = kvengine::new_change_set(id_ver.id(), id_ver.ver());
+        cs.set_property_key(MANUAL_MAJOR_COMPACTION.to_string());
+        if major_compact {
+            cs.set_property_value(MANUAL_MAJOR_COMPACTION_ENABLE.to_vec());
+        } else {
+            cs.set_property_value(MANUAL_MAJOR_COMPACTION_DISABLE.to_vec());
+        }
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&cs);
+        cmd.set_custom_request(custom_builder.build());
+        self.propose_raft_command(cmd, callback, None);
+    }
+
     fn on_ingest_files(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
         if !self.peer.is_leader() {
             let mut resp = RaftCmdResponse::default();
@@ -1462,7 +1489,12 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        self.peer.raft_group.on_persist_ready(ready.ready_number);
+
+        // If peer is set `pending_remove`, no need to update persist index.
+        if !self.peer.pending_remove {
+            self.peer.raft_group.on_persist_ready(ready.ready_number);
+        }
+
         let store = self.peer.mut_store();
         let is_snapshot_ready = store
             .restored_snapshot
