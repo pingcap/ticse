@@ -489,12 +489,7 @@ impl SsTableCore {
         let mut block_idx = left;
         let mut split_keys = Vec::with_capacity(steps.len());
         for step in steps {
-            let diff_key = idx.block_diff_key(block_idx);
-            let mut split_key = BytesMut::new();
-            split_key.extend_from_slice(idx.common_prefix.chunk());
-            split_key.extend_from_slice(diff_key);
-            split_keys.push(split_key.freeze());
-
+            split_keys.push(idx.block_key(block_idx));
             block_idx += step;
         }
         split_keys
@@ -599,6 +594,14 @@ impl Index {
 
     fn get_block_key_off(&self, i: usize) -> usize {
         (&self.block_key_offs[i * 4..]).get_u32_le() as usize
+    }
+
+    fn block_key(&self, i: usize) -> Bytes {
+        let diff_key = self.block_diff_key(i);
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(self.common_prefix.chunk());
+        buf.extend_from_slice(diff_key);
+        buf.freeze()
     }
 }
 
