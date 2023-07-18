@@ -1,10 +1,8 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{str::FromStr, time::Duration};
+use std::time::Duration;
 
 use api_version::ApiV2;
-use http::Uri;
-use hyper::{Body, Request};
 use kvengine::{CF_LEVELS, WRITE_CF};
 use kvproto::{
     metapb::Store,
@@ -12,29 +10,13 @@ use kvproto::{
     raft_cmdpb::{RaftCmdRequest, RaftRequestHeader},
 };
 use pd_client::PdClient;
-use rand::Rng;
 use rfstore::store::CustomBuilder;
 use test_cloud_server::ServerCluster;
 use tikv_util::time::Instant;
 
-use crate::alloc_node_id;
-
-async fn request_major_compact_on_store(store: &Store, query: &str) {
-    let uri = Uri::from_str(&format!(
-        "http://{}/major-compact?{}",
-        &store.status_address, query
-    ))
-    .unwrap();
-    let req = Request::post(uri).body(Body::empty()).unwrap();
-    let client = hyper::Client::new();
-    let resp: http::Response<Body> = client.request(req).await.unwrap();
-    assert!(
-        resp.status().is_success(),
-        "{:?}",
-        hyper::body::to_bytes(resp.into_body()).await.unwrap()
-    );
-    hyper::body::to_bytes(resp.into_body()).await.unwrap();
-}
+use crate::{
+    alloc_node_id, i_to_key_with_keyspace, i_to_random_value, request_major_compact_on_store,
+};
 
 #[test]
 fn test_major_compaction() {
@@ -220,17 +202,4 @@ fn test_major_compaction() {
     assert!(!major_compacted(&cluster, &nodes, ks1_r2.get_id()));
 
     cluster.stop();
-}
-
-fn i_to_key_with_keyspace(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
-    move |i: usize| -> Vec<u8> {
-        let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        key.extend(format!("xkey{:08}", i).into_bytes());
-        key
-    }
-}
-
-fn i_to_random_value(_i: usize) -> Vec<u8> {
-    let random_number: usize = rand::thread_rng().gen();
-    format!("value_{:20}", random_number).into_bytes()
 }

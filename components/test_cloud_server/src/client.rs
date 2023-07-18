@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
 use futures::executor::block_on;
 use grpcio::Channel;
 use kvengine::ShardTag;
@@ -39,7 +38,6 @@ use tikv_util::{
     time::Instant,
     warn,
 };
-use txn_types::Key;
 
 use crate::{
     must_wait, try_wait,
@@ -956,45 +954,31 @@ impl ClusterClient {
     }
 
     pub fn split_keyspace(&mut self, keyspace_id: u32) {
-        let keys = vec![
-            ApiV2::get_txn_keyspace_prefix(keyspace_id),
-            ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
-        ];
-        let mut split_keys = keys
-            .into_iter()
-            .map(|k| Key::from_raw(&k).into_encoded())
-            .collect::<Vec<_>>();
-        let region_key = split_keys[0].clone();
+        let (start_key, end_key) = api_version::ApiV2::get_txn_keyspace_range(keyspace_id);
+        let encoded_start = encode_bytes(&start_key);
+        let encoded_end = encode_bytes(&end_key);
+        let region = self.pd_client.get_region(&encoded_start).unwrap();
+        let keys = vec![encoded_start, encoded_end];
+        self.pd_client
+            .must_split_region(region, kvproto::pdpb::CheckPolicy::Usekey, keys);
+    }
 
-        let ok = try_wait(
+    pub fn split_keyspaces(&mut self, keyspace_ids: Range<u32>) {
+        let mut keys = vec![];
+        for keyspace_id in keyspace_ids {
+            let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            keys.push(encode_bytes(&prefix));
+        }
+        let region = self.pd_client.get_region(keys.first().unwrap()).unwrap();
+        self.pd_client
+            .split_region(region, kvproto::pdpb::CheckPolicy::Usekey, keys.clone());
+        must_wait(
             || {
-                let region = self.pd_client.get_region(&split_keys[0]).unwrap();
-                if region.get_start_key() == split_keys[0] {
-                    split_keys.remove(0);
-                }
-                if split_keys
-                    .last()
-                    .map_or(false, |last| region.get_end_key() == last.as_slice())
-                {
-                    split_keys.pop();
-                }
-                if split_keys.is_empty() {
-                    return true;
-                }
-                self.pd_client.split_region(
-                    region,
-                    kvproto::pdpb::CheckPolicy::Usekey,
-                    split_keys.clone(),
-                );
-                false
+                let region = self.pd_client.get_region(keys.first().unwrap()).unwrap();
+                region.get_end_key() == keys.get(1).unwrap()
             },
-            10,
-        );
-        let new_region = self.pd_client.get_region(&region_key).unwrap();
-        assert!(ok, "split region failed: {:?}", new_region);
-        info!(
-            "split region for keyspace {}: {:?}",
-            keyspace_id, new_region
+            20,
+            "split_keyspace",
         );
     }
 

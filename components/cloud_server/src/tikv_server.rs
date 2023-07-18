@@ -951,7 +951,6 @@ impl TikvServer {
         kv_opts.max_del_range_delay = conf.kvengine.max_del_range_delay.into();
         kv_opts.compaction_request_version = conf.kvengine.compaction_request_version;
         kv_opts.for_restore = for_restore;
-        kv_opts.blob_table_builder_options = conf.kvengine.blob_table_builder_options.clone();
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
 

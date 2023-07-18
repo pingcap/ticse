@@ -66,7 +66,6 @@ fn test_random_all() {
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
         // TODO: enable GC worker after verification error of restore is addressed.
         // spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
-        let client = cluster.new_client();
         spawn_create_keyspace(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
         spawn_incremental_backup(
             cluster.new_client(),

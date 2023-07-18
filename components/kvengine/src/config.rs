@@ -7,14 +7,14 @@ use std::{
 
 use tikv_util::config::ReadableDuration;
 
-use crate::table::blobtable::builder::BlobTableBuilderOptions;
+use crate::table::blobtable::builder::BlobTableBuildOptions;
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct PerKeyspaceConfig {
     pub keyspace: u32,
-    pub enable_blob_store: bool,
+    pub blob_table_build_options: BlobTableBuildOptions,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -25,7 +25,6 @@ pub struct Config {
     pub max_del_range_delay: ReadableDuration,
     pub compaction_request_version: u32,
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
-    pub blob_table_builder_options: BlobTableBuilderOptions,
 }
 
 impl Default for Config {
@@ -34,7 +33,6 @@ impl Default for Config {
             max_del_range_delay: ReadableDuration::secs(3600),
             compaction_request_version: 2,
             per_keyspace_configs: vec![],
-            blob_table_builder_options: BlobTableBuilderOptions::default(),
         }
     }
 }

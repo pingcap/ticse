@@ -11,7 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
+use api_version::{
+    api_v2::{self, KEYSPACE_PREFIX_LEN},
+    ApiV2, KeyMode, KvFormat,
+};
 use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
 use kvenginepb as pb;
@@ -25,7 +28,7 @@ use crate::{
     table::{
         blobtable::{
             blobtable::BlobTable,
-            builder::{BlobTableBuilder, BlobTableBuilderOptions},
+            builder::{BlobTableBuildOptions, BlobTableBuilder},
         },
         search,
         sstable::{self, builder::TableBuilderOptions, InMemFile, L0Builder, SsTable},
@@ -357,7 +360,7 @@ pub struct MajorCompaction {
     ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>>,
     blob_tables: Vec<u64>,
     sst_config: TableBuilderOptions,
-    bt_config: BlobTableBuilderOptions,
+    bt_config: Option<BlobTableBuildOptions>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -366,7 +369,7 @@ pub struct L0Compaction {
     l0_tables: Vec<u64>,
     multi_cf_l1_tables: Vec<Vec<u64>>,
     sst_config: TableBuilderOptions,
-    bt_config: Option<BlobTableBuilderOptions>,
+    bt_config: Option<BlobTableBuildOptions>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -854,6 +857,34 @@ impl Engine {
         Ok(res_cs)
     }
 
+    fn get_blob_table_build_options_or_none(&self, shard: &Shard) -> Option<BlobTableBuildOptions> {
+        if shard.outer_start.len() > api_v2::KEYSPACE_PREFIX_LEN {
+            let start_key_mode = ApiV2::parse_key_mode(&shard.outer_start);
+            let end_key_mode = ApiV2::parse_key_mode(&shard.outer_end);
+            if (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
+                && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
+            {
+                let keyspace_id =
+                    ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&shard.outer_start));
+                match self
+                    .per_keyspace_configs
+                    .get(&keyspace_id)
+                    .map(|c| c.blob_table_build_options)
+                {
+                    Some(bt_build_options) => {
+                        if bt_build_options.min_blob_size != 0 {
+                            return Some(bt_build_options);
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                };
+            }
+        }
+        return None;
+    }
+
     pub(crate) fn trigger_l0_compaction(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -917,33 +948,16 @@ impl Engine {
         }
         let sst_config = self.opts.table_builder_options;
 
-        let mut build_blob = false;
         // Only opt-in users will use blob store.
-        if shard.outer_start.len() > api_v2::KEYSPACE_PREFIX_LEN {
-            let start_key_mode = ApiV2::parse_key_mode(&shard.outer_start);
-            let end_key_mode = ApiV2::parse_key_mode(&shard.outer_end);
-            if (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
-                && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
-            {
-                let keyspace_id =
-                    ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&shard.outer_start));
-                build_blob = match self
-                    .per_keyspace_configs
-                    .get(&keyspace_id)
-                    .map(|c| c.enable_blob_store)
-                {
-                    Some(true) => {
-                        estimated_blob_size > self.opts.blob_table_target_size as u64
-                            && self.opts.min_blob_size != 0
-                    }
-                    _ => false,
-                };
+        let mut bt_config = self.get_blob_table_build_options_or_none(shard);
+        if let Some(build_opts) = &bt_config {
+            if estimated_blob_size < build_opts.target_blob_table_size as u64 {
+                bt_config = None;
             }
         }
-        let bt_config = build_blob.then_some(self.opts.blob_table_builder_options);
         info!(
-            "{} build blob in L0 compaction, enabled: {} estimated blob size {}, target blob size {}",
-            tag, build_blob, estimated_blob_size, self.opts.blob_table_target_size
+            "{} build blob in L0 compaction, estimated blob size {}, blob table build options {:?}",
+            tag, estimated_blob_size, bt_config
         );
         let estimated_num_files = total_size as usize
             / bt_config.map_or(sst_config.max_table_size, |c| {
@@ -1176,9 +1190,12 @@ impl Engine {
         total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
         let sst_config = self.opts.table_builder_options;
-        let bt_config = self.opts.blob_table_builder_options;
+        let bt_config = self.get_blob_table_build_options_or_none(shard);
         let estimated_num_files = total_size as usize
-            / std::cmp::min(bt_config.max_blob_table_size, sst_config.max_table_size);
+            / std::cmp::min(
+                bt_config.map_or(usize::MAX, |bt_config| bt_config.max_blob_table_size),
+                sst_config.max_table_size,
+            );
         self.set_alloc_ids_for_request(
             &mut req,
             data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
@@ -2385,7 +2402,7 @@ fn compact_for_cf(
     cf: usize,
     target_lvl: u32,
     sst_config: &TableBuilderOptions,
-    bt_config: &Option<BlobTableBuilderOptions>,
+    bt_config: &Option<BlobTableBuildOptions>,
     keep_latest_obsolete_tombstone: bool,
     blob_tables: &HashMap<u64, BlobTable>,
     allocate_id: &mut dyn FnMut() -> u64,
@@ -2766,7 +2783,6 @@ fn major_compact_v3(
             continue;
         }
         let mut iter = table::new_merge_iterator(iters, false);
-        let bt_config = Some(major_compaction.bt_config);
         let (sst_creates, blob_table_creates) = compact_for_cf(
             ctx,
             &mut iter,
@@ -2775,7 +2791,7 @@ fn major_compact_v3(
             cf,
             CF_LEVELS[cf] as u32,
             &major_compaction.sst_config,
-            &bt_config,
+            &major_compaction.bt_config,
             false,
             &blob_tables,
             allocate_id,

@@ -87,18 +87,23 @@ impl BlobFooter {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
-pub struct BlobTableBuilderOptions {
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct BlobTableBuildOptions {
     pub compression_type: u8,
     pub min_blob_size: u32,
     pub max_blob_table_size: usize,
+    // Do not bother creating a blob table if the target blob table size is not reached.
+    pub target_blob_table_size: usize,
 }
 
-impl Default for BlobTableBuilderOptions {
+impl Default for BlobTableBuildOptions {
     fn default() -> Self {
         Self {
             compression_type: NO_COMPRESSION,
             min_blob_size: 500,
             max_blob_table_size: 64 * 1024 * 1024,
+            target_blob_table_size: 2 * 1024 * 1024,
         }
     }
 }
