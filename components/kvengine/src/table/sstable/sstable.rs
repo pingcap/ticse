@@ -413,6 +413,18 @@ impl SsTableCore {
         self.file.size()
     }
 
+    /// range: left closed right open
+    pub fn estimated_size(&self, range: Option<(InnerKey<'_>, InnerKey<'_>)>) -> u64 {
+        let idx = self.load_index();
+        let left = range.map_or(0, |(start, _)| {
+            idx.seek_block_bigger_or_equal(start.deref())
+        });
+        let right = range.map_or(idx.num_blocks(), |(_, end)| {
+            idx.seek_block_bigger_or_equal(end.deref())
+        });
+        return self.file.size() * (right - left) as u64 / idx.num_blocks() as u64;
+    }
+
     pub fn index_size(&self) -> u64 {
         (self.footer.index_len() + self.footer.old_index_len()) as u64
     }
