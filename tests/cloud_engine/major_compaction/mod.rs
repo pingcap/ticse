@@ -14,9 +14,7 @@ use rfstore::store::CustomBuilder;
 use test_cloud_server::ServerCluster;
 use tikv_util::time::Instant;
 
-use crate::{
-    alloc_node_id, i_to_key_with_keyspace, i_to_random_value, request_major_compact_on_store,
-};
+use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val, request_major_compact_on_store};
 
 #[test]
 fn test_major_compaction() {
@@ -49,8 +47,8 @@ fn test_major_compaction() {
         .collect::<Vec<_>>();
     pd_client.must_split_region(region0, CheckPolicy::Usekey, split_keys.clone());
     cluster.wait_pd_region_min_count(split_keys.len() + 1);
-    client.put_kv(0..1000, i_to_key_with_keyspace(1), i_to_random_value);
-    client.put_kv(0..1000, i_to_key_with_keyspace(2), i_to_random_value);
+    client.put_kv(0..1000, i_to_key_with_keyspace(1), i_to_val);
+    client.put_kv(0..1000, i_to_key_with_keyspace(2), i_to_val);
     let ks1_r1 = pd_client.get_region(&split_keys[0]).unwrap();
     let ks1_r2 = pd_client.get_region(&split_keys[1]).unwrap();
     let ks2_r1 = pd_client.get_region(&split_keys[2]).unwrap();

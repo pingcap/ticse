@@ -41,7 +41,6 @@ mod tests;
 pub use apply::*;
 pub use compaction::*;
 use concat_iterator::ConcatIterator;
-pub use config::Config as CloudKvEngineConfig;
 #[cfg(test)]
 pub use dfs::Tagging;
 pub use engine::*;

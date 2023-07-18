@@ -11,7 +11,6 @@ use api_version::ApiV2;
 use http::Uri;
 use hyper::{Body, Request};
 use kvproto::metapb::Store;
-use rand::Rng;
 use tikv_util::info;
 
 mod backup;
@@ -106,9 +105,4 @@ fn i_to_key_with_keyspace(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
         key.extend(format!("xkey{:08}", i).into_bytes());
         key
     }
-}
-
-fn i_to_random_value(_i: usize) -> Vec<u8> {
-    let random_number: usize = rand::thread_rng().gen();
-    format!("value_{:20}", random_number).into_bytes()
 }

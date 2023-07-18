@@ -39,6 +39,5 @@ tikv = { path = "../.." }
 tikv_util = { path = "../tikv_util" }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
-txn_types = { path = "../txn_types" }
 url = "2"
 zipf = "7.0"

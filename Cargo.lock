@@ -6740,7 +6740,6 @@ dependencies = [
  "tikv_util",
  "tokio",
  "tokio-util",
- "txn_types",
  "url",
  "zipf 7.0.0",
 ]

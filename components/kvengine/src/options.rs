@@ -27,7 +27,7 @@ pub struct Options {
 
     pub table_builder_options: sstable::TableBuilderOptions,
 
-    pub blob_table_builder_options: blobtable::builder::BlobTableBuildOptions,
+    pub blob_table_build_options: blobtable::builder::BlobTableBuildOptions,
 
     pub remote_compactor_addr: String,
 
@@ -63,7 +63,7 @@ impl Default for Options {
             max_block_cache_size: 0,
             num_compactors: 3,
             table_builder_options: Default::default(),
-            blob_table_builder_options: Default::default(),
+            blob_table_build_options: Default::default(),
             remote_compactor_addr: Default::default(),
             recovery_concurrency: Default::default(),
             preparation_concurrency: Default::default(),

@@ -908,10 +908,9 @@ impl Engine {
                 biggest = l0.biggest();
             }
             l0_tbls.push(l0.id());
-            if l0.size() > l0.entries() * self.opts.blob_table_builder_options.min_blob_size as u64
-            {
+            if l0.size() > l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64 {
                 estimated_blob_size += l0.size()
-                    - l0.entries() * self.opts.blob_table_builder_options.min_blob_size as u64;
+                    - l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64;
             }
             total_size += l0.size();
         }
@@ -936,11 +935,11 @@ impl Engine {
                 l1_tbls.push(tbl.id());
                 total_size += tbl.size();
                 if tbl.size()
-                    > tbl.entries as u64 * self.opts.blob_table_builder_options.min_blob_size as u64
+                    > tbl.entries as u64 * self.opts.blob_table_build_options.min_blob_size as u64
                 {
                     estimated_blob_size += tbl.size()
                         - tbl.entries as u64
-                            * self.opts.blob_table_builder_options.min_blob_size as u64;
+                            * self.opts.blob_table_build_options.min_blob_size as u64;
                 }
             }
             req.multi_cf_bottoms.push(l1_tbls.clone());
