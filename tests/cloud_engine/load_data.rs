@@ -4,6 +4,7 @@ use std::{collections::HashMap, fs, mem, sync::Arc};
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{BufMut, Bytes, BytesMut};
+use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use kvengine::{dfs::DFSConfig, table::sstable::ZSTD_COMPRESSION};
 use kvenginepb::ChangeSet;
@@ -71,6 +72,11 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     });
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
+    if enable_inner_key_off {
+        pd_client
+            .set_keyspace_encryption(KEYSPACE_ID, KeyspaceEncryptionConfig { enabled: true })
+            .unwrap();
+    }
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_ID);
 

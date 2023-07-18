@@ -582,6 +582,10 @@ impl SnapAccessCore {
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
+        if let Some(encryption_key) = &self.encryption_key {
+            properties.mut_keys().push(ENCRYPTION_KEY.to_string());
+            properties.mut_values().push(encryption_key.export());
+        }
         let data_sequence = if !self.data.l0_tbls.is_empty() {
             self.data.l0_tbls[0].version() - self.base_version
         } else {

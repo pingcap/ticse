@@ -15,6 +15,7 @@ use std::{
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
+use encryption::{DecrypterReader, EncrypterWriter, Iv};
 use http::{Request, Uri};
 use hyper::Body;
 use kvengine::{
@@ -24,7 +25,7 @@ use kvengine::{
     table::{sstable::Builder, InnerKey, Value},
     ENCRYPTION_KEY,
 };
-use kvproto::metapb;
+use kvproto::{encryptionpb::EncryptionMethod, metapb};
 use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
@@ -964,29 +965,46 @@ fn flush_to_local_file(
     in_mem_size: usize,
 ) -> Result<KvPairsReader> {
     kv_pairs.sort_by(|a, b| a.key.cmp(&b.key));
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .create(true)
         .write(true)
         .read(true)
-        .open(path)?;
+        .open(path.as_path())?;
     let mut buf: Vec<u8> = Vec::with_capacity(in_mem_size);
+    let iv = if task_ctx.encryption_key.is_some() {
+        let mut iv_buf = Vec::with_capacity(16);
+        iv_buf.put_u64(task_ctx.start_ts);
+        iv_buf.put_u64(task_ctx.commit_ts);
+        Iv::from_slice(&iv_buf).unwrap()
+    } else {
+        Iv::Empty
+    };
+    let (method, key) = if let Some(key) = &task_ctx.encryption_key {
+        (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
+    } else {
+        (EncryptionMethod::Plaintext, "".as_bytes())
+    };
+    let mut writer = EncrypterWriter::new(file, method, key, iv).unwrap();
     for pair in &kv_pairs {
         buf.put_u16_le(pair.key.len() as u16);
         buf.extend_from_slice(pair.key.chunk());
         buf.put_u32_le(pair.val.len() as u32);
         buf.extend_from_slice(pair.val.chunk());
         if buf.len() >= 128 * 1024 {
-            let _ = file.write(&buf)?;
+            writer.write_all(&buf)?;
             buf.clear();
         }
     }
     if !buf.is_empty() {
-        let _ = file.write(&buf)?;
+        writer.write_all(&buf)?;
+        writer.flush()?;
     }
+    let file = fs::File::open(path)?;
+    let reader = DecrypterReader::new(file, method, key, iv).unwrap();
     Ok(KvPairsReader::new(
         task_ctx.start_ts,
         task_ctx.commit_ts,
         kv_pairs.len(),
-        file,
+        reader,
     ))
 }
