@@ -18,7 +18,7 @@ type Hmac256 = Hmac<sha2::Sha256>;
 const KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR: u8 = 1;
 const KEY_EXPORTED_SIZE: usize = 1 + 4 + 64;
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
 pub struct KeyspaceEncryptionConfig {
     pub enabled: bool,
 }

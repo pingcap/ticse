@@ -76,7 +76,7 @@ impl Engine {
         meta_change_listener: Box<dyn MetaChangeListener>,
         rate_limiter: Arc<IoRateLimiter>,
         ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
-        encryption_manager: MasterKey,
+        master_key: MasterKey,
     ) -> Result<Engine> {
         info!("open KVEngine");
         if !opts.local_dir.exists() {
@@ -116,7 +116,7 @@ impl Engine {
                 compression_lvl,
                 allow_fallback_local,
                 id_allocator.clone(),
-                encryption_manager.clone(),
+                master_key.clone(),
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
@@ -127,7 +127,7 @@ impl Engine {
             file_locks,
             shutting_down: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
-            master_key: encryption_manager,
+            master_key,
         };
         let en = Engine {
             core: Arc::new(core),

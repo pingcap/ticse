@@ -49,8 +49,8 @@ use yatp::Remote;
 
 use crate::{
     store::{
-        Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer, RegionMap, StoreInfo, StoreMsg,
-        SPLIT_FLAG_ENCRYPTION_KEYS,
+        raw_end_key, raw_start_key, Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer,
+        RegionMap, StoreInfo, StoreMsg, SPLIT_FLAG_ENCRYPTION_KEYS,
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -472,13 +472,21 @@ impl PdRunner {
             return;
         }
         let mut encryption_keys = vec![];
-        for (i, key) in split_keys.iter().enumerate() {
-            if i + 1 == split_keys.len() {
-                break;
-            }
-            let next = &split_keys[i + 1];
-            let raw_start = Key::from_encoded_slice(key).into_raw().unwrap_or_default();
-            let raw_end = Key::from_encoded_slice(next).into_raw().unwrap_or_default();
+        for i in 0..=split_keys.len() {
+            let raw_start = if i == 0 {
+                raw_start_key(&region)
+            } else {
+                Key::from_encoded_slice(&split_keys[i - 1])
+                    .into_raw()
+                    .unwrap_or_default()
+            };
+            let raw_end = if i == split_keys.len() {
+                raw_end_key(&region)
+            } else {
+                Key::from_encoded_slice(&split_keys[i])
+                    .into_raw()
+                    .unwrap_or_default()
+            };
             if is_whole_keyspace_range(&raw_start, &raw_end) {
                 let keyspace_id = ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&raw_start));
                 match pd_client.get_keyspace_encryption(keyspace_id) {
