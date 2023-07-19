@@ -547,7 +547,7 @@ impl Shard {
         } else {
             let handle_priority_none = || -> Option<CompactionPriority> {
                 if !data.l0_tbls.is_empty() {
-                    // To trigger L0 compaction for test purpose.
+                    // Trigger L0 compaction for test purpose.
                     fail::fail_point!("refresh_compaction_priority_for_l0", |_| {
                         Some(CompactionPriority::L0 { score: 2.0 })
                     });
@@ -802,7 +802,7 @@ impl ShardDataCore {
                 total_entries += tbl.entries as u64;
                 total_kv_size += tbl.kv_size;
             } else if self.overlap_table(tbl.smallest(), tbl.biggest()) {
-                total_size += tbl.estimated_size(Some(self.inner_start()), Some(self.inner_end()));
+                total_size += tbl.estimated_size_in_range(self.inner_start(), self.inner_end());
                 total_blob_size += tbl.in_use_total_blob_size / 2;
                 total_entries += tbl.entries as u64 / 2;
                 total_kv_size += tbl.kv_size / 2;
@@ -818,13 +818,13 @@ impl ShardDataCore {
         )
     }
 
+    pub(crate) fn cover_full_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {
+        self.inner_start() <= smallest && biggest < self.inner_end()
+    }
+
     // TODO: eliminate duplicated codes with `Shard::overlap_table`.
     pub(crate) fn overlap_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {
         self.inner_start() <= biggest && smallest < self.inner_end()
-    }
-
-    pub(crate) fn cover_full_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {
-        self.inner_start() <= smallest && biggest < self.inner_end()
     }
 
     pub fn all_presisted(&self) -> bool {

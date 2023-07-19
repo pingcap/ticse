@@ -413,14 +413,12 @@ impl SsTableCore {
         self.file.size()
     }
 
-    /// Get estimated size by number of blocks in [start, end).
-    pub fn estimated_size(&self, start: Option<InnerKey<'_>>, end: Option<InnerKey<'_>>) -> u64 {
+    /// Get estimated size in [start, end) by number of blocks.
+    pub fn estimated_size_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> u64 {
         let idx = self.load_index();
-        let left = start.map_or(0, |start| idx.seek_block_bigger_or_equal(start.deref()));
-        let right = end.map_or(idx.num_blocks(), |end| {
-            idx.seek_block_bigger_or_equal(end.deref())
-        });
-        return self.file.size() * (right - left) as u64 / idx.num_blocks() as u64;
+        let left = idx.seek_block_bigger_or_equal(start.deref());
+        let right = idx.seek_block_bigger_or_equal(end.deref());
+        self.file.size() * (right - left) as u64 / idx.num_blocks() as u64
     }
 
     pub fn index_size(&self) -> u64 {
@@ -767,7 +765,7 @@ mod tests {
     use rand::Rng;
 
     use super::*;
-    use crate::Iterator;
+    use crate::{Iterator, GLOBAL_SHARD_END_KEY};
 
     fn create_multi_version_sst(mut kvs: Vec<(String, String)>) -> (SsTable, usize) {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1256,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn test_estimated_size() {
+    fn test_estimated_size_in_range() {
         let cases = vec![
             (
                 10000, // number of kvs
@@ -1286,14 +1284,14 @@ mod tests {
             let (sst, _) = create_sst_table(prefix, n, true);
             assert_eq!(sst.load_index().num_blocks(), blocks);
 
-            let start = start.map(|x| get_test_key(prefix, x));
-            let start = start
-                .as_ref()
-                .map(|x| InnerKey::from_inner_buf(x.as_bytes()));
-            let end = end.map(|x| get_test_key(prefix, x));
-            let end = end.as_ref().map(|x| InnerKey::from_inner_buf(x.as_bytes()));
+            let start = start.map_or(b"".to_vec(), |x| get_test_key(prefix, x).into_bytes());
+            let start = InnerKey::from_inner_buf(&start);
+            let end = end.map_or(GLOBAL_SHARD_END_KEY.to_vec(), |x| {
+                get_test_key(prefix, x).into_bytes()
+            });
+            let end = InnerKey::from_inner_buf(&end);
 
-            let estimated_size = sst.estimated_size(start, end) as f64;
+            let estimated_size = sst.estimated_size_in_range(start, end) as f64;
             let expect = sst.size() as f64 * ratio;
             assert!(
                 (estimated_size - expect).abs() <= 0.05 * expect,

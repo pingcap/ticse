@@ -13,14 +13,15 @@ fn test_stats_size() {
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(NODES_COUNT);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
-        // Small memtable size to flush to sst.
+        // Small memtable size to flush to sst easily.
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
         // Appropriate block size to make estimated size based on blocks more accurate.
         conf.rocksdb.writecf.block_size = ReadableSize::kb(1);
-        // Large file size to make less table to verify estimated size based on blocks.
+        // Large file size to make less tables to verify estimated size based on blocks.
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::mb(1);
-        // Large value to avoid split by tikv itself.
+        // Large `region_split_size` to avoid split by TiKV itself.
         conf.coprocessor.region_split_size = ReadableSize::kb(1024);
+        // Any value less than `region_split_size`.
         conf.coprocessor.region_bucket_size = ReadableSize::kb(16);
     });
     cluster.wait_region_replicated(&[], NODES_COUNT);
@@ -34,8 +35,8 @@ fn test_stats_size() {
     // The estimated size is implemented for L1+ only by now.
     // So always trigger L0 compaction.
     // TODO: also test for L0.
-    let fp_l0_compact = "refresh_compaction_priority_for_l0";
-    fail::cfg(fp_l0_compact, "return").unwrap();
+    let fp_compact_l0 = "refresh_compaction_priority_for_l0";
+    fail::cfg(fp_compact_l0, "return").unwrap();
     let ok = try_wait(
         // Wait for L0 compaction finished.
         || {
@@ -59,9 +60,9 @@ fn test_stats_size() {
 
     let expect_total_size = get_shard_size(client.get_region_id(&i_to_key(100)));
 
-    // Disable compaction to make over bound / overlap sstables after split.
-    let fp = "before_engine_trigger_compact";
-    fail::cfg(fp, "return").unwrap();
+    // Disable compaction then split, to make over-bound or overlap sstables.
+    let fp_disable_compact = "before_engine_trigger_compact";
+    fail::cfg(fp_disable_compact, "return").unwrap();
     let region_indexes = [0, 300 / 4, 300 / 2, 300];
     for idx in region_indexes.iter().skip(1) {
         client.split(&i_to_key(*idx));
@@ -103,7 +104,7 @@ fn test_stats_size() {
     );
 
     client.verify_data_with_ref_store();
-    fail::remove(fp_l0_compact);
-    fail::remove(fp);
+    fail::remove(fp_compact_l0);
+    fail::remove(fp_disable_compact);
     cluster.stop();
 }
