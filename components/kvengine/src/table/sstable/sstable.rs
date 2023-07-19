@@ -413,6 +413,16 @@ impl SsTableCore {
         self.file.size()
     }
 
+    /// Get estimated size by number of blocks in [start, end).
+    pub fn estimated_size(&self, start: Option<InnerKey<'_>>, end: Option<InnerKey<'_>>) -> u64 {
+        let idx = self.load_index();
+        let left = start.map_or(0, |start| idx.seek_block_bigger_or_equal(start.deref()));
+        let right = end.map_or(idx.num_blocks(), |end| {
+            idx.seek_block_bigger_or_equal(end.deref())
+        });
+        return self.file.size() * (right - left) as u64 / idx.num_blocks() as u64;
+    }
+
     pub fn index_size(&self) -> u64 {
         (self.footer.index_len() + self.footer.old_index_len()) as u64
     }
@@ -1241,6 +1251,57 @@ mod tests {
                 suggest_split_key,
                 "{}",
                 i
+            );
+        }
+    }
+
+    #[test]
+    fn test_estimated_size() {
+        let cases = vec![
+            (
+                10000, // number of kvs
+                49,    // expected number of blocks, about 200 kvs per block
+                None,  // range start,
+                None,  // range end,
+                1.0,   // expect ratio of estimated size to file size.
+            ),
+            (10000, 49, Some(2000), Some(8000), 0.6),
+            (10000, 49, Some(2000), None, 0.8),
+            (10000, 49, None, Some(2000), 0.2),
+            (1, 1, None, None, 1.0), // 1 block
+            (1, 1, Some(0), None, 1.0),
+            (1, 1, None, Some(1), 1.0),
+            (1, 1, None, Some(0), 0.0),
+            (300, 2, None, None, 1.0), // 2 blocks
+            (300, 2, Some(100), None, 0.5),
+            (300, 2, Some(200), None, 0.5),
+            (300, 2, Some(250), None, 0.0),
+            (2000, 10, None, None, 1.0), // 10 blocks
+            (2000, 10, Some(2000), Some(3000), 0.0),
+            (2000, 10, Some(1000), Some(3000), 0.5),
+        ];
+
+        let prefix = "key";
+        for (i, (n, blocks, start, end, ratio)) in cases.into_iter().enumerate() {
+            let (sst, _) = create_sst_table(prefix, n, true);
+            assert_eq!(sst.load_index().num_blocks(), blocks);
+
+            let start = start.map(|x| get_test_key(prefix, x));
+            let start = start
+                .as_ref()
+                .map(|x| InnerKey::from_inner_buf(x.as_bytes()));
+            let end = end.map(|x| get_test_key(prefix, x));
+            let end = end.as_ref().map(|x| InnerKey::from_inner_buf(x.as_bytes()));
+
+            let estimated_size = sst.estimated_size(start, end) as f64;
+            let expect = sst.size() as f64 * ratio;
+            assert!(
+                (estimated_size - expect).abs() <= 0.05 * expect,
+                "case {}, estimated_size {}, expect {}, sst.size {}",
+                i,
+                estimated_size,
+                expect,
+                sst.size(),
             );
         }
     }
