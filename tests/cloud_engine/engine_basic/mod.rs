@@ -6,7 +6,6 @@ mod test_stats;
 
 use std::{thread, time::Duration};
 
-use api_version::ApiV2;
 use bytes::Bytes;
 use futures::executor::block_on;
 use kvengine::SnapAccess;
