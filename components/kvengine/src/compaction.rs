@@ -858,7 +858,7 @@ impl Engine {
     }
 
     fn get_blob_table_build_options_or_none(&self, shard: &Shard) -> Option<BlobTableBuildOptions> {
-        if shard.outer_start.len() > api_v2::KEYSPACE_PREFIX_LEN {
+        if shard.outer_start.len() >= api_v2::KEYSPACE_PREFIX_LEN {
             let start_key_mode = ApiV2::parse_key_mode(&shard.outer_start);
             let end_key_mode = ApiV2::parse_key_mode(&shard.outer_end);
             if (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
