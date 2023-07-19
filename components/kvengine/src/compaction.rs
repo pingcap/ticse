@@ -882,7 +882,7 @@ impl Engine {
                 };
             }
         }
-        return None;
+        None
     }
 
     pub(crate) fn trigger_l0_compaction(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
