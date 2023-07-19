@@ -15,7 +15,7 @@ use kvproto::{
 use pd_client::PdClient;
 use rfstore::store::CustomBuilder;
 use test_cloud_server::ServerCluster;
-use tikv_util::{info, time::Instant};
+use tikv_util::time::Instant;
 
 use crate::{
     alloc_node_id, i_to_key_with_keyspace, i_to_val_with_size, request_major_compact_on_store,
@@ -29,10 +29,9 @@ fn test_per_keyspace_config() {
     for _ in 0..node_cnt {
         nodes.push(alloc_node_id());
     }
-    let default_bt_config = BlobTableBuildOptions::default();
-    let mut k1_bt_config = default_bt_config.clone();
-    let mut k2_bt_config = default_bt_config.clone();
-    let mut k3_bt_config = default_bt_config.clone();
+    let mut k1_bt_config = BlobTableBuildOptions::default();
+    let mut k2_bt_config = BlobTableBuildOptions::default();
+    let mut k3_bt_config = BlobTableBuildOptions::default();
     k1_bt_config.min_blob_size = 1000;
     k1_bt_config.target_blob_table_size = 1;
     k2_bt_config.min_blob_size = 0;
