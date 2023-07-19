@@ -21,7 +21,7 @@ use txn_types::Key;
 use crate::{
     alloc_node_id_vec, generate_keyspace_key, prepare_dfs, random_node_restart,
     spawn_create_keyspace, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
-    test_load_data::spawn_load_data,
+    test_load_data::{check_load_data, spawn_load_data},
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, LOAD_DATA_COUNTER, MERGE_COUNTER,
     MOVE_COUNTER, NODE_RESTART_COUNTER, RESTORE_COUNTER, TABLE_COUNTER, TIMEOUT, TRANSFER_COUNTER,
@@ -87,18 +87,19 @@ fn test_random_all() {
             cluster.new_keyspace_client(),
             dfs_config.clone(),
             keyspace_manager.clone(),
+            Duration::from_secs(15),
             TIMEOUT,
         ),
     ];
-    // for _ in 0..RESTORE_CONCURRENCY {
-    //     handles.push(spawn_restore_keyspace(
-    //         cluster.get_pd_client(),
-    //         cluster.new_keyspace_client(),
-    //         dfs_config.clone(),
-    //         keyspace_manager.clone(),
-    //         TIMEOUT,
-    //     ));
-    // }
+    for _ in 0..RESTORE_CONCURRENCY {
+        handles.push(spawn_restore_keyspace(
+            cluster.get_pd_client(),
+            cluster.new_keyspace_client(),
+            dfs_config.clone(),
+            keyspace_manager.clone(),
+            TIMEOUT,
+        ));
+    }
     for idx in 0..CONCURRENCY {
         handles.push(spawn_keyspace_write(
             idx,
@@ -244,18 +245,7 @@ fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref 
     cluster.wait_region_version_match();
     data_stats
         .check_buckets(&cluster.get_pd_client(), REGION_BUCKET_SIZE.0)
-        .unwrap_or_else(|(region_id, expect_bucket_count, err_msg)| {
-            for node_id in cluster.get_nodes() {
-                let kvengine = cluster.get_kvengine(node_id);
-                if let Some(shard) = kvengine.get_shard(region_id) {
-                    let bucket_keys = shard.get_evenly_split_keys(expect_bucket_count as usize);
-                    info!("{} bucket keys: {:?}", shard.tag(), bucket_keys);
-                    shard.show_tables();
-                }
-            }
-
-            panic!("region {} check_buckets failed: {}", region_id, err_msg)
-        });
+        .unwrap();
 
     // Verify data.
     let mut handles = vec![];
@@ -280,8 +270,8 @@ fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref 
     }
     assert!(records_cnt > 1000, "too few records in ref store");
 
-    // Check BR.
-    // check_br();
+    check_br();
+    check_load_data();
 
     records_cnt
 }

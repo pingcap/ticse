@@ -1403,7 +1403,6 @@ impl Peer {
             let mut bucket_meta = BucketMeta::new(self.region(), bucket_keys, bucket_size);
             bucket_meta.version = self.bucket_version;
             bucket_meta.incr_version(self.term());
-            info!("{} update_buckets {:?}", self.tag(), bucket_meta);
             let stats = new_bucket_write_stats(&bucket_meta);
             let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
             self.bucket_version = bucket_stat.meta.version;

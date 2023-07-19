@@ -29,6 +29,7 @@ pub(crate) fn spawn_load_data(
     mut client: ClusterKeyspaceClient,
     dfs_conf: DFSConfig,
     keyspace_manager: KeyspaceManager,
+    interval: Duration,
     timeout: Duration,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
@@ -51,6 +52,7 @@ pub(crate) fn spawn_load_data(
         ));
 
         let start_time = Instant::now();
+        let mut last_time = start_time;
         while start_time.saturating_elapsed() < timeout {
             let keyspace_id = keyspace_manager.get_uniform_random_keyspace(&mut rng);
             let table_id = keyspace_manager
@@ -71,7 +73,9 @@ pub(crate) fn spawn_load_data(
             );
 
             LOAD_DATA_COUNTER.fetch_add(1, Ordering::Relaxed);
-            sleep(Duration::from_secs(rng.gen_range(10..20)));
+            let elapsed = last_time.saturating_elapsed();
+            sleep(interval.saturating_sub(elapsed));
+            last_time = Instant::now();
         }
         info!("load data thread exit");
     })
@@ -162,4 +166,13 @@ fn do_load_data(
             .unwrap()
             .set_available(true);
     }
+}
+
+pub(crate) fn check_load_data() {
+    let load_data_counter = LOAD_DATA_COUNTER.load(Ordering::Relaxed);
+    assert!(
+        load_data_counter >= 3,
+        "load_data_counter too small: {}",
+        load_data_counter
+    );
 }

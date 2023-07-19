@@ -351,7 +351,7 @@ impl ServerCluster {
     // Wait shard version match between PD & kvengine.
     pub fn wait_region_version_match(&self) {
         let pd_client = self.get_pd_client();
-        let version_match_ok = try_wait(
+        let ok = try_wait(
             || {
                 let data_stats = self.get_data_stats();
                 data_stats.check_region_version_match(&pd_client).is_ok()
@@ -359,7 +359,7 @@ impl ServerCluster {
             10,
         );
         let data_stats = self.get_data_stats();
-        if !version_match_ok {
+        if !ok {
             data_stats.check_region_version_match(&pd_client).unwrap();
         }
     }
@@ -543,18 +543,7 @@ impl ClusterDataStats {
         Ok(())
     }
 
-    pub fn check_buckets(
-        &self,
-        pd_client: &TestPdClient,
-        bucket_size: u64,
-    ) -> Result<
-        (),
-        (
-            u64, // region_id
-            u64, // expected_bucket_count
-            String,
-        ),
-    > {
+    pub fn check_buckets(&self, pd_client: &TestPdClient, bucket_size: u64) -> Result<(), String> {
         let regions = pd_client.get_all_regions();
         for region in regions {
             let region_id = region.get_id();
@@ -575,25 +564,15 @@ impl ClusterDataStats {
                 let actual_bucket_count = buckets.meta.sizes.len() as u64;
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
-                    info!("region {} stats {:?}", region_id, region_shard_stats);
-                    return Err((
-                        region_id,
-                        expected_bucket_count,
-                        format!(
-                            "region {} buckets {:?}, shard size {}, expected {}, actual {}",
-                            region_id,
-                            buckets,
-                            shard_size,
-                            expected_bucket_count,
-                            actual_bucket_count
-                        ),
+                    return Err(format!(
+                        "region {} buckets {:?}, shard size {}, expected {}, actual {}",
+                        region_id, buckets, shard_size, expected_bucket_count, actual_bucket_count
                     ));
                 };
             } else {
-                return Err((
-                    region_id,
-                    0,
-                    format!("region {} no buckets, shard size {}", region_id, shard_size),
+                return Err(format!(
+                    "region {} no buckets, shard size {}",
+                    region_id, shard_size
                 ));
             }
         }
