@@ -182,6 +182,10 @@ impl RawRegion {
         self.id
     }
 
+    pub fn raw_start(&self) -> &[u8] {
+        &self.raw_start
+    }
+
     pub fn raw_end(&self) -> &[u8] {
         &self.raw_end
     }
