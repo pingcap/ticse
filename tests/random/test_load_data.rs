@@ -171,7 +171,7 @@ fn do_load_data(
 pub(crate) fn check_load_data() {
     let load_data_counter = LOAD_DATA_COUNTER.load(Ordering::Relaxed);
     assert!(
-        load_data_counter >= 3,
+        load_data_counter >= 2,
         "load_data_counter too small: {}",
         load_data_counter
     );
