@@ -694,19 +694,39 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
     };
 
     assert_eq!(get_overlapping_tables(0, 10), (0, 0));
-    assert_eq!(get_overlapping_tables(0, 15), (0, 1));
+    assert_eq!(get_overlapping_tables(0, 20), (0, 1));
     assert_eq!(get_overlapping_tables(0, 50), (0, 1));
     assert_eq!(get_overlapping_tables(0, 100), (0, 2));
     assert_eq!(get_overlapping_tables(0, 120), (0, 2));
     assert_eq!(get_overlapping_tables(0, 200), (0, 3));
     assert_eq!(get_overlapping_tables(0, 300), (0, 3));
 
-    assert_eq!(get_overlapping_tables(20, 30), (1, 1));
-    assert_eq!(get_overlapping_tables(20, 50), (1, 1));
-    assert_eq!(get_overlapping_tables(20, 120), (1, 2));
-    assert_eq!(get_overlapping_tables(20, 121), (1, 3));
+    assert_eq!(get_overlapping_tables(10, 20), (0, 1));
+    assert_eq!(get_overlapping_tables(10, 50), (0, 1));
+    assert_eq!(get_overlapping_tables(10, 100), (0, 2));
+    assert_eq!(get_overlapping_tables(10, 120), (0, 2));
+    assert_eq!(get_overlapping_tables(10, 200), (0, 3));
+    assert_eq!(get_overlapping_tables(10, 300), (0, 3));
 
-    assert_eq!(get_overlapping_tables(60, 70), (1, 2));
+    assert_eq!(get_overlapping_tables(20, 50), (1, 1));
+    assert_eq!(get_overlapping_tables(20, 100), (1, 2));
+    assert_eq!(get_overlapping_tables(20, 120), (1, 2));
+    assert_eq!(get_overlapping_tables(20, 200), (1, 3));
+    assert_eq!(get_overlapping_tables(20, 300), (1, 3));
+
+    assert_eq!(get_overlapping_tables(50, 100), (1, 2));
+    assert_eq!(get_overlapping_tables(50, 120), (1, 2));
+    assert_eq!(get_overlapping_tables(50, 200), (1, 3));
+    assert_eq!(get_overlapping_tables(50, 300), (1, 3));
+
+    assert_eq!(get_overlapping_tables(100, 120), (2, 2));
+    assert_eq!(get_overlapping_tables(100, 200), (2, 3));
+    assert_eq!(get_overlapping_tables(100, 300), (2, 3));
+
+    assert_eq!(get_overlapping_tables(120, 200), (2, 3));
+    assert_eq!(get_overlapping_tables(120, 300), (2, 3));
+
+    assert_eq!(get_overlapping_tables(200, 300), (3, 3));
 }
 
 #[test]
@@ -799,7 +819,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
         (
             vec![
                 (20, 50),
-                (198, 201), // would be 200 if shard range is not considered
+                (198, 201), // will be 200 if shard range is not considered
                 (500, 600),
                 (700, 800),
             ],
@@ -965,7 +985,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                     false,
                     &mut saved_vals,
                 ),
-                1,
+                1, // level
             );
         }
 

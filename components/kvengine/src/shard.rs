@@ -277,12 +277,12 @@ impl Shard {
     /// Get suggest key for region split.
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
         let data = self.get_data();
-        let (max_level, left, right) = data.get_max_level_by_tables_count()?;
+        let (max_level, left, right) = data.get_max_level_by_overlapping_tables_count()?;
         let tables = &max_level.tables.as_slice()[left..right];
         if tables.is_empty() {
             return None;
         }
-        // Split on block boundaries when there is only one table.
+        // Split on block boundaries only when there is one table.
         // As split on table boundaries would have lower cost for trim over bound data.
         if tables.len() == 1 {
             if let Some(inner_key) =
@@ -312,7 +312,7 @@ impl Shard {
 
         // Get tables in shard range.
         let data = self.get_data();
-        let (max_level, left, right) = data.get_max_level_by_tables_count()?;
+        let (max_level, left, right) = data.get_max_level_by_overlapping_tables_count()?;
         let tables = &max_level.tables.as_slice()[left..right];
         if tables.is_empty() {
             return None;
@@ -323,10 +323,10 @@ impl Shard {
             let mut inner_keys = Vec::with_capacity(count);
             let counts_in_table = evenly_distribute(count, tables.len());
             debug_assert_eq!(counts_in_table.len(), tables.len());
-            for (i, tbl) in tables.iter().enumerate() {
+            for (i, (tbl, count_in_table)) in tables.iter().zip(counts_in_table).enumerate() {
                 let start = (i == 0).then_some(data.inner_start());
                 let end = (i == tables.len() - 1).then_some(data.inner_end());
-                inner_keys.extend(tbl.get_evenly_split_keys(start, end, counts_in_table[i]));
+                inner_keys.extend(tbl.get_evenly_split_keys(start, end, count_in_table));
             }
             return Some(
                 inner_keys
@@ -866,7 +866,9 @@ impl ShardDataCore {
         self.has_mem_over_bound_data() || self.has_file_over_bound_data()
     }
 
-    pub fn get_max_level_by_tables_count(
+    /// Get max level by count of overlapping tables.
+    /// Return level and range of the overlapping tables.
+    pub fn get_max_level_by_overlapping_tables_count(
         &self,
     ) -> Option<(
         &LevelHandler,

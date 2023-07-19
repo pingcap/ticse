@@ -384,7 +384,7 @@ impl SsTableCore {
             let next_addr = old_idx.get_block_addr(pos + 1);
             (next_addr.curr_off - addr.curr_off) as usize
         } else {
-            self.footer.index_offset as usize - addr.curr_off as usize
+            self.start_off as usize + self.footer.index_offset as usize - addr.curr_off as usize
         };
         self.load_block_by_addr_len(addr, length, buf, fill_cache)
     }
@@ -473,18 +473,17 @@ impl SsTableCore {
         end: Option<InnerKey<'_>>,
     ) -> Option<Bytes> {
         // Get the key at 1/2 as split key.
-        // Use `test_get_split_keys` to see the result when just the split point.
+        // Use `test_get_split_keys` to see the result when adjust the split point.
         let split_keys = self.get_evenly_split_keys(start, end, 2);
-        split_keys.into_iter().skip(1).last() // skip(1): to return None when there is only one key.
+        split_keys.into_iter().nth(1)
     }
 
     /// Get evenly split keys by blocks.
     ///
-    /// Length of return vector would be less than count when number of blocks
+    /// Length of return vector would be less than `count` when number of blocks
     /// less than count.
     ///
-    /// The first value of return is the first key of first
-    /// block in range.
+    /// The first value of return is the first key of the first block in range.
     pub fn get_evenly_split_keys(
         &self,
         start: Option<InnerKey<'_>>,
@@ -502,12 +501,7 @@ impl SsTableCore {
         let mut block_idx = left;
         let mut split_keys = Vec::with_capacity(steps.len());
         for step in steps {
-            let diff_key = idx.block_diff_key(block_idx);
-            let mut split_key = BytesMut::new();
-            split_key.extend_from_slice(idx.common_prefix.chunk());
-            split_key.extend_from_slice(diff_key);
-            split_keys.push(split_key.freeze());
-
+            split_keys.push(idx.block_key(block_idx));
             block_idx += step;
         }
         split_keys
@@ -600,7 +594,7 @@ impl Index {
         }
     }
 
-    pub(crate) fn block_diff_key(&self, i: usize) -> &[u8] {
+    fn block_diff_key(&self, i: usize) -> &[u8] {
         let off = self.get_block_key_off(i);
         let end_off = if i + 1 < self.num_blocks() {
             self.get_block_key_off(i + 1)
@@ -612,6 +606,14 @@ impl Index {
 
     fn get_block_key_off(&self, i: usize) -> usize {
         (&self.block_key_offs[i * 4..]).get_u32_le() as usize
+    }
+
+    fn block_key(&self, i: usize) -> Bytes {
+        let diff_key = self.block_diff_key(i);
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(self.common_prefix.chunk());
+        buf.extend_from_slice(diff_key);
+        buf.freeze()
     }
 }
 
