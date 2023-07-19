@@ -5876,10 +5876,14 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 name = "security"
 version = "0.0.1"
 dependencies = [
+ "aws",
+ "base64 0.13.0",
+ "cloud",
  "cloud_encryption",
  "collections",
  "encryption",
  "grpcio",
+ "kvproto",
  "serde",
  "serde_derive",
  "serde_json",

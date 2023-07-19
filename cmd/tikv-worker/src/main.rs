@@ -236,7 +236,9 @@ fn main() {
         SecurityManager::new(&config.security)
             .unwrap_or_else(|e| panic!("failed to create security manager: {:?}", e)),
     );
-    let master_key = config.security.new_master_key();
+    let master_key = s3fs
+        .get_runtime()
+        .block_on(config.security.new_master_key());
     let env = Arc::new(EnvBuilder::new().cq_count(1).build());
     let pd = Arc::new(
         RpcClient::new(&config.pd, Some(env), security_mgr)

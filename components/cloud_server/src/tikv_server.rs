@@ -942,7 +942,7 @@ impl TikvServer {
         if conf.gc.enable_safe_point_v2 {
             opt_ks_gc_sp_cache = Some(pd.get_keyspace_gc_safepoint_v2_cache());
         }
-        let master_key = conf.security.new_master_key();
+        let master_key = dfs.get_runtime().block_on(conf.security.new_master_key());
         let kv_engine = kvengine::Engine::open(
             dfs,
             opts,

@@ -115,7 +115,9 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         dfs_cfg.s3_region,
         dfs_cfg.s3_bucket,
     ));
-    let master_key = config.security.new_master_key();
+    let master_key = s3fs
+        .get_runtime()
+        .block_on(config.security.new_master_key());
     let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
     let keyspace_ids = if config.all {
         let mut all_keyspace_ids = vec![];

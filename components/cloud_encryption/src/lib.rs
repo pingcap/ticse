@@ -143,7 +143,7 @@ impl EncryptionKeyCore {
 #[serde(rename_all = "kebab-case")]
 pub struct MasterKeyConfig {
     pub key_id: String,
-    pub cypher_text: String,
+    pub cipher_text: String,
     pub region: String,
     pub vendor: String,
     pub endpoint: String,
