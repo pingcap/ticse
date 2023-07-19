@@ -41,13 +41,7 @@ fn test_engine_auto_switch() {
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {
-    keyspace_and_i_to_key(123, i)
-}
-
-fn keyspace_and_i_to_key(keyspace_id: u32, i: usize) -> Vec<u8> {
-    let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-    key.extend_from_slice(format!("key_{:05}", i).as_bytes());
-    key
+    format!("x123key_{:05}", i).into_bytes()
 }
 
 fn i_to_val(i: usize) -> Vec<u8> {
