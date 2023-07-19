@@ -814,10 +814,6 @@ impl ShardDataCore {
         is_bound && !self.cover_full_table(tbl.smallest(), tbl.biggest())
     }
 
-    pub(crate) fn overlap_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {
-        self.inner_start() <= biggest && smallest < self.inner_end()
-    }
-
     pub(crate) fn cover_full_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {
         self.inner_start() <= smallest && biggest < self.inner_end()
     }

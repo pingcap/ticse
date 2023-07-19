@@ -1,8 +1,8 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, ops::Deref};
+use std::cmp;
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 
 use crate::{load_bool, metrics::ENGINE_OPEN_FILES, IdVer, EXTRA_CF, NUM_CFS, WRITE_CF};
 
@@ -263,7 +263,7 @@ impl super::Shard {
         for l0_tbl in data.l0_tbls.as_slice() {
             if self.cover_full_table(l0_tbl.smallest(), l0_tbl.biggest()) {
                 l0_table_size += l0_tbl.size();
-            } else if self.overlap_table(l0_tbl.smallest(), l0_tbl.biggest()) {
+            } else {
                 l0_table_size += l0_tbl.size() / 2;
                 partial_l0s += 1;
             }
@@ -315,9 +315,8 @@ impl super::Shard {
                             level_stats.kv_size += t.kv_size;
                         }
                         level_stats.in_use_blob_size += t.total_blob_size();
-                    } else if data.overlap_table(t.smallest(), t.biggest()) {
-                        level_stats.data_size +=
-                            t.estimated_size(Some((self.inner_start(), self.inner_end())));
+                    } else {
+                        level_stats.data_size += t.size() / 2;
                         level_stats.index_size += t.index_size() / 2;
                         level_stats.filter_size += t.filter_size() / 2;
                         level_stats.entries += t.entries as usize / 2;
@@ -394,39 +393,6 @@ impl super::Shard {
             ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data),
             truncate_ts: pending_ops.truncate_ts.map(|x| x.inner()),
             trim_over_bound: pending_ops.trim_over_bound,
-        }
-    }
-
-    pub fn show_tables(&self) {
-        let data = self.get_data();
-        for cf in 0..NUM_CFS {
-            let scf = data.get_cf(cf);
-            for l in scf.levels.as_slice() {
-                for t in l.tables.as_slice() {
-                    info!(
-                        "table {}: cf {}, lv {}, t.size() {}, [{},{}], cover_full_table {}, t.overlap_table {}",
-                        t.id(),
-                        cf,
-                        l.level,
-                        t.size(),
-                        log_wrappers::hex_encode_upper(t.smallest().deref()),
-                        log_wrappers::hex_encode_upper(t.biggest().deref()),
-                        data.cover_full_table(t.smallest(), t.biggest()),
-                        data.overlap_table(t.smallest(), t.biggest()),
-                    );
-
-                    let idx = t.load_index();
-                    let mut block_keys = Vec::with_capacity(idx.num_blocks());
-                    for block_idx in 0..idx.num_blocks() {
-                        let diff_key = idx.block_diff_key(block_idx);
-                        let mut split_key = bytes::BytesMut::new();
-                        split_key.extend_from_slice(idx.common_prefix.chunk());
-                        split_key.extend_from_slice(diff_key);
-                        block_keys.push(split_key.freeze());
-                    }
-                    info!("table {}: block_keys {:?}", t.id(), block_keys);
-                }
-            }
         }
     }
 }
