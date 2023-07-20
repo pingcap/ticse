@@ -100,8 +100,8 @@ pub struct BlobTableBuildOptions {
 impl Default for BlobTableBuildOptions {
     fn default() -> Self {
         Self {
-            compression_type: NO_COMPRESSION,
-            min_blob_size: 500,
+            compression_type: LZ4_COMPRESSION,
+            min_blob_size: 1024,
             max_blob_table_size: 64 * 1024 * 1024,
             target_blob_table_size: 2 * 1024 * 1024,
         }

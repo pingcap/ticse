@@ -65,7 +65,7 @@ pub(crate) fn is_region_belongs_to_keyspace(
         return false;
     }
     start_key.starts_with(&keyspace_prefix)
-        && (end_key.starts_with(&keyspace_prefix) || end_key.starts_with(&keypsace_next_prefix))
+        && (end_key.starts_with(&keyspace_prefix) || end_key == keypsace_next_prefix.as_slice())
 }
 
 pub(crate) fn i_to_key(i: usize) -> Vec<u8> {
