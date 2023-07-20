@@ -8,8 +8,9 @@ use crate::cases::{alloc_node_id_vec, i_to_key, random_value_1kb};
 // Only 1 node to always get stats from leader for test stability.
 const NODES_COUNT: usize = 1;
 
+// TODO: improve coverage for different number of tables & blocks.
 #[test]
-fn test_stats_size() {
+fn test_estimated_size() {
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(NODES_COUNT);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
@@ -49,16 +50,18 @@ fn test_stats_size() {
     info!("engine0 stats (before split): {:?}", stats[0]);
     assert!(ok, "{:?}", stats[0]);
 
-    let get_shard_size = |shard_id: u64| -> u64 {
+    // We verify the size of WRITE_CF only.
+    // Size of LOCK_CF is not stable as it depends on the timing of compaction.
+    let get_shard_write_cf_size = |shard_id: u64| -> u64 {
         let kvengine = cluster.get_kvengine(node_ids[0]);
         let shard = kvengine.get_shard(shard_id).unwrap();
         let stats = shard.get_stats();
-        shard.refresh_states();
         assert_eq!(shard.get_estimated_size(), stats.total_size, "{:?}", stats);
-        stats.total_size
+
+        stats.cfs[0].levels.iter().map(|l| l.data_size).sum::<u64>()
     };
 
-    let expect_total_size = get_shard_size(client.get_region_id(&i_to_key(100)));
+    let expect_total_size = get_shard_write_cf_size(client.get_region_id(&i_to_key(100)));
 
     // Disable compaction then split, to make over-bound or overlap sstables.
     let fp_disable_compact = "before_engine_trigger_compact";
@@ -86,12 +89,12 @@ fn test_stats_size() {
         }
     }
 
-    assert_eq!(get_shard_size(region_right), 0);
+    assert_eq!(get_shard_write_cf_size(region_right), 0);
     let sizes = region_indexes
         .iter()
         .map(|idx| {
             let region_id = client.get_region_id(&i_to_key(*idx));
-            get_shard_size(region_id)
+            get_shard_write_cf_size(region_id)
         })
         .collect::<Vec<_>>();
     let total_size: u64 = sizes.clone().into_iter().sum();
