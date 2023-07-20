@@ -56,7 +56,6 @@ fn test_estimated_size() {
         let kvengine = cluster.get_kvengine(node_ids[0]);
         let shard = kvengine.get_shard(shard_id).unwrap();
         let stats = shard.get_stats();
-        shard.refresh_states();
         assert_eq!(shard.get_estimated_size(), stats.total_size, "{:?}", stats);
 
         stats.cfs[0].levels.iter().map(|l| l.data_size).sum::<u64>()

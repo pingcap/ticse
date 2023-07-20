@@ -195,7 +195,7 @@ impl Shard {
         self.active.load(Acquire)
     }
 
-    pub fn refresh_states(&self) {
+    pub(crate) fn refresh_states(&self) {
         self.refresh_estimated_size_and_entries();
         self.refresh_compaction_priority();
     }
@@ -796,7 +796,7 @@ impl ShardDataCore {
         let (mut total_size, mut total_entries, mut total_kv_size, mut max_ts, mut total_blob_size) =
             (0, 0, 0, 0, 0);
         level.tables.iter().enumerate().for_each(|(i, tbl)| {
-            if self.is_overlap_table(level, i, tbl) {
+            if self.is_over_bound_table(level, i, tbl) {
                 total_size += tbl.estimated_size_in_range(self.inner_start(), self.inner_end());
                 total_blob_size += tbl.in_use_total_blob_size / 2;
                 total_entries += tbl.entries as u64 / 2;
@@ -818,7 +818,7 @@ impl ShardDataCore {
         )
     }
 
-    fn is_overlap_table(&self, level: &LevelHandler, i: usize, tbl: &SsTable) -> bool {
+    fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SsTable) -> bool {
         let is_bound = i == 0 || i == level.tables.len() - 1;
         is_bound && !self.cover_full_table(tbl.smallest(), tbl.biggest())
     }
