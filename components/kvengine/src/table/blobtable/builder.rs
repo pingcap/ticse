@@ -152,7 +152,6 @@ impl BlobTableBuilder {
         already_compressed: Option<ValueLength>,
     ) -> BlobRef {
         let key = inner_key.deref();
-        assert!(blob.len() >= self.min_blob_size as usize);
         assert!(blob.len() <= ValueLength::max_value() as usize);
         assert!(self.total_blob_size as usize + blob.len() <= BlobOffset::max_value() as usize);
         if self.smallest_key.is_empty() || self.smallest_key.as_slice() > key {
