@@ -2053,12 +2053,12 @@ impl<'a> PreprocessRef<'a> {
         let mut source = kvenginepb::ChangeSet::new();
         // TODO: remove `get_old_source_meta`.
         // Now we are changing `CommitMergeRequest.source_meta=4` to
-        // `CommitMergeRequest.source_meta=100`, but we can't make this change.
-        // anytime soon.
-        // Because native-br backed up raft-log that contains old `CommitMergeRequest`,
-        // we need to wait for old `CommitMergeRequest` to expire.
+        // `CommitMergeRequest.source_meta=100`, but we can't make this change anytime
+        // soon. Because native-br backed up raft-log that contains old
+        // `CommitMergeRequest`, we need to wait for old `CommitMergeRequest` to
+        // expire.
         let mut source_meta_bytes = commit_merge.get_source_meta();
-        if source_meta_bytes.len() == 0 {
+        if source_meta_bytes.is_empty() {
             source_meta_bytes = commit_merge.get_old_source_meta();
         }
         source.merge_from_bytes(source_meta_bytes).unwrap();
