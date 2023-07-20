@@ -1782,19 +1782,9 @@ pub(crate) fn build_split_pb(
 ) -> kvenginepb::Split {
     let mut split = kvenginepb::Split::new();
     let mut keyspace_encryption_keys = HashMap::new();
-    let mut flag_data = header.get_flag_data();
+    let flag_data = header.get_flag_data();
     if !flag_data.is_empty() {
-        let flag = flag_data.get_u64();
-        assert_eq!(flag, SPLIT_FLAG_ENCRYPTION_KEYS);
-        let mut num_keys = flag_data.get_u32();
-        while num_keys > 0 {
-            let keyspace_id = flag_data.get_u32();
-            let key_len = flag_data.get_u32();
-            let key = &flag_data[..key_len as usize];
-            keyspace_encryption_keys.insert(keyspace_id, key.to_vec());
-            flag_data = &flag_data[key_len as usize..];
-            num_keys -= 1;
-        }
+        keyspace_encryption_keys = decode_split_flag_encryption_keys(flag_data);
     }
     for new_region in new_regions {
         let mut props = kvenginepb::Properties::new();

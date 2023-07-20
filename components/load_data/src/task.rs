@@ -997,8 +997,8 @@ fn flush_to_local_file(
     }
     if !buf.is_empty() {
         writer.write_all(&buf)?;
-        writer.flush()?;
     }
+    writer.flush()?;
     let file = fs::File::open(path)?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
     Ok(KvPairsReader::new(

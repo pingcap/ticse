@@ -144,6 +144,10 @@ impl SecurityConfig {
                     .unwrap();
             let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await.unwrap();
             return MasterKey::new(&master_key_plain_text);
+        } else if self.master_key.vendor == "test" {
+            let mut master_key = self.master_key.key_id.as_bytes().to_vec();
+            master_key.resize(32, 11);
+            return MasterKey::new(&master_key);
         }
         // use a fixed master key for test.
         let master_key = vec![1u8; 32];

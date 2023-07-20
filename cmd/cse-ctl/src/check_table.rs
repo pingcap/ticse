@@ -146,6 +146,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         PathBuf::from(&config.data_dir),
         pd_client,
         s3fs.clone(),
+        config.security.clone(),
         keyspace_id,
         keyspace_id,
         cluster_backup.backup_ts,

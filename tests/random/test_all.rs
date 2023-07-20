@@ -13,6 +13,7 @@ use kvproto::pdpb::CheckPolicy;
 use native_br::{backup, backup_worker};
 use pd_client::PdClient;
 use rand::Rng;
+use security::SecurityConfig;
 use test_cloud_server::{try_wait_result, ServerCluster};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -23,8 +24,9 @@ use tikv_util::{
 use txn_types::Key;
 
 use crate::{
-    alloc_node_id_vec, generate_keyspace_key, prepare_dfs, random_node_restart,
-    spawn_create_keyspace, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
+    alloc_node_id_vec, generate_keyspace_key, new_security_config, prepare_dfs,
+    random_node_restart, spawn_create_keyspace, spawn_keyspace_write, spawn_merge, spawn_move,
+    spawn_transfer,
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, MERGE_COUNTER, MOVE_COUNTER,
     NODE_RESTART_COUNTER, RESTORE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
@@ -45,7 +47,13 @@ fn test_random_all() {
 
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("random_br_");
-    let mut cluster = prepare_cluster(&dfs_config, NODES_COUNT, INITIAL_KEYSPACE_COUNT);
+    let security_conf = new_security_config();
+    let mut cluster = prepare_cluster(
+        &dfs_config,
+        &security_conf,
+        NODES_COUNT,
+        INITIAL_KEYSPACE_COUNT,
+    );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
     let backup_worker = {
@@ -84,6 +92,7 @@ fn test_random_all() {
             cluster.get_pd_client(),
             cluster.new_keyspace_client(),
             dfs_config.clone(),
+            security_conf.clone(),
             keyspace_manager.clone(),
             TIMEOUT,
         ));
@@ -144,6 +153,7 @@ fn test_random_all() {
 
 fn prepare_cluster(
     dfs_config: &DFSConfig,
+    security_conf: &SecurityConfig,
     nodes_count: usize,
     initial_keyspace_count: usize,
 ) -> ServerCluster {
@@ -163,6 +173,7 @@ fn prepare_cluster(
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
         // TODO: test for both enable and disable inner_key_offset
         conf.enable_inner_key_offset = true;
+        conf.security = security_conf.clone();
     };
     let cluster = ServerCluster::new(nodes, update_conf_fn);
     cluster.wait_region_replicated(&[], 3);

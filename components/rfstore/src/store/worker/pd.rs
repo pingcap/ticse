@@ -11,7 +11,6 @@ use std::{
 };
 
 use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
-use bytes::BufMut;
 use cloud_encryption::MasterKey;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CfNamesExt, MiscExt};
@@ -49,8 +48,8 @@ use yatp::Remote;
 
 use crate::{
     store::{
-        raw_end_key, raw_start_key, Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer,
-        RegionMap, StoreInfo, StoreMsg, SPLIT_FLAG_ENCRYPTION_KEYS,
+        encode_split_flag_encryption_keys, raw_end_key, raw_start_key, Callback, CasualMessage,
+        PeerMsg, PeerTag, RegionIdVer, RegionMap, StoreInfo, StoreMsg,
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -534,15 +533,7 @@ impl PdRunner {
                     let mut req = new_admin_command(region_id, epoch, peer, admin_req);
                     if !encryption_keys.is_empty() {
                         let header = req.mut_header();
-                        let mut buf = vec![];
-                        buf.put_u64(SPLIT_FLAG_ENCRYPTION_KEYS);
-                        buf.put_u32(encryption_keys.len() as u32);
-                        for (keyspace_id, key) in encryption_keys {
-                            buf.put_u32(keyspace_id);
-                            buf.put_u32(key.len() as u32);
-                            buf.extend_from_slice(&key);
-                        }
-                        header.set_flag_data(buf);
+                        header.set_flag_data(encode_split_flag_encryption_keys(encryption_keys));
                     }
                     router.send_command(req, callback);
                 }
