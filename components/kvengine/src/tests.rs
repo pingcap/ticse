@@ -303,7 +303,6 @@ fn test_truncate_ts_request() {
     assert_eq!(None, engine.get_shard(1).unwrap().get_truncate_ts());
 }
 
-#[ignore]
 #[test]
 fn test_truncate_ts() {
     init_logger();
