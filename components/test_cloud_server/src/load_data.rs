@@ -16,6 +16,7 @@ pub fn init_task(ctx: LoadDataContext, start_ts: u64, commit_ts: u64) -> LoadTas
         commit_ts,
         inner_key_off: None,
         key_prefix: vec![],
+        encryption_key: None,
     };
 
     let mut worker = LoadTaskWorker::new(ctx, task_ctx);
