@@ -753,6 +753,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
         shard.ver,
         range.clone(),
         engine.opts.clone(),
+        &engine.master_key,
     );
 
     let cases: Vec<(
@@ -890,6 +891,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
         shard.ver,
         range.clone(),
         engine.opts.clone(),
+        &engine.master_key,
     );
 
     let cases: Vec<(
