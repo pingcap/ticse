@@ -98,6 +98,7 @@ fn test_random_all() {
             cluster.get_pd_client(),
             cluster.new_keyspace_client(),
             dfs_config.clone(),
+            security_conf.clone(),
             keyspace_manager.clone(),
             Duration::from_secs(15),
             TIMEOUT,

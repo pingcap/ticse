@@ -102,7 +102,7 @@ impl KeyspaceManager {
         self.keyspaces.get(&keyspace_id)
     }
 
-    pub fn get_keyspace_random_table(
+    pub fn get_random_available_table(
         &self,
         keyspace_id: u32,
         rng: &mut ThreadRng,
@@ -216,7 +216,8 @@ impl KeyspaceLockHelper {
 
     /// Get locks for `destroy_table` operation.
     /// Block backup, writes, restore_with_verify, and restore_without_verify.
-    /// Downgrade `write_guard` to read lock after set table to unavailable.
+    /// Downgrade `write_guard` on keyspace to read lock after set table to
+    /// unavailable.
     pub fn _lock_for_destroy_table(
         &self,
     ) -> (

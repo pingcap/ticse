@@ -491,8 +491,8 @@ impl LoadTaskWorker {
             match self.ingest(sst_metas.clone()) {
                 Ok(()) => return Ok(()),
                 Err(err @ Error::RegionEpochNotMatch(_)) => {
-                    // TODO: retry from the very beginning is not efficient, we should gather the
-                    // affected regions and only retry on them.
+                    // Retry from the very beginning is not efficient.
+                    // TODO: Gather the affected regions and only retry on them.
                     info!(
                         "{} ingest retry {} for region epoch not match: {:?}",
                         self.task_ctx.start_ts, retry, err
@@ -503,7 +503,6 @@ impl LoadTaskWorker {
                 Err(err) => return Err(err),
             }
         }
-
         Err(last_err.unwrap())
     }
 
@@ -706,9 +705,8 @@ impl LoadTaskWorker {
 
         let is_error_retryable =
             |err: &Error| matches!(err, Error::RegionNotFound(_) | Error::LeaderNotFound(_));
-        let mut retry = 0;
         let mut last_err = None;
-        while retry < 10 {
+        for retry in 0..10 {
             let result = self.ingest_group_to_range(
                 &key_prefix,
                 &sst_metas,
@@ -721,15 +719,12 @@ impl LoadTaskWorker {
                 }
                 Err(e) if is_error_retryable(&e) => {
                     info!(
-                        "{} ingest failed {:?}, retry {}",
+                        "{} ingest_group_to_range error {:?}, retry {}",
                         self.task_ctx.start_ts, e, retry
                     );
                     last_err = Some(e);
-                    retry += 1;
-                    std::thread::sleep(std::cmp::max(
-                        MAX_SLEEP_DURATION,
-                        2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION,
-                    ));
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
                 }
                 Err(e) => {
                     error!("{} ingest failed {:?}", self.task_ctx.start_ts, e);
@@ -823,7 +818,7 @@ async fn ingest_files_to_leader(
 ) -> Result<()> {
     let http_client = hyper::client::Client::new();
     let mut last_err: Option<Error> = None;
-    for _ in 0..10 {
+    for retry in 0..10 {
         let store_id = if leader.store_id > 0 {
             leader.store_id
         } else {
@@ -842,7 +837,10 @@ async fn ingest_files_to_leader(
             Ok(resp) => resp,
             Err(err) => {
                 last_err = Some(Error::HyperError(err));
-                warn!("ingest file request failed: {:?}", last_err);
+                warn!(
+                    "ingest file request failed: {:?}, retry {}",
+                    last_err, retry,
+                );
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }

@@ -6,11 +6,13 @@ use std::{
     time::Duration,
 };
 
+use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{dfs, dfs::DFSConfig, table::sstable::ZSTD_COMPRESSION};
 use load_data::task::LoadDataContext;
 use pd_client::PdClient;
 use rand::{rngs::ThreadRng, Rng};
+use security::SecurityConfig;
 use test_cloud_server::{
     client::RequestOptions,
     keyspace::{make_key, ClusterKeyspaceClient, KeyspaceManager},
@@ -28,6 +30,7 @@ pub(crate) fn spawn_load_data(
     pd_client: Arc<dyn PdClient>,
     mut client: ClusterKeyspaceClient,
     dfs_conf: DFSConfig,
+    security_config: SecurityConfig,
     keyspace_manager: KeyspaceManager,
     interval: Duration,
     timeout: Duration,
@@ -50,6 +53,7 @@ pub(crate) fn spawn_load_data(
             dfs_conf.s3_region,
             dfs_conf.s3_bucket,
         ));
+        let master_key = runtime.block_on(security_config.new_master_key());
 
         let start_time = Instant::now();
         let mut last_time = start_time;
@@ -70,6 +74,7 @@ pub(crate) fn spawn_load_data(
                 dfs.clone(),
                 &keyspace_manager,
                 &mut rng,
+                master_key.clone(),
             );
 
             LOAD_DATA_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -90,6 +95,7 @@ fn do_load_data(
     dfs: Arc<dyn dfs::Dfs>,
     keyspace_manager: &KeyspaceManager,
     rng: &mut ThreadRng,
+    master_key: MasterKey,
 ) {
     let temp_dir = tempfile::Builder::new()
         .prefix("load_data")
@@ -105,6 +111,7 @@ fn do_load_data(
         pd: pd_client.clone(),
         runtime,
         max_in_mem_size: MAX_IN_MEM_SIZE,
+        master_key,
     };
     let scheduler = init_task(load_data_ctx, start_ts, commit_ts);
     info!(

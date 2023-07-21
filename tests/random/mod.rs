@@ -288,7 +288,7 @@ pub(crate) fn spawn_keyspace_write(
             let keyspace_id = client.keyspace_manager().get_zipf_random_keyspace(&mut rng);
             let table_id = match client
                 .keyspace_manager()
-                .get_keyspace_random_table(keyspace_id, &mut rng)
+                .get_random_available_table(keyspace_id, &mut rng)
             {
                 Some(table_id) => table_id,
                 None => continue,
