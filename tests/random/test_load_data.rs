@@ -86,6 +86,8 @@ pub(crate) fn spawn_load_data(
     })
 }
 
+// TODO: make `SST_FILE_SIZE` configurable to cover the cases with multiple sst
+// files.
 fn do_load_data(
     keyspace_id: u32,
     table_id: i64,
