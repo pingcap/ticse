@@ -538,6 +538,10 @@ pub trait PdClient: Send + Sync {
         unimplemented!();
     }
 
+    fn get_store_regions(&self, _store_id: u64) -> PdFuture<Vec<pdpb::Region>> {
+        unimplemented!();
+    }
+
     fn set_keyspace_encryption(
         &self,
         _keyspace_id: u32,

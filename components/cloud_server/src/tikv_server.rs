@@ -980,6 +980,10 @@ impl TikvServer {
             let black_list = BlackList::new(vec![], black_list_regions);
             meta_iter.set_black_list(black_list);
         }
+        let store_id = rf_engine.get_engine_id();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let regions_ids = rt.block_on(pd.get_store_regions(store_id))?;
+        meta_iter.set_contained_region_ids(regions_ids);
         let (kv_engine, sender, receiver) = Self::init_kv_engine(
             pd,
             conf,

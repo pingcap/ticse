@@ -25,6 +25,7 @@ pub struct RecoverHandler {
     store_id: u64,
     region_peer_map: Arc<HashMap<u64, u64>>,
     black_list: Option<BlackList>,
+    contained_region_ids: Option<HashSet<u64>>,
 }
 
 pub const BLACK_LIST_FILE: &str = "black_list_file";
@@ -87,6 +88,10 @@ impl RecoverHandler {
             region_peer_map,
             black_list: None,
         }
+    }
+
+    pub fn set_contained_region_ids(&mut self, mut region_ids: Vec<u64>) {
+        self.contained_region_ids = Some(HashSet::from_iter(region_ids.drain(..)))
     }
 
     pub fn set_black_list(&mut self, black_list: BlackList) {
@@ -269,6 +274,13 @@ impl kvengine::MetaIterator for RecoverHandler {
                 let mut cs = kvenginepb::ChangeSet::new();
                 if let Err(e) = cs.merge_from_bytes(&val) {
                     return Err(kvengine::Error::ErrOpen(e.to_string()));
+                }
+                if let Some(contained_region_ids) = self.contained_region_ids.as_mut() {
+                    let snap = cs.get_snapshot();
+                    if !contained_region_ids.contains(&cs.shard_id) {
+                        warn!("region {} removed by pd", cs.shard_id);
+                        continue;
+                    }
                 }
                 if let Some(black_list) = self.black_list.as_mut() {
                     let snap = cs.get_snapshot();
