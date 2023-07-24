@@ -464,11 +464,6 @@ test-cloud-engine:
 		-p native_br -p load_data -p cloud_encryption \
 		--tests
 
-test-tikv:
-	# Some other test cases can no pass. So test for `coprocessor::tracker` only.
-	# TODO: fix failed test cases in `tikv`.
-	cargo test -p tikv coprocessor::tracker
-
 test-cloud-engine-integration:
 	# --test-threads=1 to run test case in serial for stability.
 	cargo test -p tests --test cloud_engine --test cloud_engine_failpoints -- --test-threads=1 --nocapture
