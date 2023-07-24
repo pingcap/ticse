@@ -814,6 +814,7 @@ impl ShardMeta {
         self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
+        self.max_ts = std::cmp::max(self.max_ts, source.max_ts);
     }
 }
 
