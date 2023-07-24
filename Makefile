@@ -457,7 +457,17 @@ x-build-dist-debug:
 	bash scripts/run-cargo.sh
 
 test-cloud-engine:
-	cargo test -p kvengine -p rfstore -p rfengine -p native_br -p cse-ctl -p test_cloud_server --tests
+	cargo test \
+		-p kvengine -p rfstore -p rfengine \
+		-p cse-ctl -p tikv-worker \
+		-p test_cloud_server -p test_pd_client \
+		-p native_br -p load_data -p cloud_encryption \
+		--tests
+
+test-tikv:
+	# Some other test cases can no pass. So test for `coprocessor::tracker` only.
+	# TODO: fix failed test cases in `tikv`.
+	cargo test -p tikv coprocessor::tracker
 
 test-cloud-engine-integration:
 	# --test-threads=1 to run test case in serial for stability.
