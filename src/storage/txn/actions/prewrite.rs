@@ -367,10 +367,8 @@ impl<'a> PrewriteMutation<'a> {
         // Check if this txn rolled back for cloud_reader.
         if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
             if let Some((ts, write)) = cloud_reader.get_extra(&self.key, self.txn_props.start_ts) {
-                if write.write_type == WriteType::Rollback {
-                    MVCC_CONFLICT_COUNTER.rolled_back.inc();
-                    self.write_conflict_error(&write, ts, WriteConflictReason::SelfRolledBack)?;
-                }
+                MVCC_CONFLICT_COUNTER.rolled_back.inc();
+                self.write_conflict_error(&write, ts, WriteConflictReason::SelfRolledBack)?;
             }
         }
 
@@ -736,24 +734,22 @@ fn amend_pessimistic_lock<S: Snapshot>(
 ) -> Result<()> {
     // Check if this txn rolled back for cloud_reader.
     if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
-        if let Some((ts, write)) =
+        if let Some((ts, _write)) =
             cloud_reader.get_extra(&mutation.key, mutation.txn_props.start_ts)
         {
-            if write.write_type == WriteType::Rollback {
-                warn!(
-                    "prewrite failed (pessimistic lock not found)";
-                    "start_ts" => ts,
-                    "key" => %mutation.key
-                );
-                MVCC_CONFLICT_COUNTER
-                    .pipelined_acquire_pessimistic_lock_amend_fail
-                    .inc();
-                return Err(ErrorInner::PessimisticLockNotFound {
-                    start_ts: ts,
-                    key: mutation.key.clone().into_raw()?,
-                }
-                .into());
+            warn!(
+                "prewrite failed (pessimistic lock not found)";
+                "start_ts" => ts,
+                "key" => %mutation.key
+            );
+            MVCC_CONFLICT_COUNTER
+                .pipelined_acquire_pessimistic_lock_amend_fail
+                .inc();
+            return Err(ErrorInner::PessimisticLockNotFound {
+                start_ts: ts,
+                key: mutation.key.clone().into_raw()?,
             }
+            .into());
         }
     }
 
