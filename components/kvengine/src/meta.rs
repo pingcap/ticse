@@ -398,6 +398,7 @@ impl ShardMeta {
         new_meta.properties = props;
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
+        new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
         *self = new_meta;
     }
 

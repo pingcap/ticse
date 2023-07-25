@@ -344,6 +344,15 @@ pub fn restore_keyspace(
             sstables_cnt,
             target_shards.len(),
         );
+        for meta in &target_shards {
+            info!(
+                "Keyspace {} target_shard: id {}, max_ts {}, files {:?}",
+                keyspace_tag,
+                meta.id,
+                meta.max_ts,
+                meta.all_files()
+            );
+        }
 
         reporter.report_step(RestoreStep::RestoreSnapshotsToServers);
         let snapshots = cluster.generate_snapshots(target_shards);
