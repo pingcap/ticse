@@ -120,7 +120,7 @@ impl EngineCore {
             match self.get_shard(cs.shard_id) {
                 Some(shard) => shard.encryption_key.clone(),
                 None => {
-                    // If shard not exists it means the peer has beed destroyed, return the empty
+                    // If shard not exists it means the peer has been destroyed, return the empty
                     // changeset.
                     return Ok(cs);
                 }
