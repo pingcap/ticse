@@ -90,7 +90,6 @@ pub struct Shard {
     pub(crate) encryption_key: Option<EncryptionKey>,
 }
 
-pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
 pub const ENCRYPTION_KEY: &str = "_encryption";
@@ -1155,6 +1154,10 @@ impl Properties {
     pub fn get(&self, key: &str) -> Option<Bytes> {
         let bin = self.m.get(key)?;
         Some(bin.value().clone())
+    }
+
+    pub fn remove(&self, key: &str) {
+        self.m.remove(key);
     }
 
     pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {

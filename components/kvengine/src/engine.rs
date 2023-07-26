@@ -29,6 +29,7 @@ use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
     meta::ShardMeta,
+    property::INGEST_ID_KEY,
     table::{
         memtable::CfTable,
         sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},

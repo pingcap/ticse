@@ -27,6 +27,7 @@ dyn-clone = "1.0"
 engine_panic = { path = "../engine_panic" }
 engine_rocks = { workspace = true }
 engine_traits = { path = "../engine_traits", default-features = false }
+enum_dispatch = "0.3.8"
 fail = "0.5"
 farmhash = "1.1.5"
 file_system = { path = "../file_system", default-features = false }

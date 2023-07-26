@@ -14,6 +14,7 @@ use moka::sync::SegmentedCache;
 
 use crate::{
     meta::is_move_down,
+    property::INGEST_ID_KEY,
     table::{
         blobtable::blobtable::BlobTable,
         memtable::CfTable,

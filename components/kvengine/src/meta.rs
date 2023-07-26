@@ -9,7 +9,7 @@ use protobuf::Message;
 use slog_global::*;
 
 use super::*;
-use crate::table::InnerKey;
+use crate::{property::INGEST_ID_KEY, table::InnerKey};
 
 #[derive(Default, Clone)]
 pub struct ShardMeta {
@@ -814,6 +814,7 @@ impl ShardMeta {
         self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
+        property::on_region_merge(&mut self.properties, &source.properties);
     }
 }
 

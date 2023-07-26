@@ -3162,6 +3162,7 @@ dependencies = [
  "engine_panic",
  "engine_rocks",
  "engine_traits",
+ "enum_dispatch",
  "fail 0.5.0",
  "farmhash",
  "file_system",

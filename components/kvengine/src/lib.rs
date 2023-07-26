@@ -19,6 +19,7 @@ pub mod meta;
 pub mod mvcc;
 pub mod options;
 pub mod prepare;
+pub mod property;
 pub mod read;
 pub mod shard;
 pub mod split;
