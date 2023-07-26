@@ -66,7 +66,12 @@ impl ShardPropertyTrait for IngestProperty {
 
     fn on_region_merge(&mut self, source: &ShardProperty) {
         let ShardProperty::Ingest(source) = source;
-        // Keep the ingest id only when it is the same as the source.
+
+        // Keep the ingest_id only when it is the same as the source.
+        // Otherwise part of the region can not be ingested because of duplicated
+        // checking by ingest_id.
+        // On the other hand, as ingest is idempotent, it is safe to clear the ingest_id
+        // for the part had been ingested.
         if self.0 != source.0 {
             self.0.clear();
         }
