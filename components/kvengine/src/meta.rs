@@ -398,7 +398,6 @@ impl ShardMeta {
         new_meta.properties = props;
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
-        new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
         *self = new_meta;
     }
 
@@ -794,8 +793,9 @@ impl ShardMeta {
     }
 
     pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
+        // Include the max_ts and source files in the parent for future initial flush.
+        self.max_ts = std::cmp::max(self.max_ts, source.max_ts);
         let mut parent = self.clone();
-        // Include the source files in the parent for future initial flush.
         for (&id, source_file) in &source.files {
             parent.files.insert(id, source_file.clone());
         }
@@ -815,7 +815,6 @@ impl ShardMeta {
         self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
-        self.max_ts = std::cmp::max(self.max_ts, source.max_ts);
     }
 }
 
