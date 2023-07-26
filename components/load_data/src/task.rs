@@ -883,7 +883,9 @@ fn build_ingest_files(
     cs.set_shard_ver(region.get_region_epoch().get_version());
     let ingest_files = cs.mut_ingest_files();
     let properties = ingest_files.mut_properties();
-    properties.mut_keys().push(kvengine::INGEST_ID_KEY.into());
+    properties
+        .mut_keys()
+        .push(kvengine::property::INGEST_ID_KEY.into());
     properties
         .mut_values()
         .push(start_ts.to_le_bytes().to_vec());

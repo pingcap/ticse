@@ -4,9 +4,9 @@ use enum_dispatch::enum_dispatch;
 
 use crate::Properties;
 
+// Note: add to `PROPERTY_KEYS` if add new property.
+const PROPERTY_KEYS: &[&str] = &[INGEST_ID_KEY];
 pub const INGEST_ID_KEY: &str = "_ingest_id";
-
-const PROPERTY_KEYS: &'static [&'static str] = &[INGEST_ID_KEY];
 
 #[enum_dispatch]
 pub trait ShardPropertyTrait {
