@@ -9,7 +9,7 @@ use futures::executor::block_on;
 use kvengine::{dfs::DFSConfig, table::sstable::ZSTD_COMPRESSION};
 use kvenginepb::ChangeSet;
 use load_data::task::{
-    LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker, TaskContext,
+    LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker, TaskContext,
 };
 use pd_client::PdClient;
 use protobuf::Message;
@@ -81,6 +81,14 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     client.split_keyspace(KEYSPACE_ID);
 
     // Init task.
+    // Total data size is about 1.3MB = 10000 * (23 + 120)
+    let load_data_config = LoadDataConfig {
+        block_size: 1024,
+        sst_file_size: 4 * 1024,
+        region_size: 16 * 1024,
+        coarse_split_size: 128 * 1024,
+    };
+
     let dfs = Arc::new(kvengine::dfs::S3Fs::new(
         dfs_conf.prefix,
         dfs_conf.s3_endpoint,
@@ -102,7 +110,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
         max_in_mem_size: 1024, // 1KB
         master_key,
     };
-    let scheduler = init_task(load_data_ctx, start_ts, commit_ts);
+    let scheduler = init_task(load_data_config, load_data_ctx, start_ts, commit_ts);
 
     // Put chunks.
     let (chunk_ids, ref_store) = put_chunks(&scheduler);
@@ -122,7 +130,12 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     cluster.stop();
 }
 
-fn init_task(ctx: LoadDataContext, start_ts: u64, commit_ts: u64) -> LoadTaskScheduler {
+fn init_task(
+    config: LoadDataConfig,
+    ctx: LoadDataContext,
+    start_ts: u64,
+    commit_ts: u64,
+) -> LoadTaskScheduler {
     let task_ctx = TaskContext {
         start_ts,
         commit_ts,
@@ -131,7 +144,7 @@ fn init_task(ctx: LoadDataContext, start_ts: u64, commit_ts: u64) -> LoadTaskSch
         encryption_key: None,
     };
 
-    let mut worker = LoadTaskWorker::new(ctx, task_ctx);
+    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx);
     let scheduler = worker.get_scheduler();
     std::thread::spawn(move || {
         worker.run();
@@ -220,8 +233,9 @@ fn build(scheduler: &LoadTaskScheduler, chunk_ids: Vec<u64>) {
     );
 }
 
+// 120 bytes
 fn i_to_val(i: usize) -> Vec<u8> {
-    format!("val_{:08}", i).into_bytes()
+    format!("val_{:08}", i).repeat(10).into_bytes()
 }
 
 fn i_to_key_with_prefix(prefix: &[u8], i: usize) -> Vec<u8> {

@@ -24,12 +24,12 @@ pub enum Error {
     ProtobufError(#[from] protobuf::ProtobufError),
     #[error("region {0} not found")]
     RegionNotFound(u64),
-    #[error("region {0} not ready")]
-    RegionError(u64, kvproto::errorpb::Error),
     #[error("leader of region {0} not found")]
     LeaderNotFound(u64),
     #[error("region epoch not match {0:?}")]
     RegionEpochNotMatch(Vec<kvproto::metapb::Region>),
+    #[error("region {0} not ready")]
+    RegionError(u64, kvproto::errorpb::Error),
     #[error("duplicated key {0}")]
     DuplicatedKey(String),
     #[error("reach limit {0}")]

@@ -34,7 +34,7 @@ use tidb_query_datatype::codec::table;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
-    error, info,
+    debug, error, info,
     merge_range::MergeRanges,
     mpsc::{Receiver, Sender},
     time::Instant,
@@ -46,10 +46,11 @@ use crate::{
     kv::{KvPair, KvPairsReader, MergeIterator, SstMeta},
 };
 
-const SST_FILE_SIZE: usize = 16 * 1024 * 1024;
-const REGION_SIZE: usize = 1024 * 1024 * 1024; // 1GB
-const COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
-const BLOCK_SIZE: usize = 64 * 1024;
+const DEFAULT_SST_FILE_SIZE: usize = 16 * 1024 * 1024;
+const DEFAULT_REGION_SIZE: usize = 1024 * 1024 * 1024; // 1GB
+const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
+const DEFAULT_BLOCK_SIZE: usize = 64 * 1024;
+
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const FLUSH_FILE_CONCURRENCY: usize = 8;
 const CREATE_FILE_CONCURRENCY: usize = 32;
@@ -61,6 +62,7 @@ const MAX_RETRY_TIMES: usize = 10;
 const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 
 pub struct LoadTaskWorker {
+    config: LoadDataConfig,
     ctx: LoadDataContext,
     task_ctx: TaskContext,
     task_dir: PathBuf,
@@ -103,6 +105,25 @@ pub struct LoadTaskStates {
     pub error: String,
     pub created_files: usize,
     pub ingested_regions: usize,
+}
+
+#[derive(Clone)]
+pub struct LoadDataConfig {
+    pub block_size: usize,
+    pub sst_file_size: usize,
+    pub region_size: usize,
+    pub coarse_split_size: usize,
+}
+
+impl Default for LoadDataConfig {
+    fn default() -> Self {
+        Self {
+            block_size: DEFAULT_BLOCK_SIZE,
+            sst_file_size: DEFAULT_SST_FILE_SIZE,
+            region_size: DEFAULT_REGION_SIZE,
+            coarse_split_size: DEFAULT_COARSE_SPLIT_SIZE,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -183,7 +204,7 @@ impl LoadTaskScheduler {
 }
 
 impl LoadTaskWorker {
-    pub fn new(context: LoadDataContext, task_ctx: TaskContext) -> Self {
+    pub fn new(config: LoadDataConfig, context: LoadDataContext, task_ctx: TaskContext) -> Self {
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let mut states = LoadTaskStates::default();
         states.start_ts = task_ctx.start_ts;
@@ -195,6 +216,7 @@ impl LoadTaskWorker {
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
         let task_dir = context.dir.join(format!("{}", task_ctx.start_ts));
         Self {
+            config,
             ctx: context,
             task_ctx,
             task_dir,
@@ -497,6 +519,7 @@ impl LoadTaskWorker {
         compression_type: u8,
     ) {
         let ctx = self.ctx.clone();
+        let block_size = self.config.block_size;
         let start_ts = self.task_ctx.start_ts;
         let encryption_key = self.task_ctx.encryption_key.clone();
 
@@ -504,7 +527,7 @@ impl LoadTaskWorker {
             info!("{} start build sst file {}", start_ts, file_id);
             let mut builder = Builder::new(
                 file_id,
-                BLOCK_SIZE,
+                block_size,
                 compression_type,
                 ZSTD_COMPRESSION_LEVEL,
                 encryption_key,
@@ -548,7 +571,7 @@ impl LoadTaskWorker {
     }
 
     fn read_batch(&mut self, merge_iter: &mut MergeIterator) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(SST_FILE_SIZE);
+        let mut buf = Vec::with_capacity(self.config.sst_file_size);
         let mut pre_table_id = 0;
         while merge_iter.valid() {
             let key = merge_iter.key();
@@ -639,7 +662,8 @@ impl LoadTaskWorker {
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
         let key_prefix = self.task_ctx.key_prefix.to_vec();
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
-        let coarse_split_keys = gen_split_keys(&key_prefix, &sst_metas, COARSE_SPLIT_SIZE, true);
+        let coarse_split_keys =
+            gen_split_keys(&key_prefix, &sst_metas, self.config.coarse_split_size, true);
         let new_regions_id = self.split_regions(&coarse_split_keys)?;
         for i in 0..coarse_split_keys.len() - 1 {
             let mut encoded_start_key = coarse_split_keys[i].as_slice();
@@ -674,7 +698,7 @@ impl LoadTaskWorker {
 
     fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
         let key_prefix = self.task_ctx.key_prefix.to_vec();
-        let split_keys = gen_split_keys(&key_prefix, &sst_metas, REGION_SIZE, false);
+        let split_keys = gen_split_keys(&key_prefix, &sst_metas, self.config.region_size, false);
         if !split_keys.is_empty() {
             self.split_regions(&split_keys)?;
         }
@@ -686,7 +710,7 @@ impl LoadTaskWorker {
             new_region_key(&key_prefix, &last_key)
         };
 
-        let mut success_ranges = MergeRanges::default();
+        let mut success_ranges = MergeRanges::default(); // keys of `success_ranges` are encoded. 
         let mut last_error: Option<Error> = None;
         let is_error_retryable = |err: &Error| {
             matches!(
@@ -694,6 +718,7 @@ impl LoadTaskWorker {
                 Error::RegionNotFound(_)
                     | Error::LeaderNotFound(_)
                     | Error::RegionEpochNotMatch(_)
+                    | Error::RegionError(..)
                     | Error::PdError(_)
                     | Error::HyperError(_)
             )
@@ -741,7 +766,7 @@ impl LoadTaskWorker {
             usize::MAX,
         ))?;
         verify_regions_boundary(&outer_first_key, &outer_last_key, &regions)?;
-        info!("scanned regions {:?}", regions);
+        debug!("scanned regions {:?}", regions);
         if !success_ranges.is_empty() {
             regions.drain_filter(|region| {
                 success_ranges.covered(&region.get_region().start_key, &region.get_region().end_key)
@@ -750,10 +775,9 @@ impl LoadTaskWorker {
         info!("scanned and filtered regions {:?}", regions);
 
         let mut handle_ingest_res = |res: Result<metapb::Region>| -> Result<()> {
-            res.and_then(|mut region| {
+            res.map(|mut region| {
                 success_ranges.insert(region.take_start_key(), region.take_end_key());
                 self.scheduler.add_ingested_regions();
-                Ok(())
             })
         };
 
@@ -762,7 +786,7 @@ impl LoadTaskWorker {
         for mut pd_region in regions {
             let region = pd_region.get_region();
             let cs =
-                build_ingest_files(key_prefix.len(), region, &sst_metas, self.task_ctx.start_ts);
+                build_ingest_files(key_prefix.len(), region, sst_metas, self.task_ctx.start_ts);
             if cs.get_ingest_files().get_table_creates().is_empty() {
                 continue;
             }
