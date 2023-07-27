@@ -26,14 +26,12 @@ pub enum Error {
     RegionNotFound(u64),
     #[error("leader of region {0} not found")]
     LeaderNotFound(u64),
-    #[error("region epoch not match {0:?}")]
-    RegionEpochNotMatch(Vec<kvproto::metapb::Region>),
     #[error("duplicated key {0}")]
     DuplicatedKey(String),
-    #[error("reach limit {0}")]
+    #[error("ReachLimit {0}")]
     ReachConcurrencyLimit(usize),
-    #[error("other {0}")]
-    Other(#[from] Box<dyn std::error::Error + Send + Sync>),
+    #[error("Other {0}")]
+    Other(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
