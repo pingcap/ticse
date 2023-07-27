@@ -8,7 +8,7 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use kvengine::{dfs::DFSConfig, table::sstable::ZSTD_COMPRESSION};
 use kvenginepb::ChangeSet;
-use load_data::task::LoadDataContext;
+use load_data::task::{LoadDataConfig, LoadDataContext};
 use pd_client::PdClient;
 use protobuf::Message;
 use test_cloud_server::{
@@ -80,6 +80,14 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     client.split_keyspace(KEYSPACE_ID);
 
     // Init task.
+    // Total data size is about 1.3MB = 10000 * (23 + 120)
+    let load_data_config = LoadDataConfig {
+        block_size: 1024,
+        sst_file_size: 4 * 1024,
+        region_size: 16 * 1024,
+        coarse_split_size: 128 * 1024,
+    };
+
     let dfs = Arc::new(kvengine::dfs::S3Fs::new(
         dfs_conf.prefix,
         dfs_conf.s3_endpoint,
@@ -101,7 +109,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
         max_in_mem_size: 1024, // 1KB
         master_key,
     };
-    let scheduler = init_task(load_data_ctx, start_ts, commit_ts);
+    let scheduler = init_task(load_data_config, load_data_ctx, start_ts, commit_ts);
 
     // Put chunks.
     let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
@@ -138,8 +146,9 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     cluster.stop();
 }
 
+// 120 bytes
 fn i_to_val(i: usize) -> Vec<u8> {
-    format!("val_{:08}", i).into_bytes()
+    format!("val_{:08}", i).repeat(10).into_bytes()
 }
 
 fn i_to_key_with_prefix(prefix: &[u8], i: usize) -> Vec<u8> {

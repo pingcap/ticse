@@ -9,7 +9,7 @@ use std::{
 use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{dfs, dfs::DFSConfig, table::sstable::ZSTD_COMPRESSION};
-use load_data::task::LoadDataContext;
+use load_data::task::{LoadDataConfig, LoadDataContext};
 use pd_client::PdClient;
 use rand::{rngs::ThreadRng, Rng};
 use security::SecurityConfig;
@@ -31,6 +31,7 @@ pub(crate) fn spawn_load_data(
     mut client: ClusterKeyspaceClient,
     dfs_conf: DFSConfig,
     security_config: SecurityConfig,
+    load_data_config: LoadDataConfig,
     keyspace_manager: KeyspaceManager,
     interval: Duration,
     timeout: Duration,
@@ -75,6 +76,7 @@ pub(crate) fn spawn_load_data(
                 &keyspace_manager,
                 &mut rng,
                 master_key.clone(),
+                load_data_config.clone(),
             );
 
             LOAD_DATA_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -98,6 +100,7 @@ fn do_load_data(
     keyspace_manager: &KeyspaceManager,
     rng: &mut ThreadRng,
     master_key: MasterKey,
+    config: LoadDataConfig,
 ) {
     let temp_dir = tempfile::Builder::new()
         .prefix("load_data")
@@ -115,7 +118,7 @@ fn do_load_data(
         max_in_mem_size: MAX_IN_MEM_SIZE,
         master_key,
     };
-    let scheduler = init_task(load_data_ctx, start_ts, commit_ts);
+    let scheduler = init_task(config, load_data_ctx, start_ts, commit_ts);
     info!(
         "load_data.init_task: keyspace {}, table {}, start_ts {}, commit_ts {}",
         keyspace_id, table_id, start_ts, commit_ts

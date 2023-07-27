@@ -5,12 +5,17 @@ use std::{mem, time::Duration};
 use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
 use load_data::task::{
-    LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker, TaskContext,
+    LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker, TaskContext,
 };
 
 use crate::{client::RefStore, try_wait};
 
-pub fn init_task(ctx: LoadDataContext, start_ts: u64, commit_ts: u64) -> LoadTaskScheduler {
+pub fn init_task(
+    config: LoadDataConfig,
+    ctx: LoadDataContext,
+    start_ts: u64,
+    commit_ts: u64,
+) -> LoadTaskScheduler {
     let task_ctx = TaskContext {
         start_ts,
         commit_ts,
@@ -19,7 +24,7 @@ pub fn init_task(ctx: LoadDataContext, start_ts: u64, commit_ts: u64) -> LoadTas
         encryption_key: None,
     };
 
-    let mut worker = LoadTaskWorker::new(ctx, task_ctx);
+    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx);
     let scheduler = worker.get_scheduler();
     std::thread::spawn(move || {
         worker.run();
