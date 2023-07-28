@@ -844,6 +844,7 @@ async fn ingest_files_to_leader(
     mut leader: metapb::Peer,
 ) -> Result<()> {
     let http_client = hyper::client::Client::new();
+    // Loop for retry on "not leader".
     loop {
         let store = get_leader_store(&pd, region.get_id(), Some(&leader)).await?;
         let uri = Uri::from_str(&format!(
@@ -1127,4 +1128,44 @@ fn verify_regions_boundary(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_regions_boundary() {
+        let make_key = |key: u64| -> Vec<u8> { format!("k{:02}", key).into_bytes() };
+        let make_region = |start: u64, end: u64| -> pdpb::Region {
+            let mut region = metapb::Region::default();
+            region.set_start_key(make_key(start));
+            region.set_end_key(make_key(end));
+
+            let mut pd_region = pdpb::Region::default();
+            pd_region.set_region(region);
+            pd_region
+        };
+
+        let regions1 = vec![
+            make_region(1, 2),
+            make_region(2, 4),
+            make_region(4, 6),
+            make_region(6, 10),
+            make_region(10, 14),
+        ];
+        let regions2 = vec![make_region(1, 2), make_region(4, 6)];
+
+        let cases = vec![
+            (&regions1, 1, 14, true), // start, end, expect_is_ok
+            (&regions1, 1, 2, true),
+            (&regions1, 0, 2, false),
+            (&regions1, 2, 15, false),
+            (&regions2, 1, 6, false),
+        ];
+        for (idx, (regions, start, end, expect_is_ok)) in cases.into_iter().enumerate() {
+            let res = verify_regions_boundary(&make_key(start), &make_key(end), regions);
+            assert_eq!(res.is_ok(), expect_is_ok, "case {}: {:?}", idx, res);
+        }
+    }
 }
