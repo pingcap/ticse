@@ -10,6 +10,7 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use kvengine::dfs::DFSConfig;
 use kvproto::pdpb::CheckPolicy;
+use load_data::task::LoadDataConfig;
 use native_br::{backup, backup_worker};
 use pd_client::PdClient;
 use rand::Rng;
@@ -24,8 +25,9 @@ use tikv_util::{
 use txn_types::Key;
 
 use crate::{
-    alloc_node_id_vec, generate_keyspace_key, new_security_config, prepare_dfs, random_node_restart,
-    spawn_create_keyspace, spawn_keyspace_write, spawn_merge, spawn_move, spawn_transfer,
+    alloc_node_id_vec, generate_keyspace_key, new_security_config, prepare_dfs,
+    random_node_restart, spawn_create_keyspace, spawn_keyspace_write, spawn_merge, spawn_move,
+    spawn_transfer,
     test_load_data::{check_load_data, spawn_load_data},
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, LOAD_DATA_COUNTER, MERGE_COUNTER,
@@ -72,6 +74,16 @@ fn test_random_all() {
             100,
         ))
     };
+    let load_data_config = {
+        let tikv_config = cluster.get_node_config(cluster.get_nodes()[0]);
+        let region_size = tikv_config.coprocessor.region_split_size.0 as usize;
+        LoadDataConfig {
+            block_size: tikv_config.rocksdb.writecf.block_size.0 as usize,
+            sst_file_size: tikv_config.rocksdb.writecf.target_file_size_base.0 as usize,
+            region_size,
+            coarse_split_size: region_size * 4,
+        }
+    };
 
     // Start workloads & schedulers.
     let mut handles = vec![
@@ -98,6 +110,7 @@ fn test_random_all() {
             cluster.new_keyspace_client(),
             dfs_config.clone(),
             security_conf.clone(),
+            load_data_config,
             keyspace_manager.clone(),
             Duration::from_secs(15),
             TIMEOUT,
@@ -187,6 +200,7 @@ fn prepare_cluster(
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
+        conf.rocksdb.writecf.block_size = ReadableSize::kb(2);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
         conf.rfengine.target_file_size = ReadableSize::mb(1);
         conf.rfengine.batch_compression_threshold =

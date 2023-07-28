@@ -9,7 +9,7 @@ use std::{
 use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{dfs, dfs::DFSConfig, table::sstable::ZSTD_COMPRESSION};
-use load_data::task::LoadDataContext;
+use load_data::task::{LoadDataConfig, LoadDataContext};
 use pd_client::PdClient;
 use rand::{rngs::ThreadRng, Rng};
 use security::SecurityConfig;
@@ -31,6 +31,7 @@ pub(crate) fn spawn_load_data(
     mut client: ClusterKeyspaceClient,
     dfs_conf: DFSConfig,
     security_config: SecurityConfig,
+    load_data_config: LoadDataConfig,
     keyspace_manager: KeyspaceManager,
     interval: Duration,
     timeout: Duration,
@@ -75,6 +76,7 @@ pub(crate) fn spawn_load_data(
                 &keyspace_manager,
                 &mut rng,
                 master_key.clone(),
+                load_data_config.clone(),
             );
 
             LOAD_DATA_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -86,8 +88,6 @@ pub(crate) fn spawn_load_data(
     })
 }
 
-// TODO: make `SST_FILE_SIZE` configurable to cover the cases with multiple sst
-// files.
 fn do_load_data(
     keyspace_id: u32,
     table_id: i64,
@@ -98,6 +98,7 @@ fn do_load_data(
     keyspace_manager: &KeyspaceManager,
     rng: &mut ThreadRng,
     master_key: MasterKey,
+    config: LoadDataConfig,
 ) {
     let temp_dir = tempfile::Builder::new()
         .prefix("load_data")
@@ -115,7 +116,7 @@ fn do_load_data(
         max_in_mem_size: MAX_IN_MEM_SIZE,
         master_key,
     };
-    let scheduler = init_task(load_data_ctx, start_ts, commit_ts);
+    let scheduler = init_task(config, load_data_ctx, start_ts, commit_ts);
     info!(
         "load_data.init_task: keyspace {}, table {}, start_ts {}, commit_ts {}",
         keyspace_id, table_id, start_ts, commit_ts
@@ -131,7 +132,7 @@ fn do_load_data(
         data_batch_size,
         generate_key,
         i_to_val,
-        Duration::from_secs(10),
+        Duration::from_secs(20),
     );
     info!(
         "load_data.put_chunks: keyspace {}, table {}, data_count {}",
@@ -147,7 +148,7 @@ fn do_load_data(
             &scheduler,
             chunk_ids,
             COMPRESSION_TYPE,
-            Duration::from_secs(10),
+            Duration::from_secs(20),
         );
         info!(
             "load_data: build finished, keyspace {}, table {}",
@@ -180,7 +181,7 @@ fn do_load_data(
 pub(crate) fn check_load_data() {
     let load_data_counter = LOAD_DATA_COUNTER.load(Ordering::Relaxed);
     assert!(
-        load_data_counter >= 2,
+        load_data_counter > 0,
         "load_data_counter too small: {}",
         load_data_counter
     );

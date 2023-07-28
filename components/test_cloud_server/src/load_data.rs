@@ -5,20 +5,26 @@ use std::{mem, time::Duration};
 use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
 use load_data::task::{
-    LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker, TaskContext,
+    LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker, TaskContext,
 };
 
 use crate::{client::RefStore, try_wait};
 
-pub fn init_task(ctx: LoadDataContext, start_ts: u64, commit_ts: u64) -> LoadTaskScheduler {
+pub fn init_task(
+    config: LoadDataConfig,
+    ctx: LoadDataContext,
+    start_ts: u64,
+    commit_ts: u64,
+) -> LoadTaskScheduler {
     let task_ctx = TaskContext {
         start_ts,
         commit_ts,
         inner_key_off: None,
         key_prefix: vec![],
+        encryption_key: None,
     };
 
-    let mut worker = LoadTaskWorker::new(ctx, task_ctx);
+    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx);
     let scheduler = worker.get_scheduler();
     std::thread::spawn(move || {
         worker.run();
@@ -79,7 +85,7 @@ where
     }
 
     let mut unhandled_chunk_ids = chunk_ids.clone();
-    try_wait(
+    let ok = try_wait(
         || {
             assert!(
                 !scheduler.is_canceled(),
@@ -92,6 +98,7 @@ where
         },
         timeout.as_secs() as usize,
     );
+    assert!(ok, "put_chunks timeout, states: {:?}", scheduler.states());
 
     (chunk_ids, ref_store)
 }
@@ -110,7 +117,7 @@ pub fn build(
         })
         .unwrap();
 
-    try_wait(
+    let ok = try_wait(
         || {
             assert!(
                 !scheduler.is_canceled(),
@@ -121,6 +128,7 @@ pub fn build(
         },
         timeout.as_secs() as usize,
     );
+    assert!(ok, "build timeout, states: {:?}", scheduler.states());
 }
 
 pub fn cleanup(scheduler: &LoadTaskScheduler) {

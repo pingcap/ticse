@@ -23,7 +23,7 @@ use kvengine::{
     dfs::Options,
     get_shard_property,
     table::{sstable::Builder, InnerKey, Value},
-    ENCRYPTION_KEY,
+    IdVer, ShardTag, ENCRYPTION_KEY,
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
@@ -46,10 +46,10 @@ use crate::{
     kv::{KvPair, KvPairsReader, MergeIterator, SstMeta},
 };
 
-const DEFAULT_SST_FILE_SIZE: usize = 16 * 1024 * 1024;
+const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
+const DEFAULT_SST_FILE_SIZE: usize = 16 * 1024 * 1024; // 16MB
 const DEFAULT_REGION_SIZE: usize = 1024 * 1024 * 1024; // 1GB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
-const DEFAULT_BLOCK_SIZE: usize = 64 * 1024;
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const FLUSH_FILE_CONCURRENCY: usize = 8;
@@ -168,6 +168,11 @@ impl LoadTaskScheduler {
     pub fn error_msg(&self) -> String {
         let states = self.states.lock().unwrap();
         states.error.clone()
+    }
+
+    pub fn states(&self) -> LoadTaskStates {
+        let states = self.states.lock().unwrap();
+        states.clone()
     }
 
     pub(crate) fn add_created_files_count(&self) {
@@ -717,7 +722,6 @@ impl LoadTaskWorker {
                 err,
                 Error::RegionNotFound(_)
                     | Error::LeaderNotFound(_)
-                    | Error::RegionEpochNotMatch(_)
                     | Error::RegionError(..)
                     | Error::PdError(_)
                     | Error::HyperError(_)
@@ -845,6 +849,7 @@ async fn ingest_files_to_leader(
     mut leader: metapb::Peer,
 ) -> Result<()> {
     let http_client = hyper::client::Client::new();
+    // Loop for retry on "not leader".
     loop {
         let store = get_leader_store(&pd, region.get_id(), Some(&leader)).await?;
         let uri = Uri::from_str(&format!(
@@ -860,20 +865,19 @@ async fn ingest_files_to_leader(
             let body = hyper::body::to_bytes(resp.into_body()).await?;
             let mut errpb = kvproto::errorpb::Error::new();
             errpb.merge_from_bytes(&body).unwrap();
-            if errpb.has_region_not_initialized() {
-                return Err(Error::RegionError(region.get_id(), errpb));
-            } else if errpb.has_not_leader() {
+            let tag = ShardTag::new(
+                store.get_id(),
+                IdVer::new(region.get_id(), region.get_region_epoch().get_version()),
+            );
+            warn!("{} ingest_files_to_leader failed {:?}", tag, errpb);
+            if errpb.has_not_leader() {
                 leader = errpb.mut_not_leader().take_leader();
                 if leader.store_id == 0 {
                     return Err(Error::LeaderNotFound(region.get_id()));
                 }
                 continue;
-            } else if errpb.has_epoch_not_match() {
-                return Err(Error::RegionEpochNotMatch(
-                    errpb.mut_epoch_not_match().take_current_regions().to_vec(),
-                ));
             } else {
-                return Err(Error::IngestFiles(format!("{:?}", errpb)));
+                return Err(Error::RegionError(region.get_id(), errpb));
             }
         }
         return Ok(());
@@ -1129,4 +1133,44 @@ fn verify_regions_boundary(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_regions_boundary() {
+        let make_key = |key: u64| -> Vec<u8> { format!("k{:02}", key).into_bytes() };
+        let make_region = |start: u64, end: u64| -> pdpb::Region {
+            let mut region = metapb::Region::default();
+            region.set_start_key(make_key(start));
+            region.set_end_key(make_key(end));
+
+            let mut pd_region = pdpb::Region::default();
+            pd_region.set_region(region);
+            pd_region
+        };
+
+        let regions1 = vec![
+            make_region(1, 2),
+            make_region(2, 4),
+            make_region(4, 6),
+            make_region(6, 10),
+            make_region(10, 14),
+        ];
+        let regions2 = vec![make_region(1, 2), make_region(4, 6)];
+
+        let cases = vec![
+            (&regions1, 1, 14, true), // start, end, expect_is_ok
+            (&regions1, 1, 2, true),
+            (&regions1, 0, 2, false),
+            (&regions1, 2, 15, false),
+            (&regions2, 1, 6, false),
+        ];
+        for (idx, (regions, start, end, expect_is_ok)) in cases.into_iter().enumerate() {
+            let res = verify_regions_boundary(&make_key(start), &make_key(end), regions);
+            assert_eq!(res.is_ok(), expect_is_ok, "case {}: {:?}", idx, res);
+        }
+    }
 }

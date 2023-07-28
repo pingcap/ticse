@@ -154,6 +154,10 @@ impl ServerCluster {
         self.servers.keys().copied().collect()
     }
 
+    pub fn get_node_config(&self, node_id: u16) -> &TikvConfig {
+        self.confs.get(&node_id).unwrap()
+    }
+
     pub fn stop(&mut self) {
         let nodes = self.get_nodes();
         for node_id in nodes {
