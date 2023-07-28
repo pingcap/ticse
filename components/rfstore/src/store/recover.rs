@@ -16,7 +16,7 @@ use tikv_util::warn;
 
 use crate::store::{
     is_property_change_set, load_raft_truncated_state, rlog, Applier, ApplyContext, CustomRaftLog,
-    PeerTag, RaftApplyState, RaftState, RegionIdVer, TERM_KEY,
+    PeerTag, RaftApplyState, RaftState, RegionIdVer, TERM_KEY, load_region_state
 };
 
 #[derive(Clone)]
@@ -276,9 +276,19 @@ impl kvengine::MetaIterator for RecoverHandler {
                     return Err(kvengine::Error::ErrOpen(e.to_string()));
                 }
                 if let Some(contained_region_ids) = self.contained_region_ids.as_mut() {
-                    let snap = cs.get_snapshot();
                     if !contained_region_ids.contains(&cs.shard_id) {
                         warn!("region {} removed by pd", cs.shard_id);
+                        let region_id = cs.shard_id;
+                        self.rf_engine.iterate_peer_states(peer_id, false, |k, _| {
+                            wb.set_state(peer_id, region_id, k, &[]);
+                        });
+                        let mut region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver).unwrap();
+                        region_local_state.state = raft_serverpb::PeerState::Tombstone;
+                        let region_state_val = region_local_state.write_to_bytes().unwrap();
+                        let region_state_key = region_state_key(region_version);
+                        wb.set_state(peer_id, region_id, &region_state_key, &region_state_val);
+                        wb.truncate_raft_log(peer_id, region_id, u64::MAX);
+                        info!("destroy removed region {:?}", region_local_state);
                         continue;
                     }
                 }
