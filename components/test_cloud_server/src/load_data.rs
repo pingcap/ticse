@@ -85,7 +85,7 @@ where
     }
 
     let mut unhandled_chunk_ids = chunk_ids.clone();
-    try_wait(
+    let ok = try_wait(
         || {
             assert!(
                 !scheduler.is_canceled(),
@@ -98,6 +98,7 @@ where
         },
         timeout.as_secs() as usize,
     );
+    assert!(ok, "{:?}", scheduler.states());
 
     (chunk_ids, ref_store)
 }
@@ -116,7 +117,7 @@ pub fn build(
         })
         .unwrap();
 
-    try_wait(
+    let ok = try_wait(
         || {
             assert!(
                 !scheduler.is_canceled(),
@@ -127,6 +128,7 @@ pub fn build(
         },
         timeout.as_secs() as usize,
     );
+    assert!(ok, "{:?}", scheduler.states());
 }
 
 pub fn cleanup(scheduler: &LoadTaskScheduler) {

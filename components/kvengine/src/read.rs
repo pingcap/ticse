@@ -587,6 +587,15 @@ impl SnapAccessCore {
             properties.mut_values().push(encryption_key.export());
         }
         let data_sequence = if !self.data.l0_tbls.is_empty() {
+            assert!(
+                self.data.l0_tbls[0].version() >= self.base_version,
+                "{}, base_version {}, l0_tbls[0] id {} version {}, meta_seq {}",
+                self.get_tag(),
+                self.base_version,
+                self.data.l0_tbls[0].id(),
+                self.data.l0_tbls[0].version(),
+                self.meta_seq,
+            );
             self.data.l0_tbls[0].version() - self.base_version
         } else {
             self.meta_seq

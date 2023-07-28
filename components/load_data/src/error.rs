@@ -26,8 +26,6 @@ pub enum Error {
     RegionNotFound(u64),
     #[error("leader of region {0} not found")]
     LeaderNotFound(u64),
-    #[error("region epoch not match {0:?}")]
-    RegionEpochNotMatch(Vec<kvproto::metapb::Region>),
     #[error("region {0} error {1:?}")]
     RegionError(u64, kvproto::errorpb::Error),
     #[error("duplicated key {0}")]

@@ -1337,8 +1337,14 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(resp);
             return;
         }
-        // Check overlap.
-        if let Some(shard) = self.ctx.global.engines.kv.get_shard(cs.get_shard_id()) {
+        // Check overlap (for legacy BR only, which has INGEST_ID property in request).
+        if let (Some(_ingest_id), Some(shard)) = (
+            kvengine::get_shard_property(
+                kvengine::INGEST_ID_KEY,
+                cs.get_ingest_files().get_properties(),
+            ),
+            self.ctx.global.engines.kv.get_shard(cs.get_shard_id()),
+        ) {
             let snap = shard.new_snap_access();
             if snap.overlap_ingest_files(cs.get_ingest_files()) {
                 let mut resp = RaftCmdResponse::default();
