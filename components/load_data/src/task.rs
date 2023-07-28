@@ -23,7 +23,7 @@ use kvengine::{
     dfs::Options,
     get_shard_property,
     table::{sstable::Builder, InnerKey, Value},
-    ENCRYPTION_KEY,
+    IdVer, ShardTag, ENCRYPTION_KEY,
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
@@ -46,10 +46,10 @@ use crate::{
     kv::{KvPair, KvPairsReader, MergeIterator, SstMeta},
 };
 
-const DEFAULT_SST_FILE_SIZE: usize = 16 * 1024 * 1024;
+const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
+const DEFAULT_SST_FILE_SIZE: usize = 16 * 1024 * 1024; // 16MB
 const DEFAULT_REGION_SIZE: usize = 1024 * 1024 * 1024; // 1GB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
-const DEFAULT_BLOCK_SIZE: usize = 64 * 1024;
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const FLUSH_FILE_CONCURRENCY: usize = 8;
@@ -717,7 +717,6 @@ impl LoadTaskWorker {
                 err,
                 Error::RegionNotFound(_)
                     | Error::LeaderNotFound(_)
-                    | Error::RegionEpochNotMatch(_)
                     | Error::RegionError(..)
                     | Error::PdError(_)
                     | Error::HyperError(_)
@@ -860,20 +859,19 @@ async fn ingest_files_to_leader(
             let body = hyper::body::to_bytes(resp.into_body()).await?;
             let mut errpb = kvproto::errorpb::Error::new();
             errpb.merge_from_bytes(&body).unwrap();
-            if errpb.has_region_not_initialized() {
-                return Err(Error::RegionError(region.get_id(), errpb));
-            } else if errpb.has_not_leader() {
+            let tag = ShardTag::new(
+                store.get_id(),
+                IdVer::new(region.get_id(), region.get_region_epoch().get_version()),
+            );
+            warn!("{} ingest_files_to_leader failed {:?}", tag, errpb);
+            if errpb.has_not_leader() {
                 leader = errpb.mut_not_leader().take_leader();
                 if leader.store_id == 0 {
                     return Err(Error::LeaderNotFound(region.get_id()));
                 }
                 continue;
-            } else if errpb.has_epoch_not_match() {
-                return Err(Error::RegionEpochNotMatch(
-                    errpb.mut_epoch_not_match().take_current_regions().to_vec(),
-                ));
             } else {
-                return Err(Error::IngestFiles(format!("{:?}", errpb)));
+                return Err(Error::RegionError(region.get_id(), errpb));
             }
         }
         return Ok(());
