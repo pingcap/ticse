@@ -149,7 +149,7 @@ impl Debug for SnapAccess {
 pub struct SnapAccessCore {
     tag: ShardTag,
     managed_ts: u64,
-    base_version: u64,
+    _base_version: u64,
     meta_seq: u64,
     write_sequence: u64,
     data: ShardData,
@@ -169,7 +169,7 @@ impl SnapAccessCore {
             tag: shard.tag(),
             write_sequence,
             meta_seq,
-            base_version,
+            _base_version: base_version,
             managed_ts: 0,
             data,
             get_hint: Mutex::new(Hint::new()),
@@ -586,11 +586,14 @@ impl SnapAccessCore {
             properties.mut_keys().push(ENCRYPTION_KEY.to_string());
             properties.mut_values().push(encryption_key.export());
         }
-        let data_sequence = if !self.data.l0_tbls.is_empty() {
-            self.data.l0_tbls[0].version() - self.base_version
-        } else {
-            self.meta_seq
-        };
+
+        // Note: `meta_seq` may not be equal to `data_sequence` of shard meta.
+        // As `data_sequence` is only used to generate cache key by now, it does not
+        // violate correctness. But it may cause some unexpected behavior in the
+        // future.
+        // TODO: fix it.
+        let data_sequence = self.meta_seq;
+
         snap.set_data_sequence(data_sequence);
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
