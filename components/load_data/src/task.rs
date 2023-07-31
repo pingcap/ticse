@@ -170,6 +170,11 @@ impl LoadTaskScheduler {
         states.error.clone()
     }
 
+    pub fn states(&self) -> LoadTaskStates {
+        let states = self.states.lock().unwrap();
+        states.clone()
+    }
+
     pub(crate) fn add_created_files_count(&self) {
         let mut states = self.states.lock().unwrap();
         states.created_files += 1;
