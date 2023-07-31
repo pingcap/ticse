@@ -577,8 +577,12 @@ impl SnapAccessCore {
         false
     }
 
+    /// NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
+    /// get the accurate data sequence of ShardMeta from Shard.
     fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
+        cs.set_sequence(self.meta_seq);
+
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
@@ -587,14 +591,6 @@ impl SnapAccessCore {
             properties.mut_values().push(encryption_key.export());
         }
 
-        // Note: `meta_seq` may not be equal to `data_sequence` of shard meta.
-        // As `data_sequence` is only used to generate cache key by now, it does not
-        // violate correctness. But it may cause some unexpected behavior in the
-        // future.
-        // TODO: fix it.
-        let data_sequence = self.meta_seq;
-
-        snap.set_data_sequence(data_sequence);
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
         snap.set_inner_key_off(self.data.range.inner_key_off as u32);
@@ -702,10 +698,7 @@ impl SnapAccessCore {
             let ranges_key = hex::encode(ranges_bytes);
             format!(
                 "{}:{}:{}:{}",
-                cs.shard_id,
-                cs.shard_ver,
-                cs.get_snapshot().data_sequence,
-                ranges_key,
+                cs.shard_id, cs.shard_ver, cs.sequence, ranges_key,
             )
         } else {
             "".to_string()
