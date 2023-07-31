@@ -80,7 +80,7 @@ impl MergeRanges {
             start = mem::take(&mut self.ranges[*left].start);
         }
         if let Ok(ref right) = right {
-            end = mem::take(&mut self.ranges[*right].end.clone());
+            end = mem::take(&mut self.ranges[*right].end);
         }
 
         // Remove overlapped.
