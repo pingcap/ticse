@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    mem,
     ops::{Deref, DerefMut, Range},
     sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
@@ -396,7 +397,10 @@ const RECORD_PREFIX_SEP: &[u8] = b"_r";
 // Ref: tidb_query_datatype::codec::table::append_table_record_prefix
 pub fn make_key(keyspace_id: u32, table_id: i64, user_key: &[u8]) -> Vec<u8> {
     let mut buf = BytesMut::with_capacity(
-        4 + TABLE_PREFIX.len() + 4 + RECORD_PREFIX_SEP.len() + user_key.len(),
+        4 + TABLE_PREFIX.len()
+            + mem::size_of_val(&table_id)
+            + RECORD_PREFIX_SEP.len()
+            + user_key.len(),
     );
     buf.extend_from_slice(&ApiV2::get_txn_keyspace_prefix(keyspace_id));
     buf.put_slice(TABLE_PREFIX);

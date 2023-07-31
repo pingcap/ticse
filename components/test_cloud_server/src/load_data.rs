@@ -53,7 +53,8 @@ where
     let mut chunk_ids = Vec::with_capacity((data_count as f64 / batch_size as f64).ceil() as usize);
     let mut ref_store = RefStore::default();
 
-    let capacity = (2 + i_to_key(0).len() + 4 + i_to_val(0).len()) * batch_size;
+    let capacity = (mem::size_of::<u16>() /* key length */ + i_to_key(0).len() + mem::size_of::<u32>() /* val length */ + i_to_val(0).len())
+        * batch_size;
     for i in (0..data_count).step_by(batch_size) {
         let mut buf = BytesMut::with_capacity(capacity);
         for j in 0..batch_size {
