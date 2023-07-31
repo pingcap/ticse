@@ -61,6 +61,7 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 use serde_json::{to_value, Map, Value};
+use overload_protector::OverloadConfig;
 use tikv_util::{
     config::{self, LogFormat, ReadableDuration, ReadableSize, TomlWriter, GIB, MIB},
     logger::{get_level_by_string, get_string_by_level, set_log_level},
@@ -2971,6 +2972,9 @@ pub struct TikvConfig {
     pub dfs: DFSConfig,
 
     #[online_config(skip)]
+    pub overload: OverloadConfig,
+
+    #[online_config(skip)]
     pub causal_ts: CausalTsConfig,
 }
 
@@ -3018,6 +3022,7 @@ impl Default for TikvConfig {
             resource_metering: ResourceMeteringConfig::default(),
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
+            overload: OverloadConfig::default(),
             causal_ts: CausalTsConfig::default(),
         }
     }

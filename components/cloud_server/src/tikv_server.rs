@@ -34,7 +34,7 @@ use kvengine::dfs::Dfs;
 use kvproto::{
     brpb::create_backup, deadlock::create_deadlock, import_sstpb_grpc::create_import_sst,
 };
-use overload_protector::{OverloadConfig, OverloadProtector, OverloadProtectorWorker};
+use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{PdClient, RpcClient};
 use raftstore::{
     coprocessor::{
@@ -262,7 +262,7 @@ impl TikvServer {
             config.quota.max_delay_duration,
             config.quota.enable_auto_tune,
         ));
-        let mut overload_protector_worker = OverloadProtectorWorker::new(OverloadConfig::default());
+        let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::spawn(move || {
             overload_protector_worker.run();
