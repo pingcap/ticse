@@ -144,7 +144,7 @@ impl OverloadProtectorWorker {
                 data_size: 0,
                 duration_ms: 0,
             });
-        old.num_reqs += 1;
+        old.num_reqs += stats.num_reqs;
         old.num_keys += stats.num_keys;
         old.data_size += stats.data_size;
         old.duration_ms += stats.duration_ms;
