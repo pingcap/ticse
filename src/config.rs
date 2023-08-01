@@ -45,6 +45,7 @@ use keys::region_raft_prefix_len;
 use kvengine::{dfs::DFSConfig, KvEngineConfig};
 use kvproto::kvrpcpb::ApiVersion;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
+use overload_protector::OverloadConfig;
 use pd_client::Config as PdConfig;
 use raft_log_engine::{
     RaftEngineConfig as RawRaftEngineConfig, ReadableSize as RaftEngineReadableSize,
@@ -61,7 +62,6 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 use serde_json::{to_value, Map, Value};
-use overload_protector::OverloadConfig;
 use tikv_util::{
     config::{self, LogFormat, ReadableDuration, ReadableSize, TomlWriter, GIB, MIB},
     logger::{get_level_by_string, get_string_by_level, set_log_level},
@@ -2971,7 +2971,7 @@ pub struct TikvConfig {
     #[online_config(skip)]
     pub dfs: DFSConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub overload: OverloadConfig,
 
     #[online_config(skip)]
@@ -3932,6 +3932,7 @@ pub enum Module {
     Cdc,
     ResolvedTs,
     ResourceMetering,
+    Overload,
     BackupStream,
     Quota,
     Log,
@@ -3961,6 +3962,7 @@ impl From<&str> for Module {
             "cdc" => Module::Cdc,
             "resolved_ts" => Module::ResolvedTs,
             "resource_metering" => Module::ResourceMetering,
+            "overload" => Module::Overload,
             "quota" => Module::Quota,
             "log" => Module::Log,
             n => Module::Unknown(n.to_owned()),

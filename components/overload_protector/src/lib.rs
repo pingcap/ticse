@@ -12,11 +12,13 @@ use std::{
     time::Duration,
 };
 
+use online_config::{ConfigChange, ConfigManager, OnlineConfig};
 use tikv_util::{
-    config::ReadableDuration,
+    config::{ReadableDuration, ReadableSize},
     info, mpsc,
     mpsc::{Receiver, Sender},
     time::Instant,
+    warn,
 };
 use txn_types::TimeStamp;
 
@@ -29,26 +31,45 @@ pub struct CopTaskStats {
     pub duration_ms: u32,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OverloadConfig {
+    pub enable: bool,
     pub max_keys: u64,
-    pub max_data_size: u64,
+    pub max_data_size: ReadableSize,
+    #[online_config(skip)]
     pub discard_keys: u64,
+    #[online_config(skip)]
     pub process_interval: ReadableDuration,
+    #[online_config(skip)]
     pub task_expire: ReadableDuration,
 }
 
 impl Default for OverloadConfig {
     fn default() -> Self {
         Self {
-            max_keys: 400_000_000,
-            max_data_size: 64 * 1024 * 1024 * 1024,
-            process_interval: ReadableDuration(Duration::from_secs(60)),
+            enable: false,
+            max_keys: 200_000_000,
+            max_data_size: ReadableSize::gb(16),
+            process_interval: ReadableDuration(Duration::from_secs(30)),
             discard_keys: 10_000,
-            task_expire: ReadableDuration(Duration::from_secs(5 * 60)),
+            task_expire: ReadableDuration(Duration::from_secs(10 * 60)),
         }
+    }
+}
+
+impl OverloadConfig {
+    // validate is only called for online change, not for initial config, so it
+    // doesn't affect the unit test.
+    fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.max_keys < 1000000 {
+            return Err("max-keys is too small, less than 1000000".into());
+        }
+        if self.max_data_size.0 < ReadableSize::gb(1).0 {
+            return Err("max-data-size is too small, less than 1GB".into());
+        }
+        Ok(())
     }
 }
 
@@ -58,7 +79,7 @@ pub struct OverloadProtectorWorker {
     protector: OverloadProtector,
     last_process_time: Instant,
     overload_tasks: HashMap<u64, CopTaskStats>,
-    config: OverloadConfig,
+    config: Box<OverloadConfig>,
 }
 
 enum WorkerMsg {
@@ -76,7 +97,7 @@ impl OverloadProtectorWorker {
             protector: OverloadProtector::new(sender),
             last_process_time: Instant::now(),
             overload_tasks: Default::default(),
-            config,
+            config: Box::new(config),
         }
     }
 
@@ -85,6 +106,9 @@ impl OverloadProtectorWorker {
         while let Ok(msg) = self.receiver.recv() {
             match msg {
                 WorkerMsg::CopTask(stats) => {
+                    if !self.config.enable {
+                        continue;
+                    }
                     self.add_cop_task_stats(stats);
                     if self.last_process_time.saturating_elapsed() > self.config.process_interval.0
                     {
@@ -93,7 +117,8 @@ impl OverloadProtectorWorker {
                     }
                 }
                 WorkerMsg::UpdateConfig(config) => {
-                    self.config = config.into();
+                    info!("overload protector worker update config {:?}", config);
+                    self.config = config
                 }
                 WorkerMsg::Stop => {
                     info!("overload protector worker stopped");
@@ -137,9 +162,10 @@ impl OverloadProtectorWorker {
             if new_overloads.contains_key(&task_id) {
                 continue;
             };
-            if stats.num_keys > self.config.max_keys || stats.data_size > self.config.max_data_size
+            if stats.num_keys > self.config.max_keys
+                || stats.data_size > self.config.max_data_size.0
             {
-                info!("cop task is overloaded"; "task_id" => task_id, "stats" => ?stats);
+                warn!("cop task is overloaded"; "task_id" => task_id, "stats" => ?stats);
                 new_overloads.insert(task_id, stats);
                 continue;
             }
@@ -190,7 +216,10 @@ impl OverloadProtector {
     }
 
     pub fn update_config(&self, new_config: OverloadConfig) {
-        let _ = self.core.sender.send(WorkerMsg::UpdateConfig(Box::new(new_config)));
+        let _ = self
+            .core
+            .sender
+            .send(WorkerMsg::UpdateConfig(Box::new(new_config)));
     }
 
     pub fn stop(&self) {
@@ -210,12 +239,34 @@ struct OverloadTasksCore {
     sender: Sender<WorkerMsg>,
 }
 
+pub struct OverloadConfigManager {
+    protector: OverloadProtector,
+    config: OverloadConfig,
+}
+
+impl OverloadConfigManager {
+    pub fn new(protector: OverloadProtector, config: OverloadConfig) -> Self {
+        Self { protector, config }
+    }
+}
+
+impl ConfigManager for OverloadConfigManager {
+    fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+        let mut new_config = self.config.clone();
+        new_config.update(change)?;
+        new_config.validate()?;
+        self.protector.update_config(new_config);
+        Ok(())
+    }
+}
+
 #[test]
 fn test_overload_protector() {
     let mut cfg = OverloadConfig::default();
+    cfg.enable = true;
     cfg.max_keys = 100;
     cfg.discard_keys = 10;
-    cfg.max_data_size = 1024;
+    cfg.max_data_size = ReadableSize(1024);
     cfg.process_interval = ReadableDuration(Duration::from_millis(100));
     cfg.task_expire = ReadableDuration(Duration::from_millis(1000));
     let mut worker = OverloadProtectorWorker::new(cfg);

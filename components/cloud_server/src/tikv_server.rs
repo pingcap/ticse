@@ -560,6 +560,15 @@ impl TikvServer {
             Box::new(cfg_manager),
         );
 
+        let overload_cfg_manager = overload_protector::OverloadConfigManager::new(
+            self.overload_protector.clone(),
+            self.config.overload.clone(),
+        );
+        cfg_controller.register(
+            tikv::config::Module::Overload,
+            Box::new(overload_cfg_manager),
+        );
+
         let storage_read_pool_handle = if self.config.readpool.storage.use_unified_pool() {
             unified_read_pool.as_ref().unwrap().handle()
         } else {
