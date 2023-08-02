@@ -141,7 +141,7 @@ fn do_load_data(
 
     {
         let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
-        let _guard = lock.lock_for_load_data();
+        let _guard = lock.mutex_lock();
 
         // Build.
         build(
