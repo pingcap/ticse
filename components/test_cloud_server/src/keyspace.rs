@@ -26,7 +26,7 @@ use crate::{
 
 #[derive(Clone, Default)]
 pub struct KeyspaceManager {
-    pub core: Arc<KeyspaceManagerCore>,
+    core: Arc<KeyspaceManagerCore>,
 }
 
 impl Deref for KeyspaceManager {
@@ -41,7 +41,7 @@ impl Deref for KeyspaceManager {
 pub struct KeyspaceManagerCore {
     keyspaces: DashMap<u32 /* keyspace_id */, KeyspaceMeta>,
     ref_stores: KeyspaceRefStores,
-    backups: DashMap<String /* backup_name */, KeyspaceBackup>,
+    backups: Mutex<Vec<KeyspaceBackup>>,
     random: Mutex<RandomHelper>,
 }
 
@@ -105,41 +105,20 @@ impl KeyspaceManagerCore {
             .get_random_available_table(rng)
     }
 
-    pub fn add_backup(
-        &self,
-        backup_name: String,
-        keyspace_id: u32,
-        backup_ts: u64,
-        ref_store: RefStore,
-    ) {
-        self.backups.insert(
-            backup_name,
-            KeyspaceBackup {
-                keyspace_id,
-                backup_ts,
-                ref_store,
-            },
-        );
+    pub fn add_backup(&self, backup: KeyspaceBackup) {
+        self.backups.lock().unwrap().push(backup);
     }
 
-    pub fn get_random_backup(
-        &self,
-        rng: &mut ThreadRng,
-    ) -> Option<(
-        String, // backup_name
-        KeyspaceBackup,
-    )> {
-        self.backups
-            .iter()
-            .choose(rng)
-            .map(|r| (r.key().clone(), r.clone()))
+    pub fn get_random_backup(&self, rng: &mut ThreadRng) -> Option<KeyspaceBackup> {
+        let backups = self.backups.lock().unwrap();
+        backups.iter().choose(rng).cloned()
     }
 }
 
 #[derive(Default)]
 pub struct KeyspaceMeta {
     _inner_key_off: usize,
-    inner_lock: Arc<KeyspaceInnerLock>,
+    inner_lock: Arc<RwLock<()>>,
     tables: DashMap<i64 /* table_id */, TableMeta>,
 }
 
@@ -157,7 +136,7 @@ impl KeyspaceMeta {
         }
     }
 
-    pub fn inner_lock(&self) -> Arc<KeyspaceInnerLock> {
+    pub fn inner_lock(&self) -> Arc<RwLock<()>> {
         self.inner_lock.clone()
     }
 
@@ -180,34 +159,34 @@ impl KeyspaceMeta {
     }
 }
 
-#[derive(Default)]
-pub struct KeyspaceInnerLock {
-    pub(crate) lock: RwLock<()>,
-}
-
 /// Helper to get locks for different workloads.
 ///
-/// Shared (read) lock for: reads/writes, restore (without verification).
+/// Shared (read) lock for: reads/writes, restore (without verification),
+/// load_data.
 ///
 /// Mutual-exclusive (write) lock for: backup, restore (with verification),
-/// load_data, destroy_table.
+/// destroy_table.
+///
+/// For load_data: data is ingested to new table, and the new table is not
+/// available until the ingest finished. So load_data doesn't need to be
+/// mutual-exclusive with reads/writes.
 ///
 /// For destroy_table: downgrade to shared lock after set table to unavailable.
 pub struct KeyspaceLockHelper {
-    inner: Arc<KeyspaceInnerLock>,
+    inner: Arc<RwLock<()>>,
 }
 
 impl KeyspaceLockHelper {
     pub fn try_shared_lock(&self) -> Option<RwLockReadGuard<'_, ()>> {
-        self.inner.lock.try_read().ok()
+        self.inner.try_read().ok()
     }
 
-    pub fn _shared_lock(&self) -> RwLockReadGuard<'_, ()> {
-        self.inner.lock.rl()
+    pub fn shared_lock(&self) -> RwLockReadGuard<'_, ()> {
+        self.inner.rl()
     }
 
     pub fn mutex_lock(&self) -> RwLockWriteGuard<'_, ()> {
-        self.inner.lock.wl()
+        self.inner.wl()
     }
 }
 
@@ -385,8 +364,9 @@ pub fn make_key(keyspace_id: u32, table_id: i64, user_key: &[u8]) -> Vec<u8> {
 
 #[derive(Clone)]
 pub struct KeyspaceBackup {
-    pub keyspace_id: u32,
+    pub backup_name: String,
     pub backup_ts: u64,
+    pub keyspace_id: u32,
     pub ref_store: RefStore,
 }
 
@@ -408,18 +388,13 @@ impl KeyspaceRefStores {
     }
 
     pub fn dump(&self, keyspace_id: u32) -> RefStore {
-        let ref_store = self.get_keyspace_ref_store(keyspace_id);
-        let ref_store = ref_store.lock().unwrap();
-        ref_store.clone()
+        self.get_keyspace_ref_store(keyspace_id)
+            .lock()
+            .unwrap()
+            .clone()
     }
 
-    pub fn restore_keyspace(
-        &self,
-        tag: &str,
-        backup_name: &str,
-        backup: KeyspaceBackup,
-        target_keyspace_id: u32,
-    ) {
+    pub fn restore_keyspace(&self, tag: &str, backup: KeyspaceBackup, target_keyspace_id: u32) {
         let target_ref_store = self.get_keyspace_ref_store(target_keyspace_id);
         let mut target_ref_store = target_ref_store.lock().unwrap();
         if !backup.ref_store.is_empty() {
@@ -429,7 +404,7 @@ impl KeyspaceRefStores {
             // TODO: use kv_scan for data verification.
             info!(
                 "{} ref store is empty in backup {}, set target_ref_store to all none",
-                tag, backup_name
+                tag, backup.backup_name
             );
             for v in target_ref_store.values_mut() {
                 *v = None;

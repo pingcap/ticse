@@ -19,7 +19,7 @@ use rand::Rng;
 use security::SecurityConfig;
 use test_cloud_server::{
     client::ClusterClient,
-    keyspace::{ClusterKeyspaceClient, KeyspaceManager},
+    keyspace::{ClusterKeyspaceClient, KeyspaceBackup, KeyspaceManager},
     try_wait_result,
 };
 use tikv_util::{info, time::Instant, warn};
@@ -96,12 +96,12 @@ pub(crate) fn spawn_incremental_backup(
                     panic!("backup failed: {:?}", err);
                 }
             };
-            keyspace_manager.add_backup(
-                backup_file.name().to_string(),
-                keyspace_id,
+            keyspace_manager.add_backup(KeyspaceBackup {
+                backup_name: backup_file.name().to_string(),
                 backup_ts,
+                keyspace_id,
                 ref_store,
-            );
+            });
 
             info!(
                 "backup done: keyspace {}, file {:?}",
@@ -131,7 +131,7 @@ pub(crate) fn check_br() {
 
     assert!(
         // It's possible that backup thread is difficult to acquire the write lock.
-        total_backup_count > 0,
+        total_backup_count >= 5,
         "backup count too small: {}",
         total_backup_count
     );
@@ -163,7 +163,7 @@ pub(crate) fn spawn_restore_keyspace(
         let start_time = Instant::now();
         sleep(Duration::from_secs(3));
         while start_time.saturating_elapsed() < timeout {
-            let (backup_name, backup) = match keyspace_manager.get_random_backup(&mut rng) {
+            let backup = match keyspace_manager.get_random_backup(&mut rng) {
                 Some(backup) => backup,
                 None => {
                     sleep(Duration::from_millis(500));
@@ -174,7 +174,10 @@ pub(crate) fn spawn_restore_keyspace(
             let source_keyspace = backup.keyspace_id;
             // TODO: test data branching.
             let target_keyspace = source_keyspace;
-            let tag = format!("{}->{}", source_keyspace, target_keyspace);
+            let tag = format!(
+                "{}->{}[{}]",
+                source_keyspace, target_keyspace, backup.backup_name
+            );
 
             // TODO: test without blocking write workloads.
             {
@@ -201,7 +204,7 @@ pub(crate) fn spawn_restore_keyspace(
                     security_config.clone(),
                     source_keyspace,
                     target_keyspace,
-                    &backup_name,
+                    &backup.backup_name,
                     Some(backup.backup_ts),
                     reporter.clone(),
                 ) {
@@ -213,12 +216,9 @@ pub(crate) fn spawn_restore_keyspace(
                     }
                     Err(err) => panic!("{} restore failed: {:?}", tag, err),
                 }
-                keyspace_manager.ref_stores().restore_keyspace(
-                    &tag,
-                    &backup_name,
-                    backup,
-                    target_keyspace,
-                );
+                keyspace_manager
+                    .ref_stores()
+                    .restore_keyspace(&tag, backup, target_keyspace);
 
                 // To find data corruption early, and generate read workload as well.
                 // The retry should not be necessary.
@@ -243,10 +243,7 @@ pub(crate) fn spawn_restore_keyspace(
                     verify_res
                 );
             }
-            info!(
-                "restore keyspace {} from backup {} success",
-                tag, backup_name,
-            );
+            info!("{} restore keyspace success", tag);
             RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
             sleep(Duration::from_secs(rng.gen_range(0..10)));
