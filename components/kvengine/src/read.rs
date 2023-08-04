@@ -149,7 +149,7 @@ impl Debug for SnapAccess {
 pub struct SnapAccessCore {
     tag: ShardTag,
     managed_ts: u64,
-    base_version: u64,
+    _base_version: u64,
     meta_seq: u64,
     write_sequence: u64,
     data: ShardData,
@@ -169,7 +169,7 @@ impl SnapAccessCore {
             tag: shard.tag(),
             write_sequence,
             meta_seq,
-            base_version,
+            _base_version: base_version,
             managed_ts: 0,
             data,
             get_hint: Mutex::new(Hint::new()),
@@ -577,8 +577,12 @@ impl SnapAccessCore {
         false
     }
 
+    /// NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
+    /// get the accurate data sequence of ShardMeta from Shard.
     fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
+        cs.set_sequence(self.meta_seq);
+
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
@@ -586,12 +590,7 @@ impl SnapAccessCore {
             properties.mut_keys().push(ENCRYPTION_KEY.to_string());
             properties.mut_values().push(encryption_key.export());
         }
-        let data_sequence = if !self.data.l0_tbls.is_empty() {
-            self.data.l0_tbls[0].version() - self.base_version
-        } else {
-            self.meta_seq
-        };
-        snap.set_data_sequence(data_sequence);
+
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
         snap.set_inner_key_off(self.data.range.inner_key_off as u32);
@@ -699,10 +698,7 @@ impl SnapAccessCore {
             let ranges_key = hex::encode(ranges_bytes);
             format!(
                 "{}:{}:{}:{}",
-                cs.shard_id,
-                cs.shard_ver,
-                cs.get_snapshot().data_sequence,
-                ranges_key,
+                cs.shard_id, cs.shard_ver, cs.sequence, ranges_key,
             )
         } else {
             "".to_string()
@@ -795,13 +791,17 @@ impl SnapAccessCore {
     // check if the ingest files overlaps with the existing data in the shard.
     pub fn overlap_ingest_files(&self, ingest_files: &IngestFiles) -> bool {
         let table_creates = ingest_files.get_table_creates();
-        let mut tbl_it = self.new_table_iterator(0, false, false);
+        let cf = self.data.get_cf(WRITE_CF); // Ingest to WRITE_CF only.
         for table_create in table_creates {
-            let inner_smallest = table_create.get_smallest();
-            let inner_biggest = table_create.get_biggest();
-            tbl_it.seek(InnerKey::from_inner_buf(inner_smallest));
-            if tbl_it.valid() && tbl_it.key().deref() <= inner_biggest {
-                return true;
+            let inner_smallest = InnerKey::from_inner_buf(table_create.get_smallest());
+            let inner_biggest = InnerKey::from_inner_buf(table_create.get_biggest());
+            let lvl = cf.get_level(table_create.level as usize);
+            if let Some(old_tbl) = lvl.get_table(inner_smallest) {
+                // Ingest file with same file id is allowed for frontend retry. And will be
+                // de-duplicated in `ShardMeta::preprocess_change_set`.
+                if old_tbl.id() != table_create.id && old_tbl.smallest() <= inner_biggest {
+                    return true;
+                }
             }
         }
         false

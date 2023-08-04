@@ -54,6 +54,8 @@ pub enum Error {
     WriteConflict(kvrpcpb::WriteConflict),
     #[error("Transaction not found {0:?}")]
     TxnNotFound(kvrpcpb::TxnNotFound),
+    #[error(transparent)]
+    Grpc(#[from] grpcio::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -68,6 +70,12 @@ impl RefStore {
 
     pub fn del_kv(&mut self, key: Vec<u8>) {
         self.0.insert(key, None);
+    }
+
+    pub fn ingest(&mut self, other: RefStore) {
+        for (k, v) in other.0 {
+            self.0.insert(k, v);
+        }
     }
 }
 
@@ -935,7 +943,7 @@ impl ClusterClient {
             let mut split_req = SplitRegionRequest::default();
             split_req.set_context(ctx);
             split_req.set_split_key(key.to_vec());
-            let mut resp = client.split_region(&split_req).unwrap();
+            let mut resp = client.split_region(&split_req)?;
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
                 if self.handle_retryable_error(region_id, region_err) {
@@ -1252,16 +1260,21 @@ impl ClusterClient {
         options: &RequestOptions,
     ) -> Result<usize> {
         let mut cnt = 0;
-        let put_time = Instant::now();
+        let start_time = Instant::now();
         for (k, v) in ref_store.iter() {
             if let Some(range) = range {
                 if k.as_slice() < range.0 || k.as_slice() >= range.1 {
                     continue;
                 }
             }
-            self.verify_key_value(k, v.as_ref(), put_time, options)?;
+            self.verify_key_value(k, v.as_ref(), start_time, options)?;
             cnt += 1;
         }
+        info!(
+            "verify_data_with_given_ref_store: verified keys {}, takes {:?}",
+            cnt,
+            start_time.saturating_elapsed()
+        );
         Ok(cnt)
     }
 
