@@ -10,13 +10,13 @@ use kvenginepb::ChangeSet;
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb};
 use protobuf::Message;
 use raft_proto::eraftpb;
-use rfengine::{raft_state_key, region_state_key, KV_ENGINE_META_KEY, STORE_IDENT_KEY};
+use rfengine::{raft_state_key, region_state_key, WriteBatch, KV_ENGINE_META_KEY, STORE_IDENT_KEY};
 use slog_global::info;
 use tikv_util::warn;
 
 use crate::store::{
-    is_property_change_set, load_raft_truncated_state, rlog, Applier, ApplyContext, CustomRaftLog,
-    PeerTag, RaftApplyState, RaftState, RegionIdVer, TERM_KEY, load_region_state
+    is_property_change_set, load_raft_truncated_state, load_region_state, rlog, Applier,
+    ApplyContext, CustomRaftLog, PeerTag, RaftApplyState, RaftState, RegionIdVer, TERM_KEY,
 };
 
 #[derive(Clone)]
@@ -268,6 +268,7 @@ impl kvengine::MetaIterator for RecoverHandler {
     where
         F: FnMut(ChangeSet),
     {
+        let mut wb = WriteBatch::new();
         let region_to_peers = self.rf_engine.get_region_peer_map();
         for (_, peer_id) in region_to_peers {
             if let Some(val) = self.rf_engine.get_state(peer_id, KV_ENGINE_META_KEY) {
@@ -282,7 +283,8 @@ impl kvengine::MetaIterator for RecoverHandler {
                         self.rf_engine.iterate_peer_states(peer_id, false, |k, _| {
                             wb.set_state(peer_id, region_id, k, &[]);
                         });
-                        let mut region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver).unwrap();
+                        let mut region_local_state =
+                            load_region_state(&self.rf_engine, peer_id, cs.shard_ver).unwrap();
                         region_local_state.state = raft_serverpb::PeerState::Tombstone;
                         let region_state_val = region_local_state.write_to_bytes().unwrap();
                         let region_state_key = region_state_key(region_version);
@@ -306,6 +308,7 @@ impl kvengine::MetaIterator for RecoverHandler {
                 f(cs);
             }
         }
+        self.rf_engine.write(wb).unwrap();
         Ok(())
     }
 
