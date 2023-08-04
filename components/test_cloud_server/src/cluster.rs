@@ -44,6 +44,7 @@ pub struct ServerCluster {
     tmp_dir: TempDir,
     env: Arc<Environment>,
     pd_client: Arc<TestPdClient>,
+    pd_server: Option<test_pd::Server<test_pd_client::Service>>,
     security_mgr: Arc<SecurityManager>,
     dfs: Option<Arc<dyn Dfs>>,
     channels: HashMap<u64, Channel>,
@@ -61,11 +62,13 @@ impl ServerCluster {
         F: Fn(u16, &mut TikvConfig),
     {
         tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
+
         let mut cluster = Self {
             servers: HashMap::new(),
             tmp_dir: TempDir::new().unwrap(),
             env: Arc::new(EnvBuilder::new().cq_count(2).build()),
             pd_client: Arc::new(TestPdClient::new(1, false)),
+            pd_server: None,
             security_mgr: Arc::new(SecurityManager::new(&Default::default()).unwrap()),
             dfs: None,
             channels: HashMap::new(),
@@ -366,6 +369,17 @@ impl ServerCluster {
         if !ok {
             data_stats.check_region_version_match(&pd_client).unwrap();
         }
+    }
+
+    pub fn start_pd_server(&mut self, pd_count: usize) -> Vec<(String, u16)> {
+        let pd_service = test_pd_client::Service::new(self.pd_client.clone());
+        let pd_server = test_pd::Server::with_case(pd_count, Arc::new(pd_service));
+        self.pd_server = Some(pd_server);
+        self.pd_server.as_ref().unwrap().bind_addrs()
+    }
+
+    pub fn pd_addrs(&self) -> Vec<(String, u16)> {
+        self.pd_server.as_ref().unwrap().bind_addrs()
     }
 }
 

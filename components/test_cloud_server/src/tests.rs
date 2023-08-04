@@ -143,6 +143,41 @@ fn test_client_split_region() {
     cluster.stop();
 }
 
+#[test]
+fn test_pd_server() {
+    test_util::init_log_for_test();
+    let node_ids = alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
+    let pd_addrs = cluster.start_pd_server(1);
+    let rpc_pd_client = test_pd::util::new_client(pd_addrs, None);
+    println!("cluster_id: {}", rpc_pd_client.get_cluster_id().unwrap());
+
+    // let stores = cluster.get_stores();
+    // assert_eq!(stores.len(), 3);
+    // let mut client = cluster.new_client();
+    // client.put_kv(0..100, i_to_key, i_to_val);
+    // client.put_kv(100..200, i_to_key, i_to_val);
+    // client.put_kv(200..300, i_to_key, i_to_val);
+    // let split_keys = vec![i_to_key(50), i_to_key(150), i_to_key(200)];
+    // for split_key in &split_keys {
+    //     client.split(split_key);
+    // }
+    // cluster.wait_pd_region_count(4);
+    // cluster.get_pd_client().disable_default_operator();
+    // cluster.remove_node_peers(node_ids[0]);
+    // cluster.stop_node(node_ids[0]);
+    // std::thread::sleep(Duration::from_millis(100));
+    // cluster.start_node(node_ids[0], |_, _| {});
+    // cluster.get_pd_client().enable_default_operator();
+    // info!("enable replica operator");
+    // cluster.wait_region_replicated(&[], 3);
+    // for split_key in &split_keys {
+    //     cluster.wait_region_replicated(split_key, 3);
+    // }
+    // client.verify_data_with_ref_store();
+    cluster.stop();
+}
+
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 
 pub(crate) fn alloc_node_id() -> u16 {

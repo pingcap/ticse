@@ -531,11 +531,11 @@ impl<C: PdMocker + Send + Sync + 'static> Pd for PdMock<C> {
 
     fn report_buckets(
         &mut self,
-        _: RpcContext<'_>,
-        _: RequestStream<kvproto::pdpb::ReportBucketsRequest>,
-        _: ClientStreamingSink<kvproto::pdpb::ReportBucketsResponse>,
+        ctx: RpcContext<'_>,
+        req: RequestStream<kvproto::pdpb::ReportBucketsRequest>,
+        sink: ClientStreamingSink<kvproto::pdpb::ReportBucketsResponse>,
     ) {
-        unimplemented!()
+        hijack_unary(self, ctx, sink, |c| c.report_buckets(&req))
     }
 
     fn report_min_resolved_ts(
