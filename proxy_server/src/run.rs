@@ -132,6 +132,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     engine_store_server_helper: &EngineStoreServerHelper,
 ) {
     let engine_store_server_helper_ptr = engine_store_server_helper as *const _ as isize;
+    let security_config = config.security.clone();
     let mut tikv = TiKvServer::<CER>::init(config, proxy_config, engine_store_server_helper_ptr);
 
     // Must be called after `TiKvServer::init`.
@@ -144,6 +145,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     tikv.init_yatp();
     tikv.init_encryption();
 
+    let master_key = block_on(security_config.new_master_key());
     let mut proxy = RaftStoreProxy::new(
         AtomicU8::new(RaftProxyStatus::Idle as u8),
         tikv.encryption_key_manager.clone(),
@@ -153,6 +155,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         ))),
         None,
         tikv.dfs.clone(),
+        Some(master_key),
     );
 
     let proxy_ref = &proxy;
@@ -261,14 +264,17 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
             .map(Arc::new);
 
     let engine_store_server_helper_ptr = engine_store_server_helper as *const _ as isize;
+    let security_config = config.security.clone();
     let tikv = TiKvServer::<CER>::init(config, proxy_config, engine_store_server_helper_ptr);
 
+    let master_key = block_on(security_config.new_master_key());
     let mut proxy = RaftStoreProxy::new(
         AtomicU8::new(RaftProxyStatus::Idle as u8),
         encryption_key_manager.clone(),
         Option::None,
         None,
         tikv.dfs.clone(),
+        Some(master_key),
     );
 
     let proxy_ref = &proxy;
