@@ -192,6 +192,16 @@ pub struct CfStats {
     pub levels: Vec<LevelStats>,
 }
 
+#[derive(Default)]
+pub struct LevelStatsLite {
+    pub data_size: u64,
+    pub entries: usize,
+    pub kv_size: u64,
+    pub max_ts: u64,
+    pub blob_size: u64,
+    pub tombs: usize,
+}
+
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]

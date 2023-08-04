@@ -103,6 +103,9 @@ pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
+/// Minimum number of tombstone to trigger compaction.
+pub const MIN_TOMBS_TO_COMPACT: usize = 10000;
+
 impl Deref for Shard {
     type Target = ShardRange;
 
@@ -228,13 +231,12 @@ impl Shard {
         max_ts = cmp::max(max_ts, l0_max_ts);
 
         data.for_each_level(|cf, l| {
-            let (lv_size, lv_entries, lv_kv_size, lv_max_ts, lv_blob_size) =
-                data.get_level_stats(l);
-            size += lv_size + lv_blob_size;
-            max_ts = max_ts_by_cf(max_ts, cf, lv_max_ts);
-            entries += lv_entries;
+            let lv_stats = data.get_level_stats(l);
+            size += lv_stats.data_size + lv_stats.blob_size;
+            max_ts = max_ts_by_cf(max_ts, cf, lv_stats.max_ts);
+            entries += lv_stats.entries as u64;
             if cf == WRITE_CF {
-                kv_size += lv_kv_size;
+                kv_size += lv_stats.kv_size;
             }
             false
         });
@@ -526,6 +528,7 @@ impl Shard {
         let mut score = 0.0;
         let mut cf_with_highest_score = -1;
         let mut level_with_highest_score = 0;
+        let mut tombs_ratio = 0.0;
         if data.l0_tbls.len() > 2 {
             let size_score = data.get_l0_total_size() as f64 / self.opt.base_size as f64;
             let num_tbl_score = data.l0_tbls.len() as f64 / 4.0;
@@ -541,19 +544,35 @@ impl Shard {
             }
         }
         for cf in 0..NUM_CFS {
+            let mut tombs = 0;
+            let mut valid_entries = 0;
+
             let scf = data.get_cf(cf);
             for lh in &scf.levels[..scf.levels.len() - 1] {
-                let level_total_size = data.get_level_total_size(lh);
-                let lvl_score = level_total_size as f64
+                let lvl_stats = data.get_level_stats(lh);
+                let lvl_score = lvl_stats.data_size as f64
                     / ((self.opt.base_size as f64) * 10f64.powf((lh.level - 1) as f64));
                 if score < lvl_score {
                     score = lvl_score;
                     level_with_highest_score = lh.level;
                     cf_with_highest_score = cf as isize;
                 }
+                if cf == WRITE_CF {
+                    tombs += lvl_stats.tombs;
+                    valid_entries += lvl_stats.entries.saturating_sub(lvl_stats.tombs); // tombs is also counted as entries.
+                }
+            }
+
+            // Consider tombs ratio for WRITE_CF only.
+            // LOCK_CF has less data and high tombs ratio in most of the time.
+            if cf == WRITE_CF && tombs >= MIN_TOMBS_TO_COMPACT {
+                // It's ok even if valid_entries == 0.
+                tombs_ratio = (tombs as f64) / valid_entries as f64;
             }
         }
-        let priority = if score > 1.0 {
+        let priority = if tombs_ratio > self.opt.compaction_tombstone_ratio {
+            Some(CompactionPriority::Major { score: tombs_ratio })
+        } else if score > 1.0 {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 { score }
             } else {
@@ -806,36 +825,26 @@ impl ShardDataCore {
         (total_size, total_entries, total_kv_size, max_ts)
     }
 
-    pub(crate) fn get_level_total_size(&self, level: &LevelHandler) -> u64 {
-        let (total_size, ..) = self.get_level_stats(level);
-        total_size
-    }
-
-    // Return (total_size, total_entries, total_kv_size, max_ts).
-    pub(crate) fn get_level_stats(&self, level: &LevelHandler) -> (u64, u64, u64, u64, u64) {
-        let (mut total_size, mut total_entries, mut total_kv_size, mut max_ts, mut total_blob_size) =
-            (0, 0, 0, 0, 0);
+    pub(crate) fn get_level_stats(&self, level: &LevelHandler) -> LevelStatsLite {
+        let mut stats = LevelStatsLite::default();
         level.tables.iter().enumerate().for_each(|(i, tbl)| {
             if self.is_over_bound_table(level, i, tbl) {
-                total_size += tbl.estimated_size_in_range(self.inner_start(), self.inner_end());
-                total_blob_size += tbl.in_use_total_blob_size / 2;
-                total_entries += tbl.entries as u64 / 2;
-                total_kv_size += tbl.kv_size / 2;
+                stats.data_size +=
+                    tbl.estimated_size_in_range(self.inner_start(), self.inner_end());
+                stats.blob_size += tbl.in_use_total_blob_size / 2;
+                stats.entries += tbl.entries as usize / 2;
+                stats.kv_size += tbl.kv_size / 2;
+                stats.tombs += tbl.tombs as usize / 2;
             } else {
-                total_size += tbl.size();
-                total_blob_size += tbl.in_use_total_blob_size;
-                total_entries += tbl.entries as u64;
-                total_kv_size += tbl.kv_size;
+                stats.data_size += tbl.size();
+                stats.blob_size += tbl.in_use_total_blob_size;
+                stats.entries += tbl.entries as usize;
+                stats.kv_size += tbl.kv_size;
+                stats.tombs += tbl.tombs as usize;
             }
-            max_ts = cmp::max(max_ts, tbl.max_ts);
+            stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
         });
-        (
-            total_size,
-            total_entries,
-            total_kv_size,
-            max_ts,
-            total_blob_size,
-        )
+        stats
     }
 
     fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SsTable) -> bool {
