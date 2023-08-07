@@ -75,6 +75,10 @@ pub struct Shard {
     pub(crate) max_ts: AtomicU64,
     pub(crate) estimated_kv_size: AtomicU64,
 
+    pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
+    pub(crate) tombs: AtomicU64,      // number of tombstone entries
+    pub(crate) entries_write_cf: AtomicU64, // number of entries in WRITE_CF
+
     // meta_seq is the raft log index of the applied change set.
     // Because change set are applied in the worker thread, the value is usually smaller
     // than write_sequence.
@@ -104,7 +108,7 @@ pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
 /// Minimum number of tombstone to trigger compaction.
-pub const MIN_TOMBS_TO_COMPACT: usize = 10000;
+pub const MIN_TOMBS_TO_COMPACT: u64 = 1024;
 
 impl Deref for Shard {
     type Target = ShardRange;
@@ -143,6 +147,9 @@ impl Shard {
             estimated_entries: Default::default(),
             max_ts: Default::default(),
             estimated_kv_size: Default::default(),
+            sst_max_ts: Default::default(),
+            tombs: Default::default(),
+            entries_write_cf: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
@@ -206,7 +213,7 @@ impl Shard {
         shard
     }
 
-    pub(crate) fn id_ver(&self) -> IdVer {
+    pub fn id_ver(&self) -> IdVer {
         IdVer::new(self.id, self.ver)
     }
 
@@ -225,26 +232,26 @@ impl Shard {
 
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
-        let mut max_ts = data.get_mem_table_max_ts();
 
-        let (mut size, mut entries, mut kv_size, l0_max_ts) = data.get_l0_stats();
-        max_ts = cmp::max(max_ts, l0_max_ts);
-
+        let mut lv_stats = data.get_l0_stats();
         data.for_each_level(|cf, l| {
-            let lv_stats = data.get_level_stats(l);
-            size += lv_stats.data_size + lv_stats.blob_size;
-            max_ts = max_ts_by_cf(max_ts, cf, lv_stats.max_ts);
-            entries += lv_stats.entries as u64;
-            if cf == WRITE_CF {
-                kv_size += lv_stats.kv_size;
-            }
+            lv_stats.add(&data.get_level_stats(cf, l), cf);
             false
         });
 
-        store_u64(&self.estimated_size, size);
-        store_u64(&self.estimated_entries, entries);
-        store_u64(&self.max_ts, max_ts);
-        store_u64(&self.estimated_kv_size, kv_size);
+        store_u64(
+            &self.estimated_size,
+            lv_stats.data_size + lv_stats.blob_size,
+        );
+        store_u64(&self.estimated_entries, lv_stats.entries);
+        store_u64(&self.sst_max_ts, lv_stats.max_ts);
+        store_u64(
+            &self.max_ts,
+            std::cmp::max(lv_stats.max_ts, data.get_mem_table_max_ts()),
+        );
+        store_u64(&self.estimated_kv_size, lv_stats.kv_size);
+        store_u64(&self.tombs, lv_stats.tombs);
+        store_u64(&self.entries_write_cf, lv_stats.entries_write_cf);
     }
 
     pub(crate) fn gen_rand_schedule_del_range_time(&self) -> u64 {
@@ -528,7 +535,6 @@ impl Shard {
         let mut score = 0.0;
         let mut cf_with_highest_score = -1;
         let mut level_with_highest_score = 0;
-        let mut tombs_ratio = 0.0;
         if data.l0_tbls.len() > 2 {
             let size_score = data.get_l0_total_size() as f64 / self.opt.base_size as f64;
             let num_tbl_score = data.l0_tbls.len() as f64 / 4.0;
@@ -544,12 +550,9 @@ impl Shard {
             }
         }
         for cf in 0..NUM_CFS {
-            let mut tombs = 0;
-            let mut valid_entries = 0;
-
             let scf = data.get_cf(cf);
             for lh in &scf.levels[..scf.levels.len() - 1] {
-                let lvl_stats = data.get_level_stats(lh);
+                let lvl_stats = data.get_level_stats(cf, lh);
                 let lvl_score = lvl_stats.data_size as f64
                     / ((self.opt.base_size as f64) * 10f64.powf((lh.level - 1) as f64));
                 if score < lvl_score {
@@ -557,22 +560,9 @@ impl Shard {
                     level_with_highest_score = lh.level;
                     cf_with_highest_score = cf as isize;
                 }
-                if cf == WRITE_CF {
-                    tombs += lvl_stats.tombs;
-                    valid_entries += lvl_stats.entries.saturating_sub(lvl_stats.tombs); // tombs is also counted as entries.
-                }
-            }
-
-            // Consider tombs ratio for WRITE_CF only.
-            // LOCK_CF has less data and high tombs ratio in most of the time.
-            if cf == WRITE_CF && tombs >= MIN_TOMBS_TO_COMPACT {
-                // It's ok even if valid_entries == 0.
-                tombs_ratio = (tombs as f64) / valid_entries as f64;
             }
         }
-        let priority = if tombs_ratio > self.opt.compaction_tombstone_ratio {
-            Some(CompactionPriority::Major { score: tombs_ratio })
-        } else if score > 1.0 {
+        let priority = if score > 1.0 {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 { score }
             } else {
@@ -601,6 +591,46 @@ impl Shard {
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {
         self.compaction_priority.read().unwrap().clone()
+    }
+
+    /// Check whether to trigger GC tombstones.
+    ///
+    /// Due to high costs of major compaction, the current strategies are
+    /// relatively conservative.
+    ///
+    /// Also refer to `gc_worker::check_need_gc`.
+    pub fn check_need_gc_tombstones(&self, safe_ts: u64) -> bool {
+        if self.compacting.load(Ordering::Relaxed) || self.get_compaction_priority().is_some() {
+            return false;
+        }
+
+        // Always GC.
+        if self.opt.compaction_tombstone_ratio < 1.0 {
+            *self.compaction_priority.write().unwrap() =
+                Some(CompactionPriority::Major { score: 2.0 });
+            return true;
+        }
+
+        let sst_max_ts = self.sst_max_ts.load(Ordering::Relaxed);
+        if sst_max_ts > safe_ts {
+            return false;
+        }
+
+        let tombs = self.tombs.load(Ordering::Relaxed);
+        if tombs < MIN_TOMBS_TO_COMPACT {
+            return false;
+        }
+
+        let write_entries = self.entries_write_cf.load(Ordering::Relaxed);
+        // Avoid division by zero.
+        let valid_entries = std::cmp::max(write_entries.saturating_sub(tombs), 1);
+        let score = write_entries as f64 / valid_entries as f64;
+        if score > self.opt.compaction_tombstone_ratio {
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::Major { score });
+            return true;
+        }
+
+        false
     }
 
     pub(crate) fn get_data(&self) -> ShardData {
@@ -803,46 +833,56 @@ impl ShardDataCore {
     }
 
     pub(crate) fn get_l0_total_size(&self) -> u64 {
-        let (total_size, ..) = self.get_l0_stats();
-        total_size
+        self.get_l0_stats().data_size
     }
 
-    // Return (total_size, total_entries, total_kv_size, max_ts).
-    pub(crate) fn get_l0_stats(&self) -> (u64, u64, u64, u64) {
-        let (mut total_size, mut total_entries, mut total_kv_size, mut max_ts) = (0, 0, 0, 0);
+    pub(crate) fn get_l0_stats(&self) -> LevelStatsLite {
+        let mut stats = LevelStatsLite::default();
         self.l0_tbls.iter().for_each(|l0| {
             if self.cover_full_table(l0.smallest(), l0.biggest()) {
-                total_size += l0.size();
-                total_entries += l0.entries();
-                total_kv_size += l0.kv_size();
+                stats.data_size += l0.size();
+                stats.entries += l0.entries();
+                stats.kv_size += l0.kv_size();
+                stats.tombs += l0.tombs();
+                stats.entries_write_cf += l0.entries_write_cf();
             } else {
-                total_size += l0.size() / 2;
-                total_entries += l0.entries() / 2;
-                total_kv_size += l0.kv_size() / 2;
+                stats.data_size += l0.size() / 2;
+                stats.entries += l0.entries() / 2;
+                stats.kv_size += l0.kv_size() / 2;
+                stats.tombs += l0.tombs() / 2;
+                stats.entries_write_cf += l0.entries_write_cf() / 2;
             }
-            max_ts = cmp::max(max_ts, l0.max_ts());
+            stats.max_ts = cmp::max(stats.max_ts, l0.max_ts());
         });
-        (total_size, total_entries, total_kv_size, max_ts)
+        stats
     }
 
-    pub(crate) fn get_level_stats(&self, level: &LevelHandler) -> LevelStatsLite {
+    pub(crate) fn get_level_stats(&self, cf: usize, level: &LevelHandler) -> LevelStatsLite {
         let mut stats = LevelStatsLite::default();
         level.tables.iter().enumerate().for_each(|(i, tbl)| {
             if self.is_over_bound_table(level, i, tbl) {
                 stats.data_size +=
                     tbl.estimated_size_in_range(self.inner_start(), self.inner_end());
                 stats.blob_size += tbl.in_use_total_blob_size / 2;
-                stats.entries += tbl.entries as usize / 2;
-                stats.kv_size += tbl.kv_size / 2;
-                stats.tombs += tbl.tombs as usize / 2;
+                stats.entries += tbl.entries as u64 / 2;
+                if cf == WRITE_CF {
+                    stats.kv_size += tbl.kv_size / 2;
+                    stats.tombs += tbl.tombs as u64 / 2;
+                    stats.entries_write_cf += tbl.entries as u64 / 2;
+                }
             } else {
                 stats.data_size += tbl.size();
                 stats.blob_size += tbl.in_use_total_blob_size;
-                stats.entries += tbl.entries as usize;
-                stats.kv_size += tbl.kv_size;
-                stats.tombs += tbl.tombs as usize;
+                stats.entries += tbl.entries as u64;
+                if cf == WRITE_CF {
+                    stats.kv_size += tbl.kv_size;
+                    stats.tombs += tbl.tombs as u64;
+                    stats.entries_write_cf += tbl.entries as u64;
+                }
             }
-            stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
+            if cf == WRITE_CF {
+                stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
+            }
         });
         stats
     }

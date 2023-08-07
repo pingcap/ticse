@@ -195,11 +195,26 @@ pub struct CfStats {
 #[derive(Default)]
 pub struct LevelStatsLite {
     pub data_size: u64,
-    pub entries: usize,
+    pub entries: u64,
     pub kv_size: u64,
     pub max_ts: u64,
     pub blob_size: u64,
-    pub tombs: usize,
+    pub tombs: u64,
+    pub entries_write_cf: u64,
+}
+
+impl LevelStatsLite {
+    pub fn add(&mut self, other: &LevelStatsLite, cf: usize) {
+        self.data_size += other.data_size;
+        self.blob_size += other.blob_size;
+        self.entries += other.entries;
+        if cf == WRITE_CF {
+            self.kv_size += other.kv_size;
+            self.tombs += other.tombs;
+            self.entries_write_cf += other.entries_write_cf;
+        }
+        self.max_ts = max_ts_by_cf(self.max_ts, cf, other.max_ts);
+    }
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]

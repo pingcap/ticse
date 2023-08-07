@@ -54,8 +54,13 @@ pub struct Options {
 
     pub compaction_request_version: u32,
 
-    /// The compaction threshold as ratio of tombstones to total entries in a
-    /// shard.
+    /// The compaction threshold as ratio of total entries to valid entries in
+    /// WRITE_CF.
+    ///
+    /// The definition is the same as `gc.ratio_threshold` of TiKV to avoid
+    /// surprises.
+    ///
+    /// write_entries / (write_entries - tombs)
     pub compaction_tombstone_ratio: f64,
 }
 
@@ -80,7 +85,7 @@ impl Default for Options {
             for_restore: false,
             enable_safe_point_v2: false,
             compaction_request_version: 2,
-            compaction_tombstone_ratio: 0.2,
+            compaction_tombstone_ratio: 10.0, // number of total entries is 10X of valid entries.
         }
     }
 }
