@@ -384,6 +384,8 @@ impl TrimOverBoundParameter {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use kvenginepb::ChangeSet;
     use super::*;
 
     #[test]
@@ -420,5 +422,13 @@ mod tests {
             TrimOverBoundParameter::default(),
             TrimOverBoundParameter::unmarshal(vec![].as_slice())
         );
+    }
+
+    #[test]
+    fn test_decode_pb() {
+        let file = fs::read("/Users/evan/cloud/meta.pb").unwrap();
+        let mut cs = ChangeSet::new();
+        cs.merge_from_bytes(&file).unwrap();
+        println!("{:?}", cs);
     }
 }
