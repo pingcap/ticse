@@ -40,7 +40,7 @@ impl Error {
             Error::Grpc(_)
             | Error::ClusterNotBootstrapped(_)
             | Error::StreamDisconnect(_)
-            | Error::ChannelDrop(_)
+            | Error::ChannelDrop
             | Error::DataCompacted(_) => true,
             Error::Other(_)
             | Error::RegionNotFound(_)
@@ -64,7 +64,7 @@ impl ErrorCodeExt for Error {
             Error::StoreTombstone(_) => error_code::pd::STORE_TOMBSTONE,
             Error::GlobalConfigNotFound(_) => error_code::pd::GLOBAL_CONFIG_NOT_FOUND,
             Error::DataCompacted(_) => error_code::pd::GLOBAL_CONFIG_NOT_FOUND,
-            Error::ChannelDrop(_) => error_code::pd::CHANNEL_DROP,
+            Error::ChannelDrop => error_code::pd::CHANNEL_DROP,
             Error::Other(_) => error_code::pd::UNKNOWN,
         }
     }
