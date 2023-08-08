@@ -872,6 +872,7 @@ impl StatusServer {
 
     // URI: /major_compact?major_compact=xxx[&keyspace_id=xxx[&table_id=xxx]][&
     // region_id=xxx]
+    // Note: return success when no match region.
     async fn major_compact(
         req: Request<Body>,
         rf: RfEngine,
@@ -936,11 +937,8 @@ impl StatusServer {
         } else {
             return Ok(bad_request_resp("query parameters invalid"));
         };
-        if target_regions.is_empty() {
-            return Ok(bad_request_resp("target regions is empty"));
-        } else {
-            info!("manual major compact regions {:?}", target_regions);
-        }
+
+        info!("manual major compact regions {:?}", target_regions);
         let mut region_futures = Vec::with_capacity(target_regions.len());
         for region_id in target_regions.iter() {
             let (cb, fu) = paired_future_callback();
