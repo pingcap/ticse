@@ -3,7 +3,7 @@
 use std::{
     cmp,
     collections::{
-        BTreeMap,
+        hash_map, BTreeMap,
         Bound::{Excluded, Unbounded},
     },
     iter::FromIterator,
@@ -423,7 +423,7 @@ impl PdCluster {
         meta.set_id(cluster_id);
         meta.set_max_peer_count(3);
 
-        PdCluster {
+        let mut cluster = PdCluster {
             meta,
             stores: HashMap::default(),
             regions: BTreeMap::new(),
@@ -453,7 +453,13 @@ impl PdCluster {
             buckets: HashMap::default(),
 
             enable_get_all_keyspaces: false,
-        }
+        };
+
+        // Initialize the gc safe point as 0.
+        // Otherwise the first `set_gc_safe_point` would fail if it's later than another
+        // `update_service_safe_point`.
+        cluster.set_gc_safe_point(0).unwrap();
+        cluster
     }
 
     fn bootstrap(&mut self, store: metapb::Store, region: metapb::Region) {
@@ -858,32 +864,52 @@ impl PdCluster {
             is_expired
         });
 
-        if let Some(old) = self.gc_service_safe_points.get_mut(&svc_safe_point.service) {
-            if old.safe_point > svc_safe_point.safe_point {
-                return Err(box_err!(
-                    "service safe point rollback, current {:?}, new {:?}",
-                    old,
-                    svc_safe_point
-                ));
-            }
-            *old = svc_safe_point;
-            return Ok(());
-        }
-
-        let gc_safe_point = min_safe_point.unwrap_or_default();
-        if gc_safe_point > svc_safe_point.safe_point {
-            return Err(box_err!(
-                "service safe point smaller than gc safe point {}, new {:?}",
-                gc_safe_point,
-                svc_safe_point
-            ));
-        }
         info!("update_gc_service_safe_point: {:?}", svc_safe_point);
-        self.gc_service_safe_points
-            .insert(svc_safe_point.service.clone(), svc_safe_point);
+        match self
+            .gc_service_safe_points
+            .entry(svc_safe_point.service.clone())
+        {
+            hash_map::Entry::Occupied(mut e) => {
+                if e.get().safe_point > svc_safe_point.safe_point {
+                    return Err(box_err!(
+                        "service safe point rollback, current {:?}, new {:?}",
+                        e.get(),
+                        svc_safe_point
+                    ));
+                }
+                e.insert(svc_safe_point);
+            }
+            hash_map::Entry::Vacant(e) => {
+                let gc_safe_point = min_safe_point.unwrap_or_default();
+                if gc_safe_point > svc_safe_point.safe_point {
+                    return Err(box_err!(
+                        "service safe point smaller than gc safe point {}, new {:?}",
+                        gc_safe_point,
+                        svc_safe_point
+                    ));
+                }
+                e.insert(svc_safe_point);
+            }
+        }
 
-        info!("new gc_safe_point {}", self.get_gc_safe_point());
+        info!(
+            "update_gc_service_safe_point: new gc_safe_point {}",
+            self.get_gc_safe_point()
+        );
         Ok(())
+    }
+
+    fn remove_service_safe_point(&mut self, service: &str) {
+        self.gc_service_safe_points.remove(service);
+    }
+
+    pub fn get_gc_service_safe_points(&self) -> Vec<GcServiceSafePoint> {
+        let now = Instant::now_coarse();
+        self.gc_service_safe_points
+            .values()
+            .filter(|x| !x.is_expired(now))
+            .cloned()
+            .collect()
     }
 
     fn set_min_resolved_ts(&mut self, min_resolved_ts: u64) {
@@ -958,8 +984,6 @@ pub struct TestPdClient {
     trigger_tso_failure: AtomicBool,
     feature_gate: FeatureGate,
     trigger_leader_info_loss: AtomicBool,
-
-    // pub gc_safepoints: RwLock<Vec<GcSafePoint>>,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
 }
 
@@ -1478,6 +1502,10 @@ impl TestPdClient {
 
     pub fn set_gc_safe_point(&self, safe_point: u64) {
         self.cluster.wl().set_gc_safe_point(safe_point).unwrap();
+    }
+
+    pub fn get_gc_service_safe_points(&self) -> Vec<GcServiceSafePoint> {
+        self.cluster.rl().get_gc_service_safe_points()
     }
 
     pub fn get_min_resolved_ts(&self) -> u64 {
@@ -2050,26 +2078,29 @@ impl PdClient for TestPdClient {
         block_on(self.get_tso())
     }
 
+    /// `ttl` equals to 0 means to delete the service safe point.
     fn update_service_safe_point(
         &self,
         name: String,
         safe_point: TimeStamp,
         ttl: Duration,
     ) -> PdFuture<()> {
-        if ttl.as_secs() > 0 {
-            return match self
-                .cluster
-                .wl()
-                .update_gc_service_safe_point(GcServiceSafePoint {
-                    service: name,
-                    expire_time: Some(Instant::now_coarse() + ttl),
-                    safe_point: safe_point.into_inner(),
-                }) {
-                Ok(_) => Box::pin(ok(())),
-                Err(e) => Box::pin(err(e)),
-            };
+        if ttl.as_millis() == 0 {
+            self.cluster.wl().remove_service_safe_point(&name);
+            return Box::pin(ok(()));
         }
-        Box::pin(ok(()))
+
+        match self
+            .cluster
+            .wl()
+            .update_gc_service_safe_point(GcServiceSafePoint {
+                service: name,
+                expire_time: Some(Instant::now_coarse() + ttl),
+                safe_point: safe_point.into_inner(),
+            }) {
+            Ok(_) => Box::pin(ok(())),
+            Err(e) => Box::pin(err(e)),
+        }
     }
 
     fn feature_gate(&self) -> &FeatureGate {
@@ -2202,6 +2233,68 @@ mod tests {
                 .map(|x| x.get_region().get_id())
                 .collect::<Vec<_>>();
             assert_eq!(region_ids, expected, "case {}", i);
+        }
+    }
+
+    #[test]
+    fn test_gc_safe_points() {
+        let pd_client = TestPdClient::new(1, false);
+        pd_client.set_bootstrap(true);
+
+        let update_svc_safe_point = |service: &str, safe_point: u64, ttl_secs: f64| -> Result<()> {
+            block_on(pd_client.update_service_safe_point(
+                service.to_string(),
+                safe_point.into(),
+                Duration::from_millis((ttl_secs * 1000.0) as u64),
+            ))
+        };
+        let get_gc_safe_point = || -> u64 { block_on(pd_client.get_gc_safe_point()).unwrap() };
+
+        assert_eq!(get_gc_safe_point(), 0);
+        pd_client.set_gc_safe_point(10);
+        assert_eq!(get_gc_safe_point(), 10);
+
+        {
+            // Test invalid update (rollback of itself).
+            update_svc_safe_point("svc", 5, 10.0).unwrap_err();
+            update_svc_safe_point("svc", 15, 10.0).unwrap();
+            assert_eq!(get_gc_safe_point(), 10);
+        }
+
+        pd_client.set_gc_safe_point(20);
+        assert_eq!(get_gc_safe_point(), 15);
+
+        {
+            // Test expire.
+            update_svc_safe_point("svc", 18, 0.5).unwrap();
+            assert_eq!(get_gc_safe_point(), 18,);
+
+            std::thread::sleep(Duration::from_millis(600));
+            assert_eq!(get_gc_safe_point(), 20);
+        }
+
+        {
+            // Test invalid update (smaller than gc safe point).
+            update_svc_safe_point("svc", 19, 10.0).unwrap_err();
+            assert_eq!(get_gc_safe_point(), 20);
+        }
+
+        {
+            // Test multiple services.
+            pd_client.set_gc_safe_point(30);
+            assert_eq!(get_gc_safe_point(), 30);
+
+            update_svc_safe_point("svc1", 31, 10.0).unwrap();
+            update_svc_safe_point("svc2", 32, 10.0).unwrap();
+            assert_eq!(get_gc_safe_point(), 30);
+
+            pd_client.set_gc_safe_point(40);
+            assert_eq!(get_gc_safe_point(), 31);
+            update_svc_safe_point("svc1", 41, 10.0).unwrap();
+            assert_eq!(get_gc_safe_point(), 32);
+            // Test remove.
+            update_svc_safe_point("svc2", 0, 0.0).unwrap();
+            assert_eq!(get_gc_safe_point(), 40);
         }
     }
 }

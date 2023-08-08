@@ -86,7 +86,7 @@ fn test_random_all() {
         }
     };
 
-    // Make the first service safe point for backup before starting workloads.
+    // Set the first service safe point for backup before starting workloads.
     let ts = block_on(pd_client.get_tso()).unwrap();
     backup::update_service_safe_point(pd_client.as_ref(), ts.into_inner()).unwrap();
 
