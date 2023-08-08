@@ -248,24 +248,7 @@ impl TikvServer {
         let region_info_accessor = RegionInfoAccessor::new(coprocessor_host.as_mut().unwrap());
 
         // Initialize concurrency manager
-        let max_retries = 10;
-        let mut retries = 0;
-        let latest_ts = loop {
-            match block_on(pd_client.get_tso()) {
-                Ok(ts) => break ts,
-                Err(e) => {
-                    if e.to_string().contains("Timestamp channel is dropped") {
-                        retries += 1;
-                        if retries > max_retries {
-                            fatal!("failed to get timestamp from PD after {} retries", retries);
-                        }
-                        std::thread::sleep(Duration::from_secs(1));
-                        continue;
-                    }
-                    panic!("failed to get timestamp from PD: {}", e);
-                }
-            }
-        };
+        let latest_ts = block_on(pd_client.get_tso()).expect("failed to get timestamp from PD");
 
         let concurrency_manager = ConcurrencyManager::new(latest_ts);
 
