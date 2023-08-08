@@ -2078,7 +2078,7 @@ impl PdClient for TestPdClient {
         block_on(self.get_tso())
     }
 
-    /// `ttl` equals to 0 means to delete the service safe point.
+    /// `ttl` equals to 0 means to remove the service safe point.
     fn update_service_safe_point(
         &self,
         name: String,
