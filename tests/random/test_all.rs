@@ -26,8 +26,8 @@ use txn_types::Key;
 
 use crate::{
     alloc_node_id_vec, generate_keyspace_key, new_security_config, prepare_dfs,
-    random_node_restart, spawn_create_keyspace, spawn_keyspace_write, spawn_merge, spawn_move,
-    spawn_transfer,
+    random_node_restart, spawn_create_keyspace, spawn_gc_worker, spawn_keyspace_write, spawn_merge,
+    spawn_move, spawn_transfer,
     test_load_data::{check_load_data, spawn_load_data},
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, LOAD_DATA_COUNTER, MERGE_COUNTER,
@@ -86,13 +86,16 @@ fn test_random_all() {
         }
     };
 
+    // Make the first service safe point for backup before starting workloads.
+    let ts = block_on(pd_client.get_tso()).unwrap();
+    backup::update_service_safe_point(pd_client.as_ref(), ts.into_inner()).unwrap();
+
     // Start workloads & schedulers.
     let mut handles = vec![
         spawn_merge(cluster.new_scheduler(), true),
         spawn_transfer(cluster.new_scheduler()),
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
-        // TODO: enable GC worker after verification error of restore is addressed.
-        // spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
+        spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
         spawn_create_keyspace(
             cluster.get_pd_client(),
             keyspace_manager.clone(),

@@ -400,7 +400,7 @@ struct PdCluster {
     pending_peers: HashMap<u64, metapb::Peer>,
     is_bootstraped: bool,
 
-    gc_safe_point: u64,
+    gc_service_safe_points: HashMap<String, GcServiceSafePoint>,
     min_resolved_ts: u64,
 
     replication_status: Option<ReplicationStatus>,
@@ -443,7 +443,7 @@ impl PdCluster {
             pending_peers: HashMap::default(),
             is_bootstraped: false,
 
-            gc_safe_point: 0,
+            gc_service_safe_points: HashMap::default(),
             min_resolved_ts: 0,
             replication_status: None,
             region_replication_status: HashMap::default(),
@@ -827,12 +827,63 @@ impl PdCluster {
         self.handle_heartbeat(region, leader)
     }
 
-    fn set_gc_safe_point(&mut self, safe_point: u64) {
-        self.gc_safe_point = safe_point;
+    // Used by gc_worker to advance gc safe point.
+    fn set_gc_safe_point(&mut self, safe_point: u64) -> Result<()> {
+        let svc_safe_point = GcServiceSafePoint {
+            service: "gc_worker".to_owned(),
+            safe_point,
+            expire_time: None,
+        };
+        self.update_gc_service_safe_point(svc_safe_point)
     }
 
     fn get_gc_safe_point(&self) -> u64 {
-        self.gc_safe_point
+        let now = Instant::now_coarse();
+        self.gc_service_safe_points
+            .values()
+            .filter_map(|x| (!x.is_expired(now)).then_some(x.safe_point))
+            .min()
+            .unwrap_or(0)
+    }
+
+    fn update_gc_service_safe_point(&mut self, svc_safe_point: GcServiceSafePoint) -> Result<()> {
+        let now = Instant::now_coarse();
+        let mut min_safe_point: Option<u64> = None;
+        self.gc_service_safe_points.drain_filter(|_, v| {
+            let is_expired = v.is_expired(now);
+            if !is_expired {
+                min_safe_point =
+                    Some(min_safe_point.map_or(v.safe_point, |x| cmp::min(x, v.safe_point)))
+            }
+            is_expired
+        });
+
+        if let Some(old) = self.gc_service_safe_points.get_mut(&svc_safe_point.service) {
+            if old.safe_point > svc_safe_point.safe_point {
+                return Err(box_err!(
+                    "service safe point rollback, current {:?}, new {:?}",
+                    old,
+                    svc_safe_point
+                ));
+            }
+            *old = svc_safe_point;
+            return Ok(());
+        }
+
+        let gc_safe_point = min_safe_point.unwrap_or_default();
+        if gc_safe_point > svc_safe_point.safe_point {
+            return Err(box_err!(
+                "service safe point smaller than gc safe point {}, new {:?}",
+                gc_safe_point,
+                svc_safe_point
+            ));
+        }
+        info!("update_gc_service_safe_point: {:?}", svc_safe_point);
+        self.gc_service_safe_points
+            .insert(svc_safe_point.service.clone(), svc_safe_point);
+
+        info!("new gc_safe_point {}", self.get_gc_safe_point());
+        Ok(())
     }
 
     fn set_min_resolved_ts(&mut self, min_resolved_ts: u64) {
@@ -908,15 +959,21 @@ pub struct TestPdClient {
     feature_gate: FeatureGate,
     trigger_leader_info_loss: AtomicBool,
 
-    pub gc_safepoints: RwLock<Vec<GcSafePoint>>,
+    // pub gc_safepoints: RwLock<Vec<GcSafePoint>>,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
-pub struct GcSafePoint {
-    pub serivce: String,
-    pub ttl: Duration,
-    pub safepoint: TimeStamp,
+pub struct GcServiceSafePoint {
+    pub service: String,
+    pub expire_time: Option<Instant>, // None for never expire
+    pub safe_point: u64,
+}
+
+impl GcServiceSafePoint {
+    pub fn is_expired(&self, now: Instant) -> bool {
+        self.expire_time.map_or(false, |t| t < now)
+    }
 }
 
 impl TestPdClient {
@@ -933,7 +990,6 @@ impl TestPdClient {
             trigger_tso_failure: AtomicBool::new(false),
             trigger_leader_info_loss: AtomicBool::new(false),
             feature_gate,
-            gc_safepoints: Default::default(),
             keyspace_encryption: Default::default(),
         }
     }
@@ -1421,7 +1477,7 @@ impl TestPdClient {
     }
 
     pub fn set_gc_safe_point(&self, safe_point: u64) {
-        self.cluster.wl().set_gc_safe_point(safe_point);
+        self.cluster.wl().set_gc_safe_point(safe_point).unwrap();
     }
 
     pub fn get_min_resolved_ts(&self) -> u64 {
@@ -1997,15 +2053,21 @@ impl PdClient for TestPdClient {
     fn update_service_safe_point(
         &self,
         name: String,
-        safepoint: TimeStamp,
+        safe_point: TimeStamp,
         ttl: Duration,
     ) -> PdFuture<()> {
         if ttl.as_secs() > 0 {
-            self.gc_safepoints.wl().push(GcSafePoint {
-                serivce: name,
-                ttl,
-                safepoint,
-            });
+            return match self
+                .cluster
+                .wl()
+                .update_gc_service_safe_point(GcServiceSafePoint {
+                    service: name,
+                    expire_time: Some(Instant::now_coarse() + ttl),
+                    safe_point: safe_point.into_inner(),
+                }) {
+                Ok(_) => Box::pin(ok(())),
+                Err(e) => Box::pin(err(e)),
+            };
         }
         Box::pin(ok(()))
     }
