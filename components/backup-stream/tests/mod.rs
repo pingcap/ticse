@@ -1027,12 +1027,9 @@ mod test {
         let safepoints = suite.cluster.pd_client.get_gc_service_safe_points();
         let checkpoint = suite.global_checkpoint();
 
-        let now = tikv_util::time::Instant::now_coarse();
         assert!(
             safepoints.iter().any(|sp| {
-                sp.service.contains(&format!("{}", victim))
-                    && !sp.is_expired(now)
-                    && sp.safe_point == checkpoint - 1
+                sp.service.contains(&format!("{}", victim)) && sp.safe_point == checkpoint - 1
             }),
             "{:?}",
             safepoints

@@ -400,6 +400,7 @@ struct PdCluster {
     pending_peers: HashMap<u64, metapb::Peer>,
     is_bootstraped: bool,
 
+    gc_safe_point: u64,
     gc_service_safe_points: HashMap<String, GcServiceSafePoint>,
     min_resolved_ts: u64,
 
@@ -443,6 +444,7 @@ impl PdCluster {
             pending_peers: HashMap::default(),
             is_bootstraped: false,
 
+            gc_safe_point: 0,
             gc_service_safe_points: HashMap::default(),
             min_resolved_ts: 0,
             replication_status: None,
@@ -838,32 +840,15 @@ impl PdCluster {
         let svc_safe_point = GcServiceSafePoint {
             service: "gc_worker".to_owned(),
             safe_point,
-            expire_time: None,
         };
         self.update_gc_service_safe_point(svc_safe_point)
     }
 
     fn get_gc_safe_point(&self) -> u64 {
-        let now = Instant::now_coarse();
-        self.gc_service_safe_points
-            .values()
-            .filter_map(|x| (!x.is_expired(now)).then_some(x.safe_point))
-            .min()
-            .unwrap_or(0)
+        self.gc_safe_point
     }
 
     fn update_gc_service_safe_point(&mut self, svc_safe_point: GcServiceSafePoint) -> Result<()> {
-        let now = Instant::now_coarse();
-        let mut min_safe_point: Option<u64> = None;
-        self.gc_service_safe_points.drain_filter(|_, v| {
-            let is_expired = v.is_expired(now);
-            if !is_expired {
-                min_safe_point =
-                    Some(min_safe_point.map_or(v.safe_point, |x| cmp::min(x, v.safe_point)))
-            }
-            is_expired
-        });
-
         info!("update_gc_service_safe_point: {:?}", svc_safe_point);
         match self
             .gc_service_safe_points
@@ -880,11 +865,10 @@ impl PdCluster {
                 e.insert(svc_safe_point);
             }
             hash_map::Entry::Vacant(e) => {
-                let gc_safe_point = min_safe_point.unwrap_or_default();
-                if gc_safe_point > svc_safe_point.safe_point {
+                if self.gc_safe_point > svc_safe_point.safe_point {
                     return Err(box_err!(
                         "service safe point smaller than gc safe point {}, new {:?}",
-                        gc_safe_point,
+                        self.gc_safe_point,
                         svc_safe_point
                     ));
                 }
@@ -892,6 +876,12 @@ impl PdCluster {
             }
         }
 
+        self.gc_safe_point = self
+            .gc_service_safe_points
+            .values()
+            .map(|x| x.safe_point)
+            .min()
+            .unwrap_or(0);
         info!(
             "update_gc_service_safe_point: new gc_safe_point {}",
             self.get_gc_safe_point()
@@ -899,17 +889,8 @@ impl PdCluster {
         Ok(())
     }
 
-    fn remove_service_safe_point(&mut self, service: &str) {
-        self.gc_service_safe_points.remove(service);
-    }
-
     pub fn get_gc_service_safe_points(&self) -> Vec<GcServiceSafePoint> {
-        let now = Instant::now_coarse();
-        self.gc_service_safe_points
-            .values()
-            .filter(|x| !x.is_expired(now))
-            .cloned()
-            .collect()
+        self.gc_service_safe_points.values().cloned().collect()
     }
 
     fn set_min_resolved_ts(&mut self, min_resolved_ts: u64) {
@@ -990,14 +971,9 @@ pub struct TestPdClient {
 #[derive(Debug, PartialEq, Clone)]
 pub struct GcServiceSafePoint {
     pub service: String,
-    pub expire_time: Option<Instant>, // None for never expire
     pub safe_point: u64,
-}
-
-impl GcServiceSafePoint {
-    pub fn is_expired(&self, now: Instant) -> bool {
-        self.expire_time.map_or(false, |t| t < now)
-    }
+    // `expire_time` is not supported for simplicity.
+    // pub expire_time: Option<Instant>,
 }
 
 impl TestPdClient {
@@ -2078,24 +2054,17 @@ impl PdClient for TestPdClient {
         block_on(self.get_tso())
     }
 
-    /// `ttl` equals to 0 means to remove the service safe point.
     fn update_service_safe_point(
         &self,
         name: String,
         safe_point: TimeStamp,
-        ttl: Duration,
+        _ttl: Duration, // `ttl` is not supported yet.
     ) -> PdFuture<()> {
-        if ttl.as_millis() == 0 {
-            self.cluster.wl().remove_service_safe_point(&name);
-            return Box::pin(ok(()));
-        }
-
         match self
             .cluster
             .wl()
             .update_gc_service_safe_point(GcServiceSafePoint {
                 service: name,
-                expire_time: Some(Instant::now_coarse() + ttl),
                 safe_point: safe_point.into_inner(),
             }) {
             Ok(_) => Box::pin(ok(())),
@@ -2241,11 +2210,11 @@ mod tests {
         let pd_client = TestPdClient::new(1, false);
         pd_client.set_bootstrap(true);
 
-        let update_svc_safe_point = |service: &str, safe_point: u64, ttl_secs: f64| -> Result<()> {
+        let update_svc_safe_point = |service: &str, safe_point: u64| -> Result<()> {
             block_on(pd_client.update_service_safe_point(
                 service.to_string(),
                 safe_point.into(),
-                Duration::from_millis((ttl_secs * 1000.0) as u64),
+                Duration::from_secs(3600),
             ))
         };
         let get_gc_safe_point = || -> u64 { block_on(pd_client.get_gc_safe_point()).unwrap() };
@@ -2256,8 +2225,8 @@ mod tests {
 
         {
             // Test invalid update (rollback of itself).
-            update_svc_safe_point("svc", 5, 10.0).unwrap_err();
-            update_svc_safe_point("svc", 15, 10.0).unwrap();
+            update_svc_safe_point("svc", 5).unwrap_err();
+            update_svc_safe_point("svc", 15).unwrap();
             assert_eq!(get_gc_safe_point(), 10);
         }
 
@@ -2265,17 +2234,9 @@ mod tests {
         assert_eq!(get_gc_safe_point(), 15);
 
         {
-            // Test expire.
-            update_svc_safe_point("svc", 18, 0.5).unwrap();
-            assert_eq!(get_gc_safe_point(), 18,);
-
-            std::thread::sleep(Duration::from_millis(600));
-            assert_eq!(get_gc_safe_point(), 20);
-        }
-
-        {
             // Test invalid update (smaller than gc safe point).
-            update_svc_safe_point("svc", 19, 10.0).unwrap_err();
+            update_svc_safe_point("svc", 100).unwrap();
+            update_svc_safe_point("svc1", 10).unwrap_err();
             assert_eq!(get_gc_safe_point(), 20);
         }
 
@@ -2284,17 +2245,14 @@ mod tests {
             pd_client.set_gc_safe_point(30);
             assert_eq!(get_gc_safe_point(), 30);
 
-            update_svc_safe_point("svc1", 31, 10.0).unwrap();
-            update_svc_safe_point("svc2", 32, 10.0).unwrap();
+            update_svc_safe_point("svc1", 31).unwrap();
+            update_svc_safe_point("svc2", 32).unwrap();
             assert_eq!(get_gc_safe_point(), 30);
 
             pd_client.set_gc_safe_point(40);
             assert_eq!(get_gc_safe_point(), 31);
-            update_svc_safe_point("svc1", 41, 10.0).unwrap();
+            update_svc_safe_point("svc1", 41).unwrap();
             assert_eq!(get_gc_safe_point(), 32);
-            // Test remove.
-            update_svc_safe_point("svc2", 0, 0.0).unwrap();
-            assert_eq!(get_gc_safe_point(), 40);
         }
     }
 }
