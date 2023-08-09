@@ -192,7 +192,7 @@ pub struct CfStats {
     pub levels: Vec<LevelStats>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct LevelStatsLite {
     pub data_size: u64,
     pub blob_size: u64,
@@ -454,5 +454,64 @@ mod tests {
         for (max_ts, cf, cf_max_ts, expected) in cases {
             assert_eq!(max_ts_by_cf(max_ts, cf, cf_max_ts), expected,);
         }
+    }
+
+    #[test]
+    fn test_level_stats_lite() {
+        let mut stats1 = LevelStatsLite {
+            data_size: 10000,
+            blob_size: 20000,
+            kv_size: 8000,
+            entries: 2000,
+            tombs: 1000,
+            entries_write_cf: 1500,
+            max_ts: 100,
+        };
+        let mut stats2 = stats1.clone();
+
+        stats2.max_ts = 110;
+        stats1.add(&stats2, WRITE_CF);
+        assert_eq!(
+            stats1,
+            LevelStatsLite {
+                data_size: 20000,
+                blob_size: 40000,
+                kv_size: 16000,
+                entries: 4000,
+                tombs: 2000,
+                entries_write_cf: 3000,
+                max_ts: 110,
+            }
+        );
+
+        stats2.max_ts = 120;
+        stats1.add(&stats2, LOCK_CF);
+        assert_eq!(
+            stats1,
+            LevelStatsLite {
+                data_size: 30000,
+                blob_size: 60000,
+                kv_size: 16000, // unchanged
+                entries: 6000,
+                tombs: 2000,            // unchanged
+                entries_write_cf: 3000, // unchanged
+                max_ts: 110,            // unchanged
+            }
+        );
+
+        stats2.max_ts = 130;
+        stats1.add(&stats2, EXTRA_CF);
+        assert_eq!(
+            stats1,
+            LevelStatsLite {
+                data_size: 40000,
+                blob_size: 80000,
+                kv_size: 16000, // unchanged
+                entries: 8000,
+                tombs: 2000,            // unchanged
+                entries_write_cf: 3000, // unchanged
+                max_ts: 130,
+            }
+        );
     }
 }
