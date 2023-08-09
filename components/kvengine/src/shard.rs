@@ -1383,6 +1383,28 @@ impl DeletePrefixes {
     }
 }
 
+pub fn merge_del_prefixes_if_needed(
+    first: Option<Bytes>,
+    second: Option<Bytes>,
+    inner_key_off: usize,
+) -> Option<Vec<u8>> {
+    if first.is_none() && second.is_none() {
+        return None;
+    }
+    let new_del_prefixes = if let Some(prefixes) = first {
+        second
+            .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
+            .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off))
+            .merge(prefixes.chunk())
+    } else {
+        first
+            .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
+            .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off))
+            .merge(second.unwrap().chunk())
+    };
+    Some(new_del_prefixes.marshal())
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct TruncateTs(u64);

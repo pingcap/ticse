@@ -10,7 +10,7 @@ use std::{
 };
 
 use api_version::api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN};
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use slog_global::info;
@@ -229,6 +229,20 @@ impl Engine {
         self.prepare_update_shard_version(&old_shard, sequence);
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
         let source_snap = source.get_snapshot();
+
+        // Merge DEL_PREFIXES_KEY property
+        let old_del_prefixes = old_shard.get_property(DEL_PREFIXES_KEY);
+        let source_del_prefixes =
+            get_shard_property(DEL_PREFIXES_KEY, source_snap.get_properties())
+                .map(|v| Bytes::from(v));
+        if let Some(new_del_prefixes) = merge_del_prefixes_if_needed(
+            old_del_prefixes,
+            source_del_prefixes,
+            old_shard.inner_key_off,
+        ) {
+            new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
+        }
+
         // TODO: Do we need to merge pending operations here?
         new_shard.range.outer_start = min(
             old_shard.outer_start.clone(),
