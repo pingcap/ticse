@@ -4,7 +4,7 @@ use std::cmp;
 
 use bytes::Bytes;
 
-use crate::{load_bool, metrics::ENGINE_OPEN_FILES, IdVer, EXTRA_CF, NUM_CFS, WRITE_CF};
+use crate::{metrics::ENGINE_OPEN_FILES, IdVer, EXTRA_CF, NUM_CFS, WRITE_CF};
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -195,12 +195,14 @@ pub struct CfStats {
 #[derive(Default)]
 pub struct LevelStatsLite {
     pub data_size: u64,
-    pub entries: u64,
-    pub kv_size: u64,
-    pub max_ts: u64,
     pub blob_size: u64,
+    pub entries: u64,
+    // The followings are for WRITE_CF only.
+    pub kv_size: u64,
     pub tombs: u64,
     pub entries_write_cf: u64,
+    // The following is for WRITE_CF & EXTRA_CF
+    pub max_ts: u64,
 }
 
 impl LevelStatsLite {
@@ -385,7 +387,7 @@ impl super::Shard {
             end: self.outer_end.clone(),
             inner_key_off: self.inner_key_off,
             active: self.is_active(),
-            compacting: load_bool(&self.compacting),
+            compacting: self.is_compacting(),
             flushed: self.get_initial_flushed(),
             mem_table_count,
             mem_table_size,

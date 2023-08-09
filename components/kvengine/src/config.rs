@@ -9,6 +9,9 @@ use tikv_util::config::ReadableDuration;
 
 use crate::table::blobtable::builder::BlobTableBuildOptions;
 
+pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.2;
+pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
+
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -25,6 +28,10 @@ pub struct Config {
     pub max_del_range_delay: ReadableDuration,
     pub compaction_request_version: u32,
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
+    /// The ratio threshold of tombstone entries to trigger compaction.
+    pub compaction_tombs_ratio: f64,
+    /// The number threshold of tombstone entries to trigger compaction.
+    pub compaction_tombs_count: u64,
 }
 
 impl Default for Config {
@@ -33,6 +40,8 @@ impl Default for Config {
             max_del_range_delay: ReadableDuration::secs(3600),
             compaction_request_version: 2,
             per_keyspace_configs: vec![],
+            compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
+            compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
         }
     }
 }

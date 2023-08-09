@@ -107,9 +107,6 @@ pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
-/// Minimum number of tombstone to trigger compaction.
-pub const MIN_TOMBS_TO_COMPACT: u64 = 1024;
-
 impl Deref for Shard {
     type Target = ShardRange;
 
@@ -593,22 +590,20 @@ impl Shard {
         self.compaction_priority.read().unwrap().clone()
     }
 
-    /// Check whether to trigger GC tombstones.
+    pub(crate) fn is_compacting(&self) -> bool {
+        load_bool(&self.compacting)
+    }
+
+    /// Check whether to trigger compaction for tombstones.
     ///
     /// Due to high costs of major compaction, the current strategies are
     /// relatively conservative.
-    ///
-    /// Also refer to `gc_worker::check_need_gc`.
     pub fn check_need_gc_tombstones(&self, safe_ts: u64) -> bool {
-        if self.compacting.load(Ordering::Relaxed) || self.get_compaction_priority().is_some() {
+        if self.is_compacting()
+            || self.get_compaction_priority().is_some()
+            || self.pending_ops.read().unwrap().manual_major_compaction
+        {
             return false;
-        }
-
-        // Always GC.
-        if self.opt.compaction_tombstone_ratio < 1.0 {
-            *self.compaction_priority.write().unwrap() =
-                Some(CompactionPriority::Major { score: 2.0 });
-            return true;
         }
 
         let sst_max_ts = self.sst_max_ts.load(Ordering::Relaxed);
@@ -617,16 +612,18 @@ impl Shard {
         }
 
         let tombs = self.tombs.load(Ordering::Relaxed);
-        if tombs < MIN_TOMBS_TO_COMPACT {
+        if tombs < self.opt.compaction_tombs_count {
             return false;
         }
 
         let write_entries = self.entries_write_cf.load(Ordering::Relaxed);
-        // Avoid division by zero.
-        let valid_entries = std::cmp::max(write_entries.saturating_sub(tombs), 1);
-        let score = write_entries as f64 / valid_entries as f64;
-        if score > self.opt.compaction_tombstone_ratio {
-            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::Major { score });
+        let tombs_ratio = tombs as f64 / write_entries as f64;
+        if tombs_ratio >= self.opt.compaction_tombs_ratio {
+            let mut priority = self.compaction_priority.write().unwrap();
+            if priority.is_some() {
+                return false;
+            }
+            *priority = Some(CompactionPriority::Major { score: tombs_ratio });
             return true;
         }
 
@@ -880,9 +877,7 @@ impl ShardDataCore {
                     stats.entries_write_cf += tbl.entries as u64;
                 }
             }
-            if cf == WRITE_CF {
-                stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
-            }
+            stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
         });
         stats
     }

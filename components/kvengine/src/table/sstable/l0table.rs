@@ -64,9 +64,7 @@ pub struct L0TableCore {
     cfs: [Option<sstable::SsTable>; NUM_CFS],
     max_ts: u64,
     entries: u64,
-    entries_write_cf: u64, // number of entries in WRITE_CF.
-    tombs: u64,            // for WRITE_CF only.
-    kv_size: u64,          // for WRITE_CF only.
+    kv_size: u64,
     smallest: Bytes,
     biggest: Bytes,
     total_blob_size: u64,
@@ -91,8 +89,6 @@ impl L0TableCore {
         }
         let mut cfs: [Option<SsTable>; NUM_CFS] = [None, None, None];
         let mut entries = 0;
-        let mut entries_write_cf = 0;
-        let mut tombs = 0;
         let mut kv_size = 0;
         for i in 0..NUM_CFS {
             let start_off = cf_offs[i] as u64;
@@ -112,8 +108,6 @@ impl L0TableCore {
             )?;
             entries += tbl.entries as u64;
             if i == WRITE_CF {
-                entries_write_cf += tbl.entries as u64;
-                tombs += tbl.tombs as u64;
                 kv_size += tbl.kv_size;
             }
 
@@ -127,8 +121,6 @@ impl L0TableCore {
             cfs,
             max_ts,
             entries,
-            entries_write_cf,
-            tombs,
             kv_size,
             smallest,
             biggest,
@@ -194,11 +186,11 @@ impl L0TableCore {
     }
 
     pub fn tombs(&self) -> u64 {
-        self.tombs
+        self.cfs[WRITE_CF].as_ref().map_or(0, |t| t.tombs as u64)
     }
 
     pub fn entries_write_cf(&self) -> u64 {
-        self.entries_write_cf
+        self.cfs[WRITE_CF].as_ref().map_or(0, |t| t.entries as u64)
     }
 
     pub fn kv_size(&self) -> u64 {
