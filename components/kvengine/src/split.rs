@@ -230,17 +230,15 @@ impl Engine {
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
         let source_snap = source.get_snapshot();
 
-        // Merge DEL_PREFIXES_KEY property
-        let old_del_prefixes = old_shard.get_property(DEL_PREFIXES_KEY);
-        let source_del_prefixes =
+        // merge source DEL_PREFIXES_KEY to new shard
+        if let Some(source_del_prefixes) =
             get_shard_property(DEL_PREFIXES_KEY, source_snap.get_properties())
-                .map(|v| Bytes::from(v));
-        if let Some(new_del_prefixes) = merge_del_prefixes_if_needed(
-            old_del_prefixes,
-            source_del_prefixes,
-            old_shard.inner_key_off,
-        ) {
-            new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
+                .map(|v| Bytes::from(v))
+        {
+            let prefixes = DeletePrefixes::unmarshal(&source_del_prefixes, old_shard.inner_key_off);
+            for prefix in &prefixes.prefixes {
+                new_shard.merge_del_prefix(prefix)
+            }
         }
 
         // TODO: Do we need to merge pending operations here?

@@ -1391,17 +1391,17 @@ pub fn merge_del_prefixes_if_needed(
     if first.is_none() && second.is_none() {
         return None;
     }
-    let new_del_prefixes = if let Some(prefixes) = first {
-        second
-            .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
-            .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off))
-            .merge(prefixes.chunk())
-    } else {
-        first
-            .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
-            .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off))
-            .merge(second.unwrap().chunk())
-    };
+
+    let first_prefixes = first
+        .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
+        .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off));
+    let second_prefixes = second
+        .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
+        .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off));
+    let mut new_del_prefixes = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+    for prefix in &second_prefixes.prefixes {
+        new_del_prefixes = first_prefixes.merge(prefix);
+    }
     Some(new_del_prefixes.marshal())
 }
 
