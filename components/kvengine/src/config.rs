@@ -27,11 +27,15 @@ pub struct Config {
     /// The maximum delay duration for delete range.
     pub max_del_range_delay: ReadableDuration,
     pub compaction_request_version: u32,
-    pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
     /// The ratio threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
+
+    pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
+    // Note: `per_keyspace_configs` must be the last field. Otherwise serializing the config
+    // will meet a "ValueAfterTable" error.
+    // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
 }
 
 impl Default for Config {
@@ -39,9 +43,9 @@ impl Default for Config {
         Self {
             max_del_range_delay: ReadableDuration::secs(3600),
             compaction_request_version: 2,
-            per_keyspace_configs: vec![],
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            per_keyspace_configs: vec![],
         }
     }
 }
