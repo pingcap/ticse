@@ -169,7 +169,11 @@ impl Engine {
         source_ver: u64,
         target_id: u64,
         target_ver: u64,
-    ) -> Result<(bool /* source */, bool /* target */)> {
+    ) -> Result<(
+        bool, // source
+        bool, // target
+        bool, // has different inner key off with pending destroy range
+    )> {
         let source_shard = self.get_shard_with_ver(source_id, source_ver)?;
         if !source_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("source not initial flushed".to_string()));
@@ -178,9 +182,25 @@ impl Engine {
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
+        let source_pending_ops =
+            if let Some(del_prefixes) = source_shard.get_property(DEL_PREFIXES_KEY) {
+                let prefixes = DeletePrefixes::unmarshal(&del_prefixes, source_shard.inner_key_off);
+                !prefixes.prefixes.is_empty()
+            } else {
+                false
+            };
+        let target_pending_ops =
+            if let Some(del_prefixes) = target_shard.get_property(DEL_PREFIXES_KEY) {
+                let prefixes = DeletePrefixes::unmarshal(&del_prefixes, target_shard.inner_key_off);
+                !prefixes.prefixes.is_empty()
+            } else {
+                false
+            };
         Ok((
             source_shard.has_over_bound_data(),
             target_shard.has_over_bound_data(),
+            source_shard.inner_key_off != target_shard.inner_key_off
+                && (source_pending_ops || target_pending_ops),
         ))
     }
 
