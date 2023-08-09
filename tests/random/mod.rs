@@ -16,7 +16,7 @@ use std::{
 
 use api_version::ApiV2;
 use futures::executor::block_on;
-use http::{Request, Uri};
+use http::{Request, StatusCode, Uri};
 use hyper::Body;
 use kvengine::dfs::DFSConfig;
 use kvproto::{metapb::Store, pdpb::CheckPolicy};
@@ -298,7 +298,8 @@ pub(crate) async fn request_major_compact_on_store(store: Store, keyspace_id: u3
     for retry in 0..20 {
         let req = Request::post(&uri).body(Body::empty()).unwrap();
         match client.request(req).await {
-            Ok(resp) if resp.status().is_success() => {
+            // Treat 404 as success.
+            Ok(resp) if (resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND) => {
                 let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
                 let msg = String::from_utf8_lossy(&body);
                 info!(
