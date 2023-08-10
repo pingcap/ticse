@@ -276,7 +276,7 @@ impl Shard {
         pending_ops.del_prefixes = Arc::new(del_prefixes);
     }
 
-    pub(crate) fn reset_del_prefixes_schedule_at(&self) {
+    pub fn reset_del_prefixes_schedule_at(&self) {
         let mut pending_ops = self.pending_ops.write().unwrap();
         let mut del_prefixes = (*pending_ops.del_prefixes).clone();
         del_prefixes.schedule_at = 0;
@@ -767,25 +767,7 @@ impl Shard {
         if data.mem_tbls.iter().any(|mem_tbl| !mem_tbl.is_empty()) {
             return false;
         }
-        if data
-            .l0_tbls
-            .iter()
-            .any(|l0_tbl| l0_tbl.total_blob_size() > 0 || l0_tbl.size() > 0)
-        {
-            return false;
-        }
-
-        let mut cf_is_empty = true;
-        data.for_each_level(|_cf, lh| {
-            for table in lh.tables.iter() {
-                if table.total_blob_size() > 0 || table.size() > 0 {
-                    cf_is_empty = false;
-                    return false;
-                }
-            }
-            false
-        });
-        cf_is_empty
+        self.get_estimated_size() == 0
     }
 }
 

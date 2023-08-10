@@ -91,6 +91,7 @@ pub(crate) enum ApplyMsg {
     },
     CheckSwitchMemTable {
         region_id: u64,
+        force: bool, // force switch mem-table
     },
 }
 

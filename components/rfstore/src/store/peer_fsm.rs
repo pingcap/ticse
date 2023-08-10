@@ -797,12 +797,20 @@ impl<'a> PeerMsgHandler<'a> {
             let target_id = target_region.get_id();
             let target_version = target_region.get_region_epoch().get_version();
             let kv = &self.ctx.global.engines.kv;
-            let (source_over_bound, target_over_bound, pending_ops_with_diff_keyspace) =
-                kv.check_merge(id, version, target_id, target_version)?;
+            let (
+                source_over_bound,
+                target_over_bound,
+                merge_diff_keyspace_with_data,
+                (source_need_flush, target_need_flush),
+            ) = kv.check_merge(id, version, target_id, target_version)?;
 
             info!(
-                "check_merge_proposal, source_over_bound:{}, target_over_bound:{}, pending_ops_with_diff_inner_key_off:{}",
-                source_over_bound, target_over_bound, pending_ops_with_diff_keyspace
+                "check_merge_proposal, source_over_bound:{}, target_over_bound:{}, merge_diff_keyspace_with_data:{}, source_need_flush:{}, target_need_flush:{}",
+                source_over_bound,
+                target_over_bound,
+                merge_diff_keyspace_with_data,
+                source_need_flush,
+                target_need_flush,
             );
             if source_over_bound || target_over_bound {
                 let parameter = TrimOverBoundParameter {
@@ -824,9 +832,35 @@ impl<'a> PeerMsgHandler<'a> {
                 .into());
             }
 
-            if pending_ops_with_diff_keyspace {
-                // Already flush shard and reset DEL_PREFIXES schedule_at in check_merge to
+            if merge_diff_keyspace_with_data {
+                // Try to switch memtable, flush shard and reset DEL_PREFIXES schedule_at to
                 // accelerate destroy range compact.
+                if source_need_flush {
+                    if let Ok(source_shard) = kv.get_shard_with_ver(id, version) {
+                        self.ctx
+                            .apply_msgs
+                            .msgs
+                            .push(ApplyMsg::CheckSwitchMemTable {
+                                region_id: id,
+                                force: true,
+                            });
+                        kv.flush_shard_for_destroy_range(&source_shard);
+                        source_shard.reset_del_prefixes_schedule_at();
+                    }
+                }
+                if target_need_flush {
+                    if let Ok(target_shard) = kv.get_shard_with_ver(target_id, target_version) {
+                        self.ctx
+                            .apply_msgs
+                            .msgs
+                            .push(ApplyMsg::CheckSwitchMemTable {
+                                region_id: target_id,
+                                force: true,
+                            });
+                        kv.flush_shard_for_destroy_range(&target_shard);
+                        target_shard.reset_del_prefixes_schedule_at();
+                    }
+                }
                 return Err(kvengine::Error::CheckMerge(format!(
                     "shards have data with different keyspace, source:{:?}, target:{:?}",
                     IdVer::new(id, version),
@@ -1139,7 +1173,10 @@ impl<'a> PeerMsgHandler<'a> {
         self.ctx
             .apply_msgs
             .msgs
-            .push(ApplyMsg::CheckSwitchMemTable { region_id });
+            .push(ApplyMsg::CheckSwitchMemTable {
+                region_id,
+                force: false,
+            });
     }
 
     fn on_prepare_split_region(

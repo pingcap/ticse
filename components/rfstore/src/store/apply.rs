@@ -595,7 +595,7 @@ impl Applier {
             mem_states.set_switch_time(timer);
         }
         mem_states.mem_table_size = mem_table_size;
-        self.maybe_propose_switch_mem_table(ctx, timer);
+        self.maybe_propose_switch_mem_table(ctx, timer, false);
         ctx.apply_time.observe(timer.saturating_elapsed_secs());
         // self.metrics.written_bytes += wb.estimated_size() as u64;
         // self.metrics.written_keys += wb.num_entries() as u64;
@@ -1355,12 +1355,17 @@ impl Applier {
         })
     }
 
-    fn maybe_propose_switch_mem_table(&mut self, ctx: &mut ApplyContext, now: Instant) {
+    fn maybe_propose_switch_mem_table(
+        &mut self,
+        ctx: &mut ApplyContext,
+        now: Instant,
+        force: bool,
+    ) {
         if !self.is_leader() {
             return;
         }
         let mem_state = self.mut_mem_table_state(&ctx.engine);
-        if mem_state.need_switch(now) {
+        if force || mem_state.need_switch(now) {
             let mut custom_builder = CustomBuilder::new();
             custom_builder.set_switch_mem_table(mem_state.mem_table_size);
             let mut req = self.new_raft_cmd_request();
@@ -1373,9 +1378,14 @@ impl Applier {
         }
     }
 
-    fn handle_check_switch_mem_table(&mut self, ctx: &mut ApplyContext, region_id: u64) {
+    fn handle_check_switch_mem_table(
+        &mut self,
+        ctx: &mut ApplyContext,
+        region_id: u64,
+        force: bool,
+    ) {
         assert_eq!(self.region_id(), region_id);
-        self.maybe_propose_switch_mem_table(ctx, Instant::now());
+        self.maybe_propose_switch_mem_table(ctx, Instant::now(), force);
     }
 
     fn new_raft_cmd_request(&self) -> RaftCmdRequest {
@@ -1502,8 +1512,8 @@ impl Applier {
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
             }
-            ApplyMsg::CheckSwitchMemTable { region_id } => {
-                self.handle_check_switch_mem_table(ctx, region_id);
+            ApplyMsg::CheckSwitchMemTable { region_id, force } => {
+                self.handle_check_switch_mem_table(ctx, region_id, force);
             }
             ApplyMsg::PendingPrepareMerge(parent_snap, commit_index) => {
                 self.prepare_merge_parent_snap

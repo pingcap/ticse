@@ -67,7 +67,9 @@ impl Engine {
                 new_shard.inner_key_off,
             );
             // TODO: May not need to truncate ts on the new shard.
-            new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
+            if !new_del_prefixes.is_empty() {
+                new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
+            }
             new_shard.parent_id = old_shard.id;
             {
                 let mut guard = new_shard.parent_snap.write().unwrap();
@@ -173,9 +175,10 @@ impl Engine {
         target_id: u64,
         target_ver: u64,
     ) -> Result<(
-        bool, // source
-        bool, // target
-        bool, // has different keyspace with pending destroy range
+        bool,         // source
+        bool,         // target
+        bool,         // has different keyspace and not empty
+        (bool, bool), // source and target shards needs flush
     )> {
         let source_shard = self.get_shard_with_ver(source_id, source_ver)?;
         if !source_shard.get_initial_flushed() {
@@ -200,22 +203,14 @@ impl Engine {
             false
         };
 
-        if !is_same_keyspace && (source_pending_ops || target_pending_ops) {
-            // flush shard and reset del_prefixes schedule_at temporarily to
-            // accelerate compact destroy range.
-            if source_pending_ops {
-                self.flush_shard_for_destroy_range(&source_shard);
-                source_shard.reset_del_prefixes_schedule_at();
-            }
-            if target_pending_ops {
-                self.flush_shard_for_destroy_range(&target_shard);
-                target_shard.reset_del_prefixes_schedule_at();
-            }
-        }
         Ok((
             source_shard.has_over_bound_data(),
             target_shard.has_over_bound_data(),
-            !is_same_keyspace && source_shard.is_empty() && target_shard.is_empty(),
+            !is_same_keyspace && (!source_shard.is_empty() || !target_shard.is_empty()),
+            (
+                !is_same_keyspace && source_pending_ops,
+                !is_same_keyspace && target_pending_ops,
+            ),
         ))
     }
 
