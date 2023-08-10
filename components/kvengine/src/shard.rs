@@ -1455,17 +1455,16 @@ pub fn merge_del_prefixes_if_needed(
         return None;
     }
 
-    let first_prefixes = first
+    let mut first_prefixes = first
         .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
         .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off));
     let second_prefixes = second
         .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
         .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off));
-    let mut new_del_prefixes = DeletePrefixes::new_with_inner_key_off(inner_key_off);
     for prefix in &second_prefixes.prefixes {
-        new_del_prefixes = first_prefixes.merge(prefix);
+        first_prefixes = first_prefixes.merge(prefix);
     }
-    Some(new_del_prefixes.marshal())
+    Some(first_prefixes.marshal())
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
