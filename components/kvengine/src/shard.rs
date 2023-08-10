@@ -1692,6 +1692,56 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_del_prefixes() {
+        for inner_key_off in [0, 4] {
+            let mut first = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            first = first.merge("0000101".as_bytes());
+            first = first.merge("00001033".as_bytes());
+            first = first.merge("00001055".as_bytes());
+            first = first.merge("0000107".as_bytes());
+
+            let mut second = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            second = second.merge("0000101".as_bytes());
+            second = second.merge("00001022".as_bytes());
+            second = second.merge("00001044".as_bytes());
+            second = second.merge("00001066".as_bytes());
+            second = second.merge("0000107".as_bytes());
+
+            let merged = merge_del_prefixes_if_needed(
+                Some(Bytes::from(first.marshal())),
+                Some(Bytes::from(second.marshal())),
+                inner_key_off,
+            )
+            .unwrap();
+            let merged_del_prefixes = DeletePrefixes::unmarshal(&merged, inner_key_off);
+            assert_eq!(
+                merged_del_prefixes.prefixes,
+                vec![
+                    "0000101".as_bytes(),
+                    "00001022".as_bytes(),
+                    "00001033".as_bytes(),
+                    "00001044".as_bytes(),
+                    "00001055".as_bytes(),
+                    "00001066".as_bytes(),
+                    "0000107".as_bytes()
+                ]
+            );
+
+            let rev_merged = merge_del_prefixes_if_needed(
+                Some(Bytes::from(second.marshal())),
+                Some(Bytes::from(first.marshal())),
+                inner_key_off,
+            );
+            let rev_merged_del_prefixes =
+                DeletePrefixes::unmarshal(&rev_merged.unwrap(), inner_key_off);
+            assert_eq!(
+                merged_del_prefixes.prefixes,
+                rev_merged_del_prefixes.prefixes,
+            );
+        }
+    }
+
+    #[test]
     fn test_truncate_ts() {
         let ts = 437598164238729283;
         let truncate_ts = TruncateTs(ts);

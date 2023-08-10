@@ -860,7 +860,7 @@ impl ShardMeta {
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
 
-        // Merge DEL_PREFIXES_KEY from source if needed
+        // merge DEL_PREFIXES_KEY from source if needed
         let source_del_prefixes = source.get_property(DEL_PREFIXES_KEY);
         let parent_del_prefixes = self.get_property(DEL_PREFIXES_KEY);
         if let Some(new_del_prefixes) = merge_del_prefixes_if_needed(
