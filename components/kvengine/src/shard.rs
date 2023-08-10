@@ -410,10 +410,20 @@ impl Shard {
                 self.set_del_prefixes(val);
             }
             TRUNCATE_TS_KEY => {
-                self.set_truncate_ts(val);
+                let mut pending_ops = self.pending_ops.write().unwrap();
+                if !val.is_empty() {
+                    pending_ops.truncate_ts = Some(TruncateTs::unmarshal(val));
+                } else {
+                    pending_ops.truncate_ts = None;
+                }
             }
             TRIM_OVER_BOUND => {
-                self.set_truncate_ts(val);
+                let mut pending_ops = self.pending_ops.write().unwrap();
+                if !val.is_empty() {
+                    pending_ops.trim_over_bound = true;
+                } else {
+                    pending_ops.trim_over_bound = false;
+                }
             }
             _ => {}
         }
