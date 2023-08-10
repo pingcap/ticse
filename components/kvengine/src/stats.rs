@@ -258,8 +258,8 @@ impl super::Shard {
         let mut max_ts = 0;
         let mut entries = 0;
         let mut old_entries = 0;
-        let mut tombs = 0;
-        let mut kv_size = 0;
+        let mut tombs = 0; // for WRITE_CF only
+        let mut kv_size = 0; // for WRITE_CF only
         let mut open_files = 0;
         let data = self.get_data();
         let mem_table_count = data.mem_tbls.len();
@@ -303,8 +303,8 @@ impl super::Shard {
                     max_ts = max_ts_by_cf(max_ts, cf, cf_tbl.max_ts);
                     entries += cf_tbl.entries as usize;
                     old_entries += cf_tbl.old_entries as usize;
-                    tombs += cf_tbl.tombs as usize;
                     if cf == WRITE_CF {
+                        tombs += cf_tbl.tombs as usize;
                         kv_size += cf_tbl.kv_size;
                         cf_tbl.expire_cache(0);
                         if cf_tbl.has_open_file() {
@@ -338,8 +338,8 @@ impl super::Shard {
                         level_stats.in_mem_filter_size += t.in_mem_filter_size();
                         level_stats.entries += t.entries as usize;
                         level_stats.old_entries += t.old_entries as usize;
-                        level_stats.tombs += t.tombs as usize;
                         if cf == WRITE_CF {
+                            level_stats.tombs += t.tombs as usize;
                             level_stats.kv_size += t.kv_size;
                         }
                         level_stats.in_use_blob_size += t.total_blob_size();
@@ -350,8 +350,8 @@ impl super::Shard {
                         level_stats.filter_size += t.filter_size() / 2;
                         level_stats.entries += t.entries as usize / 2;
                         level_stats.old_entries += t.old_entries as usize / 2;
-                        level_stats.tombs += t.tombs as usize / 2;
                         if cf == WRITE_CF {
+                            level_stats.tombs += t.tombs as usize / 2;
                             level_stats.kv_size += t.kv_size / 2;
                         }
                         partial_tbls += 1;
