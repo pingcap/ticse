@@ -16,7 +16,7 @@ use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION,
+    CheckMergeResult, IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION,
     MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE, TRUNCATE_TS_KEY,
 };
 use kvproto::{
@@ -797,29 +797,25 @@ impl<'a> PeerMsgHandler<'a> {
             let target_id = target_region.get_id();
             let target_version = target_region.get_region_epoch().get_version();
             let kv = &self.ctx.global.engines.kv;
-            let (
-                source_over_bound,
-                target_over_bound,
-                merge_diff_keyspace_with_data,
-                (source_need_flush, target_need_flush),
-            ) = kv.check_merge(id, version, target_id, target_version)?;
+            let check_result = kv.check_merge(id, version, target_id, target_version)?;
 
-            info!(
-                "check_merge_proposal, source_over_bound:{}, target_over_bound:{}, merge_diff_keyspace_with_data:{}, source_need_flush:{}, target_need_flush:{}",
-                source_over_bound,
-                target_over_bound,
+            info!("check_merge_proposal, {}", check_result);
+            let CheckMergeResult {
+                source_overbound,
+                target_overbound,
                 merge_diff_keyspace_with_data,
                 source_need_flush,
                 target_need_flush,
-            );
-            if source_over_bound || target_over_bound {
+            } = check_result;
+
+            if source_overbound || target_overbound {
                 let parameter = TrimOverBoundParameter {
-                    source_shard: if source_over_bound {
+                    source_shard: if source_overbound {
                         Some(IdVer::new(id, version))
                     } else {
                         None
                     },
-                    target_shard: if target_over_bound {
+                    target_shard: if target_overbound {
                         Some(IdVer::new(target_id, target_version))
                     } else {
                         None
@@ -827,7 +823,7 @@ impl<'a> PeerMsgHandler<'a> {
                 };
                 self.trigger_trim_over_bound(version, parameter);
                 return Err(kvengine::Error::CheckMerge(format!(
-                    "shards have over bound data, source:{source_over_bound}, target:{target_over_bound}"
+                    "shards have over bound data, source:{source_overbound}, target:{target_overbound}"
                 ))
                 .into());
             }

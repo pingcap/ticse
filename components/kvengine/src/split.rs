@@ -20,6 +20,28 @@ use slog_global::info;
 
 use crate::*;
 
+pub struct CheckMergeResult {
+    pub source_overbound: bool,
+    pub target_overbound: bool,
+    pub merge_diff_keyspace_with_data: bool,
+    pub source_need_flush: bool,
+    pub target_need_flush: bool,
+}
+
+impl std::fmt::Display for CheckMergeResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "(source_overbound: {}, target_overbound: {}, merge_diff_keyspace_with_data: {}, source_need_flush: {}, target_need_flush: {})",
+            self.source_overbound,
+            self.target_overbound,
+            self.merge_diff_keyspace_with_data,
+            self.source_need_flush,
+            self.target_need_flush
+        )
+    }
+}
+
 impl Engine {
     pub fn split(&self, mut cs: pb::ChangeSet, initial_seq: u64) -> Result<()> {
         let split = cs.take_split();
@@ -174,12 +196,7 @@ impl Engine {
         source_ver: u64,
         target_id: u64,
         target_ver: u64,
-    ) -> Result<(
-        bool,         // source
-        bool,         // target
-        bool,         // has different keyspace and not empty
-        (bool, bool), // source and target shards needs flush
-    )> {
+    ) -> Result<CheckMergeResult> {
         let source_shard = self.get_shard_with_ver(source_id, source_ver)?;
         if !source_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("source not initial flushed".to_string()));
@@ -202,16 +219,14 @@ impl Engine {
         } else {
             false
         };
-
-        Ok((
-            source_shard.has_over_bound_data(),
-            target_shard.has_over_bound_data(),
-            !is_same_keyspace && (!source_shard.is_empty() || !target_shard.is_empty()),
-            (
-                !is_same_keyspace && source_pending_ops,
-                !is_same_keyspace && target_pending_ops,
-            ),
-        ))
+        Ok(CheckMergeResult {
+            source_overbound: source_shard.has_over_bound_data(),
+            target_overbound: target_shard.has_over_bound_data(),
+            merge_diff_keyspace_with_data: !is_same_keyspace
+                && (!source_shard.is_empty() || !target_shard.is_empty()),
+            source_need_flush: !is_same_keyspace && source_pending_ops,
+            target_need_flush: !is_same_keyspace && target_pending_ops,
+        })
     }
 
     pub fn prepare_merge(
