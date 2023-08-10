@@ -216,13 +216,10 @@ impl Engine {
         {
             ApiV2::get_keyspace_id(&source_shard.outer_start)
                 == ApiV2::get_keyspace_id(&target_shard.outer_start)
-        } else if ApiV2::parse_key_mode(&source_shard.outer_start)
-            == ApiV2::parse_key_mode(&target_shard.outer_start)
-        {
-            // If both are not in APIv2 format, we allow the regions merge.
-            true
         } else {
-            false
+            // If both shard are not in ApiV2 mode, we can merge them.
+            ApiV2::parse_key_mode(&source_shard.outer_start)
+                == ApiV2::parse_key_mode(&target_shard.outer_start)
         };
         Ok(CheckMergeResult {
             source_overbound: source_shard.has_over_bound_data(),
