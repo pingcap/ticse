@@ -23,12 +23,16 @@ fn test_region_merge() {
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
+    // Split a keyspace region, because the first region start key is empty
+    // and it can't be merged with keyspace region within data.
+    let prev_keyspace = i_to_key(0);
+    client.split(&prev_keyspace);
     let split_key = i_to_key(5);
     client.split(&split_key);
-    cluster.wait_pd_region_count(2);
+    cluster.wait_pd_region_count(3);
     client.put_kv(0..10, i_to_key, i_to_val);
     client.merge(&i_to_key(0), &i_to_key(10));
-    cluster.wait_pd_region_count(1);
+    cluster.wait_pd_region_count(2);
     client.verify_data_with_ref_store();
     for &node_id in &node_ids {
         cluster.stop_node(node_id);
@@ -64,9 +68,12 @@ fn test_region_merge_isolated_peer() {
     cluster.wait_region_replicated(&[], 3);
     pd_client.disable_default_operator();
 
+    let prev_keyspace = i_to_key(0);
+    client.split(&prev_keyspace);
+
     let split_key = i_to_key(5);
     client.split(&split_key);
-    cluster.wait_pd_region_count(2);
+    cluster.wait_pd_region_count(3);
     client.put_kv(0..10, i_to_key, i_to_val);
 
     let left_id = client.get_region_id(&i_to_key(0));
@@ -102,7 +109,7 @@ fn test_region_merge_isolated_peer() {
     thread::sleep(Duration::from_millis(500)); // Wait for node to stop completely.
 
     client.merge(&i_to_key(0), &i_to_key(10));
-    cluster.wait_pd_region_count(1);
+    cluster.wait_pd_region_count(2);
     client.verify_data_with_ref_store();
 
     cluster.start_node(isolated_node_id, update_conf_fn);
