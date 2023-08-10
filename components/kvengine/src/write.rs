@@ -237,4 +237,12 @@ impl Engine {
         self.set_shard_active(shard.id, true);
         self.trigger_flush(shard);
     }
+
+    pub fn flush_shard_for_destroy_range(&self, shard: &Shard) {
+        let ver = shard.get_base_version()
+            + cmp::max(shard.get_write_sequence(), shard.get_meta_sequence())
+            + 1;
+        self.switch_mem_table(shard, ver);
+        self.trigger_flush(shard);
+    }
 }

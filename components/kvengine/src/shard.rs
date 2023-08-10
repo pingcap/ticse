@@ -258,6 +258,20 @@ impl Shard {
         pending_ops.del_prefixes = Arc::new(del_prefixes);
     }
 
+    pub(crate) fn set_del_prefixes(&self, val: &[u8]) {
+        let mut pending_ops = self.pending_ops.write().unwrap();
+        let mut del_prefixes = DeletePrefixes::unmarshal(val, self.inner_key_off);
+        del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
+        pending_ops.del_prefixes = Arc::new(del_prefixes);
+    }
+
+    pub(crate) fn reset_del_prefixes_schedule_at(&self) {
+        let mut pending_ops = self.pending_ops.write().unwrap();
+        let mut del_prefixes = (*pending_ops.del_prefixes).clone();
+        del_prefixes.schedule_at = 0;
+        pending_ops.del_prefixes = Arc::new(del_prefixes);
+    }
+
     pub(crate) fn set_truncate_ts(&self, val: &[u8]) -> bool {
         let mut pending_ops = self.pending_ops.write().unwrap();
         let truncate_ts = TruncateTs::unmarshal(val);
@@ -390,6 +404,19 @@ impl Shard {
 
     pub fn set_property(&self, key: &str, val: &[u8]) {
         self.properties.set(key, val);
+        // sync shard pending ops when set shard property.
+        match key {
+            DEL_PREFIXES_KEY => {
+                self.set_del_prefixes(val);
+            }
+            TRUNCATE_TS_KEY => {
+                self.set_truncate_ts(val);
+            }
+            TRIM_OVER_BOUND => {
+                self.set_truncate_ts(val);
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn load_mem_table_version(&self) -> u64 {
@@ -665,6 +692,32 @@ impl Shard {
         }
         &[]
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        let data = self.get_data();
+        if data.mem_tbls.iter().any(|mem_tbl| !mem_tbl.is_empty()) {
+            return false;
+        }
+        if data
+            .l0_tbls
+            .iter()
+            .any(|l0_tbl| l0_tbl.total_blob_size() > 0 || l0_tbl.size() > 0)
+        {
+            return false;
+        }
+
+        let mut cf_is_empty = true;
+        data.for_each_level(|_cf, lh| {
+            for table in lh.tables.iter() {
+                if table.total_blob_size() > 0 || table.size() > 0 {
+                    cf_is_empty = false;
+                    return false;
+                }
+            }
+            false
+        });
+        cf_is_empty
+    }
 }
 
 #[derive(Clone)]
@@ -811,7 +864,7 @@ impl ShardDataCore {
         total_size
     }
 
-    // Return (total_size, total_entries, total_kv_size, max_ts).
+    // Return (total_size, total_entries, total_kv_size, max_ts, total_blob_size).
     pub(crate) fn get_level_stats(&self, level: &LevelHandler) -> (u64, u64, u64, u64, u64) {
         let (mut total_size, mut total_entries, mut total_kv_size, mut max_ts, mut total_blob_size) =
             (0, 0, 0, 0, 0);

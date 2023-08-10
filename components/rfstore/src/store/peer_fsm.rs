@@ -794,12 +794,12 @@ impl<'a> PeerMsgHandler<'a> {
             let target_id = target_region.get_id();
             let target_version = target_region.get_region_epoch().get_version();
             let kv = &self.ctx.global.engines.kv;
-            let (source_over_bound, target_over_bound, pending_ops_with_diff_inner_key_off) =
+            let (source_over_bound, target_over_bound, pending_ops_with_diff_keyspace) =
                 kv.check_merge(id, version, target_id, target_version)?;
 
             info!(
                 "check_merge_proposal, source_over_bound:{}, target_over_bound:{}, pending_ops_with_diff_inner_key_off:{}",
-                source_over_bound, target_over_bound, pending_ops_with_diff_inner_key_off
+                source_over_bound, target_over_bound, pending_ops_with_diff_keyspace
             );
             if source_over_bound || target_over_bound {
                 let parameter = TrimOverBoundParameter {
@@ -821,10 +821,13 @@ impl<'a> PeerMsgHandler<'a> {
                 .into());
             }
 
-            if pending_ops_with_diff_inner_key_off {
-                // TODO: we can trigger a destroy range compaction here to avoid repeated error.
+            if pending_ops_with_diff_keyspace {
+                // Already flush shard and reset DEL_PREFIXES schedule_at in check_merge to
+                // accelerate destroy range compact.
                 return Err(kvengine::Error::CheckMerge(format!(
-                    "shards have pending destroy range with different inner key offset, source:{:?}, target:{:?}", IdVer::new(id, version), IdVer::new(target_id, target_version)
+                    "shards have data with different keyspace, source:{:?}, target:{:?}",
+                    IdVer::new(id, version),
+                    IdVer::new(target_id, target_version)
                 ))
                 .into());
             }

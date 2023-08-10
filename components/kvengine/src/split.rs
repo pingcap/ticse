@@ -9,7 +9,10 @@ use std::{
     },
 };
 
-use api_version::api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN};
+use api_version::{
+    api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN},
+    ApiV2, KeyMode, KvFormat,
+};
 use bytes::{Buf, Bytes};
 use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
@@ -25,7 +28,6 @@ impl Engine {
         let old_shard = self.get_shard_with_ver(cs.shard_id, cs.shard_ver)?;
         self.prepare_update_shard_version(&old_shard, sequence);
 
-        let old_pending_ops = old_shard.pending_ops.read().unwrap();
         let mut new_shards = vec![];
         let new_shard_props = split.get_new_shards();
         let new_ver = old_shard.ver + new_shard_props.len() as u64 - 1;
@@ -58,13 +60,14 @@ impl Engine {
                 self.opts.clone(),
                 &self.master_key,
             );
-            let new_del_prefixes = old_pending_ops.del_prefixes.build_split(
+            let old_del_prefixes = old_shard.get_del_prefixes();
+            let new_del_prefixes = old_del_prefixes.build_split(
                 &new_shard.outer_start,
                 &new_shard.outer_end,
                 new_shard.inner_key_off,
             );
             // TODO: May not need to truncate ts on the new shard.
-            new_shard.pending_ops.write().unwrap().del_prefixes = Arc::new(new_del_prefixes);
+            new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
             new_shard.parent_id = old_shard.id;
             {
                 let mut guard = new_shard.parent_snap.write().unwrap();
@@ -172,7 +175,7 @@ impl Engine {
     ) -> Result<(
         bool, // source
         bool, // target
-        bool, // has different inner key off with pending destroy range
+        bool, // has different keyspace with pending destroy range
     )> {
         let source_shard = self.get_shard_with_ver(source_id, source_ver)?;
         if !source_shard.get_initial_flushed() {
@@ -182,25 +185,37 @@ impl Engine {
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
-        let source_pending_ops =
-            if let Some(del_prefixes) = source_shard.get_property(DEL_PREFIXES_KEY) {
-                let prefixes = DeletePrefixes::unmarshal(&del_prefixes, source_shard.inner_key_off);
-                !prefixes.prefixes.is_empty()
-            } else {
-                false
-            };
-        let target_pending_ops =
-            if let Some(del_prefixes) = target_shard.get_property(DEL_PREFIXES_KEY) {
-                let prefixes = DeletePrefixes::unmarshal(&del_prefixes, target_shard.inner_key_off);
-                !prefixes.prefixes.is_empty()
-            } else {
-                false
-            };
+
+        let source_pending_ops = !source_shard.get_del_prefixes().is_empty();
+        let target_pending_ops = !target_shard.get_del_prefixes().is_empty();
+
+        let is_same_keyspace = if (ApiV2::parse_key_mode(&source_shard.outer_start) == KeyMode::Txn
+            && ApiV2::parse_key_mode(&target_shard.outer_start) == KeyMode::Txn)
+            || (ApiV2::parse_key_mode(&source_shard.outer_start) == KeyMode::Raw
+                && ApiV2::parse_key_mode(&target_shard.outer_start) == KeyMode::Raw)
+        {
+            ApiV2::get_keyspace_id(&source_shard.outer_start)
+                == ApiV2::get_keyspace_id(&target_shard.outer_start)
+        } else {
+            false
+        };
+
+        if !is_same_keyspace && (source_pending_ops || target_pending_ops) {
+            // flush shard and reset del_prefixes schedule_at temporarily to
+            // accelerate compact destroy range.
+            if source_pending_ops {
+                self.flush_shard_for_destroy_range(&source_shard);
+                source_shard.reset_del_prefixes_schedule_at();
+            }
+            if target_pending_ops {
+                self.flush_shard_for_destroy_range(&target_shard);
+                target_shard.reset_del_prefixes_schedule_at();
+            }
+        }
         Ok((
             source_shard.has_over_bound_data(),
             target_shard.has_over_bound_data(),
-            source_shard.inner_key_off != target_shard.inner_key_off
-                && (source_pending_ops || target_pending_ops),
+            !is_same_keyspace && source_shard.is_empty() && target_shard.is_empty(),
         ))
     }
 
@@ -251,14 +266,16 @@ impl Engine {
         let source_snap = source.get_snapshot();
 
         // merge source DEL_PREFIXES_KEY to new shard
-        if let Some(source_del_prefixes) =
+        let source_del_prefixes =
             get_shard_property(DEL_PREFIXES_KEY, source_snap.get_properties())
-                .map(|v| Bytes::from(v))
-        {
-            let prefixes = DeletePrefixes::unmarshal(&source_del_prefixes, old_shard.inner_key_off);
-            for prefix in &prefixes.prefixes {
-                new_shard.merge_del_prefix(prefix)
-            }
+                .map(|v| Bytes::from(v));
+        let old_del_prefixes = old_shard.get_property(DEL_PREFIXES_KEY);
+        if let Some(new_del_prefixes) = merge_del_prefixes_if_needed(
+            source_del_prefixes,
+            old_del_prefixes,
+            old_shard.range.inner_key_off,
+        ) {
+            new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
         }
 
         // TODO: Do we need to merge pending operations here?
