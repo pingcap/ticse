@@ -9,9 +9,9 @@ use futures::executor::block_on;
 use kvengine::{dfs::DFSConfig, table::sstable::ZSTD_COMPRESSION};
 use kvenginepb::ChangeSet;
 use load_data::task::{LoadDataConfig, LoadDataContext};
+use log_wrappers::hex;
 use pd_client::PdClient;
 use protobuf::Message;
-use log_wrappers::hex;
 use test_cloud_server::{
     client::RequestOptions,
     load_data::{build, cleanup, init_task, put_chunks},
@@ -173,12 +173,21 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
         Duration::from_secs(10),
     );
     let states = scheduler.states();
-    assert_eq!(states.duplicated_entries.len(), DATA_COUNT / DATA_BATCH_SIZE);
+    assert_eq!(
+        states.duplicated_entries.len(),
+        DATA_COUNT / DATA_BATCH_SIZE
+    );
     for (i, dup_entry) in states.duplicated_entries.iter().enumerate() {
         let idx = DATA_BATCH_SIZE * i;
         let dup_count = dup_count_fn(idx);
         for j in 0..=dup_count {
-            assert_eq!(dup_entry.values[j], hex::hex_encode(i_to_val(idx + j)), "i={} j={}", i, j);
+            assert_eq!(
+                dup_entry.values[j],
+                hex::hex_encode(i_to_val(idx + j)),
+                "i={} j={}",
+                i,
+                j
+            );
         }
     }
 

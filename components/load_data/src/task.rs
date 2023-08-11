@@ -43,9 +43,8 @@ use tikv_util::{
 
 use crate::{
     error::{Error, Result},
-    kv::{KvPair, KvPairsReader, MergeIterator, SstMeta},
+    kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
 };
-use crate::kv::DuplicateEntry;
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 16 * 1024 * 1024; // 16MB
@@ -516,7 +515,11 @@ impl LoadTaskWorker {
             return Err(errs.pop().unwrap());
         }
         if !merge_iter.duplicated_entries.is_empty() {
-            info!("got {} duplicated entries, size {}", merge_iter.duplicated_entries.len(), merge_iter.duplicated_entries_size);
+            info!(
+                "got {} duplicated entries, size {}",
+                merge_iter.duplicated_entries.len(),
+                merge_iter.duplicated_entries_size
+            );
         }
         info!("{} finish build", self.task_ctx.start_ts);
         self.ingest(sst_metas, mem::take(&mut merge_iter.duplicated_entries))
@@ -665,7 +668,11 @@ impl LoadTaskWorker {
         Ok(new_regions_id)
     }
 
-    fn ingest(&mut self, mut sst_metas: Vec<SstMeta>, dup_entries: Vec<DuplicateEntry>) -> Result<()> {
+    fn ingest(
+        &mut self,
+        mut sst_metas: Vec<SstMeta>,
+        dup_entries: Vec<DuplicateEntry>,
+    ) -> Result<()> {
         if sst_metas.is_empty() {
             return Ok(());
         }

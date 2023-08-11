@@ -124,8 +124,7 @@ impl MergeIterator {
         };
         it.init_heap();
         it.prev_key = it.key().to_vec();
-        let val_base_len = it.heap[0].val_base_len;
-        it.prev_val = it.value()[val_base_len..].to_vec();
+        it.prev_val = it.value().to_vec();
         it
     }
 
