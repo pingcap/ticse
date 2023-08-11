@@ -853,7 +853,6 @@ impl<'a> PeerMsgHandler<'a> {
                             .router
                             .send_casual_msg(id, CasualMessage::SwitchMemTable);
 
-                        kv.trigger_flush(&source_shard);
                         source_shard.reset_del_prefixes_schedule_at();
                     }
                 }
@@ -868,7 +867,6 @@ impl<'a> PeerMsgHandler<'a> {
                             .router
                             .send_casual_msg(target_id, CasualMessage::SwitchMemTable);
 
-                        kv.trigger_flush(&target_shard);
                         target_shard.reset_del_prefixes_schedule_at();
                     }
                 }
