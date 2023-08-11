@@ -11,7 +11,7 @@ use std::{
 
 use api_version::{
     api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN},
-    ApiV2, KeyMode, KvFormat,
+    ApiV2,
 };
 use bytes::{Buf, Bytes};
 use dashmap::mapref::entry::Entry;
@@ -20,26 +20,13 @@ use slog_global::info;
 
 use crate::*;
 
+#[derive(Debug)]
 pub struct CheckMergeResult {
     pub source_overbound: bool,
     pub target_overbound: bool,
     pub merge_diff_keyspace_with_data: bool,
     pub source_need_flush: bool,
     pub target_need_flush: bool,
-}
-
-impl std::fmt::Display for CheckMergeResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "(source_overbound: {}, target_overbound: {}, merge_diff_keyspace_with_data: {}, source_need_flush: {}, target_need_flush: {})",
-            self.source_overbound,
-            self.target_overbound,
-            self.merge_diff_keyspace_with_data,
-            self.source_need_flush,
-            self.target_need_flush
-        )
-    }
 }
 
 impl Engine {
@@ -209,18 +196,10 @@ impl Engine {
         let source_pending_ops = !source_shard.get_del_prefixes().is_empty();
         let target_pending_ops = !target_shard.get_del_prefixes().is_empty();
 
-        let is_same_keyspace = if (ApiV2::parse_key_mode(&source_shard.outer_start) == KeyMode::Txn
-            && ApiV2::parse_key_mode(&target_shard.outer_start) == KeyMode::Txn)
-            || (ApiV2::parse_key_mode(&source_shard.outer_start) == KeyMode::Raw
-                && ApiV2::parse_key_mode(&target_shard.outer_start) == KeyMode::Raw)
-        {
-            ApiV2::get_keyspace_id(&source_shard.outer_start)
-                == ApiV2::get_keyspace_id(&target_shard.outer_start)
-        } else {
-            // If both shard are not in ApiV2 mode, we can merge them.
-            ApiV2::parse_key_mode(&source_shard.outer_start)
-                == ApiV2::parse_key_mode(&target_shard.outer_start)
-        };
+        let is_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
+            &source_shard.outer_start,
+            &target_shard.outer_start,
+        );
         Ok(CheckMergeResult {
             source_overbound: source_shard.has_over_bound_data(),
             target_overbound: target_shard.has_over_bound_data(),

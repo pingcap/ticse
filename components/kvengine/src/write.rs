@@ -237,8 +237,4 @@ impl Engine {
         self.set_shard_active(shard.id, true);
         self.trigger_flush(shard);
     }
-
-    pub fn flush_shard_for_destroy_range(&self, shard: &Shard) {
-        self.trigger_flush(shard);
-    }
 }

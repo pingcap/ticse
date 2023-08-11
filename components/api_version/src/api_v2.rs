@@ -295,6 +295,21 @@ impl ApiV2 {
         start_key.to_vec()
     }
 
+    pub fn is_belongs_to_same_keyspace(first_key: &[u8], second_key: &[u8]) -> bool {
+        let is_same_keyspace = if (ApiV2::parse_key_mode(first_key) == KeyMode::Txn
+            && ApiV2::parse_key_mode(second_key) == KeyMode::Txn)
+            || (ApiV2::parse_key_mode(first_key) == KeyMode::Raw
+                && ApiV2::parse_key_mode(second_key) == KeyMode::Raw)
+        {
+            ApiV2::get_keyspace_id(first_key) == ApiV2::get_keyspace_id(second_key)
+        } else {
+            // If both shard are not in ApiV2 mode, the data key in sst has no
+            // inner_key_off, so it's safe to merge.
+            ApiV2::parse_key_mode(first_key) == ApiV2::parse_key_mode(second_key)
+        };
+        is_same_keyspace
+    }
+
     pub const ENCODED_LOGICAL_DELETE: [u8; 1] = [ValueMeta::DELETE_FLAG.bits];
 }
 

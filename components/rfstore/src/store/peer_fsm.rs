@@ -799,7 +799,7 @@ impl<'a> PeerMsgHandler<'a> {
             let kv = &self.ctx.global.engines.kv;
             let check_result = kv.check_merge(id, version, target_id, target_version)?;
 
-            info!("check_merge_proposal, {}", check_result);
+            info!("check_merge_proposal, {:?}", check_result);
             let CheckMergeResult {
                 source_overbound,
                 target_overbound,
@@ -840,7 +840,7 @@ impl<'a> PeerMsgHandler<'a> {
                                 region_id: id,
                                 force: true,
                             });
-                        kv.flush_shard_for_destroy_range(&source_shard);
+                        kv.trigger_flush(&source_shard);
                         source_shard.reset_del_prefixes_schedule_at();
                     }
                 }
@@ -853,7 +853,7 @@ impl<'a> PeerMsgHandler<'a> {
                                 region_id: target_id,
                                 force: true,
                             });
-                        kv.flush_shard_for_destroy_range(&target_shard);
+                        kv.trigger_flush(&target_shard);
                         target_shard.reset_del_prefixes_schedule_at();
                     }
                 }
