@@ -112,8 +112,8 @@ impl PdControl {
         Err(err.expect("there must be error"))
     }
 
-    pub async fn get_config(&self) -> Result<PDConfigFromAPI> {
-        let query = format!("{}", PD_CONFIG_PATH);
+    pub async fn get_config(&self) -> Result<PdConfigFromApi> {
+        let query = PD_CONFIG_PATH.to_string();
         match self.request_pd_restful(query, Method::GET, None).await {
             Ok(resp) => {
                 let pd_config = serde_json::from_slice(&resp)?;
@@ -203,13 +203,13 @@ pub struct RegionsInfo {
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct PDScheduleConfig {
+pub struct PdScheduleConfig {
     pub max_store_down_time: String,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct PDConfigFromAPI {
-    pub schedule: PDScheduleConfig,
+pub struct PdConfigFromApi {
+    pub schedule: PdScheduleConfig,
 }
