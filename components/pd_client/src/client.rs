@@ -1359,35 +1359,6 @@ impl PdClient for RpcClient {
             .execute()
     }
 
-    fn get_store_regions(&self, store_id: u64) -> PdFuture<Vec<pdpb::Region>> {
-        let timer = Instant::now();
-        let mut req = pdpb::GetStoreRegionsRequest::default();
-        req.set_header(self.header());
-        req.set_store_id(store_id);
-        let executor = move |client: &Client, req: pdpb::GetStoreRegionsRequest| {
-            let handler = {
-                let inner = client.inner.rl();
-                inner
-                    .client_stub
-                    .get_store_regions_async_opt(&req, call_option_inner(&inner))
-                    .unwrap_or_else(|e| {
-                        panic!("fail to request PD {} err {:?}", "get store regions", e)
-                    })
-            };
-            Box::pin(async move {
-                let mut resp = handler.await?;
-                PD_REQUEST_HISTOGRAM_VEC
-                    .with_label_values(&["get_store_regions"])
-                    .observe(duration_to_sec(timer.saturating_elapsed()));
-                check_resp_header(resp.get_header())?;
-                Ok(resp.take_regions().into())
-            }) as PdFuture<_>
-        };
-        self.pd_client
-            .request(req, executor, LEADER_CHANGE_RETRY)
-            .execute()
-    }
-
     fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["get_all_keyspace"])

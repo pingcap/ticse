@@ -87,6 +87,7 @@ impl RecoverHandler {
             store_id,
             region_peer_map,
             black_list: None,
+            contained_region_ids: None,
         }
     }
 
@@ -287,7 +288,7 @@ impl kvengine::MetaIterator for RecoverHandler {
                             load_region_state(&self.rf_engine, peer_id, cs.shard_ver).unwrap();
                         region_local_state.state = raft_serverpb::PeerState::Tombstone;
                         let region_state_val = region_local_state.write_to_bytes().unwrap();
-                        let region_state_key = region_state_key(region_version);
+                        let region_state_key = region_state_key(cs.shard_ver);
                         wb.set_state(peer_id, region_id, &region_state_key, &region_state_val);
                         wb.truncate_raft_log(peer_id, region_id, u64::MAX);
                         info!("destroy removed region {:?}", region_local_state);
@@ -308,7 +309,9 @@ impl kvengine::MetaIterator for RecoverHandler {
                 f(cs);
             }
         }
-        self.rf_engine.write(wb).unwrap();
+        if !wb.is_empty() {
+            self.rf_engine.write(wb).unwrap();
+        }
         Ok(())
     }
 
