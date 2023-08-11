@@ -303,8 +303,7 @@ impl ApiV2 {
         {
             ApiV2::get_keyspace_id(first_key) == ApiV2::get_keyspace_id(second_key)
         } else {
-            // If both shard are not in ApiV2 mode, the data key in sst has no
-            // inner_key_off, so it's safe to merge.
+            // If both keys are not in ApiV2 mode, consider them as in the same keyspace.
             ApiV2::parse_key_mode(first_key) == ApiV2::parse_key_mode(second_key)
         }
     }
