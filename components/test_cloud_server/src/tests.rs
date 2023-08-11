@@ -5,6 +5,7 @@
 use std::{sync::atomic::AtomicU16, time::Duration};
 
 use futures::executor::block_on;
+use kvproto::kvrpcpb;
 use pd_client::PdClient;
 use tikv_util::{codec::bytes::encode_bytes, info};
 
@@ -144,37 +145,49 @@ fn test_client_split_region() {
 }
 
 #[test]
-fn test_pd_server() {
+fn test_txn_client() {
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
-    let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
-    let pd_addrs = cluster.start_pd_server(1);
-    let rpc_pd_client = test_pd::util::new_client(pd_addrs, None);
-    println!("cluster_id: {}", rpc_pd_client.get_cluster_id().unwrap());
+    let mut cluster = ServerCluster::new(node_ids, |_, conf| {
+        conf.storage.api_version = 1;
+        conf.storage.enable_ttl = false;
+    });
 
-    let stores = cluster.get_stores();
-    assert_eq!(stores.len(), 3);
-    let mut client = cluster.new_client();
-    client.put_kv(0..100, i_to_key, i_to_val);
-    client.put_kv(100..200, i_to_key, i_to_val);
-    client.put_kv(200..300, i_to_key, i_to_val);
-    let split_keys = vec![i_to_key(50), i_to_key(150), i_to_key(200)];
-    for split_key in &split_keys {
-        client.split(split_key);
-    }
-    cluster.wait_pd_region_count(4);
-    cluster.get_pd_client().disable_default_operator();
-    cluster.remove_node_peers(node_ids[0]);
-    cluster.stop_node(node_ids[0]);
-    std::thread::sleep(Duration::from_millis(100));
-    cluster.start_node(node_ids[0], |_, _| {});
-    cluster.get_pd_client().enable_default_operator();
-    info!("enable replica operator");
-    cluster.wait_region_replicated(&[], 3);
-    for split_key in &split_keys {
-        cluster.wait_region_replicated(split_key, 3);
-    }
-    client.verify_data_with_ref_store();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .thread_name("test_txn_client")
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let pd_addrs = cluster.start_pd_server(1);
+        let rpc_pd_client = test_pd::util::new_client(pd_addrs, None);
+
+        info!("cluster_id: {}", rpc_pd_client.get_cluster_id().unwrap());
+        info!("tso: {:?}", block_on(rpc_pd_client.get_tso()).unwrap());
+
+        let stores = cluster.get_stores();
+        assert_eq!(stores.len(), 3);
+        let mut client = cluster.new_client_opt(true);
+        client.set_api_version(kvrpcpb::ApiVersion::V1); // TODO: remove when client-rust supports API v2.
+        client.put_kv(0..100, i_to_key, i_to_val);
+        client.put_kv(100..200, i_to_key, i_to_val);
+        client.put_kv(200..300, i_to_key, i_to_val);
+        let split_keys = vec![i_to_key(50), i_to_key(150), i_to_key(200)];
+        for split_key in &split_keys {
+            client.split(split_key);
+        }
+        cluster.wait_pd_region_count(4);
+
+        client.verify_data_with_ref_store();
+
+        let txn_client = cluster.new_txn_client().await;
+        let ref_store = client.dump_ref_store();
+        txn_client
+            .verify_data_by_scan(&ref_store, None)
+            .await
+            .unwrap();
+    });
+
     cluster.stop();
 }
 

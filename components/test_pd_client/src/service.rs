@@ -10,6 +10,7 @@ use tikv_util::time::UnixSecs;
 
 use crate::TestPdClient;
 
+/// Wrap `TestPdClient` to a `PdMocker` service to provide gRPC interface.
 pub struct Service {
     inner: Arc<TestPdClient>,
 }
@@ -34,6 +35,26 @@ fn set_error_header(header: &mut ResponseHeader, e: &ClientError, err_type: Erro
 }
 
 impl PdMocker for Service {
+    fn get_cluster_id(&self) -> u64 {
+        self.inner.get_cluster_id().unwrap()
+    }
+
+    fn tso(&self, req: &TsoRequest) -> Option<Result<TsoResponse>> {
+        let mut resp = TsoResponse::default();
+        resp.set_header(self.header());
+        match block_on(self.inner.batch_get_tso(req.get_count())) {
+            Ok(ts) => {
+                resp.mut_timestamp().set_physical(ts.physical() as i64);
+                resp.mut_timestamp().set_logical(ts.logical() as i64);
+                resp.set_count(req.get_count());
+            }
+            Err(e) => {
+                set_error_header(resp.mut_header(), &e, ErrorType::Unknown);
+            }
+        }
+        Some(Ok(resp))
+    }
+
     fn bootstrap(&self, req: &BootstrapRequest) -> Option<Result<BootstrapResponse>> {
         let mut resp = BootstrapResponse::default();
         resp.set_header(self.header());

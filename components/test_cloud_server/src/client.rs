@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    ops,
     ops::{
         Bound::{Excluded, Included, Unbounded},
         Deref, DerefMut, Range,
@@ -27,10 +28,11 @@ use kvproto::{
     metapb::{Peer, Region, RegionEpoch},
     tikvpb::TikvClient,
 };
-use pd_client::PdClient;
+use pd_client::{Key, PdClient};
 use rfstore::store::RegionIdVer;
 use test_pd_client::TestPdClient;
 use tikv::storage::mvcc::TimeStamp;
+use tikv_client::{BoundRange, TransactionOptions};
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
@@ -94,6 +96,7 @@ impl DerefMut for RefStore {
 }
 
 pub struct ClusterClient {
+    pub(crate) api_version: ApiVersion,
     pub pd_client: Arc<TestPdClient>,
     pub channels: HashMap<u64, Channel>,
     /// region_raw_end_key -> region_id
@@ -204,6 +207,10 @@ impl RawRegion {
 }
 
 impl ClusterClient {
+    pub fn set_api_version(&mut self, api_version: ApiVersion) {
+        self.api_version = api_version;
+    }
+
     pub fn get_ts(&self) -> TimeStamp {
         block_on(self.pd_client.get_tso()).unwrap()
     }
@@ -923,7 +930,7 @@ impl ClusterClient {
         }
         let (region, peer) = self.get_peer_for_request(region_id, options).unwrap();
         let mut ctx = Context::new();
-        ctx.set_api_version(ApiVersion::V2);
+        ctx.set_api_version(self.api_version);
         ctx.set_region_id(region_id);
         ctx.set_region_epoch(region.epoch.clone());
         ctx.set_peer(peer.clone());
@@ -1310,5 +1317,94 @@ impl ClusterClient {
 
     pub fn ingest_ref_store(&mut self, mut ref_store: RefStore) {
         *self.ref_store.lock().unwrap() = std::mem::take(&mut ref_store);
+    }
+}
+
+/// ClusterTxnClient provides transactional operations.
+pub struct ClusterTxnClient {
+    inner: tikv_client::transaction::Client,
+}
+
+impl ops::Deref for ClusterTxnClient {
+    type Target = tikv_client::transaction::Client;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl ClusterTxnClient {
+    pub fn new(inner: tikv_client::transaction::Client) -> Self {
+        Self { inner }
+    }
+
+    /// Verify data by scanning the given range.
+    pub async fn verify_data_by_scan(
+        &self,
+        ref_store: &RefStore,
+        range: Option<(&[u8], &[u8])>,
+    ) -> Result<usize> {
+        let start_time = Instant::now();
+        let mut ref_cnt = 0;
+        for (k, v) in ref_store.iter() {
+            if let Some(range) = range {
+                if k.as_slice() < range.0 || k.as_slice() >= range.1 {
+                    continue;
+                }
+            }
+            if v.is_some() {
+                ref_cnt += 1;
+            }
+        }
+
+        let start_ts = self.inner.current_timestamp().await.unwrap();
+        let mut snapshot = self
+            .inner
+            .snapshot(start_ts, TransactionOptions::new_pessimistic());
+        let scan_range: BoundRange = if let Some(range) = range {
+            (Key::from(range.0), Some(Key::from(range.1))).into()
+        } else {
+            (..).into()
+        };
+        let limit = ref_cnt + 1; // +1 to check if there are more keys
+        let kv_pairs = snapshot.scan(scan_range, limit).await.unwrap();
+
+        let mut db_cnt = 0;
+        for kv in kv_pairs {
+            db_cnt += 1;
+            let ref_val = ref_store.get::<[u8]>(kv.key().into());
+            if ref_val.is_none() || ref_val.as_ref().unwrap().is_none() {
+                return Err(box_err!(
+                    "verify_data_by_scan: not found in ref store, db: {}: {}",
+                    log_wrappers::hex_encode_upper::<&[u8]>(kv.key().into()),
+                    log_wrappers::hex_encode_upper(kv.value())
+                ));
+            }
+            let ref_val = ref_val.as_ref().unwrap().as_ref().unwrap();
+            if ref_val != kv.value() {
+                return Err(box_err!(
+                    "verify_data_by_scan: value not match for key {}, db: {},{}, ref store {},{}",
+                    log_wrappers::hex_encode_upper::<&[u8]>(kv.key().into()),
+                    kv.value().len(),
+                    log_wrappers::hex_encode_upper(kv.value()),
+                    ref_val.len(),
+                    log_wrappers::hex_encode_upper(ref_val)
+                ));
+            }
+        }
+        if ref_cnt != db_cnt {
+            return Err(box_err!(
+                "verify_data_by_scan: entries number not match, expected {}, got {}",
+                ref_cnt,
+                db_cnt
+            ));
+        }
+
+        info!(
+            "verify_data_by_scan: verified entries {}, takes {:?}",
+            ref_cnt,
+            start_time.saturating_elapsed()
+        );
+        Ok(ref_cnt as usize)
     }
 }

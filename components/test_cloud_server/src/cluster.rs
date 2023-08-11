@@ -14,6 +14,7 @@ use futures::executor::block_on;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use kvengine::{dfs::Dfs, ShardStats};
 use kvproto::{
+    kvrpcpb,
     kvrpcpb::{Mutation, Op},
     raft_cmdpb::RaftCmdRequest,
 };
@@ -32,7 +33,7 @@ use tikv_util::{
 };
 
 use crate::{
-    client::{ClusterClient, RefStore},
+    client::{ClusterClient, ClusterTxnClient, RefStore},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
     txnlock::lock_resolver::LockResolver,
@@ -307,9 +308,10 @@ impl ServerCluster {
         self.new_client_opt(true)
     }
 
-    fn new_client_opt(&self, with_lock_resolver: bool) -> ClusterClient {
+    pub fn new_client_opt(&self, with_lock_resolver: bool) -> ClusterClient {
         let lock_resolver = with_lock_resolver.then(|| Box::new(self.new_lock_resolver()));
         ClusterClient {
+            api_version: kvrpcpb::ApiVersion::V2,
             pd_client: self.pd_client.clone(),
             channels: self.channels.clone(),
             region_ranges: Default::default(),
@@ -380,6 +382,18 @@ impl ServerCluster {
 
     pub fn pd_addrs(&self) -> Vec<(String, u16)> {
         self.pd_server.as_ref().unwrap().bind_addrs()
+    }
+
+    pub async fn new_txn_client(&self) -> ClusterTxnClient {
+        let pd_endpoints = self
+            .pd_addrs()
+            .into_iter()
+            .map(|(host, port)| format!("{}:{}", host, port))
+            .collect::<Vec<_>>();
+        let client = tikv_client::transaction::Client::new(pd_endpoints)
+            .await
+            .unwrap();
+        ClusterTxnClient::new(client)
     }
 }
 

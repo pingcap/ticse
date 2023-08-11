@@ -38,6 +38,7 @@ test_raftstore = { path = "../test_raftstore" }
 test_util = { path = "../test_util" }
 thiserror = "1.0"
 tikv = { path = "../.." }
+tikv-client = { workspace = true }
 tikv_util = { path = "../tikv_util" }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
