@@ -269,7 +269,18 @@ impl<'a> PeerMsgHandler<'a> {
                 major_compact,
                 callback,
             } => self.on_manual_major_compact(major_compact, callback),
+            CasualMessage::SwitchMemTable => self.on_switch_memtable(),
         }
+    }
+
+    fn on_switch_memtable(&mut self) {
+        self.ctx
+            .apply_msgs
+            .msgs
+            .push(ApplyMsg::CheckSwitchMemTable {
+                region_id: self.region_id(),
+                force: true,
+            });
     }
 
     fn on_tick(&mut self) {
@@ -833,26 +844,30 @@ impl<'a> PeerMsgHandler<'a> {
                 // accelerate destroy range compact.
                 if source_need_flush {
                     if let Ok(source_shard) = kv.get_shard_with_ver(id, version) {
+                        info!(
+                            "check_merge_proposal, trigger flush source shard {:?}",
+                            IdVer::new(id, version)
+                        );
                         self.ctx
-                            .apply_msgs
-                            .msgs
-                            .push(ApplyMsg::CheckSwitchMemTable {
-                                region_id: id,
-                                force: true,
-                            });
+                            .global
+                            .router
+                            .send_casual_msg(id, CasualMessage::SwitchMemTable);
+
                         kv.trigger_flush(&source_shard);
                         source_shard.reset_del_prefixes_schedule_at();
                     }
                 }
                 if target_need_flush {
                     if let Ok(target_shard) = kv.get_shard_with_ver(target_id, target_version) {
+                        info!(
+                            "check_merge_proposal, trigger flush target shard {:?}",
+                            IdVer::new(target_id, target_version)
+                        );
                         self.ctx
-                            .apply_msgs
-                            .msgs
-                            .push(ApplyMsg::CheckSwitchMemTable {
-                                region_id: target_id,
-                                force: true,
-                            });
+                            .global
+                            .router
+                            .send_casual_msg(target_id, CasualMessage::SwitchMemTable);
+
                         kv.trigger_flush(&target_shard);
                         target_shard.reset_del_prefixes_schedule_at();
                     }

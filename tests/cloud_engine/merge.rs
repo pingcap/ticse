@@ -237,12 +237,12 @@ fn test_region_merge_with_del_prefixes() {
     region_merge_with_del_prefixes(false);
 }
 
-fn region_merge_with_del_prefixes(enabled: bool) {
+fn region_merge_with_del_prefixes(enable_inner_key_offset: bool) {
     test_util::init_log_for_test();
 
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf: &mut TikvConfig| {
-        conf.enable_inner_key_offset = enabled;
+        conf.enable_inner_key_offset = enable_inner_key_offset;
     });
 
     let mut client = cluster.new_client();
@@ -250,7 +250,7 @@ fn region_merge_with_del_prefixes(enabled: bool) {
     // 1. Generate 1 keyspace region.
     // 2. Split it into 2 regions.
     // 3. Put some keys to the 2 regions.
-    // 4. Destory range in each region.
+    // 4. Destroy range in each region.
     // 5. Merge the 2 regions and check the result.
     let (ks100, ks101) = (get_keyspace_prefix(100), get_keyspace_prefix(101));
     let generate_ks100_keys = generate_keyspace_key(100);
@@ -276,10 +276,8 @@ fn region_merge_with_del_prefixes(enabled: bool) {
         key
     };
     // put some keys into 2 inner regions
-    for i in 0..100 {
-        client.put_kv(i..i + 1, generate_region_0_key, i_to_val);
-        client.put_kv(i..i + 1, generate_region_1_key, i_to_val);
-    }
+    client.put_kv(0..100, generate_region_0_key, i_to_val);
+    client.put_kv(0..100, generate_region_1_key, i_to_val);
 
     // destroy range in both regions
     let store_id = cluster.get_stores()[0];
@@ -317,6 +315,80 @@ fn region_merge_with_del_prefixes(enabled: bool) {
     let snap = cluster.get_snap(node_id, &generate_ks100_keys(0));
     assert!(!snap.has_data_in_prefix(&generate_ks100_keys(0)));
     assert!(!snap.has_data_in_prefix(&generate_ks100_keys(1)));
+
+    cluster.stop_node(node_id);
+    cluster.stop();
+}
+
+#[test]
+fn test_region_merge_keyspace_with_del_prefixes() {
+    region_merge_keyspace_with_del_prefixes(true);
+    region_merge_keyspace_with_del_prefixes(false);
+}
+
+fn region_merge_keyspace_with_del_prefixes(enable_inner_key_offset: bool) {
+    test_util::init_log_for_test();
+
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf: &mut TikvConfig| {
+        conf.enable_inner_key_offset = enable_inner_key_offset;
+    });
+
+    let mut client = cluster.new_client();
+    let pd_client = cluster.get_pd_client();
+    // 1. Generate 2 keyspace region.
+    // 3. Put some keys to the 2 keyspace regions.
+    // 4. 2 keyspaces can not merge with data.
+    // 4. Destroy range in each keyspace region.
+    // 5. Merge the 2 keyspaces and check the result.
+    let (ks100, ks101, ks102) = (
+        get_keyspace_prefix(100),
+        get_keyspace_prefix(101),
+        get_keyspace_prefix(102),
+    );
+    let generate_ks100_keys = generate_keyspace_key(100);
+    let generate_ks101_keys = generate_keyspace_key(101);
+    let split_keys = vec![ks100.clone(), ks101.clone(), ks102];
+    for sk in split_keys {
+        client.split(sk.as_slice());
+    }
+    cluster.wait_pd_region_count(4);
+
+    let generate_ks100_ext_key = |i: usize| {
+        let mut key = generate_ks100_keys(0);
+        key.extend_from_slice(i.to_string().as_bytes());
+        key
+    };
+    let generate_ks101_ext_key = |i: usize| {
+        let mut key = generate_ks101_keys(0);
+        key.extend_from_slice(i.to_string().as_bytes());
+        key
+    };
+    // put some keys into 2 keyspace regions
+    client.put_kv(0..100, generate_ks100_ext_key, i_to_val);
+    client.put_kv(0..100, generate_ks101_ext_key, i_to_val);
+
+    let mut regions = pd_client.get_all_regions();
+    regions.sort_by(|a, b| a.get_start_key().cmp(b.get_start_key()));
+
+    client.try_merge(&ks100, &ks101);
+
+    // the 2 keyspaces can not merge with data
+    cluster.wait_pd_region_count(4);
+
+    // destroy range in both keyspace
+    let store_id = cluster.get_stores()[0];
+    destroy_range(&mut client, store_id, &generate_ks100_keys(0));
+    destroy_range(&mut client, store_id, &generate_ks101_keys(0));
+
+    client.try_merge(&ks100, &ks101);
+
+    let snap = cluster.get_snap(node_id, &generate_ks100_keys(0));
+    assert!(!snap.has_data_in_prefix(&generate_ks100_keys(0)));
+    let snap = cluster.get_snap(node_id, &generate_ks101_keys(0));
+    assert!(!snap.has_data_in_prefix(&generate_ks101_keys(0)));
+    // wait for region merge
+    cluster.wait_pd_region_count(3);
 
     cluster.stop_node(node_id);
     cluster.stop();

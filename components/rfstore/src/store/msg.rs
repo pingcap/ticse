@@ -429,6 +429,7 @@ pub enum CasualMessage {
         major_compact: bool,
         callback: Callback,
     },
+    SwitchMemTable,
 }
 
 impl fmt::Debug for CasualMessage {
@@ -465,6 +466,7 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::MajorCompact { major_compact, .. } => {
                 write!(fmt, "major compact {:?}", major_compact)
             }
+            CasualMessage::SwitchMemTable => write!(fmt, "switch memtable"),
         }
     }
 }
