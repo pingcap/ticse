@@ -200,10 +200,6 @@ impl Engine {
             &source_shard.outer_start,
             &target_shard.outer_start,
         );
-        info!(
-            "check merge, source_pending_ops {}, target_pending_ops {}",
-            source_pending_ops, target_pending_ops
-        );
         Ok(CheckMergeResult {
             source_overbound: source_shard.has_over_bound_data(),
             target_overbound: target_shard.has_over_bound_data(),

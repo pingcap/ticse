@@ -568,4 +568,31 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_is_belongs_to_same_keyspace() {
+        let test_cases = vec![
+            (b"x001111".to_vec(), b"x001112".to_vec(), true),
+            (b"x001".to_vec(), b"x0011".to_vec(), true),
+            (b"x0011".to_vec(), b"x002".to_vec(), false),
+            (b"r0011".to_vec(), b"r0012".to_vec(), true),
+            (b"r001".to_vec(), b"r0011".to_vec(), true),
+            (b"r0011".to_vec(), b"r0021".to_vec(), false),
+            (b"x0011".to_vec(), b"r0011".to_vec(), false),
+            (b"x0011".to_vec(), b"00121".to_vec(), false),
+            (b"r0011".to_vec(), b"00121".to_vec(), false),
+            (b"01234".to_vec(), b"02345".to_vec(), true),
+            (b"m1234".to_vec(), b"m2345".to_vec(), true),
+            (b"m1234".to_vec(), b"t2345".to_vec(), true),
+        ];
+
+        for (i, (start, end, is_same)) in test_cases.into_iter().enumerate() {
+            assert_eq!(
+                ApiV2::is_belongs_to_same_keyspace(&start, &end),
+                is_same,
+                "case {}",
+                i
+            );
+        }
+    }
 }
