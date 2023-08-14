@@ -96,14 +96,13 @@ pub struct MergeIterator {
     prev_val: Vec<u8>,
     pub(crate) duplicated_entries: Vec<DuplicateEntry>,
     pub(crate) duplicated_entries_size: usize,
+    last_dup_entry_key: Vec<u8>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct DuplicateEntry {
-    #[serde(skip)]
-    key_bin: Vec<u8>, // used to compare
     pub key: String,
     pub values: Vec<String>,
 }
@@ -121,6 +120,7 @@ impl MergeIterator {
             prev_val: vec![],
             duplicated_entries: vec![],
             duplicated_entries_size: 0,
+            last_dup_entry_key: vec![],
         };
         it.init_heap();
         it.prev_key = it.key().to_vec();
@@ -208,7 +208,7 @@ impl MergeIterator {
             }
             let val_str = hex::encode(&val[val_base_len..]);
             if let Some(entry) = self.duplicated_entries.last_mut() {
-                if entry.key_bin.as_slice() == key {
+                if self.last_dup_entry_key.as_slice() == key {
                     self.duplicated_entries_size += val.len();
                     entry.values.push(val_str);
                     return Ok(true);
@@ -216,11 +216,11 @@ impl MergeIterator {
             }
             self.duplicated_entries_size += key.len() + self.prev_val.len() + val.len();
             let dup_entry = DuplicateEntry {
-                key_bin: key.to_vec(),
                 key: hex::encode(key),
                 values: vec![hex::encode(&self.prev_val[val_base_len..]), val_str],
             };
             self.duplicated_entries.push(dup_entry);
+            self.last_dup_entry_key = key.to_vec();
             return Ok(true);
         }
         self.prev_key.truncate(0);
