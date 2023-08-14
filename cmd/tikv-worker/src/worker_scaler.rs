@@ -188,7 +188,8 @@ impl WorkerScaler {
             let proc = self
                 .pods
                 .exec(&pod.name_any(), vec!["curl", metrics_url.as_str()], &ap)
-                .await.ok()?;
+                .await
+                .ok()?;
             Self::get_proc_output(proc).await
         };
         let proc_metrics = metrics_string.split('\n').collect::<Vec<_>>();

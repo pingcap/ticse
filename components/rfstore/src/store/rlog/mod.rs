@@ -385,7 +385,9 @@ impl TrimOverBoundParameter {
 #[cfg(test)]
 mod tests {
     use std::fs;
+
     use kvenginepb::ChangeSet;
+
     use super::*;
 
     #[test]

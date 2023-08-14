@@ -46,16 +46,16 @@ use slog_global::{error, info};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     metrics::{dump, dump_to},
+    sys::SysQuota,
     time::Instant,
 };
-use tikv_util::sys::SysQuota;
 
 use crate::{
     load_data::{handle_load_data, LoadDataManager, MAX_IN_MEM_SIZE},
+    metrics::CPU_CORES_QUOTA_GAUGE,
     native_br::{NativeBrConfig, NativeBrManager},
+    worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
-use crate::metrics::CPU_CORES_QUOTA_GAUGE;
-use crate::worker_scaler::{WorkerScaler, WorkerScalerConfig};
 
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
 const DEFAULT_LOG_LEVEL: Level = Level::Info;
