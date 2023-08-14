@@ -35,6 +35,7 @@ pub struct WorkerScalerConfig {
     pub cpu_max_ratio: f64,
     pub cpu_min_ratio: f64,
     pub sample_interval: f64,
+    pub max_replicas: usize,
 }
 
 impl Default for WorkerScalerConfig {
@@ -47,6 +48,7 @@ impl Default for WorkerScalerConfig {
             cpu_max_ratio: 0.7,
             cpu_min_ratio: 0.5,
             sample_interval: 10.0,
+            max_replicas: 64,
         }
     }
 }
@@ -54,15 +56,12 @@ impl Default for WorkerScalerConfig {
 pub struct WorkerScaler {
     pods: Api<Pod>,
     deploy: Api<Deployment>,
+    config: WorkerScalerConfig,
     in_cluster: bool,
-    port: u16,
     cpu_usages: HashMap<String, CpuUsage>,
     cpu_usages_samples: VecDeque<(f64, usize)>,
     http_client: hyper::Client<HttpConnector>,
     current_replicas: usize,
-    cpu_max_ratio: f64,
-    cpu_min_ratio: f64,
-    sample_interval: f64,
 }
 
 impl WorkerScaler {
@@ -77,20 +76,18 @@ impl WorkerScaler {
         Ok(Self {
             pods,
             deploy,
+            config: cfg.clone(),
             in_cluster,
-            port: cfg.worker_port,
             cpu_usages: HashMap::default(),
             cpu_usages_samples: VecDeque::default(),
             http_client: hyper::Client::new(),
             current_replicas,
-            cpu_max_ratio: cfg.cpu_max_ratio,
-            cpu_min_ratio: cfg.cpu_min_ratio,
-            sample_interval: cfg.sample_interval,
         })
     }
 
     pub(crate) async fn run(&mut self) {
-        let interval = Duration::from_secs(10);
+        info!("worker scaler started");
+        let interval = Duration::from_secs(self.config.sample_interval as u64);
         let mut timer = tokio::time::interval(interval);
         loop {
             timer.tick().await;
@@ -122,7 +119,7 @@ impl WorkerScaler {
                 if last.cpu_seconds > 0.0 && last.cpu_seconds < cpu_usage.cpu_seconds {
                     let pod_cpu_delta = cpu_usage.cpu_seconds - last.cpu_seconds;
                     let pod_cpu_ratio =
-                        pod_cpu_delta / (cpu_usage.cpu_quota * self.sample_interval);
+                        pod_cpu_delta / (cpu_usage.cpu_quota * self.config.sample_interval);
                     total_cpu_delta += pod_cpu_delta;
                     if max_pod_ratio < pod_cpu_ratio {
                         max_pod_ratio = pod_cpu_ratio;
@@ -132,7 +129,7 @@ impl WorkerScaler {
             self.cpu_usages.insert(pod_name, cpu_usage);
             replicas += 1;
         }
-        let cpu_usage_ratio = total_cpu_delta / (total_cpu_quota * self.sample_interval);
+        let cpu_usage_ratio = total_cpu_delta / (total_cpu_quota * self.config.sample_interval);
         info!(
             "total cpu usage ratio: {}, max cpu usage ratio: {}, replicas: {}",
             cpu_usage_ratio, max_pod_ratio, replicas
@@ -201,6 +198,10 @@ impl WorkerScaler {
                 cpu_usage.cpu_quota = parse_second_field_f64(proc_metric);
             }
         }
+        if cpu_usage.cpu_quota == 0.0 {
+            // in case CPU quota metrics is not supported.
+            cpu_usage.cpu_quota = 2.0;
+        }
         Some(cpu_usage)
     }
 
@@ -212,7 +213,7 @@ impl WorkerScaler {
             "http://{}.{}.pod.cluster.local:{}/metrics",
             ip.replace('.', "-"),
             namespace,
-            self.port
+            self.config.worker_port
         ))
     }
 
@@ -233,11 +234,15 @@ impl WorkerScaler {
             // didn't get enough data.
             return false;
         }
+        if self.current_replicas >= self.config.max_replicas {
+            // already reached max replicas.
+            return false;
+        }
         if self
             .cpu_usages_samples
             .iter()
             .skip(num_samples - 3)
-            .any(|&(ratio, _)| ratio < self.cpu_max_ratio)
+            .any(|&(ratio, _)| ratio < self.config.cpu_max_ratio)
         {
             // any sample ratio didn't reach max cpu usage, we will not scale out.
             return false;
@@ -258,7 +263,7 @@ impl WorkerScaler {
         }
         self.cpu_usages_samples.iter().all(|&(ratio, _)| {
             // All samples reached min cpu usage, we will scale in.
-            ratio < self.cpu_min_ratio
+            ratio < self.config.cpu_min_ratio
         })
     }
 }
