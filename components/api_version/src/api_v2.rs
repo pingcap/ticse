@@ -295,6 +295,17 @@ impl ApiV2 {
         start_key.to_vec()
     }
 
+    pub fn get_keyspace_prefix(key: &[u8]) -> Option<Vec<u8>> {
+        let key_mode = ApiV2::parse_key_mode(key);
+        if key_mode == KeyMode::Unknown || key_mode == KeyMode::Tidb {
+            return None;
+        }
+
+        let mut keyspace_prefix = Vec::with_capacity(KEYSPACE_PREFIX_LEN);
+        keyspace_prefix.extend_from_slice(&key[0..KEYSPACE_PREFIX_LEN]);
+        Some(keyspace_prefix)
+    }
+
     pub fn is_belongs_to_same_keyspace(first_key: &[u8], second_key: &[u8]) -> bool {
         if (ApiV2::parse_key_mode(first_key) == KeyMode::Txn
             && ApiV2::parse_key_mode(second_key) == KeyMode::Txn)

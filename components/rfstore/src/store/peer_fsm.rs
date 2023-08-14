@@ -269,18 +269,7 @@ impl<'a> PeerMsgHandler<'a> {
                 major_compact,
                 callback,
             } => self.on_manual_major_compact(major_compact, callback),
-            CasualMessage::SwitchMemTable => self.on_switch_memtable(),
         }
-    }
-
-    fn on_switch_memtable(&mut self) {
-        self.ctx
-            .apply_msgs
-            .msgs
-            .push(ApplyMsg::CheckSwitchMemTable {
-                region_id: self.region_id(),
-                force: true,
-            });
     }
 
     fn on_tick(&mut self) {
@@ -815,8 +804,8 @@ impl<'a> PeerMsgHandler<'a> {
                 source_overbound,
                 target_overbound,
                 merge_diff_keyspace_with_data,
-                source_need_flush,
-                target_need_flush,
+                source_remaining_keys,
+                target_remaining_keys,
             } = check_result;
 
             if source_overbound || target_overbound {
@@ -840,42 +829,22 @@ impl<'a> PeerMsgHandler<'a> {
             }
 
             if merge_diff_keyspace_with_data {
-                // Try to switch memtable, flush shard and reset DEL_PREFIXES schedule_at to
-                // accelerate destroy range compact.
-                if source_need_flush {
-                    if let Ok(source_shard) = kv.get_shard_with_ver(id, version) {
-                        info!(
-                            "check_merge_proposal, trigger flush source shard {:?}",
-                            IdVer::new(id, version)
-                        );
-                        self.ctx
-                            .global
-                            .router
-                            .send_casual_msg(id, CasualMessage::SwitchMemTable);
-
-                        source_shard.reset_del_prefixes_schedule_at();
-                    }
+                // If shards have data that not covered by del_prefixes, reject merge.
+                // Otherwise, the data covered by del_prefixes will be automatically deleted in
+                // commit_merge phase.
+                if source_remaining_keys || target_remaining_keys {
+                    return Err(kvengine::Error::CheckMerge(format!(
+                        "shards have remaing data with different keyspace, source:{:?}, target:{:?}",
+                        IdVer::new(id, version),
+                        IdVer::new(target_id, target_version)
+                    ))
+                    .into());
                 }
-                if target_need_flush {
-                    if let Ok(target_shard) = kv.get_shard_with_ver(target_id, target_version) {
-                        info!(
-                            "check_merge_proposal, trigger flush target shard {:?}",
-                            IdVer::new(target_id, target_version)
-                        );
-                        self.ctx
-                            .global
-                            .router
-                            .send_casual_msg(target_id, CasualMessage::SwitchMemTable);
-
-                        target_shard.reset_del_prefixes_schedule_at();
-                    }
-                }
-                return Err(kvengine::Error::CheckMerge(format!(
-                    "shards have data with different keyspace, source:{:?}, target:{:?}",
+                info!(
+                    "shards data will be cleared, source:{:?}, target:{:?}",
                     IdVer::new(id, version),
                     IdVer::new(target_id, target_version)
-                ))
-                .into());
+                );
             }
         } else if admin_req.has_commit_merge() {
             let source_region = msg.get_admin_request().get_commit_merge().get_source();
@@ -1182,10 +1151,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ctx
             .apply_msgs
             .msgs
-            .push(ApplyMsg::CheckSwitchMemTable {
-                region_id,
-                force: false,
-            });
+            .push(ApplyMsg::CheckSwitchMemTable { region_id });
     }
 
     fn on_prepare_split_region(

@@ -25,8 +25,8 @@ pub struct CheckMergeResult {
     pub source_overbound: bool,
     pub target_overbound: bool,
     pub merge_diff_keyspace_with_data: bool,
-    pub source_need_flush: bool,
-    pub target_need_flush: bool,
+    pub source_remaining_keys: bool,
+    pub target_remaining_keys: bool,
 }
 
 impl Engine {
@@ -193,20 +193,25 @@ impl Engine {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
 
-        let source_pending_ops = !source_shard.get_del_prefixes().is_empty();
-        let target_pending_ops = !target_shard.get_del_prefixes().is_empty();
-
         let is_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
             &source_shard.outer_start,
             &target_shard.outer_start,
         );
+
+        // check if the shards has remaining keys out of the coverage of del_prefixes.
         Ok(CheckMergeResult {
             source_overbound: source_shard.has_over_bound_data(),
             target_overbound: target_shard.has_over_bound_data(),
             merge_diff_keyspace_with_data: !is_same_keyspace
                 && (!source_shard.is_empty() || !target_shard.is_empty()),
-            source_need_flush: !is_same_keyspace && source_pending_ops,
-            target_need_flush: !is_same_keyspace && target_pending_ops,
+            source_remaining_keys: !is_same_keyspace
+                && !source_shard.get_del_prefixes().cover_full_keyspace(
+                    &ApiV2::get_keyspace_prefix(&source_shard.outer_start).unwrap_or_default(),
+                ),
+            target_remaining_keys: !is_same_keyspace
+                && !target_shard.get_del_prefixes().cover_full_keyspace(
+                    &ApiV2::get_keyspace_prefix(&target_shard.outer_start).unwrap_or_default(),
+                ),
         })
     }
 
@@ -256,17 +261,28 @@ impl Engine {
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
         let source_snap = source.get_snapshot();
 
-        // merge source DEL_PREFIXES_KEY to new shard
-        let source_del_prefixes =
-            get_shard_property(DEL_PREFIXES_KEY, source_snap.get_properties())
-                .map(|v| Bytes::from(v));
-        let old_del_prefixes = old_shard.get_property(DEL_PREFIXES_KEY);
-        if let Some(new_del_prefixes) = merge_del_prefixes_if_needed(
-            source_del_prefixes,
-            old_del_prefixes,
-            old_shard.range.inner_key_off,
-        ) {
-            new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
+        // If the shards are belongs to different keyspaces, all data in the shards will
+        // be cleared. In check_merge we check del_prefixes covering all data, so it's
+        // safe to do this.
+        let is_same_keyspace_merge =
+            ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
+
+        if is_same_keyspace_merge {
+            // merge source DEL_PREFIXES_KEY to new shard
+            let source_del_prefixes =
+                get_shard_property(DEL_PREFIXES_KEY, source_snap.get_properties())
+                    .map(|v| Bytes::from(v));
+            let old_del_prefixes = old_shard.get_property(DEL_PREFIXES_KEY);
+            if let Some(new_del_prefixes) = merge_del_prefixes_if_needed(
+                source_del_prefixes,
+                old_del_prefixes,
+                old_shard.range.inner_key_off,
+            ) {
+                new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
+            }
+        } else {
+            // reset del_prefixes property to empty
+            new_shard.set_property(DEL_PREFIXES_KEY, &[]);
         }
 
         // TODO: Do we need to merge pending operations here?
@@ -286,54 +302,60 @@ impl Engine {
             &new_shard.base_version,
             max(source_mem_tbl_version, target_mem_tbl_version) - sequence,
         );
-        let old_data = old_shard.get_data();
-        let mem_tbls = old_data.mem_tbls.clone();
-        let mut blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
-        for v in source.blob_tables.values() {
-            blob_tbl_map.insert(v.id(), v.clone());
-        }
-        let mut l0_tbls = old_data.l0_tbls.clone();
-        for l0 in source.l0_tables.values() {
-            l0_tbls.push(l0.clone())
-        }
-        l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
-        let mut new_cf_builders = [
-            ShardCfBuilder::new(0),
-            ShardCfBuilder::new(1),
-            ShardCfBuilder::new(2),
-        ];
-        for cf in 0..NUM_CFS {
-            let old_scf = old_data.get_cf(cf);
-            for level in 1..=CF_LEVELS[cf] {
-                let old_level = old_scf.get_level(level);
-                let cf_builder = &mut new_cf_builders[cf];
-                for tbl in old_level.tables.as_slice() {
-                    cf_builder.add_table(tbl.clone(), level);
+
+        let data = if is_same_keyspace_merge {
+            let old_data = old_shard.get_data();
+            let mem_tbls = old_data.mem_tbls.clone();
+            let mut blob_tbl_map = old_data.blob_tbl_map.as_ref().clone();
+            for v in source.blob_tables.values() {
+                blob_tbl_map.insert(v.id(), v.clone());
+            }
+            let mut l0_tbls = old_data.l0_tbls.clone();
+            for l0 in source.l0_tables.values() {
+                l0_tbls.push(l0.clone())
+            }
+            l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
+            let mut new_cf_builders = [
+                ShardCfBuilder::new(0),
+                ShardCfBuilder::new(1),
+                ShardCfBuilder::new(2),
+            ];
+            for cf in 0..NUM_CFS {
+                let old_scf = old_data.get_cf(cf);
+                for level in 1..=CF_LEVELS[cf] {
+                    let old_level = old_scf.get_level(level);
+                    let cf_builder = &mut new_cf_builders[cf];
+                    for tbl in old_level.tables.as_slice() {
+                        cf_builder.add_table(tbl.clone(), level);
+                    }
                 }
             }
-        }
-        for tbl_create in source_snap.get_table_creates() {
-            let tbl = source.ln_tables.get(&tbl_create.id).unwrap().clone();
-            let cf_builder = &mut new_cf_builders[tbl_create.cf as usize];
-            cf_builder.add_table(tbl, tbl_create.level as usize);
-        }
-        let new_cfs = [
-            new_cf_builders[0].build(),
-            new_cf_builders[1].build(),
-            new_cf_builders[2].build(),
-        ];
-        let mut unloaded_tbls = source.unloaded_tables.clone();
-        for (&id, tbl) in old_data.unloaded_tbls.iter() {
-            unloaded_tbls.insert(id, tbl.clone());
-        }
-        let data = ShardData::new(
-            new_shard.range.clone(),
-            mem_tbls,
-            l0_tbls,
-            Arc::new(blob_tbl_map),
-            new_cfs,
-            unloaded_tbls,
-        );
+            for tbl_create in source_snap.get_table_creates() {
+                let tbl = source.ln_tables.get(&tbl_create.id).unwrap().clone();
+                let cf_builder = &mut new_cf_builders[tbl_create.cf as usize];
+                cf_builder.add_table(tbl, tbl_create.level as usize);
+            }
+            let new_cfs = [
+                new_cf_builders[0].build(),
+                new_cf_builders[1].build(),
+                new_cf_builders[2].build(),
+            ];
+            let mut unloaded_tbls = source.unloaded_tables.clone();
+            for (&id, tbl) in old_data.unloaded_tbls.iter() {
+                unloaded_tbls.insert(id, tbl.clone());
+            }
+            ShardData::new(
+                new_shard.range.clone(),
+                mem_tbls,
+                l0_tbls,
+                Arc::new(blob_tbl_map),
+                new_cfs,
+                unloaded_tbls,
+            )
+        } else {
+            ShardData::new_empty(new_shard.range.clone())
+        };
+
         new_shard.set_data(data);
         new_shard.parent_id = shard_id;
         {

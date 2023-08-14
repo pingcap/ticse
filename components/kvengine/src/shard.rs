@@ -271,15 +271,13 @@ impl Shard {
 
     pub(crate) fn set_del_prefixes(&self, val: &[u8]) {
         let mut pending_ops = self.pending_ops.write().unwrap();
+        if val.is_empty() {
+            pending_ops.del_prefixes =
+                Arc::new(DeletePrefixes::new_with_inner_key_off(self.inner_key_off));
+            return;
+        }
         let mut del_prefixes = DeletePrefixes::unmarshal(val, self.inner_key_off);
         del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
-        pending_ops.del_prefixes = Arc::new(del_prefixes);
-    }
-
-    pub fn reset_del_prefixes_schedule_at(&self) {
-        let mut pending_ops = self.pending_ops.write().unwrap();
-        let mut del_prefixes = (*pending_ops.del_prefixes).clone();
-        del_prefixes.schedule_at = 0;
         pending_ops.del_prefixes = Arc::new(del_prefixes);
     }
 
@@ -1260,6 +1258,10 @@ impl Properties {
         Some(bin.value().clone())
     }
 
+    pub fn remove(&self, key: &str) {
+        self.m.remove(key);
+    }
+
     pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {
         let mut props = kvenginepb::Properties::new();
         props.shard_id = shard_id;
@@ -1440,6 +1442,16 @@ impl DeletePrefixes {
             schedule_at: scheduled_at,
             inner_key_off,
         }
+    }
+
+    pub(crate) fn cover_full_keyspace(&self, keyspace_prefix: &[u8]) -> bool {
+        let inner_key_off = self.inner_key_off;
+        self.prefixes.iter().any(|p| {
+            if inner_key_off >= p.len() {
+                return true;
+            }
+            keyspace_prefix.starts_with(p.as_slice())
+        })
     }
 
     pub(crate) fn cover_prefix(&self, inner_prefix: InnerKey<'_>) -> bool {
