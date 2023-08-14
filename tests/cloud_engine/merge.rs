@@ -323,7 +323,7 @@ fn region_merge_with_del_prefixes(enable_inner_key_offset: bool) {
 #[test]
 fn test_region_merge_keyspace_with_del_prefixes() {
     region_merge_keyspace_with_del_prefixes(true);
-    // region_merge_keyspace_with_del_prefixes(false);
+    region_merge_keyspace_with_del_prefixes(false);
 }
 
 fn region_merge_keyspace_with_del_prefixes(enable_inner_key_offset: bool) {
