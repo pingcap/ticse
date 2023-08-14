@@ -209,7 +209,7 @@ impl WorkerScaler {
         let namespace = pod.meta().namespace.as_ref()?;
         Some(format!(
             "http://{}.{}.pod.cluster.local:{}/metrics",
-            ip.replace('.', '-'),
+            ip.replace('.', "-"),
             namespace,
             self.port
         ))
