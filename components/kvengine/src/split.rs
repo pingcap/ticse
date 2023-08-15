@@ -24,7 +24,7 @@ use crate::*;
 pub struct CheckMergeResult {
     pub source_overbound: bool,
     pub target_overbound: bool,
-    pub merge_diff_keyspace_with_data: bool,
+    pub is_same_keyspace: bool,
     pub source_remaining_keys: bool,
     pub target_remaining_keys: bool,
 }
@@ -202,13 +202,14 @@ impl Engine {
         Ok(CheckMergeResult {
             source_overbound: source_shard.has_over_bound_data(),
             target_overbound: target_shard.has_over_bound_data(),
-            merge_diff_keyspace_with_data: !is_same_keyspace
-                && (!source_shard.is_empty() || !target_shard.is_empty()),
-            source_remaining_keys: !is_same_keyspace
+            is_same_keyspace,
+            // source shard is not empty and del_prefixes not covered the full keyspace.
+            source_remaining_keys: !source_shard.is_empty()
                 && !source_shard.get_del_prefixes().cover_full_keyspace(
                     &ApiV2::get_keyspace_prefix(&source_shard.outer_start).unwrap_or_default(),
                 ),
-            target_remaining_keys: !is_same_keyspace
+            // target shard is not empty and del_prefixes not covered the full keyspace.
+            target_remaining_keys: !target_shard.is_empty()
                 && !target_shard.get_del_prefixes().cover_full_keyspace(
                     &ApiV2::get_keyspace_prefix(&target_shard.outer_start).unwrap_or_default(),
                 ),

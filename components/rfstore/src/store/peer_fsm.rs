@@ -803,7 +803,7 @@ impl<'a> PeerMsgHandler<'a> {
             let CheckMergeResult {
                 source_overbound,
                 target_overbound,
-                merge_diff_keyspace_with_data,
+                is_same_keyspace,
                 source_remaining_keys,
                 target_remaining_keys,
             } = check_result;
@@ -828,7 +828,7 @@ impl<'a> PeerMsgHandler<'a> {
                 .into());
             }
 
-            if merge_diff_keyspace_with_data {
+            if !is_same_keyspace {
                 // If shards have data that not covered by del_prefixes, reject merge.
                 // Otherwise, the data covered by del_prefixes will be automatically deleted in
                 // commit_merge phase.
