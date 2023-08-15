@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ops,
     ops::{
         Bound::{Excluded, Included, Unbounded},
         Deref, DerefMut, Range,
@@ -15,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::api_v2::TXN_KEY_PREFIX;
 use futures::executor::block_on;
 use grpcio::Channel;
 use kvengine::ShardTag;
@@ -28,11 +28,11 @@ use kvproto::{
     metapb::{Peer, Region, RegionEpoch},
     tikvpb::TikvClient,
 };
-use pd_client::{Key, PdClient};
+use pd_client::PdClient;
 use rfstore::store::RegionIdVer;
 use test_pd_client::TestPdClient;
 use tikv::storage::mvcc::TimeStamp;
-use tikv_client::{BoundRange, TransactionOptions};
+use tikv_client::{request::codec::ApiV2Codec, BoundRange, IntoOwnedRange, TransactionOptions};
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
@@ -96,7 +96,6 @@ impl DerefMut for RefStore {
 }
 
 pub struct ClusterClient {
-    pub(crate) api_version: ApiVersion,
     pub pd_client: Arc<TestPdClient>,
     pub channels: HashMap<u64, Channel>,
     /// region_raw_end_key -> region_id
@@ -207,10 +206,6 @@ impl RawRegion {
 }
 
 impl ClusterClient {
-    pub fn set_api_version(&mut self, api_version: ApiVersion) {
-        self.api_version = api_version;
-    }
-
     pub fn get_ts(&self) -> TimeStamp {
         block_on(self.pd_client.get_tso()).unwrap()
     }
@@ -930,7 +925,7 @@ impl ClusterClient {
         }
         let (region, peer) = self.get_peer_for_request(region_id, options).unwrap();
         let mut ctx = Context::new();
-        ctx.set_api_version(self.api_version);
+        ctx.set_api_version(ApiVersion::V2);
         ctx.set_region_id(region_id);
         ctx.set_region_epoch(region.epoch.clone());
         ctx.set_peer(peer.clone());
@@ -1320,13 +1315,18 @@ impl ClusterClient {
     }
 }
 
+const MIN_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX];
+const MAX_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+
+type TxnClient = tikv_client::TransactionClient<ApiV2Codec>;
+
 /// ClusterTxnClient provides transactional operations.
 pub struct ClusterTxnClient {
-    inner: tikv_client::transaction::Client,
+    inner: TxnClient,
 }
 
-impl ops::Deref for ClusterTxnClient {
-    type Target = tikv_client::transaction::Client;
+impl Deref for ClusterTxnClient {
+    type Target = TxnClient;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -1334,12 +1334,12 @@ impl ops::Deref for ClusterTxnClient {
 }
 
 impl ClusterTxnClient {
-    pub fn new(inner: tikv_client::transaction::Client) -> Self {
+    pub fn new(inner: TxnClient) -> Self {
         Self { inner }
     }
 
     /// Verify data by scanning the given range.
-    pub async fn verify_data_by_scan(
+    pub async fn verify_data(
         &self,
         ref_store: &RefStore,
         range: Option<(&[u8], &[u8])>,
@@ -1362,9 +1362,9 @@ impl ClusterTxnClient {
             .inner
             .snapshot(start_ts, TransactionOptions::new_pessimistic());
         let scan_range: BoundRange = if let Some(range) = range {
-            (Key::from(range.0), Some(Key::from(range.1))).into()
+            range.into_owned()
         } else {
-            (..).into()
+            (MIN_TXN_KEY..MAX_TXN_KEY).into_owned()
         };
         let limit = ref_cnt + 1; // +1 to check if there are more keys
         let kv_pairs = snapshot.scan(scan_range, limit).await.unwrap();
@@ -1375,7 +1375,7 @@ impl ClusterTxnClient {
             let ref_val = ref_store.get::<[u8]>(kv.key().into());
             if ref_val.is_none() || ref_val.as_ref().unwrap().is_none() {
                 return Err(box_err!(
-                    "verify_data_by_scan: not found in ref store, db: {}: {}",
+                    "verify_data: not found in ref store, db: {}: {}",
                     log_wrappers::hex_encode_upper::<&[u8]>(kv.key().into()),
                     log_wrappers::hex_encode_upper(kv.value())
                 ));
@@ -1383,7 +1383,7 @@ impl ClusterTxnClient {
             let ref_val = ref_val.as_ref().unwrap().as_ref().unwrap();
             if ref_val != kv.value() {
                 return Err(box_err!(
-                    "verify_data_by_scan: value not match for key {}, db: {},{}, ref store {},{}",
+                    "verify_data: value not match for key {}, db: {},{}, ref store {},{}",
                     log_wrappers::hex_encode_upper::<&[u8]>(kv.key().into()),
                     kv.value().len(),
                     log_wrappers::hex_encode_upper(kv.value()),
@@ -1394,14 +1394,14 @@ impl ClusterTxnClient {
         }
         if ref_cnt != db_cnt {
             return Err(box_err!(
-                "verify_data_by_scan: entries number not match, expected {}, got {}",
+                "verify_data: entries number not match, expected {}, got {}",
                 ref_cnt,
                 db_cnt
             ));
         }
 
         info!(
-            "verify_data_by_scan: verified entries {}, takes {:?}",
+            "verify_data: verified entries {}, takes {:?}",
             ref_cnt,
             start_time.saturating_elapsed()
         );

@@ -5,7 +5,6 @@
 use std::{sync::atomic::AtomicU16, time::Duration};
 
 use futures::executor::block_on;
-use kvproto::kvrpcpb;
 use pd_client::PdClient;
 use tikv_util::{codec::bytes::encode_bytes, info};
 
@@ -148,10 +147,7 @@ fn test_client_split_region() {
 fn test_txn_client() {
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
-    let mut cluster = ServerCluster::new(node_ids, |_, conf| {
-        conf.storage.api_version = 1;
-        conf.storage.enable_ttl = false;
-    });
+    let mut cluster = ServerCluster::new(node_ids, |_, _| {});
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .thread_name("test_txn_client")
@@ -159,16 +155,14 @@ fn test_txn_client() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let pd_addrs = cluster.start_pd_server(1);
-        let rpc_pd_client = test_pd::util::new_client(pd_addrs, None);
-
+        cluster.start_pd_server(1);
+        let rpc_pd_client = test_pd::util::new_client(cluster.pd_addrs(), None);
         info!("cluster_id: {}", rpc_pd_client.get_cluster_id().unwrap());
         info!("tso: {:?}", block_on(rpc_pd_client.get_tso()).unwrap());
 
         let stores = cluster.get_stores();
         assert_eq!(stores.len(), 3);
-        let mut client = cluster.new_client_opt(true);
-        client.set_api_version(kvrpcpb::ApiVersion::V1); // TODO: remove when client-rust supports API v2.
+        let mut client = cluster.new_client();
         client.put_kv(0..100, i_to_key, i_to_val);
         client.put_kv(100..200, i_to_key, i_to_val);
         client.put_kv(200..300, i_to_key, i_to_val);
@@ -182,10 +176,7 @@ fn test_txn_client() {
 
         let txn_client = cluster.new_txn_client().await;
         let ref_store = client.dump_ref_store();
-        txn_client
-            .verify_data_by_scan(&ref_store, None)
-            .await
-            .unwrap();
+        txn_client.verify_data(&ref_store, None).await.unwrap();
     });
 
     cluster.stop();

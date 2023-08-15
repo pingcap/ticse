@@ -14,7 +14,6 @@ use futures::executor::block_on;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use kvengine::{dfs::Dfs, ShardStats};
 use kvproto::{
-    kvrpcpb,
     kvrpcpb::{Mutation, Op},
     raft_cmdpb::RaftCmdRequest,
 };
@@ -63,7 +62,6 @@ impl ServerCluster {
         F: Fn(u16, &mut TikvConfig),
     {
         tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
-
         let mut cluster = Self {
             servers: HashMap::new(),
             tmp_dir: TempDir::new().unwrap(),
@@ -308,10 +306,9 @@ impl ServerCluster {
         self.new_client_opt(true)
     }
 
-    pub fn new_client_opt(&self, with_lock_resolver: bool) -> ClusterClient {
+    fn new_client_opt(&self, with_lock_resolver: bool) -> ClusterClient {
         let lock_resolver = with_lock_resolver.then(|| Box::new(self.new_lock_resolver()));
         ClusterClient {
-            api_version: kvrpcpb::ApiVersion::V2,
             pd_client: self.pd_client.clone(),
             channels: self.channels.clone(),
             region_ranges: Default::default(),
@@ -373,11 +370,10 @@ impl ServerCluster {
         }
     }
 
-    pub fn start_pd_server(&mut self, pd_count: usize) -> Vec<(String, u16)> {
+    pub fn start_pd_server(&mut self, pd_count: usize) {
         let pd_service = test_pd_client::Service::new(self.pd_client.clone());
         let pd_server = test_pd::Server::with_case(pd_count, Arc::new(pd_service));
         self.pd_server = Some(pd_server);
-        self.pd_server.as_ref().unwrap().bind_addrs()
     }
 
     pub fn pd_addrs(&self) -> Vec<(String, u16)> {
@@ -390,9 +386,13 @@ impl ServerCluster {
             .into_iter()
             .map(|(host, port)| format!("{}:{}", host, port))
             .collect::<Vec<_>>();
-        let client = tikv_client::transaction::Client::new(pd_endpoints)
-            .await
-            .unwrap();
+        let client = tikv_client::TransactionClient::new_with_config_v2(
+            "",
+            pd_endpoints,
+            tikv_client::Config::default(),
+        )
+        .await
+        .unwrap();
         ClusterTxnClient::new(client)
     }
 }
