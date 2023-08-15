@@ -54,7 +54,7 @@ use crate::{
     load_data::{handle_load_data, LoadDataManager, MAX_IN_MEM_SIZE},
     metrics::CPU_CORES_QUOTA_GAUGE,
     native_br::{NativeBrConfig, NativeBrManager},
-    worker_scaler::{WorkerScaler, WorkerScalerConfig},
+    worker_scaler::{new_worker_scaler, WorkerScalerConfig},
 };
 
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
@@ -353,7 +353,7 @@ fn main() {
     if config.worker_scaler.run {
         let scaler_cfg = config.worker_scaler.clone();
         thread_pool.spawn(async move {
-            let mut worker_scaler = WorkerScaler::new(&scaler_cfg).await.unwrap();
+            let mut worker_scaler = new_worker_scaler(&scaler_cfg).await.unwrap();
             worker_scaler.run().await;
         });
     }

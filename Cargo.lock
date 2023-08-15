@@ -7935,6 +7935,7 @@ name = "tikv-worker"
 version = "0.1.0"
 dependencies = [
  "api_version",
+ "async-trait",
  "bincode",
  "bytes",
  "chrono",
