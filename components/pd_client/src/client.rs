@@ -449,7 +449,6 @@ impl PdClient for RpcClient {
                 }
                 Err(Error::DataCompacted(msg)) => {
                     error!("watch gc safe point v2 required revision has been compacted"; "err" => ?msg);
-                    continue;
                 }
                 Err(err) => {
                     error!("watch safe point v2 error:{:?}", err);
