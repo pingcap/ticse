@@ -25,8 +25,8 @@ pub struct CheckMergeResult {
     pub source_overbound: bool,
     pub target_overbound: bool,
     pub is_same_keyspace: bool,
-    pub source_remaining_keys: bool,
-    pub target_remaining_keys: bool,
+    pub source_is_empty: bool,
+    pub target_is_empty: bool,
 }
 
 impl Engine {
@@ -198,19 +198,18 @@ impl Engine {
             &target_shard.outer_start,
         );
 
-        // check if the shards has remaining keys out of the coverage of del_prefixes.
         Ok(CheckMergeResult {
             source_overbound: source_shard.has_over_bound_data(),
             target_overbound: target_shard.has_over_bound_data(),
             is_same_keyspace,
-            // source shard is not empty and del_prefixes not covered the full keyspace.
-            source_remaining_keys: !source_shard.is_empty()
-                && !source_shard.get_del_prefixes().cover_full_keyspace(
+            // source shard is empty or del_prefixes covering the full keyspace.
+            source_is_empty: source_shard.is_empty()
+                || source_shard.get_del_prefixes().cover_full_keyspace(
                     &ApiV2::get_keyspace_prefix(&source_shard.outer_start).unwrap_or_default(),
                 ),
-            // target shard is not empty and del_prefixes not covered the full keyspace.
-            target_remaining_keys: !target_shard.is_empty()
-                && !target_shard.get_del_prefixes().cover_full_keyspace(
+            // target shard is empty or del_prefixes covering the full keyspace.
+            target_is_empty: target_shard.is_empty()
+                || target_shard.get_del_prefixes().cover_full_keyspace(
                     &ApiV2::get_keyspace_prefix(&target_shard.outer_start).unwrap_or_default(),
                 ),
         })

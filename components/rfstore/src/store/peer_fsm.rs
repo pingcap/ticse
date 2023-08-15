@@ -804,8 +804,8 @@ impl<'a> PeerMsgHandler<'a> {
                 source_overbound,
                 target_overbound,
                 is_same_keyspace,
-                source_remaining_keys,
-                target_remaining_keys,
+                source_is_empty,
+                target_is_empty,
             } = check_result;
 
             if source_overbound || target_overbound {
@@ -832,7 +832,7 @@ impl<'a> PeerMsgHandler<'a> {
                 // If shards have data that not covered by del_prefixes, reject merge.
                 // Otherwise, the data covered by del_prefixes will be automatically deleted in
                 // commit_merge phase.
-                if source_remaining_keys || target_remaining_keys {
+                if !source_is_empty || !target_is_empty {
                     return Err(kvengine::Error::CheckMerge(format!(
                         "shards have remaing data with different keyspace, source:{:?}, target:{:?}",
                         IdVer::new(id, version),
