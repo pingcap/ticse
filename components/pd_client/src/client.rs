@@ -308,8 +308,8 @@ impl RpcClient {
     ) -> bool {
         loop {
             select! {
-                result = stream.next().fuse() => {
-                    if let Some(result) = result {
+                next = stream.next().fuse() => {
+                    if let Some(result) = next {
                         match result {
                             Ok(r) => {
                                 self.ks_gc_sp_revision.store(r.get_revision(), Ordering::SeqCst);
@@ -323,6 +323,8 @@ impl RpcClient {
                                     .await;
                             }
                         }
+                    } else {
+                        return false;
                     }
                 },
                 _ = future::ready(tikv_util::thread_group::is_shutdown(!cfg!(test))).fuse() => {
