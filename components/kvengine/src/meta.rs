@@ -877,7 +877,6 @@ impl ShardMeta {
             self.del_property(DEL_PREFIXES_KEY);
         }
 
-        debug_assert_eq!(self.range.inner_key_off, source.range.inner_key_off);
         if self.range.outer_end == source.range.outer_start {
             self.range.outer_end = source.range.outer_end.clone();
         } else {
