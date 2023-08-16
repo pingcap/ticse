@@ -1777,6 +1777,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "case_macros",
+ "cloud_encryption",
  "collections",
  "derive_more",
  "encryption",
@@ -1821,6 +1822,7 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "case_macros",
+ "cloud_encryption",
  "collections",
  "error_code",
  "fail",
@@ -4766,6 +4768,7 @@ dependencies = [
  "causal_ts",
  "chrono",
  "clap",
+ "cloud_encryption",
  "collections",
  "concurrency_manager",
  "crossbeam",
@@ -5065,6 +5068,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "causal_ts",
+ "cloud_encryption",
  "collections",
  "concurrency_manager",
  "crc32fast",

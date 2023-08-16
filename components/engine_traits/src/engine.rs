@@ -2,6 +2,8 @@
 
 use std::{fmt::Debug, str};
 
+use cloud_encryption::MasterKey;
+
 use crate::*;
 
 // FIXME: Revisit the remaining types and methods on KvEngine. Some of these are
@@ -65,5 +67,9 @@ pub trait KvEngine:
     /// more than one incoming snapshots, thus not blocking applying thread.
     fn can_apply_snapshot(&self, _is_timeout: bool, _new_batch: bool, _region_id: u64) -> bool {
         true
+    }
+
+    fn get_master_key(&self) -> Option<MasterKey> {
+        None
     }
 }

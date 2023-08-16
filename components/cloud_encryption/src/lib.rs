@@ -164,7 +164,7 @@ impl MasterKeyConfig {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct MasterKey {
     core: Arc<MasterKeyCore>,
 }
@@ -187,6 +187,7 @@ impl Deref for MasterKey {
     }
 }
 
+#[derive(Debug)]
 pub struct MasterKeyCore {
     master_key: Vec<u8>,
 }
