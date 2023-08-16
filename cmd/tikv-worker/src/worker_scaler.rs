@@ -46,8 +46,8 @@ impl Default for WorkerScalerConfig {
             namespace: "tidb-serverless".to_string(),
             label: "app.kubernetes.io/name=tikv-worker".to_string(),
             worker_port: 19000,
-            cpu_max_ratio: 0.7,
-            cpu_min_ratio: 0.5,
+            cpu_max_ratio: 0.6,
+            cpu_min_ratio: 0.4,
             sample_interval: 10.0,
             max_replicas: 64,
         }
@@ -69,8 +69,8 @@ pub struct WorkerScaler {
     pods: Box<dyn WorkerPodsApi>,
     deploy: Box<dyn WorkerDeployApi>,
     config: WorkerScalerConfig,
-    cpu_usages: HashMap<String, CpuUsage>,
-    cpu_usages_samples: VecDeque<(f64, usize)>,
+    cpu_usages: HashMap<String, f64>,
+    cpu_usages_samples: VecDeque<(f64, usize)>, // (cpu_seconds_delta, replicas)
     current_replicas: usize,
 }
 
@@ -93,7 +93,7 @@ impl WorkerScaler {
 
     pub(crate) async fn run(&mut self) {
         info!("worker scaler started");
-        let interval = Duration::from_secs(self.config.sample_interval as u64);
+        let interval = Duration::from_secs_f64(self.config.sample_interval);
         let mut timer = tokio::time::interval(interval);
         loop {
             timer.tick().await;
@@ -108,7 +108,6 @@ impl WorkerScaler {
     }
 
     async fn update_cpu_usage(&mut self) -> kube::Result<()> {
-        let mut total_cpu_quota = 0.0;
         let mut total_cpu_delta = 0.0;
         let mut replicas = 0;
         let mut max_pod_ratio = 0.0;
@@ -119,13 +118,11 @@ impl WorkerScaler {
                 continue;
             }
             let cpu_usage = pod_cpu_usage.unwrap();
-            total_cpu_quota += cpu_usage.cpu_quota;
             let pod_name = pod.name_any();
-            if let Some(last) = self.cpu_usages.get(&pod_name) {
-                if last.cpu_seconds > 0.0 && last.cpu_seconds < cpu_usage.cpu_seconds {
-                    let pod_cpu_delta = cpu_usage.cpu_seconds - last.cpu_seconds;
-                    let pod_cpu_ratio =
-                        pod_cpu_delta / (cpu_usage.cpu_quota * self.config.sample_interval);
+            if let Some(&last) = self.cpu_usages.get(&pod_name) {
+                if last < cpu_usage {
+                    let pod_cpu_delta = cpu_usage - last;
+                    let pod_cpu_ratio = pod_cpu_delta / self.config.sample_interval;
                     total_cpu_delta += pod_cpu_delta;
                     if max_pod_ratio < pod_cpu_ratio {
                         max_pod_ratio = pod_cpu_ratio;
@@ -135,13 +132,13 @@ impl WorkerScaler {
             self.cpu_usages.insert(pod_name, cpu_usage);
             replicas += 1;
         }
-        let cpu_usage_ratio = total_cpu_delta / (total_cpu_quota * self.config.sample_interval);
+        let cpu_usage_ratio = total_cpu_delta / self.config.sample_interval;
         info!(
             "total cpu usage ratio: {}, max cpu usage ratio: {}, replicas: {}",
             cpu_usage_ratio, max_pod_ratio, replicas
         );
         self.cpu_usages_samples
-            .push_back((cpu_usage_ratio, replicas));
+            .push_back((total_cpu_delta, replicas));
         if self.cpu_usages_samples.len() > WORKER_SCALE_IN_SAMPLES {
             self.cpu_usages_samples.pop_front();
         }
@@ -149,10 +146,14 @@ impl WorkerScaler {
         Ok(())
     }
 
-    async fn update_replica(&self) -> kube::Result<()> {
-        let new_replicas = if self.need_scale_out() {
-            self.current_replicas + 1
+    async fn update_replica(&mut self) -> kube::Result<()> {
+        if !self.last_sample_replica_match_current() {
+            return Ok(());
+        }
+        let new_replicas = if let Some(new_replicas) = self.need_scale_out() {
+            new_replicas
         } else if self.need_scale_in() {
+            // scale in one replica at a time to avoid high failure rate.
             self.current_replicas - 1
         } else {
             self.current_replicas
@@ -167,28 +168,48 @@ impl WorkerScaler {
         Ok(())
     }
 
-    fn need_scale_out(&self) -> bool {
+    fn last_sample_replica_match_current(&self) -> bool {
+        if let Some(&(_, last_replicas)) = self.cpu_usages_samples.back() {
+            last_replicas == self.current_replicas
+        } else {
+            false
+        }
+    }
+
+    fn need_scale_out(&self) -> Option<usize> {
         let num_samples = self.cpu_usages_samples.len();
         if num_samples < WORKER_SCALE_OUT_SAMPLES {
             // didn't get enough data.
-            return false;
+            return None;
         }
         if self.current_replicas >= self.config.max_replicas {
             // already reached max replicas.
-            return false;
+            return None;
         }
-        if self
+        let mut samples_total_cpu_delta = 0.0;
+        for &(cpu_delta, _) in self
             .cpu_usages_samples
             .iter()
-            .skip(num_samples - 3)
-            .any(|&(ratio, _)| ratio < self.config.cpu_max_ratio)
+            .skip(num_samples - WORKER_SCALE_OUT_SAMPLES)
         {
-            // any sample ratio didn't reach max cpu usage, we will not scale out.
-            return false;
+            let ratio = cpu_delta / self.config.sample_interval / self.current_replicas as f64;
+            if ratio < self.config.cpu_max_ratio {
+                // any sample ratio didn't reach max cpu usage, we will not scale out.
+                return None;
+            }
+            samples_total_cpu_delta += cpu_delta;
         }
-        // the last sample replica count reached current.
-        let &(_, replicas) = self.cpu_usages_samples.back().unwrap();
-        replicas == self.current_replicas
+        let sample_avg_cpu_usage = samples_total_cpu_delta / WORKER_SCALE_OUT_SAMPLES as f64;
+        let target_cpu_ratio = self.config.cpu_max_ratio;
+        let target_replicas = sample_avg_cpu_usage / self.config.sample_interval / target_cpu_ratio;
+        if target_replicas <= self.current_replicas as f64 {
+            // no need to scale out.
+            return None;
+        }
+        Some(std::cmp::min(
+            target_replicas.ceil() as usize,
+            self.config.max_replicas,
+        ))
     }
 
     fn need_scale_in(&self) -> bool {
@@ -196,21 +217,30 @@ impl WorkerScaler {
             // no need to scale in.
             return false;
         }
-        if self.cpu_usages_samples.len() < WORKER_SCALE_IN_SAMPLES {
-            // didn't get enough data.
+        let mut samples_total_cpu_delta = 0.0;
+        for &(cpu_delta, _) in self.cpu_usages_samples.iter() {
+            let ratio = cpu_delta / self.config.sample_interval / self.current_replicas as f64;
+            if ratio > self.config.cpu_min_ratio {
+                // any sample ratio reached min cpu usage, we will not scale in.
+                return false;
+            }
+            samples_total_cpu_delta += cpu_delta;
+        }
+        let sample_avg_cpu_usage = samples_total_cpu_delta / WORKER_SCALE_IN_SAMPLES as f64;
+        let target_cpu_ratio = self.config.cpu_min_ratio;
+        let target_replicas = sample_avg_cpu_usage / self.config.sample_interval / target_cpu_ratio;
+        if target_replicas >= self.current_replicas as f64 {
+            // no need to scale in.
             return false;
         }
-        self.cpu_usages_samples.iter().all(|&(ratio, _)| {
-            // All samples reached min cpu usage, we will scale in.
-            ratio < self.config.cpu_min_ratio
-        })
+        true
     }
 }
 
 #[async_trait]
 pub(crate) trait WorkerPodsApi: Send + Sync {
     async fn get_pods(&self) -> kube::Result<Vec<Pod>>;
-    async fn get_pod_cpu_usage(&self, pod: &Pod) -> Option<CpuUsage>;
+    async fn get_pod_cpu_usage(&self, pod: &Pod) -> Option<f64>;
 }
 
 struct WorkerPods {
@@ -241,7 +271,7 @@ impl WorkerPodsApi for WorkerPods {
         Ok(pods.items)
     }
 
-    async fn get_pod_cpu_usage(&self, pod: &Pod) -> Option<CpuUsage> {
+    async fn get_pod_cpu_usage(&self, pod: &Pod) -> Option<f64> {
         let metrics_url = metrics_url(pod, self.port)?;
         let metrics_string = if self.in_cluster {
             let uri = Uri::from_str(metrics_url.as_str()).unwrap();
@@ -258,19 +288,16 @@ impl WorkerPodsApi for WorkerPods {
             get_proc_output(proc).await
         };
         let proc_metrics = metrics_string.split('\n').collect::<Vec<_>>();
-        let mut cpu_usage = CpuUsage::default();
+        let mut cpu_cores = 2.0;
+        let mut cpu_seconds = 0.0;
         for proc_metric in proc_metrics {
             if proc_metric.starts_with("process_cpu_seconds_total") {
-                cpu_usage.cpu_seconds = parse_second_field_f64(proc_metric);
+                cpu_seconds = parse_second_field_f64(proc_metric);
             } else if proc_metric.starts_with("tikv_worker_cpu_cores_quota") {
-                cpu_usage.cpu_quota = parse_second_field_f64(proc_metric);
+                cpu_cores = parse_second_field_f64(proc_metric);
             }
         }
-        if cpu_usage.cpu_quota == 0.0 {
-            // in case CPU quota metrics is not supported.
-            cpu_usage.cpu_quota = 2.0;
-        }
-        Some(cpu_usage)
+        Some(cpu_seconds / cpu_cores)
     }
 }
 
@@ -310,12 +337,6 @@ impl WorkerDeployApi for WorkerDeploy {
     }
 }
 
-#[derive(Debug, Default, Clone)]
-pub(crate) struct CpuUsage {
-    cpu_seconds: f64,
-    cpu_quota: f64,
-}
-
 fn parse_second_field_f64(line: &str) -> f64 {
     let fields: Vec<&str> = line.split_whitespace().collect();
     if fields.len() == 2 {
@@ -345,4 +366,195 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
         .join("");
     attached.join().await.unwrap();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Arc, Mutex,
+    };
+
+    use test_util::init_log_for_test;
+    use tokio::time::Interval;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct MockWorkerPods {
+        core: Arc<Mutex<MockWorkerPodsCore>>,
+    }
+
+    struct MockWorkerPodsCore {
+        pods: Vec<Pod>,
+        usages: HashMap<String, f64>,
+        replicas: Arc<AtomicUsize>,
+    }
+
+    impl MockWorkerPods {
+        fn new() -> Self {
+            let core = MockWorkerPodsCore {
+                pods: vec![],
+                usages: HashMap::new(),
+                replicas: Arc::new(AtomicUsize::new(1)),
+            };
+            let pods = Self {
+                core: Arc::new(Mutex::new(core)),
+            };
+            pods.scale();
+            pods
+        }
+
+        fn update_workloads(&self, workload: f64, interval: f64) {
+            let mut core = self.core.lock().unwrap();
+            let names = core
+                .pods
+                .iter()
+                .map(|pod| pod.name_any())
+                .collect::<Vec<_>>();
+            let avg_workload = workload / names.len() as f64;
+            for name in names {
+                let old = core.usages.get(&name).cloned().unwrap_or_default();
+                core.usages.insert(name, old + avg_workload * interval);
+            }
+        }
+
+        async fn tick_update_workloads(
+            &self,
+            ticks: usize,
+            interval: &mut Interval,
+            workload: f64,
+        ) {
+            for _ in 0..ticks {
+                interval.tick().await;
+                self.update_workloads(workload, interval.period().as_secs_f64());
+                self.scale();
+            }
+        }
+
+        fn scale(&self) {
+            let mut core = self.core.lock().unwrap();
+            let new_replicas = core.replicas.load(SeqCst);
+            if new_replicas == core.pods.len() {
+                return;
+            }
+            if new_replicas < core.pods.len() {
+                for _ in 0..core.pods.len() - new_replicas {
+                    let pod = core.pods.pop().unwrap();
+                    let name = pod.name_any();
+                    core.usages.remove(&name);
+                }
+            } else {
+                for i in core.pods.len()..new_replicas {
+                    let mut pod = Pod::default();
+                    pod.metadata.name = Some(format!("worker-{}", i));
+                    core.usages.insert(pod.name_any(), 0.0);
+                    core.pods.push(pod);
+                }
+            }
+        }
+
+        fn get_replicas(&self) -> Arc<AtomicUsize> {
+            self.core.lock().unwrap().replicas.clone()
+        }
+    }
+
+    #[async_trait]
+    impl WorkerPodsApi for MockWorkerPods {
+        async fn get_pods(&self) -> kube::Result<Vec<Pod>> {
+            let core = self.core.lock().unwrap();
+            Ok(core.pods.clone())
+        }
+
+        async fn get_pod_cpu_usage(&self, pod: &Pod) -> Option<f64> {
+            let name = pod.name_any();
+            let core = self.core.lock().unwrap();
+            core.usages.get(&name).cloned()
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockWorkerDeploy {
+        replicas: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl WorkerDeployApi for MockWorkerDeploy {
+        async fn get_replica(&self) -> kube::Result<usize> {
+            Ok(self.replicas.load(SeqCst))
+        }
+
+        async fn update_replica(&self, replicas: usize) -> kube::Result<()> {
+            self.replicas.store(replicas, SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_worker_scaler() {
+        init_log_for_test();
+        let pods = Box::new(MockWorkerPods::new());
+        let replicas = pods.get_replicas();
+        let deploy = Box::new(MockWorkerDeploy { replicas });
+        let mut cfg = WorkerScalerConfig::default();
+        cfg.sample_interval = 0.1;
+        cfg.max_replicas = 32;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut scaler = rt
+            .block_on(WorkerScaler::new(&cfg, pods.clone(), deploy.clone()))
+            .unwrap();
+        rt.spawn(async move {
+            scaler.run().await;
+        });
+        rt.block_on(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs_f64(0.05));
+            // test scale out.
+            let mut replicas = deploy.replicas.load(SeqCst);
+            assert_eq!(replicas, 1);
+            pods.tick_update_workloads(WORKER_SCALE_OUT_SAMPLES * 3, &mut interval, 0.9)
+                .await;
+            replicas = deploy.replicas.load(SeqCst);
+            assert_eq!(replicas, 2);
+            pods.tick_update_workloads(WORKER_SCALE_OUT_SAMPLES * 3, &mut interval, 1.9)
+                .await;
+            replicas = deploy.replicas.load(SeqCst);
+            assert!(replicas > 2 && replicas <= 4, "{}", replicas);
+            pods.tick_update_workloads(WORKER_SCALE_OUT_SAMPLES * 3, &mut interval, 3.1)
+                .await;
+            replicas = deploy.replicas.load(SeqCst);
+            assert!(replicas > 4 && replicas <= 6, "{}", replicas);
+            pods.tick_update_workloads(WORKER_SCALE_OUT_SAMPLES * 3, &mut interval, 5.1)
+                .await;
+            replicas = deploy.replicas.load(SeqCst);
+            assert!(replicas > 6 && replicas <= 9, "{}", replicas);
+            pods.tick_update_workloads(WORKER_SCALE_OUT_SAMPLES * 3, &mut interval, 8.9)
+                .await;
+            replicas = deploy.replicas.load(SeqCst);
+            assert!(replicas > 9 && replicas <= 15, "{}", replicas);
+            pods.tick_update_workloads(WORKER_SCALE_OUT_SAMPLES * 3, &mut interval, 14.9)
+                .await;
+            replicas = deploy.replicas.load(SeqCst);
+            assert!(replicas > 15 && replicas <= 25, "{}", replicas);
+            pods.tick_update_workloads(WORKER_SCALE_OUT_SAMPLES * 3, &mut interval, 24.9)
+                .await;
+            replicas = deploy.replicas.load(SeqCst);
+            assert_eq!(replicas, 32);
+
+            // test scale in.
+            pods.tick_update_workloads(WORKER_SCALE_IN_SAMPLES * 2 + 5, &mut interval, 1.9)
+                .await;
+            replicas = deploy.replicas.load(SeqCst);
+            assert!(replicas > 20 && replicas < 32, "{}", replicas);
+
+            pods.tick_update_workloads(WORKER_SCALE_IN_SAMPLES, &mut interval, 0.1)
+                .await;
+            replicas = deploy.replicas.load(SeqCst);
+            assert!(replicas > 10 && replicas < 20, "{}", replicas);
+
+            pods.tick_update_workloads(WORKER_SCALE_IN_SAMPLES * 2, &mut interval, 0.0)
+                .await;
+            replicas = deploy.replicas.load(SeqCst);
+            assert_eq!(replicas, 1);
+        });
+    }
 }
