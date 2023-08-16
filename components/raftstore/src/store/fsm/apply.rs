@@ -1040,9 +1040,6 @@ where
     #[derivative(Debug = "ignore")]
     raft_engine: Box<dyn RaftEngineReadOnly>,
 
-    #[derivative(Debug = "ignore")]
-    kv_engine: Option<EK>,
-
     trace: ApplyMemoryTrace,
 
     buckets: Option<BucketStat>,
@@ -1058,7 +1055,7 @@ impl<EK> ApplyDelegate<EK>
 where
     EK: KvEngine,
 {
-    fn from_registration(reg: Registration<EK>) -> ApplyDelegate<EK> {
+    fn from_registration(reg: Registration) -> ApplyDelegate<EK> {
         ApplyDelegate {
             tag: format!("[region {}] {}", reg.region.get_id(), reg.id),
             peer: find_peer_by_id(&reg.region, reg.id).unwrap().clone(),
@@ -1083,7 +1080,6 @@ where
             observe_info: CmdObserveInfo::default(),
             priority: Priority::Normal,
             raft_engine: reg.raft_engine,
-            kv_engine: reg.kv_engine,
             trace: ApplyMemoryTrace::default(),
             buckets: None,
             unfinished_write_seqno: vec![],
@@ -1207,7 +1203,7 @@ where
         }
     }
 
-    pub(crate) fn parse_cmd(&mut self, entry: &eraftpb::Entry) -> RaftCmdRequest {
+    fn parse_cmd(&mut self, entry: &eraftpb::Entry, ctx: &ApplyContext<EK>) -> RaftCmdRequest {
         let mut data = entry.get_data();
         let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
         let index = entry.index;
@@ -1217,7 +1213,7 @@ where
         if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
             if self.encryption_key.is_none() {
                 // fetch encryption key from kv_engine
-                let engine = self.kv_engine.as_ref().unwrap();
+                let engine = &ctx.engine;
                 let master_key = engine.get_master_key().unwrap();
                 let region_encryption_key = keys::region_encryption_key_key(region_id);
                 let encryption_key = match engine.get_value_cf(CF_RAFT, &region_encryption_key) {
@@ -1273,7 +1269,7 @@ where
 
         if !data.is_empty() {
             if !self.peer.is_witness || !can_witness_skip(entry) {
-                let cmd = self.parse_cmd(entry);
+                let cmd = self.parse_cmd(entry, apply_ctx);
                 if apply_ctx.yield_high_latency_operation && has_high_latency_operation(&cmd) {
                     self.priority = Priority::Low;
                 }
@@ -3552,7 +3548,7 @@ impl<C: WriteCallback> Apply<C> {
     }
 }
 
-pub struct Registration<EK: KvEngine> {
+pub struct Registration {
     pub id: u64,
     pub term: u64,
     pub apply_state: RaftApplyState,
@@ -3561,11 +3557,10 @@ pub struct Registration<EK: KvEngine> {
     pub pending_request_snapshot_count: Arc<AtomicUsize>,
     pub is_merging: bool,
     raft_engine: Box<dyn RaftEngineReadOnly>,
-    kv_engine: Option<EK>,
 }
 
-impl<EK: KvEngine> Registration<EK> {
-    pub fn new<ER: RaftEngine>(peer: &Peer<EK, ER>) -> Registration<EK> {
+impl Registration {
+    pub fn new<EK: KvEngine, ER: RaftEngine>(peer: &Peer<EK, ER>) -> Registration {
         Registration {
             id: peer.peer_id(),
             term: peer.term(),
@@ -3575,7 +3570,6 @@ impl<EK: KvEngine> Registration<EK> {
             pending_request_snapshot_count: peer.pending_request_snapshot_count.clone(),
             is_merging: peer.pending_merge_state.is_some(),
             raft_engine: Box::new(peer.get_store().engines.raft.clone()),
-            kv_engine: Some(peer.get_store().engines.kv.clone()),
         }
     }
 }
@@ -3758,7 +3752,7 @@ where
         start: Instant,
         apply: Apply<Callback<EK::Snapshot>>,
     },
-    Registration(Registration<EK>),
+    Registration(Registration),
     LogsUpToDate(CatchUpLogs),
     Noop,
     Destroy(Destroy),
@@ -3922,9 +3916,7 @@ where
         ApplyFsm::from_registration(reg)
     }
 
-    fn from_registration(
-        reg: Registration<EK>,
-    ) -> (LooseBoundedSender<Msg<EK>>, Box<ApplyFsm<EK>>) {
+    fn from_registration(reg: Registration) -> (LooseBoundedSender<Msg<EK>>, Box<ApplyFsm<EK>>) {
         let (tx, rx) = loose_bounded(usize::MAX);
         let delegate = ApplyDelegate::from_registration(reg);
         (
@@ -3939,7 +3931,7 @@ where
 
     /// Handles peer registration. When a peer is created, it will register an
     /// apply delegate.
-    fn handle_registration(&mut self, reg: Registration<EK>) {
+    fn handle_registration(&mut self, reg: Registration) {
         info!(
             "re-register to apply delegates";
             "region_id" => self.delegate.region_id(),
@@ -5110,7 +5102,7 @@ mod tests {
         }
     }
 
-    impl<EK: KvEngine> Default for Registration<EK> {
+    impl<EK: KvEngine> Default for Registration {
         fn default() -> Self {
             Registration {
                 id: Default::default(),
@@ -5121,12 +5113,11 @@ mod tests {
                 pending_request_snapshot_count: Default::default(),
                 is_merging: Default::default(),
                 raft_engine: Box::new(PanicEngine),
-                kv_engine: None,
             }
         }
     }
 
-    impl<EK: KvEngine> Registration<EK> {
+    impl<EK: KvEngine> Registration {
         fn dup(&self) -> Self {
             Registration {
                 id: self.id,
@@ -5137,7 +5128,6 @@ mod tests {
                 pending_request_snapshot_count: self.pending_request_snapshot_count.clone(),
                 is_merging: self.is_merging,
                 raft_engine: Box::new(PanicEngine),
-                kv_engine: None,
             }
         }
     }
