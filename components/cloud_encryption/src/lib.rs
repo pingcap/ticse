@@ -164,9 +164,15 @@ impl MasterKeyConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MasterKey {
     core: Arc<MasterKeyCore>,
+}
+
+impl std::fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "master key redacted")
+    }
 }
 
 impl MasterKey {
@@ -187,7 +193,6 @@ impl Deref for MasterKey {
     }
 }
 
-#[derive(Debug)]
 pub struct MasterKeyCore {
     master_key: Vec<u8>,
 }
