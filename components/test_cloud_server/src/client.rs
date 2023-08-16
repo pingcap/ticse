@@ -1320,7 +1320,7 @@ const MAX_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
 
 type TxnClient = tikv_client::TransactionClient<ApiV2Codec>;
 
-/// ClusterTxnClient provides transactional operations.
+/// ClusterTxnClient provides transaction operations.
 pub struct ClusterTxnClient {
     inner: TxnClient,
 }
@@ -1339,7 +1339,7 @@ impl ClusterTxnClient {
     }
 
     /// Verify data by scanning the given range.
-    pub async fn verify_data(
+    pub async fn verify_data_by_scan(
         &self,
         ref_store: &RefStore,
         range: Option<(&[u8], &[u8])>,
@@ -1375,7 +1375,7 @@ impl ClusterTxnClient {
             let ref_val = ref_store.get::<[u8]>(kv.key().into());
             if ref_val.is_none() || ref_val.as_ref().unwrap().is_none() {
                 return Err(box_err!(
-                    "verify_data: not found in ref store, db: {}: {}",
+                    "verify_data_by_scan: not found in ref store, db: {} -> {}",
                     log_wrappers::hex_encode_upper::<&[u8]>(kv.key().into()),
                     log_wrappers::hex_encode_upper(kv.value())
                 ));
@@ -1383,25 +1383,25 @@ impl ClusterTxnClient {
             let ref_val = ref_val.as_ref().unwrap().as_ref().unwrap();
             if ref_val != kv.value() {
                 return Err(box_err!(
-                    "verify_data: value not match for key {}, db: {},{}, ref store {},{}",
+                    "verify_data_by_scan: value not match for key {}, db: {}(len:{}), ref store: {}(len:{})",
                     log_wrappers::hex_encode_upper::<&[u8]>(kv.key().into()),
-                    kv.value().len(),
                     log_wrappers::hex_encode_upper(kv.value()),
-                    ref_val.len(),
-                    log_wrappers::hex_encode_upper(ref_val)
+                    kv.value().len(),
+                    log_wrappers::hex_encode_upper(ref_val),
+                    ref_val.len()
                 ));
             }
         }
         if ref_cnt != db_cnt {
             return Err(box_err!(
-                "verify_data: entries number not match, expected {}, got {}",
-                ref_cnt,
-                db_cnt
+                "verify_data_by_scan: entries count not match, db: {}, ref store: {}",
+                db_cnt,
+                ref_cnt
             ));
         }
 
         info!(
-            "verify_data: verified entries {}, takes {:?}",
+            "verify_data_by_scan: verified entries {}, takes {:?}",
             ref_cnt,
             start_time.saturating_elapsed()
         );

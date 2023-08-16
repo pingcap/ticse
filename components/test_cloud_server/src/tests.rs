@@ -6,7 +6,9 @@ use std::{sync::atomic::AtomicU16, time::Duration};
 
 use futures::executor::block_on;
 use pd_client::PdClient;
+use tikv_client::TimestampExt;
 use tikv_util::{codec::bytes::encode_bytes, info};
+use tokio::runtime::Runtime;
 
 use crate::ServerCluster;
 
@@ -149,34 +151,45 @@ fn test_txn_client() {
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids, |_, _| {});
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .thread_name("test_txn_client")
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
+    Runtime::new().unwrap().block_on(async {
         cluster.start_pd_server(1);
-        let rpc_pd_client = test_pd::util::new_client(cluster.pd_addrs(), None);
-        info!("cluster_id: {}", rpc_pd_client.get_cluster_id().unwrap());
-        info!("tso: {:?}", block_on(rpc_pd_client.get_tso()).unwrap());
-
-        let stores = cluster.get_stores();
-        assert_eq!(stores.len(), 3);
-        let mut client = cluster.new_client();
-        client.put_kv(0..100, i_to_key, i_to_val);
-        client.put_kv(100..200, i_to_key, i_to_val);
-        client.put_kv(200..300, i_to_key, i_to_val);
-        let split_keys = vec![i_to_key(50), i_to_key(150), i_to_key(200)];
-        for split_key in &split_keys {
-            client.split(split_key);
-        }
-        cluster.wait_pd_region_count(4);
-
-        client.verify_data_with_ref_store();
-
         let txn_client = cluster.new_txn_client().await;
+
+        // Check TSO.
+        {
+            let pd_client = cluster.get_pd_client();
+            let mut last_tso = 0;
+            for i in 0..=10 {
+                let tso = if i % 2 == 0 {
+                    pd_client.get_tso().await.unwrap().into_inner()
+                } else {
+                    txn_client.current_timestamp().await.unwrap().version()
+                };
+                assert!(tso > last_tso);
+                last_tso = tso;
+            }
+        }
+
+        // Prepare data.
+        let mut client = cluster.new_client();
+        {
+            client.put_kv(0..100, i_to_key, i_to_val);
+            client.put_kv(100..200, i_to_key, i_to_val);
+            client.put_kv(200..300, i_to_key, i_to_val);
+            let split_keys = vec![i_to_key(50), i_to_key(150), i_to_key(200)];
+            for split_key in &split_keys {
+                client.split(split_key);
+            }
+            cluster.wait_pd_region_count(4);
+            client.verify_data_with_ref_store();
+        }
         let ref_store = client.dump_ref_store();
-        txn_client.verify_data(&ref_store, None).await.unwrap();
+
+        // Verify by scan.
+        txn_client
+            .verify_data_by_scan(&ref_store, None)
+            .await
+            .unwrap();
     });
 
     cluster.stop();

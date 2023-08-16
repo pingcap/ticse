@@ -257,27 +257,53 @@ impl PdMocker for Service {
         Some(Ok(resp))
     }
 
-    fn ask_split(&self, _: &AskSplitRequest) -> Option<Result<AskSplitResponse>> {
-        let mut resp = AskSplitResponse::default();
-        let header = self.header();
-        resp.set_header(header);
+    fn ask_split(&self, req: &AskSplitRequest) -> Option<Result<AskSplitResponse>> {
+        let resp = match block_on(self.inner.ask_split(req.get_region().clone())) {
+            Ok(mut resp) => {
+                resp.set_header(self.header());
+                resp
+            }
+            Err(e) => {
+                let mut resp = AskSplitResponse::default();
+                resp.set_header(self.header());
+                set_error_header(resp.mut_header(), &e, ErrorType::Unknown);
+                resp
+            }
+        };
         Some(Ok(resp))
     }
 
-    fn ask_batch_split(&self, _: &AskBatchSplitRequest) -> Option<Result<AskBatchSplitResponse>> {
-        let mut resp = AskBatchSplitResponse::default();
-        let header = self.header();
-        resp.set_header(header);
+    fn ask_batch_split(&self, req: &AskBatchSplitRequest) -> Option<Result<AskBatchSplitResponse>> {
+        let resp = match block_on(
+            self.inner
+                .ask_batch_split(req.get_region().clone(), req.get_split_count() as usize),
+        ) {
+            Ok(mut resp) => {
+                resp.set_header(self.header());
+                resp
+            }
+            Err(e) => {
+                let mut resp = AskBatchSplitResponse::default();
+                resp.set_header(self.header());
+                set_error_header(resp.mut_header(), &e, ErrorType::Unknown);
+                resp
+            }
+        };
         Some(Ok(resp))
     }
 
     fn report_batch_split(
         &self,
-        _: &ReportBatchSplitRequest,
+        req: &ReportBatchSplitRequest,
     ) -> Option<Result<ReportBatchSplitResponse>> {
         let mut resp = ReportBatchSplitResponse::default();
-        let header = self.header();
-        resp.set_header(header);
+        resp.set_header(self.header());
+        match block_on(self.inner.report_batch_split(req.get_regions().to_vec())) {
+            Ok(_) => {}
+            Err(e) => {
+                set_error_header(resp.mut_header(), &e, ErrorType::Unknown);
+            }
+        }
         Some(Ok(resp))
     }
 
@@ -286,15 +312,30 @@ impl PdMocker for Service {
         _: &GetClusterConfigRequest,
     ) -> Option<Result<GetClusterConfigResponse>> {
         let mut resp = GetClusterConfigResponse::default();
-        let header = self.header();
-        resp.set_header(header);
+        resp.set_header(self.header());
+        match self.inner.get_cluster_config() {
+            Ok(cluster) => {
+                resp.set_cluster(cluster);
+            }
+            Err(e) => {
+                set_error_header(resp.mut_header(), &e, ErrorType::Unknown);
+            }
+        }
         Some(Ok(resp))
     }
 
-    fn scatter_region(&self, _: &ScatterRegionRequest) -> Option<Result<ScatterRegionResponse>> {
+    fn scatter_region(&self, req: &ScatterRegionRequest) -> Option<Result<ScatterRegionResponse>> {
         let mut resp = ScatterRegionResponse::default();
-        let header = self.header();
-        resp.set_header(header);
+        resp.set_header(self.header());
+        match self
+            .inner
+            .scatter_regions_by_id(req.get_regions_id().to_vec())
+        {
+            Ok(_) => {}
+            Err(e) => {
+                set_error_header(resp.mut_header(), &e, ErrorType::Unknown);
+            }
+        }
         Some(Ok(resp))
     }
 
@@ -303,15 +344,31 @@ impl PdMocker for Service {
         _: &GetGcSafePointRequest,
     ) -> Option<Result<GetGcSafePointResponse>> {
         let mut resp = GetGcSafePointResponse::default();
-        let header = self.header();
-        resp.set_header(header);
+        resp.set_header(self.header());
+        match block_on(self.inner.get_gc_safe_point()) {
+            Ok(gc_safe_point) => {
+                resp.set_safe_point(gc_safe_point);
+            }
+            Err(e) => {
+                set_error_header(resp.mut_header(), &e, ErrorType::Unknown);
+            }
+        }
         Some(Ok(resp))
     }
 
-    fn get_operator(&self, _: &GetOperatorRequest) -> Option<Result<GetOperatorResponse>> {
-        let mut resp = GetOperatorResponse::default();
-        let header = self.header();
-        resp.set_header(header);
+    fn get_operator(&self, req: &GetOperatorRequest) -> Option<Result<GetOperatorResponse>> {
+        let resp = match self.inner.get_operator(req.get_region_id()) {
+            Ok(mut resp) => {
+                resp.set_header(self.header());
+                resp
+            }
+            Err(e) => {
+                let mut resp = GetOperatorResponse::default();
+                resp.set_header(self.header());
+                set_error_header(resp.mut_header(), &e, ErrorType::Unknown);
+                resp
+            }
+        };
         Some(Ok(resp))
     }
 }
