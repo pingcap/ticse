@@ -3726,6 +3726,7 @@ dependencies = [
  "cloud_encryption",
  "encryption",
  "futures 0.3.28",
+ "hex 0.4.2",
  "http",
  "hyper",
  "kvengine",
