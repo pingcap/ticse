@@ -18,6 +18,7 @@ use std::{
 };
 
 use api_version::{dispatch_api_version, KvFormat};
+use cloud_encryption::MasterKey;
 use concurrency_manager::ConcurrencyManager;
 use encryption_export::{data_key_manager_from_config, DataKeyManager};
 use engine_rocks::{
@@ -116,6 +117,8 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     engine_store_server_helper: &EngineStoreServerHelper,
 ) {
     let engine_store_server_helper_ptr = engine_store_server_helper as *const _ as isize;
+    let mut security_config = config.security.clone();
+    security_config.master_key.override_from_env();
     let mut tikv = TiKvServer::<CER>::init(config, proxy_config, engine_store_server_helper_ptr);
 
     // Must be called after `TiKvServer::init`.
@@ -126,8 +129,9 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     tikv.check_conflict_addr();
     tikv.init_fs();
     tikv.init_yatp();
-    tikv.init_encryption();
+    // tikv.init_encryption();
 
+    let master_key = block_on(security_config.new_master_key());
     let mut proxy = RaftStoreProxy::new(
         AtomicU8::new(RaftProxyStatus::Idle as u8),
         tikv.encryption_key_manager.clone(),
@@ -137,6 +141,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         ))),
         std::sync::RwLock::new(None),
         tikv.dfs.clone(),
+        Some(master_key.clone()),
     );
 
     let proxy_helper = {
@@ -169,7 +174,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     let listener = tikv.init_flow_receiver();
     let engine_store_server_helper_ptr = engine_store_server_helper as *const _ as isize;
     let (engines, engines_info) =
-        tikv.init_tiflash_engines(listener, engine_store_server_helper_ptr);
+        tikv.init_tiflash_engines(listener, engine_store_server_helper_ptr, master_key);
     tikv.init_engines(engines.clone());
     {
         proxy.set_kv_engine(Some(engines.kv.clone()));
@@ -238,14 +243,18 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
             .map(Arc::new);
 
     let engine_store_server_helper_ptr = engine_store_server_helper as *const _ as isize;
+    let mut security_config = config.security.clone();
+    security_config.master_key.override_from_env();
     let tikv = TiKvServer::<CER>::init(config, proxy_config, engine_store_server_helper_ptr);
 
+    let master_key = block_on(security_config.new_master_key());
     let mut proxy = RaftStoreProxy::new(
         AtomicU8::new(RaftProxyStatus::Idle as u8),
         encryption_key_manager.clone(),
         Option::None,
         std::sync::RwLock::new(None),
         tikv.dfs.clone(),
+        Some(master_key.clone()),
     );
 
     let proxy_helper = {
@@ -392,6 +401,7 @@ impl<CER: ConfiguredRaftEngine> TiKvServer<CER> {
         &mut self,
         flow_listener: engine_rocks::FlowListener,
         engine_store_server_helper: isize,
+        master_key: MasterKey,
     ) -> (Engines<TiFlashEngine, CER>, Arc<EnginesResourceInfo>) {
         let block_cache = self.config.storage.block_cache.build_shared_cache();
         let env = self
@@ -433,6 +443,7 @@ impl<CER: ConfiguredRaftEngine> TiKvServer<CER> {
             self.proxy_config.raft_store.snap_handle_pool_size,
             Some(ffi_hub),
         );
+        kv_engine.set_master_key(master_key);
 
         let engines = Engines::new(kv_engine, raft_engine);
 

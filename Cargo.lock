@@ -1051,6 +1051,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloud_encryption"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hmac",
+ "openssl",
+ "rand 0.8.5",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.48"
 source = "git+https://github.com/rust-lang/cmake-rs#00e6b220342a8b0ec4548071928ade38fd5f691b"
@@ -1696,6 +1710,7 @@ dependencies = [
  "bitflags",
  "byteorder",
  "bytes",
+ "cloud_encryption",
  "collections",
  "crossbeam",
  "derivative",
@@ -1778,6 +1793,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "case_macros",
+ "cloud_encryption",
  "collections",
  "derive_more",
  "encryption",
@@ -1820,6 +1836,7 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "case_macros",
+ "cloud_encryption",
  "error_code",
  "fail",
  "file_system",
@@ -3012,6 +3029,7 @@ dependencies = [
  "bstr",
  "byteorder",
  "bytes",
+ "cloud_encryption",
  "crc32c",
  "dashmap 4.0.2",
  "dyn-clone",
@@ -4667,6 +4685,7 @@ dependencies = [
  "causal_ts",
  "chrono",
  "clap",
+ "cloud_encryption",
  "collections",
  "concurrency_manager",
  "crossbeam",
@@ -4962,6 +4981,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "causal_ts",
+ "cloud_encryption",
  "collections",
  "concurrency_manager",
  "crc32fast",
@@ -5662,9 +5682,14 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 name = "security"
 version = "0.0.1"
 dependencies = [
+ "aws",
+ "base64",
+ "cloud",
+ "cloud_encryption",
  "collections",
  "encryption",
  "grpcio",
+ "kvproto",
  "serde",
  "serde_derive",
  "serde_json",
@@ -6969,6 +6994,7 @@ dependencies = [
  "match-template",
  "memory_trace_macros",
  "mime",
+ "moka",
  "more-asserts",
  "murmur3",
  "nom 5.1.0",

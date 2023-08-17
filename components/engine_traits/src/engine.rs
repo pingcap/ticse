@@ -8,6 +8,7 @@ use std::{
     vec::Vec,
 };
 
+use cloud_encryption::MasterKey;
 use tikv_util::error;
 
 use crate::*;
@@ -72,6 +73,10 @@ pub trait KvEngine:
     /// more than one incoming snapshots, thus not blocking applying thread.
     fn can_apply_snapshot(&self, _is_timeout: bool, _new_batch: bool, _region_id: u64) -> bool {
         true
+    }
+
+    fn get_master_key(&self) -> Option<MasterKey> {
+        None
     }
 }
 
