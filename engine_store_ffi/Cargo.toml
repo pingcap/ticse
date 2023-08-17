@@ -32,6 +32,7 @@ batch-system = { workspace = true, default-features = false }
 bitflags = "1.0.1"
 byteorder = "1.2"
 bytes = "1.0"
+cloud_encryption = { workspace = true }
 collections = { workspace = true }
 crossbeam = "0.8"
 derivative = "2"

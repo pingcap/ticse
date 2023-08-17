@@ -20,6 +20,7 @@ use std::{
     time,
 };
 
+use cloud_encryption::{EncryptionKey, MasterKey};
 use encryption::DataKeyManager;
 use engine_rocks::{get_env, RocksSstIterator, RocksSstReader};
 use engine_traits::{
@@ -73,6 +74,7 @@ pub struct RaftStoreProxy {
     pub read_index_client: Option<Box<dyn read_index_helper::ReadIndex>>,
     pub kv_engine: std::sync::RwLock<Option<TiFlashEngine>>,
     pub cloud_helper: CloudHelper,
+    pub master_key: Option<MasterKey>,
 }
 
 pub trait RaftStoreProxyFFI: Sync {
@@ -90,6 +92,7 @@ impl RaftStoreProxy {
         read_index_client: Option<Box<dyn read_index_helper::ReadIndex>>,
         kv_engine: std::sync::RwLock<Option<TiFlashEngine>>,
         dfs: Arc<dyn kvengine::dfs::Dfs>,
+        master_key: Option<MasterKey>,
     ) -> Self {
         RaftStoreProxy {
             status,
@@ -97,6 +100,7 @@ impl RaftStoreProxy {
             read_index_client,
             kv_engine,
             cloud_helper: CloudHelper::new(dfs),
+            master_key,
         }
     }
 }
@@ -566,11 +570,12 @@ unsafe extern "C" fn ffi_make_sst_reader(
     cs_pb.merge_from_bytes(cs_bin).unwrap();
     let cloud_helper = &proxy_ptr.as_ref().cloud_helper;
     let kv_engine = &proxy_ptr.as_ref().kv_engine;
+    let master_key = proxy_ptr.as_ref().master_key.clone();
     let ptr = if view.type_ == ColumnFamilyType::Lock {
-        let lock_sst_reader = cloud_helper.make_lock_sst_reader(cs_pb, kv_engine);
+        let lock_sst_reader = cloud_helper.make_lock_sst_reader(cs_pb, kv_engine, master_key);
         Box::into_raw(Box::new(lock_sst_reader)) as RawVoidPtr
     } else {
-        let sst_reader = cloud_helper.make_sst_reader(cs_pb, kv_engine);
+        let sst_reader = cloud_helper.make_sst_reader(cs_pb, kv_engine, master_key);
         Box::into_raw(Box::new(sst_reader)) as RawVoidPtr
     };
     ptr.into()

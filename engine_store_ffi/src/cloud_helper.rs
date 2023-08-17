@@ -6,6 +6,7 @@ use std::{
 };
 
 use byteorder::{ByteOrder, LittleEndian};
+use cloud_encryption::MasterKey;
 use engine_tiflash::RocksEngine;
 use engine_traits::{Peekable, CF_RAFT};
 use kvengine::{dfs::Dfs, read::SnapAccess, table::is_deleted};
@@ -35,11 +36,16 @@ impl CloudHelper {
         &self,
         cs_pb: kvenginepb::ChangeSet,
         kv_engine: &RwLock<Option<RocksEngine>>,
+        master_key: Option<MasterKey>,
     ) -> CloudSstReader {
         let cs_pb = Self::transform_cs(cs_pb, kv_engine, CF_WRITE_IDX);
         let runtime = self.dfs.get_runtime();
-        let snap_access =
-            runtime.block_on(SnapAccess::from_change_set(self.dfs.clone(), cs_pb, false));
+        let snap_access = runtime.block_on(SnapAccess::from_change_set(
+            self.dfs.clone(),
+            cs_pb,
+            false,
+            &master_key.unwrap(),
+        ));
         CloudSstReader::new(&snap_access, CF_WRITE_IDX)
     }
 
@@ -47,11 +53,16 @@ impl CloudHelper {
         &self,
         cs_pb: kvenginepb::ChangeSet,
         kv_engine: &RwLock<Option<RocksEngine>>,
+        master_key: Option<MasterKey>,
     ) -> CloudSstReader {
         let cs_pb = Self::transform_cs(cs_pb, kv_engine, CF_LOCK_IDX);
         let runtime = self.dfs.get_runtime();
-        let snap_access =
-            runtime.block_on(SnapAccess::from_change_set(self.dfs.clone(), cs_pb, false));
+        let snap_access = runtime.block_on(SnapAccess::from_change_set(
+            self.dfs.clone(),
+            cs_pb,
+            false,
+            &master_key.unwrap(),
+        ));
         CloudSstReader::new(&snap_access, CF_LOCK_IDX)
     }
 

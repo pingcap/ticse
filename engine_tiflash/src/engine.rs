@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+use cloud_encryption::MasterKey;
 use engine_rocks::{RocksDbVector, RocksEngineIterator, RocksSnapshot};
 use engine_traits::{
     Checkpointable, Checkpointer, Error, IterOptions, Iterable, KvEngine, Peekable, ReadOptions,
@@ -43,6 +44,7 @@ pub struct RocksEngine {
     pub pool_capacity: usize,
     pub pending_applies_count: Arc<AtomicUsize>,
     pub ffi_hub: Option<Arc<dyn FFIHubInner + Send + Sync>>,
+    pub master_key: Option<MasterKey>,
 }
 
 impl std::fmt::Debug for RocksEngine {
@@ -81,6 +83,7 @@ impl RocksEngine {
             pool_capacity: 0,
             pending_applies_count: Arc::new(AtomicUsize::new(0)),
             ffi_hub: None,
+            master_key: None,
         }
     }
 
@@ -91,6 +94,7 @@ impl RocksEngine {
             pool_capacity: 0,
             pending_applies_count: Arc::new(AtomicUsize::new(0)),
             ffi_hub: None,
+            master_key: None,
         }
     }
 
@@ -124,6 +128,10 @@ impl RocksEngine {
 
     pub fn support_multi_batch_write(&self) -> bool {
         self.rocks.support_multi_batch_write()
+    }
+
+    pub fn set_master_key(&mut self, key: MasterKey) {
+        self.master_key = Some(key);
     }
 }
 
@@ -170,6 +178,10 @@ impl KvEngine for RocksEngine {
             .parse::<bool>()
             .unwrap());
         can
+    }
+
+    fn get_master_key(&self) -> Option<MasterKey> {
+        self.master_key.clone()
     }
 }
 
