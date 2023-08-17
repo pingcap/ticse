@@ -5102,7 +5102,7 @@ mod tests {
         }
     }
 
-    impl<EK: KvEngine> Default for Registration {
+    impl Default for Registration {
         fn default() -> Self {
             Registration {
                 id: Default::default(),
@@ -5117,7 +5117,7 @@ mod tests {
         }
     }
 
-    impl<EK: KvEngine> Registration {
+    impl Registration {
         fn dup(&self) -> Self {
             Registration {
                 id: self.id,
