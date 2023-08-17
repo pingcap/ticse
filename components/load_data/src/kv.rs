@@ -218,8 +218,9 @@ impl MergeIterator {
             }
             self.duplicated_entries_size += key.len() + self.prev_val.len() + val.len();
             let mut dup_key = self.key_prefix.clone();
+            dup_key.extend_from_slice(key);
             let dup_entry = DuplicateEntry {
-                key: hex::encode(dup_key.extend_from_slice(key)),
+                key: hex::encode(dup_key),
                 values: vec![hex::encode(&self.prev_val[val_base_len..]), val_str],
             };
             self.duplicated_entries.push(dup_entry);
