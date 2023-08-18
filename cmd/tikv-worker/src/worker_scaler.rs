@@ -134,10 +134,10 @@ impl WorkerScaler {
             self.cpu_usages.insert(pod_name, cpu_usage);
             replicas += 1;
         }
-        let cpu_usage_ratio = total_cpu_delta / self.config.sample_interval;
+        let cpu_util_ratio = total_cpu_delta / self.config.sample_interval;
         info!(
-            "total cpu usage ratio: {}, max cpu usage ratio: {}, replicas: {}",
-            cpu_usage_ratio, max_pod_ratio, replicas
+            "total cpu util ratio: {}, max cpu util ratio: {}, replicas: {}",
+            cpu_util_ratio, max_pod_ratio, replicas
         );
         self.cpu_delta_samples
             .push_back((total_cpu_delta, replicas));
@@ -163,7 +163,7 @@ impl WorkerScaler {
         if new_replicas != self.current_replicas {
             info!(
                 "scale tikv-worker to {} replicas, samples: {:?}",
-                new_replicas, self.cpu_usages_samples
+                new_replicas, self.cpu_delta_samples
             );
             self.deploy.update_replica(new_replicas).await?;
         }
