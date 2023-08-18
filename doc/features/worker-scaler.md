@@ -17,8 +17,8 @@ cpu-max-ratio = 0.6
 cpu-min-ratio = 0.4
 sample-interval = 10.0
 max-replicas = 64
+min-replicas = 1
 ```
-
 
 - The `run` option enables the Worker Scaler within a `tikv-worker` process.
 - The Worker Scaler should be enabled on a single instance, typically on the `tikv-api` component.
@@ -27,6 +27,7 @@ max-replicas = 64
 Scaling out occurs when the CPU utilization ratio surpasses `cpu-max-ratio`, while scaling in occurs when it falls below `cpu-min-ratio`.
 - The `sample-interval` option, measured in seconds, determines the frequency at which metrics from `tikv-worker` pods are collected.
 - The `max-replicas` parameter sets the upper limit for the number of replicas.
+- The `min-replicas` parameter sets the lower limit for the number of replicas.
 
 ## Implementation
 

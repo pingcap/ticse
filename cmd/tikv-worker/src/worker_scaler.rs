@@ -37,6 +37,7 @@ pub struct WorkerScalerConfig {
     pub cpu_min_ratio: f64,
     pub sample_interval: f64,
     pub max_replicas: usize,
+    pub min_replicas: usize,
 }
 
 impl Default for WorkerScalerConfig {
@@ -50,6 +51,7 @@ impl Default for WorkerScalerConfig {
             cpu_min_ratio: 0.4,
             sample_interval: 10.0,
             max_replicas: 64,
+            min_replicas: 1,
         }
     }
 }
@@ -69,8 +71,8 @@ pub struct WorkerScaler {
     pods: Box<dyn WorkerPodsApi>,
     deploy: Box<dyn WorkerDeployApi>,
     config: WorkerScalerConfig,
-    cpu_usages: HashMap<String, f64>,
-    cpu_usages_samples: VecDeque<(f64, usize)>, // (cpu_seconds_delta, replicas)
+    cpu_usages: HashMap<String, f64>, // (pod_name, cpu_seconds_accumulated)
+    cpu_delta_samples: VecDeque<(f64, usize)>, // (cpu_seconds_delta, replicas)
     current_replicas: usize,
 }
 
@@ -86,7 +88,7 @@ impl WorkerScaler {
             deploy,
             config: cfg.clone(),
             cpu_usages: HashMap::default(),
-            cpu_usages_samples: VecDeque::default(),
+            cpu_delta_samples: VecDeque::default(),
             current_replicas,
         })
     }
@@ -137,10 +139,10 @@ impl WorkerScaler {
             "total cpu usage ratio: {}, max cpu usage ratio: {}, replicas: {}",
             cpu_usage_ratio, max_pod_ratio, replicas
         );
-        self.cpu_usages_samples
+        self.cpu_delta_samples
             .push_back((total_cpu_delta, replicas));
-        if self.cpu_usages_samples.len() > WORKER_SCALE_IN_SAMPLES {
-            self.cpu_usages_samples.pop_front();
+        if self.cpu_delta_samples.len() > WORKER_SCALE_IN_SAMPLES {
+            self.cpu_delta_samples.pop_front();
         }
         self.current_replicas = self.deploy.get_replica().await?;
         Ok(())
@@ -169,7 +171,7 @@ impl WorkerScaler {
     }
 
     fn last_sample_replica_match_current(&self) -> bool {
-        if let Some(&(_, last_replicas)) = self.cpu_usages_samples.back() {
+        if let Some(&(_, last_replicas)) = self.cpu_delta_samples.back() {
             last_replicas == self.current_replicas
         } else {
             false
@@ -177,7 +179,7 @@ impl WorkerScaler {
     }
 
     fn need_scale_out(&self) -> Option<usize> {
-        let num_samples = self.cpu_usages_samples.len();
+        let num_samples = self.cpu_delta_samples.len();
         if num_samples < WORKER_SCALE_OUT_SAMPLES {
             // didn't get enough data.
             return None;
@@ -188,7 +190,7 @@ impl WorkerScaler {
         }
         let mut samples_total_cpu_delta = 0.0;
         for &(cpu_delta, _) in self
-            .cpu_usages_samples
+            .cpu_delta_samples
             .iter()
             .skip(num_samples - WORKER_SCALE_OUT_SAMPLES)
         {
@@ -199,9 +201,9 @@ impl WorkerScaler {
             }
             samples_total_cpu_delta += cpu_delta;
         }
-        let sample_avg_cpu_usage = samples_total_cpu_delta / WORKER_SCALE_OUT_SAMPLES as f64;
+        let sample_avg_cpu_delta = samples_total_cpu_delta / WORKER_SCALE_OUT_SAMPLES as f64;
         let target_cpu_ratio = self.config.cpu_max_ratio;
-        let target_replicas = sample_avg_cpu_usage / self.config.sample_interval / target_cpu_ratio;
+        let target_replicas = sample_avg_cpu_delta / self.config.sample_interval / target_cpu_ratio;
         if target_replicas <= self.current_replicas as f64 {
             // no need to scale out.
             return None;
@@ -213,12 +215,12 @@ impl WorkerScaler {
     }
 
     fn need_scale_in(&self) -> bool {
-        if self.current_replicas <= 1 {
+        if self.current_replicas <= self.config.min_replicas {
             // no need to scale in.
             return false;
         }
         let mut samples_total_cpu_delta = 0.0;
-        for &(cpu_delta, _) in self.cpu_usages_samples.iter() {
+        for &(cpu_delta, _) in self.cpu_delta_samples.iter() {
             let ratio = cpu_delta / self.config.sample_interval / self.current_replicas as f64;
             if ratio > self.config.cpu_min_ratio {
                 // any sample ratio reached min cpu usage, we will not scale in.
@@ -300,7 +302,7 @@ impl WorkerPodsApi for WorkerPods {
             get_proc_output(proc).await
         };
         let proc_metrics = metrics_string.split('\n').collect::<Vec<_>>();
-        let mut cpu_cores = 2.0;
+        let mut cpu_cores = get_cpu_limit(pod).unwrap_or(2.0);
         let mut cpu_seconds = 0.0;
         for proc_metric in proc_metrics {
             if proc_metric.starts_with("process_cpu_seconds_total") {
@@ -367,6 +369,15 @@ fn metrics_url(pod: &Pod, port: u16) -> Option<String> {
         namespace,
         port
     ))
+}
+
+fn get_cpu_limit(pod: &Pod) -> Option<f64> {
+    let spec = pod.spec.as_ref()?;
+    let container = spec.containers.first()?;
+    let resources = container.resources.as_ref()?;
+    let limits = resources.limits.as_ref()?;
+    let cpu_limit = limits.get("cpu")?;
+    cpu_limit.0.parse::<f64>().ok()
 }
 
 async fn get_proc_output(mut attached: AttachedProcess) -> String {
