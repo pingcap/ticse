@@ -111,7 +111,7 @@ impl WorkerScaler {
         let mut total_cpu_delta = 0.0;
         let mut replicas = 0;
         let mut max_pod_ratio = 0.0;
-        let pods = self.pods.get_pods().await?;
+        let pods = self.pods.get_running_pods().await?;
         for pod in &pods {
             let pod_cpu_usage = self.pods.get_pod_cpu_usage(pod).await;
             if pod_cpu_usage.is_none() {
@@ -239,7 +239,7 @@ impl WorkerScaler {
 
 #[async_trait]
 pub(crate) trait WorkerPodsApi: Send + Sync {
-    async fn get_pods(&self) -> kube::Result<Vec<Pod>>;
+    async fn get_running_pods(&self) -> kube::Result<Vec<Pod>>;
     async fn get_pod_cpu_usage(&self, pod: &Pod) -> Option<f64>;
 }
 
@@ -248,6 +248,7 @@ struct WorkerPods {
     in_cluster: bool,
     http_client: hyper::Client<HttpConnector>,
     port: u16,
+    label: String,
 }
 
 impl WorkerPods {
@@ -259,15 +260,23 @@ impl WorkerPods {
             in_cluster,
             http_client: hyper::Client::new(),
             port: cfg.worker_port,
+            label: cfg.label.clone(),
         }
     }
 }
 
 #[async_trait]
 impl WorkerPodsApi for WorkerPods {
-    async fn get_pods(&self) -> kube::Result<Vec<Pod>> {
-        let list_params = ListParams::default().labels("app.kubernetes.io/name=tikv-worker");
-        let pods = self.pods.list(&list_params).await?;
+    async fn get_running_pods(&self) -> kube::Result<Vec<Pod>> {
+        let list_params = ListParams::default()
+            .labels(self.label.as_str())
+            .timeout(15);
+        let mut pods = self.pods.list(&list_params).await?;
+        pods.items.retain(|p| {
+            p.status.as_ref().map_or(false, |s| {
+                s.phase.as_ref().map_or(false, |p| p == "Running")
+            })
+        });
         Ok(pods.items)
     }
 
@@ -275,7 +284,10 @@ impl WorkerPodsApi for WorkerPods {
         let metrics_url = metrics_url(pod, self.port)?;
         let metrics_string = if self.in_cluster {
             let uri = Uri::from_str(metrics_url.as_str()).unwrap();
-            let resp = self.http_client.get(uri).await.ok()?;
+            let resp_fut = self.http_client.get(uri);
+            let timeout_dur = Duration::from_secs(1);
+            let result = tokio::time::timeout(timeout_dur, resp_fut).await.ok()?;
+            let resp = result.ok()?;
             let body = hyper::body::to_bytes(resp.into_body()).await.ok()?;
             String::from_utf8(body.to_vec()).ok()?
         } else {
@@ -461,7 +473,7 @@ mod tests {
 
     #[async_trait]
     impl WorkerPodsApi for MockWorkerPods {
-        async fn get_pods(&self) -> kube::Result<Vec<Pod>> {
+        async fn get_running_pods(&self) -> kube::Result<Vec<Pod>> {
             let core = self.core.lock().unwrap();
             Ok(core.pods.clone())
         }
