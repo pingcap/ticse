@@ -35,9 +35,14 @@ use crate::{
         sstable::{self, builder::TableBuilderOptions, InMemFile, L0Builder, SsTable},
         InnerKey,
     },
-    Error::{FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor, RemoteCompaction},
+    Error::{
+        CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
+        RemoteCompaction,
+    },
     Iterator, EXTRA_CF, LOCK_CF, WRITE_CF, *,
 };
+
+const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -195,9 +200,6 @@ impl CompactionClient {
         let req = &ctx.req;
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
-            if req.compactor_version >= 3 {
-                return local_compact_v3(&ctx);
-            }
             local_compact(&ctx)
         } else {
             let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -216,9 +218,6 @@ impl CompactionClient {
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         if self.allow_fallback_local {
                             warn!("fall back to local compactor due to error: {:?}", e);
-                            if req.compactor_version >= 3 {
-                                break local_compact_v3(&ctx);
-                            }
                             break local_compact(&ctx);
                         } else {
                             warn!(
@@ -504,7 +503,7 @@ impl Engine {
             Some(CompactionPriority::L1Plus { cf, level, .. }) => {
                 self.trigger_l1_plus_compaction(&shard, cf, level, id_ver)
             }
-            Some(CompactionPriority::Major { .. }) => self.trigger_major_compacton(&shard),
+            Some(CompactionPriority::Major { .. }) => self.trigger_major_compaction(&shard),
             Some(CompactionPriority::DestroyRange) => Some(self.destroy_range(&shard)),
             Some(CompactionPriority::TruncateTs) => self.truncate_ts(&shard).transpose(),
             Some(CompactionPriority::TrimOverBound) => self.trim_over_bound(&shard).transpose(),
@@ -1197,7 +1196,13 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
-    pub(crate) fn trigger_major_compacton(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
+    pub(crate) fn trigger_major_compaction(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
+        if self.opts.compaction_request_version < MAJOR_COMPACTION_MIN_REQUEST_VERSION {
+            return Some(Err(CompactionNotRetryable(format!(
+                "trigger_major_compaction: compaction_request_version must >= {}",
+                MAJOR_COMPACTION_MIN_REQUEST_VERSION
+            ))));
+        }
         let mut req = self.new_compact_request_with_shard(shard, 0, 0);
         let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
@@ -1890,11 +1895,6 @@ pub async fn handle_remote_compaction(
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         tikv_util::set_current_region(ctx.req.shard_id);
-        if ctx.req.compactor_version >= 3 {
-            let result = local_compact_v3(&ctx);
-            tx.send(result).unwrap();
-            return;
-        }
         let result = local_compact(&ctx);
         tx.send(result).unwrap();
     });
@@ -1924,6 +1924,10 @@ pub(crate) struct CompactionCtx {
 }
 
 fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
+    if ctx.req.compactor_version >= 3 {
+        return local_compact_v3(ctx);
+    }
+
     let req = &ctx.req;
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(req.shard_id);
@@ -3032,6 +3036,9 @@ impl CompactRunner {
             }
             Some(Err(FallbackLocalCompactorDisabled)) => {
                 error!("shard {} local compaction disabled, no need retry", tag);
+            }
+            Some(Err(CompactionNotRetryable(e))) => {
+                error!("shard {} compaction failed {}, not retryable", tag, e);
             }
             Some(Err(e)) => {
                 error!("shard {} compaction failed {}, retrying", tag, e);
