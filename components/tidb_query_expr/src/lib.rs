@@ -641,6 +641,7 @@ fn map_expr_node_to_rpn_func(expr: &Expr) -> Result<RpnFnMeta> {
         ScalarFuncSig::JsonValidJsonSig => json_valid_fn_meta(),
         ScalarFuncSig::JsonValidStringSig => json_valid_fn_meta(),
         ScalarFuncSig::JsonValidOthersSig => json_valid_fn_meta(),
+        ScalarFuncSig::JsonMemberOfSig => member_of_fn_meta(),
 
         // impl_vec
         ScalarFuncSig::VecAsTextSig => vec_as_text_fn_meta(),
