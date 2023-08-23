@@ -803,7 +803,7 @@ impl<'a> PeerMsgHandler<'a> {
             let kv = &self.ctx.global.engines.kv;
             let check_result = kv.check_merge(id, version, target_id, target_version)?;
 
-            // When merge different regions of different keyspace, the validity depends on
+            // When merge different regions of different keyspaces, the validity depends on
             // PD. TiKV will not perform extra checking.
             info!("check_merge_proposal, {:?}", check_result);
             let CheckMergeResult {

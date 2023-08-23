@@ -308,7 +308,7 @@ impl ApiV2 {
     /// For keys of ApiV2 (including Raw and Txn), they are in the same keyspace
     /// only when the keyspace_id are equal.
     ///
-    /// For keys of ApiV1 (including Unknown and TiDB), consider them as in the
+    /// For keys of ApiV1 (including Unknown and TiDB), consider they are in the
     /// same keyspace.
     pub fn is_belongs_to_same_keyspace(first_key: &[u8], second_key: &[u8]) -> bool {
         match (

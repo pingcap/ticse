@@ -238,8 +238,10 @@ impl Engine {
         self.prepare_update_shard_version(&old_shard, sequence);
         let source_snap = source.get_snapshot();
 
-        let (clear_source, clear_target) =
-            ShardMeta::clear_region_data_on_merge(&source_snap.outer_start, &old_shard.outer_start);
+        let (clear_source, clear_target) = ShardMeta::need_clear_region_data_on_merge(
+            &source_snap.outer_start,
+            &old_shard.outer_start,
+        );
 
         if clear_target {
             info!(
@@ -271,6 +273,10 @@ impl Engine {
         );
 
         if !clear_source {
+            if clear_target {
+                new_shard.range.inner_key_off = source_snap.inner_key_off as usize;
+            }
+
             // merge source DEL_PREFIXES_KEY to new shard
             let source_del_prefixes =
                 get_shard_property(DEL_PREFIXES_KEY, source_snap.get_properties())
@@ -279,7 +285,7 @@ impl Engine {
             if let Some(new_del_prefixes) = merge_del_prefixes_if_needed(
                 source_del_prefixes,
                 old_del_prefixes,
-                old_shard.range.inner_key_off,
+                source_snap.inner_key_off as usize,
             ) {
                 new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
             }

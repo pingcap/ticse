@@ -844,8 +844,10 @@ impl ShardMeta {
     }
 
     pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
-        let (clear_source, clear_target) =
-            Self::clear_region_data_on_merge(&source.range.outer_start, &self.range.outer_start);
+        let (clear_source, clear_target) = Self::need_clear_region_data_on_merge(
+            &source.range.outer_start,
+            &self.range.outer_start,
+        );
 
         // Include the max_ts and source files in the parent for future initial flush.
         self.max_ts = std::cmp::max(self.max_ts, source.max_ts);
@@ -870,6 +872,11 @@ impl ShardMeta {
             }
             for (&id, source_file) in &source.files {
                 self.files.insert(id, source_file.clone());
+            }
+
+            if clear_target {
+                parent.range.inner_key_off = source.range.inner_key_off;
+                self.range.inner_key_off = source.range.inner_key_off;
             }
 
             // merge DEL_PREFIXES_KEY from source if needed
@@ -903,8 +910,7 @@ impl ShardMeta {
         self.seq = sequence;
     }
 
-    /// `clear_region_data_on_merge` return whether to clear the data of source
-    /// and/or target regions.
+    /// Whether to clear the data of source and/or target regions.
     ///
     /// Merging regions of different keyspace only happens when the keyspace(s)
     /// has been deleted. The validity of which was ensured by PD.
@@ -913,7 +919,7 @@ impl ShardMeta {
     ///
     /// Otherwise, as SSTs in keyspace do not have prefix (when enable key
     /// offset), the merged SSTs will violate data correctness.
-    pub fn clear_region_data_on_merge(
+    pub fn need_clear_region_data_on_merge(
         source_outer_start: &[u8],
         target_outer_start: &[u8],
     ) -> (bool /* clear_source */, bool /* clear_target */) {

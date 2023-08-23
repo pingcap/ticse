@@ -336,7 +336,6 @@ fn region_merge_keyspaces(enable_inner_key_offset: bool) {
 
     let mut client_v1 = cluster.new_client_opt(true, kvrpcpb::ApiVersion::V1);
     let mut client = cluster.new_client();
-    let pd_client = cluster.get_pd_client();
     // 1. Generate 1 APIv1 region and 2 keyspace region.
     // 2. Put some keys to the regions.
     // 3. Merge the 2 keyspaces and check the result.
@@ -364,6 +363,7 @@ fn region_merge_keyspaces(enable_inner_key_offset: bool) {
         key.extend_from_slice(i.to_string().as_bytes());
         key
     };
+
     // put some APIv1 keys
     client_v1.put_kv(0..10, i_to_key_v1, i_to_val);
     let ref_store = client_v1.dump_ref_store();
@@ -371,11 +371,7 @@ fn region_merge_keyspaces(enable_inner_key_offset: bool) {
     client.put_kv(0..100, generate_ks100_ext_key, i_to_val);
     client.put_kv(0..100, generate_ks101_ext_key, i_to_val);
 
-    let mut regions = pd_client.get_all_regions();
-    regions.sort_by(|a, b| a.get_start_key().cmp(b.get_start_key()));
-
     client.try_merge(&ks100, &ks101);
-
     // the 2 keyspaces are merged and cleared.
     cluster.wait_pd_region_count(3);
     let snap = cluster.get_snap(node_id, &ks100);

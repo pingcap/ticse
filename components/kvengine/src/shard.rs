@@ -1588,7 +1588,7 @@ impl fmt::Debug for ShardRange {
             )
             .field(
                 "outer_end",
-                &log_wrappers::hex_encode_upper(&self.outer_start),
+                &log_wrappers::hex_encode_upper(&self.outer_end),
             )
             .field("inner_key_off", &self.inner_key_off)
             .finish()

@@ -77,7 +77,7 @@ pub(crate) fn i_to_val(i: usize) -> Vec<u8> {
     format!("val_{:03}", i).into_bytes().repeat(3)
 }
 
-/// `i` to key of API v1 (TiDB metas)
+/// Generate keys of API v1 (TiDB metas)
 pub(crate) fn i_to_key_v1(i: usize) -> Vec<u8> {
     format!("m_{:03}", i).into_bytes()
 }
