@@ -347,7 +347,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
+                // Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let quota_limiter = self.quota_limiter.clone();
                 let remote_req = RemoteAnalysisRequest {
