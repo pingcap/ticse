@@ -4,7 +4,7 @@ use std::{cmp::max, collections::HashMap, iter::Iterator};
 
 use api_version::{
     api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN},
-    ApiV2,
+    ApiV2, KeyMode, KvFormat,
 };
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
@@ -844,13 +844,27 @@ impl ShardMeta {
     }
 
     pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
-        let is_same_keyspace_merge =
-            ApiV2::is_belongs_to_same_keyspace(&self.range.outer_start, &source.range.outer_start);
+        let (clear_source, clear_target) =
+            Self::clear_region_data_on_merge(&source.range.outer_start, &self.range.outer_start);
+
         // Include the max_ts and source files in the parent for future initial flush.
         self.max_ts = std::cmp::max(self.max_ts, source.max_ts);
         let mut parent = self.clone();
 
-        if is_same_keyspace_merge {
+        if clear_target {
+            info!(
+                "{} clear data of target region on merge, target: {:?}",
+                self.tag(),
+                self.range,
+            );
+
+            // clear all files if exists
+            parent.files.clear();
+            self.files.clear();
+            // remove DEL_PREFIXES_KEY property if exists
+            self.del_property(DEL_PREFIXES_KEY);
+        }
+        if !clear_source {
             for (&id, source_file) in &source.files {
                 parent.files.insert(id, source_file.clone());
             }
@@ -869,12 +883,11 @@ impl ShardMeta {
                 self.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
             }
         } else {
-            // clear all files if exists
-            parent.files.clear();
-            self.files.clear();
-
-            // remove DEL_PREFIXES_KEY property if exists
-            self.del_property(DEL_PREFIXES_KEY);
+            info!(
+                "{} clear data of source region on merge, source: {:?}",
+                self.tag(),
+                source.range,
+            );
         }
 
         if self.range.outer_end == source.range.outer_start {
@@ -888,6 +901,33 @@ impl ShardMeta {
         self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
+    }
+
+    /// `clear_region_data_on_merge` return whether to clear the data of source
+    /// and/or target regions.
+    ///
+    /// Merging regions of different keyspace only happens when the keyspace(s)
+    /// has been deleted. The validity of which was ensured by PD.
+    ///
+    /// In this condition, we must clear the data of region in keyspace.
+    ///
+    /// Otherwise, as SSTs in keyspace do not have prefix (when enable key
+    /// offset), the merged SSTs will violate data correctness.
+    pub fn clear_region_data_on_merge(
+        source_outer_start: &[u8],
+        target_outer_start: &[u8],
+    ) -> (bool /* clear_source */, bool /* clear_target */) {
+        let is_same_keyspace_merge =
+            ApiV2::is_belongs_to_same_keyspace(source_outer_start, target_outer_start);
+        let clear_region = |key: &[u8]| -> bool {
+            let key_mode = ApiV2::parse_key_mode(key);
+            let in_keyspace = key_mode == KeyMode::Txn || key_mode == KeyMode::Raw;
+            !is_same_keyspace_merge && in_keyspace
+        };
+        (
+            clear_region(source_outer_start),
+            clear_region(target_outer_start),
+        )
     }
 }
 

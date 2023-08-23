@@ -3,6 +3,7 @@
 use std::{
     cmp,
     collections::HashMap,
+    fmt,
     iter::Iterator,
     ops::Deref,
     sync::{
@@ -760,7 +761,7 @@ impl Shard {
         &[]
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) fn _is_empty(&self) -> bool {
         let data = self.get_data();
         if data.mem_tbls.iter().any(|mem_tbl| !mem_tbl.is_empty()) {
             return false;
@@ -1444,16 +1445,6 @@ impl DeletePrefixes {
         }
     }
 
-    pub(crate) fn cover_full_keyspace(&self, keyspace_prefix: &[u8]) -> bool {
-        let inner_key_off = self.inner_key_off;
-        self.prefixes.iter().any(|p| {
-            if inner_key_off >= p.len() {
-                return true;
-            }
-            keyspace_prefix.starts_with(p.as_slice())
-        })
-    }
-
     pub(crate) fn cover_prefix(&self, inner_prefix: InnerKey<'_>) -> bool {
         let inner_key_off = self.inner_key_off;
         self.prefixes.iter().any(|p| {
@@ -1585,6 +1576,22 @@ impl ShardRange {
 
     pub(crate) fn prefix(&self) -> &[u8] {
         &self.outer_start[..self.inner_key_off]
+    }
+}
+
+impl fmt::Debug for ShardRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardRange")
+            .field(
+                "outer_start",
+                &log_wrappers::hex_encode_upper(&self.outer_start),
+            )
+            .field(
+                "outer_end",
+                &log_wrappers::hex_encode_upper(&self.outer_start),
+            )
+            .field("inner_key_off", &self.inner_key_off)
+            .finish()
     }
 }
 

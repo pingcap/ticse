@@ -803,13 +803,12 @@ impl<'a> PeerMsgHandler<'a> {
             let kv = &self.ctx.global.engines.kv;
             let check_result = kv.check_merge(id, version, target_id, target_version)?;
 
+            // When merge different regions of different keyspace, the validity depends on
+            // PD. TiKV will not perform extra checking.
             info!("check_merge_proposal, {:?}", check_result);
             let CheckMergeResult {
                 source_overbound,
                 target_overbound,
-                is_same_keyspace,
-                source_is_empty,
-                target_is_empty,
             } = check_result;
 
             if source_overbound || target_overbound {
@@ -830,25 +829,6 @@ impl<'a> PeerMsgHandler<'a> {
                     "shards have over bound data, source:{source_overbound}, target:{target_overbound}"
                 ))
                 .into());
-            }
-
-            if !is_same_keyspace {
-                // If shards have data that not covered by del_prefixes, reject merge.
-                // Otherwise, the data covered by del_prefixes will be automatically deleted in
-                // commit_merge phase.
-                if !source_is_empty || !target_is_empty {
-                    return Err(kvengine::Error::CheckMerge(format!(
-                        "shards have remaing data with different keyspace, source:{:?}, target:{:?}",
-                        IdVer::new(id, version),
-                        IdVer::new(target_id, target_version)
-                    ))
-                    .into());
-                }
-                info!(
-                    "shards data will be cleared, source:{:?}, target:{:?}",
-                    IdVer::new(id, version),
-                    IdVer::new(target_id, target_version)
-                );
             }
         } else if admin_req.has_commit_merge() {
             let source_region = msg.get_admin_request().get_commit_merge().get_source();
