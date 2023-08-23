@@ -761,6 +761,11 @@ impl Shard {
         &[]
     }
 
+    /// Whether the shard is empty.
+    ///
+    /// NOTE: use with caution.
+    /// The empty status of shard is not reliable, as the applying to kvengine
+    /// would be late.
     pub(crate) fn _is_empty(&self) -> bool {
         let data = self.get_data();
         if data.mem_tbls.iter().any(|mem_tbl| !mem_tbl.is_empty()) {

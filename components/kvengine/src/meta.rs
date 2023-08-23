@@ -874,6 +874,7 @@ impl ShardMeta {
                 self.files.insert(id, source_file.clone());
             }
 
+            // `inner_key_off` will be different when merge regions of different keyspaces.
             if clear_target {
                 parent.range.inner_key_off = source.range.inner_key_off;
                 self.range.inner_key_off = source.range.inner_key_off;
@@ -912,7 +913,7 @@ impl ShardMeta {
 
     /// Whether to clear the data of source and/or target regions.
     ///
-    /// Merging regions of different keyspace only happens when the keyspace(s)
+    /// Merging regions of different keyspaces only happens when the keyspace(s)
     /// has been deleted. The validity of which was ensured by PD.
     ///
     /// In this condition, we must clear the data of region in keyspace.

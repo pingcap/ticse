@@ -250,7 +250,7 @@ impl Engine {
                 old_shard.range,
             );
             old_shard.set_property(DEL_PREFIXES_KEY, &[]);
-            old_shard.set_data(ShardData::new_empty(old_shard.range.clone()))
+            old_shard.set_data(ShardData::new_empty(old_shard.range.clone()));
         }
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 
@@ -274,6 +274,7 @@ impl Engine {
 
         if !clear_source {
             if clear_target {
+                // `inner_key_off` will be different when merge regions of different keyspaces.
                 new_shard.range.inner_key_off = source_snap.inner_key_off as usize;
             }
 
