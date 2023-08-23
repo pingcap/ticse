@@ -2,10 +2,7 @@
 
 use std::{cmp::max, collections::HashMap, iter::Iterator};
 
-use api_version::{
-    api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN},
-    ApiV2, KeyMode, KvFormat,
-};
+use api_version::api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use protobuf::Message;
@@ -844,10 +841,8 @@ impl ShardMeta {
     }
 
     pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
-        let (clear_source, clear_target) = Self::need_clear_region_data_on_merge(
-            &source.range.outer_start,
-            &self.range.outer_start,
-        );
+        let (clear_source, clear_target) =
+            need_clear_region_data_on_merge(&source.range.outer_start, &self.range.outer_start);
 
         // Include the max_ts and source files in the parent for future initial flush.
         self.max_ts = std::cmp::max(self.max_ts, source.max_ts);
@@ -909,32 +904,6 @@ impl ShardMeta {
         self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
-    }
-
-    /// Whether to clear the data of source and/or target regions.
-    ///
-    /// Merging regions of different keyspaces only happens when the keyspace(s)
-    /// has been deleted. The validity of which was ensured by PD.
-    ///
-    /// In this condition, we must clear the data of region in keyspace.
-    ///
-    /// Otherwise, as SSTs in keyspace do not have prefix (when enable key
-    /// offset), the merged SSTs will violate data correctness.
-    pub fn need_clear_region_data_on_merge(
-        source_outer_start: &[u8],
-        target_outer_start: &[u8],
-    ) -> (bool /* clear_source */, bool /* clear_target */) {
-        let is_same_keyspace_merge =
-            ApiV2::is_belongs_to_same_keyspace(source_outer_start, target_outer_start);
-        let clear_region = |key: &[u8]| -> bool {
-            let key_mode = ApiV2::parse_key_mode(key);
-            let in_keyspace = key_mode == KeyMode::Txn || key_mode == KeyMode::Raw;
-            !is_same_keyspace_merge && in_keyspace
-        };
-        (
-            clear_region(source_outer_start),
-            clear_region(target_outer_start),
-        )
     }
 }
 

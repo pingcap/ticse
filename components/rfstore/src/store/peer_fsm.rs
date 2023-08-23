@@ -803,12 +803,12 @@ impl<'a> PeerMsgHandler<'a> {
             let kv = &self.ctx.global.engines.kv;
             let check_result = kv.check_merge(id, version, target_id, target_version)?;
 
-            // When merge different regions of different keyspaces, the validity depends on
-            // PD. TiKV will not perform extra checking.
             info!("check_merge_proposal, {:?}", check_result);
             let CheckMergeResult {
                 source_overbound,
                 target_overbound,
+                source_require_empty,
+                target_require_empty,
             } = check_result;
 
             if source_overbound || target_overbound {
@@ -827,6 +827,23 @@ impl<'a> PeerMsgHandler<'a> {
                 self.trigger_trim_over_bound(version, parameter);
                 return Err(kvengine::Error::CheckMerge(format!(
                     "shards have over bound data, source:{source_overbound}, target:{target_overbound}"
+                ))
+                .into());
+            }
+
+            // Shards are required to be empty when they are from different keyspaces.
+            // As SSTs have no prefix, merge SSTs from different keyspaces will violate
+            // correctness.
+            // Also note that the empty status of shard is not reliable, so on commit merge,
+            // the data will be cleared in this scene.
+            // The checking here is just for more safety.
+            if source_require_empty || target_require_empty {
+                return Err(kvengine::Error::CheckMerge(format!(
+                    "shards from different keyspaces require to be empty, source:{:?}: {:?}, target:{:?}: {:?}",
+                    IdVer::new(id, version),
+                    region,
+                    IdVer::new(target_id, target_version),
+                    target_region,
                 ))
                 .into());
             }

@@ -766,7 +766,7 @@ impl Shard {
     /// NOTE: use with caution.
     /// The empty status of shard is not reliable, as the applying to kvengine
     /// would be late.
-    pub(crate) fn _is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         let data = self.get_data();
         if data.mem_tbls.iter().any(|mem_tbl| !mem_tbl.is_empty()) {
             return false;
@@ -1448,6 +1448,16 @@ impl DeletePrefixes {
             schedule_at: scheduled_at,
             inner_key_off,
         }
+    }
+
+    pub(crate) fn cover_full_keyspace(&self, keyspace_prefix: &[u8]) -> bool {
+        let inner_key_off = self.inner_key_off;
+        self.prefixes.iter().any(|p| {
+            if inner_key_off >= p.len() {
+                return true;
+            }
+            keyspace_prefix.starts_with(p.as_slice())
+        })
     }
 
     pub(crate) fn cover_prefix(&self, inner_prefix: InnerKey<'_>) -> bool {

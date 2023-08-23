@@ -336,10 +336,12 @@ fn region_merge_keyspaces(enable_inner_key_offset: bool) {
 
     let mut client_v1 = cluster.new_client_opt(true, kvrpcpb::ApiVersion::V1);
     let mut client = cluster.new_client();
-    // 1. Generate 1 APIv1 region and 2 keyspace region.
+    // 1. Generate 1 APIv1 region and 2 keyspace regions.
     // 2. Put some keys to the regions.
-    // 3. Merge the 2 keyspaces and check the result.
-    // 4. Merge the APIv1 region and keyspace region, and check the result.
+    // 3. 2 keyspaces can not merge with data.
+    // 4. Destroy range in each keyspace region.
+    // 5. Merge the 2 keyspaces and check the result.
+    // 6. Merge the APIv1 region and keyspace region, and check the result.
     let (ks100, ks101, ks102) = (
         get_keyspace_prefix(100),
         get_keyspace_prefix(101),
@@ -372,14 +374,27 @@ fn region_merge_keyspaces(enable_inner_key_offset: bool) {
     client.put_kv(0..100, generate_ks101_ext_key, i_to_val);
 
     client.try_merge(&ks100, &ks101);
-    // the 2 keyspaces are merged and cleared.
+    // the 2 keyspaces can not merge with data
+    cluster.wait_pd_region_count(4);
+
+    // destroy range in both keyspace
+    let store_id = cluster.get_stores()[0];
+    destroy_range(&mut client, store_id, &ks100);
+    destroy_range(&mut client, store_id, &ks101);
+    let snap = cluster.get_snap(node_id, &ks100);
+    assert!(!snap.has_data_in_prefix(&ks100));
+    let snap = cluster.get_snap(node_id, &ks101);
+    assert!(!snap.has_data_in_prefix(&ks101));
+
+    client.try_merge(&ks100, &ks101);
+    // wait for region merge
     cluster.wait_pd_region_count(3);
     let snap = cluster.get_snap(node_id, &ks100);
     assert!(!snap.has_data_in_prefix(&ks100));
     let snap = cluster.get_snap(node_id, &ks101);
     assert!(!snap.has_data_in_prefix(&ks101));
 
-    // merge APIv1 & APIv2 regions.
+    // merge APIv1 & keyspace region.
     client.try_merge(&[], &ks100);
     cluster.wait_pd_region_count(2);
     client_v1
