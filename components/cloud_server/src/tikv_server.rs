@@ -632,6 +632,7 @@ impl TikvServer {
             self.system.take().unwrap(),
             &server_config.value().clone(),
             raft_store,
+            &self.config.security,
             self.pd_client.clone(),
             self.background_worker.clone(),
         );

@@ -1837,6 +1837,7 @@ impl Default for MetricConfig {
         }
     }
 }
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -3545,13 +3546,12 @@ impl TikvConfig {
         unrecognized_keys: Option<&mut Vec<String>>,
     ) -> Result<Self, Box<dyn Error>> {
         let s = fs::read_to_string(path)?;
-        let mut deserializer = toml::Deserializer::new(&s);
+        let deserializer = toml::Deserializer::new(&s);
         let mut cfg = if let Some(keys) = unrecognized_keys {
-            serde_ignored::deserialize(&mut deserializer, |key| keys.push(key.to_string()))
+            serde_ignored::deserialize(deserializer, |key| keys.push(key.to_string()))
         } else {
-            <TikvConfig as serde::Deserialize>::deserialize(&mut deserializer)
+            <TikvConfig as serde::Deserialize>::deserialize(deserializer)
         }?;
-        deserializer.end()?;
         cfg.cfg_path = path.display().to_string();
         Ok(cfg)
     }
@@ -5293,7 +5293,7 @@ mod tests {
         assert_eq!(
             get_background_job_limits_impl(
                 1, // cpu_num
-                &KVDB_DEFAULT_BACKGROUND_JOB_LIMITS
+                &KVDB_DEFAULT_BACKGROUND_JOB_LIMITS,
             ),
             BackgroundJobLimits {
                 max_background_jobs: 2,
@@ -5305,7 +5305,7 @@ mod tests {
         assert_eq!(
             get_background_job_limits_impl(
                 1, // cpu_num
-                &RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS
+                &RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS,
             ),
             BackgroundJobLimits {
                 max_background_jobs: 2,
@@ -5318,7 +5318,7 @@ mod tests {
         assert_eq!(
             get_background_job_limits_impl(
                 2, // cpu_num
-                &KVDB_DEFAULT_BACKGROUND_JOB_LIMITS
+                &KVDB_DEFAULT_BACKGROUND_JOB_LIMITS,
             ),
             BackgroundJobLimits {
                 max_background_jobs: 2,
@@ -5330,7 +5330,7 @@ mod tests {
         assert_eq!(
             get_background_job_limits_impl(
                 2, // cpu_num
-                &RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS
+                &RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS,
             ),
             BackgroundJobLimits {
                 max_background_jobs: 2,
@@ -5343,7 +5343,7 @@ mod tests {
         assert_eq!(
             get_background_job_limits_impl(
                 4, // cpu_num
-                &KVDB_DEFAULT_BACKGROUND_JOB_LIMITS
+                &KVDB_DEFAULT_BACKGROUND_JOB_LIMITS,
             ),
             BackgroundJobLimits {
                 max_background_jobs: 3,
@@ -5355,7 +5355,7 @@ mod tests {
         assert_eq!(
             get_background_job_limits_impl(
                 4, // cpu_num
-                &RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS
+                &RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS,
             ),
             BackgroundJobLimits {
                 max_background_jobs: 3,
@@ -5368,7 +5368,7 @@ mod tests {
         assert_eq!(
             get_background_job_limits_impl(
                 8, // cpu_num
-                &KVDB_DEFAULT_BACKGROUND_JOB_LIMITS
+                &KVDB_DEFAULT_BACKGROUND_JOB_LIMITS,
             ),
             BackgroundJobLimits {
                 max_background_jobs: 7,
@@ -5380,7 +5380,7 @@ mod tests {
         assert_eq!(
             get_background_job_limits_impl(
                 8, // cpu_num
-                &RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS
+                &RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS,
             ),
             RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS,
         );
@@ -5388,14 +5388,14 @@ mod tests {
         assert_eq!(
             get_background_job_limits_impl(
                 16, // cpu_num
-                &KVDB_DEFAULT_BACKGROUND_JOB_LIMITS
+                &KVDB_DEFAULT_BACKGROUND_JOB_LIMITS,
             ),
             KVDB_DEFAULT_BACKGROUND_JOB_LIMITS,
         );
         assert_eq!(
             get_background_job_limits_impl(
                 16, // cpu_num
-                &RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS
+                &RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS,
             ),
             RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS,
         );

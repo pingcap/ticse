@@ -29,7 +29,7 @@ use kvproto::{
         ReportBucketsResponse, ResponseHeader,
     },
 };
-use security::SecurityManager;
+use security::{Address, Endpoint, SecurityManager};
 use tikv_util::{
     box_err, debug, error, info, slow_log, time::Instant, timer::GLOBAL_TIMER_HANDLE, warn, Either,
     HandyRwLock,
@@ -41,14 +41,16 @@ use super::{
     Result, REQUEST_TIMEOUT,
 };
 
-const RETRY_INTERVAL: Duration = Duration::from_secs(1); // 1s
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+// 1s
 const MAX_RETRY_TIMES: u64 = 5;
 // The max duration when retrying to connect to leader. No matter if the
 // MAX_RETRY_TIMES is reached.
 const MAX_RETRY_DURATION: Duration = Duration::from_secs(10);
 
 // FIXME: Use a request-independent way to handle reconnection.
-const GLOBAL_RECONNECT_INTERVAL: Duration = Duration::from_millis(100); // 0.1s
+const GLOBAL_RECONNECT_INTERVAL: Duration = Duration::from_millis(100);
+// 0.1s
 pub const REQUEST_RECONNECT_INTERVAL: Duration = Duration::from_secs(1); // 1s
 
 #[derive(Clone)]
@@ -605,7 +607,8 @@ impl PdConnector {
                 .keepalive_timeout(Duration::from_secs(3))
                 .max_reconnect_backoff(Duration::from_secs(5))
                 .initial_reconnect_backoff(Duration::from_secs(1));
-            self.security_mgr.connect(cb, addr_trim)
+            self.security_mgr
+                .connect(cb, Address::new(addr_trim, Endpoint::Pd))
         };
         fail_point!("cluster_id_is_not_ready", |_| {
             Ok((
@@ -660,8 +663,8 @@ impl PdConnector {
                                 if r.has_leader() {
                                     return Ok(r);
                                 }
-                            // Try next endpoint if PD server returns the
-                            // cluster id is zero without any error.
+                                // Try next endpoint if PD server returns the
+                                // cluster id is zero without any error.
                             } else if new_cluster_id == 0 {
                                 error!("{} connect success, but cluster id is not ready", ep);
                             } else {

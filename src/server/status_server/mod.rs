@@ -2,6 +2,7 @@
 
 /// Provides profilers for TiKV.
 pub mod profile;
+
 use std::{
     error::Error as StdError,
     marker::PhantomData,
@@ -652,9 +653,9 @@ where
             AddrIncoming::bind(&addr)
         }?;
         self.addr = Some(incoming.local_addr());
-        if !self.security_config.cert_path.is_empty()
-            && !self.security_config.key_path.is_empty()
-            && !self.security_config.ca_path.is_empty()
+        if !self.security_config.tls.cert_path.is_empty()
+            && !self.security_config.tls.key_path.is_empty()
+            && !self.security_config.tls.ca_path.is_empty()
         {
             let tls_incoming = tls_incoming(self.security_config.clone(), incoming)?;
             let server = Server::builder(tls_incoming);
@@ -713,9 +714,9 @@ fn check_cert(security_config: Arc<SecurityConfig>, cert: Option<X509>) -> bool 
 
 fn tls_acceptor(security_config: &SecurityConfig) -> Result<SslAcceptor> {
     let mut acceptor = SslAcceptor::mozilla_modern(SslMethod::tls())?;
-    acceptor.set_ca_file(&security_config.ca_path)?;
-    acceptor.set_certificate_chain_file(&security_config.cert_path)?;
-    acceptor.set_private_key_file(&security_config.key_path, SslFiletype::PEM)?;
+    acceptor.set_ca_file(&security_config.tls.ca_path)?;
+    acceptor.set_certificate_chain_file(&security_config.tls.cert_path)?;
+    acceptor.set_private_key_file(&security_config.tls.key_path, SslFiletype::PEM)?;
     if !security_config.cert_allowed_cn.is_empty() {
         acceptor.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
     }

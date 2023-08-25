@@ -64,13 +64,13 @@ fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
         config.pd.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
     }
     if args.cacert.exists() {
-        config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
+        config.security.tls.ca_path = args.cacert.to_str().unwrap().to_owned();
     }
     if args.cert.exists() {
-        config.security.cert_path = args.cert.to_str().unwrap().to_owned();
+        config.security.tls.cert_path = args.cert.to_str().unwrap().to_owned();
     }
     if args.key.exists() {
-        config.security.key_path = args.key.to_str().unwrap().to_owned();
+        config.security.tls.key_path = args.key.to_str().unwrap().to_owned();
     }
     config.skip_keyspace_meta = args.skip_keyspace_meta;
     if args.tolerate_err > 0 {

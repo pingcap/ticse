@@ -76,7 +76,7 @@ impl<C: PdMocker + Send + Sync + 'static> Server<C> {
         );
         let mut sb = ServerBuilder::new(env).register_service(service);
         for (host, port) in eps {
-            sb = mgr.bind(sb, &host, port);
+            sb = mgr.bind(sb, &host, port).unwrap();
         }
 
         let mut server = sb.build().unwrap();

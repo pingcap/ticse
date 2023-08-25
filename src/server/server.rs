@@ -159,7 +159,7 @@ where
                 .channel_args(channel_args)
                 .register_service(create_tikv(kv_service))
                 .register_service(create_health(health_service.clone()));
-            sb = security_mgr.bind(sb, &ip, addr.port());
+            sb = security_mgr.bind(sb, &ip, addr.port())?;
             Either::Left(sb)
         };
 

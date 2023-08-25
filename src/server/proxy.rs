@@ -19,7 +19,7 @@ use std::{
 use collections::HashMap;
 use grpcio::{CallOption, Channel, ChannelBuilder, Environment, MetadataBuilder, RpcContext};
 use kvproto::tikvpb::TikvClient;
-use security::SecurityManager;
+use security::{Address, Endpoint, SecurityManager};
 
 use crate::server::Config;
 
@@ -96,7 +96,7 @@ impl ClientPool {
                     .keepalive_time(cfg.grpc_keepalive_time.into())
                     .keepalive_timeout(cfg.grpc_keepalive_timeout.into())
                     .raw_cfg_int(CString::new("connection id").unwrap(), self.last_pos as i32);
-                let ch = mgr.connect(cb, addr);
+                let ch = mgr.connect(cb, Address::new(addr, Endpoint::Tikv));
                 let client = Client {
                     client: TikvClient::new(ch.clone()),
                     channel: ch,

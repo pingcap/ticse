@@ -13,7 +13,7 @@ use hyper::Body;
 use kvengine::{EngineStats, ShardStats, ShardTruncateTsStats};
 use kvproto::metapb::Store;
 use pd_client::PdClient;
-use security::SecurityConfig;
+use security::{Endpoint, SecurityConfig, TlsOptions};
 use slog_global::{error, info};
 use tikv_client::transaction::{Client as TiKVClient, ResolveLocksOptions};
 use tikv_util::time::Instant;
@@ -273,14 +273,16 @@ async fn resolve_async_commit_locks(
     config: &TruncateTsConfig,
     range: Option<(Vec<u8>, Vec<u8>)>,
 ) -> Result<()> {
-    let tikv_client_config = if config.security.ca_path.is_empty() {
-        tikv_client::Config::default()
-    } else {
-        tikv_client::Config::default().with_security(
-            config.security.ca_path.clone(),
-            config.security.cert_path.clone(),
-            config.security.key_path.clone(),
-        )
+    let tikv_client_config = match config.security.tls.options {
+        TlsOptions::Disabled => tikv_client::Config::default(),
+        TlsOptions::Permissive(ref c) if !c.allowed_endpoints.contains(&Endpoint::Tikv) => {
+            tikv_client::Config::default()
+        }
+        _ => tikv_client::Config::default().with_security(
+            config.security.tls.ca_path.clone(),
+            config.security.tls.cert_path.clone(),
+            config.security.tls.key_path.clone(),
+        ),
     };
     let tikv_client = TiKVClient::new_with_config(
         config.pd.endpoints.clone(),

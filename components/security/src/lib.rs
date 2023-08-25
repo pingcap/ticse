@@ -7,6 +7,8 @@ use std::{
     error::Error,
     fs::{self, File},
     io::Read,
+    net::{AddrParseError, SocketAddr},
+    str::FromStr,
     sync::{Arc, Mutex},
     time::SystemTime,
 };
@@ -26,10 +28,7 @@ use kvproto::encryptionpb::MasterKeyKms;
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct SecurityConfig {
-    // SSL configs.
-    pub ca_path: String,
-    pub cert_path: String,
-    pub key_path: String,
+    pub tls: TlsConfig,
     // Test purpose only.
     #[serde(skip)]
     pub override_ssl_target: String,
@@ -37,6 +36,42 @@ pub struct SecurityConfig {
     pub redact_info_log: Option<bool>,
     pub encryption: EncryptionConfig,
     pub master_key: cloud_encryption::MasterKeyConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct TlsConfig {
+    pub options: TlsOptions,
+    pub ca_path: String,
+    pub cert_path: String,
+    pub key_path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(tag = "mode")]
+#[serde(rename_all = "kebab-case")]
+pub enum TlsOptions {
+    #[default]
+    Disabled,
+    Permissive(PermissiveConfig),
+    Strict,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct PermissiveConfig {
+    pub addr: String,
+    pub allowed_endpoints: HashSet<Endpoint>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum Endpoint {
+    #[default]
+    Tikv,
+    Pd,
 }
 
 /// Checks and opens key file. Returns `Ok(None)` if the path is empty.
@@ -92,13 +127,19 @@ pub struct ClientSuite {
 impl SecurityConfig {
     /// Validates ca, cert and private key.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        check_key_file("ca key", &self.ca_path)?;
-        check_key_file("cert key", &self.cert_path)?;
-        check_key_file("private key", &self.key_path)?;
+        if self.tls.options == TlsOptions::Disabled {
+            return Ok(());
+        }
+
+        let ca_path = &self.tls.ca_path;
+        let cert_path = &self.tls.cert_path;
+        let key_path = &self.tls.key_path;
+        check_key_file("ca key", ca_path)?;
+        check_key_file("cert key", cert_path)?;
+        check_key_file("private key", key_path)?;
+
         // TODO: validate whether ca, cert and private key match.
-        if (!self.ca_path.is_empty() || !self.cert_path.is_empty() || !self.key_path.is_empty())
-            && (self.ca_path.is_empty() || self.cert_path.is_empty() || self.key_path.is_empty())
-        {
+        if ca_path.is_empty() || cert_path.is_empty() || key_path.is_empty() {
             return Err("ca, cert and private key should be all configured.".into());
         }
 
@@ -108,9 +149,9 @@ impl SecurityConfig {
     /// Load certificates from the given file path.
     /// Return ca, cert, key after successful read.
     pub fn load_certs(&self) -> CertResult {
-        let ca = load_key("CA", &self.ca_path)?;
-        let cert = load_key("certificate", &self.cert_path)?;
-        let key = load_key("private key", &self.key_path)?;
+        let ca = load_key("CA", &self.tls.ca_path)?;
+        let cert = load_key("certificate", &self.tls.cert_path)?;
+        let key = load_key("private key", &self.tls.key_path)?;
         if ca.is_empty() || cert.is_empty() || key.is_empty() {
             return Err("ca, cert and private key should be all configured.".into());
         }
@@ -120,7 +161,7 @@ impl SecurityConfig {
     /// Determine if the cert file has been modified.
     /// If modified, update the timestamp of this modification.
     pub fn is_modified(&self, last: &mut Option<SystemTime>) -> Result<bool, Box<dyn Error>> {
-        let this = fs::metadata(&self.cert_path)?.modified()?;
+        let this = fs::metadata(&self.tls.cert_path)?.modified()?;
         if let Some(last) = last {
             if *last == this {
                 return Ok(false);
@@ -160,6 +201,17 @@ pub struct SecurityManager {
     cfg: Arc<SecurityConfig>,
 }
 
+pub struct Address<'a> {
+    inner: &'a str,
+    ty: Endpoint,
+}
+
+impl<'a> Address<'a> {
+    pub fn new(addr: &'a str, ty: Endpoint) -> Self {
+        Self { inner: addr, ty }
+    }
+}
+
 impl SecurityManager {
     pub fn new(cfg: &SecurityConfig) -> Result<SecurityManager, Box<dyn Error>> {
         Ok(SecurityManager {
@@ -176,47 +228,71 @@ impl SecurityManager {
         })
     }
 
-    pub fn connect(&self, mut cb: ChannelBuilder, addr: &str) -> Channel {
-        if self.cfg.ca_path.is_empty() {
-            cb.connect(addr)
-        } else {
-            if !self.cfg.override_ssl_target.is_empty() {
-                cb = cb.override_ssl_target(self.cfg.override_ssl_target.clone());
+    pub fn connect(&self, cb: ChannelBuilder, addr: Address) -> Channel {
+        let dest = &addr.inner;
+        match self.cfg.tls.options {
+            TlsOptions::Disabled => cb.connect(dest),
+            TlsOptions::Permissive(ref c) => {
+                if c.allowed_endpoints.contains(&addr.ty) {
+                    self.connect_with_tls(cb, dest)
+                } else {
+                    cb.connect(dest)
+                }
             }
-            // Fill in empty certificate information if read fails.
-            // Returning empty certificates delays error processing until
-            // actual connection in grpc.
-            let (ca, cert, key) = self.cfg.load_certs().unwrap_or_default();
-
-            let cred = ChannelCredentialsBuilder::new()
-                .root_cert(ca)
-                .cert(cert, key)
-                .build();
-            cb.secure_connect(addr, cred)
+            TlsOptions::Strict => self.connect_with_tls(cb, dest),
         }
     }
 
-    pub fn bind(&self, mut sb: ServerBuilder, addr: &str, port: u16) -> ServerBuilder {
-        if self.cfg.ca_path.is_empty() {
-            sb.bind(addr, port)
-        } else {
-            if !self.cfg.cert_allowed_cn.is_empty() {
-                let cn_checker = CnChecker {
-                    allowed_cn: Arc::new(self.cfg.cert_allowed_cn.clone()),
-                };
-                sb = sb.add_checker(cn_checker);
-            }
-            let fetcher = Box::new(Fetcher {
-                cfg: self.cfg.clone(),
-                last_modified_time: Arc::new(Mutex::new(None)),
-            });
-            sb.bind_with_fetcher(
-                addr,
-                port,
-                fetcher,
-                CertificateRequestType::RequestAndRequireClientCertificateAndVerify,
-            )
+    fn connect_with_tls(&self, mut cb: ChannelBuilder, addr: &str) -> Channel {
+        if !self.cfg.override_ssl_target.is_empty() {
+            cb = cb.override_ssl_target(self.cfg.override_ssl_target.clone());
         }
+        // Fill in empty certificate information if read fails.
+        // Returning empty certificates delays error processing until
+        // actual connection in grpc.
+        let (ca, cert, key) = self.cfg.load_certs().unwrap_or_default();
+
+        let cred = ChannelCredentialsBuilder::new()
+            .root_cert(ca)
+            .cert(cert, key)
+            .build();
+        cb.secure_connect(addr, cred)
+    }
+
+    pub fn bind(
+        &self,
+        mut sb: ServerBuilder,
+        addr: &str,
+        port: u16,
+    ) -> Result<ServerBuilder, AddrParseError> {
+        match self.cfg.tls.options {
+            TlsOptions::Disabled => Ok(sb.bind(addr, port)),
+            TlsOptions::Permissive(ref c) => {
+                sb = sb.bind(addr, port);
+                let secure_addr = SocketAddr::from_str(&c.addr)?;
+                Ok(self.bind_with_tls(sb, &secure_addr.ip().to_string(), secure_addr.port()))
+            }
+            TlsOptions::Strict => Ok(self.bind_with_tls(sb, addr, port)),
+        }
+    }
+
+    fn bind_with_tls(&self, mut sb: ServerBuilder, addr: &str, port: u16) -> ServerBuilder {
+        if !self.cfg.cert_allowed_cn.is_empty() {
+            let cn_checker = CnChecker {
+                allowed_cn: Arc::new(self.cfg.cert_allowed_cn.clone()),
+            };
+            sb = sb.add_checker(cn_checker);
+        }
+        let fetcher = Box::new(Fetcher {
+            cfg: self.cfg.clone(),
+            last_modified_time: Arc::new(Mutex::new(None)),
+        });
+        sb.bind_with_fetcher(
+            addr,
+            port,
+            fetcher,
+            CertificateRequestType::RequestAndRequireClientCertificateAndVerify,
+        )
     }
 }
 

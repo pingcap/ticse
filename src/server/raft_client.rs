@@ -35,7 +35,7 @@ use kvproto::{
 use protobuf::Message;
 use raft::SnapshotStatus;
 use raftstore::errors::DiscardReason;
-use security::SecurityManager;
+use security::{Address, Endpoint, SecurityManager};
 use tikv_kv::RaftExtension;
 use tikv_util::{
     config::{Tracker, VersionTrack},
@@ -689,7 +689,9 @@ where
                 CString::new("random id").unwrap(),
                 CONN_ID.fetch_add(1, Ordering::SeqCst),
             );
-        self.builder.security_mgr.connect(cb, addr)
+        self.builder
+            .security_mgr
+            .connect(cb, Address::new(addr, Endpoint::Tikv))
     }
 
     fn batch_call(&self, client: &TikvClient, addr: String) -> oneshot::Receiver<RaftCallRes> {

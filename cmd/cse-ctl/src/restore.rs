@@ -195,13 +195,13 @@ fn get_restore_pd_config_from_args(args: &RestorePdArgs) -> RestoreConfig {
         config.pd.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
     }
     if args.cacert.exists() {
-        config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
+        config.security.tls.ca_path = args.cacert.to_str().unwrap().to_owned();
     }
     if args.cert.exists() {
-        config.security.cert_path = args.cert.to_str().unwrap().to_owned();
+        config.security.tls.cert_path = args.cert.to_str().unwrap().to_owned();
     }
     if args.key.exists() {
-        config.security.key_path = args.key.to_str().unwrap().to_owned();
+        config.security.tls.key_path = args.key.to_str().unwrap().to_owned();
     }
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();
@@ -231,13 +231,13 @@ pub fn get_restore_keyspace_config_from_args(args: &RestoreKeyspaceArgs) -> Rest
         config.pd.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
     }
     if args.cacert.exists() {
-        config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
+        config.security.tls.ca_path = args.cacert.to_str().unwrap().to_owned();
     }
     if args.cert.exists() {
-        config.security.cert_path = args.cert.to_str().unwrap().to_owned();
+        config.security.tls.cert_path = args.cert.to_str().unwrap().to_owned();
     }
     if args.key.exists() {
-        config.security.key_path = args.key.to_str().unwrap().to_owned();
+        config.security.tls.key_path = args.key.to_str().unwrap().to_owned();
     }
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();

@@ -11,7 +11,7 @@ use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
 use rfstore::store::state::RaftState;
-use security::{SecurityConfig, SecurityManager};
+use security::{Endpoint, SecurityConfig, SecurityManager, TlsOptions};
 use slog_global::error;
 use tikv_util::{box_err, codec::bytes::decode_bytes};
 
@@ -86,8 +86,14 @@ pub async fn send_request_to_store(req: Request<Body>, store: &Store) -> Result<
 }
 
 pub fn generate_etcd_connect_opt(security: &SecurityConfig) -> Result<ConnectOptions> {
-    if security.ca_path.is_empty() {
-        return Ok(ConnectOptions::new());
+    match security.tls.options {
+        TlsOptions::Disabled => {
+            return Ok(ConnectOptions::new());
+        }
+        TlsOptions::Permissive(ref c) if !c.allowed_endpoints.contains(&Endpoint::Pd) => {
+            return Ok(ConnectOptions::new());
+        }
+        _ => {}
     }
     match security.load_certs() {
         Ok((ca, cert, key)) => Ok(ConnectOptions::new().with_openssl_tls(
@@ -169,14 +175,14 @@ pub fn now() -> String {
 }
 
 #[macro_export]
-macro_rules! step( ($($args:tt)+) => {
+macro_rules! step ( ($($args:tt)+) => {
     let msg = format!($($args)+);
     info!("{}", msg);
     println!("[{}] {}", now(), msg);
 };);
 
 #[macro_export]
-macro_rules! step_error( ($($args:tt)+) => {
+macro_rules! step_error ( ($($args:tt)+) => {
     let msg = format!($($args)+);
     error!("{}", msg);
     eprintln!("[{}] {}", now(), msg);

@@ -15,6 +15,7 @@ use resource_metering::ResourceTagFactory;
 use rfstore::store::{
     self, store_fsm::StoreMeta, Config as StoreConfig, Engines, PdTask, RaftBatchSystem, Transport,
 };
+use security::{SecurityConfig, TlsOptions};
 use tikv::{
     import::SstImporter,
     read_pool::ReadPoolHandle,
@@ -86,6 +87,7 @@ impl Node {
         system: RaftBatchSystem,
         cfg: &ServerConfig,
         store_cfg: Arc<VersionTrack<StoreConfig>>,
+        security_cfg: &SecurityConfig,
         pd_client: Arc<dyn PdClient>,
         bg_worker: Worker,
     ) -> Node {
@@ -100,6 +102,11 @@ impl Node {
             store.set_status_address(cfg.status_addr.clone());
         } else {
             store.set_status_address(cfg.advertise_status_addr.clone())
+        }
+        match security_cfg.tls.options {
+            TlsOptions::Strict => store.set_secure_address(cfg.addr.clone()),
+            TlsOptions::Permissive(ref c) => store.set_secure_address(c.addr.clone()),
+            _ => {}
         }
         store.set_version(env!("CARGO_PKG_VERSION").to_string());
 

@@ -10,7 +10,7 @@ use futures::{
 };
 use grpcio::{ChannelBuilder, EnvBuilder, Environment, WriteFlags};
 use kvproto::deadlock::*;
-use security::SecurityManager;
+use security::{Address, Endpoint, SecurityManager};
 
 use super::{Error, Result};
 
@@ -43,7 +43,7 @@ impl Client {
         let cb = ChannelBuilder::new(env)
             .keepalive_time(Duration::from_secs(10))
             .keepalive_timeout(Duration::from_secs(3));
-        let channel = security_mgr.connect(cb, addr);
+        let channel = security_mgr.connect(cb, Address::new(addr, Endpoint::Tikv));
         let client = DeadlockClient::new(channel);
         Self {
             client,

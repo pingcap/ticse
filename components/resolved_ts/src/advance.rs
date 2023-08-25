@@ -29,7 +29,7 @@ use raftstore::{
         util::RegionReadProgressRegistry,
     },
 };
-use security::SecurityManager;
+use security::{Address, Endpoint, SecurityManager};
 use tikv_util::{
     info,
     sys::thread::ThreadBuildWrapper,
@@ -506,7 +506,7 @@ async fn get_tikv_client(
         CString::new("random id").unwrap(),
         CONN_ID.fetch_add(1, Ordering::SeqCst),
     );
-    let channel = security_mgr.connect(cb, &store.peer_address);
+    let channel = security_mgr.connect(cb, Address::new(&store.address, Endpoint::Tikv));
     let cli = TikvClient::new(channel);
     clients.insert(store_id, cli.clone());
     RTS_TIKV_CLIENT_INIT_DURATION_HISTOGRAM.observe(start.saturating_elapsed_secs());

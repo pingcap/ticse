@@ -28,7 +28,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use raftstore::store::{SnapEntry, SnapKey, SnapManager, Snapshot};
-use security::SecurityManager;
+use security::{Address, Endpoint, SecurityManager};
 use tikv_kv::RaftExtension;
 use tikv_util::{
     config::{Tracker, VersionTrack},
@@ -169,7 +169,7 @@ pub fn send_snap(
         .default_gzip_compression_level(cfg.grpc_gzip_compression_level)
         .default_grpc_min_message_size_to_compress(cfg.grpc_min_message_size_to_compress);
 
-    let channel = security_mgr.connect(cb, addr);
+    let channel = security_mgr.connect(cb, Address::new(addr, Endpoint::Tikv));
     let client = TikvClient::new(channel);
     let (sink, receiver) = client.snapshot()?;
 

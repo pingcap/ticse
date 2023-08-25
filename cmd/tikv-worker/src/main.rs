@@ -659,15 +659,15 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
     }
 
     if let Some(cacert) = matches.value_of("cacert") {
-        config.security.ca_path = cacert.to_owned();
+        config.security.tls.ca_path = cacert.to_owned();
     }
 
     if let Some(cert) = matches.value_of("cert") {
-        config.security.cert_path = cert.to_owned();
+        config.security.tls.cert_path = cert.to_owned();
     }
 
     if let Some(key) = matches.value_of("key") {
-        config.security.key_path = key.to_owned();
+        config.security.tls.key_path = key.to_owned();
     }
 
     if let Some(interval) = matches.value_of("interval") {

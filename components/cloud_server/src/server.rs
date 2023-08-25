@@ -211,7 +211,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
                 .channel_args(channel_args)
                 .register_service(create_tikv(kv_service))
                 .register_service(create_health(health_service.clone()));
-            sb = security_mgr.bind(sb, &ip, addr.port());
+            sb = security_mgr.bind(sb, &ip, addr.port())?;
             Either::Left(sb)
         };
 
@@ -293,8 +293,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         _security_mgr: Arc<SecurityManager>,
     ) -> Result<()> {
         let mut grpc_server = self.builder_or_server.take().unwrap().right().unwrap();
-        info!("listening on addr"; "addr" => &self.local_addr);
         grpc_server.start();
+        info!("listening on addrs"; "addrs" => ?grpc_server.bind_addrs().collect::<Vec<_>>());
         self.builder_or_server = Some(Either::Right(grpc_server));
 
         let mut grpc_load_stats = {

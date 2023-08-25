@@ -33,7 +33,7 @@ use kvproto::{
     tikvpb::{BatchRaftMessage, TikvClient},
 };
 use rfstore::{errors::DiscardReason, router::RaftStoreRouter};
-use security::SecurityManager;
+use security::{Address, Endpoint, SecurityManager};
 use tikv::server::{self, load_statistics::ThreadLoadPool, metrics::*, Config, StoreAddrResolver};
 use tikv_util::{
     config::{Tracker, VersionTrack},
@@ -578,7 +578,9 @@ where
                 CString::new("random id").unwrap(),
                 CONN_ID.fetch_add(1, Ordering::SeqCst),
             );
-        self.builder.security_mgr.connect(cb, addr)
+        self.builder
+            .security_mgr
+            .connect(cb, Address::new(addr, Endpoint::Tikv))
     }
 
     fn batch_call(&self, client: &TikvClient, addr: String) -> oneshot::Receiver<RaftCallRes> {

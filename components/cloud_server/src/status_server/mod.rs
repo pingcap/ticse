@@ -53,7 +53,7 @@ use rfstore::{
     },
     RaftRouter, RaftStoreRouter,
 };
-use security::{self, SecurityConfig};
+use security::{self, SecurityConfig, TlsOptions};
 use serde_json::Value;
 use tikv::{
     config::{ConfigController, LogLevel},
@@ -1575,14 +1575,15 @@ impl StatusServer {
             AddrIncoming::bind(&addr)
         }?;
         self.addr = Some(incoming.local_addr());
-        if !self.security_config.cert_path.is_empty()
-            && !self.security_config.key_path.is_empty()
-            && !self.security_config.ca_path.is_empty()
+        if !self.security_config.tls.cert_path.is_empty()
+            && !self.security_config.tls.key_path.is_empty()
+            && !self.security_config.tls.ca_path.is_empty()
+            && self.security_config.tls.options == TlsOptions::Strict
         {
             let mut acceptor = SslAcceptor::mozilla_modern(SslMethod::tls())?;
-            acceptor.set_ca_file(&self.security_config.ca_path)?;
-            acceptor.set_certificate_chain_file(&self.security_config.cert_path)?;
-            acceptor.set_private_key_file(&self.security_config.key_path, SslFiletype::PEM)?;
+            acceptor.set_ca_file(&self.security_config.tls.ca_path)?;
+            acceptor.set_certificate_chain_file(&self.security_config.tls.cert_path)?;
+            acceptor.set_private_key_file(&self.security_config.tls.key_path, SslFiletype::PEM)?;
             if !self.security_config.cert_allowed_cn.is_empty() {
                 acceptor.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
             }
