@@ -32,7 +32,7 @@ use pd_client::PdClient;
 use rfstore::store::RegionIdVer;
 use test_pd_client::TestPdClient;
 use tikv::storage::mvcc::TimeStamp;
-use tikv_client::{request::codec::ApiV2Codec, BoundRange, IntoOwnedRange, TransactionOptions};
+use tikv_client::{codec::ApiV2TxnCodec, BoundRange, IntoOwnedRange, TransactionOptions};
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
@@ -1320,7 +1320,7 @@ impl ClusterClient {
 const MIN_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX];
 const MAX_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
-type TxnClient = tikv_client::TransactionClient<ApiV2Codec>;
+type TxnClient = tikv_client::TransactionClient<ApiV2TxnCodec>;
 
 /// ClusterTxnClient provides transaction operations.
 pub struct ClusterTxnClient {
