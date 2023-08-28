@@ -185,8 +185,8 @@ pub(crate) fn spawn_restore_keyspace(
                 let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                 let _guard = lock.mutex_lock();
 
-                client
-                    .verify_keyspace_with_ref_store(target_keyspace)
+                runtime
+                    .block_on(client.verify_keyspace_with_ref_store(target_keyspace))
                     .unwrap_or_else(|err| {
                         panic!(
                             "{} verify_keyspace_with_ref_store (before restore): {:?}",
@@ -226,7 +226,8 @@ pub(crate) fn spawn_restore_keyspace(
                 // TODO: Remove the retry after verification issue is addressed.
                 let (verify_res, _) = try_wait_result(
                     || {
-                        let verify_res = client.verify_keyspace_with_ref_store(target_keyspace);
+                        let verify_res = runtime
+                            .block_on(client.verify_keyspace_with_ref_store(target_keyspace));
                         if verify_res.is_err() {
                             warn!(
                                 "{} verify_keyspace_with_ref_store failed (after restore): {:?}",

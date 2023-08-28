@@ -4,6 +4,7 @@ use std::{
     mem,
     ops::{Deref, DerefMut, Range},
     sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    time::Duration,
 };
 
 use api_version::ApiV2;
@@ -17,10 +18,10 @@ use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
 };
-use tikv_util::{info, HandyRwLock};
+use tikv_util::{info, time::Instant, HandyRwLock};
 
 use crate::{
-    client::{ClusterClient, RefStore, RequestOptions, Result},
+    client::{ClusterTxnClient, RefStore, Result},
     table::TableMeta,
 };
 
@@ -242,12 +243,12 @@ impl RandomHelper {
 }
 
 pub struct ClusterKeyspaceClient {
-    pub inner: ClusterClient,
+    pub inner: ClusterTxnClient,
     keyspace_manager: KeyspaceManager,
 }
 
 impl Deref for ClusterKeyspaceClient {
-    type Target = ClusterClient;
+    type Target = ClusterTxnClient;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -261,7 +262,7 @@ impl DerefMut for ClusterKeyspaceClient {
 }
 
 impl ClusterKeyspaceClient {
-    pub fn new(inner: ClusterClient, keyspace_manager: KeyspaceManager) -> Self {
+    pub fn new(inner: ClusterTxnClient, keyspace_manager: KeyspaceManager) -> Self {
         Self {
             inner,
             keyspace_manager,
@@ -272,7 +273,7 @@ impl ClusterKeyspaceClient {
         &self.keyspace_manager
     }
 
-    pub fn keyspace_put_kv<F, G>(
+    pub async fn keyspace_put_kv<F, G>(
         &mut self,
         keyspace_id: u32,
         table_id: i64,
@@ -292,7 +293,8 @@ impl ClusterKeyspaceClient {
             m.set_value(gen_val(i));
             mutations.push(m)
         }
-        self.kv_mutate(mutations.clone())?;
+        self.kv_mutate_with_retry(&mutations, Duration::from_secs(15))
+            .await?;
 
         self.keyspace_manager
             .ref_stores()
@@ -300,7 +302,7 @@ impl ClusterKeyspaceClient {
         Ok(())
     }
 
-    pub fn keyspace_del_kv<F>(
+    pub async fn keyspace_del_kv<F>(
         &mut self,
         keyspace_id: u32,
         table_id: i64,
@@ -317,7 +319,8 @@ impl ClusterKeyspaceClient {
             m.set_key(make_key(keyspace_id, table_id, &gen_user_key(i)));
             mutations.push(m)
         }
-        self.kv_mutate(mutations.clone())?;
+        self.kv_mutate_with_retry(&mutations, Duration::from_secs(15))
+            .await?;
 
         self.keyspace_manager
             .ref_stores()
@@ -325,19 +328,74 @@ impl ClusterKeyspaceClient {
         Ok(())
     }
 
-    pub fn verify_keyspace_with_ref_store(&mut self, keyspace_id: u32) -> Result<usize> {
+    pub async fn kv_mutate(
+        &mut self,
+        muts: &[Mutation],
+    ) -> std::result::Result<(), tikv_client::Error> {
+        assert!(!muts.is_empty());
+        let option = tikv_client::TransactionOptions::new_pessimistic()
+            .drop_check(tikv_client::CheckLevel::Warn);
+        let mut txn = self.begin_with_options(option).await?;
+        for m in muts {
+            if m.op == Op::Put {
+                txn.put(m.get_key().to_vec(), m.get_value().to_vec())
+                    .await?;
+            } else {
+                txn.delete(m.get_key().to_vec()).await?;
+            }
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+
+    fn is_kv_error_retryable(err: &tikv_client::Error) -> bool {
+        match err {
+            tikv_client::Error::Grpc(_)
+            | tikv_client::Error::GrpcAPI(_)
+            | tikv_client::Error::Channel(_) => true,
+            tikv_client::Error::PessimisticLockError { inner, .. } => {
+                Self::is_kv_error_retryable(inner)
+            }
+            _ => false,
+        }
+    }
+
+    pub async fn kv_mutate_with_retry(
+        &mut self,
+        muts: &[Mutation],
+        timeout: Duration,
+    ) -> Result<()> {
+        let start_time = Instant::now();
+        let mut last_error: Option<tikv_client::Error> = None;
+        while start_time.saturating_elapsed() < timeout {
+            match self.kv_mutate(muts).await {
+                Ok(_) => return Ok(()),
+                Err(err) if Self::is_kv_error_retryable(&err) => {
+                    last_error = Some(err);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(last_error.unwrap().into())
+    }
+
+    pub async fn verify_keyspace_with_ref_store(&mut self, keyspace_id: u32) -> Result<usize> {
         let ref_store = self
             .keyspace_manager
             .ref_stores()
             .get_keyspace_ref_store(keyspace_id);
         let ref_store = ref_store.lock().unwrap().clone();
-        self.verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
+        let (start_key, end_key) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        self.verify_data_by_scan(&ref_store, Some((&start_key, &end_key)))
+            .await
     }
 
-    pub fn verify_all_keyspaces(&mut self) -> Result<usize> {
+    pub async fn verify_all_keyspaces(&mut self) -> Result<usize> {
         let mut cnt = 0;
         for keyspace_id in self.keyspace_manager.ref_stores().all_keyspace_ids() {
-            cnt += self.verify_keyspace_with_ref_store(keyspace_id)?;
+            cnt += self.verify_keyspace_with_ref_store(keyspace_id).await?;
         }
         Ok(cnt)
     }

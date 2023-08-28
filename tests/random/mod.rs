@@ -340,6 +340,10 @@ pub(crate) fn spawn_keyspace_write(
     timeout: Duration,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         // Make sure each write thread don't conflict with others.
         let begin = idx * 2000;
         let end = begin + 2000 - 10;
@@ -366,12 +370,23 @@ pub(crate) fn spawn_keyspace_write(
 
                 let i = rng.gen_range(begin..end);
                 if rng.gen_ratio(2, 3) {
-                    client
-                        .keyspace_put_kv(keyspace_id, table_id, i..(i + 10), i_to_key, i_to_val)
+                    runtime
+                        .block_on(client.keyspace_put_kv(
+                            keyspace_id,
+                            table_id,
+                            i..(i + 10),
+                            i_to_key,
+                            i_to_val,
+                        ))
                         .unwrap();
                 } else {
-                    client
-                        .keyspace_del_kv(keyspace_id, table_id, i..(i + 10), i_to_key)
+                    runtime
+                        .block_on(client.keyspace_del_kv(
+                            keyspace_id,
+                            table_id,
+                            i..(i + 10),
+                            i_to_key,
+                        ))
                         .unwrap();
                 };
             }

@@ -32,7 +32,7 @@ use pd_client::PdClient;
 use rfstore::store::RegionIdVer;
 use test_pd_client::TestPdClient;
 use tikv::storage::mvcc::TimeStamp;
-use tikv_client::{codec::ApiV2TxnCodec, BoundRange, IntoOwnedRange, TransactionOptions};
+use tikv_client::{BoundRange, IntoOwnedRange, TransactionOptions};
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
@@ -58,6 +58,8 @@ pub enum Error {
     TxnNotFound(kvrpcpb::TxnNotFound),
     #[error(transparent)]
     Grpc(#[from] grpcio::Error),
+    #[error("TiKV Client error {0}")]
+    TikvClient(#[from] tikv_client::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -1320,7 +1322,16 @@ impl ClusterClient {
 const MIN_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX];
 const MAX_TXN_KEY: &[u8] = &[TXN_KEY_PREFIX, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
-type TxnClient = tikv_client::TransactionClient<ApiV2TxnCodec>;
+#[derive(Clone, Default)]
+pub struct ApiV2NoPrefixCodec {}
+
+impl tikv_client::codec::Codec for ApiV2NoPrefixCodec {
+    fn encode_request<R: tikv_client::request::KvRequest>(&self, req: &mut R) {
+        req.set_api_version(tikv_client::proto::kvrpcpb::ApiVersion::V2);
+    }
+}
+
+type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
 
 /// ClusterTxnClient provides transaction operations.
 pub struct ClusterTxnClient {
