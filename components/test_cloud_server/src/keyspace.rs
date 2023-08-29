@@ -14,12 +14,12 @@ use dashmap::{
     DashMap,
 };
 use kvproto::kvrpcpb::{Mutation, Op};
-use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
 };
 use tikv_util::info;
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::{
     client::{ClusterTxnClient, RefStore, Result},
@@ -180,15 +180,15 @@ pub struct KeyspaceLockHelper {
 
 impl KeyspaceLockHelper {
     pub fn try_shared_lock(&self) -> Option<RwLockReadGuard<'_, ()>> {
-        self.inner.try_read()
+        self.inner.try_read().ok()
     }
 
-    pub fn shared_lock(&self) -> RwLockReadGuard<'_, ()> {
-        self.inner.read()
+    pub async fn shared_lock(&self) -> RwLockReadGuard<'_, ()> {
+        self.inner.read().await
     }
 
-    pub fn mutex_lock(&self) -> RwLockWriteGuard<'_, ()> {
-        self.inner.write()
+    pub async fn mutex_lock(&self) -> RwLockWriteGuard<'_, ()> {
+        self.inner.write().await
     }
 }
 

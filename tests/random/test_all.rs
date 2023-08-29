@@ -104,13 +104,6 @@ fn test_random_all() {
             INITIAL_TABLE_COUNT,
             TIMEOUT,
         ),
-        spawn_incremental_backup(
-            cluster.new_client(),
-            keyspace_manager.clone(),
-            backup_worker,
-            Duration::from_secs(5),
-            TIMEOUT,
-        ),
         spawn_major_compact(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
     ];
     for _ in 0..RESTORE_CONCURRENCY {
@@ -135,7 +128,14 @@ fn test_random_all() {
             TIMEOUT,
         ));
     }
-    let mut async_handles = vec![];
+
+    let mut async_handles = vec![spawn_incremental_backup(
+        cluster.new_client(),
+        keyspace_manager,
+        backup_worker,
+        Duration::from_secs(5),
+        TIMEOUT,
+    )];
     for idx in 0..CONCURRENCY {
         async_handles.push(spawn_keyspace_write(
             idx,

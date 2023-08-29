@@ -141,7 +141,7 @@ fn do_load_data(
 
     {
         let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
-        let _guard = lock.shared_lock();
+        let _guard = runtime.block_on(lock.shared_lock());
 
         // Build.
         build(
