@@ -196,10 +196,6 @@ impl RawRegion {
         self.id
     }
 
-    pub fn ver(&self) -> u64 {
-        self.epoch.version
-    }
-
     pub fn raw_start(&self) -> &[u8] {
         &self.raw_start
     }
@@ -1340,6 +1336,7 @@ type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
 /// ClusterTxnClient provides transaction operations.
 pub struct ClusterTxnClient {
     inner: TxnClient,
+    pd_client: Arc<TestPdClient>,
 }
 
 impl Deref for ClusterTxnClient {
@@ -1351,8 +1348,8 @@ impl Deref for ClusterTxnClient {
 }
 
 impl ClusterTxnClient {
-    pub fn new(inner: TxnClient) -> Self {
-        Self { inner }
+    pub fn new(inner: TxnClient, pd_client: Arc<TestPdClient>) -> Self {
+        Self { inner, pd_client }
     }
 
     /// Verify data by scanning the given range.
@@ -1373,18 +1370,11 @@ impl ClusterTxnClient {
                 ref_cnt += 1;
             }
         }
-
-        let start_ts = self.inner.current_timestamp().await.unwrap();
-        let mut snapshot = self
-            .inner
-            .snapshot(start_ts, TransactionOptions::new_pessimistic());
-        let scan_range: BoundRange = if let Some(range) = range {
-            range.into_owned()
-        } else {
-            (MIN_TXN_KEY..MAX_TXN_KEY).into_owned()
-        };
         let limit = ref_cnt + 1; // +1 to check if there are more keys
-        let kv_pairs = snapshot.scan(scan_range, limit).await.unwrap();
+        let kv_pairs = self
+            .kv_scan(range, limit, Duration::from_secs(60))
+            .await
+            .unwrap();
 
         let mut db_cnt = 0;
         for kv in kv_pairs {
@@ -1422,33 +1412,51 @@ impl ClusterTxnClient {
             ref_cnt,
             start_time.saturating_elapsed()
         );
-        Ok(ref_cnt as usize)
+        Ok(ref_cnt)
     }
 
     pub async fn kv_scan(
-        &mut self,
+        &self,
         range: Option<(&[u8], &[u8])>,
         limit: usize,
+        timeout: Duration,
     ) -> tikv_client::Result<impl Iterator<Item = tikv_client::KvPair>> {
-        let start_ts = self.inner.current_timestamp().await.unwrap();
-        let mut snapshot = self
-            .inner
-            .snapshot(start_ts, TransactionOptions::new_pessimistic());
+        let start_ts = self.inner.current_timestamp().await?;
         let scan_range: BoundRange = if let Some(range) = range {
             range.into_owned()
         } else {
             (MIN_TXN_KEY..MAX_TXN_KEY).into_owned()
         };
-        snapshot.scan(scan_range, limit as u32).await
+        let mut snapshot = self
+            .inner
+            .snapshot(start_ts, TransactionOptions::new_pessimistic());
+
+        let start_time = Instant::now();
+        let mut last_error: Option<tikv_client::Error> = None;
+        while start_time.saturating_elapsed() < timeout {
+            match snapshot.scan(scan_range.clone(), limit as u32).await {
+                Ok(kvs) => return Ok(kvs),
+                Err(err) if Self::is_kv_error_retryable(&err) => {
+                    self.log_kv_error(&err);
+                    last_error = Some(err);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                Err(err) => {
+                    self.log_kv_error(&err);
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_error.unwrap())
     }
 
-    pub async fn kv_mutate(
-        &mut self,
+    async fn kv_mutate_impl(
+        &self,
         muts: &[Mutation],
     ) -> std::result::Result<(), tikv_client::Error> {
-        assert!(!muts.is_empty());
-        let option = tikv_client::TransactionOptions::new_pessimistic()
-            .drop_check(tikv_client::CheckLevel::Warn);
+        let option =
+            TransactionOptions::new_pessimistic().drop_check(tikv_client::CheckLevel::Warn);
         let mut txn = self.begin_with_options(option).await?;
         for m in muts {
             if m.op == Op::Put {
@@ -1462,25 +1470,25 @@ impl ClusterTxnClient {
         Ok(())
     }
 
-    pub async fn kv_mutate_with_retry(
-        &mut self,
-        muts: &[Mutation],
-        timeout: Duration,
-    ) -> Result<()> {
+    pub async fn kv_mutate(&self, muts: &[Mutation], timeout: Duration) -> Result<()> {
+        assert!(!muts.is_empty());
         let start_time = Instant::now();
         let mut last_error: Option<tikv_client::Error> = None;
         while start_time.saturating_elapsed() < timeout {
-            match self.kv_mutate(muts).await {
+            match self.kv_mutate_impl(muts).await {
                 Ok(_) => return Ok(()),
-                Err(err) if ClusterTxnClient::is_kv_error_retryable(&err) => {
+                Err(err) if Self::is_kv_error_retryable(&err) => {
+                    self.log_kv_error(&err);
                     last_error = Some(err);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    self.log_kv_error(&err);
+                    return Err(err.into());
+                }
             }
         }
-        self.inner.log_kv_error(last_error.as_ref().unwrap());
         Err(last_error.unwrap().into())
     }
 
@@ -1496,7 +1504,7 @@ impl ClusterTxnClient {
         }
     }
 
-    pub(crate) fn log_kv_error(&mut self, err: &tikv_client::Error) {
+    pub(crate) fn log_kv_error(&self, err: &tikv_client::Error) {
         match err {
             tikv_client::Error::PessimisticLockError {
                 inner,
@@ -1510,16 +1518,29 @@ impl ClusterTxnClient {
             }
             tikv_client::Error::ResolveLockError(lock_info) => {
                 if let Some(first) = lock_info.first() {
-                    let region = self.cluster_client.get_region_by_key(&first.key);
-                    error!(
-                        "{}:{} tikv_client::ResolveLockError (first): {:?}",
-                        region.id(),
-                        region.ver(),
-                        lock_info
-                    );
+                    match self.pd_client.get_region(&first.key) {
+                        Ok(region) => {
+                            error!(
+                                "{}:{} tikv_client::ResolveLockError (first), lock_info: {:?}",
+                                region.get_id(),
+                                region.get_region_epoch().get_version(),
+                                lock_info
+                            );
+                        }
+                        Err(err) => {
+                            error!(
+                                "tikv_client::ResolveLockError: get_region failed for key {}, lock_info {:?}, err: {:?}",
+                                log_wrappers::hex_encode_upper(&first.key),
+                                lock_info,
+                                err
+                            )
+                        }
+                    }
                 }
             }
-            _ => {}
+            _ => {
+                error!("tikv_client::Error: {:?}", err);
+            }
         }
     }
 }

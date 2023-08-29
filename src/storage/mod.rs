@@ -467,7 +467,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         return Err(ErrorInner::invalid_key_mode(
                             cmd,
                             storage_api_version,
-                            req_api_version,
                             key.as_ref(),
                         )
                         .into());
@@ -480,7 +479,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         return Err(ErrorInner::invalid_key_mode(
                             cmd,
                             storage_api_version,
-                            req_api_version,
                             key.as_ref(),
                         )
                         .into());
@@ -493,7 +491,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         return Err(ErrorInner::invalid_key_mode(
                             cmd,
                             storage_api_version,
-                            req_api_version,
                             key.as_ref(),
                         )
                         .into());

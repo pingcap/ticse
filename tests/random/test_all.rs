@@ -113,7 +113,6 @@ fn test_random_all() {
         ),
         spawn_major_compact(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
     ];
-    // let mut async_handles = vec![];
     for _ in 0..RESTORE_CONCURRENCY {
         handles.push(spawn_restore_keyspace(
             cluster.get_pd_client(),
@@ -136,8 +135,9 @@ fn test_random_all() {
             TIMEOUT,
         ));
     }
+    let mut async_handles = vec![];
     for idx in 0..CONCURRENCY {
-        handles.push(spawn_keyspace_write(
+        async_handles.push(spawn_keyspace_write(
             idx,
             runtime.block_on(cluster.new_keyspace_client()),
             TIMEOUT,
@@ -156,9 +156,11 @@ fn test_random_all() {
     for handle in handles {
         handle.join().unwrap();
     }
-    // for handle in async_handles {
-    //     runtime.block_on(handle).unwrap();
-    // }
+    runtime.block_on(async move {
+        for handle in async_handles {
+            handle.await.unwrap();
+        }
+    });
 
     // Verify.
     info!("verify cluster");

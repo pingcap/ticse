@@ -76,11 +76,10 @@ pub enum ErrorInner {
         req_api_version: ApiVersion,
     },
 
-    #[error("Key mode mismatched with the request mode, cmd: {:?}, storage: {:?}, request: {:?}, key: {}", .cmd, .storage_api_version, .request_api_version, .key)]
+    #[error("Key mode mismatched with the request mode, cmd: {:?}, storage: {:?}, key: {}", .cmd, .storage_api_version, .key)]
     InvalidKeyMode {
         cmd: CommandKind,
         storage_api_version: ApiVersion,
-        request_api_version: ApiVersion,
         key: String,
     },
 
@@ -93,16 +92,10 @@ pub enum ErrorInner {
 }
 
 impl ErrorInner {
-    pub fn invalid_key_mode(
-        cmd: CommandKind,
-        storage_api_version: ApiVersion,
-        request_api_version: ApiVersion,
-        key: &[u8],
-    ) -> Self {
+    pub fn invalid_key_mode(cmd: CommandKind, storage_api_version: ApiVersion, key: &[u8]) -> Self {
         ErrorInner::InvalidKeyMode {
             cmd,
             storage_api_version,
-            request_api_version,
             key: log_wrappers::hex_encode_upper(key),
         }
     }

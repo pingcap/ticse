@@ -3,7 +3,7 @@
 use std::{
     mem,
     ops::{Deref, DerefMut, Range},
-    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -13,16 +13,16 @@ use dashmap::{
     mapref::{entry::Entry, one::Ref},
     DashMap,
 };
-use kvengine::ShardTag;
 use kvproto::kvrpcpb::{Mutation, Op};
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
 };
-use tikv_util::{error, info, time::Instant, HandyRwLock};
+use tikv_util::info;
 
 use crate::{
-    client::{ClusterClient, ClusterTxnClient, RefStore, Result},
+    client::{ClusterTxnClient, RefStore, Result},
     table::TableMeta,
 };
 
@@ -180,15 +180,15 @@ pub struct KeyspaceLockHelper {
 
 impl KeyspaceLockHelper {
     pub fn try_shared_lock(&self) -> Option<RwLockReadGuard<'_, ()>> {
-        self.inner.try_read().ok()
+        self.inner.try_read()
     }
 
     pub fn shared_lock(&self) -> RwLockReadGuard<'_, ()> {
-        self.inner.rl()
+        self.inner.read()
     }
 
     pub fn mutex_lock(&self) -> RwLockWriteGuard<'_, ()> {
-        self.inner.wl()
+        self.inner.write()
     }
 }
 
@@ -246,7 +246,6 @@ impl RandomHelper {
 pub struct ClusterKeyspaceClient {
     pub inner: ClusterTxnClient,
     keyspace_manager: KeyspaceManager,
-    cluster_client: ClusterClient,
 }
 
 impl Deref for ClusterKeyspaceClient {
@@ -264,15 +263,10 @@ impl DerefMut for ClusterKeyspaceClient {
 }
 
 impl ClusterKeyspaceClient {
-    pub fn new(
-        inner: ClusterTxnClient,
-        keyspace_manager: KeyspaceManager,
-        cluster_client: ClusterClient,
-    ) -> Self {
+    pub fn new(inner: ClusterTxnClient, keyspace_manager: KeyspaceManager) -> Self {
         Self {
             inner,
             keyspace_manager,
-            cluster_client,
         }
     }
 
@@ -300,8 +294,7 @@ impl ClusterKeyspaceClient {
             m.set_value(gen_val(i));
             mutations.push(m)
         }
-        self.kv_mutate_with_retry(&mutations, Duration::from_secs(15))
-            .await?;
+        self.kv_mutate(&mutations, Duration::from_secs(30)).await?;
 
         self.keyspace_manager
             .ref_stores()
@@ -326,8 +319,7 @@ impl ClusterKeyspaceClient {
             m.set_key(make_key(keyspace_id, table_id, &gen_user_key(i)));
             mutations.push(m)
         }
-        self.kv_mutate_with_retry(&mutations, Duration::from_secs(15))
-            .await?;
+        self.kv_mutate(&mutations, Duration::from_secs(30)).await?;
 
         self.keyspace_manager
             .ref_stores()
