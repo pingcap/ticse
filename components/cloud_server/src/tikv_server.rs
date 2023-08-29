@@ -246,8 +246,12 @@ impl TikvServer {
             .thread_count(thread_count)
             .create();
 
-        let resolver =
-            resolve::new_resolver(Arc::clone(&pd_client), &background_worker, router.clone());
+        let resolver = resolve::new_resolver(
+            Arc::clone(&pd_client),
+            &background_worker,
+            router.clone(),
+            config.security.tls.options.clone(),
+        );
         let mut coprocessor_host = Some(CoprocessorHost::default());
         let region_info_accessor = RegionInfoAccessor::new(coprocessor_host.as_mut().unwrap());
 

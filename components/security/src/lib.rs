@@ -71,6 +71,7 @@ pub struct PermissiveConfig {
 pub enum Endpoint {
     #[default]
     Tikv,
+    TiflashProxy,
     Pd,
 }
 
@@ -228,7 +229,7 @@ impl SecurityManager {
         })
     }
 
-    pub fn connect(&self, cb: ChannelBuilder, addr: Address) -> Channel {
+    pub fn connect(&self, cb: ChannelBuilder, addr: Address<'_>) -> Channel {
         let dest = &addr.inner;
         match self.cfg.tls.options {
             TlsOptions::Disabled => cb.connect(dest),

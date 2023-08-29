@@ -9,6 +9,7 @@ use collections::HashMap;
 use kvproto::replication_modepb::ReplicationMode;
 use pd_client::{take_peer_address, PdClient};
 use raftstore::store::GlobalReplicationState;
+use security::TlsOptions;
 use tikv_kv::RaftExtension;
 use tikv_util::{
     time::Instant,
@@ -113,7 +114,7 @@ where
         if let Some(group_id) = group_id {
             self.router.report_resolved(store_id, group_id);
         }
-        let addr = take_peer_address(&mut s);
+        let addr = take_peer_address(&mut s, &TlsOptions::default());
         // In some tests, we use empty address for store first,
         // so we should ignore here.
         // TODO: we may remove this check after we refactor the test.

@@ -9,6 +9,7 @@ use std::{
 use collections::HashMap;
 use pd_client::{take_peer_address, PdClient};
 use rfstore::router::RaftStoreRouter;
+use security::TlsOptions;
 use tikv::server::{metrics::*, resolve::Callback, Result};
 use tikv_util::worker::{Runnable, Scheduler, Worker};
 
@@ -44,6 +45,7 @@ where
 {
     pd_client: Arc<dyn PdClient>,
     store_addrs: HashMap<u64, StoreAddr>,
+    tls_ctx: TlsOptions,
     _router: RR,
 }
 
@@ -98,7 +100,7 @@ where
         // if let Some(group_id) = group_id {
         // self.router.report_resolved(store_id, group_id);
         // }
-        let addr = take_peer_address(&mut s);
+        let addr = take_peer_address(&mut s, &self.tls_ctx);
         // In some tests, we use empty address for store first,
         // so we should ignore here.
         // TODO: we may remove this check after we refactor the test.
@@ -138,12 +140,14 @@ pub fn new_resolver<RR: 'static>(
     pd_client: Arc<dyn PdClient>,
     worker: &Worker,
     router: RR,
+    tls_ctx: TlsOptions,
 ) -> PdStoreAddrResolver
 where
     RR: RaftStoreRouter,
 {
     let runner = Runner {
         pd_client,
+        tls_ctx,
         store_addrs: HashMap::default(),
         _router: router,
     };
@@ -223,6 +227,7 @@ mod tests {
         Runner {
             pd_client: Arc::new(client),
             store_addrs: HashMap::default(),
+            tls_ctx: TlsOptions::default(),
             _router: RaftStoreBlackHole,
         }
     }

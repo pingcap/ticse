@@ -14,6 +14,7 @@ mod feature_gate;
 pub mod metrics;
 mod tso;
 mod util;
+
 pub use util::grpc_error_is_unimplemented;
 
 mod config;
@@ -32,7 +33,11 @@ use kvproto::{
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
 use pdpb::{QueryStats, WatchGlobalConfigResponse};
-use tikv_util::time::{Instant, UnixSecs};
+use security::{Endpoint, TlsOptions};
+use tikv_util::{
+    info,
+    time::{Instant, UnixSecs},
+};
 use txn_types::TimeStamp;
 
 pub use self::{
@@ -560,10 +565,17 @@ pub trait PdClient: Send + Sync {
 const REQUEST_TIMEOUT: u64 = 2; // 2s
 
 /// Takes the peer address (for sending raft messages) from a store.
-pub fn take_peer_address(store: &mut metapb::Store) -> String {
-    if !store.get_peer_address().is_empty() {
-        store.take_peer_address()
+pub fn take_peer_address(store: &mut metapb::Store, tls_ctx: &TlsOptions) -> String {
+    let (addr, store_tp) = if !store.get_peer_address().is_empty() {
+        (store.take_peer_address(), Endpoint::TiflashProxy)
     } else {
-        store.take_address()
+        (store.take_address(), Endpoint::Tikv)
+    };
+
+    match tls_ctx {
+        TlsOptions::Permissive(c) if c.allowed_endpoints.contains(&store_tp) => {
+            store.take_secure_address()
+        }
+        _ => addr,
     }
 }
