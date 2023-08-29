@@ -11,6 +11,8 @@ use kvengine::{
     },
 };
 
+const BLOB_LEVEL_FLAG: u32 = 255;
+
 #[derive(Args)]
 pub struct ShowSstArgs {
     /// The path of the config file.
@@ -77,7 +79,7 @@ pub fn execute_show_sst(args: ShowSstArgs) {
                 println!("    None");
             }
         }
-    } else if args.level == 255 {
+    } else if args.level == BLOB_LEVEL_FLAG {
         let blob = BlobTable::new(file).unwrap();
         println!("[BLOB {}]", blob.id());
         println!("  version: {}", blob.version());
