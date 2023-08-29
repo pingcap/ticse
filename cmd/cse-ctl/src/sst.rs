@@ -5,7 +5,10 @@ use std::{ops::Deref, path::PathBuf, sync::Arc};
 use clap::Args;
 use kvengine::{
     dfs::{DFSConfig, Dfs, Options, S3Fs},
-    table::sstable::{InMemFile, L0Table, SsTable},
+    table::{
+        blobtable::blobtable::BlobTable,
+        sstable::{InMemFile, L0Table, SsTable},
+    },
 };
 
 #[derive(Args)]
@@ -49,10 +52,10 @@ pub fn execute_show_sst(args: ShowSstArgs) {
     let data = runtime
         .block_on(s3fs.read_file(args.id, Options::new(0, 0)))
         .unwrap();
-    let file = InMemFile::new(args.id, data);
+    let file = Arc::new(InMemFile::new(args.id, data));
     if args.level == 0 {
-        let l0 = L0Table::new(Arc::new(file), None, false, None).unwrap();
-        println!("[SST id {}, level {}]", l0.id(), 0);
+        let l0 = L0Table::new(file, None, false, None).unwrap();
+        println!("[SST {}, level {}]", l0.id(), 0);
         println!("  size: {}", l0.size());
         println!("  max_ts: {}", l0.max_ts());
         println!("  entries: {}", l0.entries());
@@ -75,10 +78,23 @@ pub fn execute_show_sst(args: ShowSstArgs) {
             }
         }
     } else if args.level == 255 {
-        todo!();
+        let blob = BlobTable::new(file).unwrap();
+        println!("[BLOB {}]", blob.id());
+        println!("  version: {}", blob.version());
+        println!("  size: {}", blob.size());
+        println!(
+            "  smallest: {}",
+            log_wrappers::hex_encode_upper(blob.smallest_key().deref())
+        );
+        println!(
+            "  biggest: {}",
+            log_wrappers::hex_encode_upper(blob.biggest_key().deref())
+        );
+        println!("  compression_tp: {}", blob.compression_tp());
+        println!("  compression_lvl: {}", blob.compression_lvl());
     } else {
-        let ln = SsTable::new(Arc::new(file), None, false, None).unwrap();
-        println!("[SST id {}, level {}]", ln.id(), args.level);
+        let ln = SsTable::new(file, None, false, None).unwrap();
+        println!("[SST {}, level {}]", ln.id(), args.level);
         print_sstable(&ln, 2);
     }
 }
