@@ -53,10 +53,8 @@ impl L0Table {
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
         let core = L0TableCore::new(file, cache, ignore_lock, encryption_key)?;
-        Ok(core.and_then(|core| {
-            Some(Self {
-                core: Arc::new(core),
-            })
+        Ok(core.map(|core| Self {
+            core: Arc::new(core),
         }))
     }
 }
