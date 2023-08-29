@@ -61,6 +61,8 @@ pub fn execute_show_sst(args: ShowSstArgs) {
         println!("  size: {}", l0.size());
         println!("  max_ts: {}", l0.max_ts());
         println!("  entries: {}", l0.entries());
+        println!("  tombs: {}", l0.tombs());
+        println!("  entries_write_cf: {}", l0.entries_write_cf());
         println!("  kv_size: {}", l0.kv_size());
         println!("  version: {}", l0.version());
         println!(
@@ -71,6 +73,8 @@ pub fn execute_show_sst(args: ShowSstArgs) {
             "  biggest: {}",
             log_wrappers::hex_encode_upper(l0.biggest().deref())
         );
+        println!("  total_blob_size: {}", l0.total_blob_size());
+
         for cf in 0..kvengine::NUM_CFS {
             println!("  [CF {}]", cf);
             if let Some(tbl) = l0.get_cf(cf) {
@@ -92,8 +96,10 @@ pub fn execute_show_sst(args: ShowSstArgs) {
             "  biggest: {}",
             log_wrappers::hex_encode_upper(blob.biggest_key().deref())
         );
+        println!("  total_blob_size: {}", blob.total_blob_size());
         println!("  compression_tp: {}", blob.compression_tp());
         println!("  compression_lvl: {}", blob.compression_lvl());
+        println!("  min_blob_size: {}", blob.min_blob_size());
     } else {
         let ln = SsTable::new(file, None, false, None).unwrap();
         println!("[SST {}, level {}]", ln.id(), args.level);
@@ -108,6 +114,8 @@ fn print_sstable(tbl: &SsTable, indent: usize) {
     println!("{}filter_size: {}", indent, tbl.filter_size());
     println!("{}max_ts: {}", indent, tbl.max_ts);
     println!("{}entries: {}", indent, tbl.entries);
+    println!("{}old_entries: {}", indent, tbl.old_entries);
+    println!("{}tombs: {}", indent, tbl.tombs);
     println!("{}kv_size: {}", indent, tbl.kv_size);
     println!(
         "{}smallest: {}",
@@ -120,4 +128,9 @@ fn print_sstable(tbl: &SsTable, indent: usize) {
         log_wrappers::hex_encode_upper(tbl.biggest().deref())
     );
     println!("{}compression_type: {}", indent, tbl.compression_type());
+    println!("{}total_blob_size: {}", indent, tbl.total_blob_size());
+    println!("{}encryption_ver: {}", indent, tbl.encryption_ver());
+
+    let idx = tbl.load_index();
+    println!("{}num_blocks: {}", indent, idx.num_blocks());
 }
