@@ -326,7 +326,11 @@ impl ServerCluster {
     }
 
     pub async fn new_keyspace_client(&self) -> ClusterKeyspaceClient {
-        ClusterKeyspaceClient::new(self.new_txn_client().await, self.keyspace_manager.clone())
+        ClusterKeyspaceClient::new(
+            self.new_txn_client().await,
+            self.keyspace_manager.clone(),
+            self.new_client(),
+        )
     }
 
     pub fn keyspace_manager(&self) -> &KeyspaceManager {

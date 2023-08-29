@@ -13,15 +13,16 @@ use dashmap::{
     mapref::{entry::Entry, one::Ref},
     DashMap,
 };
+use kvengine::ShardTag;
 use kvproto::kvrpcpb::{Mutation, Op};
 use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
 };
-use tikv_util::{info, time::Instant, HandyRwLock};
+use tikv_util::{error, info, time::Instant, HandyRwLock};
 
 use crate::{
-    client::{ClusterTxnClient, RefStore, Result},
+    client::{ClusterClient, ClusterTxnClient, RefStore, Result},
     table::TableMeta,
 };
 
@@ -245,6 +246,7 @@ impl RandomHelper {
 pub struct ClusterKeyspaceClient {
     pub inner: ClusterTxnClient,
     keyspace_manager: KeyspaceManager,
+    cluster_client: ClusterClient,
 }
 
 impl Deref for ClusterKeyspaceClient {
@@ -262,10 +264,15 @@ impl DerefMut for ClusterKeyspaceClient {
 }
 
 impl ClusterKeyspaceClient {
-    pub fn new(inner: ClusterTxnClient, keyspace_manager: KeyspaceManager) -> Self {
+    pub fn new(
+        inner: ClusterTxnClient,
+        keyspace_manager: KeyspaceManager,
+        cluster_client: ClusterClient,
+    ) -> Self {
         Self {
             inner,
             keyspace_manager,
+            cluster_client,
         }
     }
 
@@ -326,59 +333,6 @@ impl ClusterKeyspaceClient {
             .ref_stores()
             .keyspace_del_kv(keyspace_id, mutations);
         Ok(())
-    }
-
-    pub async fn kv_mutate(
-        &mut self,
-        muts: &[Mutation],
-    ) -> std::result::Result<(), tikv_client::Error> {
-        assert!(!muts.is_empty());
-        let option = tikv_client::TransactionOptions::new_pessimistic()
-            .drop_check(tikv_client::CheckLevel::Warn);
-        let mut txn = self.begin_with_options(option).await?;
-        for m in muts {
-            if m.op == Op::Put {
-                txn.put(m.get_key().to_vec(), m.get_value().to_vec())
-                    .await?;
-            } else {
-                txn.delete(m.get_key().to_vec()).await?;
-            }
-        }
-        txn.commit().await?;
-        Ok(())
-    }
-
-    fn is_kv_error_retryable(err: &tikv_client::Error) -> bool {
-        match err {
-            tikv_client::Error::Grpc(_)
-            | tikv_client::Error::GrpcAPI(_)
-            | tikv_client::Error::Channel(_) => true,
-            tikv_client::Error::PessimisticLockError { inner, .. } => {
-                Self::is_kv_error_retryable(inner)
-            }
-            _ => false,
-        }
-    }
-
-    pub async fn kv_mutate_with_retry(
-        &mut self,
-        muts: &[Mutation],
-        timeout: Duration,
-    ) -> Result<()> {
-        let start_time = Instant::now();
-        let mut last_error: Option<tikv_client::Error> = None;
-        while start_time.saturating_elapsed() < timeout {
-            match self.kv_mutate(muts).await {
-                Ok(_) => return Ok(()),
-                Err(err) if Self::is_kv_error_retryable(&err) => {
-                    last_error = Some(err);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-        Err(last_error.unwrap().into())
     }
 
     pub async fn verify_keyspace_with_ref_store(&mut self, keyspace_id: u32) -> Result<usize> {

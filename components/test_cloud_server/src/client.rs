@@ -36,7 +36,7 @@ use tikv_client::{BoundRange, IntoOwnedRange, TransactionOptions};
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
-    debug, info,
+    debug, error, info,
     time::Instant,
     warn,
 };
@@ -194,6 +194,10 @@ impl RawRegion {
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    pub fn ver(&self) -> u64 {
+        self.epoch.version
     }
 
     pub fn raw_start(&self) -> &[u8] {
@@ -1419,5 +1423,103 @@ impl ClusterTxnClient {
             start_time.saturating_elapsed()
         );
         Ok(ref_cnt as usize)
+    }
+
+    pub async fn kv_scan(
+        &mut self,
+        range: Option<(&[u8], &[u8])>,
+        limit: usize,
+    ) -> tikv_client::Result<impl Iterator<Item = tikv_client::KvPair>> {
+        let start_ts = self.inner.current_timestamp().await.unwrap();
+        let mut snapshot = self
+            .inner
+            .snapshot(start_ts, TransactionOptions::new_pessimistic());
+        let scan_range: BoundRange = if let Some(range) = range {
+            range.into_owned()
+        } else {
+            (MIN_TXN_KEY..MAX_TXN_KEY).into_owned()
+        };
+        snapshot.scan(scan_range, limit as u32).await
+    }
+
+    pub async fn kv_mutate(
+        &mut self,
+        muts: &[Mutation],
+    ) -> std::result::Result<(), tikv_client::Error> {
+        assert!(!muts.is_empty());
+        let option = tikv_client::TransactionOptions::new_pessimistic()
+            .drop_check(tikv_client::CheckLevel::Warn);
+        let mut txn = self.begin_with_options(option).await?;
+        for m in muts {
+            if m.op == Op::Put {
+                txn.put(m.get_key().to_vec(), m.get_value().to_vec())
+                    .await?;
+            } else {
+                txn.delete(m.get_key().to_vec()).await?;
+            }
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+
+    pub async fn kv_mutate_with_retry(
+        &mut self,
+        muts: &[Mutation],
+        timeout: Duration,
+    ) -> Result<()> {
+        let start_time = Instant::now();
+        let mut last_error: Option<tikv_client::Error> = None;
+        while start_time.saturating_elapsed() < timeout {
+            match self.kv_mutate(muts).await {
+                Ok(_) => return Ok(()),
+                Err(err) if ClusterTxnClient::is_kv_error_retryable(&err) => {
+                    last_error = Some(err);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        self.inner.log_kv_error(last_error.as_ref().unwrap());
+        Err(last_error.unwrap().into())
+    }
+
+    pub(crate) fn is_kv_error_retryable(err: &tikv_client::Error) -> bool {
+        match err {
+            tikv_client::Error::Grpc(_)
+            | tikv_client::Error::GrpcAPI(_)
+            | tikv_client::Error::Channel(_) => true,
+            tikv_client::Error::PessimisticLockError { inner, .. } => {
+                Self::is_kv_error_retryable(inner)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn log_kv_error(&mut self, err: &tikv_client::Error) {
+        match err {
+            tikv_client::Error::PessimisticLockError {
+                inner,
+                success_keys,
+            } => {
+                error!(
+                    "tikv_client::PessimisticLockError: inner: {:?}, success_keys: {:?}",
+                    inner, success_keys
+                );
+                self.log_kv_error(inner);
+            }
+            tikv_client::Error::ResolveLockError(lock_info) => {
+                if let Some(first) = lock_info.first() {
+                    let region = self.cluster_client.get_region_by_key(&first.key);
+                    error!(
+                        "{}:{} tikv_client::ResolveLockError (first): {:?}",
+                        region.id(),
+                        region.ver(),
+                        lock_info
+                    );
+                }
+            }
+            _ => {}
+        }
     }
 }
