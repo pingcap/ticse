@@ -110,15 +110,23 @@ pub(crate) async fn handle_load_data(
             } else {
                 let commit_ts = get_u64_param(&query_pairs, "commit_ts").unwrap_or_default();
                 let data_size = get_u64_param(&query_pairs, "data_size").unwrap_or_default();
+                let data_size_gb = data_size / 1024 / 1024 / 1024;
+                if data_size_gb > manager.worker_scaler_conf.max_size_gb {
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "data size gb {} exceeds max data size gb {}",
+                            data_size_gb, manager.worker_scaler_conf.max_size_gb
+                        ),
+                    ));
+                }
                 let spawn_load_data_worker = manager.worker_scaler.is_some()
-                    && (data_size > manager.worker_scaler_conf.spawn_min_size
-                        || manager.running_tasks.len() >= 4);
+                    && (data_size_gb > manager.worker_scaler_conf.spawn_data_size_gb
+                        || manager.running_tasks.len() > manager.worker_scaler_conf.spawn_running_tasks);
                 if spawn_load_data_worker {
                     let worker_scaler = manager.worker_scaler.as_ref().unwrap();
-                    let data_size_gb = data_size / 1024 / 1024 / 1024;
-                    let allocate_gb = data_size_gb * 3 / 2;
                     let worker_pod_res = worker_scaler
-                        .create_worker(start_ts, allocate_gb as usize)
+                        .create_worker(start_ts, data_size_gb as usize)
                         .await;
                     match worker_pod_res {
                         Ok(worker_pod) => {

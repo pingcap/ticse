@@ -227,7 +227,7 @@ fn main() {
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(16)
+            .worker_threads(SysQuota::cpu_cores_quota() as usize)
             .thread_name("worker-server")
             .build()
             .unwrap(),
