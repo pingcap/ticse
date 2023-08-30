@@ -1451,18 +1451,21 @@ impl ClusterTxnClient {
         Err(last_error.unwrap())
     }
 
-    async fn kv_mutate_impl(
+    async fn kv_mutate_inner(
         &self,
         txn: &mut tikv_client::Transaction<ApiV2NoPrefixCodec>,
         muts: &[Mutation],
+        step: &mut usize, // step is used to record the mutation index and resume when retrying.
     ) -> std::result::Result<(), tikv_client::Error> {
-        for m in muts {
+        while *step < muts.len() {
+            let m = &muts[*step];
             if m.op == Op::Put {
                 txn.put(m.get_key().to_vec(), m.get_value().to_vec())
                     .await?;
             } else {
                 txn.delete(m.get_key().to_vec()).await?;
             }
+            *step += 1;
         }
         txn.commit().await?;
         Ok(())
@@ -1476,8 +1479,9 @@ impl ClusterTxnClient {
 
         let start_time = Instant::now();
         let mut last_error: Option<tikv_client::Error> = None;
+        let mut step = 0;
         while start_time.saturating_elapsed() < timeout {
-            match self.kv_mutate_impl(&mut txn, muts).await {
+            match self.kv_mutate_inner(&mut txn, muts, &mut step).await {
                 Ok(_) => return Ok(()),
                 Err(err) if Self::is_kv_error_retryable(&err) => {
                     self.log_kv_error(&err);
