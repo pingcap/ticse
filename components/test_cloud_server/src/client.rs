@@ -1453,11 +1453,9 @@ impl ClusterTxnClient {
 
     async fn kv_mutate_impl(
         &self,
+        txn: &mut tikv_client::Transaction<ApiV2NoPrefixCodec>,
         muts: &[Mutation],
     ) -> std::result::Result<(), tikv_client::Error> {
-        let option =
-            TransactionOptions::new_pessimistic().drop_check(tikv_client::CheckLevel::Warn);
-        let mut txn = self.begin_with_options(option).await?;
         for m in muts {
             if m.op == Op::Put {
                 txn.put(m.get_key().to_vec(), m.get_value().to_vec())
@@ -1472,10 +1470,14 @@ impl ClusterTxnClient {
 
     pub async fn kv_mutate(&self, muts: &[Mutation], timeout: Duration) -> Result<()> {
         assert!(!muts.is_empty());
+        let option =
+            TransactionOptions::new_pessimistic().drop_check(tikv_client::CheckLevel::Warn);
+        let mut txn = self.begin_with_options(option).await?;
+
         let start_time = Instant::now();
         let mut last_error: Option<tikv_client::Error> = None;
         while start_time.saturating_elapsed() < timeout {
-            match self.kv_mutate_impl(muts).await {
+            match self.kv_mutate_impl(&mut txn, muts).await {
                 Ok(_) => return Ok(()),
                 Err(err) if Self::is_kv_error_retryable(&err) => {
                     self.log_kv_error(&err);
@@ -1500,6 +1502,7 @@ impl ClusterTxnClient {
             tikv_client::Error::PessimisticLockError { inner, .. } => {
                 Self::is_kv_error_retryable(inner)
             }
+            tikv_client::Error::ResolveLockError(_) => true,
             _ => false,
         }
     }
