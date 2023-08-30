@@ -35,7 +35,7 @@ const WORKER_MIN_STORAGE_GB: usize = 64;
 const DEFAULT_LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 const DEFAULT_LOAD_DATA_WORKER_PORT: u16 = 19500;
 const DEFAULT_MAX_SIZE_GB: u64 = 1024;
-const DEFAULT_SPAWN_DATA_SIZE_GB: u64 = 2;
+const DEFAULT_SPAWN_DATA_SIZE_MB: u64 = 2 * 1024;
 const DEFAULT_SPAWN_RUNNING_TASKS: usize = 2;
 const DEFAULT_WORKER_MAX_CORES: usize = 8;
 const DEFAULT_EXPIRE_SECONDS: i64 = 60 * 10;
@@ -57,7 +57,7 @@ pub struct WorkerScalerConfig {
     pub name: String,
     pub worker_port: u16,
     pub max_size_gb: u64,
-    pub spawn_data_size_gb: u64,
+    pub spawn_data_size_mb: u64,
     pub spawn_running_tasks: usize,
     pub worker_max_cores: usize,
     pub expire_seconds: i64,
@@ -72,7 +72,7 @@ impl Default for WorkerScalerConfig {
             name: DEFAULT_LOAD_DATA_WORKER_NAME.to_string(),
             worker_port: DEFAULT_LOAD_DATA_WORKER_PORT,
             max_size_gb: DEFAULT_MAX_SIZE_GB,
-            spawn_data_size_gb: DEFAULT_SPAWN_DATA_SIZE_GB,
+            spawn_data_size_mb: DEFAULT_SPAWN_DATA_SIZE_MB,
             spawn_running_tasks: DEFAULT_SPAWN_RUNNING_TASKS,
             worker_max_cores: DEFAULT_WORKER_MAX_CORES,
             expire_seconds: DEFAULT_EXPIRE_SECONDS,

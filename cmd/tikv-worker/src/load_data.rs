@@ -110,7 +110,8 @@ pub(crate) async fn handle_load_data(
             } else {
                 let commit_ts = get_u64_param(&query_pairs, "commit_ts").unwrap_or_default();
                 let data_size = get_u64_param(&query_pairs, "data_size").unwrap_or_default();
-                let data_size_gb = data_size / 1024 / 1024 / 1024;
+                let data_size_mb = data_size / 1024 / 1024;
+                let data_size_gb = data_size_mb / 1024;
                 if data_size_gb > manager.worker_scaler_conf.max_size_gb {
                     return Ok(make_response(
                         StatusCode::BAD_REQUEST,
@@ -121,7 +122,7 @@ pub(crate) async fn handle_load_data(
                     ));
                 }
                 let spawn_load_data_worker = manager.worker_scaler.is_some()
-                    && (data_size_gb > manager.worker_scaler_conf.spawn_data_size_gb
+                    && (data_size_mb > manager.worker_scaler_conf.spawn_data_size_mb
                         || manager.running_tasks.len()
                             > manager.worker_scaler_conf.spawn_running_tasks);
                 if spawn_load_data_worker {

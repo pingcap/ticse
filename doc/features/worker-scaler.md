@@ -15,7 +15,7 @@ template-sts-name = "tikv-api"
 name = "load-data-worker"
 worker-port = 19500
 max-size-gb = 1024
-spawn-data-size-gb = 2
+spawn-data-size-mb = 2048
 spawn-running-tasks = 4
 worker-min-storage-gb = 128
 worker-max-cores = 8
@@ -26,8 +26,8 @@ expire-seconds = 600
 - The `template-sts-name` option specifies the name of the stateful-set used as a template for spawning `load-data-worker` pods.
 - The `name` option is used to name the spawned worker stateful-set.
 - The `max-size-gb` option limits the maximum data size to load, if the data size is larger than this value, we return error to the client.
-- The `spawn-data-size-gb` and `spawn-running-tasks` is used to control whether a load-data task execute locally on `tikv-api` pod or spawn a new `load-data-worker` to handle the task.
-  if the task data-size is larger than `spawn-data-size-gb` or locally running tasks is greater than `spawn-running-tasks`, we spawn a new `load-data-worker`, otherwise the task is executed locally on the `tikv-api` pod.
+- The `spawn-data-size-mb` and `spawn-running-tasks` is used to control whether a load-data task execute locally on `tikv-api` pod or spawn a new `load-data-worker` to handle the task.
+  if the task data-size is larger than `spawn-data-size-mb` or locally running tasks is greater than `spawn-running-tasks`, we spawn a new `load-data-worker`, otherwise the task is executed locally on the `tikv-api` pod.
 - The `worker-max-cores` specifies the maximum cores for the `load-data-worker` pod.
 - The `expire-seconds` specifies the expiration time for the `load-data-worker` pod, if the pod is not used for `expire-seconds`, we will delete the pod.
 
