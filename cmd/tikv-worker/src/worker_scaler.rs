@@ -264,7 +264,7 @@ impl WorkerScaler {
             }
         }
         let worker_pod = self
-            .wait_worker_pod_ready(task_id, Duration::from_secs(60 * 3))
+            .wait_worker_pod_ready(task_id, Duration::from_secs(60 * 5))
             .await?;
         let mut pods_map = self.pods_map.lock().await;
         pods_map.insert(task_id, worker_pod.clone());
@@ -441,14 +441,16 @@ impl WorkerScaler {
     async fn maybe_clean_up(&self, task_id: u64) {
         let mut pods_map = self.pods_map.lock().await;
         let worker_pod_opt = pods_map.get_mut(&task_id);
-        if worker_pod_opt.is_none() || worker_pod_opt.as_ref().unwrap().ip.is_some() {
+        if worker_pod_opt.is_none() || worker_pod_opt.as_ref().unwrap().ip.is_none() {
             return;
         }
         let worker_pod = worker_pod_opt.unwrap();
         let now_timestamp = chrono::Utc::now().timestamp();
-        let start_duration_secs = now_timestamp - worker_pod.started_at;
-        if start_duration_secs < EXPIRE_CHECK_SECONDS {
-            return;
+        if worker_pod.started_at > 0 {
+            let start_duration_secs = now_timestamp - worker_pod.started_at;
+            if start_duration_secs < EXPIRE_CHECK_SECONDS {
+                return;
+            }
         }
         let tasks = self.get_pod_task_states_with_retry(worker_pod).await;
         if tasks.is_none() {
