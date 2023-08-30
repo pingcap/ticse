@@ -52,10 +52,14 @@ pub(crate) async fn handle_load_data(
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
     let cluster_id = get_u64_param(&query_pairs, "cluster_id").unwrap_or_default();
-    if cluster_id != manager.ctx.pd.get_cluster_id().unwrap() {
+    let pd_cluster_id = manager.ctx.pd.get_cluster_id().unwrap();
+    if cluster_id != pd_cluster_id {
         return Ok(make_response(
             StatusCode::BAD_REQUEST,
-            "cluster id mismatch",
+            format!(
+                "cluster id mismatch, got {}, expected {}",
+                cluster_id, pd_cluster_id
+            ),
         ));
     }
     let start_ts = get_u64_param(&query_pairs, "start_ts").unwrap_or_default();
