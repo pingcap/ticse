@@ -122,7 +122,8 @@ pub(crate) async fn handle_load_data(
                 }
                 let spawn_load_data_worker = manager.worker_scaler.is_some()
                     && (data_size_gb > manager.worker_scaler_conf.spawn_data_size_gb
-                        || manager.running_tasks.len() > manager.worker_scaler_conf.spawn_running_tasks);
+                        || manager.running_tasks.len()
+                            > manager.worker_scaler_conf.spawn_running_tasks);
                 if spawn_load_data_worker {
                     let worker_scaler = manager.worker_scaler.as_ref().unwrap();
                     let worker_pod_res = worker_scaler
