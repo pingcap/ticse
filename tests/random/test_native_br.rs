@@ -19,7 +19,6 @@ use security::SecurityConfig;
 use test_cloud_server::{
     client::ClusterClient,
     keyspace::{ClusterKeyspaceClient, KeyspaceBackup, KeyspaceManager},
-    try_wait_result,
 };
 use tikv_util::{info, time::Instant, warn};
 use tokio::runtime::Runtime;
@@ -182,7 +181,7 @@ pub(crate) fn spawn_restore_keyspace(
             );
 
             // TODO: test without blocking write workloads.
-            {
+            let verified_count = {
                 let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                 let _guard = runtime.block_on(lock.mutex_lock());
 
@@ -224,29 +223,19 @@ pub(crate) fn spawn_restore_keyspace(
 
                 // To find data corruption early, and generate read workload as well.
                 // The retry should not be necessary.
-                // TODO: Remove the retry after verification issue is addressed.
-                let (verify_res, _) = try_wait_result(
-                    || {
-                        let verify_res = runtime
-                            .block_on(client.verify_keyspace_with_ref_store(target_keyspace));
-                        if verify_res.is_err() {
-                            warn!(
-                                "{} verify_keyspace_with_ref_store failed (after restore): {:?}",
-                                tag, verify_res
-                            );
-                        }
-                        (verify_res.map(|_| ()), ())
-                    },
-                    10,
-                );
-                assert!(
-                    verify_res.is_ok(),
-                    "{} verify_keyspace_with_ref_store (after restore): {:?}",
-                    tag,
-                    verify_res
-                );
-            }
-            info!("{} restore keyspace success", tag);
+                runtime
+                    .block_on(client.verify_keyspace_with_ref_store(target_keyspace))
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{} verify_keyspace_with_ref_store (after restore): {:?}",
+                            tag, err
+                        )
+                    })
+            };
+            info!(
+                "{} restore keyspace success, entries {}",
+                tag, verified_count
+            );
             RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
             sleep(Duration::from_secs(rng.gen_range(0..10)));
