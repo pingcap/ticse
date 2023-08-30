@@ -151,11 +151,7 @@ impl WorkerPod {
                 return;
             }
         }
-        if tasks.is_none() {
-            warn!("failed get pod {} task states", self.name);
-            self.canceled = true;
-        } else {
-            let tasks = tasks.unwrap();
+        if let Some(tasks) = tasks {
             if tasks.is_empty() {
                 // the task is cleaned up by client and GCed by the load data worker.
                 self.canceled = true;
@@ -178,6 +174,9 @@ impl WorkerPod {
                     self.updated_at = now_timestamp;
                 }
             }
+        } else {
+            warn!("failed get pod {} task states", self.name);
+            self.canceled = true;
         }
         if self.finished_at > 0 {
             let finished_duration = now_timestamp - self.finished_at;
@@ -412,7 +411,7 @@ impl WorkerScaler {
         pvc_template_spec.resources = Some(
             serde_json::from_value(json!({
                 "requests": {
-                    "storage": format!("{}Gi", num_gb)
+                    "storage": format!("{}Gi", storage_size_gb)
                 }
             }))
             .unwrap(),
@@ -610,30 +609,31 @@ mod tests {
         let status = pod.status.as_mut().unwrap();
         status.pod_ip = Some("127.0.0.1".to_string());
         let now = chrono::Utc::now();
-        status.start_time = Some(Time(now.clone()));
+        status.start_time = Some(Time(now));
+        let now_ts = now.timestamp();
 
         let mut worker_pod = WorkerPod::new(&pod);
-        assert_eq!(worker_pod.started_at, now.timestamp());
-        assert_eq!(worker_pod.updated_at, now.timestamp());
+        assert_eq!(worker_pod.started_at, now_ts);
+        assert_eq!(worker_pod.updated_at, now_ts);
 
         // worker pod is not canceled if no task states and not expired.
-        worker_pod.update_task_states(None, now.timestamp() + 40, 60);
+        worker_pod.update_task_states(None, now_ts + 40, 60);
         assert!(!worker_pod.canceled);
 
         // worker pod is canceled if no task states and expired.
-        worker_pod.update_task_states(None, now.timestamp() + 100, 60);
+        worker_pod.update_task_states(None, now_ts + 100, 60);
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is empty and expired.
         worker_pod = WorkerPod::new(&pod);
-        worker_pod.update_task_states(Some(vec![]), now.timestamp() + 100, 60);
+        worker_pod.update_task_states(Some(vec![]), now_ts + 100, 60);
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is canceled.
         let mut task_states = LoadTaskStates::default();
         task_states.canceled = true;
         worker_pod = WorkerPod::new(&pod);
-        worker_pod.update_task_states(Some(vec![task_states]), now.timestamp() + 100, 60);
+        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 100, 60);
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is finished and not canceled, expired after
@@ -641,10 +641,10 @@ mod tests {
         let mut task_states = LoadTaskStates::default();
         task_states.finished = true;
         worker_pod = WorkerPod::new(&pod);
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now.timestamp() + 100, 60);
+        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60);
         // worker pod is not canceled if task finished duration not exceed expire time.
         assert!(!worker_pod.canceled);
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now.timestamp() + 180, 60);
+        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 180, 60);
         // worker pod is canceled if task finished duration exceed expire time.
         assert!(worker_pod.canceled);
 
@@ -652,18 +652,18 @@ mod tests {
         worker_pod = WorkerPod::new(&pod);
         task_states = LoadTaskStates::default();
         task_states.created_files = 1;
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now.timestamp() + 100, 60);
+        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60);
         assert_eq!(worker_pod.created_files, 1);
-        assert_eq!(worker_pod.updated_at, now.timestamp() + 100);
+        assert_eq!(worker_pod.updated_at, now_ts + 100);
         assert!(!worker_pod.canceled);
         task_states.created_files = 2;
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now.timestamp() + 180, 60);
+        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 180, 60);
         assert_eq!(worker_pod.created_files, 2);
-        assert_eq!(worker_pod.updated_at, now.timestamp() + 180);
+        assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(!worker_pod.canceled);
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now.timestamp() + 250, 60);
+        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 250, 60);
         assert_eq!(worker_pod.created_files, 2);
-        assert_eq!(worker_pod.updated_at, now.timestamp() + 180);
+        assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(worker_pod.canceled);
     }
 
