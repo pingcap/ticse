@@ -1336,7 +1336,7 @@ type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
 /// ClusterTxnClient provides transaction operations.
 pub struct ClusterTxnClient {
     inner: TxnClient,
-    pd_client: Arc<TestPdClient>,
+    pd_client: Arc<TestPdClient>, // Used to get region info for debug.
 }
 
 impl Deref for ClusterTxnClient {
@@ -1455,7 +1455,7 @@ impl ClusterTxnClient {
         &self,
         txn: &mut tikv_client::Transaction<ApiV2NoPrefixCodec>,
         muts: &[Mutation],
-        step: &mut usize, // step is used to record the mutation index and resume when retrying.
+        step: &mut usize, // Used to record the mutation index and resume in retrying.
     ) -> std::result::Result<(), tikv_client::Error> {
         while *step < muts.len() {
             let m = &muts[*step];
