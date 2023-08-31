@@ -27,15 +27,15 @@ use kube::{
 };
 use load_data::task::LoadTaskStates;
 use serde_json::json;
-use tikv_util::{box_err, error, info, time::Instant, warn};
+use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
 use tokio::sync::Mutex;
 
 const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 30;
 const WORKER_MIN_STORAGE_GB: usize = 64;
 const DEFAULT_LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 const DEFAULT_LOAD_DATA_WORKER_PORT: u16 = 19500;
-const DEFAULT_MAX_SIZE_GB: u64 = 1024;
-const DEFAULT_SPAWN_DATA_SIZE_MB: u64 = 2 * 1024;
+const DEFAULT_MAX_SIZE: ReadableSize = ReadableSize::gb(1024);
+const DEFAULT_SPAWN_DATA_SIZE: ReadableSize = ReadableSize::gb(2);
 const DEFAULT_SPAWN_RUNNING_TASKS: usize = 2;
 const DEFAULT_WORKER_MAX_CORES: usize = 8;
 const DEFAULT_EXPIRE_SECONDS: i64 = 60 * 10;
@@ -56,8 +56,8 @@ pub struct WorkerScalerConfig {
     pub template_sts_name: String,
     pub name: String,
     pub worker_port: u16,
-    pub max_size_gb: u64,
-    pub spawn_data_size_mb: u64,
+    pub max_size: ReadableSize,
+    pub spawn_data_size: ReadableSize,
     pub spawn_running_tasks: usize,
     pub worker_max_cores: usize,
     pub expire_seconds: i64,
@@ -71,8 +71,8 @@ impl Default for WorkerScalerConfig {
             template_sts_name: DEFAULT_TEMPLATE_STS_NAME.to_string(),
             name: DEFAULT_LOAD_DATA_WORKER_NAME.to_string(),
             worker_port: DEFAULT_LOAD_DATA_WORKER_PORT,
-            max_size_gb: DEFAULT_MAX_SIZE_GB,
-            spawn_data_size_mb: DEFAULT_SPAWN_DATA_SIZE_MB,
+            max_size: DEFAULT_MAX_SIZE,
+            spawn_data_size: DEFAULT_SPAWN_DATA_SIZE,
             spawn_running_tasks: DEFAULT_SPAWN_RUNNING_TASKS,
             worker_max_cores: DEFAULT_WORKER_MAX_CORES,
             expire_seconds: DEFAULT_EXPIRE_SECONDS,
