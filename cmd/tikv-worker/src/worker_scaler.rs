@@ -41,6 +41,7 @@ const DEFAULT_WORKER_MAX_CORES: usize = 8;
 const DEFAULT_EXPIRE_SECONDS: i64 = 60 * 10;
 const DEFAULT_NAMESPACE: &str = "tidb-serverless";
 const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
+const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
 
 const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
@@ -61,6 +62,7 @@ pub struct WorkerScalerConfig {
     pub spawn_running_tasks: usize,
     pub worker_max_cores: usize,
     pub expire_seconds: i64,
+    pub worker_count_limit: usize,
 }
 
 impl Default for WorkerScalerConfig {
@@ -76,6 +78,7 @@ impl Default for WorkerScalerConfig {
             spawn_running_tasks: DEFAULT_SPAWN_RUNNING_TASKS,
             worker_max_cores: DEFAULT_WORKER_MAX_CORES,
             expire_seconds: DEFAULT_EXPIRE_SECONDS,
+            worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
         }
     }
 }
@@ -283,25 +286,23 @@ impl WorkerScaler {
             return;
         }
         let mut pvcs = res.unwrap();
+        let mut orphan_pvc_tasks = vec![];
         let pods_map = self.pods_map.lock().await;
-        for pvc in pvcs.items.drain(..) {
+        for pvc in pvcs.items.iter_mut() {
             let name = pvc.name_any();
             let task_id = parse_task_id_by_pvc_name(&name, &self.pvc_template_name);
             if task_id == 0 {
                 error!("failed to parse task id from pvc name {}", name);
                 continue;
             }
-            if pods_map.contains_key(&task_id) {
-                continue;
+            if !pods_map.contains_key(&task_id) {
+                orphan_pvc_tasks.push(task_id);
             }
-            if let Some(creation_ts) = pvc.metadata.creation_timestamp {
-                let creation_timestamp = creation_ts.0.timestamp();
-                let creation_duration_secs = chrono::Utc::now().timestamp() - creation_timestamp;
-                if creation_duration_secs > self.config.expire_seconds {
-                    info!("delete orphan pvc {}", task_id);
-                    self.delete_pvc(task_id).await;
-                }
-            }
+        }
+        drop(pods_map);
+        for task_id in orphan_pvc_tasks {
+            info!("delete orphan pvc {}", task_id);
+            self.delete_pvc(task_id).await;
         }
     }
 
@@ -312,6 +313,12 @@ impl WorkerScaler {
     ) -> kube::Result<WorkerPod> {
         {
             let mut pods_map = self.pods_map.lock().await;
+            if pods_map.len() >= self.config.worker_count_limit {
+                return Err(kube::Error::Service(box_err!(
+                    "worker count limit {} reached",
+                    self.config.worker_count_limit
+                )));
+            }
             match pods_map.entry(task_id) {
                 Entry::Occupied(e) => {
                     if e.get().ip.is_some() {

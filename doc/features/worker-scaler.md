@@ -20,6 +20,7 @@ spawn-running-tasks = 4
 worker-min-storage-gb = 128
 worker-max-cores = 8
 expire-seconds = 600
+worker-count-limit = 1024
 ```
 
 - The `run` option runs the Worker-Scaler within a `tikv-worker` process.
@@ -30,6 +31,7 @@ expire-seconds = 600
   if the task data-size is larger than `spawn-data-size-mb` or locally running tasks is greater than `spawn-running-tasks`, we spawn a new `load-data-worker`, otherwise the task is executed locally on the `tikv-api` pod.
 - The `worker-max-cores` specifies the maximum cores for the `load-data-worker` pod.
 - The `expire-seconds` specifies the expiration time for the `load-data-worker` pod, if the pod is not used for `expire-seconds`, we will delete the pod.
+- The `worker-count-limit` limits the max running `load-data-worker` pods.
 
 ## Implementation
 
