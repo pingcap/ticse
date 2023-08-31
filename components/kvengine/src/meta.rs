@@ -934,6 +934,10 @@ impl FileMeta {
         (self.level & (1u8 << 7)) > 0
     }
 
+    pub fn is_columnar_file(&self) -> bool {
+        self.level >= COLUMNAR_BASE_LEVEL as u8
+    }
+
     pub fn get_level(&self) -> u32 {
         if self.is_blob_file() {
             BLOB_LEVEL

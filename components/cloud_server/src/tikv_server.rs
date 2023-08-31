@@ -93,6 +93,7 @@ use crate::{
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
 };
+use crate::schema_loader::SchemaLoader;
 
 const RESERVED_OPEN_FDS: u64 = 1000;
 
@@ -969,6 +970,9 @@ impl TikvServer {
             opt_ks_gc_sp_cache = Some(pd.get_keyspace_gc_safepoint_v2_cache());
         }
         let master_key = dfs.get_runtime().block_on(conf.security.new_master_key());
+        let schema_loader = Arc::new(SchemaLoader::new(
+            conf.pd.endpoints.clone(),
+        ));
         let kv_engine = kvengine::Engine::open(
             dfs,
             opts,
@@ -980,6 +984,7 @@ impl TikvServer {
             rate_limiter,
             opt_ks_gc_sp_cache,
             master_key,
+            Some(schema_loader),
         )?;
         Ok((kv_engine, sender, receiver))
     }

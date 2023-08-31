@@ -13,7 +13,7 @@ use tidb_query_common::{
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalContext};
 use tipb::{ColumnInfo, FieldType};
 
-use crate::interface::*;
+use crate::{interface::*, util::columnar_scanner::ColumnarScanner};
 
 /// Common interfaces for table scan and index scan implementations.
 pub trait ScanExecutorImpl: Send {
@@ -52,6 +52,9 @@ pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F> {
     /// or there was an error scanning the table, this flag will be set to
     /// `true` and `next_batch` should be never called again.
     is_ended: bool,
+
+    /// The columnar scanner that scans over column storage.
+    columnar_scanner: Option<ColumnarScanner>,
 }
 
 pub struct ScanExecutorOptions<S, I> {
@@ -93,7 +96,12 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 is_scanned_range_aware,
             }),
             is_ended: false,
+            columnar_scanner: None,
         })
+    }
+
+    pub fn set_columnar_scanner(&mut self, columnar_scanner: ColumnarScanner) {
+        self.columnar_scanner = Some(columnar_scanner);
     }
 
     /// Fills a column vector and returns whether or not all ranges are drained.
@@ -106,7 +114,6 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
         columns: &mut LazyBatchColumnVec,
     ) -> Result<bool> {
         assert!(scan_rows > 0);
-
         for i in 0..scan_rows {
             let some_row = self.scanner.next_opt(i == scan_rows - 1).await?;
             if let Some(row) = some_row {
@@ -175,9 +182,14 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
         assert!(!self.is_ended);
         assert!(scan_rows > 0);
-
-        let mut logical_columns = self.imp.build_column_vec(scan_rows);
-        let is_drained = self.fill_column_vec(scan_rows, &mut logical_columns).await;
+        let (logical_columns, is_drained) =
+            if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
+                columnar_scanner.scan(scan_rows).await
+            } else {
+                let mut logical_columns = self.imp.build_column_vec(scan_rows);
+                let is_drained = self.fill_column_vec(scan_rows, &mut logical_columns).await;
+                (logical_columns, is_drained)
+            };
 
         logical_columns.assert_columns_equal_length();
         let logical_rows = (0..logical_columns.rows_len()).collect();

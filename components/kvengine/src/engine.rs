@@ -36,6 +36,7 @@ use crate::{
     },
     *,
 };
+use crate::table::columnar::builder::SchemaLoader;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -79,6 +80,7 @@ impl Engine {
         rate_limiter: Arc<IoRateLimiter>,
         ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
         master_key: MasterKey,
+        schema_loader: Option<Arc<dyn SchemaLoader>>,
     ) -> Result<Engine> {
         info!("open KVEngine");
         if !opts.local_dir.exists() {
@@ -132,6 +134,7 @@ impl Engine {
             shutting_down: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
             master_key,
+            schema_loader,
         };
         let en = Engine {
             core: Arc::new(core),
@@ -277,6 +280,7 @@ pub struct EngineCore {
     pub(crate) shutting_down: AtomicBool,
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
     pub(crate) master_key: MasterKey,
+    pub(crate) schema_loader: Option<Arc<dyn SchemaLoader>>,
 }
 
 impl Drop for EngineCore {
@@ -340,7 +344,7 @@ impl EngineCore {
     fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {
         let engine_id = self.engine_id.load(Ordering::Acquire);
         let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone(), &self.master_key);
-        let (l0s, blob_tbls, scfs) =
+        let (l0s, blob_tbls, scfs, columnar_tables) =
             create_snapshot_tables(cs.get_snapshot(), &cs, self.opts.for_restore);
         let data = ShardData::new(
             shard.range.clone(),
@@ -349,6 +353,7 @@ impl EngineCore {
             Arc::new(blob_tbls),
             scfs,
             cs.unloaded_tables,
+            Arc::new(columnar_tables),
         );
         shard.set_data(data);
         shard

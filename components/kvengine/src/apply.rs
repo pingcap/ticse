@@ -22,6 +22,7 @@ use crate::{
     },
     *,
 };
+use crate::table::columnar::columnar::ColumnarFile;
 
 pub struct ChangeSet {
     pub change_set: kvenginepb::ChangeSet,
@@ -30,6 +31,7 @@ pub struct ChangeSet {
     pub blob_tables: HashMap<u64, BlobTable>,
     /// Tables that are not loaded from DFS.
     pub unloaded_tables: HashMap<u64, FileMeta>,
+    pub columnar_files: HashMap<u64, ColumnarFile>,
 }
 
 impl Deref for ChangeSet {
@@ -54,6 +56,7 @@ impl ChangeSet {
             ln_tables: HashMap::new(),
             blob_tables: HashMap::new(),
             unloaded_tables: HashMap::new(),
+            columnar_files: HashMap::new(),
         }
     }
 
@@ -68,6 +71,9 @@ impl ChangeSet {
         if is_blob_file(level) {
             let blob_table = BlobTable::new(Arc::new(file))?;
             self.blob_tables.insert(id, blob_table);
+        } else if is_columnar_file(level) {
+            let columnar_file = ColumnarFile::new(Arc::new(file));
+            self.columnar_files.insert(id, columnar_file);
         } else if level == 0 {
             let l0_table = L0Table::new(Arc::new(file), Some(cache), false, encryption_key)?;
             self.l0_tables.insert(id, l0_table.unwrap());
@@ -83,7 +89,7 @@ pub(crate) fn create_snapshot_tables(
     snap: &kvenginepb::Snapshot,
     tables: &ChangeSet,
     for_restore: bool,
-) -> (Vec<L0Table>, HashMap<u64, BlobTable>, [ShardCf; 3]) {
+) -> (Vec<L0Table>, HashMap<u64, BlobTable>, [ShardCf; 3], Vec<(usize, ColumnarFile)>) {
     // Note: Some tables in `snap` will not exist in `tables` if it's not necessary
     // to load from DFS.
     // Should only happen in restoration.
@@ -127,7 +133,21 @@ pub(crate) fn create_snapshot_tables(
         let scf = &mut scf_builders.as_mut_slice()[cf];
         scfs[cf] = scf.build();
     }
-    (l0_tbls, blob_tbl_map, scfs)
+    let mut columnar_files: Vec<(usize, ColumnarFile)> = vec![];
+    for columnar_create in snap.get_columnar_creates() {
+        if let Some(columnar) = tables.columnar_files.get(&columnar_create.id) {
+            columnar_files.push((columnar_create.level as usize, columnar.clone()));
+        } else {
+            assert!(for_restore, "{:?}", columnar_create);
+        }
+    }
+    columnar_files.sort_by_key(|x| {
+        let level = x.0;
+        let table = &x.1.tables[0];
+        let handle = table.pack_int_handles[0];
+        (level, handle)
+    });
+    (l0_tbls, blob_tbl_map, scfs, columnar_files)
 }
 
 impl EngineCore {
@@ -229,6 +249,16 @@ impl EngineCore {
             new_l0_tbls.push(l0_tbl);
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
 
+            let mut columnar_files = old_data.columnar_files.clone();
+            if flush.has_columnar_create() {
+                let columnar_id = flush.get_columnar_create().get_id();
+                let columnar_table = cs.columnar_files.get(&columnar_id).unwrap().clone();
+                let mut new_columnar_files = Vec::with_capacity(columnar_files.len() + 1);
+                new_columnar_files.push((COLUMNAR_BASE_LEVEL as usize, columnar_table));
+                new_columnar_files.extend_from_slice(columnar_files.as_slice());
+                columnar_files = Arc::new(new_columnar_files);
+            }
+
             let new_data = ShardData::new(
                 old_data.range.clone(),
                 new_mem_tbls,
@@ -236,6 +266,7 @@ impl EngineCore {
                 old_data.blob_tbl_map.clone(),
                 old_data.cfs.clone(),
                 old_data.unloaded_tbls.clone(),
+                columnar_files,
             );
             shard.set_data(new_data);
             self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
@@ -247,7 +278,7 @@ impl EngineCore {
         let data = shard.get_data();
         let mut mem_tbls = data.mem_tbls.clone();
 
-        let (l0s, blob_tbl_map, scfs) =
+        let (l0s, blob_tbl_map, scfs, columnar_files) =
             create_snapshot_tables(initial_flush, cs, self.opts.for_restore);
         mem_tbls.retain(|x| {
             let version = x.get_version();
@@ -265,6 +296,7 @@ impl EngineCore {
             Arc::new(blob_tbl_map),
             scfs,
             data.unloaded_tbls.clone(),
+            Arc::new(columnar_files),
         );
         shard.set_data(new_data);
         store_bool(&shard.initial_flushed, true);
@@ -327,6 +359,7 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.columnar_files.clone(),
         );
         shard.set_data(new_data);
         self.remove_dfs_files(shard, del_files);
@@ -425,6 +458,7 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.columnar_files.clone(),
         );
         shard.set_data(new_data);
         self.remove_dfs_files(shard, del_file_is_subrange);
@@ -512,6 +546,7 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.columnar_files.clone(),
         );
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.inner_key_off);
@@ -537,6 +572,7 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.columnar_files.clone(),
         );
         shard.set_data(new_data);
         let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
@@ -562,6 +598,7 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.columnar_files.clone(),
         );
         shard.set_data(new_data);
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
@@ -697,6 +734,7 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             new_cfs,
             old_data.unloaded_tbls.clone(),
+            old_data.columnar_files.clone(),
         );
         shard.set_data(new_data);
         Ok(())
@@ -726,7 +764,7 @@ impl EngineCore {
         );
         let snap_data = new_shard.get_data();
         let old_data = old_shard.get_data();
-        let (l0_tbls, blob_tbl_map, cfs) =
+        let (l0_tbls, blob_tbl_map, cfs, columnar_tables) =
             create_snapshot_tables(cs.get_restore_shard(), cs, self.opts.for_restore);
         let new_data = ShardData::new(
             snap_data.range.clone(),
@@ -735,6 +773,7 @@ impl EngineCore {
             Arc::new(blob_tbl_map),
             cfs,
             snap_data.unloaded_tbls.clone(),
+            Arc::new(columnar_tables),
         );
         new_shard.set_data(new_data);
         new_shard.set_active(old_shard.is_active());

@@ -62,6 +62,7 @@ slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global
 slog-term = "2.4"
 thiserror = "1.0"
 tidb_query_common = { path = "../tidb_query_common", default-features = false }
+tidb_query_datatype = { workspace = true }
 tikv_alloc = { path = "../tikv_alloc" }
 tikv_util = { path = "../tikv_util", default-features = false }
 time = "0.1"

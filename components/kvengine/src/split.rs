@@ -129,6 +129,12 @@ impl Engine {
                     new_cfs[cf].set_level(new_level);
                 }
             }
+            let mut new_columnars = Vec::with_capacity(old_data.columnar_files.len());
+            for (_, columnar) in old_data.columnar_files.iter() {
+                if new_shard.overlap_table(columnar.smallest(), columnar.biggest()) {
+                    new_columnars.push(columnar.clone());
+                }
+            }
             let new_data = ShardData::new(
                 new_shard.range.clone(),
                 new_mem_tbls,
@@ -136,6 +142,7 @@ impl Engine {
                 Arc::new(new_blob_tbl_map),
                 new_cfs,
                 old_data.unloaded_tbls.clone(),
+                old_data.columnar_files.clone(),
             );
             new_shard.set_data(new_data);
         }
@@ -350,6 +357,11 @@ impl Engine {
             for (&id, tbl) in old_data.unloaded_tbls.iter() {
                 unloaded_tbls.insert(id, tbl.clone());
             }
+            let mut new_columnars = Vec::with_capacity(old_data.columnar_files.len() + source.columnar_files.len());
+            new_columnars.extend_from_slice(old_data.columnar_files.as_slice());
+            for (lvl, file) in &source.columnar_files {
+                new_columnars.push((*lvl as usize, file.clone()));
+            }
             ShardData::new(
                 new_shard.range.clone(),
                 mem_tbls,
@@ -357,6 +369,7 @@ impl Engine {
                 Arc::new(blob_tbl_map),
                 new_cfs,
                 unloaded_tbls,
+                Arc::new(new_columnars),
             )
         } else {
             info!(
@@ -374,6 +387,7 @@ impl Engine {
                 old_data.blob_tbl_map.clone(),
                 old_data.cfs.clone(),
                 old_data.unloaded_tbls.clone(),
+                old_data.columnar_files.clone(),
             )
         };
         new_shard.set_data(data);

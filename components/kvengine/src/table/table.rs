@@ -3,6 +3,7 @@
 use std::{io, mem::size_of, ops::Deref, ptr, result, slice};
 
 use byteorder::{ByteOrder, LittleEndian};
+use bytes::BufMut;
 use thiserror::Error;
 
 use super::blobtable::BlobRef;
@@ -466,4 +467,23 @@ impl Deref for InnerKey<'_> {
     fn deref(&self) -> &[u8] {
         self.key
     }
+}
+
+pub(crate) fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
+    let key_len = LittleEndian::read_u16(prop_data) as usize;
+    prop_data = &prop_data[2..];
+    let key = &prop_data[..key_len];
+    prop_data = &prop_data[key_len..];
+    let val_len = LittleEndian::read_u32(prop_data) as usize;
+    prop_data = &prop_data[4..];
+    let val = &prop_data[..val_len];
+    let remained = &prop_data[val_len..];
+    (key, val, remained)
+}
+
+pub(crate) fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
+    buf.put_u16_le(key.len() as u16);
+    buf.put_slice(key);
+    buf.put_u32_le(val.len() as u32);
+    buf.put_slice(val);
 }

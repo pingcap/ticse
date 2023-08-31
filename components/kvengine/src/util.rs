@@ -1,5 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
+use api_version::{ApiV2, KvFormat};
+
 /// A helper function to evenly distribute `total` into `count` parts.
 /// Note: when `total` <= `count`, return `[1; total]`.
 pub fn evenly_distribute(total: usize, count: usize) -> Vec<usize> {
@@ -14,6 +16,14 @@ pub fn evenly_distribute(total: usize, count: usize) -> Vec<usize> {
         ret[i] += 1;
     }
     ret
+}
+
+pub fn try_parse_txn_keyspace_id(outer_start: &[u8]) -> Option<u32> {
+    let start_key_mode = ApiV2::parse_key_mode(outer_start);
+    if start_key_mode != api_version::KeyMode::Txn {
+        return None;
+    }
+    Some(ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&outer_start)))
 }
 
 #[cfg(test)]

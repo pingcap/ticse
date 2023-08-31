@@ -1,0 +1,99 @@
+use bytes::Buf;
+use tidb_query_datatype::codec::row::v2::{decode_v2_u64, RowSlice};
+use crate::table::columnar::builder::TableDataBuilder;
+use crate::table::columnar::columnar::{COLUMN_TYPE_BYTES, RowBuf, Schema};
+
+#[derive(Default)]
+pub(crate) struct RowDecoder {
+}
+
+impl RowDecoder {
+    pub(crate) fn parse_row_key(&self, key: &[u8]) -> Option<(i64, i64)> {
+        if key.len() != 19 {
+            return None;
+        }
+        if key[0] != 't' as u8 || key[9] != '_' as u8 || key[10] != 'r' as u8 {
+            return None;
+        }
+        let table_id = decode_comparable_u64_to_i64((&key[1..9]).get_u64());
+        let handle = decode_comparable_u64_to_i64((&key[11..]).get_u64());
+        Some((table_id, handle))
+    }
+
+    pub(crate) fn encode_row_key(&self, table_id: i64, handle: i64) -> Vec<u8> {
+        let mut key_buf = vec![];
+        key_buf.push('t' as u8);
+        key_buf.extend_from_slice(&encode_i64_to_comparable_u64(table_id).to_be_bytes());
+        key_buf.extend_from_slice("_r".as_bytes());
+        key_buf.extend_from_slice(&encode_i64_to_comparable_u64(handle).to_be_bytes());
+        key_buf
+    }
+
+    pub(crate) fn decode_row(&self, builder: &mut TableDataBuilder, handle: i64, version: u64, value: &[u8]) -> bool {
+        builder.columns[0].append_int(handle);
+        builder.columns[1].append_int(version as i64);
+        let row_slice = RowSlice::from_bytes(value).unwrap();
+        let values = row_slice.values();
+        for (offset, &(col_id, col_tp)) in builder.schema.columns.iter().enumerate() {
+            if offset <= 1 {
+                continue;
+            }
+            if row_slice.search_in_null_ids(col_id as i64) {
+                builder.columns[offset].append_null();
+                continue;
+            }
+            if let Some((start, end)) = row_slice.search_in_non_null_ids(col_id as i64).unwrap() {
+                let col_val = &values[start..end];
+                if col_tp == COLUMN_TYPE_BYTES {
+                    builder.columns[offset].append_bytes(col_val);
+                } else {
+                    let col_val_u64 = decode_v2_u64(col_val).unwrap();
+                    builder.columns[offset].append_int(col_val_u64 as i64);
+                }
+            } else {
+                warn!("missing column {} in row", col_id);
+                // TODO: handle missing column.
+            }
+        }
+        // TODO: handle meet new column.
+        true
+    }
+
+    pub(crate) fn decode_row_to_row_buf(&self, schema: &Schema, row_buf: &mut RowBuf, handle: i64, version: u64, value: &[u8]) {
+        row_buf.append_int(handle);
+        row_buf.append_int(version as i64);
+        let row_slice = RowSlice::from_bytes(value).unwrap();
+        let values = row_slice.values();
+        for (offset, &(col_id, col_tp)) in schema.columns.iter().enumerate() {
+            if offset <= 1 {
+                continue;
+            }
+            if row_slice.search_in_null_ids(col_id as i64) {
+                row_buf.append_null();
+                continue;
+            }
+            if let Some((start, end)) = row_slice.search_in_non_null_ids(col_id as i64).unwrap() {
+                let col_val = &values[start..end];
+                if col_tp == COLUMN_TYPE_BYTES {
+                    row_buf.append_bytes(col_val);
+                } else {
+                    let col_val_u64 = decode_v2_u64(col_val).unwrap();
+                    row_buf.append_int(col_val_u64 as i64);
+                }
+            } else {
+                warn!("missing column {} in row", col_id);
+                // TODO: handle missing column.
+            }
+        }
+    }
+}
+
+#[inline]
+fn decode_comparable_u64_to_i64(u: u64) -> i64 {
+    (u ^ (1 << 63)) as i64
+}
+
+#[inline]
+fn encode_i64_to_comparable_u64(v: i64) -> u64 {
+    (v as u64) ^ (1 << 63)
+}

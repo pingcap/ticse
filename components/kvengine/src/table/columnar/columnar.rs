@@ -1,0 +1,797 @@
+use std::{
+    cmp::Ordering, collections::HashMap, iter::Iterator as StdIterator, ops::Deref, sync::Arc,
+};
+
+use bstr::ByteSlice;
+use bytes::Buf;
+
+use crate::{
+    table::{
+        columnar::builder::{Bitmap, COLUMNAR_MAGIC_NUMBER, PACK_TYPE_NULL_BITMAP},
+        memtable::SkIterator,
+        parse_prop_data,
+        sstable::{File, PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
+        InnerKey,
+    },
+    Iterator,
+};
+use crate::table::columnar::row_decoder::RowDecoder;
+
+pub type ColumnType = u8;
+
+pub const COLUMN_TYPE_I64: ColumnType = 0;
+pub const COLUMN_TYPE_F32: ColumnType = 1;
+pub const COLUMN_TYPE_BYTES: ColumnType = 2;
+pub const COLUMN_TYPE_DECIMAL: ColumnType = 3;
+
+pub const EXTRA_HANDLE_COL_ID: i32 = -1;
+pub const VERSION_COL_ID: i32 = -1024;
+
+#[derive(Default, Clone, Debug)]
+pub struct Schema {
+    pub table_id: i64,
+    pub columns: Vec<(i32, ColumnType)>,
+}
+
+#[derive(Clone)]
+pub struct ColumnarFile {
+    core: Arc<ColumnarFileCore>,
+}
+
+impl Deref for ColumnarFile {
+    type Target = ColumnarFileCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl ColumnarFile {
+    pub fn new(file: Arc<dyn File>) -> Self {
+        Self {
+            core: Arc::new(ColumnarFileCore::new(file)),
+        }
+    }
+
+    pub(crate) fn new_reader(
+        &self,
+        table_id: i64,
+        read_schema: Option<&Schema>,
+    ) -> ColumnarFileReader {
+        for (tbl_idx_off, tbl_idx) in self.core.tables.iter().enumerate() {
+            if tbl_idx.schema.table_id == table_id {
+                let first = tbl_idx.column_indexes.values().next().unwrap();
+                let num_packs = first.end_offsets.len();
+                let read_schema = if let Some(read_schema) = read_schema {
+                    read_schema
+                } else {
+                    &tbl_idx.schema
+                };
+                let col_ids = read_schema.columns.iter().map(|(id, _)| *id).collect();
+                return ColumnarFileReader {
+                    columnar_file: self.clone(),
+                    tbl_idx_off,
+                    read_col_ids: col_ids,
+                    pack_idx: 0,
+                    current_pack: None,
+                    num_packs,
+                    compressed_buf: vec![],
+                    row_idx: 0,
+                };
+            }
+        }
+        panic!("table {} not found", table_id)
+    }
+}
+
+pub struct ColumnarFileCore {
+    file: Arc<dyn File>,
+    pub smallest_key: Vec<u8>,
+    pub biggest_key: Vec<u8>,
+    pub tables: Vec<TableIndex>,
+}
+
+impl ColumnarFileCore {
+    fn new(file: Arc<dyn File>) -> Self {
+        let size = file.size();
+        let footer_length = 12usize;
+        let footer = file
+            .read(size - footer_length as u64, footer_length)
+            .unwrap();
+        let magic_number = (&footer[footer_length - 4..]).get_u32_le();
+        assert_eq!(magic_number, COLUMNAR_MAGIC_NUMBER);
+        let props_length = (&footer[footer_length - 8..]).get_u32_le() as u64;
+        let idx_length = (&footer[footer_length - 12..]).get_u32_le() as u64;
+        let idx_offset = size - footer_length as u64 - props_length - idx_length;
+        let idx_props_data = file
+            .read(idx_offset, (idx_length + props_length) as usize)
+            .unwrap();
+        let mut props_data_buf = &idx_props_data[idx_length as usize..];
+        let mut start_key = vec![];
+        let mut end_key = vec![];
+        while !props_data_buf.is_empty() {
+            let (key, val, remain) = parse_prop_data(props_data_buf);
+            props_data_buf = remain;
+            if key == PROP_KEY_SMALLEST.as_bytes() {
+                start_key = val.to_vec();
+            } else if key == PROP_KEY_BIGGEST.as_bytes() {
+                end_key = val.to_vec();
+            }
+        }
+        let mut idx_data_buf = &idx_props_data[..idx_length as usize];
+        let mut tables = vec![];
+        while !idx_data_buf.is_empty() {
+            let table_idx_length = idx_data_buf.get_u32_le() as usize;
+            let mut table_idx_data_buf = &idx_data_buf[..table_idx_length];
+            idx_data_buf = &idx_data_buf[table_idx_length..];
+            let mut tbl_idx = TableIndex::default();
+            tbl_idx.schema.table_id = table_idx_data_buf.get_i64_le();
+            let pack_handles_len = table_idx_data_buf.get_u32_le() as usize;
+            let mut pack_handles_buf = &table_idx_data_buf[..pack_handles_len];
+            table_idx_data_buf = &table_idx_data_buf[pack_handles_len..];
+            while pack_handles_buf.len() > 8 {
+                tbl_idx.pack_int_handles.push(pack_handles_buf.get_i64_le());
+            }
+            tbl_idx.pack_max_int_handle = pack_handles_buf.get_i64_le();
+            while !table_idx_data_buf.is_empty() {
+                let column_idx_length = table_idx_data_buf.get_u32_le() as usize;
+                let mut column_idx_data_buf = &table_idx_data_buf[..column_idx_length];
+                table_idx_data_buf = &table_idx_data_buf[column_idx_length..];
+                let mut col_idx = ColumnIndex::default();
+                col_idx.col_id = column_idx_data_buf.get_i32_le();
+                col_idx.col_type = column_idx_data_buf.get_u8();
+                col_idx.col_row_count = column_idx_data_buf.get_u32_le();
+                col_idx.col_offset = column_idx_data_buf.get_u32_le();
+                col_idx.end_offsets = Vec::with_capacity(column_idx_data_buf.len() / 4);
+                while !column_idx_data_buf.is_empty() {
+                    col_idx.end_offsets.push(column_idx_data_buf.get_u32_le());
+                }
+                tbl_idx
+                    .schema
+                    .columns
+                    .push((col_idx.col_id, col_idx.col_type));
+                tbl_idx.column_indexes.insert(col_idx.col_id, col_idx);
+            }
+            tables.push(tbl_idx);
+        }
+        Self {
+            file,
+            smallest_key: start_key,
+            biggest_key: end_key,
+            tables,
+        }
+    }
+
+    pub fn smallest(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(&self.smallest_key)
+    }
+
+    pub fn biggest(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(&self.biggest_key)
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct TableIndex {
+    pub schema: Schema,
+    pub column_indexes: HashMap<i32, ColumnIndex>,
+    pub pack_int_handles: Vec<i64>,
+    pub pack_max_int_handle: i64,
+}
+
+#[derive(Default, Debug)]
+pub struct ColumnIndex {
+    pub(crate) col_id: i32,
+    pub(crate) col_type: ColumnType,
+    pub(crate) col_row_count: u32,
+    pub(crate) col_offset: u32,
+    pub(crate) end_offsets: Vec<u32>,
+}
+
+pub struct ColumnarFileReader {
+    pub(crate) columnar_file: ColumnarFile,
+    pub(crate) tbl_idx_off: usize,
+    pub(crate) read_col_ids: Vec<i32>,
+    pub(crate) pack_idx: usize,
+    pub(crate) current_pack: Option<Pack>,
+    pub(crate) num_packs: usize,
+    pub(crate) compressed_buf: Vec<u8>,
+    pub(crate) row_idx: usize,
+}
+
+impl ColumnarReader for ColumnarFileReader {
+    fn rewind(&mut self) {
+        self.pack_idx = 0;
+        self.row_idx = 0;
+        self.load_pack();
+    }
+
+    fn seek(&mut self, handle: i64) {
+        let table_idx = &self.columnar_file.tables[self.tbl_idx_off];
+        if table_idx.pack_max_int_handle < handle {
+            self.current_pack = None;
+            return;
+        }
+        let pack_idx = table_idx
+            .pack_int_handles
+            .binary_search(&handle)
+            .unwrap_or_else(|e| e.saturating_sub(1));
+        if self.current_pack.is_none() || self.pack_idx != pack_idx {
+            self.pack_idx = pack_idx;
+            self.load_pack();
+        }
+        let handle_column = &self.current_pack.as_ref().unwrap().columns[0];
+        self.row_idx = handle_column.seek_int(handle);
+    }
+
+    fn next(&mut self) {
+        let current_pack = self.current_pack.as_ref().unwrap();
+        self.row_idx += 1;
+        if self.row_idx >= current_pack.columns[0].count {
+            self.next_pack();
+        }
+    }
+
+    fn valid(&self) -> bool {
+        self.current_pack.is_some()
+    }
+
+    fn get_bytes(&self, col_off: usize) -> &[u8] {
+        let pack = self.current_pack.as_ref().unwrap();
+        let column = &pack.columns[col_off];
+        column.get_bytes(self.row_idx)
+    }
+
+    fn get_int(&self, col_off: usize) -> i64 {
+        let pack = self.current_pack.as_ref().unwrap();
+        let column = &pack.columns[col_off];
+        column.get_int(self.row_idx)
+    }
+
+    fn is_null(&self, col_off: usize) -> bool {
+        let pack = self.current_pack.as_ref().unwrap();
+        let column = &pack.columns[col_off];
+        column.is_null(self.row_idx)
+    }
+}
+
+impl ColumnarFileReader {
+    fn load_pack(&mut self) {
+        let table_idx = &self.columnar_file.tables[self.tbl_idx_off];
+        let mut pack = Pack::default();
+        pack.columns = Vec::with_capacity(self.read_col_ids.len());
+        for column_id in &self.read_col_ids {
+            let column_idx = &table_idx.column_indexes[column_id];
+            let pack_begin_offset = if self.pack_idx == 0 {
+                column_idx.col_offset
+            } else {
+                column_idx.end_offsets[self.pack_idx - 1]
+            };
+            let pack_length = column_idx.end_offsets[self.pack_idx] - pack_begin_offset;
+            self.compressed_buf.resize(pack_length as usize, 0);
+            self.columnar_file
+                .file
+                .read_at(&mut self.compressed_buf, pack_begin_offset as u64)
+                .unwrap();
+            let uncompressed_len = (&self.compressed_buf[..4]).get_u32_le() as usize;
+            let mut data = vec![0; uncompressed_len];
+            lz4::block::decompress_to_buffer(
+                &self.compressed_buf[4..],
+                Some(uncompressed_len as i32),
+                &mut data,
+            )
+            .unwrap();
+            pack.columns
+                .push(ColumnPack::from_bytes(data, column_idx.col_type));
+        }
+        self.current_pack = Some(pack);
+    }
+
+    fn next_pack(&mut self) -> bool {
+        self.pack_idx += 1;
+        self.row_idx = 0;
+        if self.pack_idx == self.num_packs {
+            self.current_pack = None;
+            return false;
+        }
+        self.load_pack();
+        true
+    }
+}
+
+#[derive(Default)]
+pub struct ColumnPack {
+    fixed_size: usize,
+    count: usize,
+    data: Vec<u8>,
+    offsets: Vec<u8>,
+    null_bitmap: Bitmap,
+}
+
+impl ColumnPack {
+    pub fn new(col_type: u8) -> Self {
+        let mut column_pack = Self::default();
+        column_pack.fixed_size = Self::get_fix_size(col_type);
+        column_pack
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn data_len(&self) -> usize {
+        self.data.len() + self.offsets.len() + self.null_bitmap.buf.len() + 4
+    }
+
+    pub fn append_bytes(&mut self, val: &[u8]) {
+        self.data.extend_from_slice(val);
+        self.offsets
+            .extend_from_slice(&(self.data.len() as u32).to_le_bytes());
+        self.count += 1;
+    }
+
+    pub fn append_int(&mut self, val: i64) {
+        self.data.extend_from_slice(&val.to_le_bytes());
+        self.count += 1;
+    }
+
+    pub fn append_null(&mut self) {
+        self.null_bitmap.append_on(self.count);
+        self.append_default();
+        self.count += 1;
+    }
+
+    fn append_default(&mut self) {
+        if self.fixed_size > 0 {
+            self.data.resize(self.data.len() + self.fixed_size, 0);
+        } else {
+            self.offsets
+                .extend_from_slice(&(self.data.len() as u32).to_le_bytes());
+        }
+    }
+
+    pub fn prepare_compression(&mut self) {
+        if !self.null_bitmap.is_empty() {
+            self.null_bitmap.finish(self.count);
+            self.data.push(PACK_TYPE_NULL_BITMAP);
+            self.data.extend_from_slice(&self.null_bitmap.buf);
+        }
+        if !self.offsets.is_empty() {
+            self.data.extend_from_slice(&self.offsets);
+        }
+        self.data
+            .extend_from_slice(&(self.count as u32).to_le_bytes());
+    }
+
+    pub fn get_data(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+
+    pub fn from_bytes(mut data: Vec<u8>, col_type: u8) -> Self {
+        let mut column_pack = Self::default();
+        column_pack.count = (&data[data.len() - 4..]).get_u32_le() as usize;
+        column_pack.fixed_size = Self::get_fix_size(col_type);
+        let mut end_off = data.len() - 4;
+        let data_len = if col_type == COLUMN_TYPE_BYTES {
+            let offsets_begin = end_off - column_pack.count * 4;
+            column_pack.offsets = data[offsets_begin..end_off].to_vec();
+            end_off = offsets_begin;
+            (&column_pack.offsets[column_pack.offsets.len() - 4..]).get_u32_le() as usize
+        } else {
+            column_pack.count * column_pack.fixed_size
+        };
+        if data_len < end_off {
+            let pack_type = data[data_len];
+            if pack_type == PACK_TYPE_NULL_BITMAP {
+                let bitmap_begin = data_len + 1;
+                let bitmap_end = bitmap_begin + (column_pack.count + 7) / 8;
+                column_pack.null_bitmap = Bitmap::from_buf(data[bitmap_begin..bitmap_end].to_vec());
+            }
+        }
+        data.truncate(data_len);
+        column_pack.data = data;
+        column_pack
+    }
+
+    fn get_fix_size(col_tp: u8) -> usize {
+        match col_tp {
+            COLUMN_TYPE_I64 => 8,
+            COLUMN_TYPE_F64 => 8,
+            _ => 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.data.truncate(0);
+        self.offsets.truncate(0);
+        self.null_bitmap.buf.truncate(0);
+        self.count = 0;
+    }
+
+    pub fn get_bytes(&self, idx: usize) -> &[u8] {
+        let start_off = if idx == 0 {
+            0
+        } else {
+            (&self.offsets[((idx - 1) * 4)..]).get_u32_le()
+        } as usize;
+        let end_off = (&self.offsets[(idx * 4)..]).get_u32_le() as usize;
+        &self.data[start_off..end_off]
+    }
+
+    pub fn is_null(&self, idx: usize) -> bool {
+        if self.null_bitmap.is_empty() {
+            return false;
+        }
+        self.null_bitmap.get(idx)
+    }
+
+    pub fn get_int(&self, idx: usize) -> i64 {
+        (&self.data[idx * 8..]).get_i64_le()
+    }
+
+    pub fn seek_int(&self, val: i64) -> usize {
+        let mut left = 0;
+        let mut right = self.count;
+        while left < right {
+            let mid = (left + right) / 2;
+            let mid_val = self.get_int(mid);
+            if mid_val == val {
+                return mid;
+            }
+            if mid_val < val {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        left
+    }
+}
+
+#[derive(Default)]
+pub struct Pack {
+    pub(crate) columns: Vec<ColumnPack>,
+}
+
+pub trait ColumnarReader {
+    fn rewind(&mut self);
+    fn seek(&mut self, handle: i64);
+    fn next(&mut self);
+    fn valid(&self) -> bool;
+    fn get_bytes(&self, column_off: usize) -> &[u8];
+    fn get_int(&self, column_off: usize) -> i64;
+    fn is_null(&self, column_off: usize) -> bool;
+}
+
+pub struct MergeIterator<R: ColumnarReader> {
+    pub(crate) schema: Schema,
+    heap: Vec<Box<R>>,
+}
+
+impl<R: ColumnarReader> MergeIterator<R> {
+    pub(crate) fn new(heap: Vec<Box<R>>, schema: &Schema) -> Self {
+        Self {
+            schema: schema.clone(),
+            heap,
+        }
+    }
+
+    pub(crate) fn rewind(&mut self) {
+        for reader in &mut self.heap {
+            reader.rewind();
+        }
+        self.heap.retain(|r| r.valid());
+        self.init_heap();
+    }
+
+    pub(crate) fn seek(&mut self, handle: i64) {
+        for reader in &mut self.heap {
+            reader.seek(handle);
+        }
+        self.heap.retain(|reader| reader.valid());
+        self.init_heap();
+    }
+
+    fn init_heap(&mut self) {
+        for i in (0..self.heap.len() / 2).rev() {
+            self.down(i);
+        }
+    }
+
+    fn down(&mut self, i0: usize) -> bool {
+        let n = self.heap.len();
+        let mut i = i0;
+        loop {
+            let left = 2 * i + 1;
+            if left >= n {
+                break;
+            }
+            let right = left + 1;
+            let j = if right < n && self.less(right, left) {
+                right
+            } else {
+                left
+            };
+            if !self.less(j, i) {
+                break;
+            }
+            self.heap.swap(i, j);
+            i = j;
+        }
+        i > i0
+    }
+
+    fn less(&mut self, a: usize, b: usize) -> bool {
+        let a_handle = self.heap[a].get_int(0);
+        let b_handle = self.heap[b].get_int(0);
+        match a_handle.cmp(&b_handle) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => {
+                let a_version = self.heap[a].get_int(1);
+                let b_version = self.heap[b].get_int(1);
+                a_version > b_version
+            }
+        }
+    }
+
+    pub fn next(&mut self) {
+        let heap_len = self.heap.len();
+        if heap_len == 0 {
+            return;
+        }
+        let first = &mut self.heap[0];
+        first.next();
+        if !first.valid() {
+            self.heap.swap(0, heap_len - 1);
+            self.heap.pop();
+            if !self.valid() {
+                return;
+            }
+        }
+        self.down(0);
+    }
+
+    pub fn valid(&self) -> bool {
+        !self.heap.is_empty() && self.heap[0].valid()
+    }
+
+    pub fn get_bytes(&self, column_off: usize) -> &[u8] {
+        self.heap[0].get_bytes(column_off)
+    }
+
+    pub fn get_int(&self, column_off: usize) -> i64 {
+        self.heap[0].get_int(column_off)
+    }
+
+    pub fn is_null(&self, column_off: usize) -> bool {
+        self.heap[0].is_null(column_off)
+    }
+}
+
+#[derive(Default)]
+pub struct RowBuf {
+    pub data: Vec<u8>,
+    pub offsets: Vec<usize>,
+    pub nulls: Vec<bool>,
+}
+
+impl RowBuf {
+    pub fn append_null(&mut self) {
+        self.nulls.push(true);
+        self.offsets.push(self.data.len());
+    }
+
+    pub fn append_bytes(&mut self, val: &[u8]) {
+        self.data.extend_from_slice(val);
+        self.offsets.push(self.data.len());
+        self.nulls.push(false);
+    }
+
+    pub fn append_int(&mut self, val: i64) {
+        self.data.extend_from_slice(&val.to_le_bytes());
+        self.offsets.push(self.data.len());
+        self.nulls.push(false);
+    }
+
+    pub fn get_bytes(&self, col_off: usize) -> &[u8] {
+        let start_off = if col_off == 0 {
+            0
+        } else {
+            self.offsets[col_off - 1]
+        };
+        let end_off = self.offsets[col_off];
+        &self.data[start_off..end_off]
+    }
+
+    pub fn get_int(&self, col_off: usize) -> i64 {
+        (&self.data[col_off * 8..]).get_i64_le()
+    }
+
+    pub fn is_null(&self, col_off: usize) -> bool {
+        self.nulls[col_off]
+    }
+
+    fn reset(&mut self) {
+        self.data.truncate(0);
+        self.offsets.truncate(0);
+        self.nulls.truncate(0);
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.data.is_empty()
+    }
+}
+
+pub struct MemReader {
+    schema: Schema,
+    decoder: RowDecoder,
+    skl: SkIterator,
+    row_buf: RowBuf,
+}
+
+impl MemReader {
+    pub(crate) fn new(schema: Schema, skl: SkIterator) -> Self {
+        Self {
+            schema,
+            decoder: RowDecoder::default(),
+            skl,
+            row_buf: RowBuf::default(),
+        }
+    }
+
+    fn update_row_buf(&mut self) {
+        if !self.skl.valid() {
+            return;
+        }
+        if let Some((table_id, handle)) = self.decoder.parse_row_key(self.skl.key().as_bytes()) {
+            if table_id != self.schema.table_id {
+                return;
+            }
+            let val = self.skl.value();
+            self.decoder.decode_row_to_row_buf(
+                &self.schema,
+                &mut self.row_buf,
+                handle,
+                val.version,
+            val.get_value(),
+            );
+        }
+    }
+}
+
+impl ColumnarReader for MemReader {
+    fn rewind(&mut self) {
+        self.skl.rewind();
+        self.seek(i64::MIN);
+        self.update_row_buf();
+    }
+
+    fn seek(&mut self, handle: i64) {
+        self.row_buf.reset();
+        let row_key = self.decoder.encode_row_key(self.schema.table_id, handle);
+        self.skl.seek(InnerKey::from_inner_buf(&row_key));
+        self.update_row_buf();
+    }
+
+    fn next(&mut self) {
+        self.row_buf.reset();
+        self.skl.next();
+        self.update_row_buf();
+    }
+
+    fn valid(&self) -> bool {
+        self.row_buf.is_valid()
+    }
+
+    fn get_bytes(&self, column_off: usize) -> &[u8] {
+        self.row_buf.get_bytes(column_off)
+    }
+
+    fn get_int(&self, column_off: usize) -> i64 {
+        self.row_buf.get_int(column_off)
+    }
+
+    fn is_null(&self, column_off: usize) -> bool {
+        self.row_buf.is_null(column_off)
+    }
+}
+
+pub struct UnionIterator {
+    mem_iter: MergeIterator<MemReader>,
+    file_iter: MergeIterator<ColumnarFileReader>,
+    mem_valid: bool,
+    file_valid: bool,
+    file_is_smaller: bool,
+}
+
+impl UnionIterator {
+    pub fn new(
+        mem_readers: Vec<Box<MemReader>>,
+        file_readers: Vec<Box<ColumnarFileReader>>,
+        schema: &Schema,
+    ) -> Self {
+        let mem_iter = MergeIterator::new(mem_readers, schema);
+        let file_iter = MergeIterator::new(file_readers, schema);
+        Self {
+            mem_iter,
+            file_iter,
+            mem_valid: false,
+            file_valid: false,
+            file_is_smaller: false,
+        }
+    }
+
+    pub fn rewind(&mut self) {
+        self.mem_iter.rewind();
+        self.mem_valid = self.mem_iter.valid();
+        self.file_iter.rewind();
+        self.file_valid = self.file_iter.valid();
+        self.update_order();
+    }
+
+    fn update_order(&mut self) {
+        self.file_is_smaller = if self.mem_valid && self.file_valid {
+            let file_handle = self.file_iter.get_int(0);
+            let mem_handle = self.mem_iter.get_int(0);
+            match file_handle.cmp(&mem_handle) {
+                Ordering::Less => true,
+                Ordering::Equal => {
+                    let file_version = self.file_iter.get_int(1) as u64;
+                    let mem_version = self.mem_iter.get_int(1) as u64;
+                    file_version > mem_version
+                }
+                Ordering::Greater => false,
+            }
+        } else {
+            self.file_valid
+        }
+    }
+
+    pub fn seek(&mut self, handle: i64) {
+        self.mem_iter.seek(handle);
+        self.mem_valid = self.mem_iter.valid();
+        self.file_iter.seek(handle);
+        self.file_valid = self.file_iter.valid();
+        self.update_order();
+    }
+
+    pub fn next(&mut self) {
+        if self.file_is_smaller {
+            self.file_iter.next();
+            self.file_valid = self.file_iter.valid();
+        } else if self.mem_valid {
+            self.mem_iter.next();
+            self.mem_valid = self.mem_iter.valid();
+        }
+        self.update_order();
+    }
+
+    pub fn valid(&self) -> bool {
+        self.mem_valid || self.file_valid
+    }
+
+    pub fn get_bytes(&self, column_off: usize) -> &[u8] {
+        if self.file_is_smaller {
+            self.file_iter.get_bytes(column_off)
+        } else {
+            self.mem_iter.get_bytes(column_off)
+        }
+    }
+
+    pub fn get_int(&self, column_off: usize) -> i64 {
+        if self.file_is_smaller {
+            self.file_iter.get_int(column_off)
+        } else {
+            self.mem_iter.get_int(column_off)
+        }
+    }
+
+    pub fn is_null(&self, column_off: usize) -> bool {
+        if self.file_is_smaller {
+            self.file_iter.is_null(column_off)
+        } else {
+            self.mem_iter.is_null(column_off)
+        }
+    }
+}

@@ -18,10 +18,15 @@ use crate::{
 };
 
 pub const BLOB_LEVEL: u32 = 1 << 31;
+pub const COLUMNAR_BASE_LEVEL: u32 = 10;
 pub const LOAD_FILE_CONCURRENCY: usize = 8;
 
 pub fn is_blob_file(flags: u32) -> bool {
     flags == BLOB_LEVEL
+}
+
+pub fn is_columnar_file(level: u32) -> bool {
+    level >= COLUMNAR_BASE_LEVEL
 }
 
 impl EngineCore {
@@ -40,6 +45,9 @@ impl EngineCore {
                     flush.get_l0_create().id,
                     FileMeta::from_l0_table(flush.get_l0_create()),
                 );
+            }
+            if flush.has_columnar_create() {
+                ids.insert(flush.get_columnar_create().id, FileMeta::from_table(flush.get_columnar_create()));
             }
         }
         if cs.has_compaction() {
@@ -306,6 +314,7 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             scfs,
             HashMap::new(),
+            data.columnar_files.clone(),
         );
         shard.set_data(new_data);
         Ok(())

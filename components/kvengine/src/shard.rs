@@ -32,6 +32,7 @@ use crate::{
     util::evenly_distribute,
     Iterator as TableIterator, *,
 };
+use crate::table::columnar::columnar::ColumnarFile;
 
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
@@ -742,6 +743,7 @@ impl Shard {
             shard_data.blob_tbl_map.clone(),
             shard_data.cfs.clone(),
             shard_data.unloaded_tbls.clone(),
+            shard_data.columnar_files.clone(),
         );
         self.set_data(new_data);
     }
@@ -797,6 +799,7 @@ impl ShardData {
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
+            Arc::new(vec![]),
         )
     }
 
@@ -807,6 +810,7 @@ impl ShardData {
         blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
         cfs: [ShardCf; 3],
         unloaded_tbls: HashMap<u64, FileMeta>,
+        columnar_files: Arc<Vec<(usize, ColumnarFile)>>,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -818,6 +822,7 @@ impl ShardData {
                 blob_tbl_map,
                 cfs,
                 unloaded_tbls,
+                columnar_files,
             }),
         }
     }
@@ -831,6 +836,8 @@ pub(crate) struct ShardDataCore {
     pub(crate) cfs: [ShardCf; 3],
     /// Tables that are not loaded from DFS yet.
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
+
+    pub(crate) columnar_files: Arc<Vec<(usize, ColumnarFile)>> // (level, file)
 }
 
 impl Deref for ShardDataCore {

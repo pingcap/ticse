@@ -1,0 +1,376 @@
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{iter::Iterator as StdIterator, sync::Arc};
+
+use bytes::{BufMut, Bytes};
+
+use crate::{
+    table::{
+        add_property,
+        columnar::columnar::{ColumnPack, MergeIterator, Schema, COLUMN_TYPE_BYTES},
+        memtable,
+        sstable::{PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
+        InnerKey,
+    },
+    Iterator,
+};
+use crate::table::columnar::columnar::ColumnarFileReader;
+use crate::table::columnar::row_decoder::RowDecoder;
+
+pub(crate) const PACK_ENTRIES: usize = 8192;
+
+pub(crate) const PACK_TYPE_NULL_BITMAP: u8 = 1;
+
+pub(crate) const COLUMNAR_MAGIC_NUMBER: u32 = 3586448031;
+
+pub const NO_COMPRESSION: u8 = 0;
+pub const LZ4_COMPRESSION: u8 = 1;
+
+// skip system tables for creating columnar file.
+pub const MIN_COLUMNAR_TABLE_ID: i64 = 80;
+
+pub trait SchemaLoader: Send + Sync {
+    fn load_schema(&self, keyspace_id: u32, table_id: i64, refresh: bool) -> Schema;
+}
+
+pub struct ColumnarTableBuilder {
+    pub keyspace_id: u32,
+    pub file_id: u64,
+    current_builder: TableDataBuilder,
+    builders: Vec<TableDataBuilder>,
+    row_decoder: RowDecoder,
+    schema_loader: Arc<dyn SchemaLoader>,
+    table_first_handle: Option<i64>,
+    pub smallest_key: Vec<u8>,
+    pub biggest_key: Vec<u8>,
+}
+
+impl ColumnarTableBuilder {
+    pub fn new(keyspace_id: u32, file_id: u64, schema_loader: Arc<dyn SchemaLoader>) -> Self {
+        Self {
+            keyspace_id,
+            file_id,
+            current_builder: TableDataBuilder::default(),
+            builders: vec![],
+            row_decoder: RowDecoder {},
+            schema_loader,
+            table_first_handle: None,
+            smallest_key: vec![],
+            biggest_key: vec![],
+        }
+    }
+
+    pub fn build_from_mem_table(&mut self, mem_table: &memtable::SkipList) {
+        let mut it = mem_table.new_iterator(false);
+        it.rewind();
+        while it.valid() {
+            let key = it.key();
+            let value = it.value();
+            let row_key = self.row_decoder.parse_row_key(key.as_ref());
+            if row_key.is_none() {
+                it.next();
+                continue;
+            }
+            let (table_id, handle) = row_key.unwrap();
+            if table_id <= MIN_COLUMNAR_TABLE_ID {
+                it.next();
+                continue;
+            }
+            if self.current_builder.schema.table_id != table_id {
+                self.table_first_handle = Some(handle);
+                self.change_table(table_id, None);
+            }
+            self.update_handle(handle);
+            let schema_ok = self.row_decoder.decode_row(
+                &mut self.current_builder,
+                handle,
+                value.version,
+                value.get_value(),
+            );
+            if !schema_ok {
+                self.refresh_schema(table_id);
+                let table_first_key = self
+                    .row_decoder
+                    .encode_row_key(table_id, self.table_first_handle.unwrap());
+                let inner_key = InnerKey::from_inner_buf(&table_first_key);
+                it.seek(inner_key);
+                continue;
+            }
+            it.next();
+        }
+    }
+
+    fn update_handle(&mut self, handle: i64) {
+        self.current_builder.max_handle = handle;
+        if self.current_builder.columns[0].pack.count() % PACK_ENTRIES == 0 {
+            self.current_builder.pack_handles.push(handle);
+        }
+    }
+
+    pub fn build_from_merge_iterator(&mut self, iter: &mut MergeIterator<ColumnarFileReader>) {
+        iter.rewind();
+        while iter.valid() {
+            if self.current_builder.schema.table_id != iter.schema.table_id {
+                self.change_table(iter.schema.table_id, Some(iter.schema.clone()));
+            }
+            self.update_handle(iter.get_int(0));
+            for (i, column) in self.current_builder.columns.iter_mut().enumerate() {
+                if column.column_type == COLUMN_TYPE_BYTES {
+                    column.append_bytes(iter.get_bytes(i));
+                } else {
+                    column.append_int(iter.get_int(i));
+                }
+            }
+            iter.next();
+        }
+    }
+
+    fn change_table(&mut self, table_id: i64, schema: Option<Schema>) {
+        let schema = schema.unwrap_or_else(|| {
+            self.schema_loader
+                .load_schema(self.keyspace_id, table_id, false)
+        });
+        if self.current_builder.schema.table_id != 0 {
+            self.current_builder.finish();
+            self.builders
+                .push(std::mem::take(&mut self.current_builder));
+        }
+        self.current_builder = TableDataBuilder::new(schema);
+    }
+
+    fn refresh_schema(&mut self, table_id: i64) {
+        info!(
+            "refresh outdated schema";
+            "keyspace" => self.keyspace_id,
+            "table_id" => table_id,
+        );
+        let schema = self
+            .schema_loader
+            .load_schema(self.keyspace_id, table_id, true);
+        self.current_builder = TableDataBuilder::new(schema);
+    }
+
+    pub fn is_emtpy(&self) -> bool {
+        self.current_builder.schema.table_id == 0 && self.builders.is_empty()
+    }
+
+    pub fn finish(&mut self) -> Bytes {
+        self.builders
+            .push(std::mem::take(&mut self.current_builder));
+        let first_builder = self.builders.first().unwrap();
+        let smallest_table = first_builder.schema.table_id;
+        let smallest_handle = first_builder.pack_handles.first().cloned().unwrap();
+        let mut property_buf = vec![];
+        let smallest_key = self
+            .row_decoder
+            .encode_row_key(smallest_table, smallest_handle);
+        add_property(
+            &mut property_buf,
+            PROP_KEY_SMALLEST.as_bytes(),
+            &smallest_key,
+        );
+        self.smallest_key = smallest_key;
+        let last_builder = self.builders.last().unwrap();
+        let biggest_table = last_builder.schema.table_id;
+        let biggest_handle = last_builder.max_handle;
+        let biggest_key = self
+            .row_decoder
+            .encode_row_key(biggest_table, biggest_handle);
+        add_property(&mut property_buf, PROP_KEY_BIGGEST.as_bytes(), &biggest_key);
+        self.biggest_key = biggest_key;
+        let mut size = 12; // magic_numer + index_length + property_length;
+        size += property_buf.len();
+        for builder in &mut self.builders {
+            size += 4; // table_index_length
+            size += builder.finish(); // table_index + table_data
+        }
+        let mut buf = Vec::with_capacity(size);
+        let mut index_buf = vec![];
+        for builder in &mut self.builders {
+            let table_idx = builder.write_to(&mut buf);
+            index_buf.put_u32_le(table_idx.len() as u32);
+            index_buf.extend_from_slice(table_idx.as_slice());
+        }
+        buf.extend_from_slice(index_buf.as_slice());
+        buf.extend_from_slice(property_buf.as_slice());
+        buf.put_u32_le(index_buf.len() as u32);
+        buf.put_u32_le(property_buf.len() as u32);
+        buf.put_u32_le(COLUMNAR_MAGIC_NUMBER);
+        debug_assert_eq!(buf.len(), size);
+        buf.into()
+    }
+}
+
+#[derive(Default)]
+pub struct TableDataBuilder {
+    pub schema: Schema,
+    pub columns: Vec<ColumnDataBuilder>,
+    pub pack_handles: Vec<i64>,
+    pub max_handle: i64,
+}
+
+impl TableDataBuilder {
+    fn new(schema: Schema) -> Self {
+        let mut columns = vec![];
+        for &(col_id, col_type) in &schema.columns {
+            columns.push(ColumnDataBuilder::new(col_id, col_type));
+        }
+        Self {
+            schema,
+            columns,
+            pack_handles: vec![],
+            max_handle: 0,
+        }
+    }
+
+    fn finish(&mut self) -> usize {
+        let mut size = 8; // table id
+        size += 4; // pack_handles_length
+        size += 8 * self.pack_handles.len();
+        size += 8; // max_handle
+        for col in &mut self.columns {
+            size += 4; // column_idx_length
+            size += col.finish();
+        }
+        size
+    }
+
+    fn write_to(&self, buf: &mut Vec<u8>) -> Vec<u8> {
+        let mut table_idx = vec![];
+        table_idx.put_i64_le(self.schema.table_id);
+        table_idx.put_u32_le(self.pack_handles.len() as u32 * 8 + 8);
+        for handle in &self.pack_handles {
+            table_idx.put_i64_le(*handle);
+        }
+        table_idx.put_i64_le(self.max_handle);
+        for col in &self.columns {
+            let col_idx = col.write_to(buf);
+            table_idx.put_u32_le(col_idx.len() as u32);
+            table_idx.extend_from_slice(col_idx.as_slice());
+        }
+        table_idx
+    }
+}
+
+#[derive(Default)]
+pub struct ColumnDataBuilder {
+    column_id: i32,
+    column_type: u8,
+    pack: ColumnPack,
+    total_count: usize,
+    compression_type: u8,
+    compression_buf: Vec<u8>,
+    compressed_packs: Vec<Vec<u8>>,
+}
+
+impl ColumnDataBuilder {
+    fn new(column_id: i32, column_type: u8) -> Self {
+        Self {
+            column_id,
+            column_type,
+            pack: ColumnPack::new(column_type),
+            total_count: 0,
+            compression_type: 0,
+            compression_buf: vec![],
+            compressed_packs: vec![],
+        }
+    }
+
+    pub fn append_bytes(&mut self, val: &[u8]) {
+        self.maybe_switch_pack();
+        self.pack.append_bytes(val);
+    }
+
+    pub fn append_int(&mut self, val: i64) {
+        self.maybe_switch_pack();
+        self.pack.append_int(val);
+    }
+
+    pub fn append_null(&mut self) {
+        self.maybe_switch_pack();
+        self.pack.append_null();
+    }
+
+    fn maybe_switch_pack(&mut self) {
+        if self.pack.count() % PACK_ENTRIES == 0 {
+            self.finish_pack();
+        }
+    }
+
+    fn finish_pack(&mut self) {
+        if self.pack.count() > 0 {
+            self.total_count += self.pack.count();
+            let bound = lz4::block::compress_bound(self.pack.data_len()).unwrap();
+            if bound > self.compression_buf.len() {
+                self.compression_buf.resize(bound, 0);
+            }
+            self.pack.prepare_compression();
+            let compressed_size = lz4::block::compress_to_buffer(
+                self.pack.get_data(),
+                None,
+                false,
+                &mut self.compression_buf,
+            )
+            .unwrap();
+            let mut compressed_data = Vec::with_capacity(4 + compressed_size);
+            compressed_data.extend_from_slice(&(self.pack.get_data().len() as u32).to_le_bytes());
+            compressed_data.extend_from_slice(&self.compression_buf[..compressed_size]);
+            self.compressed_packs.push(compressed_data);
+            self.pack.reset();
+        }
+    }
+
+    pub fn write_to(&self, data_buf: &mut Vec<u8>) -> Vec<u8> {
+        let mut idx_buf = vec![];
+        idx_buf.put_i32_le(self.column_id);
+        idx_buf.push(self.column_type);
+        idx_buf.put_u32_le(self.total_count as u32); // number of rows.
+        idx_buf.put_u32_le(data_buf.len() as u32);
+        for pack in &self.compressed_packs {
+            data_buf.extend_from_slice(pack.as_slice());
+            idx_buf.put_u32_le(data_buf.len() as u32);
+        }
+        idx_buf
+    }
+
+    pub fn finish(&mut self) -> usize {
+        let mut idx_size = 4 + 1 + 4 + 4; // col_id + col_type + total_count + col_offset
+        let mut data_size = 0;
+        self.finish_pack();
+        for pack in &self.compressed_packs {
+            data_size += pack.len();
+            idx_size += 4;
+        }
+        data_size + idx_size
+    }
+}
+
+#[derive(Default)]
+pub struct Bitmap {
+    pub(crate) buf: Vec<u8>,
+}
+
+impl Bitmap {
+    pub fn from_buf(buf: Vec<u8>) -> Self {
+        Self { buf }
+    }
+
+    pub fn get(&self, idx: usize) -> bool {
+        self.buf[idx / 8] & (1 << (idx % 8)) != 0
+    }
+
+    pub fn append_on(&mut self, idx: usize) {
+        if idx >= self.buf.len() * 8 {
+            self.buf.resize(idx / 8 + 1, 0);
+        }
+        self.buf[idx / 8] |= 1 << (idx % 8);
+    }
+
+    pub fn finish(&mut self, length: usize) {
+        self.buf.resize((length - 1) / 8 + 1, 0);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+}

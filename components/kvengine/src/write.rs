@@ -125,6 +125,7 @@ impl Engine {
             data.blob_tbl_map.clone(),
             data.cfs.clone(),
             data.unloaded_tbls.clone(),
+            data.columnar_files.clone(),
         );
         shard.set_data(new_data);
         info!(

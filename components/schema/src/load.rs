@@ -27,12 +27,6 @@ pub async fn load_schema(
     let last_idx = end.len() - 1;
     end[last_idx] += 1;
     let pairs = kv_scanner.scan(&start, &end).await?;
-    info!(
-        "scan pairs {}, start {:?}, end {:?}",
-        pairs.len(),
-        start,
-        end
-    );
     let mut dbs = vec![];
     for (_key, value) in pairs {
         let db: DbInfo = serde_json::from_slice(value.as_slice()).unwrap();
@@ -41,6 +35,10 @@ pub async fn load_schema(
         }
     }
     for db in &mut dbs {
+        if db.id == 1 {
+            // skip system db.
+            continue;
+        }
         let start_key = db_tables_start_key(keyspace, db.id);
         let prefix_len = start_key.len();
         let (start, end) = get_range_keys(start_key);

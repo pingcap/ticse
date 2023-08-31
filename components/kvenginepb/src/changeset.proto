@@ -62,6 +62,7 @@ message Flush {
   Properties properties = 2;
   uint64 version = 3;
   uint64 max_ts = 5;
+  TableCreate columnar_create = 6;
 }
 
 message Snapshot {
@@ -75,6 +76,7 @@ message Snapshot {
   repeated BlobCreate BlobCreates = 9;
   uint64 max_ts = 10;
   uint32 inner_key_off = 11;
+  repeated TableCreate columnarCreates = 12;
 }
 
 message L0Create {
@@ -128,3 +130,4 @@ message TableChange {
   // Tables that created by destroy range / truncate ts.
   repeated TableCreate tableCreates = 2;
 }
+

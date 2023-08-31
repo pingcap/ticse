@@ -26,11 +26,14 @@ use crate::{
     },
     *,
 };
+use crate::table::columnar::builder::ColumnarTableBuilder;
+use crate::table::memtable::SkipList;
+use crate::util::try_parse_txn_keyspace_id;
 
 #[derive(Debug)]
 pub enum Persisted {
     L0 { table: pb::L0Create },
-    Blob { table: Option<pb::BlobCreate> },
+    Columnar { table: Option<pb::TableCreate> },
 }
 
 #[derive(Clone)]
@@ -146,15 +149,25 @@ impl Engine {
         if l0_builder.is_empty() {
             return Ok(cs);
         }
+        let skl = m.get_cf(0);
+        let columnar_builder = self.build_l0_columnar(&task.range.outer_start, l0_builder.get_fid() + 1, skl);
         let (tx, rx) = tikv_util::mpsc::bounded(2);
-        self.persist_tables(l0_builder, tx, task.id_ver);
+        self.persist_tables(l0_builder, columnar_builder, tx, task.id_ver);
         let mut errs = vec![];
-        match rx.recv().unwrap() {
-            Ok(l0_create) => {
-                flush.set_l0_create(l0_create);
-            }
-            Err(err) => {
-                errs.push(err);
+        for _ in 0..2 {
+
+            match rx.recv().unwrap() {
+                Ok(Persisted::L0 { table: l0_create }) => {
+                    flush.set_l0_create(l0_create);
+                }
+                Ok(Persisted::Columnar { table: table_create }) => {
+                    if let Some(table_create) = table_create {
+                        flush.set_columnar_create(table_create);
+                    }
+                }
+                Err(err) => {
+                    errs.push(err);
+                }
             }
         }
         assert!(errs.is_empty());
@@ -234,18 +247,25 @@ impl Engine {
                 task.inner_end(),
                 task.encryption_key.clone(),
             );
-            builders.push(l0_builder);
+            let columnar_builder = self.build_l0_columnar(&task.range.outer_start, l0_builder.get_fid() + 1, m.get_cf(0));
+            builders.push((l0_builder, columnar_builder));
         }
         let num_mem_tables = builders.len();
-        let (tx, rx) = tikv_util::mpsc::bounded(num_mem_tables);
-        for l0_builder in builders {
-            self.persist_tables(l0_builder, tx.clone(), task.id_ver);
+        let msg_count = num_mem_tables * 2;
+        let (tx, rx) = tikv_util::mpsc::bounded(msg_count);
+        for (l0_builder, columnar_builder) in builders {
+            self.persist_tables(l0_builder, columnar_builder, tx.clone(), task.id_ver);
         }
         let mut errs = vec![];
-        for _ in 0..num_mem_tables {
+        for _ in 0..msg_count {
             match rx.recv().unwrap() {
-                Ok(l0_create) => {
+                Ok(Persisted::L0 { table: l0_create}) => {
                     initial_flush.mut_l0_creates().push(l0_create);
+                }
+                Ok(Persisted::Columnar { table: table_create }) => {
+                    if let Some(table_create) = table_create {
+                        initial_flush.mut_columnar_creates().push(table_create);
+                    }
                 }
                 Err(err) => {
                     errs.push(err);
@@ -266,7 +286,7 @@ impl Engine {
         end: InnerKey<'_>,
         encryption_key: Option<EncryptionKey>,
     ) -> L0Builder {
-        let sst_fid = self.id_allocator.alloc_id(1).unwrap().pop().unwrap();
+        let sst_fid = self.id_allocator.alloc_id(2).unwrap().pop().unwrap() - 1;
         let mut l0_builder = sstable::L0Builder::new(
             sst_fid,
             self.opts.table_builder_options.block_size,
@@ -305,14 +325,57 @@ impl Engine {
         l0_builder
     }
 
+    pub(crate) fn build_l0_columnar(
+        &self,
+        outer_start_key: &[u8],
+        file_id: u64,
+        mem_tbl: &SkipList,
+    ) -> Option<ColumnarTableBuilder> {
+        let keyspace_id = try_parse_txn_keyspace_id(outer_start_key)?;
+        let schema_loader = self.schema_loader.clone()?;
+        let mut builder = ColumnarTableBuilder::new(keyspace_id, file_id, schema_loader);
+        builder.build_from_mem_table(mem_tbl);
+        if builder.is_emtpy() {
+            return None;
+        }
+        Some(builder)
+    }
+
     pub(crate) fn persist_tables(
         &self,
         mut l0_builder: L0Builder,
-        tx: tikv_util::mpsc::Sender<Result<pb::L0Create>>,
+        mut columnar_builder: Option<ColumnarTableBuilder>,
+        tx: tikv_util::mpsc::Sender<Result<Persisted>>,
         id_ver: IdVer,
     ) {
         let fs_clone = self.fs.clone();
-        self.fs.get_runtime().spawn(async move {
+        let tx_clone = tx.clone();
+        let build_columnar = async move {
+            let columnar_create = if let Some(mut columnar_builder) = columnar_builder {
+                let res = fs_clone
+                    .create(
+                        columnar_builder.file_id,
+                        columnar_builder.finish(),
+                        dfs::Options::new(id_ver.id, id_ver.ver),
+                    )
+                    .await;
+                if let Err(e) = res {
+                    tx_clone.send(Err(e.into())).unwrap();
+                    return;
+                }
+                let mut columnar_create = pb::TableCreate::new();
+                columnar_create.set_id(columnar_builder.file_id);
+                columnar_create.set_level(COLUMNAR_BASE_LEVEL);
+                columnar_create.set_smallest(columnar_builder.smallest_key.clone());
+                columnar_create.set_biggest(columnar_builder.biggest_key.clone());
+                Some(columnar_create)
+            } else {
+                None
+            };
+            tx_clone.send(Ok(Persisted::Columnar { table: columnar_create })).unwrap();
+        };
+        let fs_clone = self.fs.clone();
+        let build_l0_sst = async move {
             let res = fs_clone
                 .create(
                     l0_builder.get_fid(),
@@ -329,7 +392,11 @@ impl Engine {
             l0_create.set_id(l0_builder.get_fid());
             l0_create.set_smallest(smallest_key.to_vec());
             l0_create.set_biggest(biggest_key.to_vec());
-            tx.send(Ok(l0_create)).unwrap();
+            let res = Ok(Persisted::L0 {table: l0_create });
+            tx.send(res).unwrap();
+        };
+        self.fs.get_runtime().spawn(async move {
+            futures::join!(build_l0_sst, build_columnar);
         });
     }
 }
