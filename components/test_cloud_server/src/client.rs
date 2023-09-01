@@ -29,10 +29,13 @@ use kvproto::{
     tikvpb::TikvClient,
 };
 use pd_client::PdClient;
+use protobuf::ProtobufEnum;
 use rfstore::store::RegionIdVer;
 use test_pd_client::TestPdClient;
 use tikv::storage::mvcc::TimeStamp;
-use tikv_client::{BoundRange, IntoOwnedRange, TransactionOptions};
+use tikv_client::{
+    proto::kvrpcpb::Mutation as KvMutation, BoundRange, IntoOwnedRange, TransactionOptions,
+};
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
@@ -1453,35 +1456,38 @@ impl ClusterTxnClient {
 
     async fn kv_mutate_inner(
         &self,
-        txn: &mut tikv_client::Transaction<ApiV2NoPrefixCodec>,
-        muts: &[Mutation],
-        step: &mut usize, // Used to record the mutation index and resume in retrying.
+        muts: Vec<KvMutation>,
     ) -> std::result::Result<(), tikv_client::Error> {
-        while *step < muts.len() {
-            let m = &muts[*step];
-            if m.op == Op::Put {
-                txn.put(m.get_key().to_vec(), m.get_value().to_vec())
-                    .await?;
-            } else {
-                txn.delete(m.get_key().to_vec()).await?;
+        let option = TransactionOptions::new_pessimistic();
+        let mut txn = self.begin_with_options(option).await?;
+        match txn.batch_mutate(muts).await {
+            Ok(()) => {
+                let _ = txn.commit().await?;
+                Ok(())
             }
-            *step += 1;
+            Err(err) => {
+                txn.rollback().await?;
+                Err(err)
+            }
         }
-        txn.commit().await?;
-        Ok(())
     }
 
-    pub async fn kv_mutate(&self, muts: &[Mutation], timeout: Duration) -> Result<()> {
+    pub async fn kv_mutate(&self, muts: Vec<Mutation>, timeout: Duration) -> Result<()> {
         assert!(!muts.is_empty());
-        let option =
-            TransactionOptions::new_pessimistic().drop_check(tikv_client::CheckLevel::Warn);
-        let mut txn = self.begin_with_options(option).await?;
+        let muts: Vec<KvMutation> = muts
+            .into_iter()
+            .map(|m| KvMutation {
+                op: m.op.value(),
+                key: m.key,
+                value: m.value,
+                ..Default::default()
+            })
+            .collect();
 
         let start_time = Instant::now();
         let mut last_error: Option<tikv_client::Error> = None;
-        let mut step = 0;
         while start_time.saturating_elapsed() < timeout {
-            match self.kv_mutate_inner(&mut txn, muts, &mut step).await {
+            match self.kv_mutate_inner(muts.clone()).await {
                 Ok(_) => return Ok(()),
                 Err(err) if Self::is_kv_error_retryable(&err) => {
                     self.log_kv_error(&err);
@@ -1503,6 +1509,7 @@ impl ClusterTxnClient {
             tikv_client::Error::Grpc(_)
             | tikv_client::Error::GrpcAPI(_)
             | tikv_client::Error::Channel(_) => true,
+            tikv_client::Error::RegionError(_) => true,
             tikv_client::Error::PessimisticLockError { inner, .. } => {
                 Self::is_kv_error_retryable(inner)
             }
