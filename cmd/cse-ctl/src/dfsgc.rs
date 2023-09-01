@@ -28,7 +28,7 @@ use native_br::{
 use pd_client::RpcClient;
 use security::SecurityConfig;
 use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{mpsc::Sender, Mutex, Semaphore};
 
 /// DFS GC Rules:
 ///
@@ -87,7 +87,7 @@ pub struct DfsGcArgs {
 
     /// Start time safe interval, in duration string (see `ReadableDuration`).
     /// GC `start_time` = now() - `start-time-safe-interval`.
-    /// It's recommended to be at less 1 hour.
+    /// It's recommended to be at least 1 hour.
     #[clap(long, default_value = "1h")]
     pub start_time_safe_interval: ReadableDuration,
 
@@ -142,7 +142,7 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
             // situations such as SST files are created long before applied to kvengine.
             let start_time = chrono::Utc::now() - start_time_safe_interval;
 
-            runtime.block_on(gc_worker.collect_valid_files())?;
+            gc_worker.collect_valid_files()?;
             runtime.block_on(gc_worker.remove_garbage_files(start_after.clone(), start_time))?;
             Ok(())
         };
@@ -223,7 +223,7 @@ struct GcWorker {
     pd: Arc<RpcClient>,
     s3fs: S3Fs,
     progress_file_path: PathBuf,
-    valid_files: Arc<Mutex<HashSet<u64>>>,
+    valid_files: Arc<HashSet<u64>>,
     gc_lifetime: Option<chrono::Duration>,
     concurrency: usize,
 }
@@ -286,15 +286,13 @@ impl GcWorker {
             pd,
             s3fs,
             progress_file_path,
-            valid_files: Arc::new(Mutex::new(HashSet::default())),
+            valid_files: Arc::new(HashSet::default()),
             gc_lifetime: gc_lifetime.map(|d| chrono::Duration::from_std(d).unwrap()),
             concurrency,
         }
     }
 
-    async fn collect_valid_files(&mut self) -> Result<()> {
-        self.valid_files.lock().await.clear();
-
+    fn collect_valid_files(&mut self) -> Result<()> {
         let all_stores = get_all_stores_except_tiflash(self.pd.as_ref())?;
         let start_time = Instant::now();
         let stores_len = all_stores.len();
@@ -307,19 +305,17 @@ impl GcWorker {
                 let _ = tx.send(Self::get_store_files(store).await);
             });
         }
+        let mut valid_files = HashSet::default();
         for _ in 0..stores_len {
             let store_files_ids = rx.recv().unwrap()?;
             for (_, region_file_ids) in store_files_ids {
-                self.valid_files
-                    .lock()
-                    .await
-                    .extend(region_file_ids.into_iter());
+                valid_files.extend(region_file_ids.into_iter());
             }
         }
         let elapsed = start_time.elapsed();
         info!(
             "collect {} valid files from {} stores in {:?}",
-            self.valid_files.lock().await.len(),
+            valid_files.len(),
             stores_len,
             elapsed
         );
@@ -335,6 +331,7 @@ impl GcWorker {
             ));
         }
 
+        self.valid_files = Arc::new(valid_files);
         Ok(())
     }
 
@@ -370,8 +367,7 @@ impl GcWorker {
             start_after, start_time, self.gc_lifetime
         );
 
-        let runtime = self.s3fs.get_runtime();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(self.concurrency);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, Result<()>)>(self.concurrency);
         let sema = Arc::new(Semaphore::new(self.concurrency));
 
         let stat = Arc::new(Mutex::new(GcStat::default()));
@@ -392,39 +388,14 @@ impl GcWorker {
             let objs_len = file_objs.len();
 
             for s3_obj in file_objs {
-                let tx = tx.clone();
-                let s3fs = self.s3fs.clone();
-                let mut stat = stat.clone();
-                let gc_worker = self.clone();
-                let sema = sema.clone();
-                runtime.spawn(async move {
-                    let permit = sema.acquire().await.unwrap();
-                    let exec_result =
-                        if !gc_worker.valid_files.lock().await.contains(&s3_obj.file_id) {
-                            gc_worker
-                                .remove_garbage_file(&s3_obj, &start_time, &mut stat)
-                                .await
-                        } else {
-                            match gc_worker.is_file_removed(&s3_obj).await {
-                                Ok(true) => {
-                                    warn!("{} in-used but removed: {:?}", s3_obj.file_id, s3_obj);
-                                    stat.lock().await.in_used_and_removed += 1;
-                                    if let Err(e) = s3fs.retain_file(s3_obj.file_id).await {
-                                        return Err(Error::DfsError(e));
-                                    }
-                                    info!("{} is retained", s3_obj.file_id);
-                                    stat.lock().await.retained += 1;
-                                }
-                                Ok(_) => {}
-                                Err(e) => return Err(e),
-                            }
-                            Ok(())
-                        };
-
-                    drop(permit);
-                    let _ = tx.send((s3_obj.file_id, exec_result)).await;
-                    Ok(())
-                });
+                self.spawn_remove_file_task(
+                    tx.clone(),
+                    stat.clone(),
+                    sema.clone(),
+                    s3_obj,
+                    start_time,
+                )
+                .await;
             }
 
             for _ in 0..objs_len {
@@ -449,10 +420,48 @@ impl GcWorker {
 
         info!(
             "finished: {} files valid, {}",
-            self.valid_files.lock().await.len(),
+            self.valid_files.len(),
             stat.lock().await
         );
         Ok(())
+    }
+
+    async fn spawn_remove_file_task(
+        &self,
+        tx: Sender<(u64, Result<()>)>,
+        mut stat: Arc<Mutex<GcStat>>,
+        sema: Arc<Semaphore>,
+        s3_obj: S3Object,
+        start_time: DateTime<chrono::Utc>,
+    ) {
+        let gc_worker = self.clone();
+        self.s3fs.get_runtime().spawn(async move {
+            let permit = sema.acquire().await.unwrap();
+            let exec_result = if !gc_worker.valid_files.contains(&s3_obj.file_id) {
+                gc_worker
+                    .remove_garbage_file(&s3_obj, &start_time, &mut stat)
+                    .await
+            } else {
+                match gc_worker.is_file_removed(&s3_obj).await {
+                    Ok(true) => {
+                        warn!("{} in-used but removed: {:?}", s3_obj.file_id, s3_obj);
+                        stat.lock().await.in_used_and_removed += 1;
+                        if let Err(e) = gc_worker.s3fs.retain_file(s3_obj.file_id).await {
+                            return Err(Error::DfsError(e));
+                        }
+                        info!("{} is retained", s3_obj.file_id);
+                        stat.lock().await.retained += 1;
+                    }
+                    Ok(_) => {}
+                    Err(e) => return Err(e),
+                }
+                Ok(())
+            };
+
+            drop(permit);
+            let _ = tx.send((s3_obj.file_id, exec_result)).await;
+            Ok(())
+        });
     }
 
     fn is_storage_class_for_remove(storage_class: &str) -> bool {
@@ -468,7 +477,7 @@ impl GcWorker {
         &self,
         s3_obj: &S3Object,
         start_time: &DateTime<chrono::Utc>,
-        stat: &mut Arc<tokio::sync::Mutex<GcStat>>,
+        stat: &mut Arc<Mutex<GcStat>>,
     ) -> Result<()> {
         let opts = dfs::Options::new(0, 0);
         let removed = match self.is_file_removed(s3_obj).await {
