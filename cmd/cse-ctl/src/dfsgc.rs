@@ -394,8 +394,7 @@ impl GcWorker {
                     sema.clone(),
                     s3_obj,
                     start_time,
-                )
-                .await;
+                );
             }
 
             for _ in 0..objs_len {
@@ -426,7 +425,7 @@ impl GcWorker {
         Ok(())
     }
 
-    async fn spawn_remove_file_task(
+    fn spawn_remove_file_task(
         &self,
         tx: Sender<(u64, Result<()>)>,
         mut stat: Arc<Mutex<GcStat>>,
