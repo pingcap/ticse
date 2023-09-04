@@ -131,7 +131,7 @@ fn do_load_data(
         data_batch_size,
         generate_key,
         i_to_val,
-        Duration::from_secs(20),
+        Duration::from_secs(30),
         |_| 0,
     );
     info!(
@@ -148,7 +148,7 @@ fn do_load_data(
             &scheduler,
             chunk_ids,
             COMPRESSION_TYPE,
-            Duration::from_secs(20),
+            Duration::from_secs(30),
         );
         info!(
             "load_data: build finished, keyspace {}, table {}",

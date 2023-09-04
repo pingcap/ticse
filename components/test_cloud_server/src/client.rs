@@ -1339,7 +1339,7 @@ type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
 /// ClusterTxnClient provides transaction operations.
 pub struct ClusterTxnClient {
     inner: TxnClient,
-    pd_client: Arc<TestPdClient>, // Used to get region info for debug.
+    cluster_client: ClusterClient, // Used to get region info for debug.
 }
 
 impl Deref for ClusterTxnClient {
@@ -1351,13 +1351,16 @@ impl Deref for ClusterTxnClient {
 }
 
 impl ClusterTxnClient {
-    pub fn new(inner: TxnClient, pd_client: Arc<TestPdClient>) -> Self {
-        Self { inner, pd_client }
+    pub fn new(inner: TxnClient, cluster_client: ClusterClient) -> Self {
+        Self {
+            inner,
+            cluster_client,
+        }
     }
 
     /// Verify data by scanning the given range.
     pub async fn verify_data_by_scan(
-        &self,
+        &mut self,
         ref_store: &RefStore,
         range: Option<(&[u8], &[u8])>,
     ) -> Result<usize> {
@@ -1382,24 +1385,29 @@ impl ClusterTxnClient {
         let mut db_cnt = 0;
         for kv in kv_pairs {
             db_cnt += 1;
-            let ref_val = ref_store.get::<[u8]>(kv.key().into());
+            let key: &[u8] = kv.key().into();
+            let ref_val = ref_store.get(key);
             if ref_val.is_none() || ref_val.as_ref().unwrap().is_none() {
-                return Err(box_err!(
+                let err: Error = box_err!(
                     "verify_data_by_scan: not found in ref store, db: {} -> {}",
-                    log_wrappers::hex_encode_upper::<&[u8]>(kv.key().into()),
+                    log_wrappers::hex_encode_upper(key),
                     log_wrappers::hex_encode_upper(kv.value())
-                ));
+                );
+                self.log_verify_error(key, None, &err);
+                return Err(err);
             }
             let ref_val = ref_val.as_ref().unwrap().as_ref().unwrap();
             if ref_val != kv.value() {
-                return Err(box_err!(
+                let err: Error = box_err!(
                     "verify_data_by_scan: value not match for key {}, db: {}(len:{}), ref store: {}(len:{})",
-                    log_wrappers::hex_encode_upper::<&[u8]>(kv.key().into()),
+                    log_wrappers::hex_encode_upper(key),
                     log_wrappers::hex_encode_upper(kv.value()),
                     kv.value().len(),
                     log_wrappers::hex_encode_upper(ref_val),
                     ref_val.len()
-                ));
+                );
+                self.log_verify_error(key, Some(kv.value()), &err);
+                return Err(err);
             }
         }
         if ref_cnt != db_cnt {
@@ -1419,7 +1427,7 @@ impl ClusterTxnClient {
     }
 
     pub async fn kv_scan(
-        &self,
+        &mut self,
         range: Option<(&[u8], &[u8])>,
         limit: usize,
         timeout: Duration,
@@ -1472,7 +1480,7 @@ impl ClusterTxnClient {
         }
     }
 
-    pub async fn kv_mutate(&self, muts: Vec<Mutation>, timeout: Duration) -> Result<()> {
+    pub async fn kv_mutate(&mut self, muts: Vec<Mutation>, timeout: Duration) -> Result<()> {
         assert!(!muts.is_empty());
         let muts: Vec<KvMutation> = muts
             .into_iter()
@@ -1518,7 +1526,7 @@ impl ClusterTxnClient {
         }
     }
 
-    pub(crate) fn log_kv_error(&self, err: &tikv_client::Error) {
+    fn log_kv_error(&mut self, err: &tikv_client::Error) {
         match err {
             tikv_client::Error::PessimisticLockError {
                 inner,
@@ -1532,29 +1540,32 @@ impl ClusterTxnClient {
             }
             tikv_client::Error::ResolveLockError(lock_info) => {
                 if let Some(first) = lock_info.first() {
-                    match self.pd_client.get_region(&first.key) {
-                        Ok(region) => {
-                            error!(
-                                "{}:{} tikv_client::ResolveLockError (first), lock_info: {:?}",
-                                region.get_id(),
-                                region.get_region_epoch().get_version(),
-                                lock_info
-                            );
-                        }
-                        Err(err) => {
-                            error!(
-                                "tikv_client::ResolveLockError: get_region failed for key {}, lock_info {:?}, err: {:?}",
-                                log_wrappers::hex_encode_upper(&first.key),
-                                lock_info,
-                                err
-                            )
-                        }
-                    }
+                    let region = self.cluster_client.get_region_by_key(&first.key);
+                    error!(
+                        "{} tikv_client::ResolveLockError (first), lock_info: {:?}",
+                        region.id_ver(),
+                        lock_info
+                    );
                 }
             }
             _ => {
                 error!("tikv_client::Error: {:?}", err);
             }
         }
+    }
+
+    fn log_verify_error(&mut self, key: &[u8], expect_val: Option<&[u8]>, err: &Error) {
+        let res = self.cluster_client.verify_key_value(
+            key,
+            expect_val,
+            Instant::now(),
+            &RequestOptions::default(),
+        );
+        assert!(
+            res.is_err(),
+            "verify_key_value should fail, verify error: {:?}",
+            err
+        );
+        error!("verify_key_value error: {:?}", res.unwrap_err());
     }
 }

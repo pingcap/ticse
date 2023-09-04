@@ -153,7 +153,7 @@ fn test_txn_client() {
 
     Runtime::new().unwrap().block_on(async {
         cluster.start_pd_server(1);
-        let txn_client = cluster.new_txn_client().await;
+        let mut txn_client = cluster.new_txn_client().await;
 
         // Check TSO.
         {

@@ -253,6 +253,12 @@ impl RegionIdVer {
     }
 }
 
+impl fmt::Display for RegionIdVer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.id, self.ver)
+    }
+}
+
 pub(crate) const EMPTY_KEY: &[u8] = &[];
 pub(crate) const RAW_INITIAL_END_KEY: &[u8] = &[255, 255, 255, 255, 255, 255, 255, 255];
 
