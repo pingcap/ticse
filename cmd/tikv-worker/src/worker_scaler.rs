@@ -157,7 +157,10 @@ impl WorkerPod {
         if let Some(tasks) = tasks {
             if tasks.is_empty() {
                 // the task is cleaned up by client and GCed by the load data worker.
-                warn!("cleaned up by client and GCed by the load data worker", self.name);
+                warn!(
+                    "cleaned up by client and GCed by the load data worker",
+                    self.name
+                );
                 self.canceled = false;
             } else {
                 let task = &tasks[0];
@@ -194,7 +197,10 @@ impl WorkerPod {
             let updated_duration = now_timestamp - self.updated_at;
             if updated_duration > expire_seconds {
                 // The client didn't finish the task and no progress for a long time.
-                warn!("didn't finish the task but no progress for a long time", self.name);
+                warn!(
+                    "didn't finish the task but no progress for a long time",
+                    self.name
+                );
                 self.canceled = false;
             }
         }
