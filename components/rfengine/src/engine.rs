@@ -19,6 +19,7 @@ use bytes::{Buf, Bytes};
 use dashmap::mapref::one::Ref;
 use engine_traits::{GetObjectOptions, ObjectStorage};
 use file_system::open_direct_file;
+use kvengine::dfs::DFSConfig;
 use kvproto::raft_serverpb;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
@@ -98,8 +99,8 @@ impl Deref for RfEngine {
 }
 
 impl RfEngine {
-    pub fn open(dir: &Path, cfg: &Config) -> Result<Self> {
-        let core = RfEngineCore::open(dir, cfg)?;
+    pub fn open(dir: &Path, cfg: &Config, dfs_conf: Option<DFSConfig>) -> Result<Self> {
+        let core = RfEngineCore::open(dir, cfg, dfs_conf)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -130,7 +131,7 @@ pub(crate) struct WorkerHandle {
 }
 
 impl RfEngineCore {
-    fn open(dir: &Path, cfg: &Config) -> Result<Self> {
+    fn open(dir: &Path, cfg: &Config, dfs_conf: Option<DFSConfig>) -> Result<Self> {
         let wal_size = cfg.target_file_size.0 as usize;
         let compression_threshold = cfg.batch_compression_threshold.0 as usize;
         let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
@@ -145,8 +146,11 @@ impl RfEngineCore {
             wal_size,
             compression_threshold,
             compacted_epoch.clone(),
-            false,
+            WriterType::Sync,
+            None,
+            engine_id.clone(),
         );
+
         let mut en = Self {
             dir: dir.to_owned(),
             wal_sync_dir,
@@ -158,7 +162,7 @@ impl RfEngineCore {
                 task_sender: tx,
                 handle: None,
             }),
-            engine_id,
+            engine_id: engine_id.clone(),
         };
         let async_offset = en.load(&manifest)?;
         {
@@ -168,19 +172,50 @@ impl RfEngineCore {
                     wal_size,
                     compression_threshold,
                     compacted_epoch.clone(),
-                    true,
+                    WriterType::Async,
+                    None,
+                    engine_id.clone(),
                 );
                 async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
                 Some(async_wal_writer)
             } else {
                 None
             };
+
+            let s3fs = if let Some(dfs_conf) = dfs_conf {
+                Some(Arc::new(kvengine::dfs::S3Fs::new(
+                    dfs_conf.prefix.clone(),
+                    dfs_conf.s3_endpoint.clone(),
+                    dfs_conf.s3_key_id.clone(),
+                    dfs_conf.s3_secret_key.clone(),
+                    dfs_conf.s3_region.clone(),
+                    dfs_conf.s3_bucket,
+                )))
+            } else {
+                None
+            };
+            // TODO: add config
+            let dfs_wal_writer = {
+                let mut dfs_wal_writer = WalWriter::new(
+                    dir,
+                    8 * 1024 * 1024,
+                    compression_threshold,
+                    compacted_epoch.clone(),
+                    WriterType::Dfs,
+                    s3fs,
+                    engine_id.clone(),
+                );
+                dfs_wal_writer.open_file(manifest.epoch_id + 1, 0)?;
+                Some(dfs_wal_writer)
+            };
+
             let mut worker = Worker::new(
                 dir.to_owned(),
                 rx,
                 manifest,
                 compacted_epoch,
                 async_wal_writer,
+                dfs_wal_writer,
             );
             let join_handle = thread::spawn(move || worker.run());
             en.worker_handle.lock().unwrap().handle = Some(join_handle);
@@ -964,7 +999,7 @@ mod tests {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let cfg = Config::new(128 * 1024_usize);
-        let engine = RfEngine::open(tmp_dir.path(), &cfg).unwrap();
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None).unwrap();
         let mut wb = WriteBatch::new();
         for peer_id in 1..=10_u64 {
             let (key, val) = make_state_kv(2, 1);
@@ -1016,7 +1051,7 @@ mod tests {
         engine.stop_worker();
 
         for _ in 0..2 {
-            let engine = RfEngine::open(tmp_dir.path(), &cfg).unwrap();
+            let engine = RfEngine::open(tmp_dir.path(), &cfg, None).unwrap();
             let mut wb = WriteBatch::new();
             for &(peer_id, region_id, truncated_idx) in truncated_regions.iter() {
                 wb.truncate_raft_log(peer_id, region_id, truncated_idx);
@@ -1176,7 +1211,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::new(128 * 1024);
-        let engine = RfEngine::open(dir.path(), &cfg).unwrap();
+        let engine = RfEngine::open(dir.path(), &cfg, None).unwrap();
 
         // Write 10 logs and states to 2 region.
         let mut data_map = HashMap::new();
@@ -1350,7 +1385,7 @@ mod tests {
         let wal_size = 128 * 1024_usize;
         let dir_path = tmp_dir.path();
         let cfg = Config::new(wal_size);
-        let engine = RfEngine::open(dir_path, &cfg).unwrap();
+        let engine = RfEngine::open(dir_path, &cfg, None).unwrap();
         let mut wb = WriteBatch::new();
         for peer_id in 1..=10_u64 {
             let (key, val) = make_state_kv(2, 1);
@@ -1371,7 +1406,7 @@ mod tests {
         assert_eq!(engine.peers.len(), 10);
         engine.stop_worker();
         for _ in 0..2 {
-            let engine = RfEngine::open(dir_path, &cfg).unwrap();
+            let engine = RfEngine::open(dir_path, &cfg, None).unwrap();
             assert_eq!(engine.peers.len(), 10);
             engine.stop_worker();
         }
@@ -1417,7 +1452,7 @@ mod tests {
                         buf[*pos] += 1;
                         fd.write_all_at(buf.as_ref(), *offset).unwrap();
                         fd.sync_data().unwrap();
-                        assert!(RfEngine::open(dir_path, &cfg).is_err());
+                        assert!(RfEngine::open(dir_path, &cfg, None).is_err());
                         buf[*pos] -= 1;
                         fd.write_all_at(buf.as_ref(), *offset).unwrap();
                         fd.sync_data().unwrap();
@@ -1433,7 +1468,7 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let wal_size = 4096 * 10;
         let cfg = Config::new(wal_size);
-        let engine = RfEngine::open(tmp_dir.path(), &cfg).unwrap();
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None).unwrap();
         for i in 1..=50 {
             let mut wb = WriteBatch::new();
             wb.append_raft_log(1, 2, &make_log_data(i, 128));

@@ -42,6 +42,7 @@ pub(crate) struct Worker {
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
+    dfs_wal_writer: Option<WalWriter>,
 }
 
 impl Worker {
@@ -51,6 +52,7 @@ impl Worker {
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         async_wal_writer: Option<WalWriter>,
+        dfs_wal_writer: Option<WalWriter>,
     ) -> Self {
         Self {
             dir,
@@ -59,6 +61,7 @@ impl Worker {
             buf: vec![],
             compacted_epoch,
             async_wal_writer,
+            dfs_wal_writer,
         }
     }
 
@@ -69,6 +72,11 @@ impl Worker {
                     if let Some(async_writer) = self.async_wal_writer.as_mut() {
                         assert_eq!(async_writer.epoch_id, epoch_id);
                         async_writer.rotate().unwrap();
+                    }
+                    // Increse epoch id and reset chunk_id for dfs_wal_writer after
+                    if let Some(dfs_writer) = self.dfs_wal_writer.as_mut() {
+                        dfs_writer.epoch_id += 1;
+                        dfs_writer.chunk_id = 0;
                     }
                     if let Err(err) = self.compact(epoch_id) {
                         let engine_id = self.manifest.get_engine_id();
@@ -93,6 +101,9 @@ impl Worker {
                 Task::Write(wb) => {
                     if let Some(wal_writer) = &mut self.async_wal_writer {
                         wal_writer.write_batch(&wb).unwrap();
+                    }
+                    if let Some(dfs_wal_writer) = &mut self.dfs_wal_writer {
+                        dfs_wal_writer.write_batch(&wb).unwrap();
                     }
                 }
             }
@@ -434,6 +445,13 @@ pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) 
     )
 }
 
+pub(crate) fn wal_file_chunk_key(store_id: u64, epoch_id: u32, chunk_id: usize) -> String {
+    format!(
+        "store_backup/{:016x}/e{:08x}_{:08x}.wal",
+        store_id, epoch_id, chunk_id
+    )
+}
+
 /// Magic Number of rlog files. It's picked by running
 ///    echo rfengine.rlog | sha1sum
 /// and taking the leading 64 bits.
@@ -550,7 +568,10 @@ mod tests {
     use std::{
         collections::HashMap,
         fs, iter,
-        sync::atomic::{AtomicU32, AtomicU64},
+        sync::{
+            atomic::{AtomicU32, AtomicU64},
+            Arc,
+        },
     };
 
     use bytes::Buf;
@@ -566,7 +587,7 @@ mod tests {
         raft_log_file_name, region_state_key, store_raft_log_file_key,
         tests::{get_txn_endkey_prefix, get_txn_startkey_prefix},
         write_batch::PeerBatch,
-        RfEngine, RfEngineConfig, WalWriter, Worker,
+        RfEngine, RfEngineConfig, WalWriter, Worker, WriterType,
     };
 
     fn generate_random_str() -> Vec<u8> {
@@ -609,6 +630,7 @@ mod tests {
             rx,
             manifest,
             AtomicU32::new(0).into(),
+            None,
             None,
         );
         let epoch = 990;
@@ -718,6 +740,7 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             None,
+            None,
         );
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
@@ -795,11 +818,13 @@ mod tests {
             wal_size,
             1024,
             AtomicU32::new(cs.epoch_id + 1).into(),
-            false,
+            WriterType::Sync,
+            None,
+            Arc::new(AtomicU64::new(engine_id)),
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.
-        let engine = RfEngine::open(tmp_path2, &cfg).unwrap();
+        let engine = RfEngine::open(tmp_path2, &cfg, None).unwrap();
         // 4. Check peer data, restored data should be same with previous one.
         for peer_id in peers_range {
             let cache_peer_data = peer_data_map.get(&peer_id).unwrap();
