@@ -158,13 +158,13 @@ impl WorkerPod {
             if tasks.is_empty() {
                 // the task is cleaned up by client and GCed by the load data worker.
                 warn!("cleaned up by client and GCed by the load data worker", self.name);
-                self.canceled = true;
+                self.canceled = false;
             } else {
                 let task = &tasks[0];
                 if task.canceled {
                     // the task is cleaned up by client.
                     warn!("cleaned up by client", self.name);
-                    self.canceled = true;
+                    self.canceled = false;
                 }
                 if task.finished && self.finished_at == 0 {
                     self.finished_at = now_timestamp;
