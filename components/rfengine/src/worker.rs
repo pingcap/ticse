@@ -73,16 +73,30 @@ impl Worker {
                         assert_eq!(async_writer.epoch_id, epoch_id);
                         async_writer.rotate().unwrap();
                     }
-                    // Increse epoch id and reset chunk_id for dfs_wal_writer after
-                    if let Some(dfs_writer) = self.dfs_wal_writer.as_mut() {
-                        dfs_writer.epoch_id += 1;
-                        dfs_writer.chunk_id = 0;
+                    // Increase epoch id and reset chunk_id and chunk_offset for dfs_wal_writer
+                    // after rotating.
+                    if let Some(dfs_wal_writer) = self.dfs_wal_writer.as_mut() {
+                        dfs_wal_writer.epoch_id += 1;
+                        dfs_wal_writer.chunk_id = 0;
+                        dfs_wal_writer.chunk_offset = 0;
                     }
                     if let Err(err) = self.compact(epoch_id) {
                         let engine_id = self.manifest.get_engine_id();
                         error!(
                             "{}: failed to compact epoch {} {:?}",
                             engine_id, epoch_id, err
+                        );
+                    }
+                }
+                Task::Chunk {
+                    chunk_id,
+                    chunk_offset,
+                } => {
+                    if let Err(err) = self.persist_dfs_chunk(chunk_id, chunk_offset) {
+                        let engine_id = self.manifest.get_engine_id();
+                        error!(
+                            "{}: failed to persist chunk_id {} chunk_offset {} {:?}",
+                            engine_id, chunk_id, chunk_offset, err
                         );
                     }
                 }
@@ -101,9 +115,29 @@ impl Worker {
                 Task::Write(wb) => {
                     if let Some(wal_writer) = &mut self.async_wal_writer {
                         wal_writer.write_batch(&wb).unwrap();
-                    }
-                    if let Some(dfs_wal_writer) = &mut self.dfs_wal_writer {
-                        dfs_wal_writer.write_batch(&wb).unwrap();
+
+                        // TODO: code clean
+                        if let Some(dfs_wal_writer) = &mut self.dfs_wal_writer {
+                            // Update chunk offset refering to async wal writer file_off after this
+                            // write batch.
+                            dfs_wal_writer.update_chunk_offset(wal_writer.file_off);
+                            if let Ok((_, chunked)) = dfs_wal_writer.write_batch(&wb) {
+                                if chunked {
+                                    // Save the current WAL offset refering to
+                                    // the async WAL for dfs writer recovering
+                                    // after restart.
+                                    let chunk_id = dfs_wal_writer.chunk_id - 1;
+                                    let chunk_offset = dfs_wal_writer.chunk_offset;
+                                    info!(
+                                        "{}: persist WAL chunk {} {}",
+                                        self.manifest.get_engine_id(),
+                                        chunk_id,
+                                        chunk_offset
+                                    );
+                                    self.persist_dfs_chunk(chunk_id, chunk_offset).unwrap();
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -148,9 +182,17 @@ impl Worker {
             "{}: epoch {} compact wal file generated {} files takes {:?}",
             engine_id, epoch_id, generated_files, duration,
         );
-        self.manifest.handle_compaction(change_set)?;
+        self.manifest.handle_compaction(change_set, false)?;
         ENGINE_COMPACT_WAL_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         self.compacted_epoch.store(epoch_id, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn persist_dfs_chunk(&mut self, chunk_id: u32, chunk_offset: u64) -> Result<()> {
+        let mut cs = self.manifest.to_change_set(false);
+        cs.set_chunk_id(chunk_id);
+        cs.set_chunk_offset(chunk_offset);
+        self.manifest.handle_compaction(cs, true)?;
         Ok(())
     }
 
@@ -445,9 +487,9 @@ pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) 
     )
 }
 
-pub(crate) fn wal_file_chunk_key(store_id: u64, epoch_id: u32, chunk_id: usize) -> String {
+pub(crate) fn wal_file_chunk_key(store_id: u64, epoch_id: u32, chunk_id: u32) -> String {
     format!(
-        "store_backup/{:016x}/e{:08x}_{:08x}.wal",
+        "store_backup/{:016x}/e{:04x}_{:04x}.wal",
         store_id, epoch_id, chunk_id
     )
 }
@@ -513,6 +555,7 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
 
 pub(crate) enum Task {
     Rotate { epoch_id: u32 },
+    Chunk { chunk_id: u32, chunk_offset: u64 },
     Truncates(Vec<Vec<RaftLogBlock>>),
     Close,
     Backup(BackupTask),

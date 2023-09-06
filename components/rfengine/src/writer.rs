@@ -270,7 +270,8 @@ pub(crate) struct WalWriter {
     pub(crate) file_off: u64,
     pub(crate) compacted_epoch: Arc<AtomicU32>,
     pub(crate) writer_type: WriterType,
-    pub(crate) chunk_id: usize,
+    pub(crate) chunk_id: u32,
+    pub(crate) chunk_offset: u64,
     s3fs: Option<Arc<S3Fs>>,
     engine_id: Arc<AtomicU64>,
 }
@@ -312,6 +313,7 @@ impl WalWriter {
             compacted_epoch,
             writer_type,
             chunk_id: 0,
+            chunk_offset: 0,
             s3fs,
             engine_id,
         }
@@ -367,6 +369,10 @@ impl WalWriter {
                 .unwrap()
                 .as_slice(),
         )
+    }
+
+    pub(crate) fn update_chunk_offset(&mut self, chunk_offset: u64) {
+        self.chunk_offset = chunk_offset;
     }
 
     pub(crate) fn append_region_data(&mut self, peer_batch: &PeerBatch) {
@@ -552,6 +558,10 @@ impl WalWriter {
                 error!("failed to create file {} {:?}", file_key, e);
             }
         }
+
+        // Save the current WAL offset refering to the async WAL for dfs writer
+        // recovering after restart.
+
         self.reset_chunk();
         self.chunk_id += 1;
     }

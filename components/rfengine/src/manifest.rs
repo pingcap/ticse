@@ -30,6 +30,8 @@ pub(crate) struct Manifest {
     pub(crate) peers: HashMap<u64, PeerMetaFiles>,
     pub(crate) offset: u64,
     pub(crate) engine_id: Arc<AtomicU64>,
+    pub(crate) chunk_id: u32,
+    pub(crate) chunk_offset: u64,
     first_epoch: u32,
 }
 
@@ -100,6 +102,8 @@ impl Manifest {
             peers: HashMap::new(),
             offset: 0,
             first_epoch: 0,
+            chunk_id: 0,
+            chunk_offset: 0,
         };
         manifest.init()?;
         Ok(manifest)
@@ -123,7 +127,7 @@ impl Manifest {
             self.offset += length as u64 + 8;
             let mut change_set = rfenginepb::ChangeSet::new();
             change_set.merge_from_bytes(change_set_data).unwrap();
-            self.apply_change_set(&change_set)?;
+            self.apply_change_set(&change_set, false)?;
             file_data = &file_data[length..];
         }
         self.truncate_files();
@@ -131,8 +135,12 @@ impl Manifest {
         Ok(())
     }
 
-    pub(crate) fn handle_compaction(&mut self, cs: rfenginepb::ChangeSet) -> crate::Result<()> {
-        self.apply_change_set(&cs)?;
+    pub(crate) fn handle_compaction(
+        &mut self,
+        cs: rfenginepb::ChangeSet,
+        exclude_peers: bool,
+    ) -> crate::Result<()> {
+        self.apply_change_set(&cs, exclude_peers)?;
         let engine_id = self.get_engine_id();
         if self.epoch_id - self.first_epoch > REWRITE_DIFF {
             info!("{}: rewrite manifest epoch: {}", engine_id, self.epoch_id);
@@ -151,11 +159,21 @@ impl Manifest {
         Ok(())
     }
 
-    fn apply_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> crate::Result<()> {
-        assert!(cs.epoch_id > self.epoch_id);
+    fn apply_change_set(
+        &mut self,
+        cs: &rfenginepb::ChangeSet,
+        exclude_peers: bool,
+    ) -> crate::Result<()> {
+        // If only WAL chunk updated, epoch_id will not change.
+        assert!(cs.epoch_id >= self.epoch_id);
         self.epoch_id = cs.epoch_id;
+        self.chunk_id = cs.chunk_id;
+        self.chunk_offset = cs.chunk_offset;
         if self.first_epoch == 0 {
             self.first_epoch = cs.epoch_id;
+        }
+        if exclude_peers {
+            return Ok(());
         }
         for peer_meta_pb in cs.get_peers() {
             let peer_meta = self
@@ -200,6 +218,8 @@ impl Manifest {
     pub(crate) fn to_change_set(&self, exclude_tombstone: bool) -> rfenginepb::ChangeSet {
         let mut cs = rfenginepb::ChangeSet::default();
         cs.epoch_id = self.epoch_id;
+        cs.chunk_id = self.chunk_id;
+        cs.chunk_offset = self.chunk_offset;
         for (&peer_id, peer_meta) in &self.peers {
             if exclude_tombstone && peer_meta.truncated_idx == TRUNCATE_ALL_INDEX {
                 continue;

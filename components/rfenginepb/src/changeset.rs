@@ -31,6 +31,8 @@ pub struct ChangeSet {
     // message fields
     pub epoch_id: u32,
     pub peers: ::protobuf::RepeatedField<PeerMeta>,
+    pub chunk_id: u32,
+    pub chunk_offset: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -86,6 +88,36 @@ impl ChangeSet {
     pub fn take_peers(&mut self) -> ::protobuf::RepeatedField<PeerMeta> {
         ::std::mem::replace(&mut self.peers, ::protobuf::RepeatedField::new())
     }
+
+    // uint32 chunk_id = 3;
+
+
+    pub fn get_chunk_id(&self) -> u32 {
+        self.chunk_id
+    }
+    pub fn clear_chunk_id(&mut self) {
+        self.chunk_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_chunk_id(&mut self, v: u32) {
+        self.chunk_id = v;
+    }
+
+    // uint64 chunk_offset = 4;
+
+
+    pub fn get_chunk_offset(&self) -> u64 {
+        self.chunk_offset
+    }
+    pub fn clear_chunk_offset(&mut self) {
+        self.chunk_offset = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_chunk_offset(&mut self, v: u64) {
+        self.chunk_offset = v;
+    }
 }
 
 impl ::protobuf::Message for ChangeSet {
@@ -112,6 +144,20 @@ impl ::protobuf::Message for ChangeSet {
                 2 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.peers)?;
                 },
+                3 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.chunk_id = tmp;
+                },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.chunk_offset = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -131,6 +177,12 @@ impl ::protobuf::Message for ChangeSet {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
+        if self.chunk_id != 0 {
+            my_size += ::protobuf::rt::value_size(3, self.chunk_id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.chunk_offset != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.chunk_offset, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -145,6 +197,12 @@ impl ::protobuf::Message for ChangeSet {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
+        if self.chunk_id != 0 {
+            os.write_uint32(3, self.chunk_id)?;
+        }
+        if self.chunk_offset != 0 {
+            os.write_uint64(4, self.chunk_offset)?;
+        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -197,6 +255,16 @@ impl ::protobuf::Message for ChangeSet {
                     |m: &ChangeSet| { &m.peers },
                     |m: &mut ChangeSet| { &mut m.peers },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "chunk_id",
+                    |m: &ChangeSet| { &m.chunk_id },
+                    |m: &mut ChangeSet| { &mut m.chunk_id },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "chunk_offset",
+                    |m: &ChangeSet| { &m.chunk_offset },
+                    |m: &mut ChangeSet| { &mut m.chunk_offset },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<ChangeSet>(
                     "ChangeSet",
                     fields,
@@ -221,6 +289,8 @@ impl ::protobuf::Clear for ChangeSet {
     fn clear(&mut self) {
         self.epoch_id = 0;
         self.peers.clear();
+        self.chunk_id = 0;
+        self.chunk_offset = 0;
         self.unknown_fields.clear();
     }
 }
@@ -232,6 +302,8 @@ impl ::protobuf::PbPrint for ChangeSet {
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.epoch_id, "epoch_id", buf);
         ::protobuf::PbPrint::fmt(&self.peers, "peers", buf);
+        ::protobuf::PbPrint::fmt(&self.chunk_id, "chunk_id", buf);
+        ::protobuf::PbPrint::fmt(&self.chunk_offset, "chunk_offset", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -244,6 +316,8 @@ impl ::std::fmt::Debug for ChangeSet {
         let mut s = String::new();
         ::protobuf::PbPrint::fmt(&self.epoch_id, "epoch_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.peers, "peers", &mut s);
+        ::protobuf::PbPrint::fmt(&self.chunk_id, "chunk_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.chunk_offset, "chunk_offset", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3008,41 +3082,42 @@ impl ::protobuf::reflect::ProtobufValue for StoreRaftLogBackupMeta {
 }
 
 static file_descriptor_proto_data: &'static [u8] = b"\
-    \n\x0fchangeset.proto\x12\x04rfpb\"B\n\tChangeSet\x12\x12\n\x08epoch_id\
+    \n\x0fchangeset.proto\x12\x04rfpb\"n\n\tChangeSet\x12\x12\n\x08epoch_id\
     \x18\x01\x20\x01(\rB\0\x12\x1f\n\x05peers\x18\x02\x20\x03(\x0b2\x0e.rfpb\
-    .PeerMetaB\0:\0\"\x96\x01\n\x08PeerMeta\x12\x11\n\x07peer_id\x18\x01\x20\
-    \x01(\x04B\0\x12\x13\n\tregion_id\x18\x02\x20\x01(\x04B\0\x12\x19\n\x0ft\
-    runcated_index\x18\x03\x20\x01(\x04B\0\x12!\n\x06states\x18\x04\x20\x03(\
-    \x0b2\x0f.rfpb.PeerStateB\0\x12\"\n\x05files\x18\x05\x20\x03(\x0b2\x11.r\
-    fpb.RaftLogFileB\0:\0\"-\n\tPeerState\x12\r\n\x03key\x18\x01\x20\x01(\
-    \x0cB\0\x12\x0f\n\x05value\x18\x02\x20\x01(\x0cB\0:\0\"<\n\x0bRaftLogFil\
-    e\x12\x15\n\x0bfirst_index\x18\x01\x20\x01(\x04B\0\x12\x14\n\nlast_index\
-    \x18\x02\x20\x01(\x04B\0:\0\"\x91\x01\n\x0fStoreBackupMeta\x12\x12\n\x08\
-    store_id\x18\x01\x20\x01(\x04B\0\x12#\n\x08manifest\x18\x02\x20\x01(\x0b\
-    2\x0f.rfpb.ChangeSetB\0\x12$\n\nwal_chunks\x18\x03\x20\x03(\x0b2\x0e.rfp\
-    b.WalChunkB\0\x12\x1d\n\x13raft_meta_start_off\x18\x04\x20\x01(\x04B\0:\
-    \0\"E\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\x20\x01(\rB\0\x12\x13\n\t\
-    start_off\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x03\x20\x01(\
-    \x04B\0:\0\"\xa8\x02\n\x11ClusterBackupMeta\x12'\n\x06stores\x18\x01\x20\
-    \x03(\x0b2\x15.rfpb.StoreBackupMetaB\0\x12\x14\n\ncluster_id\x18\x02\x20\
-    \x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x12\n\x08a\
-    lloc_id\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07safe_ts\x18\x05\x20\x01(\
-    \x04B\0\x12G\n\rkeyspace_meta\x18\x06\x20\x03(\x0b2..rfpb.ClusterBackupM\
-    eta.keyspace_meta_MapEntryB\0\x12\x17\n\rmeta_revision\x18\x07\x20\x01(\
-    \x03B\0\x1a4\n\x16keyspace_meta_MapEntry\x12\t\n\x03key\x18\x01(\x0c\x12\
-    \x0b\n\x05value\x18\x02(\x0c:\x028\x01:\0\"}\n\x11RaftLogBackupFile\x12\
-    \x11\n\x07peer_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\
-    \x02\x20\x01(\x04B\0\x12\x14\n\nlast_index\x18\x03\x20\x01(\x04B\0\x12\
-    \x13\n\tstart_off\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\
-    \x20\x01(\x04B\0:\0\"W\n\x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\
-    \x18\x01\x20\x01(\rB\0\x12(\n\x05files\x18\x02\x20\x03(\x0b2\x17.rfpb.Ra\
-    ftLogBackupFileB\0:\0\"(\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\
-    \x01\x20\x01(\x04B\0:\0\"\xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\n\x06\
-    header\x18\x01\x20\x01(\x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\traft_\
-    logs\x18\x02\x20\x03(\x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs_MapEnt\
-    ryB\0\x1aJ\n\x12raft_logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05v\
-    alue\x18\x02(\x0b2\x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0B\0b\x06proto\
-    3\
+    .PeerMetaB\0\x12\x12\n\x08chunk_id\x18\x03\x20\x01(\rB\0\x12\x16\n\x0cch\
+    unk_offset\x18\x04\x20\x01(\x04B\0:\0\"\x96\x01\n\x08PeerMeta\x12\x11\n\
+    \x07peer_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tregion_id\x18\x02\x20\x01\
+    (\x04B\0\x12\x19\n\x0ftruncated_index\x18\x03\x20\x01(\x04B\0\x12!\n\x06\
+    states\x18\x04\x20\x03(\x0b2\x0f.rfpb.PeerStateB\0\x12\"\n\x05files\x18\
+    \x05\x20\x03(\x0b2\x11.rfpb.RaftLogFileB\0:\0\"-\n\tPeerState\x12\r\n\
+    \x03key\x18\x01\x20\x01(\x0cB\0\x12\x0f\n\x05value\x18\x02\x20\x01(\x0cB\
+    \0:\0\"<\n\x0bRaftLogFile\x12\x15\n\x0bfirst_index\x18\x01\x20\x01(\x04B\
+    \0\x12\x14\n\nlast_index\x18\x02\x20\x01(\x04B\0:\0\"\x91\x01\n\x0fStore\
+    BackupMeta\x12\x12\n\x08store_id\x18\x01\x20\x01(\x04B\0\x12#\n\x08manif\
+    est\x18\x02\x20\x01(\x0b2\x0f.rfpb.ChangeSetB\0\x12$\n\nwal_chunks\x18\
+    \x03\x20\x03(\x0b2\x0e.rfpb.WalChunkB\0\x12\x1d\n\x13raft_meta_start_off\
+    \x18\x04\x20\x01(\x04B\0:\0\"E\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\
+    \x20\x01(\rB\0\x12\x13\n\tstart_off\x18\x02\x20\x01(\x04B\0\x12\x11\n\
+    \x07end_off\x18\x03\x20\x01(\x04B\0:\0\"\xa8\x02\n\x11ClusterBackupMeta\
+    \x12'\n\x06stores\x18\x01\x20\x03(\x0b2\x15.rfpb.StoreBackupMetaB\0\x12\
+    \x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\
+    \x20\x01(\x04B\0\x12\x12\n\x08alloc_id\x18\x04\x20\x01(\x04B\0\x12\x11\n\
+    \x07safe_ts\x18\x05\x20\x01(\x04B\0\x12G\n\rkeyspace_meta\x18\x06\x20\
+    \x03(\x0b2..rfpb.ClusterBackupMeta.keyspace_meta_MapEntryB\0\x12\x17\n\r\
+    meta_revision\x18\x07\x20\x01(\x03B\0\x1a4\n\x16keyspace_meta_MapEntry\
+    \x12\t\n\x03key\x18\x01(\x0c\x12\x0b\n\x05value\x18\x02(\x0c:\x028\x01:\
+    \0\"}\n\x11RaftLogBackupFile\x12\x11\n\x07peer_id\x18\x01\x20\x01(\x04B\
+    \0\x12\x15\n\x0bfirst_index\x18\x02\x20\x01(\x04B\0\x12\x14\n\nlast_inde\
+    x\x18\x03\x20\x01(\x04B\0\x12\x13\n\tstart_off\x18\x04\x20\x01(\x04B\0\
+    \x12\x11\n\x07end_off\x18\x05\x20\x01(\x04B\0:\0\"W\n\x12KeySpaceBackupM\
+    eta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12(\n\x05files\x18\
+    \x02\x20\x03(\x0b2\x17.rfpb.RaftLogBackupFileB\0:\0\"(\n\x11RaftLogMetaH\
+    eader\x12\x11\n\x07version\x18\x01\x20\x01(\x04B\0:\0\"\xd7\x01\n\x16Sto\
+    reRaftLogBackupMeta\x12)\n\x06header\x18\x01\x20\x01(\x0b2\x17.rfpb.Raft\
+    LogMetaHeaderB\0\x12D\n\traft_logs\x18\x02\x20\x03(\x0b2/.rfpb.StoreRaft\
+    LogBackupMeta.raft_logs_MapEntryB\0\x1aJ\n\x12raft_logs_MapEntry\x12\t\n\
+    \x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\x18.rfpb.KeySpaceBackup\
+    Meta:\x028\x01:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
