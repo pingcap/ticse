@@ -157,11 +157,13 @@ impl WorkerPod {
         if let Some(tasks) = tasks {
             if tasks.is_empty() {
                 // the task is cleaned up by client and GCed by the load data worker.
+                warn!("cleaned up by client and GCed by the load data worker", self.name);
                 self.canceled = true;
             } else {
                 let task = &tasks[0];
                 if task.canceled {
                     // the task is cleaned up by client.
+                    warn!("cleaned up by client", self.name);
                     self.canceled = true;
                 }
                 if task.finished && self.finished_at == 0 {
@@ -185,13 +187,15 @@ impl WorkerPod {
             let finished_duration = now_timestamp - self.finished_at;
             if finished_duration > expire_seconds {
                 // The client finished the task but failed to explicit clean up.
-                self.canceled = true;
+                warn!("failed to explicit clean up", self.name);
+                self.canceled = false;
             }
         } else {
             let updated_duration = now_timestamp - self.updated_at;
             if updated_duration > expire_seconds {
                 // The client didn't finish the task and no progress for a long time.
-                self.canceled = true;
+                warn!("didn't finish the task but no progress for a long time", self.name);
+                self.canceled = false;
             }
         }
     }
@@ -380,14 +384,9 @@ impl WorkerScaler {
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
         let cpu = format!("{}", num_cores);
-        let memory = format!("{}Gi", num_cores * 2);
         pod_container.resources = Some(
             serde_json::from_value(json!({
                 "requests": {
-                    "cpu": cpu,
-                    "memory": memory
-                },
-                "limits": {
                     "cpu": cpu,
                     "memory": memory
                 },
