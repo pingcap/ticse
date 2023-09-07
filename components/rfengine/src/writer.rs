@@ -271,7 +271,6 @@ pub(crate) struct WalWriter {
     pub(crate) compacted_epoch: Arc<AtomicU32>,
     pub(crate) writer_type: WriterType,
     pub(crate) chunk_id: u32,
-    pub(crate) chunk_offset: u64,
     s3fs: Option<Arc<S3Fs>>,
     engine_id: Arc<AtomicU64>,
 }
@@ -314,7 +313,6 @@ impl WalWriter {
             compacted_epoch,
             writer_type,
             chunk_id: chunk_id.unwrap_or_default(),
-            chunk_offset: 0,
             s3fs,
             engine_id,
         }
@@ -372,10 +370,6 @@ impl WalWriter {
         )
     }
 
-    pub(crate) fn update_chunk_offset(&mut self, chunk_offset: u64) {
-        self.chunk_offset = chunk_offset;
-    }
-
     pub(crate) fn append_region_data(&mut self, peer_batch: &PeerBatch) {
         let data_len = peer_batch.encoded_len();
         ENGINE_REGION_WRITE_BATCH_SIZE_HISTOGRAM.observe(data_len as f64);
@@ -426,8 +420,8 @@ impl WalWriter {
             }
         } else {
             if self.should_chunk() {
-                // DFS writer doesn't rotate. Keep the epoch and in_mem_file then increse
-                // chunk_id.
+                // DFS writer doesn't rotate. Keep the epoch and put in_mem_file to dfs then
+                // increse chunk_id.
                 self.next_chunk();
                 rotated_or_chunked = true;
             }
@@ -521,7 +515,6 @@ impl WalWriter {
     }
 
     fn should_rotate(&self) -> bool {
-        // let eof_len = DmaBuffer::aligned_len(BATCH_HEADER_SIZE);
         let current_size = self.buf.len() + self.file_off as usize;
         let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
         // If the current epoch id is 5, the rotated epoch id is 6, it would overwrite
@@ -543,6 +536,8 @@ impl WalWriter {
         current_size > self.wal_size
     }
 
+    // `next_chunk` create chunk file to dfs, so this should called in worker
+    // thread.
     pub(crate) fn next_chunk(&mut self) {
         // Create file to dfs
         if let Some(s3fs) = &self.s3fs {

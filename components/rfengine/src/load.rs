@@ -86,6 +86,7 @@ impl RfEngineCore {
         let mut it = WalIterator::new(self.wal_dir().to_path_buf(), epoch_id);
         it.iterate_batch(|data, sync_offset| {
             sync_batch_idx += 1;
+            // TODO: dfs writer seperate with async wal
             let write_dfs_only = self.is_async_wal_enabled()
                 && load_async
                 && sync_offset > chunk_offset
@@ -117,7 +118,11 @@ impl RfEngineCore {
             });
             if let Some(wb) = wb {
                 self.task_sender
-                    .send(Task::Write { wb, write_dfs_only })
+                    .send(Task::Write {
+                        wb,
+                        write_dfs_only,
+                        file_off: sync_offset,
+                    })
                     .unwrap();
             }
         })?;

@@ -79,7 +79,6 @@ impl Worker {
                         dfs_wal_writer.next_chunk();
                         dfs_wal_writer.epoch_id += 1;
                         dfs_wal_writer.chunk_id = 0;
-                        dfs_wal_writer.chunk_offset = 0;
                     }
                     if let Err(err) = self.compact(epoch_id) {
                         let engine_id = self.manifest.get_engine_id();
@@ -89,18 +88,18 @@ impl Worker {
                         );
                     }
                 }
-                Task::Chunk {
-                    chunk_id,
-                    chunk_offset,
-                } => {
-                    if let Err(err) = self.persist_dfs_chunk(chunk_id, chunk_offset) {
-                        let engine_id = self.manifest.get_engine_id();
-                        error!(
-                            "{}: failed to persist chunk_id {} chunk_offset {} {:?}",
-                            engine_id, chunk_id, chunk_offset, err
-                        );
-                    }
-                }
+                // Task::Chunk {
+                //     chunk_id,
+                //     chunk_offset,
+                // } => {
+                //     if let Err(err) = self.persist_dfs_chunk(chunk_id, chunk_offset) {
+                //         let engine_id = self.manifest.get_engine_id();
+                //         error!(
+                //             "{}: failed to persist chunk_id {} chunk_offset {} {:?}",
+                //             engine_id, chunk_id, chunk_offset, err
+                //         );
+                //     }
+                // }
                 Task::Truncates(truncates) => drop(truncates),
                 Task::Close => return,
                 Task::Backup(mut backup_task) => {
@@ -113,41 +112,40 @@ impl Worker {
                         self.full_backup(backup_task);
                     }
                 }
-                Task::Write { wb, write_dfs_only } => {
-                    if let Some(wal_writer) = &mut self.async_wal_writer {
-                        if let Some(dfs_wal_writer) = &mut self.dfs_wal_writer {
-                            dfs_wal_writer.update_chunk_offset(wal_writer.file_off);
-                        }
-                        // If we recover the last WAL chunk in memory,we don't need to write to
-                        // async_wal_writer
-                        if !write_dfs_only {
-                            wal_writer.write_batch(&wb).unwrap();
-                        }
-                        // TODO: code clean
-                        if let Some(dfs_wal_writer) = &mut self.dfs_wal_writer {
-                            // Update chunk offset refering to async wal writer file_off after this
-                            // write batch.
-                            if let Ok((_, chunked)) = dfs_wal_writer.write_batch(&wb) {
-                                if chunked {
-                                    // Save the current WAL offset refering to
-                                    // the async WAL for dfs writer recovering
-                                    // after restart.
-                                    // chunk_id is the next chunk id for dfs writer.
-                                    let chunk_id = dfs_wal_writer.chunk_id;
-                                    // chunk_offset is the offset before this wb in the sync WAL
-                                    // file.
-                                    let chunk_offset = dfs_wal_writer.chunk_offset;
-                                    info!(
-                                        "{}: persist WAL chunk {} {}",
-                                        self.manifest.get_engine_id(),
-                                        chunk_id,
-                                        chunk_offset
-                                    );
-                                    self.persist_dfs_chunk(chunk_id, chunk_offset).unwrap();
-                                }
-                            }
-                        }
-                    }
+                Task::Write {
+                    wb,
+                    write_dfs_only,
+                    file_off, // file_off is the file_off before this wb in the sync WAL file.
+                } => self.writer_write_batch(&wb, write_dfs_only, file_off),
+            }
+        }
+    }
+
+    fn writer_write_batch(&mut self, wb: &WriteBatch, write_dfs_only: bool, file_off: u64) {
+        // If we recover the last WAL chunk in memory,we don't need to write to
+        // async_wal_writer
+        if let Some(wal_writer) = &mut self.async_wal_writer {
+            if !write_dfs_only {
+                wal_writer.write_batch(wb).unwrap();
+            }
+        }
+        if let Some(dfs_wal_writer) = &mut self.dfs_wal_writer {
+            if let Ok((_, chunked)) = dfs_wal_writer.write_batch(wb) {
+                if chunked {
+                    // Save the current WAL offset refering to
+                    // the async WAL for dfs writer recovering
+                    // after restart.
+                    // chunk_id is the next chunk id for dfs writer.
+                    let chunk_id = dfs_wal_writer.chunk_id;
+                    // chunk_offset is the offset before this wb in the sync WAL
+                    // file.
+                    info!(
+                        "{}: persist WAL chunk {} {}",
+                        self.manifest.get_engine_id(),
+                        chunk_id,
+                        file_off
+                    );
+                    self.persist_dfs_chunk(chunk_id, file_off).unwrap();
                 }
             }
         }
@@ -566,16 +564,13 @@ pub(crate) enum Task {
     Rotate {
         epoch_id: u32,
     },
-    Chunk {
-        chunk_id: u32,
-        chunk_offset: u64,
-    },
     Truncates(Vec<Vec<RaftLogBlock>>),
     Close,
     Backup(BackupTask),
     Write {
         wb: WriteBatch,
         write_dfs_only: bool,
+        file_off: u64,
     },
 }
 

@@ -277,6 +277,7 @@ impl RfEngineCore {
         let timer = Instant::now_coarse();
         let mut writer = self.writer.lock().unwrap();
         let epoch_id = writer.epoch_id;
+        let file_off = writer.file_off;
         let (size, rotated) = writer.write_batch(&wb)?;
         if rotated {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
@@ -286,6 +287,7 @@ impl RfEngineCore {
                 .send(Task::Write {
                     wb,
                     write_dfs_only: false,
+                    file_off,
                 })
                 .unwrap();
         }
