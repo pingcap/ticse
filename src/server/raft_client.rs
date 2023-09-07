@@ -35,7 +35,7 @@ use kvproto::{
 use protobuf::Message;
 use raft::SnapshotStatus;
 use raftstore::errors::DiscardReason;
-use security::{Address, Endpoint, SecurityManager};
+use security::{Address, SecurityManager};
 use tikv_kv::RaftExtension;
 use tikv_util::{
     config::{Tracker, VersionTrack},
@@ -404,7 +404,7 @@ struct AsyncRaftSender<R, M, B> {
     buffer: B,
     router: R,
     snap_scheduler: Scheduler<SnapTask>,
-    addr: String,
+    addr: Address<'static>,
     flush_timeout: Option<Delay>,
 }
 
@@ -443,7 +443,7 @@ where
             if let SnapTask::Send { cb, .. } = e.into_inner() {
                 error!(
                     "channel is unavailable, failed to schedule snapshot";
-                    "to_addr" => &self.addr
+                    "to_addr" => self.addr.get()
                 );
                 cb(Err(box_err!("failed to schedule snapshot")));
             }
@@ -551,7 +551,7 @@ where
     async fn poll(&mut self) {
         let res = futures::join!(&mut self.sender, &mut self.receiver);
         if let (Ok(()), Ok(Done { .. })) = res {
-            info!("connection close"; "store_id" => self.store_id, "addr" => %self.sender.addr);
+            info!("connection close"; "store_id" => self.store_id, "addr" => %self.sender.addr.get());
             if let Some(tx) = self.lifetime.take() {
                 let _ = tx.send(RaftCallRes::Disconnected);
             }
@@ -559,7 +559,7 @@ where
         }
 
         let (sink_err, recv_err) = (res.0.err(), res.1.err());
-        error!("connection aborted"; "store_id" => self.store_id, "sink_error" => ?sink_err, "receiver_err" => ?recv_err, "addr" => %self.sender.addr);
+        error!("connection aborted"; "store_id" => self.store_id, "sink_error" => ?sink_err, "receiver_err" => ?recv_err, "addr" => %self.sender.addr.get());
         if let Some(tx) = self.lifetime.take() {
             let should_fallback = [sink_err, recv_err]
                 .iter()
@@ -622,7 +622,7 @@ where
     S: StoreAddrResolver,
     R: RaftExtension + Unpin + 'static,
 {
-    fn resolve(&self) -> impl Future<Output = server::Result<String>> {
+    fn resolve(&self) -> impl Future<Output = server::Result<Address<'static>>> {
         let (tx, rx) = oneshot::channel();
         let store_id = self.store_id;
         let res = self.builder.resolver.resolve(
@@ -671,8 +671,8 @@ where
             .inc_by(len as u64);
     }
 
-    fn connect(&self, addr: &str) -> Channel {
-        info!("server: new connection with tikv endpoint"; "addr" => addr, "store_id" => self.store_id);
+    fn connect(&self, addr: Address<'_>) -> Channel {
+        info!("server: new connection with tikv endpoint"; "addr" => addr.get(), "store_id" => self.store_id);
 
         let cfg = self.builder.cfg.value();
         let cb = ChannelBuilder::new(self.builder.env.clone())
@@ -691,10 +691,10 @@ where
             );
         self.builder
             .security_mgr
-            .connect(cb, Address::new(addr, Endpoint::Tikv))
+            .connect(cb, addr)
     }
 
-    fn batch_call(&self, client: &TikvClient, addr: String) -> oneshot::Receiver<RaftCallRes> {
+    fn batch_call(&self, client: &TikvClient, addr: Address<'static>) -> oneshot::Receiver<RaftCallRes> {
         let (batch_sink, batch_stream) = client.batch_raft().unwrap();
         let (tx, rx) = oneshot::channel();
         let mut call = RaftCall {
@@ -718,7 +718,7 @@ where
         rx
     }
 
-    fn call(&self, client: &TikvClient, addr: String) -> oneshot::Receiver<RaftCallRes> {
+    fn call(&self, client: &TikvClient, addr: Address<'static>) -> oneshot::Receiver<RaftCallRes> {
         let (sink, stream) = client.raft().unwrap();
         let (tx, rx) = oneshot::channel();
         let mut call = RaftCall {
@@ -789,7 +789,7 @@ async fn start<S, R>(
         let addr = match f.await {
             Ok(addr) => {
                 RESOLVE_STORE_COUNTER.with_label_values(&["success"]).inc();
-                info!("resolve store address ok"; "store_id" => back_end.store_id, "addr" => %addr);
+                info!("resolve store address ok"; "store_id" => back_end.store_id, "addr" => %addr.get(), "endpoint" => ?addr.endpoint());
                 addr
             }
             Err(e) => {
@@ -814,13 +814,13 @@ async fn start<S, R>(
             .as_ref()
             .map_or(true, |(_, prev_addr)| prev_addr != &addr)
         {
-            addr_channel = Some((back_end.connect(&addr), addr.clone()));
+            addr_channel = Some((back_end.connect(addr.clone()), addr.clone()));
         }
         let channel = addr_channel.as_ref().unwrap().0.clone();
 
-        debug!("connecting to store"; "store_id" => back_end.store_id, "addr" => %addr);
+        debug!("connecting to store"; "store_id" => back_end.store_id, "addr" => %addr.get(), "endpoint" => ?addr.endpoint());
         if !channel.wait_for_connected(backoff_duration).await {
-            error!("wait connect timeout"; "store_id" => back_end.store_id, "addr" => addr);
+            error!("wait connect timeout"; "store_id" => back_end.store_id, "addr" => addr.get());
 
             // Clears pending messages to avoid consuming high memory when one node is
             // shutdown.
@@ -837,7 +837,7 @@ async fn start<S, R>(
             }
             continue;
         } else {
-            debug!("connection established"; "store_id" => back_end.store_id, "addr" => %addr);
+            debug!("connection established"; "store_id" => back_end.store_id, "addr" => %addr.get());
         }
 
         let client = TikvClient::new(channel);
@@ -853,11 +853,11 @@ async fn start<S, R>(
         }
         match res {
             Ok(RaftCallRes::Fallback) => {
-                error!("connection fail"; "store_id" => back_end.store_id, "addr" => addr, "err" => "require fallback even with legacy API");
+                error!("connection fail"; "store_id" => back_end.store_id, "addr" => addr.get(), "err" => "require fallback even with legacy API");
             }
             // Err(_) should be tx is dropped
             Ok(RaftCallRes::Disconnected) | Err(_) => {
-                error!("connection abort"; "store_id" => back_end.store_id, "addr" => addr);
+                error!("connection abort"; "store_id" => back_end.store_id, "addr" => addr.get());
                 REPORT_FAILURE_MSG_COUNTER
                     .with_label_values(&["unreachable", &back_end.store_id.to_string()])
                     .inc_by(1);

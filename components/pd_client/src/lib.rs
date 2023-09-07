@@ -33,11 +33,8 @@ use kvproto::{
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
 use pdpb::{QueryStats, WatchGlobalConfigResponse};
-use security::{Endpoint, TlsOptions};
-use tikv_util::{
-    info,
-    time::{Instant, UnixSecs},
-};
+use security::{Address, Endpoint, TlsOptions};
+use tikv_util::time::{Instant, UnixSecs};
 use txn_types::TimeStamp;
 
 pub use self::{
@@ -565,7 +562,7 @@ pub trait PdClient: Send + Sync {
 const REQUEST_TIMEOUT: u64 = 2; // 2s
 
 /// Takes the peer address (for sending raft messages) from a store.
-pub fn take_peer_address(store: &mut metapb::Store, tls_ctx: &TlsOptions) -> String {
+pub fn take_peer_address(store: &mut metapb::Store, tls_ctx: &TlsOptions) -> Address<'static> {
     let (addr, store_tp) = if !store.get_peer_address().is_empty() {
         (store.take_peer_address(), Endpoint::TiflashProxy)
     } else {
@@ -574,8 +571,8 @@ pub fn take_peer_address(store: &mut metapb::Store, tls_ctx: &TlsOptions) -> Str
 
     match tls_ctx {
         TlsOptions::Permissive(c) if c.allowed_endpoints.contains(&store_tp) => {
-            store.take_secure_address()
+            Address::owned(store.take_secure_address(), store_tp)
         }
-        _ => addr,
+        _ => Address::owned(addr, store_tp),
     }
 }

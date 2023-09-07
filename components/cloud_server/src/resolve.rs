@@ -9,7 +9,7 @@ use std::{
 use collections::HashMap;
 use pd_client::{take_peer_address, PdClient};
 use rfstore::router::RaftStoreRouter;
-use security::TlsOptions;
+use security::{Address, TlsOptions};
 use tikv::server::{metrics::*, resolve::Callback, Result};
 use tikv_util::worker::{Runnable, Scheduler, Worker};
 
@@ -34,7 +34,7 @@ impl Display for Task {
 }
 
 struct StoreAddr {
-    addr: String,
+    addr: Address<'static>,
     last_update: Instant,
 }
 
@@ -53,7 +53,7 @@ impl<RR> Runner<RR>
 where
     RR: RaftStoreRouter,
 {
-    fn resolve(&mut self, store_id: u64) -> Result<String> {
+    fn resolve(&mut self, store_id: u64) -> Result<Address<'static>> {
         if let Some(s) = self.store_addrs.get(&store_id) {
             let now = Instant::now();
             let elapsed = now.duration_since(s.last_update);
@@ -73,7 +73,7 @@ where
         Ok(addr)
     }
 
-    fn get_address(&self, store_id: u64) -> Result<String> {
+    fn get_address(&self, store_id: u64) -> Result<Address<'static>> {
         let pd_client = Arc::clone(&self.pd_client);
         let mut s = match pd_client.get_store(store_id) {
             Ok(s) => s,

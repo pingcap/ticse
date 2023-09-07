@@ -28,7 +28,7 @@ use raftstore::{
     },
     store::util::is_region_initialized,
 };
-use security::SecurityManager;
+use security::{Address, Endpoint, SecurityManager};
 use tikv_util::{
     future::paired_future_callback,
     time::{Duration, Instant},
@@ -727,7 +727,7 @@ where
             .resolve(store_id, cb)
             .map_err(|e| Error::Other(box_err!(e))))
         {
-            Some(Ok(addr)) => Ok(addr),
+            Some(Ok(addr)) => Ok(addr.take()),
             _ => Err(box_err!("failed to resolve store address")),
         }
     }
@@ -781,7 +781,7 @@ where
         let mut leader_client = Client::new(
             Arc::clone(&self.env),
             Arc::clone(&self.security_mgr),
-            leader_addr,
+            Address::new(leader_addr, Endpoint::Tikv),
         );
         let waiter_mgr_scheduler = self.waiter_mgr_scheduler.clone();
         let (send, recv) = leader_client.register_detect_handler(Box::new(move |mut resp| {

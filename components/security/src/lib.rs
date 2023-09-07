@@ -4,10 +4,12 @@
 extern crate serde_derive;
 
 use std::{
+    borrow::Cow,
     error::Error,
     fs::{self, File},
     io::Read,
     net::{AddrParseError, SocketAddr},
+    ops::Deref,
     str::FromStr,
     sync::{Arc, Mutex},
     time::SystemTime,
@@ -66,7 +68,7 @@ pub struct PermissiveConfig {
     pub allowed_endpoints: HashSet<Endpoint>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
 pub enum Endpoint {
     #[default]
@@ -202,14 +204,45 @@ pub struct SecurityManager {
     cfg: Arc<SecurityConfig>,
 }
 
+#[derive(Clone, PartialEq)]
 pub struct Address<'a> {
-    inner: &'a str,
+    inner: Cow<'a, str>,
     ty: Endpoint,
 }
 
+impl<'a> Deref for Address<'a> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.inner.as_ref()
+    }
+}
+
 impl<'a> Address<'a> {
-    pub fn new(addr: &'a str, ty: Endpoint) -> Self {
-        Self { inner: addr, ty }
+    pub fn new<T: 'a + AsRef<str> + ?Sized>(addr: &'a T, ty: Endpoint) -> Self {
+        Self {
+            inner: Cow::Borrowed(addr.as_ref()),
+            ty,
+        }
+    }
+
+    pub fn owned(addr: String, ty: Endpoint) -> Self {
+        Self {
+            inner: Cow::Owned(addr),
+            ty,
+        }
+    }
+
+    pub fn get(&self) -> &str {
+        self.inner.as_ref()
+    }
+
+    pub fn take(self) -> String {
+        self.inner.into_owned()
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        self.ty
     }
 }
 

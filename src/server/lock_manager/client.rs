@@ -10,7 +10,7 @@ use futures::{
 };
 use grpcio::{ChannelBuilder, EnvBuilder, Environment, WriteFlags};
 use kvproto::deadlock::*;
-use security::{Address, Endpoint, SecurityManager};
+use security::{Address, SecurityManager};
 
 use super::{Error, Result};
 
@@ -39,11 +39,15 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(env: Arc<Environment>, security_mgr: Arc<SecurityManager>, addr: &str) -> Self {
+    pub fn new(
+        env: Arc<Environment>,
+        security_mgr: Arc<SecurityManager>,
+        addr: Address<'_>,
+    ) -> Self {
         let cb = ChannelBuilder::new(env)
             .keepalive_time(Duration::from_secs(10))
             .keepalive_timeout(Duration::from_secs(3));
-        let channel = security_mgr.connect(cb, Address::new(addr, Endpoint::Tikv));
+        let channel = security_mgr.connect(cb, addr);
         let client = DeadlockClient::new(channel);
         Self {
             client,

@@ -9,7 +9,7 @@ use collections::HashMap;
 use kvproto::replication_modepb::ReplicationMode;
 use pd_client::{take_peer_address, PdClient};
 use raftstore::store::GlobalReplicationState;
-use security::TlsOptions;
+use security::{Address, TlsOptions};
 use tikv_kv::RaftExtension;
 use tikv_util::{
     time::Instant,
@@ -20,7 +20,7 @@ use super::{metrics::*, Result};
 
 const STORE_ADDRESS_REFRESH_SECONDS: u64 = 60;
 
-pub type Callback = Box<dyn FnOnce(Result<String>) + Send>;
+pub type Callback = Box<dyn FnOnce(Result<Address<'static>>) + Send>;
 
 pub fn store_address_refresh_interval_secs() -> u64 {
     fail_point!("mock_store_refresh_interval_secs", |arg| arg
@@ -47,7 +47,7 @@ impl Display for Task {
 }
 
 struct StoreAddr {
-    addr: String,
+    addr: Address<'static>,
     last_update: Instant,
 }
 
@@ -68,7 +68,7 @@ where
     T: PdClient,
     R: RaftExtension,
 {
-    fn resolve(&mut self, store_id: u64) -> Result<String> {
+    fn resolve(&mut self, store_id: u64) -> Result<Address<'static>> {
         if let Some(s) = self.store_addrs.get(&store_id) {
             let now = Instant::now();
             let elapsed = now.saturating_duration_since(s.last_update);
@@ -88,7 +88,7 @@ where
         Ok(addr)
     }
 
-    fn get_address(&self, store_id: u64) -> Result<String> {
+    fn get_address(&self, store_id: u64) -> Result<Address<'static>> {
         let pd_client = Arc::clone(&self.pd_client);
         let mut s = match pd_client.get_store(store_id) {
             Ok(s) => s,

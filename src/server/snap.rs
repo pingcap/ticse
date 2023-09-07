@@ -28,7 +28,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use raftstore::store::{SnapEntry, SnapKey, SnapManager, Snapshot};
-use security::{Address, Endpoint, SecurityManager};
+use security::{Address, SecurityManager};
 use tikv_kv::RaftExtension;
 use tikv_util::{
     config::{Tracker, VersionTrack},
@@ -52,7 +52,7 @@ pub enum Task {
         sink: ClientStreamingSink<Done>,
     },
     Send {
-        addr: String,
+        addr: Address<'static>,
         msg: RaftMessage,
         cb: Callback,
     },
@@ -66,7 +66,7 @@ impl Display for Task {
             Task::Recv { .. } => write!(f, "Recv"),
             Task::Send {
                 ref addr, ref msg, ..
-            } => write!(f, "Send Snap[to: {}, snap: {:?}]", addr, msg),
+            } => write!(f, "Send Snap[to: {}, snap: {:?}]", addr.get(), msg),
             Task::RefreshConfigEvent => write!(f, "Refresh configuration"),
             Task::Validate(_) => write!(f, "Validate snap worker config"),
         }
@@ -123,7 +123,7 @@ pub fn send_snap(
     mgr: SnapManager,
     security_mgr: Arc<SecurityManager>,
     cfg: &Config,
-    addr: &str,
+    addr: Address<'_>,
     msg: RaftMessage,
 ) -> Result<impl Future<Output = Result<SendStat>>> {
     assert!(msg.get_message().has_snapshot());
@@ -169,7 +169,7 @@ pub fn send_snap(
         .default_gzip_compression_level(cfg.grpc_gzip_compression_level)
         .default_grpc_min_message_size_to_compress(cfg.grpc_min_message_size_to_compress);
 
-    let channel = security_mgr.connect(cb, Address::new(addr, Endpoint::Tikv));
+    let channel = security_mgr.connect(cb, addr);
     let client = TikvClient::new(channel);
     let (sink, receiver) = client.snapshot()?;
 
@@ -429,7 +429,7 @@ impl<R: RaftExtension + 'static> Runnable for Runner<R> {
                 {
                     warn!(
                         "too many sending snapshot tasks, drop Send Snap[to: {}, snap: {:?}]",
-                        addr, msg
+                        addr.get(), msg
                     );
                     cb(Err(Error::Other("Too many sending snapshot tasks".into())));
                     return;
@@ -441,7 +441,7 @@ impl<R: RaftExtension + 'static> Runnable for Runner<R> {
                 let security_mgr = Arc::clone(&self.security_mgr);
                 let sending_count = Arc::clone(&self.sending_count);
                 sending_count.fetch_add(1, Ordering::SeqCst);
-                let send_task = send_snap(env, mgr, security_mgr, &self.cfg.clone(), &addr, msg);
+                let send_task = send_snap(env, mgr, security_mgr, &self.cfg.clone(), addr.clone(), msg);
                 let task = async move {
                     let res = match send_task {
                         Err(e) => Err(e),
@@ -459,7 +459,7 @@ impl<R: RaftExtension + 'static> Runnable for Runner<R> {
                             cb(Ok(()));
                         }
                         Err(e) => {
-                            error!("failed to send snap"; "to_addr" => addr, "region_id" => region_id, "err" => ?e);
+                            error!("failed to send snap"; "to_addr" => addr.get(), "region_id" => region_id, "err" => ?e);
                             cb(Err(e));
                         }
                     };

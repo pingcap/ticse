@@ -27,7 +27,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use raftstore::store::snap::{TabletSnapKey, TabletSnapManager};
-use security::{Address, Endpoint, SecurityManager};
+use security::{Address, SecurityManager};
 use tikv_kv::RaftExtension;
 use tikv_util::{
     config::{Tracker, VersionTrack},
@@ -173,7 +173,7 @@ pub fn send_snap(
     mgr: TabletSnapManager,
     security_mgr: Arc<SecurityManager>,
     cfg: &Config,
-    addr: &str,
+    addr: Address<'_>,
     msg: RaftMessage,
     limiter: Limiter,
 ) -> Result<impl Future<Output = Result<SendStat>>> {
@@ -194,7 +194,7 @@ pub fn send_snap(
         .default_gzip_compression_level(cfg.grpc_gzip_compression_level)
         .default_grpc_min_message_size_to_compress(cfg.grpc_min_message_size_to_compress);
 
-    let channel = security_mgr.connect(cb, Address::new(addr, Endpoint::Tikv));
+    let channel = security_mgr.connect(cb, addr);
     let client = TikvClient::new(channel);
     let (sink, receiver) = client.snapshot()?;
     let send_task = async move {
@@ -410,7 +410,7 @@ impl<R: RaftExtension> Runnable for TabletRunner<R> {
                 {
                     warn!(
                         "too many sending snapshot tasks, drop Send Snap[to: {}, snap: {:?}]",
-                        addr, msg
+                        addr.get(), msg
                     );
                     cb(Err(Error::Other("Too many sending snapshot tasks".into())));
                     return;
@@ -424,7 +424,7 @@ impl<R: RaftExtension> Runnable for TabletRunner<R> {
                 sending_count.fetch_add(1, Ordering::SeqCst);
                 let limit = self.limiter.clone();
                 let send_task =
-                    send_snap(env, mgr, security_mgr, &self.cfg.clone(), &addr, msg, limit);
+                    send_snap(env, mgr, security_mgr, &self.cfg.clone(), addr.clone(), msg, limit);
                 let task = async move {
                     let res = match send_task {
                         Err(e) => Err(e),
@@ -442,7 +442,7 @@ impl<R: RaftExtension> Runnable for TabletRunner<R> {
                             cb(Ok(()));
                         }
                         Err(e) => {
-                            error!("failed to send snap"; "to_addr" => addr, "region_id" => region_id, "err" => ?e);
+                            error!("failed to send snap"; "to_addr" => addr.get(), "region_id" => region_id, "err" => ?e);
                             cb(Err(e));
                         }
                     };
