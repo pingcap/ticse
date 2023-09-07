@@ -7758,7 +7758,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.2.0"
-source = "git+https://github.com/pingyu/client-rust.git?branch=handle-grpc-error#12283b35eab2cf88204a0ab4e46d5a46e06655a6"
+source = "git+https://github.com/tikv/client-rust.git?rev=5ac72f2c32139f820a74bc8ca785677e3a3f1e81#5ac72f2c32139f820a74bc8ca785677e3a3f1e81"
 dependencies = [
  "async-recursion",
  "async-trait",

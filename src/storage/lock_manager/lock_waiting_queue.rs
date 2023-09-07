@@ -561,6 +561,11 @@ impl<L: LockManager> LockWaitQueues<L> {
                     reason: kvrpcpb::WriteConflictReason::PessimisticRetry,
                 },
             )));
+            info!(
+                "lock_wait_entry: start_ts: {}, e: {:?}",
+                lock_wait_entry.parameters.start_ts.into_inner(),
+                e
+            );
             cb(Err(e.into()), false);
         }
 

@@ -1001,6 +1001,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             reason: kvrpcpb::WriteConflictReason::PessimisticRetry,
                         },
                     )));
+                    info!(
+                        "wake_up_legacy_pessimistic_locks: start_ts: {}, e: {:?}",
+                        lock_info.parameters.start_ts.into_inner(),
+                        e
+                    );
                     cb(Err(e.into()), false);
                 }
 
