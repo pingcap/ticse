@@ -105,7 +105,7 @@ fn do_load_data(
         .unwrap();
 
     // Should lock from acquire `start_ts` to ingest ref store, to block backup.
-    // Otherwise the `backup_ts` and ref store of backup will be inconsistent.
+    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1036.
     let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
     let guard = runtime.block_on(lock.shared_lock());
 
@@ -136,7 +136,7 @@ fn do_load_data(
         data_batch_size,
         generate_key,
         i_to_val,
-        Duration::from_secs(30),
+        Duration::from_secs(40),
         |_| 0,
     );
     info!(
@@ -149,7 +149,7 @@ fn do_load_data(
         &scheduler,
         chunk_ids,
         COMPRESSION_TYPE,
-        Duration::from_secs(30),
+        Duration::from_secs(40),
     );
     info!(
         "load_data: build finished, keyspace {}, table {}",
