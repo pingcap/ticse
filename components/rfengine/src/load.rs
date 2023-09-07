@@ -29,12 +29,13 @@ impl RfEngineCore {
         let mut wal_offset = 0;
         let mut async_offset = 0;
         if wal_exists(self.wal_dir(), epoch_id) {
-            (wal_offset, async_offset) = self.load_wal_file(epoch_id, true)?;
+            (wal_offset, async_offset) =
+                self.load_wal_file(epoch_id, true, manifest.chunk_offset)?;
         }
         while wal_exists(self.wal_dir(), epoch_id + 1) {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
             epoch_id += 1;
-            let (offset, _) = self.load_wal_file(epoch_id, false)?;
+            let (offset, _) = self.load_wal_file(epoch_id, false, 0)?;
             wal_offset = offset;
         }
         let mut writer = self.writer.lock().unwrap();
@@ -65,22 +66,42 @@ impl RfEngineCore {
         }
     }
 
-    pub(crate) fn load_wal_file(&mut self, epoch_id: u32, load_async: bool) -> Result<(u64, u64)> {
+    pub(crate) fn load_wal_file(
+        &mut self,
+        epoch_id: u32,
+        load_async: bool,
+        chunk_offset: u64,
+    ) -> Result<(u64, u64)> {
         info!("load wal {}", epoch_id);
         let mut async_batch_cnt = 0;
         let mut async_offset = 0;
         if self.is_async_wal_enabled() && load_async {
             let mut async_it = WalIterator::new(self.dir.to_path_buf(), epoch_id);
-            async_it.iterate_batch(|_| {
+            async_it.iterate_batch(|_, _| {
                 async_batch_cnt += 1;
             })?;
             async_offset = async_it.offset;
         }
         let mut sync_batch_idx = 0;
         let mut it = WalIterator::new(self.wal_dir().to_path_buf(), epoch_id);
-        it.iterate_batch(|data| {
+        it.iterate_batch(|data, sync_offset| {
             sync_batch_idx += 1;
-            let mut wb = if self.is_async_wal_enabled() && sync_batch_idx >= async_batch_cnt {
+            let write_dfs_only = self.is_async_wal_enabled()
+                && load_async
+                && sync_offset > chunk_offset
+                && sync_batch_idx <= async_batch_cnt;
+
+            let mut wb = if self.is_async_wal_enabled()
+                && (sync_batch_idx > async_batch_cnt || write_dfs_only)
+            {
+                if write_dfs_only {
+                    info!(
+                        "replay WAL log to chunk WAL from chunk_offset to offset {} -> {}",
+                        chunk_offset, sync_offset
+                    );
+                } else {
+                    info!("replay WAL log to async WAL to offset {}", sync_offset);
+                }
                 Some(WriteBatch::new())
             } else {
                 None
@@ -95,9 +116,12 @@ impl RfEngineCore {
                 }
             });
             if let Some(wb) = wb {
-                self.task_sender.send(Task::Write(wb)).unwrap();
+                self.task_sender
+                    .send(Task::Write { wb, write_dfs_only })
+                    .unwrap();
             }
         })?;
+        info!("load wal done, it.offset {}", it.offset);
         Ok((it.offset, async_offset))
     }
 

@@ -149,6 +149,7 @@ impl RfEngineCore {
             WriterType::Sync,
             None,
             engine_id.clone(),
+            None,
         );
 
         let mut en = Self {
@@ -175,6 +176,7 @@ impl RfEngineCore {
                     WriterType::Async,
                     None,
                     engine_id.clone(),
+                    None,
                 );
                 async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
                 Some(async_wal_writer)
@@ -204,6 +206,7 @@ impl RfEngineCore {
                     WriterType::Dfs,
                     s3fs,
                     engine_id.clone(),
+                    Some(manifest.chunk_id),
                 );
                 dfs_wal_writer.open_file(manifest.epoch_id + 1, 0)?;
                 Some(dfs_wal_writer)
@@ -279,7 +282,12 @@ impl RfEngineCore {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
         }
         if self.is_async_wal_enabled() {
-            self.task_sender.send(Task::Write(wb)).unwrap();
+            self.task_sender
+                .send(Task::Write {
+                    wb,
+                    write_dfs_only: false,
+                })
+                .unwrap();
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(size)

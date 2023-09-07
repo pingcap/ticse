@@ -285,6 +285,7 @@ impl WalWriter {
         writer_type: WriterType,
         s3fs: Option<Arc<S3Fs>>,
         engine_id: Arc<AtomicU64>,
+        chunk_id: Option<u32>,
     ) -> Self {
         let version = if compression_threshold == 0 {
             Version::V1
@@ -312,7 +313,7 @@ impl WalWriter {
             file_off: 0,
             compacted_epoch,
             writer_type,
-            chunk_id: 0,
+            chunk_id: chunk_id.unwrap_or_default(),
             chunk_offset: 0,
             s3fs,
             engine_id,
@@ -558,9 +559,6 @@ impl WalWriter {
                 error!("failed to create file {} {:?}", file_key, e);
             }
         }
-
-        // Save the current WAL offset refering to the async WAL for dfs writer
-        // recovering after restart.
 
         self.reset_chunk();
         self.chunk_id += 1;

@@ -76,6 +76,7 @@ impl Worker {
                     // Increase epoch id and reset chunk_id and chunk_offset for dfs_wal_writer
                     // after rotating.
                     if let Some(dfs_wal_writer) = self.dfs_wal_writer.as_mut() {
+                        dfs_wal_writer.next_chunk();
                         dfs_wal_writer.epoch_id += 1;
                         dfs_wal_writer.chunk_id = 0;
                         dfs_wal_writer.chunk_offset = 0;
@@ -112,21 +113,29 @@ impl Worker {
                         self.full_backup(backup_task);
                     }
                 }
-                Task::Write(wb) => {
+                Task::Write { wb, write_dfs_only } => {
                     if let Some(wal_writer) = &mut self.async_wal_writer {
-                        wal_writer.write_batch(&wb).unwrap();
-
+                        if let Some(dfs_wal_writer) = &mut self.dfs_wal_writer {
+                            dfs_wal_writer.update_chunk_offset(wal_writer.file_off);
+                        }
+                        // If we recover the last WAL chunk in memory,we don't need to write to
+                        // async_wal_writer
+                        if !write_dfs_only {
+                            wal_writer.write_batch(&wb).unwrap();
+                        }
                         // TODO: code clean
                         if let Some(dfs_wal_writer) = &mut self.dfs_wal_writer {
                             // Update chunk offset refering to async wal writer file_off after this
                             // write batch.
-                            dfs_wal_writer.update_chunk_offset(wal_writer.file_off);
                             if let Ok((_, chunked)) = dfs_wal_writer.write_batch(&wb) {
                                 if chunked {
                                     // Save the current WAL offset refering to
                                     // the async WAL for dfs writer recovering
                                     // after restart.
-                                    let chunk_id = dfs_wal_writer.chunk_id - 1;
+                                    // chunk_id is the next chunk id for dfs writer.
+                                    let chunk_id = dfs_wal_writer.chunk_id;
+                                    // chunk_offset is the offset before this wb in the sync WAL
+                                    // file.
                                     let chunk_offset = dfs_wal_writer.chunk_offset;
                                     info!(
                                         "{}: persist WAL chunk {} {}",
@@ -148,7 +157,7 @@ impl Worker {
         let timer = Instant::now_coarse();
         let mut batch = WriteBatch::default();
         let mut it = WalIterator::new(self.dir.clone(), epoch_id);
-        it.iterate_batch(|data| {
+        it.iterate_batch(|data, _| {
             WalIterator::iterate_peer_batch(data, |region_batch| {
                 batch.merge_peer(region_batch);
             });
@@ -554,12 +563,20 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
 }
 
 pub(crate) enum Task {
-    Rotate { epoch_id: u32 },
-    Chunk { chunk_id: u32, chunk_offset: u64 },
+    Rotate {
+        epoch_id: u32,
+    },
+    Chunk {
+        chunk_id: u32,
+        chunk_offset: u64,
+    },
     Truncates(Vec<Vec<RaftLogBlock>>),
     Close,
     Backup(BackupTask),
-    Write(WriteBatch),
+    Write {
+        wb: WriteBatch,
+        write_dfs_only: bool,
+    },
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -864,6 +881,7 @@ mod tests {
             WriterType::Sync,
             None,
             Arc::new(AtomicU64::new(engine_id)),
+            None,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.

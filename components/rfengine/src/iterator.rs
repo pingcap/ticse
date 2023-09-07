@@ -45,7 +45,7 @@ impl WalIterator {
 
     pub(crate) fn iterate_batch<F>(&mut self, mut f: F) -> Result<()>
     where
-        F: FnMut(Bytes),
+        F: FnMut(Bytes, u64),
     {
         let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
         let fd = fs::File::open(filename)?;
@@ -69,7 +69,7 @@ impl WalIterator {
                     if data.is_empty() {
                         return Ok(());
                     }
-                    f(data);
+                    f(data, self.offset);
                 }
             }
         }
