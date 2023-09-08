@@ -560,13 +560,7 @@ impl WalWriter {
     }
 
     fn reset_chunk(&mut self) {
-        self.file_off = 0;
-        self.in_mem_file
-            .as_ref()
-            .unwrap()
-            .write()
-            .unwrap()
-            .truncate(0);
+        self.open_file(self.epoch_id, 0).unwrap();
     }
 
     fn write_header(&mut self) -> Result<()> {

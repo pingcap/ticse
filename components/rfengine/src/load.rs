@@ -83,6 +83,7 @@ impl RfEngineCore {
             async_offset = async_it.offset;
         }
         let mut sync_batch_idx = 0;
+        let mut last_sync_offset = 0;
         let mut it = WalIterator::new(self.wal_dir().to_path_buf(), epoch_id);
         it.iterate_batch(|data, sync_offset| {
             sync_batch_idx += 1;
@@ -121,10 +122,12 @@ impl RfEngineCore {
                     .send(Task::Write {
                         wb,
                         write_dfs_only,
-                        file_off: sync_offset,
+                        file_off: last_sync_offset,
                     })
                     .unwrap();
             }
+
+            last_sync_offset = sync_offset;
         })?;
         info!("load wal done, it.offset {}", it.offset);
         Ok((it.offset, async_offset))

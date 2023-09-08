@@ -137,8 +137,8 @@ impl Worker {
                     // after restart.
                     // chunk_id is the next chunk id for dfs writer.
                     let chunk_id = dfs_wal_writer.chunk_id;
-                    // chunk_offset is the offset before this wb in the sync WAL
-                    // file.
+                    // Note: file_off is the offset before this wb in the sync WAL
+                    // file and not count the last eof block.
                     info!(
                         "{}: persist WAL chunk {} {}",
                         self.manifest.get_engine_id(),
