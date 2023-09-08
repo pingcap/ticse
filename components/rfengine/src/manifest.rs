@@ -21,6 +21,7 @@ use tikv_util::{error, info, warn};
 use crate::{metrics::RFENGINE_RLOG_GC_SIZE, raft_log_file_name, PeerMeta, TRUNCATE_ALL_INDEX};
 
 const REWRITE_DIFF: u32 = 10;
+const SNAPSHOT_DIFF: u32 = 10;
 
 #[derive(Debug)]
 pub(crate) struct Manifest {
@@ -285,6 +286,10 @@ impl Manifest {
 
     pub(crate) fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn should_snapshot(&self) -> bool {
+        self.epoch_id - self.first_epoch > SNAPSHOT_DIFF
     }
 }
 

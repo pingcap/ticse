@@ -204,7 +204,7 @@ impl RfEngineCore {
                     compression_threshold,
                     compacted_epoch.clone(),
                     WriterType::Dfs,
-                    s3fs,
+                    s3fs.clone(),
                     engine_id.clone(),
                     Some(manifest.chunk_id),
                 );
@@ -219,6 +219,7 @@ impl RfEngineCore {
                 compacted_epoch,
                 async_wal_writer,
                 dfs_wal_writer,
+                s3fs,
             );
             let join_handle = thread::spawn(move || worker.run());
             en.worker_handle.lock().unwrap().handle = Some(join_handle);

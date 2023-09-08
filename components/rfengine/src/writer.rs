@@ -539,10 +539,11 @@ impl WalWriter {
     // `next_chunk` create chunk file to dfs, so this should called in worker
     // thread.
     pub(crate) fn next_chunk(&mut self) {
+        // TODO: spawn a new thread for put_object.
         // Create file to dfs
         if let Some(s3fs) = &self.s3fs {
             let content = self.export_in_mem_file();
-            let file_key = wal_file_chunk_key(
+            let file_key = wal_chunk_file_key(
                 self.engine_id.load(Ordering::SeqCst),
                 self.epoch_id,
                 self.chunk_id,

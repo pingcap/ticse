@@ -17,6 +17,7 @@ use std::{
 use api_version::{api_v2, ApiV2};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
+use kvengine::dfs::S3Fs;
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
 use rfenginepb::{
@@ -43,6 +44,7 @@ pub(crate) struct Worker {
     compacted_epoch: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
     dfs_wal_writer: Option<WalWriter>,
+    s3fs: Option<Arc<S3Fs>>,
 }
 
 impl Worker {
@@ -53,6 +55,7 @@ impl Worker {
         compacted_epoch: Arc<AtomicU32>,
         async_wal_writer: Option<WalWriter>,
         dfs_wal_writer: Option<WalWriter>,
+        s3fs: Option<Arc<S3Fs>>,
     ) -> Self {
         Self {
             dir,
@@ -62,6 +65,7 @@ impl Worker {
             compacted_epoch,
             async_wal_writer,
             dfs_wal_writer,
+            s3fs,
         }
     }
 
@@ -80,6 +84,8 @@ impl Worker {
                         dfs_wal_writer.epoch_id += 1;
                         dfs_wal_writer.chunk_id = 0;
                     }
+
+                    let should_snapshot = self.manifest.should_snapshot();
                     if let Err(err) = self.compact(epoch_id) {
                         let engine_id = self.manifest.get_engine_id();
                         error!(
@@ -87,19 +93,18 @@ impl Worker {
                             engine_id, epoch_id, err
                         );
                     }
+                    if should_snapshot {
+                        // Old wal file is all compacted and
+                        // the new wal file is empty. So we snapshot rlog files only.
+                        if let Err(err) = self.snapshot_backup() {
+                            let engine_id = self.manifest.get_engine_id();
+                            error!(
+                                "{}: failed to snapshot epoch {} {:?}",
+                                engine_id, epoch_id, err
+                            );
+                        }
+                    }
                 }
-                // Task::Chunk {
-                //     chunk_id,
-                //     chunk_offset,
-                // } => {
-                //     if let Err(err) = self.persist_dfs_chunk(chunk_id, chunk_offset) {
-                //         let engine_id = self.manifest.get_engine_id();
-                //         error!(
-                //             "{}: failed to persist chunk_id {} chunk_offset {} {:?}",
-                //             engine_id, chunk_id, chunk_offset, err
-                //         );
-                //     }
-                // }
                 Task::Truncates(truncates) => drop(truncates),
                 Task::Close => return,
                 Task::Backup(mut backup_task) => {
@@ -248,6 +253,39 @@ impl Worker {
         (task.callback)(ret);
     }
 
+    fn snapshot_backup(&mut self) -> std::result::Result<StoreBackupMeta, String> {
+        let engine_id = self.manifest.get_engine_id();
+        info!("{}: start snapshot task", engine_id);
+        let mut objects = vec![];
+        let mut backup_meta = StoreBackupMeta::default();
+        backup_meta.set_store_id(engine_id);
+
+        let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
+        match self.backup_raft_log_files(&manifest, &mut backup_meta, true) {
+            Ok(obj) => objects.push(obj),
+            Err(e) => {
+                return Err(format!("backup raft log failed {:?}", e));
+            }
+        }
+        backup_meta.set_manifest(manifest);
+        let total_size: usize = objects.iter().map(|(_, data)| data.len()).sum();
+        info!(
+            "snapshot backup write file count: {}, size: {}, raft meta offset {}",
+            objects.len(),
+            total_size,
+            backup_meta.raft_meta_start_off,
+        );
+
+        if self.s3fs.is_none() {
+            return Err("s3fs is not configured".to_owned());
+        }
+        // TODO: start a new thread to upload the snapshot files.
+        if let Err(err) = self.s3fs.clone().unwrap().put_objects(objects) {
+            return Err(err);
+        }
+        Ok(backup_meta)
+    }
+
     fn full_backup(&mut self, task: BackupTask) {
         let engine_id = self.manifest.get_engine_id();
         info!("{}: start backup task", engine_id);
@@ -256,7 +294,7 @@ impl Worker {
         let mut objects = vec![];
         let mut backup_meta = StoreBackupMeta::default();
         backup_meta.set_store_id(engine_id);
-        match self.backup_wal(&mut backup_meta, wal_epoch, 0, task.file_off) {
+        match self.backup_wal(&mut backup_meta, wal_epoch, 0, task.file_off, false) {
             Ok(mut objs) => objects.append(&mut objs),
             Err(e) => {
                 return Self::backup_callback(
@@ -268,7 +306,7 @@ impl Worker {
             }
         }
         let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
-        match self.backup_raft_log_files(&manifest, &mut backup_meta) {
+        match self.backup_raft_log_files(&manifest, &mut backup_meta, false) {
             Ok(obj) => objects.push(obj),
             Err(e) => {
                 return Self::backup_callback(
@@ -323,6 +361,7 @@ impl Worker {
         &mut self,
         manifest: &rfenginepb::ChangeSet,
         store_meta: &mut StoreBackupMeta,
+        is_snapshot: bool,
     ) -> Result<(String, Bytes)> {
         let store_id = self.manifest.get_engine_id();
         // keyspace_id -> Vec<(peer_id, RaftLogFile)>
@@ -343,7 +382,11 @@ impl Worker {
                 .and_modify(|k| k.append(&mut files))
                 .or_insert_with(|| files);
         }
-        let object_key = store_raft_log_file_key(store_id, manifest.get_epoch_id());
+        let object_key = if is_snapshot {
+            snapshot_rlog_file_key(store_id, manifest.get_epoch_id())
+        } else {
+            store_raft_log_file_key(store_id, manifest.get_epoch_id())
+        };
         // Reserve 10MB for `rlog_meta`, which should be enough in most scenarios.
         let mut object = BytesMut::with_capacity(raft_log_size as usize + 10 * 1024 * 1024);
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
@@ -379,6 +422,7 @@ impl Worker {
         wal_epoch: u32,
         start_off: u64,
         end_off: u64,
+        is_snapshot: bool,
     ) -> Result<Vec<(String, Bytes)>> {
         let wal_file_name = wal_file_name(&self.dir, wal_epoch);
         let mut wal_file = fs::File::open(wal_file_name)?;
@@ -402,12 +446,21 @@ impl Worker {
             wal_chunk.set_epoch(wal_epoch);
             wal_chunk.set_start_off(offset);
             wal_chunk.set_end_off(offset + chunk.len() as u64);
-            let wal_key = wal_file_key(
-                backup_meta.get_store_id(),
-                wal_chunk.get_epoch(),
-                wal_chunk.get_start_off(),
-                wal_chunk.get_end_off(),
-            );
+            let wal_key = if is_snapshot {
+                snapshot_wal_file_key(
+                    backup_meta.get_store_id(),
+                    wal_chunk.get_epoch(),
+                    wal_chunk.get_start_off(),
+                    wal_chunk.get_end_off(),
+                )
+            } else {
+                wal_file_key(
+                    backup_meta.get_store_id(),
+                    wal_chunk.get_epoch(),
+                    wal_chunk.get_start_off(),
+                    wal_chunk.get_end_off(),
+                )
+            };
             backup_meta.mut_wal_chunks().push(wal_chunk);
             offset += chunk.len() as u64;
             objects.push((wal_key, Bytes::from(chunk)));
@@ -448,6 +501,7 @@ impl Worker {
             wal_epoch,
             task.config.start_offset,
             task.file_off,
+            false,
         ) {
             Ok(mut objs) => objects.append(&mut objs),
             Err(e) => {
@@ -494,9 +548,28 @@ pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) 
     )
 }
 
-pub(crate) fn wal_file_chunk_key(store_id: u64, epoch_id: u32, chunk_id: u32) -> String {
+pub(crate) fn snapshot_wal_file_key(
+    store_id: u64,
+    epoch_id: u32,
+    start_off: u64,
+    end_off: u64,
+) -> String {
     format!(
-        "store_backup/{:016x}/e{:04x}_{:04x}.wal",
+        "store_backup/snapshots/{}",
+        wal_file_key(store_id, epoch_id, start_off, end_off)
+    )
+}
+
+pub(crate) fn snapshot_rlog_file_key(store_id: u64, epoch: u32) -> String {
+    format!(
+        "store_backup/snapshots/{}",
+        store_raft_log_file_key(store_id, epoch)
+    )
+}
+
+pub(crate) fn wal_chunk_file_key(store_id: u64, epoch_id: u32, chunk_id: u32) -> String {
+    format!(
+        "store_backup/wal_chunks/{:016x}/e{:016x}_{:04x}.wal",
         store_id, epoch_id, chunk_id
     )
 }
@@ -687,6 +760,7 @@ mod tests {
             AtomicU32::new(0).into(),
             None,
             None,
+            None,
         );
         let epoch = 990;
         let mut cs = ChangeSet::new();
@@ -721,7 +795,9 @@ mod tests {
             cs.mut_peers().push(meta_pb);
         }
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker.backup_raft_log_files(&cs, &mut store_meta).unwrap();
+        let (key, object) = worker
+            .backup_raft_log_files(&cs, &mut store_meta, false)
+            .unwrap();
         let raft_file_key = store_raft_log_file_key(engine_id, epoch);
         assert_eq!(raft_file_key, key);
         let mut raft_meta = StoreRaftLogBackupMeta::default();
@@ -796,6 +872,7 @@ mod tests {
             AtomicU32::new(0).into(),
             None,
             None,
+            None,
         );
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
@@ -831,7 +908,9 @@ mod tests {
         }
         // 1. backup
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker.backup_raft_log_files(&cs, &mut store_meta).unwrap();
+        let (key, object) = worker
+            .backup_raft_log_files(&cs, &mut store_meta, false)
+            .unwrap();
         let raft_file_key = store_raft_log_file_key(engine_id, cs.epoch_id);
         assert_eq!(raft_file_key, key);
 
