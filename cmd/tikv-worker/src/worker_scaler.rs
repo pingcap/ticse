@@ -389,8 +389,8 @@ impl WorkerScaler {
         );
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
-        let cpu = format!("{}", num_cores);
-        let memory = format!("{}Gi", num_cores * 2);
+        let cpu = format!("{}", 2);
+        let memory = format!("{}Gi", 4);
         pod_container.resources = Some(
             serde_json::from_value(json!({
                 "requests": {
