@@ -2,5 +2,5 @@
 
 pub mod builder;
 pub mod columnar;
-mod tests;
 pub mod row_decoder;
+mod tests;

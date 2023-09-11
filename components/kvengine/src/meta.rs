@@ -75,6 +75,15 @@ impl ShardMeta {
                 tbl.get_biggest(),
             );
         }
+        for columnar in snap.get_columnar_creates() {
+            meta.add_file(
+                columnar.id,
+                0,
+                columnar.level,
+                columnar.get_smallest(),
+                columnar.get_biggest(),
+            );
+        }
         if cs.has_parent() {
             let parent_meta = Box::new(Self::new(engine_id, cs.get_parent()));
             meta.parent = Some(parent_meta);
@@ -423,6 +432,16 @@ impl ShardMeta {
             let l0 = flush.get_l0_create();
             self.add_file(l0.id, -1, 0, l0.get_smallest(), l0.get_biggest());
         }
+        if flush.has_columnar_create() {
+            let columnar = flush.get_columnar_create();
+            self.add_file(
+                columnar.id,
+                0,
+                COLUMNAR_BASE_LEVEL,
+                columnar.get_smallest(),
+                columnar.get_biggest(),
+            );
+        }
         let new_data_seq = flush.get_version() - self.base_version;
         if self.data_sequence < new_data_seq {
             debug!(
@@ -716,6 +735,13 @@ impl ShardMeta {
                 blob.set_smallest(v.smallest.to_vec());
                 blob.set_biggest(v.biggest.to_vec());
                 snap.mut_blob_creates().push(blob);
+            } else if v.is_columnar_file() {
+                let mut columnar = pb::TableCreate::new();
+                columnar.set_id(*k);
+                columnar.set_level(v.level as u32);
+                columnar.set_smallest(v.smallest.to_vec());
+                columnar.set_biggest(v.biggest.to_vec());
+                snap.mut_columnar_creates().push(columnar);
             } else if v.get_level() == 0 {
                 let mut l0 = pb::L0Create::new();
                 l0.set_id(*k);

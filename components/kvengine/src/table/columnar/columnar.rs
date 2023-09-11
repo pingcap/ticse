@@ -1,5 +1,9 @@
 use std::{
-    cmp::Ordering, collections::HashMap, iter::Iterator as StdIterator, ops::Deref, sync::Arc,
+    cmp::{min, Ordering},
+    collections::HashMap,
+    iter::Iterator as StdIterator,
+    ops::Deref,
+    sync::Arc,
 };
 
 use bstr::ByteSlice;
@@ -7,7 +11,10 @@ use bytes::Buf;
 
 use crate::{
     table::{
-        columnar::builder::{Bitmap, COLUMNAR_MAGIC_NUMBER, PACK_TYPE_NULL_BITMAP},
+        columnar::{
+            builder::{Bitmap, COLUMNAR_MAGIC_NUMBER, PACK_TYPE_NULL_BITMAP},
+            row_decoder::RowDecoder,
+        },
         memtable::SkIterator,
         parse_prop_data,
         sstable::{File, PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
@@ -15,7 +22,6 @@ use crate::{
     },
     Iterator,
 };
-use crate::table::columnar::row_decoder::RowDecoder;
 
 pub type ColumnType = u8;
 
@@ -67,7 +73,10 @@ impl ColumnarFile {
                 } else {
                     &tbl_idx.schema
                 };
-                let col_ids = read_schema.columns.iter().map(|(id, _)| *id).collect();
+                let mut col_ids: Vec<i32> = read_schema.columns.iter().map(|(id, _)| *id).collect();
+                // replace the extra handle id with the actual handle id if the table pk is
+                // handle.
+                col_ids[0] = tbl_idx.schema.columns[0].0;
                 return ColumnarFileReader {
                     columnar_file: self.clone(),
                     tbl_idx_off,
@@ -654,7 +663,7 @@ impl MemReader {
                 &mut self.row_buf,
                 handle,
                 val.version,
-            val.get_value(),
+                val.get_value(),
             );
         }
     }
@@ -703,6 +712,9 @@ pub struct UnionIterator {
     mem_valid: bool,
     file_valid: bool,
     file_is_smaller: bool,
+    current_handle: i64,
+    pub lower_handle: Option<i64>,
+    pub upper_handle: Option<i64>,
 }
 
 impl UnionIterator {
@@ -710,6 +722,8 @@ impl UnionIterator {
         mem_readers: Vec<Box<MemReader>>,
         file_readers: Vec<Box<ColumnarFileReader>>,
         schema: &Schema,
+        lower_handle: Option<i64>,
+        upper_handle: Option<i64>,
     ) -> Self {
         let mem_iter = MergeIterator::new(mem_readers, schema);
         let file_iter = MergeIterator::new(file_readers, schema);
@@ -719,6 +733,9 @@ impl UnionIterator {
             mem_valid: false,
             file_valid: false,
             file_is_smaller: false,
+            current_handle: 0,
+            lower_handle,
+            upper_handle,
         }
     }
 
@@ -734,6 +751,7 @@ impl UnionIterator {
         self.file_is_smaller = if self.mem_valid && self.file_valid {
             let file_handle = self.file_iter.get_int(0);
             let mem_handle = self.mem_iter.get_int(0);
+            self.current_handle = min(file_handle, mem_handle);
             match file_handle.cmp(&mem_handle) {
                 Ordering::Less => true,
                 Ordering::Equal => {
@@ -744,6 +762,9 @@ impl UnionIterator {
                 Ordering::Greater => false,
             }
         } else {
+            if self.file_valid {
+                self.current_handle = self.file_iter.get_int(0);
+            }
             self.file_valid
         }
     }
@@ -768,7 +789,13 @@ impl UnionIterator {
     }
 
     pub fn valid(&self) -> bool {
-        self.mem_valid || self.file_valid
+        if self.mem_valid || self.file_valid {
+            self.upper_handle
+                .map(|uh| uh > self.current_handle)
+                .unwrap_or(true)
+        } else {
+            false
+        }
     }
 
     pub fn get_bytes(&self, column_off: usize) -> &[u8] {

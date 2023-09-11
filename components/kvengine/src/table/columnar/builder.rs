@@ -7,15 +7,16 @@ use bytes::{BufMut, Bytes};
 use crate::{
     table::{
         add_property,
-        columnar::columnar::{ColumnPack, MergeIterator, Schema, COLUMN_TYPE_BYTES},
+        columnar::{
+            columnar::{ColumnPack, ColumnarFileReader, MergeIterator, Schema, COLUMN_TYPE_BYTES},
+            row_decoder::RowDecoder,
+        },
         memtable,
         sstable::{PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
         InnerKey,
     },
     Iterator,
 };
-use crate::table::columnar::columnar::ColumnarFileReader;
-use crate::table::columnar::row_decoder::RowDecoder;
 
 pub(crate) const PACK_ENTRIES: usize = 8192;
 
@@ -28,6 +29,7 @@ pub const LZ4_COMPRESSION: u8 = 1;
 
 // skip system tables for creating columnar file.
 pub const MIN_COLUMNAR_TABLE_ID: i64 = 80;
+pub const MAX_COLUMNAR_TABLE_ID: i64 = i32::MAX as i64;
 
 pub trait SchemaLoader: Send + Sync {
     fn load_schema(&self, keyspace_id: u32, table_id: i64, refresh: bool) -> Schema;
@@ -72,7 +74,7 @@ impl ColumnarTableBuilder {
                 continue;
             }
             let (table_id, handle) = row_key.unwrap();
-            if table_id <= MIN_COLUMNAR_TABLE_ID {
+            if table_id <= MIN_COLUMNAR_TABLE_ID || table_id > MAX_COLUMNAR_TABLE_ID {
                 it.next();
                 continue;
             }

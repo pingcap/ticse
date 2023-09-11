@@ -1,11 +1,13 @@
 use bytes::Buf;
 use tidb_query_datatype::codec::row::v2::{decode_v2_u64, RowSlice};
-use crate::table::columnar::builder::TableDataBuilder;
-use crate::table::columnar::columnar::{COLUMN_TYPE_BYTES, RowBuf, Schema};
+
+use crate::table::columnar::{
+    builder::TableDataBuilder,
+    columnar::{RowBuf, Schema, COLUMN_TYPE_BYTES},
+};
 
 #[derive(Default)]
-pub(crate) struct RowDecoder {
-}
+pub(crate) struct RowDecoder {}
 
 impl RowDecoder {
     pub(crate) fn parse_row_key(&self, key: &[u8]) -> Option<(i64, i64)> {
@@ -29,7 +31,13 @@ impl RowDecoder {
         key_buf
     }
 
-    pub(crate) fn decode_row(&self, builder: &mut TableDataBuilder, handle: i64, version: u64, value: &[u8]) -> bool {
+    pub(crate) fn decode_row(
+        &self,
+        builder: &mut TableDataBuilder,
+        handle: i64,
+        version: u64,
+        value: &[u8],
+    ) -> bool {
         builder.columns[0].append_int(handle);
         builder.columns[1].append_int(version as i64);
         let row_slice = RowSlice::from_bytes(value).unwrap();
@@ -59,7 +67,14 @@ impl RowDecoder {
         true
     }
 
-    pub(crate) fn decode_row_to_row_buf(&self, schema: &Schema, row_buf: &mut RowBuf, handle: i64, version: u64, value: &[u8]) {
+    pub(crate) fn decode_row_to_row_buf(
+        &self,
+        schema: &Schema,
+        row_buf: &mut RowBuf,
+        handle: i64,
+        version: u64,
+        value: &[u8],
+    ) {
         row_buf.append_int(handle);
         row_buf.append_int(version as i64);
         let row_slice = RowSlice::from_bytes(value).unwrap();

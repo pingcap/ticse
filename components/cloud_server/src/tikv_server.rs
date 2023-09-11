@@ -88,12 +88,12 @@ use crate::{
     node::*,
     raftkv::*,
     resolve,
+    schema_loader::SchemaLoader,
     server::Server,
     service::ImportSstService,
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
 };
-use crate::schema_loader::SchemaLoader;
 
 const RESERVED_OPEN_FDS: u64 = 1000;
 
@@ -957,6 +957,7 @@ impl TikvServer {
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
         kv_opts.for_restore = for_restore;
+        kv_opts.read_columnar = conf.kvengine.read_columnar;
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
 
@@ -970,9 +971,7 @@ impl TikvServer {
             opt_ks_gc_sp_cache = Some(pd.get_keyspace_gc_safepoint_v2_cache());
         }
         let master_key = dfs.get_runtime().block_on(conf.security.new_master_key());
-        let schema_loader = Arc::new(SchemaLoader::new(
-            conf.pd.endpoints.clone(),
-        ));
+        let schema_loader = Arc::new(SchemaLoader::new(conf.pd.endpoints.clone()));
         let kv_engine = kvengine::Engine::open(
             dfs,
             opts,

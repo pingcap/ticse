@@ -22,7 +22,7 @@ use tidb_query_datatype::{
 use tipb::{ColumnInfo, FieldType, TableScan};
 
 use super::util::scan_executor::*;
-use crate::interface::*;
+use crate::{interface::*, util::columnar_scanner::build_columnar_scanner};
 
 pub struct BatchTableScanExecutor<S: Storage, F>(ScanExecutor<S, TableScanExecutorImpl, F>);
 
@@ -49,7 +49,9 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         is_backward: bool,
         is_scanned_range_aware: bool,
         primary_prefix_column_ids: Vec<i64>,
+        snap: Option<kvengine::SnapAccess>,
     ) -> Result<Self> {
+        let columnar_scanner = build_columnar_scanner(snap.as_ref(), &key_ranges, &columns_info, storage.get_read_ts());
         let is_column_filled = vec![false; columns_info.len()];
         let mut is_key_only = true;
         let mut handle_indices = HandleIndicesVec::new();
@@ -97,15 +99,18 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
             primary_column_ids,
             is_column_filled,
         };
-        let wrapper = ScanExecutor::new(ScanExecutorOptions {
-            imp,
-            storage,
-            key_ranges,
-            is_backward,
-            is_key_only,
-            accept_point_range: no_common_handle,
-            is_scanned_range_aware,
-        })?;
+        let wrapper = ScanExecutor::new(
+            ScanExecutorOptions {
+                imp,
+                storage,
+                key_ranges,
+                is_backward,
+                is_key_only,
+                accept_point_range: no_common_handle,
+                is_scanned_range_aware,
+            },
+            columnar_scanner,
+        )?;
         Ok(Self(wrapper))
     }
 }
@@ -713,6 +718,7 @@ mod tests {
             false,
             false,
             vec![],
+            None,
         )
         .unwrap();
 

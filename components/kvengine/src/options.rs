@@ -61,6 +61,8 @@ pub struct Options {
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
+
+    pub read_columnar: bool,
 }
 
 impl Default for Options {
@@ -86,6 +88,7 @@ impl Default for Options {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            read_columnar: false,
         }
     }
 }

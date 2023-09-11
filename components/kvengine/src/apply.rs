@@ -16,13 +16,13 @@ use crate::{
     meta::is_move_down,
     table::{
         blobtable::blobtable::BlobTable,
+        columnar::columnar::ColumnarFile,
         memtable::CfTable,
         sstable::{BlockCacheKey, L0Table, LocalFile, SsTable},
         InnerKey,
     },
     *,
 };
-use crate::table::columnar::columnar::ColumnarFile;
 
 pub struct ChangeSet {
     pub change_set: kvenginepb::ChangeSet,
@@ -89,7 +89,12 @@ pub(crate) fn create_snapshot_tables(
     snap: &kvenginepb::Snapshot,
     tables: &ChangeSet,
     for_restore: bool,
-) -> (Vec<L0Table>, HashMap<u64, BlobTable>, [ShardCf; 3], Vec<(usize, ColumnarFile)>) {
+) -> (
+    Vec<L0Table>,
+    HashMap<u64, BlobTable>,
+    [ShardCf; 3],
+    Vec<(usize, ColumnarFile)>,
+) {
     // Note: Some tables in `snap` will not exist in `tables` if it's not necessary
     // to load from DFS.
     // Should only happen in restoration.

@@ -111,6 +111,8 @@ mod tests {
             vec![table_100_reader, table_101_reader],
             // vec![],
             &schema,
+            Some(0),
+            Some(100),
         );
         reader.seek(4);
         // reader.rewind();

@@ -78,6 +78,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             accept_point_range,
             is_scanned_range_aware,
         }: ScanExecutorOptions<S, I>,
+        columnar_scanner: Option<ColumnarScanner>,
     ) -> Result<Self> {
         tidb_query_datatype::codec::table::check_table_ranges::<F>(&key_ranges)?;
         if is_backward {
@@ -96,12 +97,8 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 is_scanned_range_aware,
             }),
             is_ended: false,
-            columnar_scanner: None,
+            columnar_scanner,
         })
-    }
-
-    pub fn set_columnar_scanner(&mut self, columnar_scanner: ColumnarScanner) {
-        self.columnar_scanner = Some(columnar_scanner);
     }
 
     /// Fills a column vector and returns whether or not all ranges are drained.

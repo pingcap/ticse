@@ -18,6 +18,10 @@ use protobuf::Message;
 use crate::{
     table::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
+        columnar::{
+            columnar::{MemReader, Schema, UnionIterator},
+            row_decoder::RowDecoder,
+        },
         memtable::{CfTable, Hint, WriteBatch},
         sstable::{InMemFile, L0Table, SsTable},
         table, InnerKey,
@@ -163,6 +167,7 @@ pub struct SnapAccessCore {
     blob_table_prefetch_size: usize,
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
+    read_columnar: bool,
 }
 
 impl SnapAccessCore {
@@ -182,6 +187,7 @@ impl SnapAccessCore {
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
             encryption_key: shard.encryption_key.clone(),
+            read_columnar: shard.opt.read_columnar,
         }
     }
 
@@ -275,7 +281,8 @@ impl SnapAccessCore {
             panic!("errors is not empty: {:?}", errors);
         }
         let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), master_key);
-        let (l0s, blob_tbls, scfs, columnars) = create_snapshot_tables(cs.get_snapshot(), &cs, false);
+        let (l0s, blob_tbls, scfs, columnars) =
+            create_snapshot_tables(cs.get_snapshot(), &cs, false);
         let data = ShardData::new(
             shard.range.clone(),
             mem_tbls,
@@ -818,6 +825,53 @@ impl SnapAccessCore {
 
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
         self.encryption_key.clone()
+    }
+
+    pub fn new_columnar_iterator(
+        &self,
+        outer_lower_bound_include: &[u8],
+        outer_upper_bound_exclude: &[u8],
+        schema: &Schema,
+    ) -> Option<UnionIterator> {
+        if self.data.columnar_files.is_empty() || !self.read_columnar {
+            return None;
+        }
+        let inner_lower_bound =
+            InnerKey::from_outer_key(outer_lower_bound_include, self.data.inner_key_off);
+        let inner_upper_bound =
+            InnerKey::from_outer_end_key(outer_upper_bound_exclude, self.data.inner_key_off);
+        let mut columnar_files = vec![];
+        for (_, file) in self.data.columnar_files.iter() {
+            if file.biggest() < inner_lower_bound || file.smallest() >= inner_upper_bound {
+                continue;
+            }
+            columnar_files.push(Box::new(file.new_reader(schema.table_id, Some(schema))));
+        }
+        if columnar_files.is_empty() {
+            return None;
+        }
+        info!(
+            "columnar iterator schema {:?}, lower {:?}, upper {:?}, column file count {}",
+            schema,
+            outer_lower_bound_include,
+            outer_upper_bound_exclude,
+            columnar_files.len()
+        );
+        let mut mem_readers = vec![];
+        for mem_tbl in &self.data.mem_tbls {
+            let skl = mem_tbl.get_cf(0).new_iterator(false);
+            let mem_reader = Box::new(MemReader::new(schema.clone(), skl));
+            mem_readers.push(mem_reader);
+        }
+        let mut row_decoder = RowDecoder {};
+        let lower = row_decoder
+            .parse_row_key(inner_lower_bound.deref())
+            .map(|(_, lower)| lower);
+        let upper = row_decoder
+            .parse_row_key(inner_upper_bound.deref())
+            .map(|(_, upper)| upper);
+        let union_iterator = UnionIterator::new(mem_readers, columnar_files, schema, lower, upper);
+        Some(union_iterator)
     }
 }
 

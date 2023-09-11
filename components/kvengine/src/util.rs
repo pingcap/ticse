@@ -23,7 +23,9 @@ pub fn try_parse_txn_keyspace_id(outer_start: &[u8]) -> Option<u32> {
     if start_key_mode != api_version::KeyMode::Txn {
         return None;
     }
-    Some(ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&outer_start)))
+    Some(ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(
+        &outer_start,
+    )))
 }
 
 #[cfg(test)]

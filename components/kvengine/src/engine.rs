@@ -30,13 +30,13 @@ use crate::{
     config::PerKeyspaceConfig,
     meta::ShardMeta,
     table::{
+        columnar::builder::SchemaLoader,
         memtable::CfTable,
         sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},
         InnerKey,
     },
     *,
 };
-use crate::table::columnar::builder::SchemaLoader;
 
 #[derive(Clone)]
 pub struct Engine {

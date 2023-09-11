@@ -3,14 +3,16 @@ use std::sync::Arc;
 use api_version::ApiV2;
 use async_trait::async_trait;
 use collections::HashMap;
-use kvengine::table::columnar::columnar::{
-    Schema as EngineSchema, COLUMN_TYPE_BYTES, COLUMN_TYPE_DECIMAL, COLUMN_TYPE_F32,
-    COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, VERSION_COL_ID,
+use kvengine::table::columnar::{
+    builder::MIN_COLUMNAR_TABLE_ID,
+    columnar::{
+        Schema as EngineSchema, COLUMN_TYPE_BYTES, COLUMN_TYPE_DECIMAL, COLUMN_TYPE_F32,
+        COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, VERSION_COL_ID,
+    },
 };
 use schema::schema::TableInfo;
 use tidb_query_datatype::FieldTypeTp;
 use tikv_client::{request::codec::ApiV2Codec, BoundRange, TransactionOptions};
-use kvengine::table::columnar::builder::MIN_COLUMNAR_TABLE_ID;
 
 #[derive(Clone)]
 pub struct SchemaLoader {
@@ -35,14 +37,18 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
             .block_on(schema::load_schema(kv_scanner, &keyspace_prefix));
         // TODO handle error;
         let db_infos = res.unwrap();
-        info!("full load schema for keyspace {}", keyspace_id);
+        info!(
+            "full load schema for keyspace {} for table {}",
+            keyspace_id, table_id
+        );
         for db_info in db_infos {
             for table_info in db_info.tables {
                 if table_info.id < MIN_COLUMNAR_TABLE_ID {
                     continue;
                 }
                 let schema = self.convert_schema(&table_info).unwrap();
-                self.schema_cache.insert((keyspace_id, table_info.id), schema);
+                self.schema_cache
+                    .insert((keyspace_id, table_info.id), schema);
             }
         }
         let schema = self.schema_cache.get(&(keyspace_id, table_id)).unwrap();

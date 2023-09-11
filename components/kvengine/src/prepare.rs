@@ -26,7 +26,7 @@ pub fn is_blob_file(flags: u32) -> bool {
 }
 
 pub fn is_columnar_file(level: u32) -> bool {
-    level >= COLUMNAR_BASE_LEVEL
+    level >= COLUMNAR_BASE_LEVEL && level < COLUMNAR_BASE_LEVEL + 10
 }
 
 impl EngineCore {
@@ -47,7 +47,10 @@ impl EngineCore {
                 );
             }
             if flush.has_columnar_create() {
-                ids.insert(flush.get_columnar_create().id, FileMeta::from_table(flush.get_columnar_create()));
+                ids.insert(
+                    flush.get_columnar_create().id,
+                    FileMeta::from_table(flush.get_columnar_create()),
+                );
             }
         }
         if cs.has_compaction() {
@@ -154,6 +157,9 @@ impl EngineCore {
         }
         for ln in snap.get_table_creates() {
             ids.insert(ln.id, FileMeta::from_table(ln));
+        }
+        for columnar in snap.get_columnar_creates() {
+            ids.insert(columnar.id, FileMeta::from_table(columnar));
         }
     }
 

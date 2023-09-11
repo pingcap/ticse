@@ -18,17 +18,16 @@ use tikv_util::{
 
 use crate::{
     table::{
+        columnar::builder::ColumnarTableBuilder,
         memtable,
-        memtable::CfTable,
+        memtable::{CfTable, SkipList},
         sstable,
         sstable::{L0Builder, L0Table, SsTable},
         InnerKey, Iterator,
     },
+    util::try_parse_txn_keyspace_id,
     *,
 };
-use crate::table::columnar::builder::ColumnarTableBuilder;
-use crate::table::memtable::SkipList;
-use crate::util::try_parse_txn_keyspace_id;
 
 #[derive(Debug)]
 pub enum Persisted {
@@ -150,17 +149,19 @@ impl Engine {
             return Ok(cs);
         }
         let skl = m.get_cf(0);
-        let columnar_builder = self.build_l0_columnar(&task.range.outer_start, l0_builder.get_fid() + 1, skl);
+        let columnar_builder =
+            self.build_l0_columnar(&task.range.outer_start, l0_builder.get_fid() + 1, skl);
         let (tx, rx) = tikv_util::mpsc::bounded(2);
         self.persist_tables(l0_builder, columnar_builder, tx, task.id_ver);
         let mut errs = vec![];
         for _ in 0..2 {
-
             match rx.recv().unwrap() {
                 Ok(Persisted::L0 { table: l0_create }) => {
                     flush.set_l0_create(l0_create);
                 }
-                Ok(Persisted::Columnar { table: table_create }) => {
+                Ok(Persisted::Columnar {
+                    table: table_create,
+                }) => {
                     if let Some(table_create) = table_create {
                         flush.set_columnar_create(table_create);
                     }
@@ -239,6 +240,14 @@ impl Engine {
                 initial_flush.mut_blob_creates().push(blob_create.clone());
             }
         }
+        for columnar in flush.parent_snap.get_columnar_creates() {
+            if task.overlap_table(
+                InnerKey::from_inner_buf(columnar.get_smallest()),
+                InnerKey::from_inner_buf(columnar.get_biggest()),
+            ) {
+                initial_flush.mut_columnar_creates().push(columnar.clone());
+            }
+        }
         let mut builders = vec![];
         for m in &flush.mem_tbls {
             let l0_builder = self.build_l0_table(
@@ -247,7 +256,11 @@ impl Engine {
                 task.inner_end(),
                 task.encryption_key.clone(),
             );
-            let columnar_builder = self.build_l0_columnar(&task.range.outer_start, l0_builder.get_fid() + 1, m.get_cf(0));
+            let columnar_builder = self.build_l0_columnar(
+                &task.range.outer_start,
+                l0_builder.get_fid() + 1,
+                m.get_cf(0),
+            );
             builders.push((l0_builder, columnar_builder));
         }
         let num_mem_tables = builders.len();
@@ -259,10 +272,12 @@ impl Engine {
         let mut errs = vec![];
         for _ in 0..msg_count {
             match rx.recv().unwrap() {
-                Ok(Persisted::L0 { table: l0_create}) => {
+                Ok(Persisted::L0 { table: l0_create }) => {
                     initial_flush.mut_l0_creates().push(l0_create);
                 }
-                Ok(Persisted::Columnar { table: table_create }) => {
+                Ok(Persisted::Columnar {
+                    table: table_create,
+                }) => {
                     if let Some(table_create) = table_create {
                         initial_flush.mut_columnar_creates().push(table_create);
                     }
@@ -372,7 +387,11 @@ impl Engine {
             } else {
                 None
             };
-            tx_clone.send(Ok(Persisted::Columnar { table: columnar_create })).unwrap();
+            tx_clone
+                .send(Ok(Persisted::Columnar {
+                    table: columnar_create,
+                }))
+                .unwrap();
         };
         let fs_clone = self.fs.clone();
         let build_l0_sst = async move {
@@ -392,7 +411,7 @@ impl Engine {
             l0_create.set_id(l0_builder.get_fid());
             l0_create.set_smallest(smallest_key.to_vec());
             l0_create.set_biggest(biggest_key.to_vec());
-            let res = Ok(Persisted::L0 {table: l0_create });
+            let res = Ok(Persisted::L0 { table: l0_create });
             tx.send(res).unwrap();
         };
         self.fs.get_runtime().spawn(async move {

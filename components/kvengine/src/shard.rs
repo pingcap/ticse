@@ -24,6 +24,7 @@ use crate::{
     table::{
         self,
         blobtable::blobtable::BlobTable,
+        columnar::columnar::ColumnarFile,
         memtable::{self, CfTable},
         search,
         sstable::{L0Table, SsTable},
@@ -32,7 +33,6 @@ use crate::{
     util::evenly_distribute,
     Iterator as TableIterator, *,
 };
-use crate::table::columnar::columnar::ColumnarFile;
 
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
@@ -837,7 +837,7 @@ pub(crate) struct ShardDataCore {
     /// Tables that are not loaded from DFS yet.
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
 
-    pub(crate) columnar_files: Arc<Vec<(usize, ColumnarFile)>> // (level, file)
+    pub(crate) columnar_files: Arc<Vec<(usize, ColumnarFile)>>, // (level, file)
 }
 
 impl Deref for ShardDataCore {

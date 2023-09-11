@@ -25,10 +25,10 @@ pub mod signal_handler;
 pub use raftkv::*;
 mod raft_client;
 mod resolve;
+mod schema_loader;
 mod status_server;
 mod tikv_server;
 mod transport;
-mod schema_loader;
 
 pub use status_server::{RestoreShardResponse, TruncateTsConfig};
 pub use tikv_server::*;
