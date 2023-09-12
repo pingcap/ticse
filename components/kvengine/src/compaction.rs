@@ -2559,6 +2559,13 @@ fn compact_for_cf(
         } else {
             // A new key is met.
             if !last_key.is_empty() {
+                assert!(
+                    last_key.as_ref() < key.deref(),
+                    "compact_for_cf: last_key {} >= key {}",
+                    log_wrappers::hex_encode_upper(last_key.as_ref()),
+                    log_wrappers::hex_encode_upper(key.deref()),
+                );
+
                 // Check if we need to rotate to a new SST or blob table.
                 if sst_builder.estimated_size() > sst_config.max_table_size {
                     cnt += 1;

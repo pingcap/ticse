@@ -1458,17 +1458,24 @@ impl ClusterTxnClient {
         let start_time = Instant::now();
         let mut last_error: Option<tikv_client::Error> = None;
         while start_time.saturating_elapsed() < timeout {
-            match snapshot.scan(scan_range.clone(), limit as u32).await {
-                Ok(kvs) => return Ok(kvs),
-                Err(err) if Self::is_kv_error_retryable(&err) => {
+            match tokio::time::timeout(timeout, snapshot.scan(scan_range.clone(), limit as u32))
+                .await
+            {
+                Ok(Ok(kvs)) => return Ok(kvs),
+                Ok(Err(err)) if Self::is_kv_error_retryable(&err) => {
                     self.log_kv_error(&tag, &err);
                     last_error = Some(err);
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     self.log_kv_error(&tag, &err);
                     return Err(err);
+                }
+                Err(elapsed) => {
+                    let err_msg = format!("{} kv_scan timeout: {:?}", tag, elapsed);
+                    error!("{}", err_msg);
+                    return Err(tikv_client::Error::StringError(err_msg));
                 }
             }
         }

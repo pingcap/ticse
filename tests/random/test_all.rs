@@ -97,14 +97,14 @@ fn test_random_all() {
         spawn_merge(cluster.new_scheduler(), true),
         spawn_transfer(cluster.new_scheduler()),
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
-        // spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
+        spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
         spawn_create_keyspace(
             cluster.get_pd_client(),
             keyspace_manager.clone(),
             INITIAL_TABLE_COUNT,
             TIMEOUT,
         ),
-        // spawn_major_compact(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
+        spawn_major_compact(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
     ];
     for _ in 0..RESTORE_CONCURRENCY {
         handles.push(spawn_restore_keyspace(
