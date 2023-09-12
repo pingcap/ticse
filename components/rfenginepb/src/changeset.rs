@@ -1130,6 +1130,7 @@ pub struct StoreBackupMeta {
     pub manifest: ::protobuf::SingularPtrField<ChangeSet>,
     pub wal_chunks: ::protobuf::RepeatedField<WalChunk>,
     pub raft_meta_start_off: u64,
+    pub is_lightweight: bool,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1233,6 +1234,21 @@ impl StoreBackupMeta {
     pub fn set_raft_meta_start_off(&mut self, v: u64) {
         self.raft_meta_start_off = v;
     }
+
+    // bool is_lightweight = 5;
+
+
+    pub fn get_is_lightweight(&self) -> bool {
+        self.is_lightweight
+    }
+    pub fn clear_is_lightweight(&mut self) {
+        self.is_lightweight = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_is_lightweight(&mut self, v: bool) {
+        self.is_lightweight = v;
+    }
 }
 
 impl ::protobuf::Message for StoreBackupMeta {
@@ -1274,6 +1290,13 @@ impl ::protobuf::Message for StoreBackupMeta {
                     let tmp = is.read_uint64()?;
                     self.raft_meta_start_off = tmp;
                 },
+                5 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.is_lightweight = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -1300,6 +1323,9 @@ impl ::protobuf::Message for StoreBackupMeta {
         if self.raft_meta_start_off != 0 {
             my_size += ::protobuf::rt::value_size(4, self.raft_meta_start_off, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.is_lightweight != false {
+            my_size += 2;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -1321,6 +1347,9 @@ impl ::protobuf::Message for StoreBackupMeta {
         };
         if self.raft_meta_start_off != 0 {
             os.write_uint64(4, self.raft_meta_start_off)?;
+        }
+        if self.is_lightweight != false {
+            os.write_bool(5, self.is_lightweight)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -1384,6 +1413,11 @@ impl ::protobuf::Message for StoreBackupMeta {
                     |m: &StoreBackupMeta| { &m.raft_meta_start_off },
                     |m: &mut StoreBackupMeta| { &mut m.raft_meta_start_off },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                    "is_lightweight",
+                    |m: &StoreBackupMeta| { &m.is_lightweight },
+                    |m: &mut StoreBackupMeta| { &mut m.is_lightweight },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<StoreBackupMeta>(
                     "StoreBackupMeta",
                     fields,
@@ -1410,6 +1444,7 @@ impl ::protobuf::Clear for StoreBackupMeta {
         self.manifest.clear();
         self.wal_chunks.clear();
         self.raft_meta_start_off = 0;
+        self.is_lightweight = false;
         self.unknown_fields.clear();
     }
 }
@@ -1423,6 +1458,7 @@ impl ::protobuf::PbPrint for StoreBackupMeta {
         ::protobuf::PbPrint::fmt(&self.manifest, "manifest", buf);
         ::protobuf::PbPrint::fmt(&self.wal_chunks, "wal_chunks", buf);
         ::protobuf::PbPrint::fmt(&self.raft_meta_start_off, "raft_meta_start_off", buf);
+        ::protobuf::PbPrint::fmt(&self.is_lightweight, "is_lightweight", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1437,6 +1473,7 @@ impl ::std::fmt::Debug for StoreBackupMeta {
         ::protobuf::PbPrint::fmt(&self.manifest, "manifest", &mut s);
         ::protobuf::PbPrint::fmt(&self.wal_chunks, "wal_chunks", &mut s);
         ::protobuf::PbPrint::fmt(&self.raft_meta_start_off, "raft_meta_start_off", &mut s);
+        ::protobuf::PbPrint::fmt(&self.is_lightweight, "is_lightweight", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -1453,6 +1490,7 @@ pub struct WalChunk {
     pub epoch: u32,
     pub start_off: u64,
     pub end_off: u64,
+    pub chunk_id: u32,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1513,6 +1551,21 @@ impl WalChunk {
     pub fn set_end_off(&mut self, v: u64) {
         self.end_off = v;
     }
+
+    // uint32 chunk_id = 4;
+
+
+    pub fn get_chunk_id(&self) -> u32 {
+        self.chunk_id
+    }
+    pub fn clear_chunk_id(&mut self) {
+        self.chunk_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_chunk_id(&mut self, v: u32) {
+        self.chunk_id = v;
+    }
 }
 
 impl ::protobuf::Message for WalChunk {
@@ -1545,6 +1598,13 @@ impl ::protobuf::Message for WalChunk {
                     let tmp = is.read_uint64()?;
                     self.end_off = tmp;
                 },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.chunk_id = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -1566,6 +1626,9 @@ impl ::protobuf::Message for WalChunk {
         if self.end_off != 0 {
             my_size += ::protobuf::rt::value_size(3, self.end_off, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.chunk_id != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.chunk_id, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -1580,6 +1643,9 @@ impl ::protobuf::Message for WalChunk {
         }
         if self.end_off != 0 {
             os.write_uint64(3, self.end_off)?;
+        }
+        if self.chunk_id != 0 {
+            os.write_uint32(4, self.chunk_id)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -1638,6 +1704,11 @@ impl ::protobuf::Message for WalChunk {
                     |m: &WalChunk| { &m.end_off },
                     |m: &mut WalChunk| { &mut m.end_off },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "chunk_id",
+                    |m: &WalChunk| { &m.chunk_id },
+                    |m: &mut WalChunk| { &mut m.chunk_id },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<WalChunk>(
                     "WalChunk",
                     fields,
@@ -1663,6 +1734,7 @@ impl ::protobuf::Clear for WalChunk {
         self.epoch = 0;
         self.start_off = 0;
         self.end_off = 0;
+        self.chunk_id = 0;
         self.unknown_fields.clear();
     }
 }
@@ -1675,6 +1747,7 @@ impl ::protobuf::PbPrint for WalChunk {
         ::protobuf::PbPrint::fmt(&self.epoch, "epoch", buf);
         ::protobuf::PbPrint::fmt(&self.start_off, "start_off", buf);
         ::protobuf::PbPrint::fmt(&self.end_off, "end_off", buf);
+        ::protobuf::PbPrint::fmt(&self.chunk_id, "chunk_id", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1688,6 +1761,7 @@ impl ::std::fmt::Debug for WalChunk {
         ::protobuf::PbPrint::fmt(&self.epoch, "epoch", &mut s);
         ::protobuf::PbPrint::fmt(&self.start_off, "start_off", &mut s);
         ::protobuf::PbPrint::fmt(&self.end_off, "end_off", &mut s);
+        ::protobuf::PbPrint::fmt(&self.chunk_id, "chunk_id", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3092,32 +3166,33 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x05\x20\x03(\x0b2\x11.rfpb.RaftLogFileB\0:\0\"-\n\tPeerState\x12\r\n\
     \x03key\x18\x01\x20\x01(\x0cB\0\x12\x0f\n\x05value\x18\x02\x20\x01(\x0cB\
     \0:\0\"<\n\x0bRaftLogFile\x12\x15\n\x0bfirst_index\x18\x01\x20\x01(\x04B\
-    \0\x12\x14\n\nlast_index\x18\x02\x20\x01(\x04B\0:\0\"\x91\x01\n\x0fStore\
+    \0\x12\x14\n\nlast_index\x18\x02\x20\x01(\x04B\0:\0\"\xab\x01\n\x0fStore\
     BackupMeta\x12\x12\n\x08store_id\x18\x01\x20\x01(\x04B\0\x12#\n\x08manif\
     est\x18\x02\x20\x01(\x0b2\x0f.rfpb.ChangeSetB\0\x12$\n\nwal_chunks\x18\
     \x03\x20\x03(\x0b2\x0e.rfpb.WalChunkB\0\x12\x1d\n\x13raft_meta_start_off\
-    \x18\x04\x20\x01(\x04B\0:\0\"E\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\
-    \x20\x01(\rB\0\x12\x13\n\tstart_off\x18\x02\x20\x01(\x04B\0\x12\x11\n\
-    \x07end_off\x18\x03\x20\x01(\x04B\0:\0\"\xa8\x02\n\x11ClusterBackupMeta\
-    \x12'\n\x06stores\x18\x01\x20\x03(\x0b2\x15.rfpb.StoreBackupMetaB\0\x12\
-    \x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\
-    \x20\x01(\x04B\0\x12\x12\n\x08alloc_id\x18\x04\x20\x01(\x04B\0\x12\x11\n\
-    \x07safe_ts\x18\x05\x20\x01(\x04B\0\x12G\n\rkeyspace_meta\x18\x06\x20\
-    \x03(\x0b2..rfpb.ClusterBackupMeta.keyspace_meta_MapEntryB\0\x12\x17\n\r\
-    meta_revision\x18\x07\x20\x01(\x03B\0\x1a4\n\x16keyspace_meta_MapEntry\
-    \x12\t\n\x03key\x18\x01(\x0c\x12\x0b\n\x05value\x18\x02(\x0c:\x028\x01:\
-    \0\"}\n\x11RaftLogBackupFile\x12\x11\n\x07peer_id\x18\x01\x20\x01(\x04B\
-    \0\x12\x15\n\x0bfirst_index\x18\x02\x20\x01(\x04B\0\x12\x14\n\nlast_inde\
-    x\x18\x03\x20\x01(\x04B\0\x12\x13\n\tstart_off\x18\x04\x20\x01(\x04B\0\
-    \x12\x11\n\x07end_off\x18\x05\x20\x01(\x04B\0:\0\"W\n\x12KeySpaceBackupM\
-    eta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12(\n\x05files\x18\
-    \x02\x20\x03(\x0b2\x17.rfpb.RaftLogBackupFileB\0:\0\"(\n\x11RaftLogMetaH\
-    eader\x12\x11\n\x07version\x18\x01\x20\x01(\x04B\0:\0\"\xd7\x01\n\x16Sto\
-    reRaftLogBackupMeta\x12)\n\x06header\x18\x01\x20\x01(\x0b2\x17.rfpb.Raft\
-    LogMetaHeaderB\0\x12D\n\traft_logs\x18\x02\x20\x03(\x0b2/.rfpb.StoreRaft\
-    LogBackupMeta.raft_logs_MapEntryB\0\x1aJ\n\x12raft_logs_MapEntry\x12\t\n\
-    \x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\x18.rfpb.KeySpaceBackup\
-    Meta:\x028\x01:\0B\0b\x06proto3\
+    \x18\x04\x20\x01(\x04B\0\x12\x18\n\x0eis_lightweight\x18\x05\x20\x01(\
+    \x08B\0:\0\"Y\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\x20\x01(\rB\0\x12\
+    \x13\n\tstart_off\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x03\
+    \x20\x01(\x04B\0\x12\x12\n\x08chunk_id\x18\x04\x20\x01(\rB\0:\0\"\xa8\
+    \x02\n\x11ClusterBackupMeta\x12'\n\x06stores\x18\x01\x20\x03(\x0b2\x15.r\
+    fpb.StoreBackupMetaB\0\x12\x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12\
+    \x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x12\n\x08alloc_id\x18\x04\
+    \x20\x01(\x04B\0\x12\x11\n\x07safe_ts\x18\x05\x20\x01(\x04B\0\x12G\n\rke\
+    yspace_meta\x18\x06\x20\x03(\x0b2..rfpb.ClusterBackupMeta.keyspace_meta_\
+    MapEntryB\0\x12\x17\n\rmeta_revision\x18\x07\x20\x01(\x03B\0\x1a4\n\x16k\
+    eyspace_meta_MapEntry\x12\t\n\x03key\x18\x01(\x0c\x12\x0b\n\x05value\x18\
+    \x02(\x0c:\x028\x01:\0\"}\n\x11RaftLogBackupFile\x12\x11\n\x07peer_id\
+    \x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x02\x20\x01(\x04B\
+    \0\x12\x14\n\nlast_index\x18\x03\x20\x01(\x04B\0\x12\x13\n\tstart_off\
+    \x18\x04\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\x20\x01(\x04B\0:\0\
+    \"W\n\x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\
+    \0\x12(\n\x05files\x18\x02\x20\x03(\x0b2\x17.rfpb.RaftLogBackupFileB\0:\
+    \0\"(\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\x01\x20\x01(\x04B\
+    \0:\0\"\xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\n\x06header\x18\x01\x20\
+    \x01(\x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\traft_logs\x18\x02\x20\
+    \x03(\x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs_MapEntryB\0\x1aJ\n\x12\
+    raft_logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\
+    \x0b2\x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

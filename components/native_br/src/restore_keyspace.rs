@@ -16,6 +16,7 @@ use std::{
 
 use api_version::ApiV2;
 use cloud_server::{RestoreShardResponse, TikvServer};
+use engine_traits::{GetObjectOptions, ObjectStorage};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
@@ -632,6 +633,7 @@ impl BackupCluster {
                 store_id,
                 cluster_meta,
                 store_configs.get(&store_id).unwrap(),
+                store.is_lightweight,
             )?;
         }
         cluster.load_shards()?;
@@ -652,18 +654,116 @@ impl BackupCluster {
         store_id: u64,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
+        is_lightweight: bool,
     ) -> Result<()> {
-        rfengine::restore(
-            self.dfs.clone(),
-            cluster_backup,
-            store_id,
-            Path::new(&conf.raft_store.raftdb_path),
-            None, // TODO: pass `Some(keyspace_id)` in.
-        );
+        let snapshot_key = if is_lightweight {
+            rfengine::lightweight_restore(
+                self.dfs.clone(),
+                cluster_backup,
+                store_id,
+                Path::new(&conf.raft_store.raftdb_path),
+                None,
+            )
+        } else {
+            rfengine::restore(
+                self.dfs.clone(),
+                cluster_backup,
+                store_id,
+                Path::new(&conf.raft_store.raftdb_path),
+                None, // TODO: pass `Some(keyspace_id)` in.
+            );
+            None
+        };
 
         let rf_engine = TikvServer::init_raft_engine(conf)?;
+
+        if is_lightweight {
+            let from_epoch = rfengine::parse_epoch_from_snapshot_key(snapshot_key).unwrap_or(1);
+            // Replay WAL logs from `from_epoch` to backup point.
+            self.replay_wal_logs(store_id, cluster_backup, &rf_engine, from_epoch)
+                .unwrap();
+        }
         self.raft_engines.insert(store_id, rf_engine);
         Ok(())
+    }
+
+    fn replay_wal_logs(
+        &mut self,
+        store_id: u64,
+        cluster_backup: &ClusterBackupMeta,
+        rfengine: &RfEngine,
+        from_epoch: u32,
+    ) -> Result<()> {
+        if from_epoch == 0 {
+            return Ok(()); // No need to replay.
+        }
+        let mut replay_epoch = from_epoch;
+        let store_meta = cluster_backup
+            .get_stores()
+            .iter()
+            .find(|x| x.store_id == store_id)
+            .expect("store not found");
+        let manifest = store_meta.get_manifest();
+        info!("store {} manifest {:?}", store_id, manifest);
+        loop {
+            let scan_prefix = rfengine::wal_chunk_file_prefix(store_id, replay_epoch);
+            let scan_start = rfengine::wal_chunk_file_suffix(0);
+            info!(
+                "replay_wal_logs list chunks with prefix {} start_after {}",
+                scan_prefix, scan_start
+            );
+            let dfs_prefix = format!("{}/", self.dfs.get_prefix());
+            match self.dfs.list_objects("", Some(&scan_prefix), None) {
+                Ok((chunks, _)) => {
+                    let chunk_keys = chunks
+                        .into_iter()
+                        .map(|chunk| {
+                            chunk
+                                .key
+                                .as_str()
+                                .strip_prefix(&dfs_prefix)
+                                .unwrap_or_default()
+                                .to_string()
+                        })
+                        .collect::<Vec<_>>();
+                    info!(
+                        "replay {} wal chunk files {:?} for epoch {}",
+                        chunk_keys.len(),
+                        chunk_keys.clone(),
+                        replay_epoch
+                    );
+                    // Replay WAL chunk one by one to save memory.
+                    for (idx, key) in chunk_keys.iter().enumerate() {
+                        info!("reply wal chunk file {}", key);
+                        let mut chunk_file = self
+                            .dfs
+                            .get_objects(vec![(key.to_string(), GetObjectOptions::default())])
+                            .unwrap();
+                        assert_eq!(chunk_file.len(), 1);
+                        let end_offset = if manifest.epoch_id == replay_epoch
+                            && idx == manifest.chunk_id as usize
+                        {
+                            manifest.chunk_offset
+                        } else {
+                            0
+                        };
+                        rfengine.replay_wal_file(
+                            chunk_file.remove(0).1,
+                            replay_epoch,
+                            end_offset,
+                        )?;
+                    }
+                }
+                Err(err) => {
+                    error!("list wal chunk files failed: {:?}", err);
+                    return Err(box_err!("list wal chunk files failed: {:?}", err));
+                }
+            }
+            replay_epoch += 1;
+            if replay_epoch > manifest.epoch_id + 1 {
+                return Ok(()); // Replay finished.
+            }
+        }
     }
 
     // Take all raw metas to release memory.
@@ -784,6 +884,8 @@ impl BackupCluster {
         config.rocksdb.max_background_jobs = 2;
         config.rocksdb.max_sub_compactions = 1;
         config.security = self.security_conf.clone();
+
+        config.raft_engine.enable = false;
 
         TikvServer::init_config(config).get_current()
     }

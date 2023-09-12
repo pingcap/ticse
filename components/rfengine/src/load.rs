@@ -3,7 +3,7 @@
 use std::{fs, path::Path};
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use tikv_util::info;
 
 use crate::{log_batch::RaftLogOp, manifest::Manifest, *};
@@ -131,6 +131,31 @@ impl RfEngineCore {
         })?;
         info!("load wal done, it.offset {}", it.offset);
         Ok((it.offset, async_offset))
+    }
+
+    pub fn replay_wal_file(
+        &self,
+        chunk: Bytes,
+        epoch_id: u32,
+        end_offset: u64, // 0 means replay all chunk
+    ) -> Result<()> {
+        let mut it = WalIterator::new_from_chunk(chunk, epoch_id);
+        it.iterate_batch(|data, offset| {
+            let mut wb = if end_offset > 0 && offset > end_offset {
+                None
+            } else {
+                Some(WriteBatch::new())
+            };
+            WalIterator::iterate_peer_batch(data, |peer_batch| {
+                if let Some(wb) = &mut wb {
+                    wb.peers.insert(peer_batch.peer_id, peer_batch);
+                }
+            });
+            if let Some(wb) = wb {
+                self.write(wb).unwrap();
+            }
+        })?;
+        Ok(())
     }
 
     pub(crate) fn load_raft_log_file(

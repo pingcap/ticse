@@ -24,7 +24,7 @@ use kvproto::raft_serverpb;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
-use tikv_util::{info, mpsc::Sender, time::Instant, warn};
+use tikv_util::{error, info, mpsc::Sender, time::Instant, warn};
 
 use crate::{
     config::Config,
@@ -590,6 +590,11 @@ impl RfEngineCore {
     }
 
     pub fn backup(&self, mut task: BackupTask) {
+        if task.is_lightweight() {
+            self.task_sender.send(Task::Backup(task)).unwrap();
+            return;
+        }
+
         if !self.is_async_wal_enabled() {
             // Note: when async wal is enabled, `file_off` is acquired from
             // `async_wal_writer` in worker.
@@ -620,9 +625,11 @@ fn restore_all_raft_logs(
     object_storage: &Arc<dyn ObjectStorage>,
     store_meta: &StoreBackupMeta,
     dir: &Path,
+    snapshot_rlog: Option<String>,
 ) {
     let store_id = store_meta.store_id;
-    let raft_file_key = store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id);
+    let raft_file_key = snapshot_rlog
+        .unwrap_or_else(|| store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id));
     let raft_file = object_storage
         .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
         .unwrap();
@@ -650,9 +657,11 @@ fn restore_keyspace_raft_logs(
     store_meta: &StoreBackupMeta,
     dir: &Path,
     keyspace_id: u32,
+    snapshot_rlog: Option<String>,
 ) {
     let store_id = store_meta.store_id;
-    let raft_file_key = store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id);
+    let raft_file_key = snapshot_rlog
+        .unwrap_or_else(|| store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id));
     let option = GetObjectOptions {
         start_off: store_meta.raft_meta_start_off,
         end_off: None,
@@ -698,6 +707,79 @@ fn restore_keyspace_raft_logs(
     }
 }
 
+// For lightweight restore, find a latest snapshot full backup before
+// `cluster_backup.backup_ts` and replay all WAL chunk files from snapshot epoch
+// to epoch of the backup.
+pub fn lightweight_restore(
+    object_storage: Arc<dyn ObjectStorage>,
+    cluster_backup: &ClusterBackupMeta,
+    store_id: u64,
+    dir: &Path,
+    keyspace: Option<u32>,
+) -> Option<String> {
+    let store_meta = cluster_backup
+        .get_stores()
+        .iter()
+        .find(|x| x.store_id == store_id)
+        .expect("store not found");
+    // Try to find a snapshot full backup backward `max_epoch_backward` epoch.
+    let max_epoch_backward = 100;
+    let start_epoch = store_meta.get_manifest().epoch_id - max_epoch_backward;
+    let snapshot = match object_storage.list_objects(
+        &snapshot_rlog_key_suffix(start_epoch),
+        Some(&snapshot_rlog_key_prefix(store_id)),
+        Some(max_epoch_backward),
+    ) {
+        Ok((objects, _)) => {
+            if objects.len() == 0 {
+                None
+            } else {
+                Some(objects.last().unwrap().clone())
+            }
+        }
+        Err(err) => {
+            error!("Failed to list snapshot full backup files: {}", err);
+            None
+        }
+    };
+    let snap_key = snapshot.and_then(|snap| match keyspace {
+        Some(keyspace_id) => {
+            info!(
+                "Lightweight restore keyspace {} raft log files from snapshot {}",
+                keyspace_id, snap.key
+            );
+            restore_keyspace_raft_logs(
+                &object_storage,
+                store_meta,
+                dir,
+                keyspace_id,
+                Some(snap.key.clone()),
+            );
+            Some(snap.key)
+        }
+        None => {
+            info!(
+                "Lightweight restore all raft log files from snapshot {}",
+                snap.key
+            );
+            restore_all_raft_logs(&object_storage, store_meta, dir, None);
+            None
+        }
+    });
+    info!("manifest file path: {:?}", manifest_path(dir));
+    let manifest_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(manifest_path(dir))
+        .unwrap();
+    if store_meta.has_manifest() {
+        persist_change_set(&manifest_file, 0, store_meta.get_manifest()).unwrap();
+    }
+
+    snap_key
+}
+
 // If keyspace is none, restore all keyspaces, else, only restore given one.
 pub fn restore(
     object_storage: Arc<dyn ObjectStorage>,
@@ -738,9 +820,9 @@ pub fn restore(
     }
     match keyspace {
         Some(keyspace_id) => {
-            restore_keyspace_raft_logs(&object_storage, store_meta, dir, keyspace_id)
+            restore_keyspace_raft_logs(&object_storage, store_meta, dir, keyspace_id, None)
         }
-        None => restore_all_raft_logs(&object_storage, store_meta, dir),
+        None => restore_all_raft_logs(&object_storage, store_meta, dir, None),
     }
     let manifest_file = OpenOptions::new()
         .create(true)
@@ -895,6 +977,13 @@ impl PeerData {
         debug_assert_eq!(self.peer_id, batch.peer_id);
         let mut truncated_blocks = vec![];
         for op in &batch.raft_logs {
+            info!(
+                "apply wb peer {} op_idx {} last index {} next index {}",
+                self.peer_id,
+                op.index,
+                self.raft_logs.last_index(),
+                self.raft_logs.last_index() + 1
+            );
             let truncated = self.raft_logs.append(op.clone());
             if !truncated.is_empty() {
                 truncated_blocks.extend(truncated);
@@ -1432,7 +1521,7 @@ mod tests {
             let filename = wal_file_name(dir_path, ep);
             let mut it = WalIterator::new(dir_path.to_owned(), ep);
             let fd = File::open(filename.clone()).unwrap();
-            let mut buf_reader = BufReader::new(fd);
+            let mut buf_reader: Box<dyn std::io::Read> = Box::new(BufReader::new(fd));
             let wal_header = it.check_wal_header(&mut buf_reader).unwrap();
             let mut offsets = vec![it.offset];
             loop {

@@ -15,10 +15,11 @@ use std::{
 use bytes::Buf;
 use chrono::DateTime;
 use clap::Args;
+use engine_traits::ListObjectContent;
 use http::Uri;
 use kvengine::{
     dfs,
-    dfs::{DFSConfig, Dfs, ListObjectContent, S3Fs},
+    dfs::{DFSConfig, Dfs, S3Fs},
 };
 use kvproto::metapb::Store;
 use native_br::{
@@ -29,7 +30,6 @@ use pd_client::RpcClient;
 use security::SecurityConfig;
 use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
 use tokio::sync::{mpsc::Sender, Mutex, Semaphore};
-
 /// DFS GC Rules:
 ///
 /// * For files with last modified time later than (now -

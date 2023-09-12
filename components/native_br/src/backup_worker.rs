@@ -120,6 +120,7 @@ impl BackupRunner {
             backup::backup_cluster(
                 self.config.clone(),
                 incremental,
+                false,
                 "".to_string(),
                 pd_client.as_ref(),
                 last_backup_meta,

@@ -15,6 +15,7 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes};
+use engine_traits::ObjectStorage;
 use file_system::open_direct_file;
 use kvengine::dfs::S3Fs;
 use tikv_util::{error, info, time::Instant};
@@ -157,7 +158,7 @@ const WAL_MAGIC_NUMBER: u64 = 0xf126b8135c90588e;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u64)]
-pub(crate) enum Version {
+pub enum Version {
     V1 = 1,
     V2 = 2,
 }
@@ -176,19 +177,19 @@ impl Version {
 }
 
 #[derive(PartialEq, Eq, Debug)]
-pub(crate) struct WalHeader {
-    pub(crate) version: Version,
-    pub(crate) epoch_id: u32,
+pub struct WalHeader {
+    pub version: Version,
+    pub epoch_id: u32,
 }
 
 impl WalHeader {
-    pub(crate) fn new(version: Version, epoch_id: u32) -> Self {
+    pub fn new(version: Version, epoch_id: u32) -> Self {
         Self { version, epoch_id }
     }
 }
 
 impl WalHeader {
-    pub(crate) const fn len() -> usize {
+    pub const fn len() -> usize {
         DmaBuffer::DMA_ALIGN
     }
 
@@ -199,7 +200,7 @@ impl WalHeader {
         buf.put_u32_le(self.epoch_id);
     }
 
-    pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
+    pub fn decode(mut buf: &[u8]) -> Result<Self> {
         if buf.len() < Self::len() {
             return Err(Error::Corruption("WAL header mismatch".to_owned()));
         }
@@ -213,7 +214,7 @@ impl WalHeader {
     }
 }
 
-pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
+pub fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
     let filename = wal_file_name(dir, epoch_id);
     if let Ok(mut file) = File::open(filename) {
         let mut buf = vec![0u8; WalHeader::len()];
@@ -548,10 +549,7 @@ impl WalWriter {
                 self.epoch_id,
                 self.chunk_id,
             );
-            let runtime = s3fs.get_runtime();
-            if let Err(e) =
-                runtime.block_on(s3fs.put_object(file_key.clone(), content, file_key.clone()))
-            {
+            if let Err(e) = s3fs.put_objects(vec![(file_key.clone(), content)]) {
                 error!("failed to create file {} {:?}", file_key, e);
             }
         }

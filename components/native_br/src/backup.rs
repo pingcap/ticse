@@ -95,6 +95,7 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
         match backup_cluster(
             config.clone(),
             true,
+            false,
             name.clone(),
             &pd_client,
             cluster_backup_meta.clone(),
@@ -107,7 +108,14 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
                 if need_full_backup(&e) {
                     warn!("Incremental backup fails {:?}, fallback to full backup", e);
                     // If incremental backup fails, restart full backup automatically.
-                    match backup_cluster(config.clone(), false, name.clone(), &pd_client, None) {
+                    match backup_cluster(
+                        config.clone(),
+                        false,
+                        false,
+                        name.clone(),
+                        &pd_client,
+                        None,
+                    ) {
                         Ok((_, meta)) => cluster_backup_meta = Some(meta),
                         Err(e) => {
                             error!("Full backup still fail {:?}", e);
@@ -125,8 +133,15 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
 pub fn execute_full_backup(config: BackupConfig, name: String) {
     // TODO: Set safepoint before backup and delete it after backup.
     let pd_client = create_pd_client(&config.security, &config.pd);
-    if let Err(e) = backup_cluster(config, false, name, &pd_client, None) {
+    if let Err(e) = backup_cluster(config, false, false, name, &pd_client, None) {
         error!("Full backup fail, {:?}", e)
+    }
+}
+
+pub fn execute_lightweight_backup(config: BackupConfig, name: String) {
+    let pd_client = create_pd_client(&config.security, &config.pd);
+    if let Err(e) = backup_cluster(config, false, true, name, &pd_client, None) {
+        error!("lightweight backup fail, {:?}", e)
     }
 }
 
@@ -149,6 +164,7 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
 pub fn backup_cluster(
     config: BackupConfig,
     incremental: bool,
+    lightweight: bool,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
@@ -169,6 +185,7 @@ pub fn backup_cluster(
     let ret = backup_cluster_with_ts(
         config,
         incremental,
+        lightweight,
         name,
         pd_client,
         backup_ts,
@@ -184,6 +201,7 @@ pub fn backup_cluster(
 pub fn backup_cluster_with_ts(
     config: BackupConfig,
     incremental: bool,
+    lightweight: bool,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
@@ -230,7 +248,13 @@ pub fn backup_cluster_with_ts(
     let num_stores = stores.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(num_stores);
     for store in stores {
-        let config = get_backup_config(&cluster_backup_meta, cluster_id, store.id, incremental);
+        let config = get_backup_config(
+            &cluster_backup_meta,
+            cluster_id,
+            store.id,
+            incremental,
+            lightweight,
+        );
         runtime.spawn(backup_store(config, store, tx.clone()));
     }
     let mut errs = vec![];
@@ -303,8 +327,8 @@ fn merge_store_backup_meta(
     cluster_backup_meta: &mut ClusterBackupMeta,
     store_backup_meta: StoreBackupMeta,
 ) {
-    // only full backup has manifest
-    if store_backup_meta.has_manifest() {
+    // Full backup and lightweight backup have manifest.
+    if store_backup_meta.has_manifest() || store_backup_meta.is_lightweight {
         // remove the old one and add the new one.
         if let Some(index) = cluster_backup_meta
             .stores
@@ -333,6 +357,7 @@ fn get_backup_config(
     cluster_id: u64,
     store_id: u64,
     incremental: bool,
+    lightweight: bool,
 ) -> rfengine::BackupConfig {
     let mut config = rfengine::BackupConfig {
         cluster_id,
@@ -340,6 +365,7 @@ fn get_backup_config(
         incremental,
         wal_epoch: 0,
         start_offset: 0,
+        lightweight,
     };
     if incremental {
         let store_meta = backup_meta

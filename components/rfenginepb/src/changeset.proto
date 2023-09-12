@@ -46,12 +46,14 @@ message StoreBackupMeta {
     ChangeSet manifest = 2;
     repeated WalChunk wal_chunks = 3;
     uint64 raft_meta_start_off = 4;
+    bool is_lightweight = 5;
 }
 
 message WalChunk {
     uint32 epoch = 1;
     uint64 start_off = 2;
     uint64 end_off = 3;
+    uint32 chunk_id = 4;
 }
 
 message ClusterBackupMeta {
