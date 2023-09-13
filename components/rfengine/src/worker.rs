@@ -97,7 +97,6 @@ impl Worker {
 
     fn handle_backup(&mut self, mut task: BackupTask) {
         if task.is_lightweight() {
-            // Lightweight backup
             if let Some(dfs_writer) = self.dfs_wal_writer.as_ref() {
                 task.file_off = dfs_writer.file_off;
                 task.chunk_id = dfs_writer.chunk_id;
@@ -180,8 +179,8 @@ impl Worker {
         // NOTE: Snapshot frequency is limited by the compaction frequency. It is not
         // configurable.
         if should_snapshot {
-            // Old wal file is all compacted and
-            // the new wal file is empty. So we snapshot rlog files only.
+            // Old wal file is all compacted and the new wal file is empty. So we snapshot
+            // rlog files only.
             if let Err(err) = self.snapshot_backup() {
                 let engine_id = self.manifest.get_engine_id();
                 error!(
@@ -200,17 +199,27 @@ impl Worker {
                 wal_writer.write_batch(wb).unwrap();
             }
         }
+
+        let store_id = self.manifest.get_engine_id();
         if let Some(dfs_wal_writer) = &mut self.dfs_wal_writer {
             if tx & WRITE_DFS_WAL != 0 {
-                if let Ok((_, chunked)) = dfs_wal_writer.write_batch(wb) {
-                    if chunked {
-                        // Save the current WAL offset refering to
-                        // the async WAL for dfs writer recovering
-                        // after restart.
-                        // chunk_id is the next chunk id for dfs writer.
+                if let Ok((_, _, chunk_data)) = dfs_wal_writer.write_batch(wb) {
+                    let s3fs = self.s3fs.clone();
+                    if let Some(data) = chunk_data {
                         let chunk_id = dfs_wal_writer.chunk_id;
-                        // Note: file_off is the offset before this wb in the sync WAL
-                        // file and not count the last eof block.
+                        let file_key = wal_chunk_file_key(
+                            store_id,
+                            dfs_wal_writer.epoch_id,
+                            chunk_id - 1, // chunk_id increased in write_batch
+                        );
+                        if let Err(e) = s3fs.unwrap().put_objects(vec![(file_key.clone(), data)]) {
+                            error!("failed to create file {} {:?}", file_key, e);
+                        }
+
+                        // Save the current WAL offset refering to the async WAL for dfs writer
+                        // recovering after restart. `chunk_id` is the next chunk id for dfs writer.
+                        // Note: file_off is the offset before this wb in the sync WAL file and not
+                        // count the last eof block.
                         info!(
                             "{}: persist WAL chunk {} {}",
                             self.manifest.get_engine_id(),
@@ -798,10 +807,7 @@ mod tests {
     use std::{
         collections::HashMap,
         fs, iter,
-        sync::{
-            atomic::{AtomicU32, AtomicU64},
-            Arc,
-        },
+        sync::atomic::{AtomicU32, AtomicU64},
     };
 
     use bytes::Buf;
@@ -1051,8 +1057,6 @@ mod tests {
             1024,
             AtomicU32::new(cs.epoch_id + 1).into(),
             WriterType::Sync,
-            None,
-            Arc::new(AtomicU64::new(engine_id)),
             None,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();

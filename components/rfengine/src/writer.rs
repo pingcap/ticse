@@ -9,16 +9,14 @@ use std::{
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
         Arc, RwLock,
     },
 };
 
 use bytes::{Buf, BufMut, Bytes};
-use engine_traits::ObjectStorage;
 use file_system::open_direct_file;
-use kvengine::dfs::S3Fs;
-use tikv_util::{error, info, time::Instant};
+use tikv_util::{info, time::Instant};
 
 use crate::{write_batch::PeerBatch, *};
 
@@ -272,8 +270,6 @@ pub(crate) struct WalWriter {
     pub(crate) compacted_epoch: Arc<AtomicU32>,
     pub(crate) writer_type: WriterType,
     pub(crate) chunk_id: u32,
-    s3fs: Option<Arc<S3Fs>>,
-    engine_id: Arc<AtomicU64>,
 }
 
 impl WalWriter {
@@ -283,8 +279,6 @@ impl WalWriter {
         compression_threshold: usize,
         compacted_epoch: Arc<AtomicU32>,
         writer_type: WriterType,
-        s3fs: Option<Arc<S3Fs>>,
-        engine_id: Arc<AtomicU64>,
         chunk_id: Option<u32>,
     ) -> Self {
         let version = if compression_threshold == 0 {
@@ -314,8 +308,6 @@ impl WalWriter {
             compacted_epoch,
             writer_type,
             chunk_id: chunk_id.unwrap_or_default(),
-            s3fs,
-            engine_id,
         }
     }
 
@@ -394,7 +386,7 @@ impl WalWriter {
         self.writer_type == WriterType::Async
     }
 
-    pub(crate) fn flush(&mut self) -> Result<(usize, bool)> {
+    pub(crate) fn flush(&mut self) -> Result<(usize, bool, Option<Bytes>)> {
         match self.current_version {
             Version::V1 => {
                 self.format_v1();
@@ -416,6 +408,8 @@ impl WalWriter {
         // record.
         write_eof(&mut self.buf);
 
+        let mut chunk_data = None;
+
         // Check should_rotate or should_chunk after put this write batch to buf avoid
         // file size overflow.
         let mut rotated_or_chunked = false;
@@ -426,8 +420,8 @@ impl WalWriter {
             }
         } else if self.should_chunk() {
             // dfs writer doesn't rotate. Keep the epoch and put in_mem_file to dfs then
-            // increse chunk_id.
-            self.next_chunk();
+            // increase chunk_id.
+            chunk_data = self.next_chunk();
             rotated_or_chunked = true;
         }
 
@@ -468,10 +462,10 @@ impl WalWriter {
             data_len,
             self.file_off
         );
-        Ok((data_len, rotated_or_chunked))
+        Ok((data_len, rotated_or_chunked, chunk_data))
     }
 
-    pub(crate) fn write_batch(&mut self, wb: &WriteBatch) -> Result<(usize, bool)> {
+    pub(crate) fn write_batch(&mut self, wb: &WriteBatch) -> Result<(usize, bool, Option<Bytes>)> {
         for peer_batch in wb.peers.values() {
             self.append_region_data(peer_batch);
         }
@@ -540,29 +534,18 @@ impl WalWriter {
         current_size > self.wal_size
     }
 
-    // `next_chunk` create chunk file to dfs, so this should called in worker
-    // thread.
-    pub(crate) fn next_chunk(&mut self) {
-        // TODO: spawn a new thread for put_object.
-        // Create file to dfs
-        if let Some(s3fs) = &self.s3fs {
-            let content = self.export_in_mem_file(None);
-            let file_key = wal_chunk_file_key(
-                self.engine_id.load(Ordering::SeqCst),
-                self.epoch_id,
-                self.chunk_id,
-            );
-            if let Err(e) = s3fs.put_objects(vec![(file_key.clone(), content)]) {
-                error!("failed to create file {} {:?}", file_key, e);
-            }
-        }
+    // `next_chunk` create chunk file to dfs, this should called in worker
+    // thread to avoid blocking.
+    pub(crate) fn next_chunk(&mut self) -> Option<Bytes> {
+        let chunk_data = if self.in_mem_file.is_some() {
+            Some(self.export_in_mem_file(None))
+        } else {
+            None
+        };
 
-        self.reset_chunk();
-        self.chunk_id += 1;
-    }
-
-    fn reset_chunk(&mut self) {
         self.open_file(self.epoch_id, 0).unwrap();
+        self.chunk_id += 1;
+        chunk_data
     }
 
     fn write_header(&mut self) -> Result<()> {

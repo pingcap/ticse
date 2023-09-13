@@ -150,8 +150,6 @@ impl RfEngineCore {
             compacted_epoch.clone(),
             WriterType::Sync,
             None,
-            engine_id.clone(),
-            None,
         );
 
         let mut en = Self {
@@ -165,7 +163,7 @@ impl RfEngineCore {
                 task_sender: tx,
                 handle: None,
             }),
-            engine_id: engine_id.clone(),
+            engine_id,
             lightweight: cfg.lightweight_backup,
         };
         let async_offset = en.load(&manifest)?;
@@ -177,8 +175,6 @@ impl RfEngineCore {
                     compression_threshold,
                     compacted_epoch.clone(),
                     WriterType::Async,
-                    None,
-                    engine_id.clone(),
                     None,
                 );
                 async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
@@ -207,8 +203,6 @@ impl RfEngineCore {
                     compression_threshold,
                     compacted_epoch.clone(),
                     WriterType::Dfs,
-                    s3fs.clone(),
-                    engine_id,
                     Some(manifest.chunk_id),
                 );
                 dfs_wal_writer.open_file(manifest.epoch_id + 1, 0)?;
@@ -284,7 +278,7 @@ impl RfEngineCore {
         let mut writer = self.writer.lock().unwrap();
         let epoch_id = writer.epoch_id;
         let file_off = writer.file_off;
-        let (size, rotated) = writer.write_batch(&wb)?;
+        let (size, rotated, _) = writer.write_batch(&wb)?;
         if rotated {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
         }
