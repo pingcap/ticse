@@ -53,7 +53,10 @@ fn test_random_all() {
     let _guard = runtime.enter();
 
     // Prepare.
-    let (_temp_dir, _oss, dfs_config) = prepare_dfs("random_br_");
+    let (data_dir, _oss, dfs_config) = prepare_dfs("random_br_");
+    let data_dir = data_dir.into_path(); // consume `data_dir` to avoid being automatically deleted, to keep data files on error.
+    info!("test_random_all: data_dir: {:?}", data_dir);
+
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
         &dfs_config,
@@ -199,6 +202,8 @@ fn test_random_all() {
         total_manual_major_compact,
         verified_records_count,
     );
+
+    std::fs::remove_dir_all(data_dir).unwrap();
 }
 
 fn prepare_cluster(

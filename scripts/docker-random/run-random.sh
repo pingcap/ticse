@@ -4,12 +4,12 @@ set -eu
 
 DOCKER_ID=$1
 TESTNAME=$2
-
-mkdir -p /random/logs /random/error-logs
+DATA_PATH=/random/data_"$DOCKER_ID"
+mkdir -p /random/logs /random/error-logs "$DATA_PATH"
 for i in $(seq -w 1 100000)
 do
     LOG=/random/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
-    /random/random-bin test_random_"$TESTNAME" > "$LOG" 2>&1 || true
+    DATA_PATH="$DATA_PATH" /random/random-bin test_random_"$TESTNAME" > "$LOG" 2>&1 || true
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
         rm "$LOG"
