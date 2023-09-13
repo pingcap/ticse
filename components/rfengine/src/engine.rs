@@ -589,6 +589,23 @@ impl RfEngineCore {
         Ok(buf.len() - old_len)
     }
 
+    pub fn dump_wal_chunk(
+        &self,
+        epoch_id: u32,
+        chunk_id: u32,
+        chunk_offset: u64,
+        callback: Box<dyn FnOnce(std::result::Result<Bytes, String>) + Send>,
+    ) {
+        self.task_sender
+            .send(Task::Dump {
+                epoch_id,
+                chunk_id,
+                chunk_offset,
+                callback,
+            })
+            .unwrap();
+    }
+
     pub fn backup(&self, mut task: BackupTask) {
         if task.is_lightweight() {
             self.task_sender.send(Task::Backup(task)).unwrap();

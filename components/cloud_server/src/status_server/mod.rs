@@ -699,6 +699,46 @@ impl StatusServer {
         })
     }
 
+    // URI: /rfengine/wal_chunk?epoch_id=xxx&chunk_id=xxx&chunk_offset=xxx
+    async fn rfengine_wal_chunk(
+        req: Request<Body>,
+        engine: rfengine::RfEngine,
+    ) -> hyper::Result<Response<Body>> {
+        let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        if !query_pairs.contains_key("epoch_id")
+            || !query_pairs.contains_key("chunk_id")
+            || !query_pairs.contains_key("chunk_offset")
+        {
+            return Ok(bad_request_resp("query parameters invalid"));
+        }
+        let (callback, future) = paired_future_callback();
+        engine.dump_wal_chunk(
+            u32::from_str(query_pairs.get("epoch_id").unwrap()).unwrap_or_default(),
+            u32::from_str(query_pairs.get("chunk_id").unwrap()).unwrap_or_default(),
+            u64::from_str(query_pairs.get("chunk_offset").unwrap()).unwrap_or_default(),
+            callback,
+        );
+
+        Ok(match future.await {
+            Ok(resp) => match resp {
+                Ok(chunk) => Response::builder().body(Body::from(chunk)).unwrap(),
+                Err(err) => {
+                    error!("rfengine_wal_chunk error: {}", err);
+                    make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Internal Server Error {}", err),
+                    )
+                }
+            },
+            Err(e) => make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Internal Server Error {}", e),
+            ),
+        })
+    }
+
     // URI: /unsafe_recover/clear?cluster_id=xxx&[keyspace_id=xxx[&table_id=xxx]][&
     // region_id=xxx]
     async fn unsafe_recover(
@@ -1522,6 +1562,9 @@ impl StatusServer {
                                 }
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
+                                if path.starts_with("/rfengine/wal_chunk") {
+                                    return Self::rfengine_wal_chunk(req, rfengine).await;
+                                }
                                 Self::dump_rfengine_stats(req, rfengine).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {

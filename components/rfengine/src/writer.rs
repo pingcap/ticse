@@ -360,14 +360,17 @@ impl WalWriter {
         self.fd.as_ref().unwrap()
     }
 
-    pub(crate) fn export_in_mem_file(&self) -> Bytes {
+    pub(crate) fn export_in_mem_file(&self, end_off: Option<u64>) -> Bytes {
+        let end_off = end_off.unwrap_or(self.file_off);
         Bytes::copy_from_slice(
             self.in_mem_file
                 .as_ref()
                 .unwrap()
                 .read()
                 .unwrap()
-                .as_slice(),
+                .as_slice()
+                .get(..end_off as usize)
+                .unwrap(),
         )
     }
 
@@ -543,7 +546,7 @@ impl WalWriter {
         // TODO: spawn a new thread for put_object.
         // Create file to dfs
         if let Some(s3fs) = &self.s3fs {
-            let content = self.export_in_mem_file();
+            let content = self.export_in_mem_file(None);
             let file_key = wal_chunk_file_key(
                 self.engine_id.load(Ordering::SeqCst),
                 self.epoch_id,

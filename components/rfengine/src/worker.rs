@@ -127,6 +127,44 @@ impl Worker {
                         }
                     }
                 }
+                Task::Dump {
+                    epoch_id,
+                    chunk_id,
+                    chunk_offset,
+                    callback,
+                } => {
+                    if let Some(writer) = self.dfs_wal_writer.as_ref() {
+                        // Check the WAL chunk meta is valid.
+                        if writer.epoch_id != epoch_id
+                            || writer.chunk_id != chunk_id
+                            || writer.file_off < chunk_offset
+                        {
+                            let msg = format!(
+                                "WAL chunk meta not match, expect epoch {} chunk {} offset {}, 
+                                 got epoch {} chunk {} offset {}",
+                                writer.epoch_id,
+                                writer.chunk_id,
+                                writer.file_off,
+                                epoch_id,
+                                chunk_id,
+                                chunk_offset
+                            );
+                            error!("{}", msg);
+                            callback(Err(msg));
+                            continue;
+                        }
+                        // Dump the WAL chunk from offset 0 to chunk_offset.
+                        info!(
+                            "{}: dump WAL chunk epoch {} chunk_id {} chunk_offset {}",
+                            self.manifest.get_engine_id(),
+                            epoch_id,
+                            chunk_id,
+                            chunk_offset
+                        );
+                        let chunk = writer.export_in_mem_file(Some(chunk_offset));
+                        callback(Ok(chunk));
+                    }
+                }
                 Task::Write {
                     wb,
                     write_dfs_only,
@@ -476,13 +514,14 @@ impl Worker {
     fn lightweight_backup(&mut self, task: BackupTask) {
         let engine_id = self.manifest.get_engine_id();
         let ob_start_time = Instant::now();
+        let wal_epoch = self.manifest.epoch_id + 1;
         let mut backup_meta = StoreBackupMeta::default();
         backup_meta.set_store_id(engine_id);
         backup_meta.set_is_lightweight(true);
         // Lightweight backup only save one WAL chunk info in backup meta.
         let mut wal_chunk = WalChunk::default();
         // Save current epoch and WAL file offset.
-        wal_chunk.set_epoch(task.config.wal_epoch);
+        wal_chunk.set_epoch(wal_epoch);
         wal_chunk.set_start_off(0);
         wal_chunk.set_end_off(task.file_off);
         wal_chunk.set_chunk_id(task.chunk_id);
@@ -689,6 +728,12 @@ pub(crate) enum Task {
     Truncates(Vec<Vec<RaftLogBlock>>),
     Close,
     Backup(BackupTask),
+    Dump {
+        epoch_id: u32,
+        chunk_id: u32,
+        chunk_offset: u64,
+        callback: Box<dyn FnOnce(std::result::Result<Bytes, String>) + Send>,
+    },
     Write {
         wb: WriteBatch,
         write_dfs_only: bool,
