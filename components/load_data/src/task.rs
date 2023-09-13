@@ -47,7 +47,7 @@ use crate::{
 };
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
-const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 16MB
+const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 
