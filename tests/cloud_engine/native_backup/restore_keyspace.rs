@@ -240,6 +240,7 @@ fn test_restore_keyspace_impl(
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config.clone(),
             false,
+            false,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -320,6 +321,7 @@ fn test_restore_keyspace_impl(
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
             true,
+            false,
             instant_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,

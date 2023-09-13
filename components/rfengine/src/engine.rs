@@ -123,6 +123,8 @@ pub struct RfEngineCore {
     pub(crate) worker_handle: Mutex<WorkerHandle>,
 
     pub(crate) engine_id: Arc<AtomicU64>,
+
+    pub(crate) lightweight: bool,
 }
 
 pub(crate) struct WorkerHandle {
@@ -164,6 +166,7 @@ impl RfEngineCore {
                 handle: None,
             }),
             engine_id: engine_id.clone(),
+            lightweight: cfg.lightweight_backup,
         };
         let async_offset = en.load(&manifest)?;
         {
@@ -196,20 +199,22 @@ impl RfEngineCore {
             } else {
                 None
             };
-            // TODO: add config
-            let dfs_wal_writer = {
+
+            let dfs_wal_writer = if en.is_lightweight_backup_enabled() {
                 let mut dfs_wal_writer = WalWriter::new(
                     dir,
-                    8 * 1024 * 1024,
+                    cfg.wal_chunk_target_file_size.0 as usize,
                     compression_threshold,
                     compacted_epoch.clone(),
                     WriterType::Dfs,
                     s3fs.clone(),
-                    engine_id.clone(),
+                    engine_id,
                     Some(manifest.chunk_id),
                 );
                 dfs_wal_writer.open_file(manifest.epoch_id + 1, 0)?;
                 Some(dfs_wal_writer)
+            } else {
+                None
             };
 
             let mut worker = Worker::new(
@@ -283,11 +288,19 @@ impl RfEngineCore {
         if rotated {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
         }
+
+        let mut tx_write = 0;
         if self.is_async_wal_enabled() {
+            tx_write |= WRITE_ASYNC_WAL;
+        }
+        if self.is_lightweight_backup_enabled() {
+            tx_write |= WRITE_DFS_WAL;
+        }
+        if tx_write > 0 {
             self.task_sender
                 .send(Task::Write {
                     wb,
-                    write_dfs_only: false,
+                    tx: tx_write,
                     file_off,
                 })
                 .unwrap();
@@ -625,6 +638,10 @@ impl RfEngineCore {
         self.wal_sync_dir.is_some()
     }
 
+    pub fn is_lightweight_backup_enabled(&self) -> bool {
+        self.lightweight
+    }
+
     pub fn load_region_state(
         &self,
         peer_id: u64,
@@ -748,7 +765,7 @@ pub fn lightweight_restore(
         Some(max_epoch_backward),
     ) {
         Ok((objects, _)) => {
-            if objects.len() == 0 {
+            if objects.is_empty() {
                 None
             } else {
                 Some(objects.last().unwrap().clone())
@@ -994,13 +1011,6 @@ impl PeerData {
         debug_assert_eq!(self.peer_id, batch.peer_id);
         let mut truncated_blocks = vec![];
         for op in &batch.raft_logs {
-            info!(
-                "apply wb peer {} op_idx {} last index {} next index {}",
-                self.peer_id,
-                op.index,
-                self.raft_logs.last_index(),
-                self.raft_logs.last_index() + 1
-            );
             let truncated = self.raft_logs.append(op.clone());
             if !truncated.is_empty() {
                 truncated_blocks.extend(truncated);

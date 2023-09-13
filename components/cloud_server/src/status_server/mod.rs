@@ -705,6 +705,10 @@ impl StatusServer {
         engine: rfengine::RfEngine,
     ) -> hyper::Result<Response<Body>> {
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
+        if !engine.is_lightweight_backup_enabled() {
+            return Ok(bad_request_resp("lightweight backup not enabled"));
+        }
+
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if !query_pairs.contains_key("epoch_id")
@@ -1021,6 +1025,15 @@ impl StatusServer {
             return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body"));
         }
         let backup_config = backup_config.unwrap();
+
+        // Check if lightweight backup enabled.
+        if backup_config.lightweight && !engine.is_lightweight_backup_enabled() {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "lightweight backup not enabled",
+            ));
+        }
+
         let cluster_id = backup_config.cluster_id;
         let mut store_ident = StoreIdent::default();
         let data = engine

@@ -328,7 +328,7 @@ fn merge_store_backup_meta(
     store_backup_meta: StoreBackupMeta,
 ) {
     // Full backup and lightweight backup have manifest.
-    if store_backup_meta.has_manifest() || store_backup_meta.is_lightweight {
+    if store_backup_meta.has_manifest() {
         // remove the old one and add the new one.
         if let Some(index) = cluster_backup_meta
             .stores

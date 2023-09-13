@@ -16,6 +16,7 @@ use std::{
 
 use bytes::Buf;
 use chrono::{DateTime, Utc};
+use engine_traits::ListObjectContent;
 use futures::{future::ok, StreamExt, TryStreamExt};
 use glob::glob;
 use hyper::{
@@ -23,7 +24,7 @@ use hyper::{
     service::{make_service_fn, service_fn},
     Body, HeaderMap, Method, Request, Response, Server, StatusCode,
 };
-use kvengine::dfs::{ListObjectContent, ListObjects, Tagging, STORAGE_CLASS_DEFAULT};
+use kvengine::dfs::{ListObjects, Tagging, STORAGE_CLASS_DEFAULT};
 use rand::Rng;
 use tikv_util::{debug, error, info, time::Instant};
 use tokio::{

@@ -23,7 +23,9 @@ use http::{Request, Uri};
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    dfs::S3Fs, table::InnerKey, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
+    dfs::{Dfs, S3Fs},
+    table::InnerKey,
+    IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{
@@ -787,7 +789,7 @@ impl BackupCluster {
         info!(
             "replay {} wal chunk files {:?} for epoch {}",
             chunk_keys.len(),
-            chunk_keys.clone(),
+            chunk_keys,
             epoch_id
         );
         // Replay WAL chunk one by one to save memory.

@@ -52,6 +52,7 @@ fn start_cluster_and_full_backup(
     let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
         false,
+        false,
         backup_name,
         cluster.get_pd_client().as_ref(),
         backup_ts,

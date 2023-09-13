@@ -254,10 +254,6 @@ impl S3FsCore {
         }
     }
 
-    pub fn get_runtime(&self) -> &Runtime {
-        &self.runtime
-    }
-
     /// list gets a list of file ids(full path) greater than `start_after`, with
     /// optional prefix `prefix`.
     ///

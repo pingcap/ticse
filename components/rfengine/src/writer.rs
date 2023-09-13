@@ -158,7 +158,7 @@ const WAL_MAGIC_NUMBER: u64 = 0xf126b8135c90588e;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u64)]
-pub enum Version {
+pub(crate) enum Version {
     V1 = 1,
     V2 = 2,
 }
@@ -177,13 +177,13 @@ impl Version {
 }
 
 #[derive(PartialEq, Eq, Debug)]
-pub struct WalHeader {
-    pub version: Version,
-    pub epoch_id: u32,
+pub(crate) struct WalHeader {
+    pub(crate) version: Version,
+    pub(crate) epoch_id: u32,
 }
 
 impl WalHeader {
-    pub fn new(version: Version, epoch_id: u32) -> Self {
+    pub(crate) fn new(version: Version, epoch_id: u32) -> Self {
         Self { version, epoch_id }
     }
 }
@@ -200,7 +200,7 @@ impl WalHeader {
         buf.put_u32_le(self.epoch_id);
     }
 
-    pub fn decode(mut buf: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
         if buf.len() < Self::len() {
             return Err(Error::Corruption("WAL header mismatch".to_owned()));
         }
@@ -214,7 +214,7 @@ impl WalHeader {
     }
 }
 
-pub fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
+pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
     let filename = wal_file_name(dir, epoch_id);
     if let Ok(mut file) = File::open(filename) {
         let mut buf = vec![0u8; WalHeader::len()];
@@ -416,19 +416,19 @@ impl WalWriter {
         // record.
         write_eof(&mut self.buf);
 
+        // Check should_rotate or should_chunk after put this write batch to buf avoid
+        // file size overflow.
         let mut rotated_or_chunked = false;
         if !self.is_dfs_writer() {
             if self.should_rotate() {
                 self.rotate()?;
                 rotated_or_chunked = true;
             }
-        } else {
-            if self.should_chunk() {
-                // DFS writer doesn't rotate. Keep the epoch and put in_mem_file to dfs then
-                // increse chunk_id.
-                self.next_chunk();
-                rotated_or_chunked = true;
-            }
+        } else if self.should_chunk() {
+            // dfs writer doesn't rotate. Keep the epoch and put in_mem_file to dfs then
+            // increse chunk_id.
+            self.next_chunk();
+            rotated_or_chunked = true;
         }
 
         let timer = Instant::now_coarse();
