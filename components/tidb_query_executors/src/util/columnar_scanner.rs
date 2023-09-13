@@ -1,8 +1,6 @@
-
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, KeyMode, KvFormat};
 use kvengine::table::columnar::columnar::{
-    Schema, UnionIterator, COLUMN_TYPE_BYTES, COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID,
-    VERSION_COL_ID,
+    Schema, UnionIterator, COLUMN_TYPE_BYTES, COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, VERSION_COL_ID,
 };
 use kvproto::coprocessor::KeyRange;
 use tidb_query_common::Result;
@@ -21,7 +19,12 @@ pub struct ColumnarScanner {
 }
 
 impl ColumnarScanner {
-    pub fn new(schema: Schema, mut iter: UnionIterator, output_offsets: Vec<usize>, start_ts: u64) -> Self {
+    pub fn new(
+        schema: Schema,
+        mut iter: UnionIterator,
+        output_offsets: Vec<usize>,
+        start_ts: u64,
+    ) -> Self {
         if let Some(lower_handle) = iter.lower_handle {
             iter.seek(lower_handle);
         } else {
@@ -112,5 +115,10 @@ pub fn build_columnar_scanner(
     }
     let union_iter =
         snap.new_columnar_iterator(key_range.get_start(), key_range.get_end(), &schema)?;
-    Some(ColumnarScanner::new(schema, union_iter, output_offsets, start_ts))
+    Some(ColumnarScanner::new(
+        schema,
+        union_iter,
+        output_offsets,
+        start_ts,
+    ))
 }

@@ -51,7 +51,12 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         primary_prefix_column_ids: Vec<i64>,
         snap: Option<kvengine::SnapAccess>,
     ) -> Result<Self> {
-        let columnar_scanner = build_columnar_scanner(snap.as_ref(), &key_ranges, &columns_info, storage.get_read_ts());
+        let columnar_scanner = build_columnar_scanner(
+            snap.as_ref(),
+            &key_ranges,
+            &columns_info,
+            storage.get_read_ts(),
+        );
         let is_column_filled = vec![false; columns_info.len()];
         let mut is_key_only = true;
         let mut handle_indices = HandleIndicesVec::new();

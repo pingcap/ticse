@@ -12,7 +12,7 @@ use bytes::Buf;
 use crate::{
     table::{
         columnar::{
-            builder::{Bitmap, COLUMNAR_MAGIC_NUMBER, PACK_TYPE_NULL_BITMAP},
+            builder::{Bitmap, COLUMNAR_MAGIC_NUMBER, PACK_ENTRIES, PACK_TYPE_NULL_BITMAP},
             row_decoder::RowDecoder,
         },
         memtable::SkIterator,
@@ -77,12 +77,21 @@ impl ColumnarFile {
                 // replace the extra handle id with the actual handle id if the table pk is
                 // handle.
                 col_ids[0] = tbl_idx.schema.columns[0].0;
+                let mut pack = Pack::default();
+                pack.columns = Vec::with_capacity(col_ids.len());
+                for column_id in &col_ids {
+                    let column_idx = &tbl_idx.column_indexes[column_id];
+                    let column_pack =
+                        ColumnPack::new_with_capacity(column_idx.col_type, PACK_ENTRIES);
+                    pack.columns.push(column_pack);
+                }
                 return ColumnarFileReader {
                     columnar_file: self.clone(),
                     tbl_idx_off,
                     read_col_ids: col_ids,
                     pack_idx: 0,
-                    current_pack: None,
+                    pack,
+                    pack_valid: false,
                     num_packs,
                     compressed_buf: vec![],
                     row_idx: 0,
@@ -202,7 +211,8 @@ pub struct ColumnarFileReader {
     pub(crate) tbl_idx_off: usize,
     pub(crate) read_col_ids: Vec<i32>,
     pub(crate) pack_idx: usize,
-    pub(crate) current_pack: Option<Pack>,
+    pub(crate) pack: Pack,
+    pub(crate) pack_valid: bool,
     pub(crate) num_packs: usize,
     pub(crate) compressed_buf: Vec<u8>,
     pub(crate) row_idx: usize,
@@ -218,48 +228,44 @@ impl ColumnarReader for ColumnarFileReader {
     fn seek(&mut self, handle: i64) {
         let table_idx = &self.columnar_file.tables[self.tbl_idx_off];
         if table_idx.pack_max_int_handle < handle {
-            self.current_pack = None;
+            self.pack_valid = false;
             return;
         }
         let pack_idx = table_idx
             .pack_int_handles
             .binary_search(&handle)
             .unwrap_or_else(|e| e.saturating_sub(1));
-        if self.current_pack.is_none() || self.pack_idx != pack_idx {
+        if !self.pack_valid || self.pack_idx != pack_idx {
             self.pack_idx = pack_idx;
             self.load_pack();
         }
-        let handle_column = &self.current_pack.as_ref().unwrap().columns[0];
+        let handle_column = &self.pack.columns[0];
         self.row_idx = handle_column.seek_int(handle);
     }
 
     fn next(&mut self) {
-        let current_pack = self.current_pack.as_ref().unwrap();
         self.row_idx += 1;
-        if self.row_idx >= current_pack.columns[0].count {
+        if self.row_idx >= self.pack.columns[0].count {
             self.next_pack();
         }
     }
 
     fn valid(&self) -> bool {
-        self.current_pack.is_some()
+        self.pack_valid
     }
 
     fn get_bytes(&self, col_off: usize) -> &[u8] {
-        let pack = self.current_pack.as_ref().unwrap();
-        let column = &pack.columns[col_off];
+        let column = &self.pack.columns[col_off];
         column.get_bytes(self.row_idx)
     }
 
     fn get_int(&self, col_off: usize) -> i64 {
-        let pack = self.current_pack.as_ref().unwrap();
-        let column = &pack.columns[col_off];
+        let column = &self.pack.columns[col_off];
         column.get_int(self.row_idx)
     }
 
     fn is_null(&self, col_off: usize) -> bool {
-        let pack = self.current_pack.as_ref().unwrap();
-        let column = &pack.columns[col_off];
+        let column = &self.pack.columns[col_off];
         column.is_null(self.row_idx)
     }
 }
@@ -267,9 +273,7 @@ impl ColumnarReader for ColumnarFileReader {
 impl ColumnarFileReader {
     fn load_pack(&mut self) {
         let table_idx = &self.columnar_file.tables[self.tbl_idx_off];
-        let mut pack = Pack::default();
-        pack.columns = Vec::with_capacity(self.read_col_ids.len());
-        for column_id in &self.read_col_ids {
+        for (col_off, column_id) in self.read_col_ids.iter().enumerate() {
             let column_idx = &table_idx.column_indexes[column_id];
             let pack_begin_offset = if self.pack_idx == 0 {
                 column_idx.col_offset
@@ -283,24 +287,24 @@ impl ColumnarFileReader {
                 .read_at(&mut self.compressed_buf, pack_begin_offset as u64)
                 .unwrap();
             let uncompressed_len = (&self.compressed_buf[..4]).get_u32_le() as usize;
-            let mut data = vec![0; uncompressed_len];
+            let column = &mut self.pack.columns[col_off];
+            column.data.resize(uncompressed_len, 0);
             lz4::block::decompress_to_buffer(
                 &self.compressed_buf[4..],
                 Some(uncompressed_len as i32),
-                &mut data,
+                &mut column.data,
             )
             .unwrap();
-            pack.columns
-                .push(ColumnPack::from_bytes(data, column_idx.col_type));
+            column.reload();
         }
-        self.current_pack = Some(pack);
+        self.pack_valid = true;
     }
 
     fn next_pack(&mut self) -> bool {
         self.pack_idx += 1;
         self.row_idx = 0;
         if self.pack_idx == self.num_packs {
-            self.current_pack = None;
+            self.pack_valid = false;
             return false;
         }
         self.load_pack();
@@ -322,6 +326,45 @@ impl ColumnPack {
         let mut column_pack = Self::default();
         column_pack.fixed_size = Self::get_fix_size(col_type);
         column_pack
+    }
+
+    pub fn new_with_capacity(col_type: u8, num_rows: usize) -> Self {
+        let mut column_pack = Self::default();
+        column_pack.fixed_size = Self::get_fix_size(col_type);
+        if column_pack.fixed_size > 0 {
+            column_pack.data.reserve(num_rows * column_pack.fixed_size);
+        } else {
+            column_pack.data.reserve(num_rows * 8);
+            column_pack.offsets.reserve(num_rows * 4);
+        }
+        column_pack
+    }
+
+    pub fn reload(&mut self) {
+        let mut end_off = self.data.len() - 4;
+        self.count = (&self.data[end_off..]).get_u32_le() as usize;
+        let data_len = if self.fixed_size == 0 {
+            let offsets_begin = end_off - self.count * 4;
+            self.offsets.truncate(0);
+            self.offsets
+                .extend_from_slice(&self.data[offsets_begin..end_off]);
+            end_off = offsets_begin;
+            (&self.offsets[self.offsets.len() - 4..]).get_u32_le() as usize
+        } else {
+            self.count * self.fixed_size
+        };
+        if data_len < end_off {
+            let pack_type = self.data[data_len];
+            if pack_type == PACK_TYPE_NULL_BITMAP {
+                let bitmap_begin = data_len + 1;
+                let bitmap_end = bitmap_begin + (self.count + 7) / 8;
+                self.null_bitmap.buf.truncate(0);
+                self.null_bitmap
+                    .buf
+                    .extend_from_slice(&self.data[bitmap_begin..bitmap_end]);
+            }
+        }
+        self.data.truncate(data_len);
     }
 
     pub fn count(&self) -> usize {
@@ -403,11 +446,7 @@ impl ColumnPack {
     }
 
     fn get_fix_size(col_tp: u8) -> usize {
-        match col_tp {
-            COLUMN_TYPE_I64 => 8,
-            COLUMN_TYPE_F64 => 8,
-            _ => 0,
-        }
+        if col_tp == COLUMN_TYPE_I64 { 8 } else { 0 }
     }
 
     pub fn reset(&mut self) {
