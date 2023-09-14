@@ -240,6 +240,7 @@ pub fn backup_cluster_with_ts(
     };
     cluster_backup_meta.set_backup_ts(backup_ts);
     cluster_backup_meta.set_cluster_id(cluster_id);
+    cluster_backup_meta.set_is_lightweight(lightweight);
 
     if !config.skip_keyspace_meta {
         runtime.block_on(backup_pd_keyspace_meta(&config, &mut cluster_backup_meta))?;
@@ -261,7 +262,9 @@ pub fn backup_cluster_with_ts(
     for _ in 0..num_stores {
         match rx.recv().unwrap() {
             Ok(store_backup_meta) => {
-                merge_store_backup_meta(&mut cluster_backup_meta, store_backup_meta);
+                if !lightweight {
+                    merge_store_backup_meta(&mut cluster_backup_meta, store_backup_meta);
+                }
             }
             Err(err) => {
                 errs.push(err);
@@ -327,7 +330,7 @@ fn merge_store_backup_meta(
     cluster_backup_meta: &mut ClusterBackupMeta,
     store_backup_meta: StoreBackupMeta,
 ) {
-    // Full backup and lightweight backup have manifest.
+    // Only full backup has manifest.
     if store_backup_meta.has_manifest() {
         // remove the old one and add the new one.
         if let Some(index) = cluster_backup_meta

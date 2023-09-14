@@ -744,7 +744,8 @@ pub fn lightweight_restore(
     store_id: u64,
     dir: &Path,
     keyspace: Option<u32>,
-) -> Option<String> {
+) -> std::result::Result<u32, String> {
+    // TODO: store_meta should be get from dfs with snapshot backup.
     let store_meta = cluster_backup
         .get_stores()
         .iter()
@@ -752,6 +753,8 @@ pub fn lightweight_restore(
         .expect("store not found");
     // Try to find a snapshot full backup backward `max_epoch_backward` epoch.
     let max_epoch_backward = 100;
+    // TODO: store_meta in cluster_backup should not contains mainifest.
+    // use store_meta.get_wal_chunks()[0].epoch as backup epoch_id
     let start_epoch = store_meta.get_manifest().epoch_id - max_epoch_backward;
     let snapshot = match object_storage.list_objects(
         &snapshot_rlog_key_suffix(start_epoch),
@@ -794,6 +797,18 @@ pub fn lightweight_restore(
             None
         }
     });
+
+    // Fetch store backup meta from object storage.
+    let snap_epoch = parse_epoch_from_snapshot_key(snap_key).unwrap_or(1);
+    let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
+    let store_meta = object_storage
+        .get_objects(vec![(store_meta_key, GetObjectOptions::default())])
+        .map(|data| {
+            let mut meta = StoreBackupMeta::default();
+            meta.merge_from_bytes(data[0].1.chunk()).unwrap();
+            meta
+        })?;
+
     info!("manifest file path: {:?}", manifest_path(dir));
     let manifest_file = OpenOptions::new()
         .create(true)
@@ -801,11 +816,10 @@ pub fn lightweight_restore(
         .write(true)
         .open(manifest_path(dir))
         .unwrap();
-    if store_meta.has_manifest() {
-        persist_change_set(&manifest_file, 0, store_meta.get_manifest()).unwrap();
-    }
 
-    snap_key
+    persist_change_set(&manifest_file, 0, store_meta.get_manifest()).unwrap();
+
+    Ok(snap_epoch)
 }
 
 // If keyspace is none, restore all keyspaces, else, only restore given one.

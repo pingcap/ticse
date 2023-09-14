@@ -126,7 +126,7 @@ impl Manifest {
             );
             let change_set_data = &file_data[..length];
             // TODO: deep analysis crc32c will panic if slice length is 2.
-            if change_set_data.len() < 2 {
+            if change_set_data.len() <= 2 {
                 let data_copy = change_set_data.to_owned();
                 if crc32c::crc32c(&data_copy) != checksum {
                     warn!("manifest file checksum mismatch");

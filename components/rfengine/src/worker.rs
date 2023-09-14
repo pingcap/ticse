@@ -359,12 +359,13 @@ impl Worker {
         backup_meta.set_store_id(engine_id);
 
         let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
-        match self.backup_raft_log_files(&manifest, &mut backup_meta) {
+        match self.backup_raft_log_files(&manifest, &mut backup_meta, true) {
             Ok(obj) => objects.push(obj),
             Err(e) => {
                 return Err(format!("backup raft log failed {:?}", e));
             }
         }
+        let epoch_id = manifest.get_epoch_id();
         backup_meta.set_manifest(manifest);
         let total_size: usize = objects.iter().map(|(_, data)| data.len()).sum();
         info!(
@@ -377,7 +378,12 @@ impl Worker {
         if self.s3fs.is_none() {
             return Err("s3fs is not configured".to_owned());
         }
-        // TODO: start a new thread to upload the snapshot files.
+
+        // Also need snapshot backup_meta.
+        let meta_key = snapshot_store_meta_key(engine_id, epoch_id);
+        let meta_data = backup_meta.write_to_bytes().unwrap();
+        objects.push((meta_key, Bytes::from(meta_data)));
+
         self.s3fs.clone().unwrap().put_objects(objects)?;
 
         Ok(backup_meta)
@@ -403,7 +409,7 @@ impl Worker {
             }
         }
         let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
-        match self.backup_raft_log_files(&manifest, &mut backup_meta) {
+        match self.backup_raft_log_files(&manifest, &mut backup_meta, false) {
             Ok(obj) => objects.push(obj),
             Err(e) => {
                 return Self::backup_callback(
@@ -458,6 +464,7 @@ impl Worker {
         &mut self,
         manifest: &rfenginepb::ChangeSet,
         store_meta: &mut StoreBackupMeta,
+        is_snapshot: bool,
     ) -> Result<(String, Bytes)> {
         let store_id = self.manifest.get_engine_id();
         // keyspace_id -> Vec<(peer_id, RaftLogFile)>
@@ -478,7 +485,11 @@ impl Worker {
                 .and_modify(|k| k.append(&mut files))
                 .or_insert_with(|| files);
         }
-        let object_key = store_raft_log_file_key(store_id, manifest.get_epoch_id());
+        let object_key = if is_snapshot {
+            snapshot_rlog_key(store_id, manifest.get_epoch_id())
+        } else {
+            store_raft_log_file_key(store_id, manifest.get_epoch_id())
+        };
         // Reserve 10MB for `rlog_meta`, which should be enough in most scenarios.
         let mut object = BytesMut::with_capacity(raft_log_size as usize + 10 * 1024 * 1024);
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
@@ -556,7 +567,6 @@ impl Worker {
         let wal_epoch = self.manifest.epoch_id + 1;
         let mut backup_meta = StoreBackupMeta::default();
         backup_meta.set_store_id(engine_id);
-        backup_meta.set_is_lightweight(true);
         // Lightweight backup only save one WAL chunk info in backup meta.
         let mut wal_chunk = WalChunk::default();
         // Save current epoch and WAL file offset.
@@ -565,8 +575,6 @@ impl Worker {
         wal_chunk.set_end_off(task.file_off);
         wal_chunk.set_chunk_id(task.chunk_id);
         backup_meta.mut_wal_chunks().push(wal_chunk);
-        let manifest = self.manifest.to_change_set(true);
-        backup_meta.set_manifest(manifest);
         Self::backup_callback(task, Ok(backup_meta), "lightweight_success", ob_start_time);
     }
 
@@ -646,6 +654,20 @@ pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) 
     format!(
         "{:016x}/e{:08x}/{:016x}_{:016x}.wal",
         store_id, epoch_id, start_off, end_off
+    )
+}
+
+pub(crate) fn snapshot_store_meta_key(store_id: u64, epoch: u32) -> String {
+    format!(
+        "store_backup/snapshots/{:016x}/m{:016x}.meta",
+        store_id, epoch
+    )
+}
+
+pub(crate) fn snapshot_rlog_key(store_id: u64, epoch: u32) -> String {
+    format!(
+        "store_backup/snapshots/{:016x}/r{:016x}.rlog",
+        store_id, epoch
     )
 }
 
@@ -924,7 +946,9 @@ mod tests {
             cs.mut_peers().push(meta_pb);
         }
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker.backup_raft_log_files(&cs, &mut store_meta).unwrap();
+        let (key, object) = worker
+            .backup_raft_log_files(&cs, &mut store_meta, false)
+            .unwrap();
         let raft_file_key = store_raft_log_file_key(engine_id, epoch);
         assert_eq!(raft_file_key, key);
         let mut raft_meta = StoreRaftLogBackupMeta::default();
@@ -1035,7 +1059,9 @@ mod tests {
         }
         // 1. backup
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker.backup_raft_log_files(&cs, &mut store_meta).unwrap();
+        let (key, object) = worker
+            .backup_raft_log_files(&cs, &mut store_meta, false)
+            .unwrap();
         let raft_file_key = store_raft_log_file_key(engine_id, cs.epoch_id);
         assert_eq!(raft_file_key, key);
 

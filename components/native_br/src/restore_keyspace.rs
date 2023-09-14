@@ -23,6 +23,7 @@ use http::{Request, Uri};
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
+    dfs,
     dfs::{Dfs, S3Fs},
     table::InnerKey,
     IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
@@ -640,7 +641,7 @@ impl BackupCluster {
                 store_id,
                 cluster_meta,
                 store_configs.get(&store_id).unwrap(),
-                store.is_lightweight,
+                cluster_meta.is_lightweight,
             )?;
         }
         cluster.load_shards()?;
@@ -663,13 +664,16 @@ impl BackupCluster {
         conf: &TikvConfig,
         is_lightweight: bool,
     ) -> Result<()> {
-        let snapshot_key = if is_lightweight {
-            rfengine::lightweight_restore(
-                self.dfs.clone(),
-                cluster_backup,
-                store_id,
-                Path::new(&conf.raft_store.raftdb_path),
-                None,
+        let snap_epoch = if is_lightweight {
+            Some(
+                rfengine::lightweight_restore(
+                    self.dfs.clone(),
+                    cluster_backup,
+                    store_id,
+                    Path::new(&conf.raft_store.raftdb_path),
+                    None,
+                )
+                .map_err(|x| Error::DfsError(dfs::Error::S3(x)))?,
             )
         } else {
             rfengine::restore(
@@ -685,9 +689,8 @@ impl BackupCluster {
         let rf_engine = TikvServer::init_raft_engine(conf)?;
 
         if is_lightweight {
-            let from_epoch = rfengine::parse_epoch_from_snapshot_key(snapshot_key).unwrap_or(1);
-            // Replay WAL logs from `from_epoch` to backup point.
-            self.replay_wal_logs(store_id, cluster_backup, &rf_engine, from_epoch)
+            // Replay WAL logs from `snap_epoch` to backup point.
+            self.replay_wal_logs(store_id, cluster_backup, &rf_engine, snap_epoch.unwrap())
                 .unwrap();
         }
         self.raft_engines.insert(store_id, rf_engine);
