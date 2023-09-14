@@ -178,7 +178,7 @@ impl Worker {
             dfs_wal_writer.epoch_id += 1;
             dfs_wal_writer.chunk_id = 0;
 
-            self.persist_dfs_chunk(epoch_id, 0, 0).unwrap();
+            self.persist_dfs_chunk(0, 0).unwrap();
         }
 
         let should_snapshot = self.manifest.should_snapshot();
@@ -220,7 +220,6 @@ impl Worker {
                 if let Ok((_, _, chunk_data)) = dfs_wal_writer.write_batch(wb) {
                     let s3fs = self.s3fs.clone();
                     if let Some(data) = chunk_data {
-                        let epoch_id = dfs_wal_writer.epoch_id;
                         let chunk_id = dfs_wal_writer.chunk_id;
                         let file_key = wal_chunk_file_key(
                             store_id,
@@ -231,7 +230,7 @@ impl Worker {
                             error!("failed to create file {} {:?}", file_key, e);
                         }
 
-                        // Save the current WAL offset refering to the async WAL for dfs writer
+                        // Save the current WAL offset refering to the sync WAL for dfs writer
                         // recovering after restart. `chunk_id` is the next chunk id for dfs writer.
                         // Note: file_off is the offset before this wb in the sync WAL file and not
                         // count the last eof block.
@@ -241,8 +240,7 @@ impl Worker {
                             chunk_id,
                             file_off
                         );
-                        self.persist_dfs_chunk(epoch_id, chunk_id, file_off)
-                            .unwrap();
+                        self.persist_dfs_chunk(chunk_id, file_off).unwrap();
                     }
                 }
             }
@@ -290,18 +288,21 @@ impl Worker {
             "{}: epoch {} compact wal file generated {} files takes {:?}",
             engine_id, epoch_id, generated_files, duration,
         );
-        self.manifest.handle_compaction(change_set, false)?;
+        self.manifest.handle_compaction(change_set)?;
         ENGINE_COMPACT_WAL_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         self.compacted_epoch.store(epoch_id, Ordering::SeqCst);
         Ok(())
     }
 
-    fn persist_dfs_chunk(&mut self, epoch_id: u32, chunk_id: u32, chunk_offset: u64) -> Result<()> {
-        let mut cs = self.manifest.to_change_set(false);
-        cs.set_epoch_id(epoch_id);
+    fn persist_dfs_chunk(&mut self, chunk_id: u32, chunk_offset: u64) -> Result<()> {
+        let mut cs = rfenginepb::ChangeSet::default();
+        cs.set_epoch_id(self.manifest.epoch_id);
         cs.set_chunk_id(chunk_id);
         cs.set_chunk_offset(chunk_offset);
-        self.manifest.handle_compaction(cs, true)?;
+
+        self.manifest.chunk_id = chunk_id;
+        self.manifest.chunk_offset = chunk_offset;
+        self.manifest.persist_change_set(cs)?;
         Ok(())
     }
 

@@ -119,15 +119,27 @@ impl Manifest {
                 warn!("manifest file unexpected EOF");
                 break;
             }
+            info!(
+                "manifest init length {} file_data len {}",
+                length,
+                file_data.len()
+            );
             let change_set_data = &file_data[..length];
-            if crc32c::crc32c(change_set_data) != checksum {
+            // TODO: deep analysis crc32c will panic if slice length is 2.
+            if change_set_data.len() < 2 {
+                let data_copy = change_set_data.to_owned();
+                if crc32c::crc32c(&data_copy) != checksum {
+                    warn!("manifest file checksum mismatch");
+                    break;
+                }
+            } else if crc32c::crc32c(change_set_data) != checksum {
                 warn!("manifest file checksum mismatch");
                 break;
             }
             self.offset += length as u64 + 8;
             let mut change_set = rfenginepb::ChangeSet::new();
             change_set.merge_from_bytes(change_set_data).unwrap();
-            self.apply_change_set(&change_set, false)?;
+            self.apply_change_set(&change_set)?;
             file_data = &file_data[length..];
         }
         self.truncate_files();
@@ -135,12 +147,8 @@ impl Manifest {
         Ok(())
     }
 
-    pub(crate) fn handle_compaction(
-        &mut self,
-        cs: rfenginepb::ChangeSet,
-        exclude_peers: bool,
-    ) -> crate::Result<()> {
-        self.apply_change_set(&cs, exclude_peers)?;
+    pub(crate) fn handle_compaction(&mut self, cs: rfenginepb::ChangeSet) -> crate::Result<()> {
+        self.apply_change_set(&cs)?;
         let engine_id = self.get_engine_id();
         if self.epoch_id - self.first_epoch > REWRITE_DIFF {
             info!("{}: rewrite manifest epoch: {}", engine_id, self.epoch_id);
@@ -154,16 +162,12 @@ impl Manifest {
         Ok(())
     }
 
-    fn persist_change_set(&mut self, cs: rfenginepb::ChangeSet) -> io::Result<()> {
+    pub(crate) fn persist_change_set(&mut self, cs: rfenginepb::ChangeSet) -> io::Result<()> {
         self.offset = persist_change_set(&self.file, self.offset, &cs)?;
         Ok(())
     }
 
-    fn apply_change_set(
-        &mut self,
-        cs: &rfenginepb::ChangeSet,
-        exclude_peers: bool,
-    ) -> crate::Result<()> {
+    fn apply_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> crate::Result<()> {
         // If only WAL chunk updated, epoch_id will not change.
         assert!(cs.epoch_id >= self.epoch_id);
         self.epoch_id = cs.epoch_id;
@@ -171,9 +175,6 @@ impl Manifest {
         self.chunk_offset = cs.chunk_offset;
         if self.first_epoch == 0 {
             self.first_epoch = cs.epoch_id;
-        }
-        if exclude_peers {
-            return Ok(());
         }
         for peer_meta_pb in cs.get_peers() {
             let peer_meta = self
