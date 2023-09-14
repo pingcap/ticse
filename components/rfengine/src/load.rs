@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
-use tikv_util::info;
+use tikv_util::{debug, info};
 
 use crate::{log_batch::RaftLogOp, manifest::Manifest, *};
 
@@ -96,7 +96,7 @@ impl RfEngineCore {
                 && sync_batch_idx <= async_batch_cnt
             {
                 tx_write |= WRITE_DFS_WAL;
-                info!(
+                debug!(
                     "replay WAL log to chunk WAL from chunk_offset to offset {} -> {}",
                     chunk_offset, sync_offset
                 );
@@ -104,7 +104,7 @@ impl RfEngineCore {
 
             if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt {
                 tx_write |= WRITE_ASYNC_WAL;
-                info!("replay WAL log to async WAL to offset {}", sync_offset);
+                debug!("replay WAL log to async WAL to offset {}", sync_offset);
             }
 
             let mut wb = if tx_write != 0 {

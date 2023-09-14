@@ -16,7 +16,7 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes};
 use file_system::open_direct_file;
-use tikv_util::{info, time::Instant};
+use tikv_util::{debug, time::Instant};
 
 use crate::{write_batch::PeerBatch, *};
 
@@ -416,6 +416,8 @@ impl WalWriter {
         if !self.is_dfs_writer() {
             if self.should_rotate() {
                 self.rotate()?;
+                // Writer epoch increased, also need update epoch_id in buf
+                self.buf.as_mut().put_u32_le(self.epoch_id);
                 rotated_or_chunked = true;
             }
         } else if self.should_chunk() {
@@ -452,7 +454,7 @@ impl WalWriter {
         } else {
             (0, 0)
         };
-        info!(
+        debug!(
             "writer type {:?} wal epoch {} chunk {} file_size {} file_cap {} len {} file_off {}",
             self.writer_type,
             self.epoch_id,

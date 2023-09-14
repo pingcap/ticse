@@ -162,9 +162,23 @@ impl Worker {
         // Increase epoch id and reset chunk_id and chunk_offset for dfs_wal_writer
         // after rotating.
         if let Some(dfs_wal_writer) = self.dfs_wal_writer.as_mut() {
-            dfs_wal_writer.next_chunk();
+            let data = dfs_wal_writer.next_chunk().unwrap();
+            let s3fs = self.s3fs.clone();
+            let store_id = self.manifest.get_engine_id();
+            let file_key = wal_chunk_file_key(
+                store_id,
+                dfs_wal_writer.epoch_id,
+                dfs_wal_writer.chunk_id - 1, // chunk_id increased in next_chunk
+            );
+            if let Err(e) = s3fs.unwrap().put_objects(vec![(file_key.clone(), data)]) {
+                error!("failed to create file {} {:?}", file_key, e);
+            }
+
+            assert_eq!(dfs_wal_writer.epoch_id, epoch_id);
             dfs_wal_writer.epoch_id += 1;
             dfs_wal_writer.chunk_id = 0;
+
+            self.persist_dfs_chunk(epoch_id, 0, 0).unwrap();
         }
 
         let should_snapshot = self.manifest.should_snapshot();
@@ -206,6 +220,7 @@ impl Worker {
                 if let Ok((_, _, chunk_data)) = dfs_wal_writer.write_batch(wb) {
                     let s3fs = self.s3fs.clone();
                     if let Some(data) = chunk_data {
+                        let epoch_id = dfs_wal_writer.epoch_id;
                         let chunk_id = dfs_wal_writer.chunk_id;
                         let file_key = wal_chunk_file_key(
                             store_id,
@@ -226,7 +241,8 @@ impl Worker {
                             chunk_id,
                             file_off
                         );
-                        self.persist_dfs_chunk(chunk_id, file_off).unwrap();
+                        self.persist_dfs_chunk(epoch_id, chunk_id, file_off)
+                            .unwrap();
                     }
                 }
             }
@@ -244,6 +260,9 @@ impl Worker {
         })?;
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);
+        // Reserve the chunk id and offset.
+        change_set.set_chunk_id(self.manifest.chunk_id);
+        change_set.set_chunk_offset(self.manifest.chunk_offset);
         let mut generated_files = 0;
         for (_, mut peer_batch) in batch.peers {
             let mut peer_meta_pb = rfenginepb::PeerMeta::default();
@@ -277,8 +296,9 @@ impl Worker {
         Ok(())
     }
 
-    fn persist_dfs_chunk(&mut self, chunk_id: u32, chunk_offset: u64) -> Result<()> {
+    fn persist_dfs_chunk(&mut self, epoch_id: u32, chunk_id: u32, chunk_offset: u64) -> Result<()> {
         let mut cs = self.manifest.to_change_set(false);
+        cs.set_epoch_id(epoch_id);
         cs.set_chunk_id(chunk_id);
         cs.set_chunk_offset(chunk_offset);
         self.manifest.handle_compaction(cs, true)?;
