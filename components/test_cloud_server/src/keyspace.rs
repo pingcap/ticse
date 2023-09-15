@@ -347,6 +347,33 @@ impl ClusterKeyspaceClient {
         }
         Ok(cnt)
     }
+
+    pub async fn drop_table(&mut self, keyspace_id: u32, table_id: i64) -> Result<()> {
+        // Block writes to the keyspace.
+        let lock = self.keyspace_manager.get_keyspace_lock(keyspace_id);
+        let guard = lock.mutex_lock().await;
+
+        // Set unavailable to block writes to this table.
+        let keyspace = self
+            .keyspace_manager
+            .get_keyspace_meta(keyspace_id)
+            .unwrap();
+        let previous_available = keyspace.get_table(table_id).unwrap().set_available(false);
+        if !previous_available {
+            return Ok(());
+        }
+
+        // Downgrade to allow writes to others tables.
+        let _guard = guard.downgrade();
+
+        let start_key = make_key(keyspace_id, table_id, &[]);
+        let end_key = make_key(keyspace_id, table_id + 1, &[]);
+        self.keyspace_manager
+            .ref_stores()
+            .destroy_range(keyspace_id, &start_key, &end_key);
+        self.inner.unsafe_destroy_range(start_key..end_key).await?;
+        Ok(())
+    }
 }
 
 const TABLE_PREFIX: &[u8] = b"t";
@@ -442,5 +469,10 @@ impl KeyspaceRefStores {
         let target_ref_store = self.get_keyspace_ref_store(keyspace_id);
         let mut target_ref_store = target_ref_store.lock().unwrap();
         target_ref_store.ingest(ref_store);
+    }
+
+    pub fn destroy_range(&self, keyspace_id: u32, start: &[u8], end: &[u8]) {
+        let ref_store = self.get_keyspace_ref_store(keyspace_id);
+        ref_store.lock().unwrap().destroy_range(start, end);
     }
 }

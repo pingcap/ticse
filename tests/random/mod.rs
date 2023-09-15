@@ -56,6 +56,7 @@ lazy_static::lazy_static! {
     pub static ref LOAD_DATA_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref KEYSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref TABLE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref DROP_TABLE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref MANUAL_MAJOR_COMPACT_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
@@ -417,6 +418,35 @@ pub fn spawn_create_keyspace(
             TABLE_COUNTER.fetch_add(initial_table_count, Ordering::Relaxed);
         }
         info!("create keyspace thread exit");
+    })
+}
+
+pub fn spawn_drop_table(
+    mut client: ClusterKeyspaceClient,
+    timeout: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let start_time = Instant::now();
+        while start_time.saturating_elapsed() < timeout {
+            let random = || {
+                let mut rng = rand::thread_rng();
+                let keyspace_id = client.keyspace_manager().get_zipf_random_keyspace(&mut rng);
+                let table_id = client
+                    .keyspace_manager()
+                    .get_random_available_table(keyspace_id, &mut rng);
+                (keyspace_id, table_id)
+            };
+            let (keyspace_id, table_id) = random();
+            let table_id = match table_id {
+                Some(table_id) => table_id,
+                None => continue,
+            };
+
+            client.drop_table(keyspace_id, table_id).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            DROP_TABLE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        }
+        info!("drop table thread exit");
     })
 }
 

@@ -39,22 +39,7 @@ impl TableMeta {
         self.is_available.load(Ordering::SeqCst)
     }
 
-    pub fn set_available(&self, is_available: bool) {
-        self.is_available.store(is_available, Ordering::SeqCst);
-    }
-
-    /// Operation sequence:
-    ///
-    /// 1. Acquire write lock of `keyspace.write`. To block write operations.
-    ///
-    /// 2. Call `table.set_available(false)`.
-    ///
-    /// 3. Downgrade write lock to read lock. To block restore operations.
-    ///
-    /// 4. Call `table.destroy_table`.
-    ///
-    /// 5. Release read lock.
-    pub fn destroy_table(&mut self) {
-        // TODO:
+    pub fn set_available(&self, is_available: bool) -> bool {
+        self.is_available.swap(is_available, Ordering::SeqCst)
     }
 }
