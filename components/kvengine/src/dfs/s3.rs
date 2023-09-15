@@ -578,9 +578,9 @@ impl S3FsCore {
         }
     }
 
-    /// Copy object from `source_file_id` to `target_file_id`.
+    /// Copy object from `source_key` to `target_key`.
     ///
-    /// `source_file_id` and `target_file_id` can be the same. And it's the only
+    /// `source_key` and `target_key` can be the same. And it's the only
     /// way to update the object creation timestamp, which is used for
     /// expiration rules of lifecycle.
     ///
@@ -590,20 +590,19 @@ impl S3FsCore {
     /// only AWS S3 support storage class.
     pub async fn copy_object(
         &self,
-        source_file_id: u64,
-        target_file_id: u64,
+        source_key: String,
+        target_key: String,
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
         let mut retry_cnt = 0;
         let mut copied = false;
-        let source_key = format!("{}/{}", self.bucket, self.file_key(source_file_id));
-        let target_key = self.file_key(target_file_id);
+        let source_key_with_bucket = format!("{}/{}", self.bucket, source_key);
 
         loop {
             if !copied {
                 let mut req = self.new_request("PUT", &target_key);
-                req.add_header("x-amz-copy-source", &source_key);
+                req.add_header("x-amz-copy-source", &source_key_with_bucket);
                 req.add_header("x-amz-metadata-directive", "REPLACE");
                 if let Some(target_tagging) = target_tagging {
                     req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
@@ -615,7 +614,7 @@ impl S3FsCore {
                     } else {
                         debug!(
                             "{} ignore target_storage_class {} which is not supported by {}",
-                            target_file_id, target_storage_class, self.hostname
+                            target_key, target_storage_class, self.hostname
                         );
                     }
                 }
@@ -625,14 +624,14 @@ impl S3FsCore {
                         let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
                         warn!(
                             "retry copy file {}, retry count {}, retry after {}ms, err {:?}",
-                            target_file_id, retry_cnt, retry_sleep, err,
+                            target_key, retry_cnt, retry_sleep, err,
                         );
                         tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
                         continue;
                     } else {
                         let err_msg = format!(
                             "failed to copy file {} from {}, reach max retry count {}, err {:?}",
-                            target_file_id, source_file_id, MAX_RETRY_COUNT, err,
+                            target_key, source_key, MAX_RETRY_COUNT, err,
                         );
                         error!("{}", err_msg);
                         return Err(dfs::Error::S3(err_msg));
@@ -660,13 +659,13 @@ impl S3FsCore {
                 if retry_cnt < MAX_RETRY_COUNT {
                     retry_cnt += 1;
                     let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                    warn!("retry tagging file {}, error {:?}", target_file_id, &err);
+                    warn!("retry tagging file {}, error {:?}", target_key, &err);
                     tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
                     continue;
                 } else {
                     let err_msg = format!(
                         "failed to tagging file {}, reach max retry count {}, err {:?}",
-                        target_file_id, MAX_RETRY_COUNT, err,
+                        target_key, MAX_RETRY_COUNT, err,
                     );
                     error!("{}", err_msg);
                     return Err(dfs::Error::S3(err_msg));
@@ -709,8 +708,8 @@ impl S3FsCore {
         if self.is_removed(file_id).await? {
             let empty_tagging = Tagging::default();
             self.copy_object(
-                file_id,
-                file_id,
+                self.file_key(file_id),
+                self.file_key(file_id),
                 Some(&empty_tagging),
                 Some(STORAGE_CLASS_DEFAULT),
             )
