@@ -439,14 +439,14 @@ impl Engine {
         }
     }
 
-    pub fn get_managed_safe_ts(&self,key: &[u8])-> u64{
+    pub fn get_managed_safe_ts(&self, key: &[u8]) -> u64 {
         // Api v1 key.
         let gc_safe_point_ts = load_u64(&self.managed_safe_ts);
         debug!(
-                    "Get gc safe point v1, key:{:?}, gc safepoint:{}",
-                    log_wrappers::Value::key(key),
-                    gc_safe_point_ts,
-                );
+            "Get gc safe point v1, key:{:?}, gc safepoint:{}",
+            log_wrappers::Value::key(key),
+            gc_safe_point_ts,
+        );
         gc_safe_point_ts
     }
 
@@ -462,11 +462,11 @@ impl Engine {
                     match keyspace_sp_ts {
                         None => {
                             if self.opts.block_safe_point_back_v1 {
-                                return 0
+                                return 0;
                             }
                             // Api v1 key.
                             self.get_managed_safe_ts(key)
-                        },
+                        }
                         Some(ks2sp) => {
                             let ks_gc_sp = *ks2sp.value();
                             debug!(
