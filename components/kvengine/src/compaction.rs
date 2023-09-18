@@ -439,7 +439,7 @@ impl Engine {
         }
     }
 
-    pub fn get_managed_safe_ts(&self)-> u64{
+    pub fn get_managed_safe_ts(&self,key: &[u8])-> u64{
         // Api v1 key.
         let gc_safe_point_ts = load_u64(&self.managed_safe_ts);
         debug!(
@@ -465,7 +465,7 @@ impl Engine {
                                 return 0
                             }
                             // Api v1 key.
-                            self.get_managed_safe_ts()
+                            self.get_managed_safe_ts(key)
                         },
                         Some(ks2sp) => {
                             let ks_gc_sp = *ks2sp.value();
@@ -480,12 +480,12 @@ impl Engine {
                     }
                 } else {
                     // Api v1 key.
-                    self.get_managed_safe_ts()
+                    self.get_managed_safe_ts(key)
                 }
             }
             None => {
                 // Api v1 key.
-                self.get_managed_safe_ts()
+                self.get_managed_safe_ts(key)
             }
         }
     }
