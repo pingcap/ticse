@@ -15,7 +15,7 @@ use std::{
 };
 
 use api_version::ApiV2;
-use bytes::Bytes;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use file_system::{IoRateLimitMode, IoRateLimiter};
@@ -37,7 +37,7 @@ use kvproto::{
 use pd_client::{pd_control::PdControl, PdClient};
 use protobuf::Message;
 use raft::eraftpb;
-use rfengine::RfEngine;
+use rfengine::{decompress_lz4, ChunkHeader, CompressionType, RfEngine};
 use rfenginepb::{ClusterBackupMeta, WalChunk};
 use rfstore::store::{state::RaftState, ApplyMsgs, PreprocessContext, StoreMsg};
 use security::SecurityConfig;
@@ -668,6 +668,7 @@ impl BackupCluster {
             Some(
                 rfengine::lightweight_restore(
                     self.dfs.clone(),
+                    &self.dfs.get_prefix(),
                     cluster_backup,
                     store_id,
                     Path::new(&conf.raft_store.raftdb_path),
@@ -714,10 +715,6 @@ impl BackupCluster {
             .find(|x| x.store_id == store_id)
             .expect("store not found");
         let wal_chunk_meta = &store_meta.get_wal_chunks()[0];
-        let manifest = store_meta.get_manifest();
-        info!("store {} manifest {:?}", store_id, manifest);
-        let mut replay_finished: bool;
-        let mut last_replayed_count: usize;
         loop {
             let scan_prefix = rfengine::wal_chunk_file_prefix(store_id, replay_epoch);
             let scan_start = rfengine::wal_chunk_file_suffix(0);
@@ -728,9 +725,7 @@ impl BackupCluster {
 
             match self.dfs.list_objects("", Some(&scan_prefix), None) {
                 Ok((chunks, _)) => {
-                    last_replayed_count = chunks.len();
-                    replay_finished =
-                        self.replay_wal_chunks(chunks, rf, replay_epoch, wal_chunk_meta)?;
+                    self.replay_wal_chunks(store_id, chunks, rf, replay_epoch, wal_chunk_meta)?;
                 }
                 Err(err) => {
                     error!("list wal chunk files failed: {:?}", err);
@@ -743,80 +738,103 @@ impl BackupCluster {
             }
         }
 
-        if !replay_finished {
-            // TODO: fetch WAL chunk from server if last chunk has
-            // not flushed to DFS.
-            // Fetch from server with <replay_epoch, last_replayed_count(chunk_id),
-            // chunk_offset>.
-            let pd_client = self.pd_client.clone();
-            let store = pd_client.get_store(store_id).unwrap();
-            info!(
-                "get store {} meta {:?} from pd to fetch last wal chunk",
-                store_id, store
-            );
-            let runtime = self.dfs.get_runtime();
-            let epoch_id = replay_epoch - 1;
-            let chunk_offset = wal_chunk_meta.get_end_off();
-            let last_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
-                store,
-                epoch_id,
-                last_replayed_count as u32,
-                chunk_offset,
-            ))?;
-            rf.replay_wal_file(last_chunk, epoch_id, chunk_offset)?;
-            return Ok(());
-        }
         Ok(())
     }
 
     fn replay_wal_chunks(
         &mut self,
+        store_id: u64,
         chunks: Vec<ListObjectContent>,
         rf: &RfEngine,
         epoch_id: u32,
         wal_chunk_meta: &WalChunk,
-    ) -> Result<bool> {
-        let mut replay_finished = false;
+    ) -> Result<()> {
         let dfs_prefix = format!("{}/", self.dfs.get_prefix());
         let chunk_keys = chunks
             .into_iter()
             .map(|chunk| {
-                chunk
-                    .key
-                    .as_str()
-                    .strip_prefix(&dfs_prefix)
-                    .unwrap_or_default()
-                    .to_string()
+                (
+                    chunk
+                        .key
+                        .as_str()
+                        .strip_prefix(&dfs_prefix)
+                        .unwrap_or_default()
+                        .to_string(),
+                    GetObjectOptions::default(),
+                )
             })
             .collect::<Vec<_>>();
+        // Assemble WAL chunks in memory.
+        let mut chunk_objects = self.dfs.get_objects(chunk_keys).unwrap();
+        // Sort objects by chunk_id.
+        chunk_objects.sort_by(|a, b| a.0.cmp(&b.0));
         info!(
-            "replay {} wal chunk files {:?} for epoch {}",
-            chunk_keys.len(),
-            chunk_keys,
-            epoch_id
+            "wal chunk files in epoch {} {:?}",
+            epoch_id,
+            chunk_objects
+                .iter()
+                .map(|o| o.0.clone())
+                .collect::<Vec<_>>()
         );
-        // Replay WAL chunk one by one to save memory.
-        for (idx, key) in chunk_keys.iter().enumerate() {
-            info!("reply wal chunk file {}", key);
-            let mut chunk_file = self
-                .dfs
-                .get_objects(vec![(key.to_string(), GetObjectOptions::default())])
-                .unwrap();
-            assert_eq!(chunk_file.len(), 1);
-            let end_offset = if wal_chunk_meta.get_epoch() == epoch_id
-                && idx == wal_chunk_meta.get_chunk_id() as usize
-            {
-                // This is the last chunk to replay.
-                replay_finished = true;
-                wal_chunk_meta.get_end_off()
-            } else {
-                0
+        let mut epoch_wal = BytesMut::new();
+        for (_, chunk) in chunk_objects.into_iter() {
+            // Read chunk header.
+            let header = ChunkHeader::decode(chunk.slice(0..ChunkHeader::len()).chunk())
+                .map_err(|err| Error::RfEngine(err))?;
+            let decompressed_data = match header.compression_type {
+                CompressionType::Lz4Compression => Bytes::from(
+                    decompress_lz4(chunk.slice(ChunkHeader::len()..).chunk())
+                        .map_err(|err| Error::RfEngine(rfengine::Error::from(err)))?,
+                ),
+                CompressionType::NoCompression => chunk.slice(ChunkHeader::len()..),
             };
-
-            rf.replay_wal_file(chunk_file.remove(0).1, epoch_id, end_offset)?;
+            epoch_wal.put(decompressed_data);
         }
 
-        Ok(replay_finished)
+        let backup_epoch = wal_chunk_meta.get_epoch();
+        let backup_end_off = wal_chunk_meta.get_end_off();
+        info!(
+            "assemble wal from chunks done, epoch {} wal size {} backup end_off {}",
+            epoch_id,
+            epoch_wal.len(),
+            backup_end_off
+        );
+        let end_offset = if backup_epoch == epoch_id && backup_end_off <= epoch_wal.len() as u64 {
+            // Replay finished.
+            backup_end_off
+        } else if backup_epoch == epoch_id {
+            // Need fetch the last chunk from server then append fetched data to epoch_wal.
+            let pd_client = self.pd_client.clone();
+            let store = pd_client.get_store(store_id).unwrap();
+            let runtime = self.dfs.get_runtime();
+            let last_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
+                store,
+                epoch_id,
+                epoch_wal.len() as u64,
+                backup_end_off,
+            ))?;
+            info!(
+                "fetched last wal chunk start_off {} end_off {} data len {}",
+                epoch_wal.len(),
+                backup_end_off,
+                last_chunk.len()
+            );
+            epoch_wal.extend(last_chunk);
+            epoch_wal.len() as u64
+        } else {
+            // This is a previous epoch, replay all chunks.
+            0
+        };
+
+        info!(
+            "replay wal chunk file for epoch {} size {} end_offset {}",
+            epoch_id,
+            epoch_wal.len(),
+            end_offset
+        );
+        rf.replay_wal_file(epoch_wal.freeze(), epoch_id, end_offset)?;
+
+        Ok(())
     }
 
     // Take all raw metas to release memory.
@@ -2004,12 +2022,12 @@ fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegio
 async fn fetch_rfengine_wal_chunk(
     store: Store,
     epoch_id: u32,
-    chunk_id: u32,
-    chunk_offset: u64,
+    start_off: u64,
+    end_off: u64,
 ) -> Result<Bytes> {
     let uri = Uri::from_str(&format!(
-        "http://{}/rfengine/wal_chunk?epoch_id={}&chunk_id={}&chunk_offset={}",
-        &store.status_address, epoch_id, chunk_id, chunk_offset
+        "http://{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
+        &store.status_address, epoch_id, start_off, end_off
     ))
     .unwrap();
     let req = Request::get(uri).body(Body::empty()).unwrap();

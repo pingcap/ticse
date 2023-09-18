@@ -30,8 +30,6 @@ pub(crate) struct Manifest {
     pub(crate) peers: HashMap<u64, PeerMetaFiles>,
     pub(crate) offset: u64,
     pub(crate) engine_id: Arc<AtomicU64>,
-    pub(crate) chunk_id: u32,
-    pub(crate) chunk_offset: u64,
     first_epoch: u32,
 }
 
@@ -102,8 +100,6 @@ impl Manifest {
             peers: HashMap::new(),
             offset: 0,
             first_epoch: 0,
-            chunk_id: 0,
-            chunk_offset: 0,
         };
         manifest.init()?;
         Ok(manifest)
@@ -119,20 +115,8 @@ impl Manifest {
                 warn!("manifest file unexpected EOF");
                 break;
             }
-            info!(
-                "manifest init length {} file_data len {}",
-                length,
-                file_data.len()
-            );
             let change_set_data = &file_data[..length];
-            // TODO: deep analysis crc32c will panic if slice length is 2.
-            if change_set_data.len() <= 2 {
-                let data_copy = change_set_data.to_owned();
-                if crc32c::crc32c(&data_copy) != checksum {
-                    warn!("manifest file checksum mismatch");
-                    break;
-                }
-            } else if crc32c::crc32c(change_set_data) != checksum {
+            if crc32c::crc32c(change_set_data) != checksum {
                 warn!("manifest file checksum mismatch");
                 break;
             }
@@ -162,17 +146,14 @@ impl Manifest {
         Ok(())
     }
 
-    pub(crate) fn persist_change_set(&mut self, cs: rfenginepb::ChangeSet) -> io::Result<()> {
+    fn persist_change_set(&mut self, cs: rfenginepb::ChangeSet) -> io::Result<()> {
         self.offset = persist_change_set(&self.file, self.offset, &cs)?;
         Ok(())
     }
 
     fn apply_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> crate::Result<()> {
-        // If only WAL chunk updated, epoch_id will not change.
-        assert!(cs.epoch_id >= self.epoch_id);
+        assert!(cs.epoch_id > self.epoch_id);
         self.epoch_id = cs.epoch_id;
-        self.chunk_id = cs.chunk_id;
-        self.chunk_offset = cs.chunk_offset;
         if self.first_epoch == 0 {
             self.first_epoch = cs.epoch_id;
         }
@@ -219,8 +200,6 @@ impl Manifest {
     pub(crate) fn to_change_set(&self, exclude_tombstone: bool) -> rfenginepb::ChangeSet {
         let mut cs = rfenginepb::ChangeSet::default();
         cs.epoch_id = self.epoch_id;
-        cs.chunk_id = self.chunk_id;
-        cs.chunk_offset = self.chunk_offset;
         for (&peer_id, peer_meta) in &self.peers {
             if exclude_tombstone && peer_meta.truncated_idx == TRUNCATE_ALL_INDEX {
                 continue;
@@ -288,8 +267,9 @@ impl Manifest {
         self.engine_id.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn should_snapshot(&self) -> bool {
-        self.epoch_id - self.first_epoch > REWRITE_DIFF
+    pub(crate) fn should_snapshot(&self, epoch_id: u32) -> bool {
+        info!("should_snapshot {} {}", epoch_id, self.first_epoch);
+        epoch_id - self.first_epoch > REWRITE_DIFF
     }
 }
 

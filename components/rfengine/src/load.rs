@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
-use tikv_util::{debug, info};
+use tikv_util::info;
 
 use crate::{log_batch::RaftLogOp, manifest::Manifest, *};
 
@@ -29,49 +29,20 @@ impl RfEngineCore {
         let mut wal_offset = 0;
         let mut async_offset = 0;
         if wal_exists(self.wal_dir(), epoch_id) {
-            (wal_offset, async_offset) =
-                self.load_wal_file(epoch_id, true, manifest.chunk_offset)?;
+            (wal_offset, async_offset) = self.load_wal_file(epoch_id, true)?;
         }
         while wal_exists(self.wal_dir(), epoch_id + 1) {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
             epoch_id += 1;
-            let (offset, _) = self.load_wal_file(epoch_id, false, 0)?;
+            let (offset, _) = self.load_wal_file(epoch_id, false)?;
             wal_offset = offset;
         }
         let mut writer = self.writer.lock().unwrap();
-        // Delete the following 7 lines and function get_wal_header at the next wal
-        // upgrade.
-        if !self.is_empty() {
-            match self.get_wal_header(epoch_id) {
-                Ok(wal_header) => writer.version = wal_header.version,
-                Err(Error::Eof) => {}
-                Err(e) => return Err(e),
-            };
-        }
         writer.open_file(epoch_id, wal_offset)?;
         Ok(async_offset)
     }
 
-    pub(crate) fn get_wal_header(&self, mut epoch_id: u32) -> Result<WalHeader> {
-        loop {
-            match check_wal_header(self.wal_dir(), epoch_id) {
-                Ok(wal_header) => {
-                    return Ok(wal_header);
-                }
-                Err(Error::Eof) => {
-                    epoch_id -= 1;
-                }
-                Err(e) => return Err(e),
-            };
-        }
-    }
-
-    pub(crate) fn load_wal_file(
-        &mut self,
-        epoch_id: u32,
-        load_async: bool,
-        chunk_offset: u64,
-    ) -> Result<(u64, u64)> {
+    pub(crate) fn load_wal_file(&mut self, epoch_id: u32, load_async: bool) -> Result<(u64, u64)> {
         info!("load wal {}", epoch_id);
         let mut async_batch_cnt = 0;
         let mut async_offset = 0;
@@ -83,31 +54,10 @@ impl RfEngineCore {
             async_offset = async_it.offset;
         }
         let mut sync_batch_idx = 0;
-        let mut last_sync_offset = 0;
         let mut it = WalIterator::new(self.wal_dir().to_path_buf(), epoch_id);
-        it.iterate_batch(|data, sync_offset| {
+        it.iterate_batch(|data, _| {
             sync_batch_idx += 1;
-
-            let mut tx_write = 0;
-
-            if self.is_lightweight_backup_enabled()
-                && load_async
-                && sync_offset > chunk_offset
-                && sync_batch_idx <= async_batch_cnt
-            {
-                tx_write |= WRITE_DFS_WAL;
-                debug!(
-                    "replay WAL log to chunk WAL from chunk_offset to offset {} -> {}",
-                    chunk_offset, sync_offset
-                );
-            }
-
-            if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt {
-                tx_write |= WRITE_ASYNC_WAL;
-                debug!("replay WAL log to async WAL to offset {}", sync_offset);
-            }
-
-            let mut wb = if tx_write != 0 {
+            let mut wb = if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt {
                 Some(WriteBatch::new())
             } else {
                 None
@@ -122,16 +72,8 @@ impl RfEngineCore {
                 }
             });
             if let Some(wb) = wb {
-                self.task_sender
-                    .send(Task::Write {
-                        wb,
-                        tx: tx_write,
-                        file_off: last_sync_offset,
-                    })
-                    .unwrap();
+                self.task_sender.send(Task::Write { wb }).unwrap();
             }
-
-            last_sync_offset = sync_offset;
         })?;
         info!("load wal done, it.offset {}", it.offset);
         Ok((it.offset, async_offset))
@@ -170,7 +112,7 @@ impl RfEngineCore {
         last: u64,
     ) -> Result<()> {
         let rlog_filename = raft_log_file_name(&self.dir, peer_id, first, last);
-        let bin = fs::read(rlog_filename)?;
+        let bin = fs::read(rlog_filename.clone())?;
         // See format in Worker::write_raft_log_file
         let header = RlogHeader::decode(bin.as_slice())?;
         let mut data = &bin[RlogHeader::len()..];

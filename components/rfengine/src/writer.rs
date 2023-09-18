@@ -2,21 +2,21 @@
 
 use std::{
     alloc::{self, Layout},
-    cmp,
+    cmp, fs,
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom},
     os::unix::prelude::FileExt,
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc, RwLock,
+        Arc,
     },
 };
 
 use bytes::{Buf, BufMut, Bytes};
 use file_system::open_direct_file;
-use tikv_util::{debug, time::Instant};
+use tikv_util::time::Instant;
 
 use crate::{write_batch::PeerBatch, *};
 
@@ -187,7 +187,7 @@ impl WalHeader {
 }
 
 impl WalHeader {
-    pub const fn len() -> usize {
+    pub(crate) const fn len() -> usize {
         DmaBuffer::DMA_ALIGN
     }
 
@@ -245,14 +245,6 @@ pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
     Err(Error::Eof)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u64)]
-pub(crate) enum WriterType {
-    Sync = 1,
-    Async = 2,
-    Dfs = 3,
-}
-
 pub(crate) struct WalWriter {
     dir: PathBuf,
     pub(crate) version: Version,
@@ -260,7 +252,6 @@ pub(crate) struct WalWriter {
     pub(crate) epoch_id: u32,
     pub(crate) wal_size: usize,
     fd: Option<File>,
-    in_mem_file: Option<RwLock<Vec<u8>>>,
     buf: DmaBuffer,
     // batch_buf is unformatted data.
     batch_buf: DmaBuffer,
@@ -268,8 +259,7 @@ pub(crate) struct WalWriter {
     // file_off is always aligned.
     pub(crate) file_off: u64,
     pub(crate) compacted_epoch: Arc<AtomicU32>,
-    pub(crate) writer_type: WriterType,
-    pub(crate) chunk_id: u32,
+    pub(crate) is_async: bool,
 }
 
 impl WalWriter {
@@ -278,8 +268,7 @@ impl WalWriter {
         wal_size: usize,
         compression_threshold: usize,
         compacted_epoch: Arc<AtomicU32>,
-        writer_type: WriterType,
-        chunk_id: Option<u32>,
+        is_async: bool,
     ) -> Self {
         let version = if compression_threshold == 0 {
             Version::V1
@@ -292,7 +281,6 @@ impl WalWriter {
         unsafe {
             buf.advance_mut(BATCH_HEADER_SIZE);
         }
-
         Self {
             dir: dir.to_path_buf(),
             version,
@@ -300,39 +288,24 @@ impl WalWriter {
             epoch_id: 0,
             wal_size: DmaBuffer::aligned_len(wal_size),
             fd: None,
-            in_mem_file: None,
             buf,
             batch_buf: DmaBuffer::new(INITIAL_BUF_SIZE),
             compression_threshold,
             file_off: 0,
             compacted_epoch,
-            writer_type,
-            chunk_id: chunk_id.unwrap_or_default(),
+            is_async,
         }
     }
 
     pub(crate) fn open_file(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
         self.epoch_id = epoch_id;
         self.file_off = file_off;
-        if !self.is_dfs_writer() {
-            let file = open_direct_file(&wal_file_name(&self.dir, epoch_id), true)?;
-            self.fd = Some(file);
-        } else if self.in_mem_file.is_some() {
-            self.in_mem_file
-                .as_ref()
-                .unwrap()
-                .write()
-                .unwrap()
-                .truncate(0);
-        } else {
-            self.in_mem_file = Some(RwLock::new(Vec::with_capacity(self.wal_size)));
-        }
-
+        let file = open_direct_file(&wal_file_name(&self.dir, epoch_id), true)?;
+        self.fd = Some(file);
         if file_off == 0 {
             self.current_version = self.version;
             self.write_header()?;
         } else {
-            debug_assert!(!self.is_dfs_writer());
             match check_wal_header(self.dir.as_path(), epoch_id) {
                 Ok(wal_header) => {
                     self.current_version = wal_header.version;
@@ -348,22 +321,26 @@ impl WalWriter {
         Ok(())
     }
 
-    fn file(&self) -> &File {
-        self.fd.as_ref().unwrap()
+    pub(crate) fn dump_wal_chunk(
+        &self,
+        epoch_id: u32,
+        start_off: u64,
+        end_off: u64,
+    ) -> Result<Bytes> {
+        if end_off > self.file_off {
+            return Err(Error::Eof);
+        }
+
+        let mut file = fs::File::open(wal_file_name(&self.dir, epoch_id))?;
+        file.seek(SeekFrom::Start(start_off))?;
+        let dump_len = (end_off - start_off) as usize;
+        let mut buf = vec![0; dump_len];
+        file.read_exact(&mut buf)?;
+        Ok(Bytes::from(buf))
     }
 
-    pub(crate) fn export_in_mem_file(&self, end_off: Option<u64>) -> Bytes {
-        let end_off = end_off.unwrap_or(self.file_off);
-        Bytes::copy_from_slice(
-            self.in_mem_file
-                .as_ref()
-                .unwrap()
-                .read()
-                .unwrap()
-                .as_slice()
-                .get(..end_off as usize)
-                .unwrap(),
-        )
+    fn file(&self) -> &File {
+        self.fd.as_ref().unwrap()
     }
 
     pub(crate) fn append_region_data(&mut self, peer_batch: &PeerBatch) {
@@ -378,15 +355,7 @@ impl WalWriter {
         }
     }
 
-    pub(crate) fn is_dfs_writer(&self) -> bool {
-        self.writer_type == WriterType::Dfs
-    }
-
-    fn is_async_writer(&self) -> bool {
-        self.writer_type == WriterType::Async
-    }
-
-    pub(crate) fn flush(&mut self) -> Result<(usize, bool, Option<Bytes>)> {
+    pub(crate) fn flush(&mut self) -> Result<(usize, bool)> {
         match self.current_version {
             Version::V1 => {
                 self.format_v1();
@@ -408,66 +377,26 @@ impl WalWriter {
         // record.
         write_eof(&mut self.buf);
 
-        let mut chunk_data = None;
-
+        let mut rotated = false;
         // Check should_rotate or should_chunk after put this write batch to buf avoid
         // file size overflow.
-        let mut rotated_or_chunked = false;
-        if !self.is_dfs_writer() {
-            if self.should_rotate() {
-                self.rotate()?;
-                // Writer epoch increased, also need update epoch_id in buf
-                self.buf.as_mut().put_u32_le(self.epoch_id);
-                rotated_or_chunked = true;
-            }
-        } else if self.should_chunk() {
-            // dfs writer doesn't rotate. Keep the epoch and put in_mem_file to dfs then
-            // increase chunk_id.
-            chunk_data = self.next_chunk();
-            rotated_or_chunked = true;
+        if self.should_rotate() {
+            self.rotate()?;
+            // Writer epoch increased, also need update epoch_id in buf
+            self.buf.as_mut().put_u32_le(self.epoch_id);
+            rotated = true;
         }
 
         let timer = Instant::now_coarse();
-        if !self.is_dfs_writer() {
-            self.file().write_all_at(self.buf.as_ref(), self.file_off)?;
-        } else {
-            let mut in_mem_file = self.in_mem_file.as_ref().unwrap().write().unwrap();
-            // write full buff to in_mem_file from self.file_off
-            debug_assert!(self.file_off as usize <= in_mem_file.len());
-            in_mem_file.truncate(self.file_off as usize);
-            in_mem_file.write_all(self.buf.as_ref())?;
-            debug_assert!(
-                in_mem_file.len() <= self.wal_size,
-                "file_off {} in_mem_file len {} in_mem_file_cap {} buf len {}",
-                self.file_off,
-                in_mem_file.len(),
-                in_mem_file.capacity(),
-                self.buf.len()
-            );
-        }
+        self.file().write_all_at(self.buf.as_ref(), self.file_off)?;
         ENGINE_WAL_WRITE_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
-        self.buf.truncate(BATCH_HEADER_SIZE);
         self.file_off += aligned_len as u64;
+        self.buf.truncate(BATCH_HEADER_SIZE);
 
-        let (file_size, file_cap) = if let Some(file) = self.in_mem_file.as_ref() {
-            (file.read().unwrap().len(), file.read().unwrap().capacity())
-        } else {
-            (0, 0)
-        };
-        debug!(
-            "writer type {:?} wal epoch {} chunk {} file_size {} file_cap {} len {} file_off {}",
-            self.writer_type,
-            self.epoch_id,
-            self.chunk_id,
-            file_size,
-            file_cap,
-            data_len,
-            self.file_off
-        );
-        Ok((data_len, rotated_or_chunked, chunk_data))
+        Ok((data_len, rotated))
     }
 
-    pub(crate) fn write_batch(&mut self, wb: &WriteBatch) -> Result<(usize, bool, Option<Bytes>)> {
+    pub(crate) fn write_batch(&mut self, wb: &WriteBatch) -> Result<(usize, bool)> {
         for peer_batch in wb.peers.values() {
             self.append_region_data(peer_batch);
         }
@@ -519,9 +448,7 @@ impl WalWriter {
         let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
         // If the current epoch id is 5, the rotated epoch id is 6, it would overwrite
         // epoch 2 wal, so we need to make sure epoch 2 is compacted.
-        current_size > self.wal_size
-            && compacted_epoch + 4 > self.epoch_id
-            && !self.is_async_writer()
+        current_size > self.wal_size && compacted_epoch + 4 > self.epoch_id && !self.is_async
     }
 
     pub(crate) fn rotate(&mut self) -> Result<()> {
@@ -529,25 +456,6 @@ impl WalWriter {
         self.open_file(self.epoch_id + 1, 0)?;
         ENGINE_ROTATE_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(())
-    }
-
-    fn should_chunk(&self) -> bool {
-        let current_size = self.buf.len() + self.file_off as usize;
-        current_size > self.wal_size
-    }
-
-    // `next_chunk` create chunk file to dfs, this should called in worker
-    // thread to avoid blocking.
-    pub(crate) fn next_chunk(&mut self) -> Option<Bytes> {
-        let chunk_data = if self.in_mem_file.is_some() {
-            Some(self.export_in_mem_file(None))
-        } else {
-            None
-        };
-
-        self.open_file(self.epoch_id, 0).unwrap();
-        self.chunk_id += 1;
-        chunk_data
     }
 
     fn write_header(&mut self) -> Result<()> {
@@ -560,15 +468,9 @@ impl WalWriter {
         }
         self.file_off = buf.len() as u64;
         write_eof(&mut buf);
-        if !self.is_dfs_writer() {
-            self.file().write_all_at(buf.as_ref(), 0)?;
-            let wal_size = self.wal_size as u64;
-            self.file().set_len(wal_size)?;
-        } else {
-            let mut in_mem_file = self.in_mem_file.as_ref().unwrap().write().unwrap();
-            in_mem_file.write_all(buf.as_ref())?;
-        }
-
+        self.file().write_all_at(buf.as_ref(), 0)?;
+        let wal_size = self.wal_size as u64;
+        self.file().set_len(wal_size)?;
         Ok(())
     }
 }

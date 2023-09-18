@@ -12,12 +12,12 @@ use std::{
         Arc,
     },
     thread,
+    thread::JoinHandle,
 };
 
 use api_version::{api_v2, ApiV2};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
-use kvengine::dfs::S3Fs;
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
 use regex::Regex;
@@ -26,7 +26,10 @@ use rfenginepb::{
     WalChunk,
 };
 use slog_global::*;
-use tikv_util::{mpsc::Receiver, time::Instant};
+use tikv_util::{
+    mpsc::{Receiver, Sender},
+    time::Instant,
+};
 
 use crate::{
     log_batch::RaftLogBlock,
@@ -36,19 +39,15 @@ use crate::{
     *,
 };
 
-pub const WRITE_ASYNC_WAL: u8 = 1 << 0;
-pub const WRITE_DFS_WAL: u8 = 1 << 1;
-
 const MAX_WAL_CHUNK_SIZE: u64 = 128 * 1024 * 1024;
 pub(crate) struct Worker {
     dir: PathBuf,
     manifest: Manifest,
     task_rx: Receiver<Task>,
+    dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
-    dfs_wal_writer: Option<WalWriter>,
-    s3fs: Option<Arc<S3Fs>>,
 }
 
 impl Worker {
@@ -58,19 +57,35 @@ impl Worker {
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         async_wal_writer: Option<WalWriter>,
-        dfs_wal_writer: Option<WalWriter>,
-        s3fs: Option<Arc<S3Fs>>,
+        object_storage_config: Option<ObjectStorageConfig>,
     ) -> Self {
+        // Create new thread for object storage worker if lightweight backup enabled.
+        let dfs_worker_handle = if let Some(config) = object_storage_config {
+            let (tx, rx) = tikv_util::mpsc::unbounded();
+            let epoch_id = manifest.epoch_id + 1;
+            let mut object_storage_worker =
+                ObjectStorageWorker::new(config, epoch_id, manifest.engine_id.clone(), rx);
+            let handle = thread::spawn(move || object_storage_worker.run());
+            Some(ObjectStorageWorkerHandle {
+                task_sender: tx,
+                handle,
+            })
+        } else {
+            None
+        };
         Self {
             dir,
             manifest,
             task_rx,
+            dfs_worker_handle,
             buf: vec![],
             compacted_epoch,
             async_wal_writer,
-            dfs_wal_writer,
-            s3fs,
         }
+    }
+
+    pub(crate) fn is_lightweight_enabled(&self) -> bool {
+        self.dfs_worker_handle.is_some()
     }
 
     pub(crate) fn run(&mut self) {
@@ -78,79 +93,90 @@ impl Worker {
             match task {
                 Task::Rotate { epoch_id } => self.handle_rotate(epoch_id),
                 Task::Truncates(truncates) => drop(truncates),
-                Task::Close => return,
+                Task::Close => {
+                    self.handle_close();
+                    return;
+                }
                 Task::Backup(task) => self.handle_backup(task),
                 Task::Dump {
                     epoch_id,
-                    chunk_id,
-                    chunk_offset,
+                    start_off,
+                    end_off,
                     callback,
-                } => self.handle_dump(epoch_id, chunk_id, chunk_offset, callback),
-                Task::Write {
-                    wb,
-                    tx,
-                    file_off, // file_off is the file_off before this wb in the sync WAL file.
-                } => self.handle_write(&wb, tx, file_off),
+                } => self.handle_dump(epoch_id, start_off, end_off, callback),
+                Task::Write { wb } => self.handle_write(&wb),
             }
         }
     }
 
+    fn handle_close(&mut self) {
+        // Close and join object storage thread.
+        if let Some(ObjectStorageWorkerHandle {
+            task_sender,
+            handle,
+        }) = self.dfs_worker_handle.take()
+        {
+            task_sender.send(ObjectStorageTask::Close).unwrap();
+            handle.join().unwrap();
+        }
+    }
+
     fn handle_backup(&mut self, mut task: BackupTask) {
-        if task.is_lightweight() {
-            if let Some(dfs_writer) = self.dfs_wal_writer.as_ref() {
-                task.file_off = dfs_writer.file_off;
-                task.chunk_id = dfs_writer.chunk_id;
-            }
-            self.lightweight_backup(task);
+        if let Some(async_writer) = self.async_wal_writer.as_ref() {
+            task.file_off = async_writer.file_off;
+        }
+        if task.config.incremental {
+            self.incremental_backup(task);
         } else {
-            if let Some(async_writer) = self.async_wal_writer.as_ref() {
-                task.file_off = async_writer.file_off;
-            }
-            if task.config.incremental {
-                self.incremental_backup(task);
-            } else {
-                self.full_backup(task);
-            }
+            self.full_backup(task);
         }
     }
 
     fn handle_dump(
         &mut self,
         epoch_id: u32,
-        chunk_id: u32,
-        chunk_offset: u64,
+        start_off: u64,
+        end_off: u64,
         callback: Box<dyn FnOnce(std::result::Result<Bytes, String>) + Send>,
     ) {
-        if let Some(writer) = self.dfs_wal_writer.as_ref() {
+        if let Some(writer) = self.async_wal_writer.as_ref() {
             // Check the WAL chunk meta is valid.
-            if writer.epoch_id != epoch_id
-                || writer.chunk_id != chunk_id
-                || writer.file_off < chunk_offset
-            {
+            if writer.epoch_id != epoch_id || start_off >= end_off || writer.file_off < end_off {
                 let msg = format!(
-                    "WAL chunk meta not match, expect epoch {} chunk {} offset {}, 
-                     got epoch {} chunk {} offset {}",
-                    writer.epoch_id,
-                    writer.chunk_id,
-                    writer.file_off,
+                    "{}: invalid dump wal chunk epoch {} start_off {} end_off {} file_off {}",
+                    self.manifest.get_engine_id(),
                     epoch_id,
-                    chunk_id,
-                    chunk_offset
+                    start_off,
+                    end_off,
+                    writer.file_off
                 );
                 error!("{}", msg);
                 callback(Err(msg));
                 return;
             }
-            // Dump the WAL chunk from offset 0 to chunk_offset.
+            // Dump the WAL chunk from offset start_off to end_off.
             info!(
-                "{}: dump WAL chunk epoch {} chunk_id {} chunk_offset {}",
+                "{}: dump latest wal epoch {} start_off {} end_off {}",
                 self.manifest.get_engine_id(),
                 epoch_id,
-                chunk_id,
-                chunk_offset
+                start_off,
+                end_off,
             );
-            let chunk = writer.export_in_mem_file(Some(chunk_offset));
-            callback(Ok(chunk));
+            match writer.dump_wal_chunk(epoch_id, start_off, end_off) {
+                Ok(chunk) => callback(Ok(chunk)),
+                Err(err) => {
+                    let msg = format!(
+                        "{}: dump wal chunk epoch {} start_off {} end_off {} failed {:?}",
+                        self.manifest.get_engine_id(),
+                        epoch_id,
+                        start_off,
+                        end_off,
+                        err
+                    );
+                    error!("{}", msg);
+                    callback(Err(msg));
+                }
+            }
         }
     }
 
@@ -158,30 +184,17 @@ impl Worker {
         if let Some(async_writer) = self.async_wal_writer.as_mut() {
             assert_eq!(async_writer.epoch_id, epoch_id);
             async_writer.rotate().unwrap();
-        }
-        // Increase epoch id and reset chunk_id and chunk_offset for dfs_wal_writer
-        // after rotating.
-        if let Some(dfs_wal_writer) = self.dfs_wal_writer.as_mut() {
-            let data = dfs_wal_writer.next_chunk().unwrap();
-            let s3fs = self.s3fs.clone();
-            let store_id = self.manifest.get_engine_id();
-            let file_key = wal_chunk_file_key(
-                store_id,
-                dfs_wal_writer.epoch_id,
-                dfs_wal_writer.chunk_id - 1, // chunk_id increased in next_chunk
-            );
-            if let Err(e) = s3fs.unwrap().put_objects(vec![(file_key.clone(), data)]) {
-                error!("failed to create file {} {:?}", file_key, e);
-            }
 
-            assert_eq!(dfs_wal_writer.epoch_id, epoch_id);
-            dfs_wal_writer.epoch_id += 1;
-            dfs_wal_writer.chunk_id = 0;
-
-            self.persist_dfs_chunk(0, 0).unwrap();
+            // Send rotate task to object storage worker.
+            self.dfs_worker_handle
+                .as_ref()
+                .unwrap()
+                .task_sender
+                .send(ObjectStorageTask::Rotate { epoch_id })
+                .unwrap();
         }
 
-        let should_snapshot = self.manifest.should_snapshot();
+        let should_snapshot = self.manifest.should_snapshot(epoch_id);
         if let Err(err) = self.compact(epoch_id) {
             let engine_id = self.manifest.get_engine_id();
             error!(
@@ -190,59 +203,43 @@ impl Worker {
             );
         }
 
-        // NOTE: Snapshot frequency is limited by the compaction frequency. It is not
+        // NOTE: Snapshot frequency is same as the compaction frequency. It is not
         // configurable.
         if should_snapshot {
-            // Old wal file is all compacted and the new wal file is empty. So we snapshot
-            // rlog files only.
-            if let Err(err) = self.snapshot_backup() {
-                let engine_id = self.manifest.get_engine_id();
-                error!(
-                    "{}: failed to snapshot epoch {} {:?}",
-                    engine_id, epoch_id, err
-                );
+            match self.snapshot_backup() {
+                Ok(snapshot_objects) => {
+                    self.dfs_worker_handle
+                        .as_ref()
+                        .unwrap()
+                        .task_sender
+                        .send(ObjectStorageTask::Snapshot { snapshot_objects })
+                        .unwrap();
+                }
+                Err(err) => {
+                    let engine_id = self.manifest.get_engine_id();
+                    error!(
+                        "{}: failed to snapshot epoch {} {:?}",
+                        engine_id, epoch_id, err
+                    );
+                }
             }
         }
     }
 
-    fn handle_write(&mut self, wb: &WriteBatch, tx: u8, file_off: u64) {
-        // If we recover the last WAL chunk in memory,we don't need to write to
-        // async_wal_writer
+    fn handle_write(&mut self, wb: &WriteBatch) {
         if let Some(wal_writer) = &mut self.async_wal_writer {
-            if tx & WRITE_ASYNC_WAL != 0 {
-                wal_writer.write_batch(wb).unwrap();
-            }
-        }
-
-        let store_id = self.manifest.get_engine_id();
-        if let Some(dfs_wal_writer) = &mut self.dfs_wal_writer {
-            if tx & WRITE_DFS_WAL != 0 {
-                if let Ok((_, _, chunk_data)) = dfs_wal_writer.write_batch(wb) {
-                    let s3fs = self.s3fs.clone();
-                    if let Some(data) = chunk_data {
-                        let chunk_id = dfs_wal_writer.chunk_id;
-                        let file_key = wal_chunk_file_key(
-                            store_id,
-                            dfs_wal_writer.epoch_id,
-                            chunk_id - 1, // chunk_id increased in write_batch
-                        );
-                        if let Err(e) = s3fs.unwrap().put_objects(vec![(file_key.clone(), data)]) {
-                            error!("failed to create file {} {:?}", file_key, e);
-                        }
-
-                        // Save the current WAL offset refering to the sync WAL for dfs writer
-                        // recovering after restart. `chunk_id` is the next chunk id for dfs writer.
-                        // Note: file_off is the offset before this wb in the sync WAL file and not
-                        // count the last eof block.
-                        info!(
-                            "{}: persist WAL chunk {} {}",
-                            self.manifest.get_engine_id(),
-                            chunk_id,
-                            file_off
-                        );
-                        self.persist_dfs_chunk(chunk_id, file_off).unwrap();
-                    }
-                }
+            wal_writer.write_batch(wb).unwrap();
+            let file_off = wal_writer.file_off;
+            let epoch_id = wal_writer.epoch_id;
+            if self.is_lightweight_enabled() {
+                // Send write task to object storage worker.
+                let task = ObjectStorageTask::Sync { epoch_id, file_off };
+                self.dfs_worker_handle
+                    .as_ref()
+                    .unwrap()
+                    .task_sender
+                    .send(task)
+                    .unwrap();
             }
         }
     }
@@ -258,9 +255,6 @@ impl Worker {
         })?;
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);
-        // Reserve the chunk id and offset.
-        change_set.set_chunk_id(self.manifest.chunk_id);
-        change_set.set_chunk_offset(self.manifest.chunk_offset);
         let mut generated_files = 0;
         for (_, mut peer_batch) in batch.peers {
             let mut peer_meta_pb = rfenginepb::PeerMeta::default();
@@ -291,18 +285,6 @@ impl Worker {
         self.manifest.handle_compaction(change_set)?;
         ENGINE_COMPACT_WAL_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         self.compacted_epoch.store(epoch_id, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn persist_dfs_chunk(&mut self, chunk_id: u32, chunk_offset: u64) -> Result<()> {
-        let mut cs = rfenginepb::ChangeSet::default();
-        cs.set_epoch_id(self.manifest.epoch_id);
-        cs.set_chunk_id(chunk_id);
-        cs.set_chunk_offset(chunk_offset);
-
-        self.manifest.chunk_id = chunk_id;
-        self.manifest.chunk_offset = chunk_offset;
-        self.manifest.persist_change_set(cs)?;
         Ok(())
     }
 
@@ -351,7 +333,7 @@ impl Worker {
         (task.callback)(ret);
     }
 
-    fn snapshot_backup(&mut self) -> std::result::Result<StoreBackupMeta, String> {
+    fn snapshot_backup(&mut self) -> std::result::Result<Vec<(String, Bytes)>, String> {
         let engine_id = self.manifest.get_engine_id();
         info!("{}: start snapshot task", engine_id);
         let mut objects = vec![];
@@ -375,18 +357,12 @@ impl Worker {
             backup_meta.raft_meta_start_off,
         );
 
-        if self.s3fs.is_none() {
-            return Err("s3fs is not configured".to_owned());
-        }
-
         // Also need snapshot backup_meta.
         let meta_key = snapshot_store_meta_key(engine_id, epoch_id);
         let meta_data = backup_meta.write_to_bytes().unwrap();
         objects.push((meta_key, Bytes::from(meta_data)));
 
-        self.s3fs.clone().unwrap().put_objects(objects)?;
-
-        Ok(backup_meta)
+        Ok(objects)
     }
 
     fn full_backup(&mut self, task: BackupTask) {
@@ -561,23 +537,6 @@ impl Worker {
         Ok(objects)
     }
 
-    fn lightweight_backup(&mut self, task: BackupTask) {
-        let engine_id = self.manifest.get_engine_id();
-        let ob_start_time = Instant::now();
-        let wal_epoch = self.manifest.epoch_id + 1;
-        let mut backup_meta = StoreBackupMeta::default();
-        backup_meta.set_store_id(engine_id);
-        // Lightweight backup only save one WAL chunk info in backup meta.
-        let mut wal_chunk = WalChunk::default();
-        // Save current epoch and WAL file offset.
-        wal_chunk.set_epoch(wal_epoch);
-        wal_chunk.set_start_off(0);
-        wal_chunk.set_end_off(task.file_off);
-        wal_chunk.set_chunk_id(task.chunk_id);
-        backup_meta.mut_wal_chunks().push(wal_chunk);
-        Self::backup_callback(task, Ok(backup_meta), "lightweight_success", ob_start_time);
-    }
-
     fn incremental_backup(&mut self, mut task: BackupTask) {
         let engine_id = self.manifest.get_engine_id();
         let wal_epoch = self.manifest.epoch_id + 1;
@@ -679,10 +638,10 @@ pub(crate) fn snapshot_rlog_key_prefix(store_id: u64) -> String {
     format!("store_backup/snapshots/{:016x}/r", store_id)
 }
 
-pub fn parse_epoch_from_snapshot_key(key: Option<String>) -> Option<u32> {
+pub fn parse_epoch_from_snapshot_key(key: Option<&str>) -> Option<u32> {
     key.and_then(|key| {
         let re = Regex::new(r"r([0-9a-fA-F]+)\.rlog").unwrap();
-        if let Some(captures) = re.captures(&key) {
+        if let Some(captures) = re.captures(key) {
             if let Some(epoch_hex) = captures.get(1) {
                 let epoch = epoch_hex.as_str();
                 return Some(u32::from_str_radix(epoch, 16).unwrap());
@@ -708,6 +667,11 @@ pub fn wal_chunk_file_prefix(store_id: u64, epoch_id: u32) -> String {
 
 pub fn wal_chunk_file_suffix(chunk_id: u32) -> String {
     format!("{:04x}.wal", chunk_id)
+}
+
+pub(crate) struct ObjectStorageWorkerHandle {
+    task_sender: Sender<ObjectStorageTask>,
+    handle: JoinHandle<()>,
 }
 
 /// Magic Number of rlog files. It's picked by running
@@ -778,14 +742,12 @@ pub(crate) enum Task {
     Backup(BackupTask),
     Dump {
         epoch_id: u32,
-        chunk_id: u32,
-        chunk_offset: u64,
+        start_off: u64,
+        end_off: u64,
         callback: Box<dyn FnOnce(std::result::Result<Bytes, String>) + Send>,
     },
     Write {
         wb: WriteBatch,
-        tx: u8,
-        file_off: u64,
     },
 }
 
@@ -821,7 +783,6 @@ pub struct BackupTask {
     pub object_storage: Box<dyn ObjectStorage>,
     pub callback: Box<dyn FnOnce(std::result::Result<StoreBackupMeta, String>) + Send>,
     pub(crate) file_off: u64,
-    pub(crate) chunk_id: u32, // for lightweight backup
     pub(crate) config: BackupConfig,
 }
 
@@ -833,7 +794,6 @@ impl BackupTask {
     ) -> Self {
         Self {
             file_off: 0,
-            chunk_id: 0,
             object_storage,
             callback,
             config,
@@ -866,7 +826,7 @@ mod tests {
         raft_log_file_name, region_state_key, store_raft_log_file_key,
         tests::{get_txn_endkey_prefix, get_txn_startkey_prefix},
         write_batch::PeerBatch,
-        RfEngine, RfEngineConfig, WalWriter, Worker, WriterType,
+        RfEngine, RfEngineConfig, WalWriter, Worker,
     };
 
     fn generate_random_str() -> Vec<u8> {
@@ -909,7 +869,6 @@ mod tests {
             rx,
             manifest,
             AtomicU32::new(0).into(),
-            None,
             None,
             None,
         );
@@ -1023,7 +982,6 @@ mod tests {
             AtomicU32::new(0).into(),
             None,
             None,
-            None,
         );
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
@@ -1103,8 +1061,7 @@ mod tests {
             wal_size,
             1024,
             AtomicU32::new(cs.epoch_id + 1).into(),
-            WriterType::Sync,
-            None,
+            false,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.

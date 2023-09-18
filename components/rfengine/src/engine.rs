@@ -23,7 +23,7 @@ use kvengine::dfs::DFSConfig;
 use kvproto::raft_serverpb;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
-use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
+use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta, WalChunk};
 use tikv_util::{error, info, mpsc::Sender, time::Instant, warn};
 
 use crate::{
@@ -36,6 +36,7 @@ use crate::{
 };
 
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
+pub const MAX_EPOCH_BACKWARD: u32 = 100;
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and
@@ -148,8 +149,7 @@ impl RfEngineCore {
             wal_size,
             compression_threshold,
             compacted_epoch.clone(),
-            WriterType::Sync,
-            None,
+            false,
         );
 
         let mut en = Self {
@@ -174,8 +174,7 @@ impl RfEngineCore {
                     wal_size,
                     compression_threshold,
                     compacted_epoch.clone(),
-                    WriterType::Async,
-                    None,
+                    true,
                 );
                 async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
                 Some(async_wal_writer)
@@ -183,30 +182,13 @@ impl RfEngineCore {
                 None
             };
 
-            let s3fs = if let Some(dfs_conf) = dfs_conf {
-                Some(Arc::new(kvengine::dfs::S3Fs::new(
-                    dfs_conf.prefix.clone(),
-                    dfs_conf.s3_endpoint.clone(),
-                    dfs_conf.s3_key_id.clone(),
-                    dfs_conf.s3_secret_key.clone(),
-                    dfs_conf.s3_region.clone(),
-                    dfs_conf.s3_bucket,
-                )))
-            } else {
-                None
-            };
-
-            let dfs_wal_writer = if en.is_lightweight_backup_enabled() {
-                let mut dfs_wal_writer = WalWriter::new(
-                    dir,
+            let object_storage_config = if cfg.lightweight_backup {
+                Some(ObjectStorageConfig::new(
+                    dir.to_owned(),
                     cfg.wal_chunk_target_file_size.0 as usize,
-                    compression_threshold,
-                    compacted_epoch.clone(),
-                    WriterType::Dfs,
-                    Some(manifest.chunk_id),
-                );
-                dfs_wal_writer.open_file(manifest.epoch_id + 1, 0)?;
-                Some(dfs_wal_writer)
+                    CompressionType::Lz4Compression,
+                    dfs_conf.unwrap(),
+                ))
             } else {
                 None
             };
@@ -217,8 +199,7 @@ impl RfEngineCore {
                 manifest,
                 compacted_epoch,
                 async_wal_writer,
-                dfs_wal_writer,
-                s3fs,
+                object_storage_config,
             );
             let join_handle = thread::spawn(move || worker.run());
             en.worker_handle.lock().unwrap().handle = Some(join_handle);
@@ -277,28 +258,12 @@ impl RfEngineCore {
         let timer = Instant::now_coarse();
         let mut writer = self.writer.lock().unwrap();
         let epoch_id = writer.epoch_id;
-        let file_off = writer.file_off;
-        let (size, rotated, _) = writer.write_batch(&wb)?;
+        let (size, rotated) = writer.write_batch(&wb)?;
         if rotated {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
         }
 
-        let mut tx_write = 0;
-        if self.is_async_wal_enabled() {
-            tx_write |= WRITE_ASYNC_WAL;
-        }
-        if self.is_lightweight_backup_enabled() {
-            tx_write |= WRITE_DFS_WAL;
-        }
-        if tx_write > 0 {
-            self.task_sender
-                .send(Task::Write {
-                    wb,
-                    tx: tx_write,
-                    file_off,
-                })
-                .unwrap();
-        }
+        self.task_sender.send(Task::Write { wb }).unwrap();
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(size)
     }
@@ -599,15 +564,15 @@ impl RfEngineCore {
     pub fn dump_wal_chunk(
         &self,
         epoch_id: u32,
-        chunk_id: u32,
-        chunk_offset: u64,
+        start_off: u64,
+        end_off: u64,
         callback: Box<dyn FnOnce(std::result::Result<Bytes, String>) + Send>,
     ) {
         self.task_sender
             .send(Task::Dump {
                 epoch_id,
-                chunk_id,
-                chunk_offset,
+                start_off,
+                end_off,
                 callback,
             })
             .unwrap();
@@ -615,7 +580,8 @@ impl RfEngineCore {
 
     pub fn backup(&self, mut task: BackupTask) {
         if task.is_lightweight() {
-            self.task_sender.send(Task::Backup(task)).unwrap();
+            // Lightweight backup are costless, do it in the main thread.
+            self.lightweight_backup(task);
             return;
         }
 
@@ -626,6 +592,26 @@ impl RfEngineCore {
             task.file_off = writer.file_off;
         }
         self.task_sender.send(Task::Backup(task)).unwrap();
+    }
+
+    fn lightweight_backup(&self, task: BackupTask) {
+        let engine_id = self.get_engine_id();
+        let writer = self.writer.lock().unwrap();
+        let wal_epoch = writer.epoch_id;
+        let file_off = writer.file_off;
+        drop(writer);
+        let mut backup_meta = StoreBackupMeta::default();
+        backup_meta.set_store_id(engine_id);
+        // Lightweight backup only save one WAL chunk info in backup meta.
+        let mut wal_chunk = WalChunk::default();
+        wal_chunk.set_epoch(wal_epoch);
+        wal_chunk.set_start_off(0);
+        wal_chunk.set_end_off(file_off);
+        backup_meta.mut_wal_chunks().push(wal_chunk);
+        RFENGINE_BACKUP_COUNTER
+            .with_label_values(&["lightweight_success"])
+            .inc();
+        (task.callback)(Ok(backup_meta));
     }
 
     pub(crate) fn is_async_wal_enabled(&self) -> bool {
@@ -740,26 +726,30 @@ fn restore_keyspace_raft_logs(
 // to epoch of the backup.
 pub fn lightweight_restore(
     object_storage: Arc<dyn ObjectStorage>,
+    prefix: &str,
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
     dir: &Path,
     keyspace: Option<u32>,
 ) -> std::result::Result<u32, String> {
-    // TODO: store_meta should be get from dfs with snapshot backup.
     let store_meta = cluster_backup
         .get_stores()
         .iter()
         .find(|x| x.store_id == store_id)
         .expect("store not found");
-    // Try to find a snapshot full backup backward `max_epoch_backward` epoch.
-    let max_epoch_backward = 100;
-    // TODO: store_meta in cluster_backup should not contains mainifest.
-    // use store_meta.get_wal_chunks()[0].epoch as backup epoch_id
-    let start_epoch = store_meta.get_manifest().epoch_id - max_epoch_backward;
+
+    // `store_meta` in cluster_backup should not contains mainifest, use
+    // store_meta.get_wal_chunks()[0].epoch as backup epoch_id.
+    let epoch_id = store_meta.get_wal_chunks()[0].epoch;
+    let start_epoch = if epoch_id > MAX_EPOCH_BACKWARD {
+        epoch_id - MAX_EPOCH_BACKWARD
+    } else {
+        1
+    };
     let snapshot = match object_storage.list_objects(
         &snapshot_rlog_key_suffix(start_epoch),
         Some(&snapshot_rlog_key_prefix(store_id)),
-        Some(max_epoch_backward),
+        Some(MAX_EPOCH_BACKWARD),
     ) {
         Ok((objects, _)) => {
             if objects.is_empty() {
@@ -773,41 +763,56 @@ pub fn lightweight_restore(
             None
         }
     };
-    let snap_key = snapshot.and_then(|snap| match keyspace {
-        Some(keyspace_id) => {
-            info!(
-                "Lightweight restore keyspace {} raft log files from snapshot {}",
-                keyspace_id, snap.key
-            );
-            restore_keyspace_raft_logs(
-                &object_storage,
-                store_meta,
-                dir,
-                keyspace_id,
-                Some(snap.key.clone()),
-            );
-            Some(snap.key)
-        }
-        None => {
-            info!(
-                "Lightweight restore all raft log files from snapshot {}",
-                snap.key
-            );
-            restore_all_raft_logs(&object_storage, store_meta, dir, None);
-            None
-        }
+    let snap_key = snapshot.map(|snap| {
+        snap.key
+            .strip_prefix(&format!("{}/", prefix))
+            .unwrap()
+            .to_owned()
     });
 
     // Fetch store backup meta from object storage.
-    let snap_epoch = parse_epoch_from_snapshot_key(snap_key).unwrap_or(1);
-    let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
-    let store_meta = object_storage
-        .get_objects(vec![(store_meta_key, GetObjectOptions::default())])
-        .map(|data| {
-            let mut meta = StoreBackupMeta::default();
-            meta.merge_from_bytes(data[0].1.chunk()).unwrap();
-            meta
-        })?;
+    let snap_store_meta = match parse_epoch_from_snapshot_key(snap_key.as_deref()) {
+        Some(snap_epoch) => {
+            let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
+            object_storage
+                .get_objects(vec![(store_meta_key, GetObjectOptions::default())])
+                .map(|data| {
+                    let mut meta = StoreBackupMeta::default();
+                    meta.merge_from_bytes(data[0].1.chunk()).unwrap();
+                    meta
+                })?
+        }
+        None => {
+            info!("No snapshot available, create empty manifest file");
+            StoreBackupMeta::default()
+        }
+    };
+
+    // If no snapshot found, no need to restore raft log files.
+    if snap_key.is_some() {
+        match keyspace {
+            Some(keyspace_id) => {
+                info!(
+                    "lightweight restore keyspace {} raft log files from snapshot {:?}",
+                    keyspace_id, snap_key
+                );
+                restore_keyspace_raft_logs(
+                    &object_storage,
+                    &snap_store_meta,
+                    dir,
+                    keyspace_id,
+                    snap_key,
+                );
+            }
+            None => {
+                info!(
+                    "lightweight restore all raft log files from snapshot {:?}",
+                    snap_key
+                );
+                restore_all_raft_logs(&object_storage, &snap_store_meta, dir, snap_key);
+            }
+        };
+    }
 
     info!("manifest file path: {:?}", manifest_path(dir));
     let manifest_file = OpenOptions::new()
@@ -817,9 +822,9 @@ pub fn lightweight_restore(
         .open(manifest_path(dir))
         .unwrap();
 
-    persist_change_set(&manifest_file, 0, store_meta.get_manifest()).unwrap();
+    persist_change_set(&manifest_file, 0, snap_store_meta.get_manifest()).unwrap();
 
-    Ok(snap_epoch)
+    Ok(snap_store_meta.get_manifest().epoch_id + 1)
 }
 
 // If keyspace is none, restore all keyspaces, else, only restore given one.

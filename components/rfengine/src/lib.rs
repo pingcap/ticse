@@ -14,6 +14,7 @@ extern crate serde_derive;
 mod config;
 pub use config::Config as RfEngineConfig;
 
+pub mod dfs_worker;
 pub mod engine;
 pub mod iterator;
 pub mod load;
@@ -23,12 +24,12 @@ mod metrics;
 pub mod traits;
 pub mod utils;
 pub mod worker;
-pub use worker::wal_file_key;
 mod write_batch;
 pub mod writer;
 
 use std::num::ParseIntError;
 
+pub use dfs_worker::*;
 pub use engine::*;
 use iterator::*;
 use metrics::*;

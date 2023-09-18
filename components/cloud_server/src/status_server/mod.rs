@@ -699,7 +699,7 @@ impl StatusServer {
         })
     }
 
-    // URI: /rfengine/wal_chunk?epoch_id=xxx&chunk_id=xxx&chunk_offset=xxx
+    // URI: /rfengine/wal_chunk?epoch_id=xxx&start_off=xxx&end_off=xxx
     async fn rfengine_wal_chunk(
         req: Request<Body>,
         engine: rfengine::RfEngine,
@@ -711,17 +711,18 @@ impl StatusServer {
 
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        info!("/rfengine/wal_chunk {:?}", query_pairs);
         if !query_pairs.contains_key("epoch_id")
-            || !query_pairs.contains_key("chunk_id")
-            || !query_pairs.contains_key("chunk_offset")
+            || !query_pairs.contains_key("start_off")
+            || !query_pairs.contains_key("end_off")
         {
             return Ok(bad_request_resp("query parameters invalid"));
         }
         let (callback, future) = paired_future_callback();
         engine.dump_wal_chunk(
             u32::from_str(query_pairs.get("epoch_id").unwrap()).unwrap_or_default(),
-            u32::from_str(query_pairs.get("chunk_id").unwrap()).unwrap_or_default(),
-            u64::from_str(query_pairs.get("chunk_offset").unwrap()).unwrap_or_default(),
+            u64::from_str(query_pairs.get("start_off").unwrap()).unwrap_or_default(),
+            u64::from_str(query_pairs.get("end_off").unwrap()).unwrap_or_default(),
             callback,
         );
 

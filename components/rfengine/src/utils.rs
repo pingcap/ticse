@@ -40,6 +40,30 @@ fn is_api_v2_region(region: &metapb::Region) -> bool {
         && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
 }
 
+pub fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> usize {
+    unsafe {
+        let uncompressed_len = uncompressed.len();
+        // Add uncompressed original length to compressed buffer
+        compressed_buf.put_u32_le(uncompressed_len as u32);
+        let compressed_buf_len = compressed_buf.len();
+        let compress_bound = lz4::liblz4::LZ4_compressBound(uncompressed_len as i32);
+        compressed_buf.reserve(compress_bound as usize);
+        let dst = &mut compressed_buf[compressed_buf_len..];
+        let size = lz4::liblz4::LZ4_compress_default(
+            uncompressed.as_ptr() as *const libc::c_char,
+            dst.as_mut_ptr() as *mut libc::c_char,
+            uncompressed_len as i32,
+            compress_bound,
+        ) as usize;
+        compressed_buf.set_len(compressed_buf_len + size);
+        size
+    }
+}
+
+pub fn decompress_lz4(content: &[u8]) -> std::io::Result<Vec<u8>> {
+    lz4::block::decompress(content, None)
+}
+
 pub fn get_region_keyspace_id_str(region: &metapb::Region) -> Option<String> {
     if is_api_v2_region(region) {
         let keyspace_id_str = ApiV2::get_keyspace_id_str(region.start_key.as_slice());

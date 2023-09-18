@@ -262,9 +262,7 @@ pub fn backup_cluster_with_ts(
     for _ in 0..num_stores {
         match rx.recv().unwrap() {
             Ok(store_backup_meta) => {
-                if !lightweight {
-                    merge_store_backup_meta(&mut cluster_backup_meta, store_backup_meta);
-                }
+                merge_store_backup_meta(&mut cluster_backup_meta, store_backup_meta);
             }
             Err(err) => {
                 errs.push(err);
@@ -330,8 +328,9 @@ fn merge_store_backup_meta(
     cluster_backup_meta: &mut ClusterBackupMeta,
     store_backup_meta: StoreBackupMeta,
 ) {
-    // Only full backup has manifest.
-    if store_backup_meta.has_manifest() {
+    // Only full backup has manifest. Full backup and lightweight backup need merge
+    // store meta.
+    if store_backup_meta.has_manifest() || cluster_backup_meta.is_lightweight {
         // remove the old one and add the new one.
         if let Some(index) = cluster_backup_meta
             .stores
