@@ -423,6 +423,7 @@ pub fn spawn_create_keyspace(
 
 pub fn spawn_drop_table(
     mut client: ClusterKeyspaceClient,
+    interval: Duration,
     timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -443,8 +444,17 @@ pub fn spawn_drop_table(
             };
 
             client.drop_table(keyspace_id, table_id).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            DROP_TABLE_COUNTER.fetch_add(1, Ordering::SeqCst);
+            DROP_TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+            // Add a new table to keep number of tables.
+            client
+                .keyspace_manager()
+                .get_keyspace_meta(keyspace_id)
+                .unwrap()
+                .new_table(true);
+            TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+            tokio::time::sleep(interval).await;
         }
         info!("drop table thread exit");
     })

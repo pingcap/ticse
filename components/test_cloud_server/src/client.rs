@@ -86,8 +86,11 @@ impl RefStore {
     }
 
     pub fn destroy_range(&mut self, start: &[u8], end: &[u8]) {
-        self.0
-            .drain_filter(|k, _| k.as_slice() >= start && k.as_slice() < end);
+        for (k, v) in self.0.iter_mut() {
+            if k.as_slice() >= start && k.as_slice() < end {
+                *v = None;
+            }
+        }
     }
 }
 

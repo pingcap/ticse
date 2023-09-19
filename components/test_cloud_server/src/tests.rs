@@ -4,13 +4,14 @@
 
 use std::{sync::atomic::AtomicU16, time::Duration};
 
+use bytes::Bytes;
 use futures::executor::block_on;
 use pd_client::PdClient;
-use tikv_client::TimestampExt;
+use tikv_client::{IntoOwnedRange, TimestampExt};
 use tikv_util::{codec::bytes::encode_bytes, info};
 use tokio::runtime::Runtime;
 
-use crate::ServerCluster;
+use crate::{client::RequestOptions, ServerCluster};
 
 #[test]
 fn it_works() {
@@ -149,7 +150,7 @@ fn test_client_split_region() {
 fn test_txn_client() {
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
-    let mut cluster = ServerCluster::new(node_ids, |_, _| {});
+    let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
 
     Runtime::new().unwrap().block_on(async {
         cluster.start_pd_server(1);
@@ -183,13 +184,41 @@ fn test_txn_client() {
             cluster.wait_pd_region_count(4);
             client.verify_data_with_ref_store();
         }
-        let ref_store = client.dump_ref_store();
+        let mut ref_store = client.dump_ref_store();
 
         // Verify by scan.
         txn_client
             .verify_data_by_scan(&ref_store, None)
             .await
             .unwrap();
+
+        // Unsafe destroy range.
+        {
+            let start = i_to_key(100);
+            let end = i_to_key(200);
+            let prefix = &start.as_slice()[..start.len() - 2];
+            let prefix_end = &end.as_slice()[..end.len() - 2];
+            txn_client
+                .unsafe_destroy_range((prefix, prefix_end).into_owned())
+                .await
+                .unwrap();
+            ref_store.destroy_range(&start, &end);
+
+            let snap100 = cluster.get_snap(node_ids[0], &start);
+            assert!(!snap100.has_data_in_prefix(prefix));
+            let snap150 = cluster.get_snap(node_ids[0], &i_to_key(150));
+            assert!(!snap150.has_data_in_prefix(prefix));
+            let snap200 = cluster.get_snap(node_ids[0], &i_to_key(200));
+            assert!(snap200.has_data_in_prefix(prefix_end),);
+
+            client
+                .verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
+                .unwrap();
+            txn_client
+                .verify_data_by_scan(&ref_store, None)
+                .await
+                .unwrap();
+        }
     });
 
     cluster.stop();

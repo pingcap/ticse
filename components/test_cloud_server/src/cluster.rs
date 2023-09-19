@@ -26,6 +26,7 @@ use test_pd_client::TestPdClient;
 use test_raftstore::find_peer;
 use tikv::{config::TikvConfig, import::SstImporter};
 use tikv_util::{
+    codec::bytes::encode_bytes,
     config::{ReadableDuration, ReadableSize},
     info,
     thread_group::GroupProperties,
@@ -195,7 +196,7 @@ impl ServerCluster {
 
     pub fn get_snap(&self, node_id: u16, key: &[u8]) -> kvengine::SnapAccess {
         let engine = self.get_kvengine(node_id);
-        let region = self.pd_client.get_region(key).unwrap();
+        let region = self.pd_client.get_region(&encode_bytes(key)).unwrap();
         engine.get_snap_access(region.id).unwrap()
     }
 

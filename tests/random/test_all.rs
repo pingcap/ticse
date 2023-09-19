@@ -26,8 +26,8 @@ use txn_types::Key;
 
 use crate::{
     alloc_node_id_vec, generate_keyspace_key, new_security_config, prepare_dfs,
-    random_node_restart, spawn_create_keyspace, spawn_gc_worker, spawn_keyspace_write,
-    spawn_major_compact, spawn_merge, spawn_move, spawn_transfer,
+    random_node_restart, spawn_create_keyspace, spawn_drop_table, spawn_gc_worker,
+    spawn_keyspace_write, spawn_major_compact, spawn_merge, spawn_move, spawn_transfer,
     test_load_data::{check_load_data, spawn_load_data},
     test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, DROP_TABLE_COUNTER, KEYSPACE_COUNTER,
@@ -129,13 +129,20 @@ fn test_random_all() {
         ));
     }
 
-    let mut async_handles = vec![spawn_incremental_backup(
-        cluster.new_client(),
-        keyspace_manager,
-        backup_worker,
-        Duration::from_secs(5),
-        TIMEOUT,
-    )];
+    let mut async_handles = vec![
+        spawn_incremental_backup(
+            cluster.new_client(),
+            keyspace_manager,
+            backup_worker,
+            Duration::from_secs(5),
+            TIMEOUT,
+        ),
+        spawn_drop_table(
+            runtime.block_on(cluster.new_keyspace_client()),
+            Duration::from_secs(10),
+            TIMEOUT,
+        ),
+    ];
     for idx in 0..CONCURRENCY {
         async_handles.push(spawn_keyspace_write(
             idx,

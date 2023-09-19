@@ -18,7 +18,7 @@ use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
 };
-use tikv_util::info;
+use tikv_util::{info, time::Instant};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::{
@@ -368,10 +368,31 @@ impl ClusterKeyspaceClient {
 
         let start_key = make_key(keyspace_id, table_id, &[]);
         let end_key = make_key(keyspace_id, table_id + 1, &[]);
+        self.inner
+            .unsafe_destroy_range(start_key.clone()..end_key.clone())
+            .await?;
+
+        let empty = RefStore::default();
+        let begin = Instant::now_coarse();
+        let mut last_res: Result<usize> = Ok(0);
+        while begin.saturating_elapsed() < Duration::from_secs(10) {
+            last_res = self
+                .verify_data_by_scan(&empty, Some((&start_key, &end_key)))
+                .await;
+            if last_res.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(
+            last_res.is_ok(),
+            "drop table verify failed: {:?}",
+            last_res.unwrap_err()
+        );
+
         self.keyspace_manager
             .ref_stores()
             .destroy_range(keyspace_id, &start_key, &end_key);
-        self.inner.unsafe_destroy_range(start_key..end_key).await?;
         Ok(())
     }
 }
@@ -390,8 +411,10 @@ pub fn make_key(keyspace_id: u32, table_id: i64, user_key: &[u8]) -> Vec<u8> {
     buf.extend_from_slice(&ApiV2::get_txn_keyspace_prefix(keyspace_id));
     buf.put_slice(TABLE_PREFIX);
     buf.put_i64(table_id);
-    buf.put_slice(RECORD_PREFIX_SEP);
-    buf.put_slice(user_key);
+    if !user_key.is_empty() {
+        buf.put_slice(RECORD_PREFIX_SEP);
+        buf.put_slice(user_key);
+    }
     buf.freeze().to_vec()
 }
 
