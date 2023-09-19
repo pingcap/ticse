@@ -58,7 +58,7 @@ pub struct Options {
     pub enable_safe_point_v2: bool,
 
     // Block keyspace gc safe point back to gc v1.
-    pub block_safe_point_back_v1: bool,
+    pub disable_safe_point_fallback_v1: bool,
 
     pub compaction_request_version: u32,
     /// The ratio threshold of tombstone entries to trigger compaction.
@@ -87,7 +87,7 @@ impl Default for Options {
             enable_inner_key_offset: false,
             for_restore: false,
             enable_safe_point_v2: false,
-            block_safe_point_back_v1: false,
+            disable_safe_point_fallback_v1: false,
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,

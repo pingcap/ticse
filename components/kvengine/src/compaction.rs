@@ -460,7 +460,7 @@ impl Engine {
                     let keyspace_sp_ts = sp_map.get(&keyspace_id_u32);
                     match keyspace_sp_ts {
                         None => {
-                            if self.opts.block_safe_point_back_v1 {
+                            if self.opts.disable_safe_point_fallback_v1 {
                                 debug!(
                                     "Can not get gc safe point v2, and refuse to get gc safe point v1, key:{:?}, keyspace_id:{}",
                                     log_wrappers::Value::key(key),
