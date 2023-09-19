@@ -316,7 +316,7 @@ impl TikvServer {
         self.init_metrics_flusher(fetcher);
         self.run_server(server_config);
         self.run_status_server();
-        if self.config.gc.enable_safe_point_v2 || self.config.gc.disable_safe_point_fallback_v1 {
+        if self.config.gc.enable_safe_point_v2 {
             self.run_watch_ks_gc_safepoint();
         }
     }
