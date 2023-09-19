@@ -440,7 +440,6 @@ impl Engine {
     }
 
     pub fn get_managed_safe_ts(&self, key: &[u8]) -> u64 {
-        // Api v1 key.
         let gc_safe_point_ts = load_u64(&self.managed_safe_ts);
         debug!(
             "Get gc safe point v1, key:{:?}, gc safepoint:{}",
