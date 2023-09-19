@@ -463,7 +463,7 @@ impl Engine {
                         None => {
                             if self.opts.block_safe_point_back_v1 {
                                 debug!(
-                                    "Can not get gc safe point v2, and block to get gc safe point v1, key:{:?}, keyspace_id:{}",
+                                    "Can not get gc safe point v2, and refuse to get gc safe point v1, key:{:?}, keyspace_id:{}",
                                     log_wrappers::Value::key(key),
                                     keyspace_id_u32
                                 );
