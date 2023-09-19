@@ -462,8 +462,18 @@ impl Engine {
                     match keyspace_sp_ts {
                         None => {
                             if self.opts.block_safe_point_back_v1 {
+                                debug!(
+                                    "Can not get gc safe point v2, and block to get gc safe point v1, key:{:?}, keyspace_id:{}",
+                                    log_wrappers::Value::key(key),
+                                    keyspace_id_u32
+                                );
                                 return 0;
                             }
+                            debug!(
+                                "Can not get gc safe point v2, get gc safe point v1, key:{:?}, keyspace_id:{}",
+                                log_wrappers::Value::key(key),
+                                keyspace_id_u32
+                            );
                             // Api v1 key.
                             self.get_managed_safe_ts(key)
                         }
