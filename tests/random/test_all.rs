@@ -15,7 +15,7 @@ use native_br::{backup, backup_worker};
 use pd_client::PdClient;
 use rand::Rng;
 use security::SecurityConfig;
-use test_cloud_server::{try_wait_result, ServerCluster};
+use test_cloud_server::{try_wait, try_wait_result, ServerCluster};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -169,6 +169,8 @@ fn test_random_all() {
         }
     });
 
+    try_wait_del_prefixes(&cluster, 10);
+
     // Verify.
     info!("verify cluster");
     let verified_records_count = runtime.block_on(verify_cluster(&mut cluster));
@@ -235,6 +237,7 @@ fn prepare_cluster(
         conf.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
     };
     let mut cluster = ServerCluster::new(nodes, update_conf_fn);
     cluster.start_pd_server(1);
@@ -346,4 +349,9 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     check_load_data();
 
     records_cnt
+}
+
+fn try_wait_del_prefixes(cluster: &ServerCluster, seconds: usize) {
+    let ok = try_wait(|| !cluster.has_del_prefixes(), seconds);
+    assert!(ok, "{:?}", cluster.get_data_stats());
 }

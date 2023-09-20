@@ -8,10 +8,10 @@ use bytes::Bytes;
 use futures::executor::block_on;
 use pd_client::PdClient;
 use tikv_client::{IntoOwnedRange, TimestampExt};
-use tikv_util::{codec::bytes::encode_bytes, info};
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
 use tokio::runtime::Runtime;
 
-use crate::{client::RequestOptions, ServerCluster};
+use crate::{try_wait, ServerCluster};
 
 #[test]
 fn it_works() {
@@ -150,7 +150,9 @@ fn test_client_split_region() {
 fn test_txn_client() {
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
-    let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
+    let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
+    });
 
     Runtime::new().unwrap().block_on(async {
         cluster.start_pd_server(1);
@@ -194,30 +196,55 @@ fn test_txn_client() {
 
         // Unsafe destroy range.
         {
-            let start = i_to_key(100);
-            let end = i_to_key(200);
-            let prefix = &start.as_slice()[..start.len() - 2];
-            let prefix_end = &end.as_slice()[..end.len() - 2];
+            let key0 = i_to_key(0);
+            let key100 = i_to_key(100);
+            let key200 = i_to_key(200);
+            let prefix0 = &key0.as_slice()[..key0.len() - 2];
+            let prefix1 = &key100.as_slice()[..key100.len() - 2];
+            let prefix2 = &key200.as_slice()[..key200.len() - 2];
             txn_client
-                .unsafe_destroy_range((prefix, prefix_end).into_owned())
+                .unsafe_destroy_range((prefix1, prefix2).into_owned())
                 .await
                 .unwrap();
-            ref_store.destroy_range(&start, &end);
+            ref_store.destroy_range(&key100, &key200);
 
-            let snap100 = cluster.get_snap(node_ids[0], &start);
-            assert!(!snap100.has_data_in_prefix(prefix));
+            let snap0 = cluster.get_snap(node_ids[0], &key0);
+            assert!(
+                snap0.has_data_in_prefix(prefix0),
+                "snap: {:?}",
+                snap0.to_change_set(&[(Bytes::from_static(b""), Bytes::from_static(b"z"))], true)
+            );
+
+            let snap50 = cluster.get_snap(node_ids[0], &i_to_key(50));
+            assert!(snap50.has_data_in_prefix(prefix0));
+            assert!(!snap50.has_data_in_prefix(prefix1));
+
             let snap150 = cluster.get_snap(node_ids[0], &i_to_key(150));
-            assert!(!snap150.has_data_in_prefix(prefix));
+            assert!(!snap150.has_data_in_prefix(prefix1));
             let snap200 = cluster.get_snap(node_ids[0], &i_to_key(200));
-            assert!(snap200.has_data_in_prefix(prefix_end),);
+            assert!(snap200.has_data_in_prefix(prefix2));
 
-            client
-                .verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
-                .unwrap();
-            txn_client
+            // Wait for property apply & schedule del_prefix.
+            // `node_ids[0]` may not be leader.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+
+            let kvengine = cluster.get_kvengine(node_ids[0]);
+            let ok = try_wait(
+                || {
+                    kvengine
+                        .get_all_shard_stats()
+                        .iter()
+                        .all(|stat| !stat.has_del_prefixes)
+                },
+                10,
+            );
+            assert!(ok, "{:?}", kvengine.get_all_shard_stats());
+
+            let verified = txn_client
                 .verify_data_by_scan(&ref_store, None)
                 .await
                 .unwrap();
+            assert_eq!(verified, 200);
         }
     });
 

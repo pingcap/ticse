@@ -357,6 +357,16 @@ impl ServerCluster {
         stats
     }
 
+    pub fn has_del_prefixes(&self) -> bool {
+        self.servers.values().any(|server| {
+            server
+                .get_kv_engine()
+                .get_all_shard_stats()
+                .iter()
+                .any(|stat| stat.has_del_prefixes)
+        })
+    }
+
     pub fn set_dfs_delay(&self, delay: Duration) {
         self.dfs.as_ref().unwrap().set_delay(delay);
     }

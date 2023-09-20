@@ -1512,6 +1512,40 @@ impl ClusterTxnClient {
         Err(last_error.unwrap().into())
     }
 
+    pub async fn kv_unsafe_destroy_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        let is_error_retryable = |err: &tikv_client::Error| {
+            matches!(err, tikv_client::Error::MultipleKeyErrors(_))
+                || Self::is_kv_error_retryable(err)
+        };
+        let start_time = Instant::now();
+        let mut last_error: Option<tikv_client::Error> = None;
+        while start_time.saturating_elapsed() < timeout {
+            match self
+                .inner
+                .unsafe_destroy_range((start, end).into_owned())
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(err) if is_error_retryable(&err) => {
+                    self.log_kv_error(&err);
+                    last_error = Some(err);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                Err(err) => {
+                    self.log_kv_error(&err);
+                    return Err(err.into());
+                }
+            }
+        }
+        Err(last_error.unwrap().into())
+    }
+
     pub(crate) fn is_kv_error_retryable(err: &tikv_client::Error) -> bool {
         match err {
             tikv_client::Error::Grpc(_)

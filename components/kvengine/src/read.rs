@@ -587,7 +587,11 @@ impl SnapAccessCore {
 
     /// NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
     /// get the accurate data sequence of ShardMeta from Shard.
-    fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> pb::ChangeSet {
+    pub fn to_change_set(
+        &self,
+        outer_ranges: &[(Bytes, Bytes)],
+        ignore_locks: bool,
+    ) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
 
