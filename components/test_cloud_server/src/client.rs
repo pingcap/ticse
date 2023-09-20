@@ -1519,6 +1519,7 @@ impl ClusterTxnClient {
         timeout: Duration,
     ) -> Result<()> {
         let is_error_retryable = |err: &tikv_client::Error| {
+            // Get `MultipleKeyErrors` when region version not match.
             matches!(err, tikv_client::Error::MultipleKeyErrors(_))
                 || Self::is_kv_error_retryable(err)
         };

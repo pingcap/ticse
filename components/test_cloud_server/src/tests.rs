@@ -4,7 +4,6 @@
 
 use std::{sync::atomic::AtomicU16, time::Duration};
 
-use bytes::Bytes;
 use futures::executor::block_on;
 use pd_client::PdClient;
 use tikv_client::{IntoOwnedRange, TimestampExt};
@@ -208,37 +207,21 @@ fn test_txn_client() {
                 .unwrap();
             ref_store.destroy_range(&key100, &key200);
 
-            let snap0 = cluster.get_snap(node_ids[0], &key0);
-            assert!(
-                snap0.has_data_in_prefix(prefix0),
-                "snap: {:?}",
-                snap0.to_change_set(&[(Bytes::from_static(b""), Bytes::from_static(b"z"))], true)
-            );
+            let snap0 = cluster.get_active_snap(&key0).unwrap();
+            assert!(snap0.has_data_in_prefix(prefix0), "snap: {:?}", snap0);
 
-            let snap50 = cluster.get_snap(node_ids[0], &i_to_key(50));
+            let snap50 = cluster.get_active_snap(&i_to_key(50)).unwrap();
             assert!(snap50.has_data_in_prefix(prefix0));
             assert!(!snap50.has_data_in_prefix(prefix1));
 
-            let snap150 = cluster.get_snap(node_ids[0], &i_to_key(150));
+            let snap150 = cluster.get_active_snap(&i_to_key(150)).unwrap();
             assert!(!snap150.has_data_in_prefix(prefix1));
-            let snap200 = cluster.get_snap(node_ids[0], &i_to_key(200));
+            let snap200 = cluster.get_active_snap(&i_to_key(200)).unwrap();
             assert!(snap200.has_data_in_prefix(prefix2));
 
-            // Wait for property apply & schedule del_prefix.
-            // `node_ids[0]` may not be leader.
-            tokio::time::sleep(Duration::from_millis(500)).await;
-
-            let kvengine = cluster.get_kvengine(node_ids[0]);
-            let ok = try_wait(
-                || {
-                    kvengine
-                        .get_all_shard_stats()
-                        .iter()
-                        .all(|stat| !stat.has_del_prefixes)
-                },
-                10,
-            );
-            assert!(ok, "{:?}", kvengine.get_all_shard_stats());
+            // Wait for del prefixes finished.
+            let ok = try_wait(|| !cluster.has_any_del_prefixes(), 10);
+            assert!(ok, "{:?}", cluster.get_shards_has_del_prefixes());
 
             let verified = txn_client
                 .verify_data_by_scan(&ref_store, None)

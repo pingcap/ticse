@@ -200,6 +200,28 @@ impl ServerCluster {
         engine.get_snap_access(region.id).unwrap()
     }
 
+    /// Return `None` when there is no active shard.
+    pub fn get_node_id_of_active_shard(&self, shard_id: u64) -> Option<u16> {
+        self.servers.iter().find_map(|(&node_id, server)| {
+            server
+                .get_kv_engine()
+                .get_shard(shard_id)
+                .and_then(|shard| shard.is_active().then_some(node_id))
+        })
+    }
+
+    /// Get snap of active shard.
+    ///
+    /// Return `None` when there is no active shard.
+    pub fn get_active_snap(&self, key: &[u8]) -> Option<kvengine::SnapAccess> {
+        let region = self.pd_client.get_region(&encode_bytes(key)).unwrap();
+        self.get_node_id_of_active_shard(region.id).map(|node_id| {
+            self.get_kvengine(node_id)
+                .get_snap_access(region.id)
+                .unwrap()
+        })
+    }
+
     pub fn get_sst_importer(&self, node_id: u16) -> Arc<SstImporter> {
         let server = self.servers.get(&node_id).unwrap();
         server.get_sst_importer()
@@ -357,7 +379,8 @@ impl ServerCluster {
         stats
     }
 
-    pub fn has_del_prefixes(&self) -> bool {
+    // Return true if any shard has del prefixes.
+    pub fn has_any_del_prefixes(&self) -> bool {
         self.servers.values().any(|server| {
             server
                 .get_kv_engine()
@@ -365,6 +388,19 @@ impl ServerCluster {
                 .iter()
                 .any(|stat| stat.has_del_prefixes)
         })
+    }
+
+    pub fn get_shards_has_del_prefixes(&self) -> Vec<ShardStats> {
+        self.servers
+            .values()
+            .flat_map(|server| {
+                server
+                    .get_kv_engine()
+                    .get_all_shard_stats()
+                    .into_iter()
+                    .filter(|stat| stat.has_del_prefixes)
+            })
+            .collect()
     }
 
     pub fn set_dfs_delay(&self, delay: Duration) {

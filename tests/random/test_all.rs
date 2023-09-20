@@ -169,7 +169,7 @@ fn test_random_all() {
         }
     });
 
-    try_wait_del_prefixes(&cluster, 10);
+    try_wait_del_prefixes(&cluster, 15); // Should be bigger than `kvengine.max_del_range_delay`. 
 
     // Verify.
     info!("verify cluster");
@@ -237,7 +237,7 @@ fn prepare_cluster(
         conf.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
-        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(10));
     };
     let mut cluster = ServerCluster::new(nodes, update_conf_fn);
     cluster.start_pd_server(1);
@@ -352,6 +352,6 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
 }
 
 fn try_wait_del_prefixes(cluster: &ServerCluster, seconds: usize) {
-    let ok = try_wait(|| !cluster.has_del_prefixes(), seconds);
-    assert!(ok, "{:?}", cluster.get_data_stats());
+    let ok = try_wait(|| !cluster.has_any_del_prefixes(), seconds);
+    assert!(ok, "{:?}", cluster.get_shards_has_del_prefixes());
 }
