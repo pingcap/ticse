@@ -268,7 +268,6 @@ impl Manifest {
     }
 
     pub(crate) fn should_snapshot(&self, epoch_id: u32) -> bool {
-        info!("should_snapshot {} {}", epoch_id, self.first_epoch);
         epoch_id - self.first_epoch > REWRITE_DIFF
     }
 }

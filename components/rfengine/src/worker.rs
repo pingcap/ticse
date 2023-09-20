@@ -185,13 +185,15 @@ impl Worker {
             assert_eq!(async_writer.epoch_id, epoch_id);
             async_writer.rotate().unwrap();
 
-            // Send rotate task to object storage worker.
-            self.dfs_worker_handle
-                .as_ref()
-                .unwrap()
-                .task_sender
-                .send(ObjectStorageTask::Rotate { epoch_id })
-                .unwrap();
+            if self.is_lightweight_enabled() {
+                // Send rotate task to object storage worker.
+                self.dfs_worker_handle
+                    .as_ref()
+                    .unwrap()
+                    .task_sender
+                    .send(ObjectStorageTask::Rotate { epoch_id })
+                    .unwrap();
+            }
         }
 
         let should_snapshot = self.manifest.should_snapshot(epoch_id);
@@ -205,7 +207,7 @@ impl Worker {
 
         // NOTE: Snapshot frequency is same as the compaction frequency. It is not
         // configurable.
-        if should_snapshot {
+        if should_snapshot && self.is_lightweight_enabled() {
             match self.snapshot_backup() {
                 Ok(snapshot_objects) => {
                     self.dfs_worker_handle
