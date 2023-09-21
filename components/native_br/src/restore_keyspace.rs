@@ -15,7 +15,7 @@ use std::{
 };
 
 use api_version::ApiV2;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use cloud_server::{RestoreShardResponse, TikvServer};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use file_system::{IoRateLimitMode, IoRateLimiter};
@@ -37,7 +37,7 @@ use kvproto::{
 use pd_client::{pd_control::PdControl, PdClient};
 use protobuf::Message;
 use raft::eraftpb;
-use rfengine::{decompress_lz4, ChunkHeader, CompressionType, RfEngine};
+use rfengine::{assemble_wal_chunks, wal_chunk_file_prefix, wal_chunk_file_suffix, RfEngine};
 use rfenginepb::{ClusterBackupMeta, WalChunk};
 use rfstore::store::{state::RaftState, ApplyMsgs, PreprocessContext, StoreMsg};
 use security::SecurityConfig;
@@ -716,8 +716,8 @@ impl BackupCluster {
             .expect("store not found");
         let wal_chunk_meta = &store_meta.get_wal_chunks()[0];
         loop {
-            let scan_prefix = rfengine::wal_chunk_file_prefix(store_id, replay_epoch);
-            let scan_start = rfengine::wal_chunk_file_suffix(0);
+            let scan_prefix = wal_chunk_file_prefix(store_id, replay_epoch);
+            let scan_start = wal_chunk_file_suffix(0, 0);
             info!(
                 "replay_wal_logs list chunks with prefix {} start_after {}",
                 scan_prefix, scan_start
@@ -776,20 +776,11 @@ impl BackupCluster {
                 .map(|o| o.0.clone())
                 .collect::<Vec<_>>()
         );
-        let mut epoch_wal = BytesMut::new();
-        for (_, chunk) in chunk_objects.into_iter() {
-            // Read chunk header.
-            let header = ChunkHeader::decode(chunk.slice(0..ChunkHeader::len()).chunk())
-                .map_err(|err| Error::RfEngine(err))?;
-            let decompressed_data = match header.compression_type {
-                CompressionType::Lz4Compression => Bytes::from(
-                    decompress_lz4(chunk.slice(ChunkHeader::len()..).chunk())
-                        .map_err(|err| Error::RfEngine(rfengine::Error::from(err)))?,
-                ),
-                CompressionType::NoCompression => chunk.slice(ChunkHeader::len()..),
-            };
-            epoch_wal.put(decompressed_data);
-        }
+        let chunks = chunk_objects
+            .into_iter()
+            .map(|(_, chunk)| chunk)
+            .collect::<Vec<_>>();
+        let mut epoch_wal = assemble_wal_chunks(chunks).map_err(|err| Error::RfEngine(err))?;
 
         let backup_epoch = wal_chunk_meta.get_epoch();
         let backup_end_off = wal_chunk_meta.get_end_off();

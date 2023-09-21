@@ -1051,6 +1051,16 @@ impl StatusServer {
                 "cluster id mismatch",
             ));
         }
+
+        if backup_config.lightweight {
+            // lightweight backup is synchronous.
+            let backup_meta = engine.lightweight_backup();
+            info!("{}: lightweight backup finished", backup_meta.store_id);
+            return Ok(Response::builder()
+                .body(Body::from(backup_meta.write_to_bytes().unwrap()))
+                .unwrap());
+        }
+
         let s3fs = kvengine::dfs::S3Fs::new(
             dfs_conf.prefix,
             dfs_conf.s3_endpoint,

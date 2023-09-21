@@ -579,12 +579,6 @@ impl RfEngineCore {
     }
 
     pub fn backup(&self, mut task: BackupTask) {
-        if task.is_lightweight() {
-            // Lightweight backup are costless, do it in the main thread.
-            self.lightweight_backup(task);
-            return;
-        }
-
         if !self.is_async_wal_enabled() {
             // Note: when async wal is enabled, `file_off` is acquired from
             // `async_wal_writer` in worker.
@@ -594,7 +588,7 @@ impl RfEngineCore {
         self.task_sender.send(Task::Backup(task)).unwrap();
     }
 
-    fn lightweight_backup(&self, task: BackupTask) {
+    pub fn lightweight_backup(&self) -> StoreBackupMeta {
         let engine_id = self.get_engine_id();
         let writer = self.writer.lock().unwrap();
         let wal_epoch = writer.epoch_id;
@@ -611,7 +605,7 @@ impl RfEngineCore {
         RFENGINE_BACKUP_COUNTER
             .with_label_values(&["lightweight_success"])
             .inc();
-        (task.callback)(Ok(backup_meta));
+        backup_meta
     }
 
     pub(crate) fn is_async_wal_enabled(&self) -> bool {

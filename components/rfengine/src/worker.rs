@@ -653,22 +653,38 @@ pub fn parse_epoch_from_snapshot_key(key: Option<&str>) -> Option<u32> {
     })
 }
 
-pub fn wal_chunk_file_key(store_id: u64, epoch_id: u32, chunk_id: u32) -> String {
+pub fn parse_wal_chunk_key(key: Option<&str>) -> Option<(u32, u64, u64)> {
+    key.and_then(|key| {
+        let re = Regex::new(r"e([0-9a-fA-F]+)_([0-9a-fA-F]+)_([0-9a-fA-F]+)\.wal").unwrap();
+        if let Some(captures) = re.captures(key) {
+            let epoch_hex = captures.get(1).unwrap().as_str();
+            let start_off_hex = captures.get(2).unwrap().as_str();
+            let end_off_hex = captures.get(3).unwrap().as_str();
+            let epoch = u32::from_str_radix(epoch_hex, 16).unwrap();
+            let start_off = u64::from_str_radix(start_off_hex, 16).unwrap();
+            let end_off = u64::from_str_radix(end_off_hex, 16).unwrap();
+            return Some((epoch, start_off, end_off));
+        }
+        None
+    })
+}
+
+pub fn wal_chunk_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
     format!(
-        "store_backup/wal_chunks/{:016x}/e{:016x}_{:04x}.wal",
-        store_id, epoch_id, chunk_id
+        "store_backup/wal_chunks/{:016x}/e{:08x}_{:016x}_{:016x}.wal",
+        store_id, epoch_id, start_off, end_off,
     )
 }
 
 pub fn wal_chunk_file_prefix(store_id: u64, epoch_id: u32) -> String {
     format!(
-        "store_backup/wal_chunks/{:016x}/e{:016x}_",
+        "store_backup/wal_chunks/{:016x}/e{:08x}_",
         store_id, epoch_id
     )
 }
 
-pub fn wal_chunk_file_suffix(chunk_id: u32) -> String {
-    format!("{:04x}.wal", chunk_id)
+pub fn wal_chunk_file_suffix(start_off: u64, end_off: u64) -> String {
+    format!("{:016x}_{:016x}.wal", start_off, end_off)
 }
 
 pub(crate) struct ObjectStorageWorkerHandle {
