@@ -327,10 +327,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     for keyspace_id in cluster.keyspace_manager().ref_stores().all_keyspace_ids() {
         let mut client = cluster.new_keyspace_client().await;
         handles.push(tokio::spawn(async move {
-            (
-                keyspace_id,
-                client.verify_keyspace_with_ref_store(keyspace_id).await,
-            )
+            (keyspace_id, client.verify_keyspace(keyspace_id).await)
         }));
     }
     let mut records_cnt = 0;

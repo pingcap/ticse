@@ -1501,6 +1501,34 @@ impl DeletePrefixes {
                 }
             }))
     }
+
+    /// Get ranges that are not covered by the delete prefixes.
+    pub fn get_complementary_ranges(
+        &self,
+        outer_start: &[u8],
+        outer_end: &[u8],
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut ranges = Vec::with_capacity(self.prefixes.len() + 1);
+        let mut start = outer_start.to_vec();
+        for (prefix, prefix_next) in self.prefixes.iter().zip(self.prefixes_nexts.iter()) {
+            if prefix_next.as_slice() <= outer_start {
+                continue;
+            }
+            if prefix.as_slice() >= outer_end {
+                break;
+            }
+            // `start` may be equal to `prefix`.
+            // e.q. prefix: vec![00001, 00002].
+            if &start < prefix {
+                ranges.push((start.clone(), prefix.clone()));
+            }
+            start = prefix_next.clone();
+        }
+        if start.as_slice() < outer_end {
+            ranges.push((start, outer_end.to_vec()));
+        }
+        ranges
+    }
 }
 
 pub fn merge_del_prefixes_if_needed(
@@ -1811,6 +1839,59 @@ mod tests {
                 merged_del_prefixes.prefixes,
                 rev_merged_del_prefixes.prefixes,
             );
+        }
+    }
+
+    #[test]
+    fn test_del_prefixes_complementary_ranges() {
+        let mut del_prefix = DeletePrefixes::new_with_inner_key_off(4);
+        del_prefix = del_prefix.merge("0000-1".as_bytes());
+        del_prefix = del_prefix.merge("0000-2".as_bytes());
+        del_prefix = del_prefix.merge("0000-33".as_bytes());
+        del_prefix = del_prefix.merge("0000-5".as_bytes());
+
+        let cases: Vec<(
+            (&str, &str),      // outer_range
+            Vec<(&str, &str)>, // expected
+        )> = vec![
+            (("0000-0", "0000-1"), vec![("0000-0", "0000-1")]),
+            (("0000-0", "0000-2"), vec![("0000-0", "0000-1")]),
+            (("0000-0", "0000-3"), vec![("0000-0", "0000-1")]),
+            (
+                ("0000-0", "0000-33"),
+                vec![("0000-0", "0000-1"), ("0000-3", "0000-33")],
+            ),
+            (
+                ("0000-0", "0000-333"),
+                vec![("0000-0", "0000-1"), ("0000-3", "0000-33")],
+            ),
+            (
+                ("0000-0", "0000-4"),
+                vec![
+                    ("0000-0", "0000-1"),
+                    ("0000-3", "0000-33"),
+                    ("0000-34", "0000-4"),
+                ],
+            ),
+            (
+                ("0000-0", "0000-9"),
+                vec![
+                    ("0000-0", "0000-1"),
+                    ("0000-3", "0000-33"),
+                    ("0000-34", "0000-5"),
+                    ("0000-6", "0000-9"),
+                ],
+            ),
+        ];
+
+        for (i, (outer_range, expected)) in cases.into_iter().enumerate() {
+            let ranges = del_prefix
+                .get_complementary_ranges(outer_range.0.as_bytes(), outer_range.1.as_bytes());
+            let expected = expected
+                .into_iter()
+                .map(|(start, end)| (start.as_bytes().to_vec(), end.as_bytes().to_vec()))
+                .collect::<Vec<_>>();
+            assert_eq!(ranges, expected, "case {}: {:?}", i, outer_range);
         }
     }
 

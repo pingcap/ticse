@@ -149,7 +149,7 @@ fn test_client_split_region() {
 fn test_txn_client() {
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
-    let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
+    let mut cluster = ServerCluster::new(node_ids, |_, conf| {
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
     });
 
