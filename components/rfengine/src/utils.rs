@@ -91,20 +91,20 @@ pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) 
 
 pub(crate) fn snapshot_store_meta_key(store_id: u64, epoch: u32) -> String {
     format!(
-        "store_backup/{:016x}/snapshots/m{:016x}.meta",
+        "store_backup/{:016x}/snapshots/m{:08x}.meta",
         store_id, epoch
     )
 }
 
 pub(crate) fn snapshot_rlog_key(store_id: u64, epoch: u32) -> String {
     format!(
-        "store_backup/{:016x}/snapshots/r{:016x}.rlog",
+        "store_backup/{:016x}/snapshots/r{:08x}.rlog",
         store_id, epoch
     )
 }
 
 pub(crate) fn snapshot_rlog_key_suffix(epoch: u32) -> String {
-    format!("{:016x}.rlog", epoch)
+    format!("{:08x}.rlog", epoch)
 }
 
 pub(crate) fn snapshot_rlog_key_prefix(store_id: u64) -> String {

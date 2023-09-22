@@ -634,7 +634,7 @@ impl BackupCluster {
 
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
-            let store_config = cluster.generate_store_config(store_id);
+            let store_config = cluster.generate_store_config(store_id, false);
             store_configs.insert(store_id, store_config);
 
             cluster.setup_raft_engine(
@@ -650,6 +650,53 @@ impl BackupCluster {
         for store_id in stores_id {
             cluster.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
         }
+        Ok(cluster)
+    }
+
+    pub fn new_for_replay_wal(
+        cluster_meta: &ClusterBackupMeta, // cluster_meta should contains only one store.
+        path: PathBuf,                    // path is raftdb path.
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<S3Fs>,
+        security_conf: SecurityConfig,
+        truncate_ts: u64,
+    ) -> Result<BackupCluster> {
+        let mut cluster = Self {
+            tag: "ALL".to_string(),
+            path,
+            pd_client,
+            dfs,
+            security_conf,
+            keyspace_id: Default::default(),
+            keyspace_start: Default::default(),
+            keyspace_end: Default::default(),
+            truncate_ts,
+            shards: Default::default(),
+            raw_metas: Default::default(),
+            raft_engines: Default::default(),
+            kv_engine: Default::default(),
+            store_shards: Default::default(),
+            sorted_shards: Default::default(),
+            shards_need_flush: Default::default(),
+            shards_need_truncate: Default::default(),
+            meta_applier: None,
+            meta_sender: None,
+        };
+        let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
+
+        for store in &cluster_meta.stores {
+            let store_id = store.get_store_id();
+            let store_config = cluster.generate_store_config(store_id, true);
+            store_configs.insert(store_id, store_config);
+
+            cluster.setup_raft_engine(
+                store_id,
+                cluster_meta,
+                store_configs.get(&store_id).unwrap(),
+                cluster_meta.is_lightweight,
+            )?;
+        }
+
         Ok(cluster)
     }
 
@@ -698,6 +745,8 @@ impl BackupCluster {
         Ok(())
     }
 
+    // TODO: Filter out the write batches of specified keyspace to replay to save
+    // memory.
     fn replay_wal_logs(
         &mut self,
         store_id: u64,
@@ -935,9 +984,15 @@ impl BackupCluster {
         }
     }
 
-    fn generate_store_config(&self, store_id: u64) -> TikvConfig {
-        let store_path = self.path.join(store_id.to_string());
-        let rf_engine_path = store_path.join("raft");
+    fn generate_store_config(&self, store_id: u64, full_restore: bool) -> TikvConfig {
+        let (store_path, rf_engine_path) = if !full_restore {
+            (
+                self.path.join(store_id.to_string()),
+                self.path.join(store_id.to_string()).join("raft"),
+            )
+        } else {
+            (self.path.parent().unwrap().to_path_buf(), self.path.clone())
+        };
 
         let mut config = TikvConfig::default();
         config.storage.data_dir = store_path.to_str().unwrap().to_string();
@@ -1787,7 +1842,7 @@ impl BackupCluster {
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
-            let store_config = self.generate_store_config(store_id);
+            let store_config = self.generate_store_config(store_id, false);
             store_configs.insert(store_id, store_config);
         }
         self.load_shards()?;

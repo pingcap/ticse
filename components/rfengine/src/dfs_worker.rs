@@ -167,6 +167,15 @@ impl ObjectStorageWorker {
                     self.handle_snapshot(snapshot_objects);
                 }
                 ObjectStorageTask::Close => {
+                    // Flush the last chunk buf in memory before shutdown.
+                    info!(
+                        "flush last wal chunk epoch {} start_off {} end_off {}",
+                        self.epoch_id, self.start_off, self.file_off
+                    );
+                    if !self.buf.is_empty() {
+                        self.next_chunk();
+                    }
+
                     info!("ObjectStorageWorker close");
                     return;
                 }

@@ -731,7 +731,7 @@ pub fn lightweight_restore(
         .iter()
         .find(|x| x.store_id == store_id)
         .expect("store not found");
-
+    init_wal_files(dir, None).unwrap();
     // `store_meta` in cluster_backup should not contains mainifest, use
     // store_meta.get_wal_chunks()[0].epoch as backup epoch_id.
     let epoch_id = store_meta.get_wal_chunks()[0].epoch;
