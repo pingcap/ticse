@@ -49,6 +49,7 @@ pub(crate) struct ObjectStorageWorker {
     engine_id: Arc<AtomicU64>,
     task_rx: Receiver<ObjectStorageTask>,
     buf: Vec<u8>,
+    compressed_buf: Vec<u8>, // Used for compression.
     async_wal_file: Option<fs::File>,
     epoch_id: u32,
     chunk_id: u32,
@@ -80,6 +81,7 @@ impl ObjectStorageWorker {
             engine_id,
             task_rx,
             buf: Vec::with_capacity(wal_chunk_target_file_size),
+            compressed_buf: vec![],
             async_wal_file: None,
             chunk_id: 1,
             start_off: 0,
@@ -107,7 +109,7 @@ impl ObjectStorageWorker {
                 scan_prefix
             );
 
-            // Chunks in an epoch should be list in one iterate.
+            // Chunks in an epoch should be listed in one iterate.
             let (chunks, has_more) = self
                 .s3fs
                 .list_objects("", Some(&scan_prefix), None)
@@ -303,14 +305,16 @@ impl ObjectStorageWorker {
         let buf_len = self.buf.len();
         let mut chunk = Vec::with_capacity(ChunkHeader::len() + buf_len);
         chunk_header.encode_to(&mut chunk);
+        // Get slice of the buffer but keep the memory.
         let data = if self.need_compression() {
-            let mut compressed_buf = vec![];
-            let _ = compress_lz4(&self.buf, &mut compressed_buf);
-            compressed_buf
+            // Clear compressed_buf first.
+            self.compressed_buf.clear();
+            let _ = compress_lz4(&self.buf, &mut self.compressed_buf).unwrap();
+            self.compressed_buf.as_slice()
         } else {
-            std::mem::take(&mut self.buf)
+            self.buf.as_slice()
         };
-        chunk.extend(data);
+        chunk.extend_from_slice(data);
         chunk
     }
 

@@ -20,7 +20,6 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
-use regex::Regex;
 use rfenginepb::{
     KeySpaceBackupMeta, RaftLogBackupFile, RaftLogFile, StoreBackupMeta, StoreRaftLogBackupMeta,
     WalChunk,
@@ -196,7 +195,6 @@ impl Worker {
             }
         }
 
-        let should_snapshot = self.manifest.should_snapshot(epoch_id);
         if let Err(err) = self.compact(epoch_id) {
             let engine_id = self.manifest.get_engine_id();
             error!(
@@ -207,6 +205,7 @@ impl Worker {
 
         // NOTE: Snapshot frequency is same as the compaction frequency. It is not
         // configurable.
+        let should_snapshot = self.manifest.should_snapshot();
         if should_snapshot && self.is_lightweight_enabled() {
             match self.snapshot_backup() {
                 Ok(snapshot_objects) => {
@@ -598,93 +597,6 @@ impl Worker {
             Self::backup_callback(task, Ok(backup_meta), "incr_success", ob_start_time);
         });
     }
-}
-
-pub(crate) fn raft_log_file_name(dir: &Path, peer_id: u64, first: u64, last: u64) -> PathBuf {
-    dir.join(format!(
-        "{:016x}_{:016x}_{:016x}.rlog",
-        peer_id, first, last,
-    ))
-}
-
-pub(crate) fn store_raft_log_file_key(store_id: u64, epoch: u32) -> String {
-    format!("{:016x}/r{:016x}.rlog", store_id, epoch)
-}
-
-pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
-    format!(
-        "{:016x}/e{:08x}/{:016x}_{:016x}.wal",
-        store_id, epoch_id, start_off, end_off
-    )
-}
-
-pub(crate) fn snapshot_store_meta_key(store_id: u64, epoch: u32) -> String {
-    format!(
-        "store_backup/snapshots/{:016x}/m{:016x}.meta",
-        store_id, epoch
-    )
-}
-
-pub(crate) fn snapshot_rlog_key(store_id: u64, epoch: u32) -> String {
-    format!(
-        "store_backup/snapshots/{:016x}/r{:016x}.rlog",
-        store_id, epoch
-    )
-}
-
-pub(crate) fn snapshot_rlog_key_suffix(epoch: u32) -> String {
-    format!("{:016x}.rlog", epoch)
-}
-
-pub(crate) fn snapshot_rlog_key_prefix(store_id: u64) -> String {
-    format!("store_backup/snapshots/{:016x}/r", store_id)
-}
-
-pub fn parse_epoch_from_snapshot_key(key: Option<&str>) -> Option<u32> {
-    key.and_then(|key| {
-        let re = Regex::new(r"r([0-9a-fA-F]+)\.rlog").unwrap();
-        if let Some(captures) = re.captures(key) {
-            if let Some(epoch_hex) = captures.get(1) {
-                let epoch = epoch_hex.as_str();
-                return Some(u32::from_str_radix(epoch, 16).unwrap());
-            }
-        }
-        None
-    })
-}
-
-pub fn parse_wal_chunk_key(key: Option<&str>) -> Option<(u32, u64, u64)> {
-    key.and_then(|key| {
-        let re = Regex::new(r"e([0-9a-fA-F]+)_([0-9a-fA-F]+)_([0-9a-fA-F]+)\.wal").unwrap();
-        if let Some(captures) = re.captures(key) {
-            let epoch_hex = captures.get(1).unwrap().as_str();
-            let start_off_hex = captures.get(2).unwrap().as_str();
-            let end_off_hex = captures.get(3).unwrap().as_str();
-            let epoch = u32::from_str_radix(epoch_hex, 16).unwrap();
-            let start_off = u64::from_str_radix(start_off_hex, 16).unwrap();
-            let end_off = u64::from_str_radix(end_off_hex, 16).unwrap();
-            return Some((epoch, start_off, end_off));
-        }
-        None
-    })
-}
-
-pub fn wal_chunk_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
-    format!(
-        "store_backup/wal_chunks/{:016x}/e{:08x}_{:016x}_{:016x}.wal",
-        store_id, epoch_id, start_off, end_off,
-    )
-}
-
-pub fn wal_chunk_file_prefix(store_id: u64, epoch_id: u32) -> String {
-    format!(
-        "store_backup/wal_chunks/{:016x}/e{:08x}_",
-        store_id, epoch_id
-    )
-}
-
-pub fn wal_chunk_file_suffix(start_off: u64, end_off: u64) -> String {
-    format!("{:016x}_{:016x}.wal", start_off, end_off)
 }
 
 pub(crate) struct ObjectStorageWorkerHandle {

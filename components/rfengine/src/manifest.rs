@@ -267,8 +267,8 @@ impl Manifest {
         self.engine_id.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn should_snapshot(&self, epoch_id: u32) -> bool {
-        epoch_id - self.first_epoch > REWRITE_DIFF
+    pub(crate) fn should_snapshot(&self) -> bool {
+        self.epoch_id == self.first_epoch
     }
 }
 
