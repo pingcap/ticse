@@ -6,6 +6,8 @@ use clap::Args;
 use native_br::archive::{archive_with_cfg, ArchiveConfig};
 use tikv_util::{config::ReadableDuration, info};
 
+const DEFAULT_MAX_ARCHIVE_FILE_SIZE: u64 = 1024 * 1024 * 1024;
+
 #[derive(Args)]
 pub struct ArchiveArgs {
     /// PD endpoints, use `,` to separate multiple PDs
@@ -20,16 +22,21 @@ pub struct ArchiveArgs {
     /// Path of file that contains X509 key in PEM format
     #[clap(long, default_value = "")]
     pub key: PathBuf,
-    /// Archive interval, in duration string (see `ReadableDuration`).
-    /// `archive_time` = now() - `archive-interval`.
-    #[clap(long, default_value = "90d")]
-    pub archive_interval: ReadableDuration,
+    /// Data dir for load_data
+    #[clap(long, default_value_t = String::new())]
+    pub data_dir: String,
+    #[clap(long, default_value_t = DEFAULT_MAX_ARCHIVE_FILE_SIZE)]
+    pub max_archive_file_size: u64,
+    /// Start archive duration, in duration string (see `ReadableDuration`).
+    /// `start_archive_time` = now() - `start-archive-duration`.
+    #[clap(long, default_value = "91d")]
+    pub start_archive_duration: ReadableDuration,
     /// The expiration date of backups. The date format is
     /// "%Y%m%d". e.g. 20060102
     #[clap(long, default_value_t = String::new())]
     pub expiration_date: String,
     #[clap(long)]
-    pub non_debug_mode: bool,
+    pub dry_run: bool,
 }
 
 pub fn execute_archive(args: ArchiveArgs) {
@@ -53,10 +60,15 @@ fn get_archive_config_from_args(args: &ArchiveArgs) -> ArchiveConfig {
     if args.key.exists() {
         config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
-    config.archive_interval = Duration::from(args.archive_interval);
+    config.max_archive_file_size = args.max_archive_file_size;
+    config.start_archive_duration = Duration::from(args.start_archive_duration);
     config.expiration_date = args.expiration_date.clone();
-    config.non_debug_mode = args.non_debug_mode;
+    config.dry_run = args.dry_run;
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();
+    config.data_dir = args.data_dir.clone();
+    if config.data_dir.is_empty() {
+        config.data_dir = ".".to_string();
+    }
     config
 }

@@ -226,6 +226,7 @@ pub fn restore_keyspace(
         keyspace_id,
         target_keyspace_id,
         truncate_ts,
+        false,
     )?;
     step!(
         "Keyspace {} restore {} shards from backup",
@@ -556,6 +557,7 @@ pub struct BackupCluster {
     keyspace_start: Vec<u8>,
     keyspace_end: Vec<u8>,
     truncate_ts: u64,
+    skip_kvengine: bool,
 
     // store_id -> rf_engine.
     raft_engines: HashMap<u64, RfEngine>,
@@ -597,6 +599,7 @@ impl BackupCluster {
         keyspace_id: u32,
         target_keyspace_id: u32,
         truncate_ts: u64,
+        skip_kvengine: bool,
     ) -> Result<BackupCluster> {
         let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
         let mut cluster = Self {
@@ -609,6 +612,7 @@ impl BackupCluster {
             keyspace_start,
             keyspace_end,
             truncate_ts,
+            skip_kvengine,
             shards: Default::default(),
             raw_metas: Default::default(),
             raft_engines: Default::default(),
@@ -635,6 +639,10 @@ impl BackupCluster {
             )?;
         }
         cluster.load_shards()?;
+
+        if cluster.skip_kvengine {
+            return Ok(cluster);
+        }
 
         let stores_id: Vec<_> = cluster.get_all_stores_id().collect();
         for store_id in stores_id {
@@ -955,7 +963,7 @@ impl BackupCluster {
     }
 
     // Should be called after load_shard.
-    fn get_all_shard_files(&self) -> Vec<u64> {
+    pub fn get_all_shard_files(&self) -> Vec<u64> {
         let mut files = vec![];
         for shard in self.shards.values() {
             files.append(&mut shard.meta.all_file_keys());
@@ -1606,9 +1614,12 @@ impl BackupCluster {
         self.keyspace_start = keyspace_start;
         self.keyspace_end = keyspace_end;
 
-        let kv_engine = self.kv_engine.take().unwrap();
-        kv_engine.close();
-        drop(kv_engine);
+        if !self.skip_kvengine {
+            let kv_engine = self.kv_engine.take().unwrap();
+            kv_engine.close();
+            drop(kv_engine);
+        }
+
         if let Some(sender) = self.meta_sender.take() {
             sender.send(StoreMsg::Stop).unwrap();
         }
@@ -1627,6 +1638,11 @@ impl BackupCluster {
             store_configs.insert(store_id, store_config);
         }
         self.load_shards()?;
+
+        if self.skip_kvengine {
+            return Ok(());
+        }
+
         let stores_ids: Vec<_> = self.get_all_stores_id().collect();
         for store_id in stores_ids {
             self.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
