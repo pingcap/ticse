@@ -292,12 +292,7 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn should_chunk(&mut self, to_read: usize) -> bool {
-        if to_read > self.config.wal_chunk_target_file_size {
-            // wal chunk may be larger then target size during rebuild.
-            return false;
-        } else if self.buf.len() + ChunkHeader::len() + to_read
-            > self.config.wal_chunk_target_file_size
-        {
+        if self.buf.len() + ChunkHeader::len() + to_read > self.config.wal_chunk_target_file_size {
             return true;
         }
         false

@@ -8,7 +8,7 @@ use std::{
 
 use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{
-    backup_worker,
+    backup, backup_worker,
     error::Error,
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
@@ -59,10 +59,11 @@ pub(crate) fn do_restore_keyspace(
     )
 }
 
-pub(crate) fn spawn_incremental_backup(
+pub(crate) fn spawn_incremental_or_lightweight_backup(
     client: ClusterClient,
     keyspace_manager: KeyspaceManager,
     backup_worker: Arc<backup_worker::BackupWorker>,
+    backup_config: backup::BackupConfig,
     interval: Duration,
     timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
@@ -87,34 +88,59 @@ pub(crate) fn spawn_incremental_backup(
             let ref_store = keyspace_manager.ref_stores().dump(keyspace_id);
             drop(guard);
 
-            let backup_file = match backup_worker.instant_backup().await {
-                Ok(backup_file) => backup_file,
-                Err(err) if is_backup_error_retryable(&err) => {
-                    warn!("backup failed, retry: {:?}", err);
-                    continue;
-                }
-                Err(err) => {
-                    panic!("backup failed: {:?}", err);
-                }
-            };
-            keyspace_manager.add_backup(KeyspaceBackup {
-                backup_name: backup_file.name().to_string(),
-                backup_ts,
-                keyspace_id,
-                ref_store,
-            });
+            let do_lightweight_backup = keyspace_id / 2 == 0;
 
-            info!(
-                "backup done: keyspace {}, file {:?}",
-                keyspace_id, backup_file,
-            );
+            if do_lightweight_backup {
+                let pd_client = client.pd_client.clone();
+                let (backup_file, _) = backup::backup_cluster(
+                    backup_config.clone(),
+                    false,
+                    true,
+                    "".to_string(),
+                    pd_client.as_ref(),
+                    None,
+                )
+                .unwrap();
+                keyspace_manager.add_backup(KeyspaceBackup {
+                    backup_name: backup_file.clone(),
+                    backup_ts,
+                    keyspace_id,
+                    ref_store,
+                });
+                info!(
+                    "lightweight backup done: keyspace {}, file {:?}",
+                    keyspace_id, backup_file,
+                );
+            } else {
+                let backup_file = match backup_worker.instant_backup().await {
+                    Ok(backup_file) => backup_file,
+                    Err(err) if is_backup_error_retryable(&err) => {
+                        warn!("backup failed, retry: {:?}", err);
+                        continue;
+                    }
+                    Err(err) => {
+                        panic!("backup failed: {:?}", err);
+                    }
+                };
+                keyspace_manager.add_backup(KeyspaceBackup {
+                    backup_name: backup_file.name().to_string(),
+                    backup_ts,
+                    keyspace_id,
+                    ref_store,
+                });
+                info!(
+                    "incremental backup done: keyspace {}, file {:?}",
+                    keyspace_id, backup_file,
+                );
+            }
+
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
             let backup_elapsed = last_backup_time.saturating_elapsed();
             tokio::time::sleep(interval.saturating_sub(backup_elapsed)).await;
             last_backup_time = Instant::now();
         }
-        info!("incremental backup thread exit");
+        info!("incremental or lightweight backup thread exit");
     })
 }
 
