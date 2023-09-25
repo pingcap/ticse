@@ -72,7 +72,7 @@ fn test_random_all() {
     };
     let backup_worker = {
         Arc::new(backup_worker::BackupWorker::new(
-            backup_config.clone(),
+            backup_config,
             pd_client.clone(),
             INSTANT_BACKUP_INTERVAL,
             100,
@@ -134,7 +134,6 @@ fn test_random_all() {
         cluster.new_client(),
         keyspace_manager,
         backup_worker,
-        backup_config,
         Duration::from_secs(5),
         TIMEOUT,
     )];

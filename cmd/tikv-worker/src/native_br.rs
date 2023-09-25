@@ -774,7 +774,9 @@ impl BrContext {
         // Otherwise the data from previous backup to now will be lost, and can not be
         // restored by PiTR.
         progress_reporter.report_step(RestoreStep::InstantBackup);
-        let instant_backup = self.runtime.block_on(self.backup_worker.instant_backup())?;
+        let instant_backup = self
+            .runtime
+            .block_on(self.backup_worker.instant_backup(false))?;
 
         let get_truncate_ts =
             |utc_time: Option<DateTime<Utc>>, restore_type: RestoreType| -> Option<u64> {
