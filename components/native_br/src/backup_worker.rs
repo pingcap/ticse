@@ -58,9 +58,12 @@ impl BackupWorker {
 
     pub async fn instant_backup(&self, lightweight: bool) -> Result<Arc<IncrementalBackupFile>> {
         let (cb, fut) = tikv_util::future::paired_future_callback();
-        self.scheduler
-            .schedule(BackupTask::InstantBackup { cb })
-            .unwrap();
+        let task = if lightweight {
+            BackupTask::LightweightBackup { cb }
+        } else {
+            BackupTask::InstantBackup { cb }
+        };
+        self.scheduler.schedule(task).unwrap();
         fut.await.unwrap().map_err(|e| e.into())
     }
 }

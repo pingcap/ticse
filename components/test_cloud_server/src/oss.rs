@@ -183,6 +183,10 @@ impl ObjectStorageService {
         let path = ctx.lock().unwrap().store_path.to_owned();
         let file_path = Self::make_file_path(&path, parts.uri.path());
         let range = Self::parse_get_object_req_range(&parts.headers);
+        info!(
+            "handle_get_object: file_path {}",
+            file_path.to_str().unwrap()
+        );
         let res = if let Ok(mut file) = File::open(file_path).await {
             let body = match range {
                 None => {
