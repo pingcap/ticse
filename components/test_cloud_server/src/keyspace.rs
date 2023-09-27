@@ -143,6 +143,25 @@ impl KeyspaceManagerCore {
         self.ref_stores
             .restore_keyspace(tag, backup, target_keyspace);
     }
+
+    pub fn destroy_range(&self, keyspace_id: u32, start: &[u8], end: &[u8]) {
+        assert!(tidb_query_common::util::is_prefix_next(&start, &end));
+        let keyspace = self.keyspaces.get_mut(&keyspace_id).unwrap();
+        keyspace.del_prefixes.merge(start);
+        self.ref_stores.destroy_range(keyspace_id, start, end);
+
+        info!(
+            "KeyspaceManager.destroy_range, del_prefixes: {:?}",
+            keyspace.del_prefixes
+        );
+    }
+
+    /// Get complementary ranges from destroyed ranges.
+    pub fn get_complementary_ranges(&self, keyspace_id: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let keyspace = self.keyspaces.get(&keyspace_id).unwrap();
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        keyspace.del_prefixes.get_complementary_ranges(&start, &end)
+    }
 }
 
 pub struct KeyspaceMeta {
@@ -400,16 +419,26 @@ impl ClusterKeyspaceClient {
             .await
     }
 
-    // pub async fn verify_keyspace_ignore_del_prefixes(&mut self, keyspace_id: u32)
-    // -> Result<usize> {     let ref_store = self
-    //         .keyspace_manager
-    //         .ref_stores()
-    //         .get_keyspace_ref_store(keyspace_id);
-    //     let ref_store = ref_store.lock().unwrap().clone();
-    //     let (start_key, end_key) = ApiV2::get_txn_keyspace_range(keyspace_id);
-    //     self.verify_data_by_scan_ignore_del_prefixes(&ref_store,
-    // Some((&start_key, &end_key)))         .await
-    // }
+    /// Verify keyspace
+    pub async fn verify_keyspace_and_skip_destroyed_ranges(
+        &mut self,
+        keyspace_id: u32,
+    ) -> Result<usize> {
+        let ref_store = self
+            .keyspace_manager
+            .ref_stores()
+            .get_keyspace_ref_store(keyspace_id);
+        let ref_store = ref_store.lock().unwrap().clone();
+
+        let ranges = self.keyspace_manager.get_complementary_ranges(keyspace_id);
+        let mut cnt = 0;
+        for range in ranges {
+            cnt += self
+                .verify_data_by_scan(&ref_store, Some((&range.0, &range.1)))
+                .await?;
+        }
+        Ok(cnt)
+    }
 
     pub async fn verify_all_keyspaces(&mut self) -> Result<usize> {
         let mut cnt = 0;
@@ -443,7 +472,6 @@ impl ClusterKeyspaceClient {
             .kv_unsafe_destroy_range(&start_key, &end_key, Duration::from_secs(30))
             .await?;
         self.keyspace_manager
-            .ref_stores()
             .destroy_range(keyspace_id, &start_key, &end_key);
         Ok(())
     }
@@ -520,7 +548,7 @@ impl KeyspaceRefStores {
             info!(
                 "{} ref store is empty in backup {}, set target_ref_store to all none",
                 tag,
-                backup.backup_name.as_ref().unwrap()
+                backup.backup_name()
             );
             for v in target_ref_store.values_mut() {
                 *v = None;
