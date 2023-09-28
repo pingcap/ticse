@@ -1,6 +1,9 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::{
+    fmt,
+    sync::atomic::{AtomicBool, AtomicI64, Ordering},
+};
 
 static NEXT_TABLE_ID: AtomicI64 = AtomicI64::new(1);
 
@@ -19,6 +22,15 @@ impl Clone for TableMeta {
             id: self.id,
             is_available: AtomicBool::new(self.is_available()),
         }
+    }
+}
+
+impl fmt::Debug for TableMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TableMeta")
+            .field("id", &self.id)
+            .field("is_available", &self.is_available())
+            .finish()
     }
 }
 

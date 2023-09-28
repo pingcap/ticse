@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    mem, ops,
+    fmt, mem, ops,
     ops::{Deref, DerefMut, Range},
     sync::{Arc, Mutex},
     time::Duration,
@@ -93,13 +93,21 @@ impl KeyspaceManagerCore {
         &self.ref_stores
     }
 
+    // Note: use with caution.
+    // The returned value will keep a read lock on `self.keyspaces`.
     pub fn get_keyspace_meta(&self, keyspace_id: u32) -> Option<Ref<'_, u32, KeyspaceMeta>> {
         self.keyspaces.get(&keyspace_id)
     }
 
-    pub fn set_keyspace_meta(&self, keyspace_id: u32, meta: KeyspaceMetaCore) {
+    fn set_keyspace_meta(&self, keyspace_id: u32, meta: KeyspaceMetaCore) {
         let mut keyspace = self.keyspaces.get_mut(&keyspace_id).unwrap();
         assert_eq!(keyspace.inner_key_off, meta.inner_key_off);
+
+        info!(
+            "KeyspaceManager.set_keyspace_meta, keyspace_id {}, old {:?}, new {:?}",
+            keyspace_id, keyspace.core, meta
+        );
+
         keyspace.core = meta;
     }
 
@@ -108,7 +116,8 @@ impl KeyspaceManagerCore {
         keyspace_id: u32,
         rng: &mut ThreadRng,
     ) -> Option<i64 /* table_id */> {
-        self.get_keyspace_meta(keyspace_id)
+        self.keyspaces
+            .get(&keyspace_id)
             .unwrap()
             .get_random_available_table(rng)
     }
@@ -124,7 +133,7 @@ impl KeyspaceManagerCore {
 
     pub fn backup_keyspace(&self, keyspace_id: u32, backup_ts: u64) -> KeyspaceBackup {
         let ref_store = self.ref_stores.dump(keyspace_id);
-        let meta = self.get_keyspace_meta(keyspace_id).unwrap().core.clone();
+        let meta = self.keyspaces.get(&keyspace_id).unwrap().core.clone();
         KeyspaceBackup {
             backup_name: None,
             backup_ts,
@@ -146,13 +155,16 @@ impl KeyspaceManagerCore {
 
     pub fn destroy_range(&self, keyspace_id: u32, start: &[u8], end: &[u8]) {
         assert!(tidb_query_common::util::is_prefix_next(&start, &end));
-        let keyspace = self.keyspaces.get_mut(&keyspace_id).unwrap();
-        keyspace.del_prefixes.merge(start);
+        self.keyspaces
+            .get_mut(&keyspace_id)
+            .unwrap()
+            .del_prefixes
+            .merge(start);
         self.ref_stores.destroy_range(keyspace_id, start, end);
 
         info!(
             "KeyspaceManager.destroy_range, del_prefixes: {:?}",
-            keyspace.del_prefixes
+            self.keyspaces.get(&keyspace_id).unwrap().del_prefixes
         );
     }
 
@@ -188,6 +200,23 @@ pub struct KeyspaceMetaCore {
     /// As the operation of destroy range is async, in some scene the data
     /// within the range to be destroyed is not determined.
     del_prefixes: kvengine::DeletePrefixes,
+}
+
+impl fmt::Debug for KeyspaceMetaCore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyspaceMetaCore")
+            .field("inner_key_off", &self.inner_key_off)
+            .field(
+                "tables",
+                &self
+                    .tables
+                    .iter()
+                    .map(|x| (*x.key(), x.value().is_available()))
+                    .collect::<Vec<_>>(),
+            )
+            .field("del_prefixes", &self.del_prefixes)
+            .finish()
+    }
 }
 
 impl KeyspaceMetaCore {
@@ -431,6 +460,10 @@ impl ClusterKeyspaceClient {
         let ref_store = ref_store.lock().unwrap().clone();
 
         let ranges = self.keyspace_manager.get_complementary_ranges(keyspace_id);
+        info!(
+            "verify_keyspace_and_skip_destroyed_ranges, complementary_ranges: {:?}",
+            ranges
+        );
         let mut cnt = 0;
         for range in ranges {
             cnt += self
@@ -454,11 +487,13 @@ impl ClusterKeyspaceClient {
         let guard = lock.mutex_lock().await;
 
         // Set unavailable to block writes to this table.
-        let keyspace = self
+        let previous_available = self
             .keyspace_manager
             .get_keyspace_meta(keyspace_id)
-            .unwrap();
-        let previous_available = keyspace.get_table(table_id).unwrap().set_available(false);
+            .unwrap()
+            .get_table(table_id)
+            .unwrap()
+            .set_available(false);
         if !previous_available {
             return Ok(());
         }
