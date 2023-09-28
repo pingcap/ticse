@@ -1372,6 +1372,7 @@ impl DeletePrefixes {
         time::precise_time_ns() > self.schedule_at
     }
 
+    #[must_use]
     pub fn merge(&self, prefix: &[u8]) -> Self {
         assert!(prefix.len() >= self.inner_key_off);
 
@@ -1396,6 +1397,11 @@ impl DeletePrefixes {
             schedule_at: 0,
             inner_key_off: self.inner_key_off,
         }
+    }
+
+    pub fn merge_in_place(&mut self, prefix: &[u8]) {
+        let merge = self.merge(prefix);
+        *self = merge;
     }
 
     /// Removes all prefixes in the `other` one.

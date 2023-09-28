@@ -154,16 +154,19 @@ impl KeyspaceManagerCore {
     }
 
     pub fn destroy_range(&self, keyspace_id: u32, start: &[u8], end: &[u8]) {
-        assert!(tidb_query_common::util::is_prefix_next(&start, &end));
+        assert!(tidb_query_common::util::is_prefix_next(start, end));
         self.keyspaces
             .get_mut(&keyspace_id)
             .unwrap()
             .del_prefixes
-            .merge(start);
+            .merge_in_place(start);
         self.ref_stores.destroy_range(keyspace_id, start, end);
 
         info!(
-            "KeyspaceManager.destroy_range, del_prefixes: {:?}",
+            "KeyspaceManager.destroy_range, keyspace {}, start {}, end {}, del_prefixes {:?}",
+            keyspace_id,
+            log_wrappers::hex_encode_upper(start),
+            log_wrappers::hex_encode_upper(end),
             self.keyspaces.get(&keyspace_id).unwrap().del_prefixes
         );
     }
@@ -186,6 +189,12 @@ impl ops::Deref for KeyspaceMeta {
 
     fn deref(&self) -> &Self::Target {
         &self.core
+    }
+}
+
+impl ops::DerefMut for KeyspaceMeta {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
     }
 }
 
