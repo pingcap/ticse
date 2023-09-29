@@ -348,6 +348,7 @@ impl Worker {
                 return Err(format!("backup raft log failed {:?}", e));
             }
         }
+        // manifest epoch id already increased by 1.
         let epoch_id = manifest.get_epoch_id();
         backup_meta.set_manifest(manifest);
         let total_size: usize = objects.iter().map(|(_, data)| data.len()).sum();

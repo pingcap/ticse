@@ -121,7 +121,7 @@ impl ObjectStorageService {
                 .to_str()
                 .unwrap();
             parent.to_path_buf().join(format!(
-                "{}.tmp.{}",
+                "{}.{}.tmp",
                 file_name,
                 rand::thread_rng().gen::<u16>()
             ))
@@ -385,19 +385,24 @@ impl ObjectStorageService {
         let end = cmp::min(start + max_keys, files.len());
         let contents = files[start..end]
             .iter()
-            .map(|x| {
-                let metadata = x.metadata().unwrap();
-                let last_modified: DateTime<Utc> = metadata.modified().unwrap().into();
-                ListObjectContent {
-                    key: x
-                        .strip_prefix(&bucket_path)
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .to_owned(),
-                    last_modified: last_modified.to_rfc3339(),
-                    storage_class: STORAGE_CLASS_DEFAULT.to_owned(),
-                    size: metadata.len(),
+            .filter_map(|x| {
+                // Filter out tmp files.
+                if x.to_str().unwrap().ends_with(".tmp") {
+                    None
+                } else {
+                    let metadata = x.metadata().unwrap();
+                    let last_modified: DateTime<Utc> = metadata.modified().unwrap().into();
+                    Some(ListObjectContent {
+                        key: x
+                            .strip_prefix(&bucket_path)
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_owned(),
+                        last_modified: last_modified.to_rfc3339(),
+                        storage_class: STORAGE_CLASS_DEFAULT.to_owned(),
+                        size: metadata.len(),
+                    })
                 }
             })
             .collect::<Vec<_>>();

@@ -752,12 +752,12 @@ impl BackupCluster {
         store_id: u64,
         cluster_backup: &ClusterBackupMeta,
         rf: &RfEngine,
-        from_epoch: u32,
+        snap_epoch: u32,
     ) -> Result<()> {
-        if from_epoch == 0 {
+        if snap_epoch == 0 {
             return Ok(()); // No need to replay.
         }
-        let mut replay_epoch = from_epoch;
+        let mut replay_epoch = snap_epoch + 1;
         let store_meta = cluster_backup
             .get_stores()
             .iter()
@@ -768,8 +768,11 @@ impl BackupCluster {
             let scan_prefix = wal_chunk_file_prefix(store_id, replay_epoch);
             let scan_start = wal_chunk_file_suffix(0, 0);
             info!(
-                "replay_wal_logs list chunks with prefix {} start_after {}",
-                scan_prefix, scan_start
+                "replay_wal_logs list chunks with prefix {} start_after {} replay_epoch {} backup meta epoch {}",
+                scan_prefix,
+                scan_start,
+                replay_epoch,
+                wal_chunk_meta.get_epoch()
             );
 
             match self.dfs.list_objects("", Some(&scan_prefix), None) {

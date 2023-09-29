@@ -740,6 +740,8 @@ pub fn lightweight_restore(
     } else {
         1
     };
+
+    // Find the latest snapshot before cluster_backup epoch.
     let snapshot = match object_storage.list_objects(
         &snapshot_rlog_key_suffix(start_epoch),
         Some(&snapshot_rlog_key_prefix(store_id)),
@@ -749,11 +751,19 @@ pub fn lightweight_restore(
             if objects.is_empty() {
                 None
             } else {
-                Some(objects.last().unwrap().clone())
+                objects
+                    .into_iter()
+                    .rev()
+                    .find(|obj| {
+                        let obj_epoch =
+                            parse_epoch_from_snapshot_key(Some(obj.key.deref())).unwrap();
+                        obj_epoch < epoch_id
+                    })
+                    .and_then(|obj| Some(obj))
             }
         }
         Err(err) => {
-            error!("Failed to list snapshot full backup files: {}", err);
+            error!("failed to list snapshot full backup files: {}", err);
             None
         }
     };
@@ -767,6 +777,12 @@ pub fn lightweight_restore(
     // Fetch store backup meta from object storage.
     let snap_store_meta = match parse_epoch_from_snapshot_key(snap_key.as_deref()) {
         Some(snap_epoch) => {
+            info!(
+                "fetch last snapshot {} snap epoch {} before backup epoch {}",
+                snap_key.as_deref().unwrap(),
+                snap_epoch,
+                epoch_id
+            );
             let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
             object_storage
                 .get_objects(vec![(store_meta_key, GetObjectOptions::default())])
@@ -777,7 +793,7 @@ pub fn lightweight_restore(
                 })?
         }
         None => {
-            info!("No snapshot available, create empty manifest file");
+            info!("no snapshot available, create empty manifest file");
             StoreBackupMeta::default()
         }
     };
@@ -818,7 +834,7 @@ pub fn lightweight_restore(
 
     persist_change_set(&manifest_file, 0, snap_store_meta.get_manifest()).unwrap();
 
-    Ok(snap_store_meta.get_manifest().epoch_id + 1)
+    Ok(snap_store_meta.get_manifest().epoch_id)
 }
 
 // If keyspace is none, restore all keyspaces, else, only restore given one.
