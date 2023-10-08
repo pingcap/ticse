@@ -216,7 +216,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                 }
                 .into())
             } else {
-                let e = Err(ErrorInner::WriteConflict {
+                Err(ErrorInner::WriteConflict {
                     start_ts: reader.start_ts,
                     conflict_start_ts: write.start_ts,
                     conflict_commit_ts: ts,
@@ -224,13 +224,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                     primary: primary.to_vec(),
                     reason: WriteConflictReason::PessimisticRetry,
                 }
-                .into());
-                info!(
-                    "acquire_pessimistic_lock check EXTRA_CF: start_ts: {}, e: {:?}",
-                    reader.start_ts.into_inner(),
-                    e
-                );
-                e
+                .into())
             };
         }
     }
@@ -255,7 +249,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                 for_update_ts = commit_ts;
                 need_load_value = true;
             } else {
-                let e = Err(ErrorInner::WriteConflict {
+                return Err(ErrorInner::WriteConflict {
                     start_ts: reader.start_ts,
                     conflict_start_ts: write.start_ts,
                     conflict_commit_ts: commit_ts,
@@ -264,12 +258,6 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                     reason: WriteConflictReason::PessimisticRetry,
                 }
                 .into());
-                info!(
-                    "acquire_pessimistic_lock commit_ts > for_update_ts: start_ts: {}, e: {:?}",
-                    reader.start_ts.into_inner(),
-                    e
-                );
-                return e;
             }
         }
         /*

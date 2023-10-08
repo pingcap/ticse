@@ -505,11 +505,13 @@ pub(crate) fn generate_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u
 }
 
 pub(crate) fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
-    let base_dir = match std::env::var(ENV_DATA_PATH_KEY) {
-        Ok(data_path) => tempfile::Builder::new()
+    let data_path = std::env::var(ENV_DATA_PATH_KEY).unwrap_or_default();
+    let base_dir = if !data_path.is_empty() {
+        tempfile::Builder::new()
             .prefix(prefix)
-            .tempdir_in(data_path),
-        Err(_) => tempfile::Builder::new().prefix(prefix).tempdir(),
+            .tempdir_in(data_path)
+    } else {
+        tempfile::Builder::new().prefix(prefix).tempdir()
     }
     .unwrap();
 

@@ -23,7 +23,6 @@ use pb::{BlobCreate, TableCreate};
 use protobuf::Message;
 use slog_global::error;
 use tikv_util::mpsc;
-use txn_types::Key;
 
 use crate::{
     dfs,
@@ -2519,7 +2518,6 @@ fn compact_for_cf(
     keep_latest_obsolete_tombstone: bool,
     blob_tables: &HashMap<u64, BlobTable>,
     allocate_id: &mut dyn FnMut() -> u64,
-    compact_info: &CompactDebugInfo,
 ) -> Result<(Vec<TableCreate>, Vec<BlobCreate>)> {
     let shard_id = ctx.req.shard_id;
     let start = ctx.req.inner_start();
@@ -2575,14 +2573,6 @@ fn compact_for_cf(
         } else {
             // A new key is met.
             if !last_key.is_empty() {
-                assert!(
-                    last_key.as_ref() < key.deref(),
-                    "compact_for_cf: last_key {} >= key {}, info: {:?}",
-                    log_wrappers::hex_encode_upper(last_key.as_ref()),
-                    log_wrappers::hex_encode_upper(key.deref()),
-                    compact_info,
-                );
-
                 // Check if we need to rotate to a new SST or blob table.
                 if sst_builder.estimated_size() > sst_config.max_table_size {
                     cnt += 1;
@@ -2804,7 +2794,6 @@ fn l0_compact_v3(
             true,
             &HashMap::new(),
             allocate_id,
-            &CompactDebugInfo::default(),
         )?;
         all_sst_creates.extend(sst_creates);
         all_bt_creates.extend(bt_creates);
@@ -2844,7 +2833,6 @@ fn l1_plus_compact_v3(
         l1_plus_compaction.keep_latest_obsolete_tombstone,
         &HashMap::new(),
         allocate_id,
-        &CompactDebugInfo::default(),
     )?;
     let mut comp = pb::Compaction::new();
     comp.set_top_deletes(l1_plus_compaction.upper_level.clone());
@@ -2853,28 +2841,6 @@ fn l1_plus_compact_v3(
     comp.set_table_creates(sst_creates.into());
     comp.set_bottom_deletes(l1_plus_compaction.lower_level.clone());
     Ok(comp)
-}
-
-fn file_key(file_id: u64) -> String {
-    let idx = (farmhash::fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
-    format!("{:02x}/{:016x}.sst", idx, file_id)
-}
-
-#[derive(Debug)]
-struct SstInfo {
-    file_id: u64,
-    file_key: String,
-    cf: i32,
-    level: u32,
-    version: u64,
-    max_ts: u64,
-    smallest: Key, // just for easier to read.
-    biggest: Key,
-}
-
-#[derive(Default, Debug)]
-struct CompactDebugInfo {
-    ssts: Vec<SstInfo>,
 }
 
 fn major_compact_v3(
@@ -2901,22 +2867,10 @@ fn major_compact_v3(
     });
     for cf in 0..NUM_CFS {
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
-        let mut compact_info = CompactDebugInfo::default();
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(cf) {
                 let iter = tbl.new_iterator(false, false);
                 iters.push(iter);
-
-                compact_info.ssts.push(SstInfo {
-                    file_id: tbl.id(),
-                    file_key: file_key(tbl.id()),
-                    cf: cf as i32,
-                    level: 0,
-                    version: l0_tbl.version(),
-                    max_ts: tbl.max_ts,
-                    smallest: Key::from_encoded(tbl.smallest().deref().to_vec()),
-                    biggest: Key::from_encoded(tbl.biggest().deref().to_vec()),
-                });
             }
         }
         if let Some(sstables) = major_compaction.ln_tables.get(&cf) {
@@ -2933,18 +2887,6 @@ fn major_compact_v3(
                 let files = load_table_files(table_ids, fs.clone(), opts)?;
                 let mut tables = in_mem_files_to_tables(files, ctx.encryption_key.clone());
                 tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
-                for tbl in &tables {
-                    compact_info.ssts.push(SstInfo {
-                        file_id: tbl.id(),
-                        file_key: file_key(tbl.id()),
-                        cf: cf as i32,
-                        level: *level as u32,
-                        version: 0,
-                        max_ts: tbl.max_ts,
-                        smallest: Key::from_encoded(tbl.smallest().deref().to_vec()),
-                        biggest: Key::from_encoded(tbl.biggest().deref().to_vec()),
-                    });
-                }
                 let level_concat_iter =
                     Box::new(ConcatIterator::new_with_tables(tables, false, false));
                 iters.push(level_concat_iter);
@@ -2966,7 +2908,6 @@ fn major_compact_v3(
             false,
             &blob_tables,
             allocate_id,
-            &compact_info,
         )?;
         for sst_create in sst_creates {
             ret.mut_sstable_change()

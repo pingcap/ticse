@@ -1340,7 +1340,8 @@ type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
 /// ClusterTxnClient provides transaction operations.
 pub struct ClusterTxnClient {
     inner: TxnClient,
-    // Used to get more info for debug.
+
+    // Used to get info for debug.
     pd_client: Arc<TestPdClient>,
     cluster_client: ClusterClient,
 }
