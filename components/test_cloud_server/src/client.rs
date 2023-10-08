@@ -34,8 +34,7 @@ use rfstore::store::RegionIdVer;
 use test_pd_client::TestPdClient;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
-    proto::kvrpcpb::Mutation as KvMutation, BoundRange, CheckLevel, IntoOwnedRange,
-    TransactionOptions,
+    proto::kvrpcpb::Mutation as KvMutation, CheckLevel, IntoOwnedRange, TransactionOptions,
 };
 use tikv_util::{
     box_err,
@@ -1442,15 +1441,12 @@ impl ClusterTxnClient {
         timeout: Duration,
     ) -> tikv_client::Result<impl Iterator<Item = tikv_client::KvPair>> {
         let start_ts = self.inner.current_timestamp().await?;
-        let (start_key, scan_range): (Vec<u8>, BoundRange) = if let Some(range) = range {
-            (range.0.to_vec(), range.into_owned())
+        let scan_range = if let Some(range) = range {
+            (range.0, range.1)
         } else {
-            (
-                MIN_TXN_KEY.to_vec(),
-                (MIN_TXN_KEY..MAX_TXN_KEY).into_owned(),
-            )
+            (MIN_TXN_KEY, MAX_TXN_KEY)
         };
-        let tag = self.tag_from_key(&start_key);
+        let tag = self.tag_from_key(scan_range.0);
 
         let mut snapshot = self
             .inner
@@ -1459,8 +1455,11 @@ impl ClusterTxnClient {
         let start_time = Instant::now();
         let mut last_error: Option<tikv_client::Error> = None;
         while start_time.saturating_elapsed() < timeout {
-            match tokio::time::timeout(timeout, snapshot.scan(scan_range.clone(), limit as u32))
-                .await
+            match tokio::time::timeout(
+                timeout,
+                snapshot.scan(scan_range.into_owned(), limit as u32),
+            )
+            .await
             {
                 Ok(Ok(kvs)) => return Ok(kvs),
                 Ok(Err(err)) if Self::is_kv_error_retryable(&err) => {
@@ -1555,7 +1554,7 @@ impl ClusterTxnClient {
         }
     }
 
-    fn log_kv_error(&mut self, tag: &str, err: &tikv_client::Error) {
+    fn log_kv_error(&self, tag: &str, err: &tikv_client::Error) {
         match err {
             tikv_client::Error::PessimisticLockError {
                 inner,
