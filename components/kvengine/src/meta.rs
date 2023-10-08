@@ -638,8 +638,8 @@ impl ShardMeta {
             self.ver,
             self.seq,
             self.base_version,
-            self.data_sequence
-            self.properties
+            self.data_sequence,
+            self.properties.to_pb(self.id),
         );
     }
 

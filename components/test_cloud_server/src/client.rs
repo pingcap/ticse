@@ -1559,6 +1559,8 @@ impl ClusterTxnClient {
             matches!(err, tikv_client::Error::MultipleKeyErrors(_))
                 || Self::is_kv_error_retryable(err)
         };
+
+        let tag = self.tag_from_key(start);
         let start_time = Instant::now();
         let mut last_error: Option<tikv_client::Error> = None;
         while start_time.saturating_elapsed() < timeout {
@@ -1569,13 +1571,13 @@ impl ClusterTxnClient {
             {
                 Ok(_) => return Ok(()),
                 Err(err) if is_error_retryable(&err) => {
-                    self.log_kv_error(&err);
+                    self.log_kv_error(&tag, &err);
                     last_error = Some(err);
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
                 Err(err) => {
-                    self.log_kv_error(&err);
+                    self.log_kv_error(&tag, &err);
                     return Err(err.into());
                 }
             }
