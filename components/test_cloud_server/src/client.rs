@@ -1435,7 +1435,7 @@ impl ClusterTxnClient {
     }
 
     pub async fn kv_scan(
-        &mut self,
+        &self,
         range: Option<(&[u8], &[u8])>,
         limit: usize,
         timeout: Duration,
@@ -1497,7 +1497,7 @@ impl ClusterTxnClient {
         Ok(())
     }
 
-    pub async fn kv_mutate(&mut self, muts: Vec<Mutation>, timeout: Duration) -> Result<()> {
+    pub async fn kv_mutate(&self, muts: Vec<Mutation>, timeout: Duration) -> Result<()> {
         assert!(!muts.is_empty());
         let tag = self.tag_from_key(muts[0].get_key());
         let muts: Vec<KvMutation> = muts
