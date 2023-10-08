@@ -64,8 +64,6 @@ pub const CONCURRENCY: usize = 4;
 
 const DEFAULT_INNER_KEY_OFFSET: usize = 4;
 
-const ENV_DATA_PATH_KEY: &str = "DATA_PATH";
-
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 
 pub(crate) fn alloc_node_id() -> u16 {
@@ -505,15 +503,7 @@ pub(crate) fn generate_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u
 }
 
 pub(crate) fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
-    let data_path = std::env::var(ENV_DATA_PATH_KEY).unwrap_or_default();
-    let base_dir = if !data_path.is_empty() {
-        tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir_in(data_path)
-    } else {
-        tempfile::Builder::new().prefix(prefix).tempdir()
-    }
-    .unwrap();
+    let base_dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
 
     let oss_dir = base_dir.path().join("oss");
     let mut oss = ObjectStorageService::new(oss_dir);

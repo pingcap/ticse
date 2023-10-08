@@ -1341,7 +1341,7 @@ type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
 pub struct ClusterTxnClient {
     inner: TxnClient,
 
-    // Used to get info for debug.
+    // Used to get extra info for debug.
     pd_client: Arc<TestPdClient>,
     cluster_client: ClusterClient,
 }
