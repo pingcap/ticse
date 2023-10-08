@@ -741,7 +741,8 @@ pub fn lightweight_restore(
         1
     };
 
-    // Find the latest snapshot before cluster_backup epoch.
+    // Find the latest snapshot smaller than cluster_backup epoch.
+    info!("try to find snapshot before backup epoch {}", epoch_id);
     let snapshot = match object_storage.list_objects(
         &snapshot_rlog_key_suffix(start_epoch),
         Some(&snapshot_rlog_key_prefix(store_id)),
@@ -751,15 +752,10 @@ pub fn lightweight_restore(
             if objects.is_empty() {
                 None
             } else {
-                objects
-                    .into_iter()
-                    .rev()
-                    .find(|obj| {
-                        let obj_epoch =
-                            parse_epoch_from_snapshot_key(Some(obj.key.deref())).unwrap();
-                        obj_epoch < epoch_id
-                    })
-                    .and_then(|obj| Some(obj))
+                objects.into_iter().rev().find(|obj| {
+                    let obj_epoch = parse_epoch_from_snapshot_key(Some(obj.key.deref())).unwrap();
+                    obj_epoch < epoch_id
+                })
             }
         }
         Err(err) => {
@@ -784,13 +780,16 @@ pub fn lightweight_restore(
                 epoch_id
             );
             let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
-            object_storage
+            let store_backup_meta = object_storage
                 .get_objects(vec![(store_meta_key, GetObjectOptions::default())])
                 .map(|data| {
                     let mut meta = StoreBackupMeta::default();
                     meta.merge_from_bytes(data[0].1.chunk()).unwrap();
                     meta
-                })?
+                })?;
+
+            assert_eq!(snap_epoch, store_backup_meta.get_manifest().epoch_id);
+            store_backup_meta
         }
         None => {
             info!("no snapshot available, create empty manifest file");

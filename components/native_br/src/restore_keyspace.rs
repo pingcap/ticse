@@ -205,9 +205,10 @@ pub fn restore_keyspace(
     reporter.report_step(RestoreStep::LoadBackupMeta);
     let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
     step!(
-        "Start restore keyspace {} from backup <{}>, range:[{},{}), target_range:[{},{}), backup ts:{}, safe ts:{} truncate ts:{:?}",
+        "Start restore keyspace {} from backup <{}>, lightweight:{} range:[{},{}), target_range:[{},{}), backup ts:{}, safe ts:{} truncate ts:{:?}",
         keyspace_tag,
         backup_name,
+        cluster_backup.is_lightweight,
         log_wrappers::hex_encode_upper(keyspace_start),
         log_wrappers::hex_encode_upper(keyspace_end),
         log_wrappers::hex_encode_upper(&target_keyspace_start),
@@ -737,7 +738,7 @@ impl BackupCluster {
         let rf_engine = TikvServer::init_raft_engine(conf)?;
 
         if is_lightweight {
-            // Replay WAL logs from `snap_epoch` to backup point.
+            // Replay WAL logs from `snap_epoch` + 1 to backup point.
             self.replay_wal_logs(store_id, cluster_backup, &rf_engine, snap_epoch.unwrap())
                 .unwrap();
         }
@@ -754,9 +755,6 @@ impl BackupCluster {
         rf: &RfEngine,
         snap_epoch: u32,
     ) -> Result<()> {
-        if snap_epoch == 0 {
-            return Ok(()); // No need to replay.
-        }
         let mut replay_epoch = snap_epoch + 1;
         let store_meta = cluster_backup
             .get_stores()
@@ -775,7 +773,7 @@ impl BackupCluster {
                 wal_chunk_meta.get_epoch()
             );
 
-            match self.dfs.list_objects("", Some(&scan_prefix), None) {
+            match self.dfs.list_objects(&scan_start, Some(&scan_prefix), None) {
                 Ok((chunks, _)) => {
                     self.replay_wal_chunks(store_id, chunks, rf, replay_epoch, wal_chunk_meta)?;
                 }

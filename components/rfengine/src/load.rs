@@ -83,7 +83,7 @@ impl RfEngineCore {
         &self,
         chunk: Bytes,
         epoch_id: u32,
-        end_offset: u64, // 0 means replay all chunk
+        end_offset: u64, // 0 means replay all the chunk
     ) -> Result<()> {
         let mut it = WalIterator::new_from_chunk(chunk, epoch_id);
         it.iterate_batch(|data, offset| {
