@@ -159,7 +159,7 @@ impl KeyspaceManagerCore {
             .get_mut(&keyspace_id)
             .unwrap()
             .del_prefixes
-            .merge_in_place(start);
+            .merge_prefix_in_place(start);
         self.ref_stores.destroy_range(keyspace_id, start, end);
 
         info!(

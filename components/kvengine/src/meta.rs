@@ -213,7 +213,7 @@ impl ShardMeta {
                         .get(DEL_PREFIXES_KEY)
                         .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
                         .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off))
-                        .merge(prefix)
+                        .merge_prefix(prefix)
                         .marshal(),
                 );
             } else if cs.get_property_key() == TRUNCATE_TS_KEY {
@@ -633,12 +633,13 @@ impl ShardMeta {
         new_meta.ver = cs.shard_ver + 1;
         *self = new_meta;
         info!(
-            "{} apply_restore_shard in meta: new ver:{}, seq:{}, base_ver:{}, data_seq:{}",
+            "{} apply_restore_shard in meta: new ver:{}, seq:{}, base_ver:{}, data_seq:{}, properties:{:?}",
             self.tag(),
             self.ver,
             self.seq,
             self.base_version,
             self.data_sequence
+            self.properties
         );
     }
 
