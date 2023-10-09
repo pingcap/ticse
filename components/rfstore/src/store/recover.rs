@@ -230,16 +230,37 @@ impl kvengine::RecoverHandler for RecoverHandler {
                 }
                 Self::execute_admin_request(&mut applier, &mut ctx, req)?;
             } else if let Some(custom) = rlog::get_custom_log(&req) {
-                if let Some(mut cs) = get_async_change_set(&custom) {
-                    cs.sequence = e.get_index();
-                    if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
+                let check_change_set = |cs: &mut ChangeSet| -> bool {
+                    meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(cs)
+                };
+                let exec_custom_log =
+                    |applier: &mut Applier, ctx: &mut ApplyContext, custom: &CustomRaftLog<'_>| {
+                        if let Err(e) = applier.exec_custom_log(ctx, custom) {
+                            // Only duplicated pre-split may fail, we can ignore this error.
+                            warn!("failed to execute custom log {:?}", e);
+                        }
+                    };
+
+                // Change set that only set property are applied synchronously by
+                // exec_custom_log, other change set are applied asynchronously.
+                // During recover, we don't have background worker, so we need to apply the
+                // async change sets directly.
+                // And we must exclude property change set, because it has side effect of switch
+                // mem-table, if we skip it, later apply flush mem-table would panic.
+                if let Some(mut cs) = get_change_set(&custom, e.get_index()) {
+                    if !check_change_set(&mut cs) {
+                        info!("{} recover: change set skipped, {:?}", shard.tag(), cs);
+                        continue;
+                    }
+                    if !is_property_change_set(&cs) {
                         // We don't have a background region worker now, should do it synchronously.
                         let cs = engine.prepare_change_set(cs, false, None)?;
                         engine.apply_change_set(cs)?;
+                    } else {
+                        exec_custom_log(&mut applier, &mut ctx, &custom);
                     }
-                } else if let Err(e) = applier.exec_custom_log(&mut ctx, &custom) {
-                    // Only duplicated pre-split may fail, we can ignore this error.
-                    warn!("failed to execute custom log {:?}", e);
+                } else {
+                    exec_custom_log(&mut applier, &mut ctx, &custom);
                 }
             }
             applier.apply_state.applied_index = ctx.exec_log_index;
@@ -249,17 +270,12 @@ impl kvengine::RecoverHandler for RecoverHandler {
     }
 }
 
-// change set that only set property are applied synchronously by
-// exec_custom_log, other change set are applied asynchronously. During recover,
-// we don't have background worker, so we need to apply the async change sets
-// directly. And we must exclude property change set, because it has side effect
-// of switch mem-table, if we skip it, later apply flush mem-table would panic.
-fn get_async_change_set(custom: &CustomRaftLog<'_>) -> Option<ChangeSet> {
+// Get change set from custom raft log.
+fn get_change_set(custom: &CustomRaftLog<'_>, log_index: u64) -> Option<ChangeSet> {
     if rlog::is_engine_meta_log(custom.data.chunk()) {
-        let cs = custom.get_change_set().unwrap();
-        if !is_property_change_set(&cs) {
-            return Some(cs);
-        }
+        let mut cs = custom.get_change_set().unwrap();
+        cs.sequence = log_index;
+        return Some(cs);
     }
     None
 }
