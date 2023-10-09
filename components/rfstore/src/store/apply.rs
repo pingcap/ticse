@@ -560,9 +560,25 @@ impl Applier {
                 });
             }
             TYPE_ENGINE_META => {
-                let cs = cl.get_change_set().unwrap();
+                let mut cs = cl.get_change_set().unwrap();
+                cs.sequence = log_index;
                 if is_property_change_set(&cs) {
-                    wb.set_property(cs.get_property_key(), cs.get_property_value());
+                    let shard = ctx.engine.get_shard(self.region.get_id()).unwrap();
+                    let meta_seq = shard.get_meta_sequence();
+
+                    if cs.sequence > meta_seq {
+                        wb.set_property(cs.get_property_key(), cs.get_property_value());
+                        // Don't update Shard.meta_seq. Otherwise flush
+                        // generated before but apply after will panic.
+                    } else {
+                        warn!(
+                            "{} exec_custom_log: skip duplicated shard meta seq:{}, change seq:{}, cs:{:?}",
+                            shard.tag(),
+                            meta_seq,
+                            cs.sequence,
+                            cs
+                        );
+                    }
                 }
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {

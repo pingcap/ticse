@@ -152,7 +152,7 @@ impl EngineCore {
             );
             return Err(Error::ShardNotMatch);
         }
-        let seq = load_u64(&shard.meta_seq);
+        let seq = shard.get_meta_sequence();
         if seq >= cs.sequence {
             warn!(
                 "{} skip duplicated shard seq:{}, change seq:{}",
@@ -162,7 +162,8 @@ impl EngineCore {
             );
             return Ok(());
         } else {
-            store_u64(&shard.meta_seq, cs.sequence);
+            // store_u64(&shard.meta_seq, cs.sequence);
+            shard.set_meta_sequence(cs.sequence);
         }
         if cs.has_flush() {
             self.apply_flush(&shard, &cs);

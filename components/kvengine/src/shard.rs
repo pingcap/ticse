@@ -485,6 +485,12 @@ impl Shard {
         self.meta_seq.load(Ordering::Acquire)
     }
 
+    pub fn set_meta_sequence(&self, seq: u64) {
+        let old = self.meta_seq.swap(seq, Ordering::AcqRel);
+        debug_assert!(old < seq);
+        info!("{} set_meta_sequence: {} -> {}", self.tag(), old, seq);
+    }
+
     pub fn get_estimated_size(&self) -> u64 {
         self.estimated_size.load(Ordering::Relaxed)
     }
