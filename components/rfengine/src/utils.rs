@@ -167,7 +167,10 @@ pub mod tests {
     use byteorder::{BigEndian, ByteOrder};
     use kvproto::metapb::Region;
 
-    use crate::{get_region_keyspace_id, get_region_keyspace_id_str};
+    use crate::{
+        get_region_keyspace_id, get_region_keyspace_id_str, parse_epoch_from_snapshot_key,
+        parse_wal_chunk_key, snapshot_rlog_key, wal_chunk_file_key,
+    };
 
     #[test]
     fn test_get_region_keyspace_id() {
@@ -206,5 +209,47 @@ pub mod tests {
         let mut keyspace_id_buf = get_txn_startkey_prefix(keyspace_id);
         keyspace_id_buf[3] += 1;
         keyspace_id_buf
+    }
+
+    #[test]
+    fn test_parse_snapshot_key() {
+        let cases = vec![
+            (snapshot_rlog_key(1, 2), Some(2)),
+            (snapshot_rlog_key(1, 1000), Some(1000)),
+            ("xxxxx".to_string(), None),
+            ("".to_string(), None),
+        ];
+        for case in cases {
+            assert_eq!(parse_epoch_from_snapshot_key(Some(case.0.as_str())), case.1);
+        }
+        assert_eq!(parse_epoch_from_snapshot_key(None), None);
+    }
+
+    #[test]
+    fn test_parse_wal_chunk_key() {
+        let cases = vec![
+            (wal_chunk_file_key(1, 1, 10, 20), Some((1, 10, 20))),
+            (wal_chunk_file_key(1, 1000, 10, 20), Some((1000, 10, 20))),
+            (
+                wal_chunk_file_key(1, 1000, 1000, 2000),
+                Some((1000, 1000, 2000)),
+            ),
+            ("xxxxx".to_string(), None),
+            ("".to_string(), None),
+        ];
+        for case in cases {
+            assert_eq!(parse_wal_chunk_key(Some(case.0.as_str())), case.1);
+        }
+        assert_eq!(parse_wal_chunk_key(None), None);
+    }
+
+    #[test]
+    fn test_lz4_compress() {
+        let data = b"hello world".repeat(100);
+        let mut compressed = Vec::new();
+        let size = super::compress_lz4(&data, &mut compressed).unwrap();
+        assert!(size < data.len());
+        let decompressed = super::decompress_lz4(&compressed).unwrap();
+        assert_eq!(data, decompressed);
     }
 }
