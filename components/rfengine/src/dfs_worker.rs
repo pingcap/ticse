@@ -140,7 +140,7 @@ impl ObjectStorageWorker {
                 self.start_off = file_off;
                 self.file_off = file_off;
                 info!(
-                    "found the last wal chunk {} replay from epoch {} offset {}",
+                    "found the last wal chunk {} rebuild from epoch {} offset {}",
                     key, epoch_id, file_off
                 );
             }
