@@ -174,6 +174,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
         shard: &Arc<Shard>,
         meta: &ShardMeta,
     ) -> kvengine::Result<()> {
+        let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
         let mut ctx = ApplyContext::new(engine.clone(), None);
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -183,9 +184,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
         let high_idx = preprocessed_index + 1;
         info!(
             "{} recover from applied {} to index {}",
-            shard.tag(),
-            applied_index,
-            preprocessed_index,
+            tag, applied_index, preprocessed_index,
         );
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
         let &peer_id = self.region_peer_map.get(&shard.id).unwrap();
@@ -196,7 +195,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
                 let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
                 let err_msg = format!(
                     "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
-                    shard.tag(),
+                    tag,
                     e,
                     stats,
                     truncated_state,
@@ -230,38 +229,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
                 }
                 Self::execute_admin_request(&mut applier, &mut ctx, req)?;
             } else if let Some(custom) = rlog::get_custom_log(&req) {
-                let check_change_set = |cs: &mut ChangeSet| -> bool {
-                    meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(cs)
-                };
-                let exec_custom_log =
-                    |applier: &mut Applier, ctx: &mut ApplyContext, custom: &CustomRaftLog<'_>| {
-                        if let Err(e) = applier.exec_custom_log(ctx, custom) {
-                            // Only duplicated pre-split may fail, we can ignore this error.
-                            warn!("failed to execute custom log {:?}", e);
-                        }
-                    };
-
-                // Change set that only set property are applied synchronously by
-                // exec_custom_log, other change set are applied asynchronously.
-                // During recover, we don't have background worker, so we need to apply the
-                // async change sets directly.
-                // And we must exclude property change set, because it has side effect of switch
-                // mem-table, if we skip it, later apply flush mem-table would panic.
-                if let Some(mut cs) = get_change_set(&custom, e.get_index()) {
-                    if !check_change_set(&mut cs) {
-                        info!("{} recover: change set skipped, {:?}", shard.tag(), cs);
-                        continue;
-                    }
-                    if !is_property_change_set(&cs) {
-                        // We don't have a background region worker now, should do it synchronously.
-                        let cs = engine.prepare_change_set(cs, false, None)?;
-                        engine.apply_change_set(cs)?;
-                    } else {
-                        exec_custom_log(&mut applier, &mut ctx, &custom);
-                    }
-                } else {
-                    exec_custom_log(&mut applier, &mut ctx, &custom);
-                }
+                handle_custom_raft_log(&tag, &mut ctx, &mut applier, meta, e, &custom)?;
             }
             applier.apply_state.applied_index = ctx.exec_log_index;
             applier.apply_state.applied_index_term = ctx.exec_log_term;
@@ -278,6 +246,50 @@ fn get_change_set(custom: &CustomRaftLog<'_>, log_index: u64) -> Option<ChangeSe
         return Some(cs);
     }
     None
+}
+
+fn handle_custom_raft_log(
+    tag: &kvengine::ShardTag,
+    ctx: &mut ApplyContext,
+    applier: &mut Applier,
+    meta: &ShardMeta,
+    entry: &eraftpb::Entry,
+    custom: &CustomRaftLog<'_>,
+) -> kvengine::Result<()> {
+    let check_change_set = |cs: &mut ChangeSet| -> bool {
+        meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(cs)
+    };
+    let exec_custom_log =
+        |ctx: &mut ApplyContext, applier: &mut Applier, custom: &CustomRaftLog<'_>| {
+            if let Err(e) = applier.exec_custom_log(ctx, custom) {
+                // Only duplicated pre-split may fail, we can ignore this error.
+                warn!("{} failed to execute custom log {:?}", tag, e);
+            }
+        };
+
+    // Change set that only set property are applied synchronously by
+    // exec_custom_log, other change set are applied asynchronously.
+    // During recover, we don't have background worker, so we need to apply the
+    // async change sets directly.
+    // And we must exclude property change set, because it has side effect of switch
+    // mem-table, if we skip it, later apply flush mem-table would panic.
+    if let Some(mut cs) = get_change_set(custom, entry.get_index()) {
+        if !check_change_set(&mut cs) {
+            info!("{} recover: change set skipped, {:?}", tag, cs);
+            return Ok(());
+        }
+        if is_property_change_set(&cs) {
+            exec_custom_log(ctx, applier, custom);
+        } else {
+            // We don't have a background region worker now, should do it synchronously.
+            let cs = ctx.engine.prepare_change_set(cs, false, None)?;
+            ctx.engine.apply_change_set(cs)?;
+        }
+    } else {
+        exec_custom_log(ctx, applier, custom);
+    }
+
+    Ok(())
 }
 
 impl kvengine::MetaIterator for RecoverHandler {
