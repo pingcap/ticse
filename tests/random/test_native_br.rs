@@ -85,7 +85,7 @@ pub(crate) fn spawn_incremental_backup(
             let guard = lock.mutex_lock().await;
             let backup_ts = client.get_ts().into_inner();
             let mut keyspace_backup = keyspace_manager.backup_keyspace(keyspace_id, backup_ts);
-            drop(guard);
+            let shared_guard = guard.downgrade();
 
             let backup_file = match backup_worker.instant_backup().await {
                 Ok(backup_file) => backup_file,
@@ -100,6 +100,7 @@ pub(crate) fn spawn_incremental_backup(
 
             keyspace_backup.backup_name = Some(backup_file.name().to_string());
             keyspace_manager.add_backup(keyspace_backup);
+            drop(shared_guard);
 
             info!(
                 "backup done: keyspace {}, file {:?}",

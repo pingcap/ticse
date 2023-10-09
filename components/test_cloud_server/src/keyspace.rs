@@ -493,22 +493,32 @@ impl ClusterKeyspaceClient {
     pub async fn drop_table(&mut self, keyspace_id: u32, table_id: i64) -> Result<()> {
         // Block writes to the keyspace.
         let lock = self.keyspace_manager.get_keyspace_lock(keyspace_id);
-        let guard = lock.mutex_lock().await;
+        let _guard = lock.mutex_lock().await;
 
         // Set unavailable to block writes to this table.
-        let previous_available = self
-            .keyspace_manager
-            .get_keyspace_meta(keyspace_id)
-            .unwrap()
-            .get_table(table_id)
-            .unwrap()
-            .set_available(false);
-        if !previous_available {
-            return Ok(());
+        // Place in block to avoid dead lock. `keyspace` & `table` hold the lock of
+        // `DashMap`.
+        {
+            let keyspace = self
+                .keyspace_manager
+                .get_keyspace_meta(keyspace_id)
+                .unwrap();
+            let table = keyspace.get_table(table_id);
+            if table.is_none() {
+                // Should cause by restore.
+                info!("table not exists, skip drop table"; "keyspace" => keyspace_id, "table" => table_id);
+                return Ok(());
+            }
+            let previous_available = table.unwrap().set_available(false);
+            if !previous_available {
+                // Should be loading data.
+                info!("table unavailable, skip drop table"; "keyspace" => keyspace_id, "table" => table_id);
+                return Ok(());
+            }
         }
 
         // Downgrade to allow writes to others tables.
-        let _guard = guard.downgrade();
+        // let _guard = guard.downgrade();
 
         let start_key = make_key(keyspace_id, table_id, &[]);
         let end_key = make_key(keyspace_id, table_id + 1, &[]);

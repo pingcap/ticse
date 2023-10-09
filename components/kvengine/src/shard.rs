@@ -157,14 +157,17 @@ impl Shard {
             encryption_key,
         };
         {
+            info!("{} Shard::new: properties: {:?}", shard.tag(), props);
             let mut pending_ops = shard.pending_ops.write().unwrap();
+            // When load shard from Meta, the value maybe empty.
             if let Some(val) = get_shard_property(DEL_PREFIXES_KEY, props) {
-                let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.inner_key_off);
-                del_prefixes.schedule_at = shard.gen_rand_schedule_del_range_time();
-                pending_ops.del_prefixes = Arc::new(del_prefixes);
+                if !val.is_empty() {
+                    let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.inner_key_off);
+                    del_prefixes.schedule_at = shard.gen_rand_schedule_del_range_time();
+                    pending_ops.del_prefixes = Arc::new(del_prefixes);
+                }
             }
             if let Some(val) = get_shard_property(TRUNCATE_TS_KEY, props) {
-                // when load shard from Meta, the value maybe empty.
                 if !val.is_empty() {
                     pending_ops.truncate_ts = Some(TruncateTs::unmarshal(&val));
                 }
@@ -266,6 +269,7 @@ impl Shard {
     }
 
     pub(crate) fn merge_del_prefix(&self, val: &[u8]) {
+        info!("{} Shard::merge_del_prefix: {:?}", self.tag(), val);
         let mut pending_ops = self.pending_ops.write().unwrap();
         let mut del_prefixes = (*pending_ops.del_prefixes).merge_prefix(val);
         del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
@@ -273,6 +277,7 @@ impl Shard {
     }
 
     pub(crate) fn set_del_prefixes(&self, val: &[u8]) {
+        info!("{} Shard::set_del_prefixes: {:?}", self.tag(), val);
         let mut pending_ops = self.pending_ops.write().unwrap();
         if val.is_empty() {
             pending_ops.del_prefixes =
