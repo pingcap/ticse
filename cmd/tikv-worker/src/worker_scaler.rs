@@ -403,9 +403,9 @@ impl WorkerScaler {
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
         let request_cpu = format!("{}", num_cores);
-        let request_memory = format!("{}Gi", num_cores * 2.0);
+        let request_memory = format!("{}Gi", num_cores);
         let limit_cpu = format!("{}", num_cores * 2.0);
-        let limit_memory = format!("{}Gi", num_cores * 4.0);
+        let limit_memory = format!("{}Gi", num_cores * 2.0);
         pod_container.resources = Some(
             serde_json::from_value(json!({
                 "requests": {
@@ -612,8 +612,10 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
 
 fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
     let cores: f64 = if data_size_gb > 100 {
-        2.0
+        4.0
     } else if data_size_gb > 10 {
+        2.0
+    } else if data_size_gb > 1 {
         1.0
     } else {
         0.5
