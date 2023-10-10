@@ -200,7 +200,7 @@ pub fn backup_cluster(
 
 pub fn backup_cluster_with_ts(
     config: BackupConfig,
-    mut incremental: bool,
+    incremental: bool,
     lightweight: bool,
     name: String,
     pd_client: &dyn PdClient,
@@ -235,12 +235,7 @@ pub fn backup_cluster_with_ts(
     } else {
         // If no input backup meta, load latest one from s3.
         let meta = runtime.block_on(get_latest_backup_meta(&s3fs, cluster_id))?;
-        // If the latest one is not incremental backup, fallback to full backup.
-        if !meta.stores.is_empty() {
-            check_backup_meta_consistency(&meta, &stores)?;
-        } else {
-            incremental = false;
-        }
+        check_backup_meta_consistency(&meta, &stores)?;
         meta
     };
     cluster_backup_meta.set_backup_ts(backup_ts);
@@ -456,7 +451,7 @@ async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterB
     }
     if meta.is_lightweight {
         info!("latest cluster backup meta is lightweight, fallback to full backup");
-        return Ok(ClusterBackupMeta::new());
+        return Err(Error::MetaNotFound(cluster_id));
     }
     info!(
         "Get cluster {} latest backup meta {}, store cnt {}",

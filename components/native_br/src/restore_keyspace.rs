@@ -642,7 +642,6 @@ impl BackupCluster {
                 store_id,
                 cluster_meta,
                 store_configs.get(&store_id).unwrap(),
-                cluster_meta.is_lightweight,
             )?;
         }
         cluster.load_shards()?;
@@ -694,7 +693,6 @@ impl BackupCluster {
                 store_id,
                 cluster_meta,
                 store_configs.get(&store_id).unwrap(),
-                cluster_meta.is_lightweight,
             )?;
         }
 
@@ -710,8 +708,8 @@ impl BackupCluster {
         store_id: u64,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
-        is_lightweight: bool,
     ) -> Result<()> {
+        let is_lightweight = cluster_backup.is_lightweight;
         let snap_epoch = if is_lightweight {
             Some(
                 rfengine::lightweight_restore(

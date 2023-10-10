@@ -1587,9 +1587,10 @@ impl StatusServer {
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
                                 if path.starts_with("/rfengine/wal_chunk") {
-                                    return Self::rfengine_wal_chunk(req, rfengine).await;
+                                    Self::rfengine_wal_chunk(req, rfengine).await
+                                } else {
+                                    Self::dump_rfengine_stats(req, rfengine).await
                                 }
-                                Self::dump_rfengine_stats(req, rfengine).await
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 Self::backup_rfengine(
