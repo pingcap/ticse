@@ -23,8 +23,8 @@ use rusoto_core::{
     HttpClient, HttpDispatchError, Region, RusotoError,
 };
 use rusoto_s3::{
-    CopyObjectError, DeleteObjectError, DeleteObjectTaggingError, GetObjectError,
-    GetObjectTaggingError, ListObjectsV2Error, PutObjectError, PutObjectTaggingError,
+    CopyObjectError, DeleteObjectError, GetObjectError, GetObjectTaggingError, ListObjectsV2Error,
+    PutObjectError, PutObjectTaggingError,
 };
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
@@ -596,49 +596,45 @@ impl S3FsCore {
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
         let mut retry_cnt = 0;
-        let mut copied = false;
         let source_key = format!("{}/{}", self.bucket, self.file_key(source_file_id));
         let target_key = self.file_key(target_file_id);
 
         loop {
-            if !copied {
-                let mut req = self.new_request("PUT", &target_key);
-                req.add_header("x-amz-copy-source", &source_key);
-                req.add_header("x-amz-metadata-directive", "REPLACE");
-                if let Some(target_tagging) = target_tagging {
-                    req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
-                    req.add_header("x-amz-tagging-directive", "REPLACE");
+            let mut req = self.new_request("PUT", &target_key);
+            req.add_header("x-amz-copy-source", &source_key);
+            req.add_header("x-amz-metadata-directive", "REPLACE");
+            if let Some(target_tagging) = target_tagging {
+                req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
+                req.add_header("x-amz-tagging-directive", "REPLACE");
+            }
+            if let Some(target_storage_class) = target_storage_class.as_ref() {
+                if self.is_on_aws() {
+                    req.add_header("x-amz-storage-class", target_storage_class);
+                } else {
+                    debug!(
+                        "{} ignore target_storage_class {} which is not supported by {}",
+                        target_file_id, target_storage_class, self.hostname
+                    );
                 }
-                if let Some(target_storage_class) = target_storage_class.as_ref() {
-                    if self.is_on_aws() {
-                        req.add_header("x-amz-storage-class", target_storage_class);
-                    } else {
-                        debug!(
-                            "{} ignore target_storage_class {} which is not supported by {}",
-                            target_file_id, target_storage_class, self.hostname
-                        );
-                    }
+            }
+            if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
+                if retry_cnt < MAX_RETRY_COUNT {
+                    retry_cnt += 1;
+                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                    warn!(
+                        "retry copy file {}, retry count {}, retry after {}ms, err {:?}",
+                        target_file_id, retry_cnt, retry_sleep, err,
+                    );
+                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                    continue;
+                } else {
+                    let err_msg = format!(
+                        "failed to copy file {} from {}, reach max retry count {}, err {:?}",
+                        target_file_id, source_file_id, MAX_RETRY_COUNT, err,
+                    );
+                    error!("{}", err_msg);
+                    return Err(dfs::Error::S3(err_msg));
                 }
-                if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
-                    if retry_cnt < MAX_RETRY_COUNT {
-                        retry_cnt += 1;
-                        let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                        warn!(
-                            "retry copy file {}, retry count {}, retry after {}ms, err {:?}",
-                            target_file_id, retry_cnt, retry_sleep, err,
-                        );
-                        tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                        continue;
-                    } else {
-                        let err_msg = format!(
-                            "failed to copy file {} from {}, reach max retry count {}, err {:?}",
-                            target_file_id, source_file_id, MAX_RETRY_COUNT, err,
-                        );
-                        error!("{}", err_msg);
-                        return Err(dfs::Error::S3(err_msg));
-                    }
-                }
-                copied = true;
             }
             return Ok(());
         }
