@@ -38,7 +38,7 @@ use pd_client::{pd_control::PdControl, PdClient};
 use protobuf::Message;
 use raft::eraftpb;
 use rfengine::{assemble_wal_chunks, wal_chunk_file_prefix, wal_chunk_file_suffix, RfEngine};
-use rfenginepb::{ClusterBackupMeta, WalChunk};
+use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{state::RaftState, ApplyMsgs, PreprocessContext, StoreMsg};
 use security::SecurityConfig;
 use slog_global::{debug, error, info, warn};
@@ -703,6 +703,10 @@ impl BackupCluster {
         &self.tag
     }
 
+    fn is_full_restore(&self) -> bool {
+        self.tag() == "ALL"
+    }
+
     fn setup_raft_engine(
         &mut self,
         store_id: u64,
@@ -759,21 +763,26 @@ impl BackupCluster {
             .iter()
             .find(|x| x.store_id == store_id)
             .expect("store not found");
-        let wal_chunk_meta = &store_meta.get_wal_chunks()[0];
+        let backup_epoch = store_meta.get_epoch();
+        let backup_offset = store_meta.get_offset();
         loop {
             let scan_prefix = wal_chunk_file_prefix(store_id, replay_epoch);
             let scan_start = wal_chunk_file_suffix(0, 0);
             info!(
                 "replay_wal_logs list chunks with prefix {} start_after {} replay_epoch {} backup meta epoch {}",
-                scan_prefix,
-                scan_start,
-                replay_epoch,
-                wal_chunk_meta.get_epoch()
+                scan_prefix, scan_start, replay_epoch, backup_epoch
             );
 
             match self.dfs.list_objects(&scan_start, Some(&scan_prefix), None) {
                 Ok((chunks, _)) => {
-                    self.replay_wal_chunks(store_id, chunks, rf, replay_epoch, wal_chunk_meta)?;
+                    self.replay_wal_chunks(
+                        store_id,
+                        chunks,
+                        rf,
+                        replay_epoch,
+                        backup_epoch,
+                        backup_offset,
+                    )?;
                 }
                 Err(err) => {
                     error!("list wal chunk files failed: {:?}", err);
@@ -781,7 +790,7 @@ impl BackupCluster {
                 }
             }
             replay_epoch += 1;
-            if replay_epoch > wal_chunk_meta.get_epoch() {
+            if replay_epoch > backup_epoch {
                 break;
             }
         }
@@ -795,7 +804,8 @@ impl BackupCluster {
         chunks: Vec<ListObjectContent>,
         rf: &RfEngine,
         epoch_id: u32,
-        wal_chunk_meta: &WalChunk,
+        backup_epoch: u32,
+        backup_offset: u64,
     ) -> Result<()> {
         let dfs_prefix = format!("{}/", self.dfs.get_prefix());
         let chunk_keys = chunks
@@ -814,7 +824,7 @@ impl BackupCluster {
             .collect::<Vec<_>>();
         // Assemble WAL chunks in memory.
         let mut chunk_objects = self.dfs.get_objects(chunk_keys).unwrap();
-        // Sort objects by chunk_id.
+        // Sort objects by chunk name.
         chunk_objects.sort_by(|a, b| a.0.cmp(&b.0));
         info!(
             "wal chunk files in epoch {} {:?}",
@@ -830,18 +840,22 @@ impl BackupCluster {
             .collect::<Vec<_>>();
         let mut epoch_wal = assemble_wal_chunks(chunks).map_err(|err| Error::RfEngine(err))?;
 
-        let backup_epoch = wal_chunk_meta.get_epoch();
-        let backup_end_off = wal_chunk_meta.get_end_off();
         info!(
-            "assemble wal from chunks done, epoch {} wal size {} backup end_off {}",
+            "assemble wal from chunks done, epoch {} wal size {} backup offset {}",
             epoch_id,
             epoch_wal.len(),
-            backup_end_off
+            backup_offset
         );
-        let end_offset = if backup_epoch == epoch_id && backup_end_off <= epoch_wal.len() as u64 {
+        let end_offset = if backup_epoch == epoch_id && backup_offset <= epoch_wal.len() as u64 {
             // Replay finished.
-            backup_end_off
+            backup_offset
         } else if backup_epoch == epoch_id {
+            // If the cluster is for full restore, the wal should be integrated.
+            if self.is_full_restore() {
+                return Err(box_err!(
+                    "wal chunk is not integrated, choose a earlier backup"
+                ));
+            }
             // Need fetch the last chunk from server then append fetched data to epoch_wal.
             let pd_client = self.pd_client.clone();
             let store = pd_client.get_store(store_id).unwrap();
@@ -850,12 +864,12 @@ impl BackupCluster {
                 store,
                 epoch_id,
                 epoch_wal.len() as u64,
-                backup_end_off,
+                backup_offset,
             ))?;
             info!(
                 "fetched last wal chunk start_off {} end_off {} data len {}",
                 epoch_wal.len(),
-                backup_end_off,
+                backup_offset,
                 last_chunk.len()
             );
             epoch_wal.extend(last_chunk);

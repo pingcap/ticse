@@ -23,7 +23,7 @@ use kvengine::dfs::DFSConfig;
 use kvproto::raft_serverpb;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
-use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta, WalChunk};
+use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{error, info, mpsc::Sender, time::Instant, warn};
 
 use crate::{
@@ -597,12 +597,8 @@ impl RfEngineCore {
         drop(writer);
         let mut backup_meta = StoreBackupMeta::default();
         backup_meta.set_store_id(engine_id);
-        // Lightweight backup only save one WAL chunk info in backup meta.
-        let mut wal_chunk = WalChunk::default();
-        wal_chunk.set_epoch(wal_epoch);
-        wal_chunk.set_start_off(0);
-        wal_chunk.set_end_off(file_off);
-        backup_meta.mut_wal_chunks().push(wal_chunk);
+        backup_meta.set_epoch(wal_epoch);
+        backup_meta.set_offset(file_off);
         RFENGINE_BACKUP_COUNTER
             .with_label_values(&["lightweight_success"])
             .inc();
@@ -734,8 +730,8 @@ pub fn lightweight_restore(
         .expect("store not found");
     init_wal_files(dir, None).unwrap();
     // `store_meta` in cluster_backup should not contains mainifest, use
-    // store_meta.get_wal_chunks()[0].epoch as backup epoch_id.
-    let epoch_id = store_meta.get_wal_chunks()[0].epoch;
+    // store_meta.get_epoch() as backup epoch_id.
+    let epoch_id = store_meta.get_epoch();
     let start_epoch = if epoch_id > MAX_EPOCH_BACKWARD {
         epoch_id - MAX_EPOCH_BACKWARD
     } else {

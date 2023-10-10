@@ -167,14 +167,14 @@ impl ObjectStorageWorker {
                     self.handle_snapshot(snapshot_objects);
                 }
                 ObjectStorageTask::Close => {
-                    // Flush the last chunk buf in memory before shutdown.
-                    info!(
-                        "flush last wal chunk epoch {} start_off {} end_off {}",
-                        self.epoch_id, self.start_off, self.file_off
-                    );
-                    if !self.buf.is_empty() {
-                        self.next_chunk();
-                    }
+                    // Do not flush the last chunk for random test the wal chunk rebuild logic.
+                    // info!(
+                    //     "flush last wal chunk epoch {} start_off {} end_off {}",
+                    //     self.epoch_id, self.start_off, self.file_off
+                    // );
+                    // if !self.buf.is_empty() {
+                    //     self.next_chunk();
+                    // }
 
                     info!("ObjectStorageWorker close");
                     return;
@@ -197,7 +197,7 @@ impl ObjectStorageWorker {
         let buf_start = self.buf.len();
         let buf_end = buf_start + sync_len as usize;
         debug!(
-            "{}: handle_sync epoch {} from {} to {} buf_start {} buf_end {} sync_len {}",
+            "{}: rebuild_wal_chunk epoch {} from {} to {} buf_start {} buf_end {} sync_len {}",
             store_id, epoch_id, self.start_off, file_off, buf_start, buf_end, sync_len
         );
         self.buf.resize(buf_end, 0);
@@ -211,6 +211,12 @@ impl ObjectStorageWorker {
             error!("put wal chunk failed"; "err" => ?err);
         }
 
+        // Reset the offset and buf after rebuild one epoch.
+        self.start_off = 0;
+        self.file_off = 0;
+        self.epoch_id = epoch_id + 1;
+        self.buf.clear();
+
         Ok(())
     }
 
@@ -219,7 +225,6 @@ impl ObjectStorageWorker {
             // Need to rebuild all previous epoch.
             for rebuild_epoch in self.epoch_id..epoch_id {
                 self.rebuild_wal_chunk(rebuild_epoch, 0)?;
-                self.epoch_id = rebuild_epoch + 1;
             }
         }
         assert_eq!(epoch_id, self.epoch_id);
@@ -292,7 +297,10 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn should_chunk(&mut self, to_read: usize) -> bool {
-        if self.buf.len() + ChunkHeader::len() + to_read > self.config.wal_chunk_target_file_size {
+        if !self.buf.is_empty()
+            && self.buf.len() + ChunkHeader::len() + to_read
+                > self.config.wal_chunk_target_file_size
+        {
             return true;
         }
         false
