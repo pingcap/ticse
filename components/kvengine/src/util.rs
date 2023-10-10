@@ -20,20 +20,20 @@ pub fn evenly_distribute(total: usize, count: usize) -> Vec<usize> {
     ret
 }
 
-/// Helper for merging properties on shard merge.
+/// Helper for merging properties on shard merge & split.
 ///
-/// Currently only delete prefixes are merged.
+/// Currently only delete prefixes are merged or split.
 ///
 /// Merging properties is necessary for the following scenarios:
 /// 1. `ShardMeta.commit_merge` (merge `ShardMeta` on region merge).
 /// 2. `kvengine::Engine::commit_merge` (merge `Shard` on region merge).
 /// 3. `restore_keyspace::BackupCluster::gather_sstables` (merge `ShardMeta` on
 /// merging backup regions).
-pub struct PropertiesMerger {
+pub struct PropertiesHelper {
     del_prefixes: DeletePrefixes,
 }
 
-impl PropertiesMerger {
+impl PropertiesHelper {
     pub fn new_from_shard_meta(meta: &ShardMeta) -> Self {
         Self::new(
             meta.get_property(DEL_PREFIXES_KEY),
@@ -96,6 +96,24 @@ impl PropertiesMerger {
     pub fn build_to_shard(&self, shard: &mut Shard) {
         if !self.del_prefixes.prefixes.is_empty() {
             shard.set_property(DEL_PREFIXES_KEY, &self.del_prefixes.marshal());
+        }
+    }
+
+    fn split(&self, start_key: &[u8], end_key: &[u8]) -> DeletePrefixes {
+        self.del_prefixes
+            .build_split(start_key, end_key, self.del_prefixes.inner_key_off)
+    }
+
+    pub fn split_to_properties(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        props: &mut kvenginepb::Properties,
+    ) {
+        let split_del_prefixes = self.split(start_key, end_key);
+        if !split_del_prefixes.is_empty() {
+            props.mut_keys().push(DEL_PREFIXES_KEY.to_owned());
+            props.mut_values().push(split_del_prefixes.marshal());
         }
     }
 }

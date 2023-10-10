@@ -95,8 +95,9 @@ pub struct Shard {
     pub(crate) encryption_key: Option<EncryptionKey>,
 }
 
-// Note: when add new property, consider to add its merging process to
-// `PropertiesMerger`.
+// Note: when add new property, consider whether to add it to following process:
+// - `PropertiesHelper`
+// - `is_property_set_in_shard_meta`
 pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
@@ -109,6 +110,19 @@ pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
+
+/// To judge whether the property is set in `ShardMeta`.
+///
+/// Some properties are set in `ShardMeta` first, then set or recover to
+/// `Shard`. When `flush` operation get properties from mem-table and set to
+/// `ShardMeta` on `apply_flush`, and if properties in mem-table are applied
+/// lately, the `flush` will cause inconsistency.
+///
+/// This function help `flush` to avoid set these properties to `ShardMeta`.
+#[inline]
+pub fn is_property_set_in_shard_meta(key: &str) -> bool {
+    key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY || key == TRIM_OVER_BOUND
+}
 
 impl Deref for Shard {
     type Target = ShardRange;
@@ -159,15 +173,13 @@ impl Shard {
         {
             info!("{} Shard::new: properties: {:?}", shard.tag(), props);
             let mut pending_ops = shard.pending_ops.write().unwrap();
-            // When load shard from Meta, the value maybe empty.
             if let Some(val) = get_shard_property(DEL_PREFIXES_KEY, props) {
-                if !val.is_empty() {
-                    let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.inner_key_off);
-                    del_prefixes.schedule_at = shard.gen_rand_schedule_del_range_time();
-                    pending_ops.del_prefixes = Arc::new(del_prefixes);
-                }
+                let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.inner_key_off);
+                del_prefixes.schedule_at = shard.gen_rand_schedule_del_range_time();
+                pending_ops.del_prefixes = Arc::new(del_prefixes);
             }
             if let Some(val) = get_shard_property(TRUNCATE_TS_KEY, props) {
+                // when load shard from Meta, the value maybe empty.
                 if !val.is_empty() {
                     pending_ops.truncate_ts = Some(TruncateTs::unmarshal(&val));
                 }
@@ -485,11 +497,11 @@ impl Shard {
         self.meta_seq.load(Ordering::Acquire)
     }
 
-    pub fn set_meta_sequence(&self, seq: u64) {
-        let old = self.meta_seq.swap(seq, Ordering::AcqRel);
-        debug_assert!(old < seq);
-        info!("{} set_meta_sequence: {} -> {}", self.tag(), old, seq);
-    }
+    // pub fn set_meta_sequence(&self, seq: u64) {
+    //     let old = self.meta_seq.swap(seq, Ordering::AcqRel);
+    //     debug_assert!(old < seq);
+    //     info!("{} set_meta_sequence: {} -> {}", self.tag(), old, seq);
+    // }
 
     pub fn get_estimated_size(&self) -> u64 {
         self.estimated_size.load(Ordering::Relaxed)
