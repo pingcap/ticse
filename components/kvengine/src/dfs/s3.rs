@@ -640,67 +640,6 @@ impl S3FsCore {
                 }
                 copied = true;
             }
-
-            if target_tagging.is_none() || !self.hostname.contains("ksyuncs.com") {
-                return Ok(());
-            }
-
-            // ks3 doesn't support copy object with tagging, workaround to send another
-            // request. TODO: remove it when KS3 fixed the compatibility issue.
-            let target_tagging = target_tagging.unwrap();
-            let mut req = self.new_tagging_request("PUT", &target_key);
-            let tagging_xml = target_tagging.to_xml();
-            let stream = futures::stream::once(async move { Ok(Bytes::from(tagging_xml)) });
-            req.set_content_type("application/xml".to_string());
-            req.set_payload_stream(rusoto_core::ByteStream::new(stream));
-            if let Err(err) = self
-                .dispatch(req, PutObjectTaggingError::from_response)
-                .await
-            {
-                if retry_cnt < MAX_RETRY_COUNT {
-                    retry_cnt += 1;
-                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                    warn!("retry tagging file {}, error {:?}", target_file_id, &err);
-                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                    continue;
-                } else {
-                    let err_msg = format!(
-                        "failed to tagging file {}, reach max retry count {}, err {:?}",
-                        target_file_id, MAX_RETRY_COUNT, err,
-                    );
-                    error!("{}", err_msg);
-                    return Err(dfs::Error::S3(err_msg));
-                }
-            }
-            return Ok(());
-        }
-    }
-
-    async fn _remove_file_tagging(&self, file_id: u64) -> Result<(), dfs::Error> {
-        let mut retry_cnt = 0;
-        loop {
-            let key = self.file_key(file_id);
-            let req = self.new_tagging_request("DELETE", &key);
-            if let Err(err) = self
-                .dispatch(req, DeleteObjectTaggingError::from_response)
-                .await
-            {
-                if retry_cnt < MAX_RETRY_COUNT {
-                    retry_cnt += 1;
-                    warn!(
-                        "{}nd retry remove file {} tag error {:?}",
-                        retry_cnt, file_id, &err
-                    );
-                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                    continue;
-                } else {
-                    return Err(dfs::Error::S3(format!(
-                        "Failed to remove file {} tag, reach max retry count {}, err {:?}",
-                        file_id, MAX_RETRY_COUNT, err,
-                    )));
-                }
-            }
             return Ok(());
         }
     }
