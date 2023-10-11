@@ -128,6 +128,7 @@ pub(crate) async fn handle_load_data(
                         || (manager.running_tasks.len()
                             > manager.worker_scaler_conf.spawn_running_tasks
                             && data_size != 0));
+                if spawn_load_data_worker {
                     let worker_scaler = manager.worker_scaler.as_ref().unwrap();
                     let data_size_gb = data_size / 1024 / 1024 / 1024;
                     let worker_pod_res = worker_scaler
