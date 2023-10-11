@@ -97,7 +97,7 @@ pub struct Shard {
 
 // Note: when add new property, consider whether to add it to following process:
 // * `PropertiesHelper`
-// * `is_property_for_change_set`
+// * `is_property_need_flush`
 // * `is_property_change_set`
 pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
@@ -112,20 +112,18 @@ pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
-/// To judge whether the property is used for ChangeSet.
+/// To indicate whether the property should be flush in mem-table flush process.
 ///
-/// This function help `flush` to avoid setting these properties to `ShardMeta`.
+/// Most properties are applied to `Shard.properties` first. Then flush to
+/// `ShardMeta` and persist.
 ///
-/// Some properties are used for change sets. They are set in `ShardMeta` first,
-/// then set or recover to `Shard`. If `flush` operation get properties from
-/// mem-table and set to `ShardMeta` on `apply_flush`, it will cause
-/// inconsistency, as properties in mem-table would be applied lately than in
-/// `ShardMeta`.
-///
-/// See also `is_property_change_set`.
+/// But some other properties are set in `ShardMeta` first, then set or recover
+/// to `Shard`. If `flush` operation get properties from mem-table and set to
+/// `ShardMeta` on `apply_flush`, it will cause inconsistency, as properties in
+/// mem-table would be applied lately than in `ShardMeta`.
 #[inline]
-pub fn is_property_for_change_set(key: &str) -> bool {
-    key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY || key == TRIM_OVER_BOUND
+pub fn is_property_need_flush(key: &str) -> bool {
+    !(key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY)
 }
 
 impl Deref for Shard {
