@@ -166,6 +166,12 @@ impl ObjectStorageWorker {
                 ObjectStorageTask::Snapshot { snapshot_objects } => {
                     self.handle_snapshot(snapshot_objects);
                 }
+                ObjectStorageTask::Flush => {
+                    // The flush task is mainly used for instant full backup restore test.
+                    if !self.buf.is_empty() {
+                        self.next_chunk();
+                    }
+                }
                 ObjectStorageTask::Close => {
                     // Do not flush the last chunk for random test the wal chunk rebuild logic.
                     // info!(
@@ -471,6 +477,7 @@ pub(crate) enum ObjectStorageTask {
     Snapshot {
         snapshot_objects: Vec<(String, Bytes)>,
     },
+    Flush, // Trigger flush the last chunk, mainly for test.
     Close,
 }
 

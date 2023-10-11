@@ -860,6 +860,10 @@ impl TikvServer {
         }
     }
 
+    pub fn flush_rfengine_worker(&self) {
+        self.raw_engines.raft.flush_worker();
+    }
+
     pub fn stop(self) {
         tikv_util::thread_group::mark_shutdown();
         let mut servers = self.servers.unwrap();

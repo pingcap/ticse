@@ -161,6 +161,13 @@ impl ServerCluster {
         self.confs.get(&node_id).unwrap()
     }
 
+    pub fn flush(&self) {
+        let nodes = self.get_nodes();
+        for node_id in nodes {
+            self.servers[&node_id].flush_rfengine_worker();
+        }
+    }
+
     pub fn stop(&mut self) {
         let nodes = self.get_nodes();
         for node_id in nodes {

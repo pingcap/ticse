@@ -65,6 +65,11 @@ fn start_cluster_and_backup(
     .expect("backup::backup_cluster");
     info!("backup_cluster result: {:?}", backup_meta);
 
+    if lightweight {
+        // Flush the last wal chunk to S3 actively.
+        cluster.flush();
+    }
+
     cluster.stop();
 
     let ref_store = client.dump_ref_store();
