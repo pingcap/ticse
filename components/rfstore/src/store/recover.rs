@@ -174,7 +174,6 @@ impl kvengine::RecoverHandler for RecoverHandler {
         shard: &Arc<Shard>,
         meta: &ShardMeta,
     ) -> kvengine::Result<()> {
-        let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
         let mut ctx = ApplyContext::new(engine.clone(), None);
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -184,7 +183,9 @@ impl kvengine::RecoverHandler for RecoverHandler {
         let high_idx = preprocessed_index + 1;
         info!(
             "{} recover from applied {} to index {}",
-            tag, applied_index, preprocessed_index,
+            shard.tag(),
+            applied_index,
+            preprocessed_index,
         );
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
         let &peer_id = self.region_peer_map.get(&shard.id).unwrap();
@@ -195,7 +196,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
                 let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
                 let err_msg = format!(
                     "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
-                    tag,
+                    shard.tag(),
                     e,
                     stats,
                     truncated_state,
