@@ -37,7 +37,10 @@ use kvproto::{
 use pd_client::{pd_control::PdControl, PdClient};
 use protobuf::Message;
 use raft::eraftpb;
-use rfengine::{assemble_wal_chunks, wal_chunk_file_prefix, wal_chunk_file_suffix, RfEngine};
+use rfengine::{
+    assemble_wal_chunks, verify_wal_chunks_integrity, wal_chunk_file_prefix, wal_chunk_file_suffix,
+    RfEngine,
+};
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{state::RaftState, ApplyMsgs, PreprocessContext, StoreMsg};
 use security::SecurityConfig;
@@ -811,19 +814,23 @@ impl BackupCluster {
         let chunk_keys = chunks
             .into_iter()
             .map(|chunk| {
-                (
-                    chunk
-                        .key
-                        .as_str()
-                        .strip_prefix(&dfs_prefix)
-                        .unwrap_or_default()
-                        .to_string(),
-                    GetObjectOptions::default(),
-                )
+                chunk
+                    .key
+                    .as_str()
+                    .strip_prefix(&dfs_prefix)
+                    .unwrap_or_default()
+                    .to_string()
             })
             .collect::<Vec<_>>();
+        if !verify_wal_chunks_integrity(&chunk_keys) {
+            return Err(box_err!("wal chunk files integrity check failed"));
+        }
+        let chunk_keys_with_option = chunk_keys
+            .into_iter()
+            .map(|chunk| (chunk, GetObjectOptions::default()))
+            .collect::<Vec<_>>();
         // Assemble WAL chunks in memory.
-        let mut chunk_objects = self.dfs.get_objects(chunk_keys).unwrap();
+        let mut chunk_objects = self.dfs.get_objects(chunk_keys_with_option).unwrap();
         // Sort objects by chunk name.
         chunk_objects.sort_by(|a, b| a.0.cmp(&b.0));
         info!(

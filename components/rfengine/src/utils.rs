@@ -140,6 +140,42 @@ pub fn parse_wal_chunk_key(key: Option<&str>) -> Option<(u32, u64, u64)> {
     })
 }
 
+pub fn verify_wal_chunks_integrity(chunks: &[String]) -> bool {
+    if chunks.is_empty() {
+        return false;
+    }
+
+    let wal_epoch;
+    let mut last_end_off;
+
+    let first_chunk = chunks.first().unwrap();
+    if let Some((epoch, start_off, end_off)) = parse_wal_chunk_key(Some(first_chunk)) {
+        if start_off != 0 {
+            return false;
+        }
+        wal_epoch = epoch;
+        last_end_off = end_off;
+    } else {
+        return false;
+    }
+
+    for chunk in &chunks[1..] {
+        if let Some((epoch, start_off, end_off)) = parse_wal_chunk_key(Some(chunk)) {
+            if epoch != wal_epoch {
+                return false;
+            }
+            if start_off != last_end_off {
+                return false;
+            }
+            last_end_off = end_off;
+        } else {
+            return false;
+        }
+    }
+
+    true
+}
+
 pub fn wal_chunk_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
     format!(
         "store_backup/{:016x}/wal_chunks/e{:08x}_{:016x}_{:016x}.wal",
@@ -169,7 +205,7 @@ pub mod tests {
 
     use crate::{
         get_region_keyspace_id, get_region_keyspace_id_str, parse_epoch_from_snapshot_key,
-        parse_wal_chunk_key, snapshot_rlog_key, wal_chunk_file_key,
+        parse_wal_chunk_key, snapshot_rlog_key, verify_wal_chunks_integrity, wal_chunk_file_key,
     };
 
     #[test]
@@ -251,5 +287,49 @@ pub mod tests {
         assert!(size < data.len());
         let decompressed = super::decompress_lz4(&compressed).unwrap();
         assert_eq!(data, decompressed);
+    }
+
+    #[test]
+    fn test_verify_wal_chunks_integrity() {
+        let cases = vec![
+            (vec![], false),                                 // empty
+            (vec![wal_chunk_file_key(1, 1, 0, 100)], true),  // only has one chunk
+            (vec![wal_chunk_file_key(1, 1, 1, 100)], false), // start_off is not 0
+            (
+                vec![
+                    wal_chunk_file_key(1, 1, 1, 100),
+                    wal_chunk_file_key(1, 1, 100, 200),
+                ],
+                false,
+            ), // start_off is not 0
+            (
+                vec![
+                    wal_chunk_file_key(1, 1, 0, 100),
+                    wal_chunk_file_key(1, 1, 150, 200),
+                    wal_chunk_file_key(1, 1, 200, 300),
+                ],
+                false,
+            ), // offset is not continuous
+            (
+                vec![
+                    wal_chunk_file_key(1, 1, 0, 100),
+                    wal_chunk_file_key(1, 1, 100, 200),
+                    wal_chunk_file_key(1, 2, 200, 300),
+                ],
+                false,
+            ), // epoch is not consistent
+            (
+                vec![
+                    wal_chunk_file_key(1, 1, 0, 100),
+                    wal_chunk_file_key(1, 1, 100, 200),
+                    wal_chunk_file_key(1, 1, 200, 300),
+                ],
+                true,
+            ),
+        ];
+
+        for case in cases {
+            assert_eq!(verify_wal_chunks_integrity(&case.0), case.1);
+        }
     }
 }
