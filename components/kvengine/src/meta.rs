@@ -294,7 +294,7 @@ impl ShardMeta {
     pub fn is_duplicated_change_set(&self, cs: &mut pb::ChangeSet) -> bool {
         if cs.sequence > 0 && self.seq >= cs.sequence {
             info!(
-                "{} skip duplicated change {:?}, meta.seq {}",
+                "{} skip duplicated change {:?}, meta_seq {}",
                 self.tag(),
                 cs,
                 self.seq

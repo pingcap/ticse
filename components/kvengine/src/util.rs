@@ -20,9 +20,12 @@ pub fn evenly_distribute(total: usize, count: usize) -> Vec<usize> {
     ret
 }
 
-/// Helper for merging properties on shard merge & split.
+/// Helper for merging or splitting properties.
 ///
-/// Currently only delete prefixes are merged or split.
+/// Currently only delete prefixes are handled.
+///
+/// Splitting properties is necessary for the following scenarios:
+/// 1. `preprocess_pending_splits` (`build_split_pb`).
 ///
 /// Merging properties is necessary for the following scenarios:
 /// 1. `ShardMeta.commit_merge` (merge `ShardMeta` on region merge).

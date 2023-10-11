@@ -139,7 +139,7 @@ impl Engine {
             let mut filtered_props = kvenginepb::Properties::default();
             debug_assert_eq!(props.get_keys().len(), props.get_values().len());
             for (key, val) in props.keys.into_iter().zip(props.values.into_iter()) {
-                if !is_property_set_in_shard_meta(&key) {
+                if is_property_need_flush(&key) {
                     filtered_props.mut_keys().push(key);
                     filtered_props.mut_values().push(val);
                 }

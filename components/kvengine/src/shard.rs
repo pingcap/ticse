@@ -96,8 +96,9 @@ pub struct Shard {
 }
 
 // Note: when add new property, consider whether to add it to following process:
-// - `PropertiesHelper`
-// - `is_property_set_in_shard_meta`
+// * `PropertiesHelper`
+// * `is_property_need_flush`
+// * `is_property_change_set`
 pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
@@ -111,17 +112,18 @@ pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
-/// To judge whether the property is set in `ShardMeta`.
+/// To indicate whether the property should be flush in mem-table flush process.
 ///
-/// Some properties are set in `ShardMeta` first, then set or recover to
-/// `Shard`. When `flush` operation get properties from mem-table and set to
-/// `ShardMeta` on `apply_flush`, and if properties in mem-table are applied
-/// lately, the `flush` will cause inconsistency.
+/// Most properties are applied to `Shard.properties` first. Then flush to
+/// `ShardMeta` and persist.
 ///
-/// This function help `flush` to avoid set these properties to `ShardMeta`.
+/// But some other properties are set in `ShardMeta` first, then set or recover
+/// to `Shard`. If `flush` operation get properties from mem-table and set to
+/// `ShardMeta` on `apply_flush`, it will cause inconsistency, as properties in
+/// mem-table would be applied lately than in `ShardMeta`.
 #[inline]
-pub fn is_property_set_in_shard_meta(key: &str) -> bool {
-    key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY || key == TRIM_OVER_BOUND
+pub fn is_property_need_flush(key: &str) -> bool {
+    !(key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY)
 }
 
 impl Deref for Shard {
@@ -1435,8 +1437,8 @@ impl DeletePrefixes {
     }
 
     pub fn merge_prefix_in_place(&mut self, prefix: &[u8]) {
-        let merge = self.merge_prefix(prefix);
-        *self = merge;
+        let merged = self.merge_prefix(prefix);
+        *self = merged;
     }
 
     /// Merges multiple prefixes & self into a new one.

@@ -153,12 +153,19 @@ impl Engine {
                 .put_batch(wb.get_cf_mut(cf), Some(&snap), cf);
         }
         let mut need_refresh_shard_states = false;
+
+        // Property may be duplicated when `Shard.properties` is restored from
+        // `ShardMeta.properties`, in scene of recover shard or restore snapshot. But
+        // we must still apply the side effect of setting property (i.e. switch
+        // mem-table), which has not been persisted. Otherwise peers of a region would
+        // be inconsistent.
+        let is_property_duplicated = wb.sequence <= shard.get_meta_sequence();
+
         for (k, v) in std::mem::take(&mut wb.properties) {
             match k.as_str() {
                 DEL_PREFIXES_KEY => {
-                    // Use property value to make switch mem-table determined.
-                    // Merged del_prefixes is not used here, as shard.get_del_prefixes() among peers
-                    // may not be the same.
+                    // Use property value, other than merged del_prefixes, to make switch mem-table
+                    // determined. As shard.get_del_prefixes() among peers may not be the same.
                     let prefix = v.chunk();
                     let mut del_prefixes =
                         DeletePrefixes::new_with_inner_key_off(shard.inner_key_off);
@@ -178,19 +185,14 @@ impl Engine {
                     }
                     need_refresh_shard_states = true;
 
-                    if wb.sequence > shard.get_meta_sequence() {
+                    if !is_property_duplicated {
                         shard.merge_del_prefix(prefix);
                         shard
                             .properties
                             .set(k.as_str(), &shard.get_del_prefixes().marshal());
                     } else {
-                        // This scene will happen in recover shard or restore snapshot, when
-                        // `Shard.properties` is restored from `ShardMeta.properties`.
-                        // But we must still apply the side effect of setting property (i.e. switch
-                        // mem-table), which has not been persisted.
-                        // Otherwise peers would be inconsistent.
                         info!(
-                            "{} kvengine::write del_prefixes is duplicated, skip merge prefix {:?}, current del_prefixes {:?}",
+                            "{} kvengine::write: del_prefixes is duplicated, skip merge prefix {:?}, current del_prefixes {:?}",
                             shard.tag(),
                             prefix,
                             shard.get_del_prefixes()
