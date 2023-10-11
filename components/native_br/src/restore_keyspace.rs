@@ -810,6 +810,10 @@ impl BackupCluster {
         backup_epoch: u32,
         backup_offset: u64,
     ) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+
         let dfs_prefix = format!("{}/", self.dfs.get_prefix());
         let chunk_keys = chunks
             .into_iter()
