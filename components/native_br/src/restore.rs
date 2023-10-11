@@ -8,16 +8,24 @@ use std::{
 
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+use pd_client::PdClient;
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
 use slog_global::info;
 
-use crate::{backup::backup_file_full_path, common::generate_etcd_connect_opt};
+use crate::{
+    backup::backup_file_full_path, common::generate_etcd_connect_opt,
+    restore_keyspace::BackupCluster,
+};
 
 const PD_ROOT_PATH: &str = "/pd";
 const PD_CLUSTER_ID_PATH: &str = "/pd/cluster_id";
 const MAX_TXN_OPTS: usize = 128; // Default configuration in etcd server.
+
+struct MockPdClient {}
+
+impl PdClient for MockPdClient {}
 
 pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &str) {
     let dfs_conf = config.dfs.clone();
@@ -29,15 +37,40 @@ pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &
         dfs_conf.s3_region,
         dfs_conf.s3_bucket,
     );
-    let cluster_backup = get_cluster_backup_meta(&s3fs, name);
+    let mut cluster_backup = get_cluster_backup_meta(&s3fs, name);
+    let store = cluster_backup
+        .take_stores()
+        .into_iter()
+        .find(|s| s.get_store_id() == store_id)
+        .unwrap();
+    // Retain only the store to be restored in cluster_backup.
+    cluster_backup.mut_stores().push(store);
+    let is_lightweight = cluster_backup.get_is_lightweight();
     if store_id > 0 {
-        rfengine::restore(
-            Arc::new(s3fs),
-            &cluster_backup,
-            store_id,
-            &PathBuf::from(path),
-            None,
-        );
+        if is_lightweight {
+            let truncate_ts = cluster_backup.backup_ts;
+            info!(
+                "start replay wal for store {} with truncate_ts {}",
+                store_id, truncate_ts
+            );
+            let _ = BackupCluster::new_for_replay_wal(
+                &cluster_backup,
+                PathBuf::from(path),
+                Arc::new(MockPdClient {}),
+                Arc::new(s3fs),
+                SecurityConfig::default(),
+                truncate_ts,
+            )
+            .unwrap();
+        } else {
+            rfengine::restore(
+                Arc::new(s3fs),
+                &cluster_backup,
+                store_id,
+                &PathBuf::from(path),
+                None,
+            );
+        }
     }
 }
 
@@ -63,6 +96,12 @@ pub fn restore_pd(config: RestoreConfig, name: String) {
 pub fn get_cluster_backup_meta(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
     let backup_key = backup_file_full_path(s3fs.get_prefix(), name.clone(), None);
     let runtime = s3fs.get_runtime();
+    info!(
+        "get_cluster_backup_meta prefix {} name {} backup_key {}",
+        s3fs.get_prefix(),
+        name,
+        backup_key
+    );
     let data = runtime
         .block_on(s3fs.get_object(backup_key, name, engine_traits::GetObjectOptions::default()))
         .unwrap();

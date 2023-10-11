@@ -860,6 +860,10 @@ impl TikvServer {
         }
     }
 
+    pub fn flush_rfengine_worker(&self) {
+        self.raw_engines.raft.flush_worker();
+    }
+
     pub fn stop(self) {
         tikv_util::thread_group::mark_shutdown();
         let mut servers = self.servers.unwrap();
@@ -904,7 +908,7 @@ impl TikvServer {
     // This method is also used by cse-ctl for cluster restore.
     pub fn init_raft_engine(conf: &TikvConfig) -> rfengine::Result<RfEngine> {
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-        RfEngine::open(raft_db_path, &conf.rfengine)
+        RfEngine::open(raft_db_path, &conf.rfengine, Some(conf.dfs.clone()))
     }
 
     // This method is also used by cse-ctl for cluster restore.

@@ -266,6 +266,10 @@ impl Manifest {
     pub(crate) fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::SeqCst)
     }
+
+    pub(crate) fn should_snapshot(&self) -> bool {
+        self.epoch_id == self.first_epoch
+    }
 }
 
 pub(crate) fn manifest_path(dir: &Path) -> PathBuf {

@@ -89,7 +89,6 @@ pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) 
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn snapshot_store_meta_key(store_id: u64, epoch: u32) -> String {
     format!(
         "store_backup/{:016x}/snapshots/m{:08x}.meta",
@@ -97,7 +96,6 @@ pub(crate) fn snapshot_store_meta_key(store_id: u64, epoch: u32) -> String {
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn snapshot_rlog_key(store_id: u64, epoch: u32) -> String {
     format!(
         "store_backup/{:016x}/snapshots/r{:08x}.rlog",
@@ -105,12 +103,10 @@ pub(crate) fn snapshot_rlog_key(store_id: u64, epoch: u32) -> String {
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn snapshot_rlog_key_suffix(epoch: u32) -> String {
     format!("{:08x}.rlog", epoch)
 }
 
-#[allow(dead_code)]
 pub(crate) fn snapshot_rlog_key_prefix(store_id: u64) -> String {
     format!("store_backup/{:016x}/snapshots/r", store_id)
 }

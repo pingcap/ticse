@@ -87,7 +87,7 @@ pub(crate) fn spawn_incremental_backup(
             let ref_store = keyspace_manager.ref_stores().dump(keyspace_id);
             drop(guard);
 
-            let backup_file = match backup_worker.instant_backup().await {
+            let backup_file = match backup_worker.instant_backup(false).await {
                 Ok(backup_file) => backup_file,
                 Err(err) if is_backup_error_retryable(&err) => {
                     warn!("backup failed, retry: {:?}", err);
