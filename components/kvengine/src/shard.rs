@@ -173,7 +173,6 @@ impl Shard {
             encryption_key,
         };
         {
-            info!("{} Shard::new: properties: {:?}", shard.tag(), props);
             let mut pending_ops = shard.pending_ops.write().unwrap();
             if let Some(val) = get_shard_property(DEL_PREFIXES_KEY, props) {
                 let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.inner_key_off);
@@ -498,12 +497,6 @@ impl Shard {
     pub fn get_meta_sequence(&self) -> u64 {
         self.meta_seq.load(Ordering::Acquire)
     }
-
-    // pub fn set_meta_sequence(&self, seq: u64) {
-    //     let old = self.meta_seq.swap(seq, Ordering::AcqRel);
-    //     debug_assert!(old < seq);
-    //     info!("{} set_meta_sequence: {} -> {}", self.tag(), old, seq);
-    // }
 
     pub fn get_estimated_size(&self) -> u64 {
         self.estimated_size.load(Ordering::Relaxed)
@@ -1267,6 +1260,52 @@ impl LevelHandler {
         let first = self.tables.first().unwrap();
         let last = self.tables.last().unwrap();
         first.smallest() < start || last.biggest() >= end
+    }
+
+    pub(crate) fn range_blocks(&self, ranges: &[(Bytes, Bytes)], inner_key_off: usize) -> usize {
+        let mut num_blocks = 0;
+        let mut prev_table_id = 0;
+        let mut prev_block_right = 0;
+        for ran in ranges {
+            let start_key = InnerKey::from_outer_key(&ran.0, inner_key_off);
+            let end_key = InnerKey::from_outer_end_key(&ran.1, inner_key_off);
+            let (left, right) = self.overlapping_tables_exclusive_end(start_key, end_key);
+            if left == right {
+                continue;
+            }
+            let overlap_tables = &self.tables[left..right];
+            let first_table = overlap_tables.first().unwrap();
+            let first_idx = first_table.load_index();
+            let first_block_left = first_idx.seek_block(start_key.as_ref()).saturating_sub(1);
+            let first_block_right = if overlap_tables.len() == 1 {
+                first_idx.seek_block_bigger_or_equal(end_key.as_ref())
+            } else {
+                first_idx.num_blocks()
+            };
+            num_blocks += first_block_right - first_block_left;
+            if first_table.id() == prev_table_id && first_block_left < prev_block_right {
+                // do not count duplicated block.
+                num_blocks -= 1;
+            }
+            if overlap_tables.len() == 1 {
+                prev_table_id = first_table.id();
+                prev_block_right = first_block_right;
+                continue;
+            }
+            if overlap_tables.len() > 2 {
+                let middle_tables = &overlap_tables[1..overlap_tables.len() - 1];
+                for middle_table in middle_tables {
+                    num_blocks += middle_table.load_index().num_blocks();
+                }
+            }
+            let last_table = overlap_tables.last().unwrap();
+            let last_idx = last_table.load_index();
+            let last_block_right = last_idx.seek_block_bigger_or_equal(end_key.as_ref());
+            num_blocks += last_block_right;
+            prev_table_id = last_table.id();
+            prev_block_right = last_block_right;
+        }
+        num_blocks
     }
 }
 

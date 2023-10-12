@@ -51,9 +51,9 @@ impl PropertiesHelper {
         )
     }
 
-    fn new(property_bytes: Option<Bytes>, inner_key_off: usize) -> Self {
-        let del_prefixes = if let Some(prop) = property_bytes {
-            DeletePrefixes::unmarshal(prop.chunk(), inner_key_off)
+    fn new(del_prefixes_bytes: Option<Bytes>, inner_key_off: usize) -> Self {
+        let del_prefixes = if let Some(bs) = del_prefixes_bytes {
+            DeletePrefixes::unmarshal(bs.chunk(), inner_key_off)
         } else {
             DeletePrefixes::new_with_inner_key_off(inner_key_off)
         };
@@ -76,11 +76,11 @@ impl PropertiesHelper {
         );
     }
 
-    fn merge(&mut self, property_bytes: Option<Vec<u8>>, inner_key_off: usize) {
+    fn merge(&mut self, del_prefixes_bytes: Option<Vec<u8>>, inner_key_off: usize) {
         // `self.del_prefixes.inner_key_off` & `inner_key_off` are not necessarily
         // equal.
-        if let Some(prop) = property_bytes {
-            let del_prefixes = DeletePrefixes::unmarshal(&prop, inner_key_off);
+        if let Some(bs) = del_prefixes_bytes {
+            let del_prefixes = DeletePrefixes::unmarshal(&bs, inner_key_off);
             self.del_prefixes.merge(&del_prefixes);
         }
     }
