@@ -14,11 +14,11 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use kvengine::dfs::{DFSConfig, S3Fs};
 use slog_global::*;
-use tikv_util::mpsc::Receiver;
+use tikv_util::mpsc::{Receiver, Sender};
 
 use crate::{
     compress_lz4, decompress_lz4, parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix,
-    wal_file_name, Error, Result,
+    wal_file_name, Error, Result, Task,
 };
 
 pub(crate) struct ObjectStorageConfig {
@@ -48,6 +48,7 @@ pub(crate) struct ObjectStorageWorker {
     config: ObjectStorageConfig,
     engine_id: Arc<AtomicU64>,
     task_rx: Receiver<ObjectStorageTask>,
+    callback: Sender<Task>, // Callback to worker.
     buf: Vec<u8>,
     compressed_buf: Vec<u8>, // Used for compression.
     async_wal_file: Option<fs::File>,
@@ -64,6 +65,7 @@ impl ObjectStorageWorker {
         epoch_id: u32,
         engine_id: Arc<AtomicU64>,
         task_rx: Receiver<ObjectStorageTask>,
+        callback: Sender<Task>,
     ) -> Self {
         let dfs_config = config.dfs_config.clone();
         let wal_chunk_target_file_size = config.wal_chunk_target_file_size;
@@ -80,6 +82,7 @@ impl ObjectStorageWorker {
             epoch_id,
             engine_id,
             task_rx,
+            callback,
             buf: Vec::with_capacity(wal_chunk_target_file_size),
             compressed_buf: vec![],
             async_wal_file: None,
@@ -92,7 +95,7 @@ impl ObjectStorageWorker {
 
     // Fetch list of wal chunks from object storage in epoch range from `epoch_id`
     // to `epoch_id - 3`
-    pub fn init(&mut self) -> bool {
+    fn init(&mut self) -> bool {
         let mut need_snapshot = false;
         // Wait for node bootstrapped.
         info!("dfs worker wait for store bootstrapped.");
@@ -120,7 +123,6 @@ impl ObjectStorageWorker {
             }
 
             if rebuild_epoch <= 1 || self.epoch_id >= rebuild_epoch + 3 {
-                // TODO: Handle the case if wal chunk lack too much. Should trigger a snapshot?
                 need_snapshot = true;
                 break;
             }
@@ -156,6 +158,10 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn run(&mut self) {
+        if self.init() {
+            // Callback worker to trigger a snapshot.
+            self.callback.send(Task::Snapshot).unwrap();
+        }
         while let Ok(task) = self.task_rx.recv() {
             match task {
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
@@ -501,6 +507,7 @@ mod tests {
     #[test]
     fn test_wal_chunk_integrity() {
         let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, _) = tikv_util::mpsc::unbounded();
         let dfs_config = kvengine::dfs::DFSConfig::default();
         let mut worker = ObjectStorageWorker::new(
             crate::ObjectStorageConfig::new(
@@ -512,6 +519,7 @@ mod tests {
             1,
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             rx,
+            tx,
         );
 
         let mut origin_data = vec![];

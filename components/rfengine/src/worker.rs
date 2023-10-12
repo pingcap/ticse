@@ -47,26 +47,29 @@ pub(crate) struct Worker {
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
-    need_snapshot: bool, // snapshot once after startup.
 }
 
 impl Worker {
     pub(crate) fn new(
         dir: PathBuf,
         task_rx: Receiver<Task>,
+        callback: Sender<Task>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         async_wal_writer: Option<WalWriter>,
         object_storage_config: Option<ObjectStorageConfig>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
-        let mut need_snapshot = false;
         let dfs_worker_handle = if let Some(config) = object_storage_config {
             let (tx, rx) = tikv_util::mpsc::unbounded();
             let epoch_id = manifest.epoch_id + 1;
-            let mut object_storage_worker =
-                ObjectStorageWorker::new(config, epoch_id, manifest.engine_id.clone(), rx);
-            need_snapshot = object_storage_worker.init();
+            let mut object_storage_worker = ObjectStorageWorker::new(
+                config,
+                epoch_id,
+                manifest.engine_id.clone(),
+                rx,
+                callback,
+            );
             let handle = thread::spawn(move || object_storage_worker.run());
             Some(ObjectStorageWorkerHandle {
                 task_sender: tx,
@@ -83,7 +86,6 @@ impl Worker {
             buf: vec![],
             compacted_epoch,
             async_wal_writer,
-            need_snapshot,
         }
     }
 
@@ -92,9 +94,6 @@ impl Worker {
     }
 
     pub(crate) fn run(&mut self) {
-        if self.need_snapshot {
-            self.handle_snapshot();
-        }
         while let Ok(task) = self.task_rx.recv() {
             match task {
                 Task::Rotate { epoch_id } => self.handle_rotate(epoch_id),
@@ -112,6 +111,10 @@ impl Worker {
                 } => self.handle_dump(epoch_id, start_off, end_off, callback),
                 Task::Write { wb } => self.handle_write(&wb),
                 Task::Flush => self.handle_flush(),
+                Task::Snapshot => {
+                    info!("{}: init trigger snapshot", self.manifest.get_engine_id());
+                    self.handle_snapshot()
+                }
             }
         }
     }
@@ -220,6 +223,7 @@ impl Worker {
     }
 
     fn handle_snapshot(&mut self) {
+        info!("{}: handle snapshot", self.manifest.get_engine_id());
         match self.snapshot_backup() {
             Ok(snapshot_objects) => {
                 self.dfs_worker_handle
@@ -705,6 +709,7 @@ pub(crate) enum Task {
         wb: WriteBatch,
     },
     Flush,
+    Snapshot, // Used for dfs_worker callback to trigger snapshot.
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -817,12 +822,13 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let mut worker = Worker::new(
             tmp_path.to_path_buf(),
             rx,
+            tx,
             manifest,
             AtomicU32::new(0).into(),
             None,
@@ -928,12 +934,13 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 1999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let mut worker = Worker::new(
             tmp_path.to_path_buf(),
             rx,
+            tx,
             manifest,
             AtomicU32::new(0).into(),
             None,

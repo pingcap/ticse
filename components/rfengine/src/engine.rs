@@ -160,7 +160,7 @@ impl RfEngineCore {
             writer: Mutex::new(writer),
             task_sender: tx.clone(),
             worker_handle: Mutex::new(WorkerHandle {
-                task_sender: tx,
+                task_sender: tx.clone(),
                 handle: None,
             }),
             engine_id,
@@ -196,6 +196,7 @@ impl RfEngineCore {
             let mut worker = Worker::new(
                 dir.to_owned(),
                 rx,
+                tx,
                 manifest,
                 compacted_epoch,
                 async_wal_writer,
