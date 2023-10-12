@@ -36,13 +36,13 @@ impl WalIterator {
         }
     }
 
-    pub(crate) fn new_from_chunk(chunk: Bytes, epoch_id: u32) -> Self {
+    pub(crate) fn new_from_chunks(file_data: Bytes, epoch_id: u32) -> Self {
         Self {
             dir: PathBuf::new(),
             epoch_id,
             buf: BytesMut::new(),
             offset: 0,
-            in_mem_reader: Some(Box::new(chunk.reader())),
+            in_mem_reader: Some(Box::new(file_data.reader())),
         }
     }
 

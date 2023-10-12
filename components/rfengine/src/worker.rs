@@ -47,6 +47,7 @@ pub(crate) struct Worker {
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
+    need_snapshot: bool, // snapshot once after startup.
 }
 
 impl Worker {
@@ -59,11 +60,13 @@ impl Worker {
         object_storage_config: Option<ObjectStorageConfig>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
+        let mut need_snapshot = false;
         let dfs_worker_handle = if let Some(config) = object_storage_config {
             let (tx, rx) = tikv_util::mpsc::unbounded();
             let epoch_id = manifest.epoch_id + 1;
             let mut object_storage_worker =
                 ObjectStorageWorker::new(config, epoch_id, manifest.engine_id.clone(), rx);
+            need_snapshot = object_storage_worker.init();
             let handle = thread::spawn(move || object_storage_worker.run());
             Some(ObjectStorageWorkerHandle {
                 task_sender: tx,
@@ -80,6 +83,7 @@ impl Worker {
             buf: vec![],
             compacted_epoch,
             async_wal_writer,
+            need_snapshot,
         }
     }
 
@@ -88,6 +92,9 @@ impl Worker {
     }
 
     pub(crate) fn run(&mut self) {
+        if self.need_snapshot {
+            self.handle_snapshot();
+        }
         while let Ok(task) = self.task_rx.recv() {
             match task {
                 Task::Rotate { epoch_id } => self.handle_rotate(epoch_id),
@@ -208,22 +215,27 @@ impl Worker {
         // configurable.
         let should_snapshot = self.manifest.should_snapshot();
         if should_snapshot && self.is_lightweight_enabled() {
-            match self.snapshot_backup() {
-                Ok(snapshot_objects) => {
-                    self.dfs_worker_handle
-                        .as_ref()
-                        .unwrap()
-                        .task_sender
-                        .send(ObjectStorageTask::Snapshot { snapshot_objects })
-                        .unwrap();
-                }
-                Err(err) => {
-                    let engine_id = self.manifest.get_engine_id();
-                    error!(
-                        "{}: failed to snapshot epoch {} {:?}",
-                        engine_id, epoch_id, err
-                    );
-                }
+            self.handle_snapshot();
+        }
+    }
+
+    fn handle_snapshot(&mut self) {
+        match self.snapshot_backup() {
+            Ok(snapshot_objects) => {
+                self.dfs_worker_handle
+                    .as_ref()
+                    .unwrap()
+                    .task_sender
+                    .send(ObjectStorageTask::Snapshot { snapshot_objects })
+                    .unwrap();
+            }
+            Err(err) => {
+                let engine_id = self.manifest.get_engine_id();
+                let epoch_id = self.manifest.epoch_id;
+                error!(
+                    "{}: failed to snapshot epoch {} {:?}",
+                    engine_id, epoch_id, err
+                );
             }
         }
     }

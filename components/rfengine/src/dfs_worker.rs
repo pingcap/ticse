@@ -92,9 +92,8 @@ impl ObjectStorageWorker {
 
     // Fetch list of wal chunks from object storage in epoch range from `epoch_id`
     // to `epoch_id - 3`
-    //
-    // TODO: Handle the case if wal chunk lack too much.
-    fn init(&mut self) {
+    pub fn init(&mut self) -> bool {
+        let mut need_snapshot = false;
         // Wait for node bootstrapped.
         info!("dfs worker wait for store bootstrapped.");
         self.wait_for_bootstrapped();
@@ -122,6 +121,7 @@ impl ObjectStorageWorker {
 
             if rebuild_epoch <= 1 || self.epoch_id >= rebuild_epoch + 3 {
                 // TODO: Handle the case if wal chunk lack too much. Should trigger a snapshot?
+                need_snapshot = true;
                 break;
             }
             rebuild_epoch -= 1;
@@ -145,6 +145,8 @@ impl ObjectStorageWorker {
                 );
             }
         }
+
+        need_snapshot
     }
 
     fn wait_for_bootstrapped(&self) {
@@ -154,7 +156,6 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        self.init();
         while let Ok(task) = self.task_rx.recv() {
             match task {
                 ObjectStorageTask::Sync { epoch_id, file_off } => {

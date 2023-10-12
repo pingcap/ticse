@@ -793,7 +793,13 @@ pub fn lightweight_restore(
             store_backup_meta
         }
         None => {
-            info!("no snapshot available, create empty manifest file");
+            // If no snapshot available and the start_epoch > 1, it means data incomplete.
+            if start_epoch > 1 {
+                let msg = format!("no snapshot available from epoch {}", start_epoch);
+                error!("{}", msg);
+                return Err(msg);
+            }
+            info!("no snapshot available from epoch 1, create empty manifest file");
             StoreBackupMeta::default()
         }
     };
