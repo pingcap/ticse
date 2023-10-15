@@ -7,7 +7,7 @@ set -euo pipefail
 
 CONCURRENCY="${CONCURRENCY:-8}"
 # Tend to use less CPU to generate more process context switches.
-CPU="${CPU:-4}"
+CPU="${CPU:-5}"
 MEMORY="${MEMORY:-5g}"
 
 TESTNAME="${TESTNAME:-all}"
