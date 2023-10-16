@@ -61,6 +61,11 @@ impl Worker {
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let dfs_worker_handle = if let Some(config) = object_storage_config {
+            assert!(
+                async_wal_writer.is_some(),
+                "async wal writer must be enabled"
+            );
+
             let (tx, rx) = tikv_util::mpsc::unbounded();
             let epoch_id = manifest.epoch_id + 1;
             let mut object_storage_worker = ObjectStorageWorker::new(
