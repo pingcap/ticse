@@ -79,6 +79,9 @@ impl RfEngineCore {
         Ok((it.offset, async_offset))
     }
 
+    // `replay_wal_file` replay a wal chunk data to rfengine. It's used for
+    // lightweight restoration to recover a `BackupCluster` from an previous
+    // snapshot.
     pub fn replay_wal_file(
         &self,
         file_data: Bytes,

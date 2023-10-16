@@ -362,7 +362,7 @@ impl Worker {
         (task.callback)(ret);
     }
 
-    fn snapshot_backup(&mut self) -> std::result::Result<Vec<(String, Bytes)>, String> {
+    fn snapshot_backup(&mut self) -> Result<Vec<(String, Bytes)>> {
         let engine_id = self.manifest.get_engine_id();
         info!("{}: start snapshot task", engine_id);
         let mut objects = vec![];
@@ -373,7 +373,7 @@ impl Worker {
         match self.backup_raft_log_files(&manifest, &mut backup_meta, true) {
             Ok(obj) => objects.push(obj),
             Err(e) => {
-                return Err(format!("backup raft log failed {:?}", e));
+                return Err(Error::Other(format!("backup raft log failed {:?}", e)));
             }
         }
         // manifest epoch id already increased by 1.

@@ -54,6 +54,8 @@ pub enum Error {
     Open(String),
     #[error("Corruption: {0}")]
     Corruption(String),
+    #[error("Other error: {0}")]
+    Other(String),
 }
 
 impl From<std::io::Error> for Error {
@@ -68,5 +70,11 @@ impl From<std::io::Error> for Error {
 impl From<ParseIntError> for Error {
     fn from(_: ParseIntError) -> Self {
         Error::ParseError
+    }
+}
+
+impl From<String> for Error {
+    fn from(msg: String) -> Self {
+        Error::Other(msg)
     }
 }

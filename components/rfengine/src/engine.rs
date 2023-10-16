@@ -727,14 +727,14 @@ pub fn lightweight_restore(
     store_id: u64,
     dir: &Path,
     keyspace: Option<u32>,
-) -> std::result::Result<u32, String> {
+) -> Result<u32> {
     let store_meta = cluster_backup
         .get_stores()
         .iter()
         .find(|x| x.store_id == store_id)
         .expect("store not found");
     init_wal_files(dir, None).unwrap();
-    // `store_meta` in cluster_backup should not contains mainifest, use
+    // `store_meta` in cluster_backup should not contains manifest, use
     // store_meta.get_epoch() as backup epoch_id.
     let epoch_id = store_meta.get_epoch();
     let start_epoch = if epoch_id > MAX_EPOCH_BACKWARD {
@@ -798,7 +798,7 @@ pub fn lightweight_restore(
             if start_epoch > 1 {
                 let msg = format!("no snapshot available from epoch {}", start_epoch);
                 error!("{}", msg);
-                return Err(msg);
+                return Err(Error::Other(msg));
             }
             info!("no snapshot available from epoch 1, create empty manifest file");
             StoreBackupMeta::default()

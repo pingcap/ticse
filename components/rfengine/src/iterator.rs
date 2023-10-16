@@ -46,7 +46,7 @@ impl WalIterator {
         }
     }
 
-    fn in_mem_itertator(&self) -> bool {
+    fn in_mem_iterator(&self) -> bool {
         self.in_mem_reader.is_some()
     }
 
@@ -63,7 +63,7 @@ impl WalIterator {
     where
         F: FnMut(Bytes, u64),
     {
-        let mut buf_reader: Box<dyn std::io::Read> = if self.in_mem_itertator() {
+        let mut buf_reader: Box<dyn std::io::Read> = if self.in_mem_iterator() {
             self.in_mem_reader.take().unwrap()
         } else {
             let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
