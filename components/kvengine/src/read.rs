@@ -797,7 +797,10 @@ impl SnapAccessCore {
     }
 
     // check if the ingest files overlaps with the existing data in the shard.
-    pub fn overlap_ingest_files(&self, ingest_files: &IngestFiles) -> bool {
+    pub fn overlap_ingest_files(
+        &self,
+        ingest_files: &IngestFiles,
+    ) -> Option<(u64 /* existed */, u64 /* ingest */)> {
         let table_creates = ingest_files.get_table_creates();
         let cf = self.data.get_cf(WRITE_CF); // Ingest to WRITE_CF only.
         for table_create in table_creates {
@@ -808,11 +811,11 @@ impl SnapAccessCore {
                 // Ingest file with same file id is allowed for frontend retry. And will be
                 // de-duplicated in `ShardMeta::preprocess_change_set`.
                 if old_tbl.id() != table_create.id && old_tbl.smallest() <= inner_biggest {
-                    return true;
+                    return Some((old_tbl.id(), table_create.id));
                 }
             }
         }
-        false
+        None
     }
 
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {

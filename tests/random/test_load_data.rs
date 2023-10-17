@@ -109,6 +109,15 @@ fn do_load_data(
     let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
     let guard = runtime.block_on(lock.shared_lock());
 
+    // Load data would be conflict with major compaction, as major compaction will
+    // rewrite SST files and cause the deduplicate process of load data doesn't
+    // work. Currently we block major compaction by lock to work around this
+    // problem.
+    // Also note that the locking solution is not robust, as execution of major
+    // compaction would be delayed (and that's why we acquire extra lock here).
+    // TODO: find a better way to solve the deduplicate problem.
+    let extra_guard = lock.extra_lock();
+
     // Init task.
     let start_ts = block_on(pd_client.get_tso()).unwrap().into_inner();
     let commit_ts = block_on(pd_client.get_tso()).unwrap().into_inner();
@@ -143,12 +152,6 @@ fn do_load_data(
         "load_data.put_chunks: keyspace {}, table {}, data_count {}",
         keyspace_id, table_id, data_count
     );
-
-    // Load data would be conflict with major compaction, as major compaction will
-    // move SST files and cause the deduplicate process of load data doesn't work.
-    // Currently we block major compaction by lock to work around this problem.
-    // TODO: find a better way to solve the deduplicate problem.
-    let extra_guard = lock.extra_lock();
 
     // Build.
     build(

@@ -1119,7 +1119,7 @@ fn test_overlap_ingest_files() {
             ingest_files.mut_table_creates().push(tbl_create);
         }
         assert_eq!(
-            snap.overlap_ingest_files(&ingest_files),
+            snap.overlap_ingest_files(&ingest_files).is_some(),
             is_overlap,
             "case {}: {:?}",
             idx,
