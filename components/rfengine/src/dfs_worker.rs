@@ -173,6 +173,12 @@ impl ObjectStorageWorker {
             }
         }
         while let Ok(task) = self.task_rx.recv() {
+            // If dfs worker be marked unhealthy, skip handle all tasks. Downagrade to
+            // disable lightweight backup and do not try to auto-recover.
+            if !self.is_healthy() {
+                error!("dfs worker is unhealthy, skip task"; "task" => ?task);
+                continue;
+            }
             match task {
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
                     if let Err(err) = self.handle_sync(epoch_id, file_off) {
@@ -187,16 +193,9 @@ impl ObjectStorageWorker {
                     }
                 }
                 ObjectStorageTask::Snapshot { snapshot_objects } => {
-                    // If `handle_snapshot` returns ok, we can recover the healthy states.
-                    match self.handle_snapshot(snapshot_objects) {
-                        Ok(()) => {
-                            info!("dfs worker handle_snapshot ok, set healthy");
-                            self.set_healthy()
-                        }
-                        Err(err) => {
-                            error!("dfs worker handle_snapshot failed, set unhealthy"; "err" => ?err);
-                            self.set_unhealthy()
-                        }
+                    if let Err(err) = self.handle_snapshot(snapshot_objects) {
+                        error!("dfs worker handle_snapshot failed, set unhealthy"; "err" => ?err);
+                        self.set_unhealthy()
                     }
                 }
                 ObjectStorageTask::Flush => {
@@ -406,12 +405,17 @@ impl ObjectStorageWorker {
         self.engine_id.load(Ordering::Acquire)
     }
 
+    #[allow(dead_code)]
     fn set_healthy(&mut self) {
         self.healthy.store(true, Ordering::Release)
     }
 
     fn set_unhealthy(&mut self) {
         self.healthy.store(false, Ordering::Release)
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
     }
 }
 
@@ -512,6 +516,8 @@ impl ChunkHeader {
         })
     }
 }
+
+#[derive(Debug)]
 pub(crate) enum ObjectStorageTask {
     Sync {
         epoch_id: u32,
