@@ -745,7 +745,7 @@ pub fn lightweight_restore(
         .get_stores()
         .iter()
         .find(|x| x.store_id == store_id)
-        .expect("store not found");
+        .ok_or(Error::Other(format!("store {} not found", store_id)))?;
     init_wal_files(dir, None).unwrap();
     // `store_meta` in cluster_backup should not contains manifest, use
     // store_meta.get_epoch() as backup epoch_id.

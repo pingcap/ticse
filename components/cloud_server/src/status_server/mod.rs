@@ -1062,7 +1062,10 @@ impl StatusServer {
                         .unwrap());
                 }
                 Err(err) => {
-                    error!("{}: lightweight backup failed {:?}", store_ident.store_id, &err);
+                    error!(
+                        "{}: lightweight backup failed {:?}",
+                        store_ident.store_id, &err
+                    );
                     return Ok(make_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Internal Server Error {}", err),
