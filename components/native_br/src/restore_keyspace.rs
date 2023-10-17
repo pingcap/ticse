@@ -887,7 +887,7 @@ impl BackupCluster {
             epoch_wal.len() as u64
         } else {
             // This is a previous epoch, replay all chunks.
-            0
+            u64::MAX
         };
 
         info!(
