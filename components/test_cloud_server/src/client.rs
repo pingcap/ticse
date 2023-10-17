@@ -1020,15 +1020,6 @@ impl ClusterClient {
             .merge_region(source_region.id, target_region.id);
     }
 
-    // Note: region id is acquired from region cache first, and may be outdated.
-    pub fn must_merge(&mut self, source_key: &[u8], target_key: &[u8]) {
-        let source_region_id = self.get_region_id(source_key);
-        let target_region_id = self.get_region_id(target_key);
-        assert_ne!(source_region_id, target_region_id);
-        self.pd_client
-            .must_merge(source_region_id, target_region_id);
-    }
-
     /// Try to merge.
     /// Return true: merge request sent.
     /// Return false: `source_key` & `target_key` had been merged.
