@@ -5,7 +5,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -50,13 +50,13 @@ pub(crate) struct ObjectStorageWorker {
     task_rx: Receiver<ObjectStorageTask>,
     callback: Sender<Task>, // Callback to worker.
     buf: Vec<u8>,
-    compressed_buf: Vec<u8>, // Used for compression.
     async_wal_file: Option<fs::File>,
     epoch_id: u32,
     chunk_id: u32,
     start_off: u64, // The start offset of the current chunk.
     sync_off: u64,  // The offset of the syncing of current wal.
     s3fs: Arc<S3Fs>,
+    healthy: Arc<AtomicBool>,
 }
 
 impl ObjectStorageWorker {
@@ -64,6 +64,7 @@ impl ObjectStorageWorker {
         config: ObjectStorageConfig,
         epoch_id: u32,
         engine_id: Arc<AtomicU64>,
+        dfs_worker_healthy: Arc<AtomicBool>,
         task_rx: Receiver<ObjectStorageTask>,
         callback: Sender<Task>,
     ) -> Self {
@@ -84,12 +85,12 @@ impl ObjectStorageWorker {
             task_rx,
             callback,
             buf: Vec::with_capacity(wal_chunk_target_file_size),
-            compressed_buf: vec![],
             async_wal_file: None,
             chunk_id: 1,
             start_off: 0,
             sync_off: 0,
             s3fs,
+            healthy: dfs_worker_healthy,
         }
     }
 
@@ -117,7 +118,7 @@ impl ObjectStorageWorker {
                 .s3fs
                 .list_objects("", Some(&scan_prefix), None)
                 .unwrap();
-            assert_eq!(has_more, None);
+            debug_assert_eq!(has_more, None);
             if !chunks.is_empty() {
                 last_chunk_key = Some(chunks.last().unwrap().key.clone());
                 break;
@@ -166,18 +167,26 @@ impl ObjectStorageWorker {
         while let Ok(task) = self.task_rx.recv() {
             match task {
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
-                    self.handle_sync(epoch_id, file_off).unwrap();
+                    if self.handle_sync(epoch_id, file_off).is_err() {
+                        self.set_unhealthy()
+                    }
                 }
                 ObjectStorageTask::Rotate { epoch_id } => {
-                    self.handle_rotate(epoch_id);
+                    if self.handle_rotate(epoch_id).is_err() {
+                        self.set_unhealthy()
+                    }
                 }
                 ObjectStorageTask::Snapshot { snapshot_objects } => {
-                    self.handle_snapshot(snapshot_objects);
+                    // If `handle_snapshot` returns ok, we can recover the healthy states.
+                    match self.handle_snapshot(snapshot_objects) {
+                        Ok(()) => self.set_healthy(),
+                        Err(_) => self.set_unhealthy(),
+                    }
                 }
                 ObjectStorageTask::Flush => {
                     // The flush task is mainly used for instant full backup restore test.
-                    if !self.buf.is_empty() {
-                        self.next_chunk();
+                    if !self.buf.is_empty() && self.next_chunk().is_err() {
+                        self.set_unhealthy()
                     }
                 }
                 ObjectStorageTask::Close => {
@@ -199,9 +208,9 @@ impl ObjectStorageWorker {
 
     // Write wal chunk from `start_off` to `file_off` in a single write.
     // rebuild all epoch async if `file_off` is 0
-    fn rebuild_wal_chunk(&mut self, epoch_id: u32, mut file_off: u64) -> std::io::Result<()> {
+    fn rebuild_wal_chunk(&mut self, mut file_off: u64) -> Result<()> {
         let store_id = self.get_engine_id();
-        let mut fd = fs::File::open(wal_file_name(self.config.dir.as_path(), epoch_id))?;
+        let mut fd = fs::File::open(wal_file_name(self.config.dir.as_path(), self.epoch_id))?;
         fd.seek(SeekFrom::Start(self.start_off))?;
         if file_off == 0 {
             file_off = fd.metadata()?.len();
@@ -212,36 +221,37 @@ impl ObjectStorageWorker {
         let buf_end = buf_start + sync_len as usize;
         debug!(
             "{}: rebuild_wal_chunk epoch {} from {} to {} buf_start {} buf_end {} sync_len {}",
-            store_id, epoch_id, self.start_off, file_off, buf_start, buf_end, sync_len
+            store_id, self.epoch_id, self.start_off, file_off, buf_start, buf_end, sync_len
         );
         self.buf.resize(buf_end, 0);
         let bytes_read = fd.read(&mut self.buf[buf_start..buf_end])?;
-        assert_eq!(bytes_read, sync_len as usize);
+        debug_assert_eq!(bytes_read, sync_len as usize);
 
-        let file_key = wal_chunk_file_key(store_id, epoch_id, self.start_off, file_off);
+        let file_key = wal_chunk_file_key(store_id, self.epoch_id, self.start_off, file_off);
         let chunk = self.take_chunk_data();
 
         if let Err(err) = self.s3fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
             error!("put wal chunk failed"; "err" => ?err);
+            return Err(Error::Other(err));
         }
 
         // Reset the offset and buf after rebuild one epoch.
         self.start_off = 0;
         self.sync_off = 0;
-        self.epoch_id = epoch_id + 1;
         self.buf.clear();
 
         Ok(())
     }
 
-    fn handle_sync(&mut self, epoch_id: u32, file_off: u64) -> std::io::Result<()> {
+    fn handle_sync(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
         if epoch_id != self.epoch_id {
             // Need to rebuild all previous epoch.
             for rebuild_epoch in self.epoch_id..epoch_id {
-                self.rebuild_wal_chunk(rebuild_epoch, 0)?;
+                self.rebuild_wal_chunk(0)?;
+                self.epoch_id = rebuild_epoch + 1;
             }
         }
-        assert_eq!(epoch_id, self.epoch_id);
+        debug_assert_eq!(epoch_id, self.epoch_id);
 
         let sync_len = file_off - self.sync_off;
         let store_id = self.get_engine_id();
@@ -251,7 +261,7 @@ impl ObjectStorageWorker {
                 "{}: handle_sync put wal epoch {} chunk {}",
                 store_id, epoch_id, self.chunk_id
             );
-            self.next_chunk();
+            self.next_chunk()?;
         }
 
         // Sync WAL of `epoch_id` from `self.sync_off` to file_off
@@ -275,27 +285,29 @@ impl ObjectStorageWorker {
         );
         self.buf.resize(buf_end, 0);
         let bytes_read = async_wal_file.read(&mut self.buf[buf_start..buf_end])?;
-        assert_eq!(bytes_read, sync_len as usize);
+        debug_assert_eq!(bytes_read, sync_len as usize);
 
         // Update the sync offset.
         self.sync_off = file_off;
         Ok(())
     }
 
-    fn handle_rotate(&mut self, epoch_id: u32) {
+    fn handle_rotate(&mut self, epoch_id: u32) -> Result<()> {
         debug!("{}: handle_rotate epoch {}", self.get_engine_id(), epoch_id);
         if !self.buf.is_empty() {
-            self.next_chunk();
+            self.next_chunk()?;
         }
         self.async_wal_file = None;
         self.epoch_id = epoch_id + 1;
         self.start_off = 0;
         self.sync_off = 0;
         self.chunk_id = 1;
+
+        Ok(())
     }
 
     // This function should be called after compact done.
-    fn handle_snapshot(&mut self, snapshot_objects: Vec<(String, Bytes)>) {
+    fn handle_snapshot(&mut self, snapshot_objects: Vec<(String, Bytes)>) -> Result<()> {
         debug!(
             "{}: handle_snapshot epoch {} objects {}",
             self.get_engine_id(),
@@ -303,11 +315,14 @@ impl ObjectStorageWorker {
             snapshot_objects.len()
         );
         if snapshot_objects.is_empty() {
-            return;
+            return Ok(());
         }
         if let Err(err) = self.s3fs.put_objects(snapshot_objects) {
             error!("put snapshot objects failed"; "err" => ?err);
+            return Err(Error::Other(err));
         }
+
+        Ok(())
     }
 
     pub(crate) fn should_chunk(&mut self, to_read: usize) -> bool {
@@ -332,19 +347,15 @@ impl ObjectStorageWorker {
         let mut chunk = Vec::with_capacity(ChunkHeader::len() + buf_len);
         chunk_header.encode_to(&mut chunk);
         // Get slice of the buffer but keep the memory.
-        let data = if self.need_compression() {
-            // Clear compressed_buf first.
-            self.compressed_buf.clear();
-            let _ = compress_lz4(&self.buf, &mut self.compressed_buf).unwrap();
-            self.compressed_buf.as_slice()
+        if self.need_compression() {
+            let _ = compress_lz4(&self.buf, &mut chunk).unwrap();
         } else {
-            self.buf.as_slice()
+            chunk.extend_from_slice(self.buf.as_slice());
         };
-        chunk.extend_from_slice(data);
         chunk
     }
 
-    fn next_chunk(&mut self) {
+    fn next_chunk(&mut self) -> Result<()> {
         let store_id = self.get_engine_id();
         let file_key = wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off);
         let buf_len = self.buf.len();
@@ -358,10 +369,13 @@ impl ObjectStorageWorker {
         );
         if let Err(err) = self.s3fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
             error!("put wal chunk failed"; "err" => ?err);
+            return Err(Error::Other(err));
         }
         self.start_off = self.sync_off;
         self.chunk_id += 1;
         self.buf.clear();
+
+        Ok(())
     }
 
     fn need_compression(&self) -> bool {
@@ -373,7 +387,15 @@ impl ObjectStorageWorker {
     }
 
     fn get_engine_id(&self) -> u64 {
-        self.engine_id.load(Ordering::SeqCst)
+        self.engine_id.load(Ordering::Acquire)
+    }
+
+    fn set_healthy(&mut self) {
+        self.healthy.store(true, Ordering::Release)
+    }
+
+    fn set_unhealthy(&mut self) {
+        self.healthy.store(false, Ordering::Release)
     }
 }
 
@@ -519,6 +541,7 @@ mod tests {
             ),
             1,
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             rx,
             tx,
         );

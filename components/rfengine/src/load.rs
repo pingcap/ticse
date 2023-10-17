@@ -90,6 +90,7 @@ impl RfEngineCore {
     ) -> Result<()> {
         let mut it = WalIterator::new_from_chunks(file_data, epoch_id);
         it.iterate_batch(|data, offset| {
+            // `offset` is the data read position after `data` be read.
             if offset > end_offset {
                 return;
             }

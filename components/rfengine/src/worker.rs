@@ -8,7 +8,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     thread,
@@ -58,6 +58,7 @@ impl Worker {
         compacted_epoch: Arc<AtomicU32>,
         async_wal_writer: Option<WalWriter>,
         object_storage_config: Option<ObjectStorageConfig>,
+        dfs_worker_healthy: Arc<AtomicBool>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let dfs_worker_handle = if let Some(config) = object_storage_config {
@@ -72,6 +73,7 @@ impl Worker {
                 config,
                 epoch_id,
                 manifest.engine_id.clone(),
+                dfs_worker_healthy,
                 rx,
                 callback,
             );
@@ -776,7 +778,7 @@ mod tests {
     use std::{
         collections::HashMap,
         fs, iter,
-        sync::atomic::{AtomicU32, AtomicU64},
+        sync::atomic::{AtomicBool, AtomicU32, AtomicU64},
     };
 
     use bytes::Buf;
@@ -838,6 +840,7 @@ mod tests {
             AtomicU32::new(0).into(),
             None,
             None,
+            std::sync::Arc::new(AtomicBool::new(true)),
         );
         let epoch = 990;
         let mut cs = ChangeSet::new();
@@ -950,6 +953,7 @@ mod tests {
             AtomicU32::new(0).into(),
             None,
             None,
+            std::sync::Arc::new(AtomicBool::new(true)),
         );
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
