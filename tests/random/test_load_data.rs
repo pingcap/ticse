@@ -144,6 +144,12 @@ fn do_load_data(
         keyspace_id, table_id, data_count
     );
 
+    // Load data would be conflict with major compaction, as major compaction will
+    // move SST files and cause the deduplicate process of load data doesn't work.
+    // Currently we block major compaction by lock to work around this problem.
+    // TODO: find a better way to solve the deduplicate problem.
+    let extra_guard = lock.extra_lock();
+
     // Build.
     build(
         &scheduler,
@@ -155,6 +161,8 @@ fn do_load_data(
         "load_data: build finished, keyspace {}, table {}",
         keyspace_id, table_id
     );
+
+    drop(extra_guard);
 
     // Verify the data consistency, to find problems earlier.
     // Must be in lock context to block restore.
