@@ -58,8 +58,7 @@ fn test_merge_pending_state_conflict() {
     fail::remove(schedule_merge_error_fp);
     fail::remove(on_follower_exec_rollback_merge_fp);
 
-    client.try_merge(&i_to_key(0), &i_to_key(10));
-    cluster.wait_pd_region_count(2);
+    client.must_merge(&i_to_key(0), &i_to_key(10));
     client.verify_data_with_ref_store();
     cluster.stop();
 }
