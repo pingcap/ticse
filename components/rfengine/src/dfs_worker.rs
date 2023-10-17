@@ -176,7 +176,6 @@ impl ObjectStorageWorker {
             // If dfs worker be marked unhealthy, skip handle all tasks. Downagrade to
             // disable lightweight backup and do not try to auto-recover.
             if !self.is_healthy() {
-                error!("dfs worker is unhealthy, skip task"; "task" => ?task);
                 continue;
             }
             match task {
@@ -517,7 +516,6 @@ impl ChunkHeader {
     }
 }
 
-#[derive(Debug)]
 pub(crate) enum ObjectStorageTask {
     Sync {
         epoch_id: u32,
