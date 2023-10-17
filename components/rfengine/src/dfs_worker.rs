@@ -166,25 +166,37 @@ impl ObjectStorageWorker {
                     self.callback.send(Task::Snapshot).unwrap();
                 }
             }
-            Err(_) => self.set_unhealthy(), // Disable lightweight backup if init failed.
+            Err(err) => {
+                // Disable lightweight backup if init failed.
+                error!("dfs worker init failed, set unhealthy"; "err" => ?err);
+                self.set_unhealthy();
+            }
         }
         while let Ok(task) = self.task_rx.recv() {
             match task {
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
-                    if self.handle_sync(epoch_id, file_off).is_err() {
+                    if let Err(err) = self.handle_sync(epoch_id, file_off) {
+                        error!("dfs worker handle_sync failed, set unhealthy"; "err" => ?err);
                         self.set_unhealthy()
                     }
                 }
                 ObjectStorageTask::Rotate { epoch_id } => {
-                    if self.handle_rotate(epoch_id).is_err() {
+                    if let Err(err) = self.handle_rotate(epoch_id) {
+                        error!("dfs worker handle_rotate failed, set unhealthy"; "err" => ?err);
                         self.set_unhealthy()
                     }
                 }
                 ObjectStorageTask::Snapshot { snapshot_objects } => {
                     // If `handle_snapshot` returns ok, we can recover the healthy states.
                     match self.handle_snapshot(snapshot_objects) {
-                        Ok(()) => self.set_healthy(),
-                        Err(_) => self.set_unhealthy(),
+                        Ok(()) => {
+                            info!("dfs worker handle_snapshot ok, set healthy");
+                            self.set_healthy()
+                        }
+                        Err(err) => {
+                            error!("dfs worker handle_snapshot failed, set unhealthy"; "err" => ?err);
+                            self.set_unhealthy()
+                        }
                     }
                 }
                 ObjectStorageTask::Flush => {
