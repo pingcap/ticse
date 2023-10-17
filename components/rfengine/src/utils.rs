@@ -293,6 +293,12 @@ pub mod tests {
         assert!(size < data.len());
         let decompressed = super::decompress_lz4(&compressed).unwrap();
         assert_eq!(data, decompressed);
+
+        let mut compressed_with_data = b"header".to_vec();
+        let _ = super::compress_lz4(&data, &mut compressed_with_data).unwrap();
+        assert_eq!(compressed_with_data.len(), size + 6);
+        assert_eq!(&compressed_with_data[0..6], b"header".as_slice());
+        assert_eq!(&compressed_with_data[6..], compressed.as_slice());
     }
 
     #[test]

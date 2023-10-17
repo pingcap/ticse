@@ -173,7 +173,7 @@ impl ObjectStorageWorker {
             }
         }
         while let Ok(task) = self.task_rx.recv() {
-            // If dfs worker be marked unhealthy, skip handle all tasks. Downagrade to
+            // If dfs worker be marked unhealthy, skip handle all tasks. Downgrade to
             // disable lightweight backup and do not try to auto-recover.
             if !self.is_healthy() {
                 continue;
