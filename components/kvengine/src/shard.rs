@@ -95,6 +95,10 @@ pub struct Shard {
     pub(crate) encryption_key: Option<EncryptionKey>,
 }
 
+// Note: when add new property, consider whether to add it to following process:
+// * `PropertiesHelper`
+// * `is_property_need_flush`
+// * `is_property_change_set`
 pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
@@ -107,6 +111,20 @@ pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
+
+/// To indicate whether the property should be flush in mem-table flush process.
+///
+/// Most properties are applied to `Shard.properties` first. Then flush to
+/// `ShardMeta` and persist.
+///
+/// But some other properties are set in `ShardMeta` first, then set or recover
+/// to `Shard`. If `flush` operation get properties from mem-table and set to
+/// `ShardMeta` on `apply_flush`, it will cause inconsistency, as properties in
+/// mem-table would be applied lately than in `ShardMeta`.
+#[inline]
+pub fn is_property_need_flush(key: &str) -> bool {
+    !(key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY)
+}
 
 impl Deref for Shard {
     type Target = ShardRange;
@@ -264,6 +282,7 @@ impl Shard {
     }
 
     pub(crate) fn merge_del_prefix(&self, val: &[u8]) {
+        info!("{} Shard::merge_del_prefix: {:?}", self.tag(), val);
         let mut pending_ops = self.pending_ops.write().unwrap();
         let mut del_prefixes = (*pending_ops.del_prefixes).merge(val);
         del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
@@ -271,6 +290,7 @@ impl Shard {
     }
 
     pub(crate) fn set_del_prefixes(&self, val: &[u8]) {
+        info!("{} Shard::set_del_prefixes: {:?}", self.tag(), val);
         let mut pending_ops = self.pending_ops.write().unwrap();
         if val.is_empty() {
             pending_ops.del_prefixes =
@@ -1241,6 +1261,52 @@ impl LevelHandler {
         let last = self.tables.last().unwrap();
         first.smallest() < start || last.biggest() >= end
     }
+
+    pub(crate) fn range_blocks(&self, ranges: &[(Bytes, Bytes)], inner_key_off: usize) -> usize {
+        let mut num_blocks = 0;
+        let mut prev_table_id = 0;
+        let mut prev_block_right = 0;
+        for ran in ranges {
+            let start_key = InnerKey::from_outer_key(&ran.0, inner_key_off);
+            let end_key = InnerKey::from_outer_end_key(&ran.1, inner_key_off);
+            let (left, right) = self.overlapping_tables_exclusive_end(start_key, end_key);
+            if left == right {
+                continue;
+            }
+            let overlap_tables = &self.tables[left..right];
+            let first_table = overlap_tables.first().unwrap();
+            let first_idx = first_table.load_index();
+            let first_block_left = first_idx.seek_block(start_key.as_ref()).saturating_sub(1);
+            let first_block_right = if overlap_tables.len() == 1 {
+                first_idx.seek_block_bigger_or_equal(end_key.as_ref())
+            } else {
+                first_idx.num_blocks()
+            };
+            num_blocks += first_block_right - first_block_left;
+            if first_table.id() == prev_table_id && first_block_left < prev_block_right {
+                // do not count duplicated block.
+                num_blocks -= 1;
+            }
+            if overlap_tables.len() == 1 {
+                prev_table_id = first_table.id();
+                prev_block_right = first_block_right;
+                continue;
+            }
+            if overlap_tables.len() > 2 {
+                let middle_tables = &overlap_tables[1..overlap_tables.len() - 1];
+                for middle_table in middle_tables {
+                    num_blocks += middle_table.load_index().num_blocks();
+                }
+            }
+            let last_table = overlap_tables.last().unwrap();
+            let last_idx = last_table.load_index();
+            let last_block_right = last_idx.seek_block_bigger_or_equal(end_key.as_ref());
+            num_blocks += last_block_right;
+            prev_table_id = last_table.id();
+            prev_block_right = last_block_right;
+        }
+        num_blocks
+    }
 }
 
 #[derive(Default, Clone)]
@@ -1340,6 +1406,16 @@ impl std::fmt::Debug for DeletePrefixes {
                     .map(|p| log_wrappers::Value::key(p))
                     .collect::<Vec<_>>(),
             )
+            .field(
+                "prefixes_nexts",
+                &self
+                    .prefixes_nexts
+                    .iter()
+                    .map(|p| log_wrappers::Value::key(p))
+                    .collect::<Vec<_>>(),
+            )
+            .field("schedule_at", &self.schedule_at)
+            .field("inner_key_off", &self.inner_key_off)
             .finish()
     }
 }
@@ -1372,6 +1448,7 @@ impl DeletePrefixes {
         time::precise_time_ns() > self.schedule_at
     }
 
+    #[must_use]
     pub fn merge(&self, prefix: &[u8]) -> Self {
         assert!(prefix.len() >= self.inner_key_off);
 
@@ -1396,6 +1473,11 @@ impl DeletePrefixes {
             schedule_at: 0,
             inner_key_off: self.inner_key_off,
         }
+    }
+
+    pub fn merge_in_place(&mut self, prefix: &[u8]) {
+        let merged = self.merge(prefix);
+        *self = merged;
     }
 
     /// Removes all prefixes in the `other` one.
