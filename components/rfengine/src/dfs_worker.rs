@@ -97,7 +97,7 @@ impl ObjectStorageWorker {
     // `init` will rebuild the last wal chunk persistence states. If no wal chunk
     // found in the epoch range from `epoch_id - 3` to `epoch_id`, trigger an
     // instant rfengine snapshot.
-    fn init(&mut self) -> bool {
+    fn init(&mut self) -> Result<bool> {
         let mut need_snapshot = false;
         // Wait for node bootstrapped.
         info!("dfs worker wait for store bootstrapped.");
@@ -114,10 +114,7 @@ impl ObjectStorageWorker {
             );
 
             // Chunks in an epoch should be listed in one iterate.
-            let (chunks, has_more) = self
-                .s3fs
-                .list_objects("", Some(&scan_prefix), None)
-                .unwrap();
+            let (chunks, has_more) = self.s3fs.list_objects("", Some(&scan_prefix), None)?;
             debug_assert_eq!(has_more, None);
             if !chunks.is_empty() {
                 last_chunk_key = Some(chunks.last().unwrap().key.clone());
@@ -138,19 +135,21 @@ impl ObjectStorageWorker {
                 self.start_off = 0;
                 info!("no wal chunk found, rebuild from epoch {}", rebuild_epoch);
             }
-            Some(key) => {
-                let (epoch_id, _, file_off) = parse_wal_chunk_key(Some(&key)).unwrap();
-                self.epoch_id = epoch_id;
-                self.start_off = file_off;
-                self.sync_off = file_off;
-                info!(
-                    "found the last wal chunk {} rebuild from epoch {} offset {}",
-                    key, epoch_id, file_off
-                );
-            }
+            Some(key) => match parse_wal_chunk_key(Some(&key)) {
+                Some((epoch_id, _, file_off)) => {
+                    self.epoch_id = epoch_id;
+                    self.start_off = file_off;
+                    self.sync_off = file_off;
+                    info!(
+                        "found the last wal chunk {} rebuild from epoch {} offset {}",
+                        key, epoch_id, file_off
+                    );
+                }
+                None => return Err(Error::Other(format!("parse wal chunk key {} failed", key))),
+            },
         }
 
-        need_snapshot
+        Ok(need_snapshot)
     }
 
     fn wait_for_bootstrapped(&self) {
@@ -160,9 +159,14 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        if self.init() {
-            // Callback worker to trigger a snapshot.
-            self.callback.send(Task::Snapshot).unwrap();
+        match self.init() {
+            Ok(need_snapshot) => {
+                if need_snapshot {
+                    // Callback worker to trigger a snapshot.
+                    self.callback.send(Task::Snapshot).unwrap();
+                }
+            }
+            Err(_) => self.set_unhealthy(), // Disable lightweight backup if init failed.
         }
         while let Ok(task) = self.task_rx.recv() {
             match task {
