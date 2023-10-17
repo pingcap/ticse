@@ -9,7 +9,7 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
     thread::{self, JoinHandle},
@@ -126,6 +126,8 @@ pub struct RfEngineCore {
     pub(crate) engine_id: Arc<AtomicU64>,
 
     pub(crate) lightweight: bool,
+
+    dfs_worker_healthy: Arc<AtomicBool>,
 }
 
 pub(crate) struct WorkerHandle {
@@ -152,6 +154,7 @@ impl RfEngineCore {
             false,
         );
 
+        let dfs_worker_healthy = Arc::new(AtomicBool::new(true));
         let mut en = Self {
             dir: dir.to_owned(),
             wal_sync_dir,
@@ -160,11 +163,12 @@ impl RfEngineCore {
             writer: Mutex::new(writer),
             task_sender: tx.clone(),
             worker_handle: Mutex::new(WorkerHandle {
-                task_sender: tx,
+                task_sender: tx.clone(),
                 handle: None,
             }),
             engine_id,
             lightweight: cfg.lightweight_backup,
+            dfs_worker_healthy: dfs_worker_healthy.clone(),
         };
         let async_offset = en.load(&manifest)?;
         {
@@ -196,10 +200,12 @@ impl RfEngineCore {
             let mut worker = Worker::new(
                 dir.to_owned(),
                 rx,
+                tx,
                 manifest,
                 compacted_epoch,
                 async_wal_writer,
                 object_storage_config,
+                dfs_worker_healthy,
             );
             let join_handle = thread::spawn(move || worker.run());
             en.worker_handle.lock().unwrap().handle = Some(join_handle);
@@ -499,6 +505,10 @@ impl RfEngineCore {
         self.engine_id.load(Ordering::Acquire)
     }
 
+    pub fn is_dfs_worker_healthy(&self) -> bool {
+        self.dfs_worker_healthy.load(Ordering::Acquire)
+    }
+
     pub fn get_region_peer_map(&self) -> HashMap<u64, u64> {
         let mut region_to_peer = HashMap::with_capacity(self.peers.len());
         let mut id_pairs = Vec::with_capacity(self.peers.len());
@@ -593,7 +603,11 @@ impl RfEngineCore {
         self.task_sender.send(Task::Backup(task)).unwrap();
     }
 
-    pub fn lightweight_backup(&self) -> StoreBackupMeta {
+    pub fn lightweight_backup(&self) -> Result<StoreBackupMeta> {
+        // Do not allow lightweight backup if dfs worker unhealthy.
+        if !self.is_dfs_worker_healthy() {
+            return Err(Error::Other("dfs worker unhelathy".to_string()));
+        }
         let engine_id = self.get_engine_id();
         let writer = self.writer.lock().unwrap();
         let wal_epoch = writer.epoch_id;
@@ -606,7 +620,7 @@ impl RfEngineCore {
         RFENGINE_BACKUP_COUNTER
             .with_label_values(&["lightweight_success"])
             .inc();
-        backup_meta
+        Ok(backup_meta)
     }
 
     pub(crate) fn is_async_wal_enabled(&self) -> bool {
@@ -726,14 +740,14 @@ pub fn lightweight_restore(
     store_id: u64,
     dir: &Path,
     keyspace: Option<u32>,
-) -> std::result::Result<u32, String> {
+) -> Result<u32> {
     let store_meta = cluster_backup
         .get_stores()
         .iter()
         .find(|x| x.store_id == store_id)
         .expect("store not found");
     init_wal_files(dir, None).unwrap();
-    // `store_meta` in cluster_backup should not contains mainifest, use
+    // `store_meta` in cluster_backup should not contains manifest, use
     // store_meta.get_epoch() as backup epoch_id.
     let epoch_id = store_meta.get_epoch();
     let start_epoch = if epoch_id > MAX_EPOCH_BACKWARD {
@@ -793,7 +807,13 @@ pub fn lightweight_restore(
             store_backup_meta
         }
         None => {
-            info!("no snapshot available, create empty manifest file");
+            // If no snapshot available and the start_epoch > 1, it means data incomplete.
+            if start_epoch > 1 {
+                let msg = format!("no snapshot available from epoch {}", start_epoch);
+                error!("{}", msg);
+                return Err(Error::Other(msg));
+            }
+            info!("no snapshot available from epoch 1, create empty manifest file");
             StoreBackupMeta::default()
         }
     };

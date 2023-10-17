@@ -8,7 +8,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     thread,
@@ -53,17 +53,30 @@ impl Worker {
     pub(crate) fn new(
         dir: PathBuf,
         task_rx: Receiver<Task>,
+        callback: Sender<Task>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         async_wal_writer: Option<WalWriter>,
         object_storage_config: Option<ObjectStorageConfig>,
+        dfs_worker_healthy: Arc<AtomicBool>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let dfs_worker_handle = if let Some(config) = object_storage_config {
+            assert!(
+                async_wal_writer.is_some(),
+                "async wal writer must be enabled"
+            );
+
             let (tx, rx) = tikv_util::mpsc::unbounded();
             let epoch_id = manifest.epoch_id + 1;
-            let mut object_storage_worker =
-                ObjectStorageWorker::new(config, epoch_id, manifest.engine_id.clone(), rx);
+            let mut object_storage_worker = ObjectStorageWorker::new(
+                config,
+                epoch_id,
+                manifest.engine_id.clone(),
+                dfs_worker_healthy,
+                rx,
+                callback,
+            );
             let handle = thread::spawn(move || object_storage_worker.run());
             Some(ObjectStorageWorkerHandle {
                 task_sender: tx,
@@ -105,6 +118,10 @@ impl Worker {
                 } => self.handle_dump(epoch_id, start_off, end_off, callback),
                 Task::Write { wb } => self.handle_write(&wb),
                 Task::Flush => self.handle_flush(),
+                Task::Snapshot => {
+                    info!("{}: init trigger snapshot", self.manifest.get_engine_id());
+                    self.handle_snapshot()
+                }
             }
         }
     }
@@ -208,22 +225,28 @@ impl Worker {
         // configurable.
         let should_snapshot = self.manifest.should_snapshot();
         if should_snapshot && self.is_lightweight_enabled() {
-            match self.snapshot_backup() {
-                Ok(snapshot_objects) => {
-                    self.dfs_worker_handle
-                        .as_ref()
-                        .unwrap()
-                        .task_sender
-                        .send(ObjectStorageTask::Snapshot { snapshot_objects })
-                        .unwrap();
-                }
-                Err(err) => {
-                    let engine_id = self.manifest.get_engine_id();
-                    error!(
-                        "{}: failed to snapshot epoch {} {:?}",
-                        engine_id, epoch_id, err
-                    );
-                }
+            self.handle_snapshot();
+        }
+    }
+
+    fn handle_snapshot(&mut self) {
+        info!("{}: handle snapshot", self.manifest.get_engine_id());
+        match self.snapshot_backup() {
+            Ok(snapshot_objects) => {
+                self.dfs_worker_handle
+                    .as_ref()
+                    .unwrap()
+                    .task_sender
+                    .send(ObjectStorageTask::Snapshot { snapshot_objects })
+                    .unwrap();
+            }
+            Err(err) => {
+                let engine_id = self.manifest.get_engine_id();
+                let epoch_id = self.manifest.epoch_id;
+                error!(
+                    "{}: failed to snapshot epoch {} {:?}",
+                    engine_id, epoch_id, err
+                );
             }
         }
     }
@@ -346,7 +369,7 @@ impl Worker {
         (task.callback)(ret);
     }
 
-    fn snapshot_backup(&mut self) -> std::result::Result<Vec<(String, Bytes)>, String> {
+    fn snapshot_backup(&mut self) -> Result<Vec<(String, Bytes)>> {
         let engine_id = self.manifest.get_engine_id();
         info!("{}: start snapshot task", engine_id);
         let mut objects = vec![];
@@ -357,7 +380,7 @@ impl Worker {
         match self.backup_raft_log_files(&manifest, &mut backup_meta, true) {
             Ok(obj) => objects.push(obj),
             Err(e) => {
-                return Err(format!("backup raft log failed {:?}", e));
+                return Err(Error::Other(format!("backup raft log failed {:?}", e)));
             }
         }
         // manifest epoch id already increased by 1.
@@ -693,6 +716,7 @@ pub(crate) enum Task {
         wb: WriteBatch,
     },
     Flush,
+    Snapshot, // Used for dfs_worker callback to trigger snapshot.
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -754,7 +778,7 @@ mod tests {
     use std::{
         collections::HashMap,
         fs, iter,
-        sync::atomic::{AtomicU32, AtomicU64},
+        sync::atomic::{AtomicBool, AtomicU32, AtomicU64},
     };
 
     use bytes::Buf;
@@ -805,16 +829,18 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let mut worker = Worker::new(
             tmp_path.to_path_buf(),
             rx,
+            tx,
             manifest,
             AtomicU32::new(0).into(),
             None,
             None,
+            std::sync::Arc::new(AtomicBool::new(true)),
         );
         let epoch = 990;
         let mut cs = ChangeSet::new();
@@ -916,16 +942,18 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 1999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let mut worker = Worker::new(
             tmp_path.to_path_buf(),
             rx,
+            tx,
             manifest,
             AtomicU32::new(0).into(),
             None,
             None,
+            std::sync::Arc::new(AtomicBool::new(true)),
         );
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();

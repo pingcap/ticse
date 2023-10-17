@@ -36,17 +36,17 @@ impl WalIterator {
         }
     }
 
-    pub(crate) fn new_from_chunk(chunk: Bytes, epoch_id: u32) -> Self {
+    pub(crate) fn new_from_chunks(file_data: Bytes, epoch_id: u32) -> Self {
         Self {
             dir: PathBuf::new(),
             epoch_id,
             buf: BytesMut::new(),
             offset: 0,
-            in_mem_reader: Some(Box::new(chunk.reader())),
+            in_mem_reader: Some(Box::new(file_data.reader())),
         }
     }
 
-    fn in_mem_itertator(&self) -> bool {
+    fn in_mem_iterator(&self) -> bool {
         self.in_mem_reader.is_some()
     }
 
@@ -63,7 +63,7 @@ impl WalIterator {
     where
         F: FnMut(Bytes, u64),
     {
-        let mut buf_reader: Box<dyn std::io::Read> = if self.in_mem_itertator() {
+        let mut buf_reader: Box<dyn std::io::Read> = if self.in_mem_iterator() {
             self.in_mem_reader.take().unwrap()
         } else {
             let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
