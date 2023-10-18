@@ -731,10 +731,7 @@ impl StatusServer {
                 Ok(chunk) => Response::builder().body(Body::from(chunk)).unwrap(),
                 Err(err) => {
                     error!("rfengine_wal_chunk error: {}", err);
-                    make_response(
-                        StatusCode::BAD_REQUEST,
-                        format!("bad request {}", err),
-                    )
+                    make_response(StatusCode::BAD_REQUEST, format!("bad request {}", err))
                 }
             },
             Err(e) => make_response(
