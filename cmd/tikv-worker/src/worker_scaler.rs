@@ -717,7 +717,7 @@ mod tests {
 
     #[test]
     fn test_parse_task_id() {
-        let task_id = "load-data-101";
+        let task_id = "taskid001";
         let pvc_template_name = "data0";
         let pod_name = new_worker_pod_name(task_id);
         let pvc_name = new_worker_pvc_name(pvc_template_name, task_id);
