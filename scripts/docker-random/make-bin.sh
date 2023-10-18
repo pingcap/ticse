@@ -2,8 +2,32 @@
 
 set -euo pipefail
 
-# Run with RELEASE=0 to test on debug build.
-RELEASE="${RELEASE:-1}"
+RELEASE=1
+HELP=0
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+	--debug)
+		RELEASE=0
+		shift
+		;;
+	--help)
+		HELP=1
+		shift
+		;;
+	*)
+		HELP=1
+		break
+		;;
+	esac
+done
+
+if [ "$HELP" -eq 1 ]; then
+	echo "Usage: $0 [OPTIONS]"
+	echo "OPTIONS:"
+	echo "  --help     Display this message"
+	echo "  --debug    Make test binary as debug target"
+	exit 0
+fi
 
 PWD=$(pwd)
 TARGET_BIN="$PWD"/random-bin

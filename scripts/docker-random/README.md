@@ -17,10 +17,10 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
     ./make-bin.sh
     ```
    
-    Note that the executable is built as release mode by default. If you wish to build it as debug mode, execute the following command:
+    Note that the executable is built as release target by default. If you wish to build it as debug target, execute the following command:
 
     ```
-    RELEASE=0 ./make-bin.sh
+    ./make-bin.sh --debug
     ```
 
 3. **Run the Tests**: After building the executable, execute the random tests by running the main script:
