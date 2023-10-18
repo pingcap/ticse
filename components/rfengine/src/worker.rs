@@ -27,6 +27,7 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{
     mpsc::{Receiver, Sender},
+    sys::thread::StdThreadBuildWrapper,
     time::Instant,
 };
 
@@ -77,7 +78,10 @@ impl Worker {
                 rx,
                 callback,
             );
-            let handle = thread::spawn(move || object_storage_worker.run());
+            let handle = thread::Builder::new()
+                .name("dfs_worker".to_string())
+                .spawn_wrapper(move || object_storage_worker.run())
+                .unwrap();
             Some(ObjectStorageWorkerHandle {
                 task_sender: tx,
                 handle,
@@ -154,7 +158,7 @@ impl Worker {
         epoch_id: u32,
         start_off: u64,
         end_off: u64,
-        callback: Box<dyn FnOnce(std::result::Result<Bytes, String>) + Send>,
+        callback: Box<dyn FnOnce(Result<Bytes>) + Send>,
     ) {
         if let Some(writer) = self.async_wal_writer.as_ref() {
             // Check the WAL chunk meta is valid.
@@ -168,7 +172,7 @@ impl Worker {
                     writer.file_off
                 );
                 error!("{}", msg);
-                callback(Err(msg));
+                callback(Err(Error::Other(msg)));
                 return;
             }
             // Dump the WAL chunk from offset start_off to end_off.
@@ -191,7 +195,7 @@ impl Worker {
                         err
                     );
                     error!("{}", msg);
-                    callback(Err(msg));
+                    callback(Err(Error::Other(msg)));
                 }
             }
         }
@@ -710,7 +714,7 @@ pub(crate) enum Task {
         epoch_id: u32,
         start_off: u64,
         end_off: u64,
-        callback: Box<dyn FnOnce(std::result::Result<Bytes, String>) + Send>,
+        callback: Box<dyn FnOnce(Result<Bytes>) + Send>,
     },
     Write {
         wb: WriteBatch,
@@ -1037,7 +1041,7 @@ mod tests {
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.
-        let engine = RfEngine::open(tmp_path2, &cfg, None).unwrap();
+        let engine = RfEngine::open(tmp_path2, &cfg, None, None).unwrap();
         // 4. Check peer data, restored data should be same with previous one.
         for peer_id in peers_range {
             let cache_peer_data = peer_data_map.get(&peer_id).unwrap();

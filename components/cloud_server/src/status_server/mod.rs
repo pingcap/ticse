@@ -732,8 +732,8 @@ impl StatusServer {
                 Err(err) => {
                     error!("rfengine_wal_chunk error: {}", err);
                     make_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Internal Server Error {}", err),
+                        StatusCode::BAD_REQUEST,
+                        format!("bad request {}", err),
                     )
                 }
             },

@@ -908,7 +908,13 @@ impl TikvServer {
     // This method is also used by cse-ctl for cluster restore.
     pub fn init_raft_engine(conf: &TikvConfig) -> rfengine::Result<RfEngine> {
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-        RfEngine::open(raft_db_path, &conf.rfengine, Some(conf.dfs.clone()))
+        let data_dir = Path::new(&conf.storage.data_dir);
+        RfEngine::open(
+            raft_db_path,
+            &conf.rfengine,
+            Some(data_dir),
+            Some(conf.dfs.clone()),
+        )
     }
 
     // This method is also used by cse-ctl for cluster restore.

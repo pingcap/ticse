@@ -743,7 +743,8 @@ impl BackupCluster {
         let rf_engine = TikvServer::init_raft_engine(conf)?;
 
         if is_lightweight {
-            // Replay WAL logs from `snap_epoch` + 1 to backup point.
+            // `snap_epoch` is the lastest snapshot manifest epoch. If no snapshot found,
+            // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
             self.replay_wal_logs(store_id, cluster_backup, &rf_engine, snap_epoch.unwrap())
                 .unwrap();
         }
