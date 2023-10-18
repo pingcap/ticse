@@ -140,6 +140,7 @@ pub struct LoadDataContext {
 
 #[derive(Clone)]
 pub struct TaskContext {
+    pub task_id: String,
     pub start_ts: u64,
     pub commit_ts: u64,
     pub inner_key_off: Option<usize>,
