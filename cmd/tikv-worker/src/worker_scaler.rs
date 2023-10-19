@@ -571,13 +571,7 @@ impl WorkerScaler {
         let worker_pod = pods_map.get(task_id);
 
         if let Some(worker_pod) = worker_pod {
-            let ip = worker_pod.ip.as_ref()?;
-            return Some(format!(
-                "http://{}.{}.pod.cluster.local:{}/load_data",
-                ip.replace('.', "-"),
-                &self.config.namespace,
-                self.config.worker_port,
-            ));
+            return self.get_worker_addr(worker_pod);
         }
         None
     }
