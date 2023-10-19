@@ -109,8 +109,8 @@ impl Worker {
             match task {
                 Task::Rotate { epoch_id } => self.handle_rotate(epoch_id),
                 Task::Truncates(truncates) => drop(truncates),
-                Task::Close => {
-                    self.handle_close();
+                Task::Close { force } => {
+                    self.handle_close(force);
                     return;
                 }
                 Task::Backup(task) => self.handle_backup(task),
@@ -130,13 +130,17 @@ impl Worker {
         }
     }
 
-    fn handle_close(&mut self) {
+    fn handle_close(&mut self, force: bool) {
         // Close and join object storage thread.
         if let Some(ObjectStorageWorkerHandle {
             task_sender,
             handle,
         }) = self.dfs_worker_handle.take()
         {
+            // If force close, we skip flushing wal chunk and close task thread.
+            if !force {
+                task_sender.send(ObjectStorageTask::Flush).unwrap();
+            }
             task_sender.send(ObjectStorageTask::Close).unwrap();
             handle.join().unwrap();
         }
@@ -708,7 +712,9 @@ pub(crate) enum Task {
         epoch_id: u32,
     },
     Truncates(Vec<Vec<RaftLogBlock>>),
-    Close,
+    Close {
+        force: bool,
+    },
     Backup(BackupTask),
     Dump {
         epoch_id: u32,

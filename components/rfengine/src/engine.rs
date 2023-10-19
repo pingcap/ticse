@@ -402,10 +402,10 @@ impl RfEngineCore {
         self.task_sender.send(Task::Flush).unwrap();
     }
 
-    pub fn stop_worker(&self) {
+    pub fn stop_worker(&self, force: bool) {
         let mut handle_ref = self.worker_handle.lock().unwrap();
         if let Some(h) = handle_ref.handle.take() {
-            handle_ref.task_sender.send(Task::Close).unwrap();
+            handle_ref.task_sender.send(Task::Close { force }).unwrap();
             h.join().unwrap();
         }
     }
@@ -1240,7 +1240,7 @@ mod tests {
             old_entries_map.insert(peer_data.peer_id, peer_data.clone());
         }
         assert_eq!(old_entries_map.len(), 10);
-        engine.stop_worker();
+        engine.stop_worker(true);
 
         for _ in 0..2 {
             let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
@@ -1596,11 +1596,11 @@ mod tests {
             engine.write(wb).unwrap();
         }
         assert_eq!(engine.peers.len(), 10);
-        engine.stop_worker();
+        engine.stop_worker(true);
         for _ in 0..2 {
             let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
             assert_eq!(engine.peers.len(), 10);
-            engine.stop_worker();
+            engine.stop_worker(true);
         }
         let (compacted_epoch, current_epoch) = {
             let writer = engine.writer.lock().unwrap();

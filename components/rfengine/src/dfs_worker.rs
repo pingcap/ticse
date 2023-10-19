@@ -176,6 +176,10 @@ impl ObjectStorageWorker {
             // If dfs worker be marked unhealthy, skip handle all tasks. Downgrade to
             // disable lightweight backup and do not try to auto-recover.
             if !self.is_healthy() {
+                if task == ObjectStorageTask::Close {
+                    info!("ObjectStorageWorker close");
+                    return;
+                }
                 continue;
             }
             match task {
@@ -198,21 +202,13 @@ impl ObjectStorageWorker {
                     }
                 }
                 ObjectStorageTask::Flush => {
-                    // The flush task is mainly used for instant full backup restore test.
+                    // Send flush task before close in normal case. If close without flush, we can
+                    // construct the case for wal chunk recovery in random test.
                     if !self.buf.is_empty() && self.next_chunk().is_err() {
                         self.set_unhealthy()
                     }
                 }
                 ObjectStorageTask::Close => {
-                    // Do not flush the last chunk for random test the wal chunk rebuild logic.
-                    // info!(
-                    //     "flush last wal chunk epoch {} start_off {} end_off {}",
-                    //     self.epoch_id, self.start_off, self.sync_off
-                    // );
-                    // if !self.buf.is_empty() {
-                    //     self.next_chunk();
-                    // }
-
                     info!("ObjectStorageWorker close");
                     return;
                 }
@@ -515,6 +511,8 @@ impl ChunkHeader {
         })
     }
 }
+
+#[derive(PartialEq)]
 pub(crate) enum ObjectStorageTask {
     Sync {
         epoch_id: u32,

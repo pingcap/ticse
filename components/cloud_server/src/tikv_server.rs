@@ -865,6 +865,10 @@ impl TikvServer {
     }
 
     pub fn stop(self) {
+        self.force_stop(false);
+    }
+
+    pub fn force_stop(self, force: bool) {
         tikv_util::thread_group::mark_shutdown();
         let mut servers = self.servers.unwrap();
         servers
@@ -878,7 +882,7 @@ impl TikvServer {
         servers.lock_mgr.stop();
 
         self.to_stop.into_iter().for_each(|s| s.stop());
-        self.raw_engines.raft.stop_worker();
+        self.raw_engines.raft.stop_worker(force);
         self.overload_protector.stop();
         self.background_worker.stop();
     }

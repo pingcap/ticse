@@ -995,7 +995,7 @@ impl BackupCluster {
     fn stop_engines(&mut self) {
         let raft_engines = mem::take(&mut self.raft_engines);
         for rf in raft_engines.into_values() {
-            rf.stop_worker();
+            rf.stop_worker(true);
             drop(rf);
         }
         if let Some(kv_engine) = self.kv_engine.take() {
