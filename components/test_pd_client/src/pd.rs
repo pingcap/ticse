@@ -1285,12 +1285,15 @@ impl TestPdClient {
                 1
             };
         self.split_region(region.clone(), policy, keys.clone());
-        for i in 1..500 {
-            sleep_ms(10);
+        let start_time = Instant::now_coarse();
+        let mut retry_times = 0;
+        while start_time.saturating_elapsed() < Duration::from_secs(10) {
+            retry_times += 1;
+            sleep_ms(100);
             if self.get_regions_number() == expect_region_count {
                 return;
             }
-            if i % 50 == 0 {
+            if retry_times % 5 == 0 {
                 // Region epoch may have been changed. Refresh every 500ms.
                 region = block_on(self.must_get_region_by_id(region.get_id())).unwrap();
                 self.split_region(region.clone(), policy, keys.clone());
