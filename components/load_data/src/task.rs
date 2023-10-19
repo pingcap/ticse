@@ -845,7 +845,7 @@ impl LoadTaskWorker {
         }
 
         if !errors.is_empty() {
-            return Err(Error::MultiErrors(Box::new(errors)));
+            return Err(Error::MultiErrors(errors));
         }
         Ok(())
     }
@@ -906,7 +906,10 @@ async fn ingest_files_to_leader(
                     return Err(Error::LeaderNotFound(region.get_id()));
                 }
                 continue;
-            } else if errpb.get_message().starts_with("INGEST:OVERLAP") {
+            } else if errpb
+                .get_message()
+                .starts_with(rfstore::errors::INGEST_OVERLAP_ERROR_TAG)
+            {
                 return Err(Error::IngestOverlap(errpb.take_message()));
             } else {
                 return Err(Error::RegionError(region.get_id(), errpb));

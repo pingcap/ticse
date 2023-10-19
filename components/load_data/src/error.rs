@@ -37,7 +37,7 @@ pub enum Error {
     #[error("Ingest is overlapped with region existed data: {0}")]
     IngestOverlap(String),
     #[error("Multiply errors: {0:?}")]
-    MultiErrors(Box<Vec<Error>>),
+    MultiErrors(Vec<Error>),
     #[error("other {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }

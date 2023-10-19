@@ -13,6 +13,11 @@ use crate::store::PeerMsg;
 
 pub const RAFTSTORE_IS_BUSY: &str = "raftstore is busy";
 
+// Used in `kvproto::Error::message` to indicate that the ingest is overlapped
+// with existed data. Clients will check error type by this string.
+// (`kvproto::Error` doesn't have suitable error type, so use fixed string)
+pub const INGEST_OVERLAP_ERROR_TAG: &str = "Ingest::Overlap";
+
 /// Describes why a message is discarded.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum DiscardReason {
