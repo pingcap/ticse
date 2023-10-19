@@ -14,7 +14,7 @@ on:
 jobs:
   build-arm64:
     name: Build ARM64 Image
-    runs-on: [arm64, self-hosted]
+    runs-on: [arm64, cse]
     timeout-minutes: 120
     steps:
       - name: Check out Code
