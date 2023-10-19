@@ -88,7 +88,7 @@ pub(crate) async fn handle_load_data(
             }
             if manager.worker_scaler.is_some() {
                 let worker_scaler = manager.worker_scaler.as_ref().unwrap();
-                let woker_pod_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
+                let worker_pod_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
                 if let Some(addr) = woker_pod_addr {
                     let resp = Response::builder()
                         .header("Location", addr)
