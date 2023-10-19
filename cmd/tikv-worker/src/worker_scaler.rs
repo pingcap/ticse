@@ -582,17 +582,21 @@ impl WorkerScaler {
 }
 
 fn parse_task_id_by_pod_name(pod_name: &str) -> String {
+    // pod name format: load-data-worker-{task-id}-0
+    // task-id: {lightning-task-id}-{table-id}-{engine-id}
     let fields: Vec<&str> = pod_name.split('-').collect();
-    if fields.len() == 5 {
-        return fields[3].to_string();
+    if fields.len() == 7 {
+        return format!("{}-{}-{}", fields[3], fields[4], fields[5]);
     }
     "".to_string()
 }
 
 fn parse_task_id_by_pvc_name(pvc_name: &str, pvc_template_name: &str) -> String {
+    // pvc name format: {pvc-template-name}-load-data-worker-{task-id}-0
+    // task-id: {lightning-task-id}-{table-id}-{engine-id}
     let fields: Vec<&str> = pvc_name[pvc_template_name.len()..].split('-').collect();
-    if fields.len() == 6 {
-        return fields[4].to_string();
+    if fields.len() == 8 {
+        return format!("{}-{}-{}", fields[4], fields[5], fields[6]);
     }
     "".to_string()
 }
@@ -711,7 +715,7 @@ mod tests {
 
     #[test]
     fn test_parse_task_id() {
-        let task_id = "taskid001";
+        let task_id = "taskid-1-0";
         let pvc_template_name = "data0";
         let pod_name = new_worker_pod_name(task_id);
         let pvc_name = new_worker_pvc_name(pvc_template_name, task_id);
