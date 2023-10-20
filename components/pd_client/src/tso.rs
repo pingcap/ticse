@@ -22,12 +22,15 @@ use futures::{
     task::{AtomicWaker, Context, Poll},
 };
 use grpcio::{CallOption, WriteFlags};
-use kvproto::pdpb::{PdClient, TsoRequest, TsoResponse};
+use kvproto::{
+    pdpb::{GetClusterInfoRequest, PdClient, TsoRequest, TsoResponse},
+    tsopb::{FindGroupByKeyspaceIdRequest, KeyspaceGroup},
+};
 use tikv_util::{box_err, info, sys::thread::StdThreadBuildWrapper};
 use tokio::sync::{mpsc, oneshot, watch};
 use txn_types::TimeStamp;
 
-use crate::{metrics::PD_PENDING_TSO_REQUEST_GAUGE, Error, Result};
+use crate::{metrics::PD_PENDING_TSO_REQUEST_GAUGE, Error, PdConnector, Result};
 
 /// It is an empirical value.
 const MAX_BATCH_SIZE: usize = 64;
@@ -55,8 +58,11 @@ impl TimestampOracle {
     pub(crate) fn new(
         cluster_id: u64,
         pd_client: &PdClient,
+        connector: PdConnector,
         call_option: CallOption,
     ) -> Result<TimestampOracle> {
+        // Discover tso service of the default keyspace group
+        
         let (request_tx, request_rx) = mpsc::channel(MAX_BATCH_SIZE);
         let (rpc_sender, rpc_receiver) = pd_client.tso_opt(call_option)?;
         let (close_tx, close_rx) = watch::channel(());
@@ -74,6 +80,8 @@ impl TimestampOracle {
                 ))
             })
             .expect("unable to create tso worker thread");
+
+        // Start a background thread to check tso service member change
 
         Ok(TimestampOracle {
             request_tx,
@@ -158,6 +166,110 @@ async fn run_tso(
         join!(send_requests, receive_and_handle_responses);
     let _ = close_tx.send(());
     info!("TSO worker terminated"; "sender_cause" => ?send_res.err(), "receiver_cause" => ?recv_res.err());
+}
+
+struct TsoServiceDiscovery {
+    cluster_id: u64,
+    keyspace_id: u32, // use 0 as default keyspace group
+    addrs: Vec<String>,
+    selected_idx: usize,
+    failure_count: usize,
+    pd_client: PdClient,
+    connector: PdConnector,
+    call_option: CallOption,
+}
+
+impl TsoServiceDiscovery {
+    fn new(
+        cluster_id: u64,
+        keyspace_id: u32,
+        addrs: Vec<String>,
+        pd_client: PdClient,
+        connector: PdConnector,
+        call_option: CallOption,
+    ) -> TsoServiceDiscovery {
+        TsoServiceDiscovery {
+            cluster_id,
+            keyspace_id,
+            addrs,
+            selected_idx: 0,
+            failure_count: 0,
+            pd_client,
+            connector,
+            call_option,
+        }
+    }
+
+    // Start a background thread to check tso service member change
+    fn run(&self) {
+        let interval = std::time::Duration::from_secs(1);
+        loop {
+            std::thread::sleep(interval);
+            // if let Err(e) = self.check_tso_service() {
+            //     error!("check tso service failed"; "err" => ?e);
+            // }
+        }
+    }
+
+    async fn get_tso_urls(&self) -> Result<Vec<String>> {
+        let req = GetClusterInfoRequest::default();
+        let mut resp = self
+            .pd_client
+            .get_cluster_info_opt(&req, self.call_option.clone())?;
+        if resp.get_header().has_error() {
+            return Err(box_err!(
+                "failed to get cluster info: {:?}",
+                resp.get_header().get_error()
+            ));
+        }
+        let urls = resp.take_tso_urls().into_vec();
+        if urls.is_empty() {
+            return Err(box_err!("no tso service found"));
+        }
+        Ok(urls)
+    }
+
+    async fn get_tso_server(&mut self) -> Result<String> {
+        if self.addrs.is_empty() || self.failure_count >= self.addrs.len() {
+            self.addrs = self.get_tso_urls().await?;
+            self.failure_count = 0;
+            self.selected_idx = 0;
+            info!("update tso server addrs, {:?}", self.addrs);
+        }
+        let idx = self.selected_idx;
+        self.selected_idx = (self.selected_idx + 1) % self.addrs.len();
+        Ok(self.addrs[idx].clone())
+    }
+
+    async fn update_member(&mut self) -> Result<()> {
+        let tso_server = self.get_tso_server().await?;
+        // Find keyspace group by default keyspace id
+
+        Ok(())
+    }
+
+    async fn find_group_by_keyspace_id(
+        &self,
+        tso_addr: &str,
+        keyspace_id: u32,
+    ) -> Result<KeyspaceGroup> {
+        let tso_client = self.connector.connect_tso(tso_addr).await?;
+        let mut req = FindGroupByKeyspaceIdRequest::default();
+        let header = req.mut_header();
+        header.set_cluster_id(self.cluster_id);
+        header.set_keyspace_id(keyspace_id);
+        header.set_keyspace_group_id(0);
+        req.set_keyspace_id(keyspace_id);
+        let mut resp = tso_client.find_group_by_keyspace_id_opt(&req, self.call_option.clone())?;
+
+        if resp.get_header().has_error() {
+            return Err(box_err!(
+                "failed to find group by keyspace id: {:?}",
+                resp.get_header().get_error()
+            ));
+        }
+        Ok(resp.take_keyspace_group())
+    }
 }
 
 struct RequestGroup {

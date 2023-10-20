@@ -28,6 +28,7 @@ use kvproto::{
         RegionHeartbeatRequest, RegionHeartbeatResponse, ReportBucketsRequest,
         ReportBucketsResponse, ResponseHeader,
     },
+    tsopb::TsoClient as TsoClientStub,
 };
 use security::SecurityManager;
 use tikv_util::{
@@ -625,6 +626,23 @@ impl PdConnector {
         }
     }
 
+    pub async fn connect_tso(&self, addr: &str) -> Result<TsoClientStub> {
+        let addr_trim = trim_http_prefix(addr);
+        let channel = {
+            let cb = ChannelBuilder::new(self.env.clone())
+                .max_send_message_len(-1)
+                .max_receive_message_len(-1)
+                .keepalive_time(Duration::from_secs(10))
+                .keepalive_timeout(Duration::from_secs(3))
+                .max_reconnect_backoff(Duration::from_secs(5))
+                .initial_reconnect_backoff(Duration::from_secs(1));
+            self.security_mgr.connect(cb, addr_trim)
+        };
+
+        let client = TsoClientStub::new(channel.clone());
+        Ok(client)
+    }
+
     // load_members returns the PD members by calling getMember, there are two
     // abnormal scenes for the reponse:
     // 1. header has an error: the PD is not ready to serve.
@@ -715,6 +733,7 @@ impl PdConnector {
                     Some(TimestampOracle::new(
                         resp.get_header().get_cluster_id(),
                         &client,
+                        self.clone(),
                         info.call_option(),
                     )?)
                 } else {
@@ -734,6 +753,7 @@ impl PdConnector {
                             Some(TimestampOracle::new(
                                 resp.get_header().get_cluster_id(),
                                 &client,
+                                self.clone(),
                                 info.call_option(),
                             )?)
                         } else {
