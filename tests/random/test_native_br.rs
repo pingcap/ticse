@@ -10,6 +10,7 @@ use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{
     backup_worker,
     error::Error,
+    restore::get_cluster_backup_meta,
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
 };
@@ -63,9 +64,19 @@ pub(crate) fn spawn_incremental_backup(
     client: ClusterClient,
     keyspace_manager: KeyspaceManager,
     backup_worker: Arc<backup_worker::BackupWorker>,
+    dfs_conf: DFSConfig,
     interval: Duration,
     timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    let dfs = Arc::new(kvengine::dfs::S3Fs::new(
+        dfs_conf.prefix,
+        dfs_conf.s3_endpoint,
+        dfs_conf.s3_key_id,
+        dfs_conf.s3_secret_key,
+        dfs_conf.s3_region,
+        dfs_conf.s3_bucket,
+    ));
+
     tokio::spawn(async move {
         let start_time = Instant::now();
         let mut last_backup_time = start_time;
@@ -85,7 +96,11 @@ pub(crate) fn spawn_incremental_backup(
             let guard = lock.mutex_lock().await;
             let backup_ts = client.get_ts().into_inner();
             let ref_store = keyspace_manager.ref_stores().dump(keyspace_id);
-            drop(guard);
+            // Downgrade to shared lock, to enable write workloads on the keyspace, but
+            // block restore workload. As `truncate_ts` cannot truncate the
+            // extra written to keyspace after `backup_ts`.
+            // See https://github.com/tidbcloud/cloud-storage-engine/issues/1094.
+            let shared_guard = guard.downgrade();
 
             let backup_file = match backup_worker.instant_backup().await {
                 Ok(backup_file) => backup_file,
@@ -103,10 +118,12 @@ pub(crate) fn spawn_incremental_backup(
                 keyspace_id,
                 ref_store,
             });
+            drop(shared_guard);
 
+            let backup_meta = get_cluster_backup_meta(dfs.as_ref(), backup_file.name().to_string());
             info!(
-                "backup done: keyspace {}, file {:?}",
-                keyspace_id, backup_file,
+                "backup done: keyspace {}, file {:?}, backup_meta {:?}",
+                keyspace_id, backup_file, backup_meta,
             );
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
