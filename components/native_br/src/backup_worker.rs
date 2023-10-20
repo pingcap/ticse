@@ -131,14 +131,15 @@ impl BackupRunner {
             )
         };
 
-        let (backup_path, backup_meta) = match exec_backup(BackupType::Incremental, last_backup_meta) {
-            Ok(res) => Ok(res),
-            Err(e) if backup::need_full_backup(&e) => {
-                info!("Backup failed with {:?}, try full backup", e);
-                exec_backup(BackupType::Full, None)
-            }
-            Err(e) => Err(e),
-        }?;
+        let (backup_path, backup_meta) =
+            match exec_backup(BackupType::Incremental, last_backup_meta) {
+                Ok(res) => Ok(res),
+                Err(e) if backup::need_full_backup(&e) => {
+                    info!("Backup failed with {:?}, try full backup", e);
+                    exec_backup(BackupType::Full, None)
+                }
+                Err(e) => Err(e),
+            }?;
         debug!(
             "Backup succeeded: {:?}, meta: {:?}",
             backup_path, backup_meta
