@@ -719,12 +719,19 @@ impl StatusServer {
             return Ok(bad_request_resp("query parameters invalid"));
         }
         let (callback, future) = paired_future_callback();
-        engine.dump_wal_chunk(
-            u32::from_str(query_pairs.get("epoch_id").unwrap()).unwrap_or_default(),
-            u64::from_str(query_pairs.get("start_off").unwrap()).unwrap_or_default(),
-            u64::from_str(query_pairs.get("end_off").unwrap()).unwrap_or_default(),
-            callback,
-        );
+        let epoch_id = match u32::from_str(query_pairs.get("epoch_id").unwrap()) {
+            Ok(epoch_id) => epoch_id,
+            Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
+        };
+        let start_off = match u64::from_str(query_pairs.get("start_off").unwrap()) {
+            Ok(start_off) => start_off,
+            Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
+        };
+        let end_off = match u64::from_str(query_pairs.get("end_off").unwrap()) {
+            Ok(end_off) => end_off,
+            Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
+        };
+        engine.dump_wal_chunk(epoch_id, start_off, end_off, callback);
 
         Ok(match future.await {
             Ok(resp) => match resp {

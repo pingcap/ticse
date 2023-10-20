@@ -61,6 +61,13 @@ const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(12 * 60 * 60)
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
 
+#[derive(Clone, PartialEq)]
+pub enum BackupType {
+    Full,
+    Incremental,
+    Lightweight,
+}
+
 /// Generate full path `/<prefix>/backup/<name>`.
 /// When `name` is empty, `backup_ts` must be some.
 pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64>) -> String {
@@ -94,8 +101,7 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
     while let Some(Ok(_)) = block_on(interval.next()) {
         match backup_cluster(
             config.clone(),
-            true,
-            false,
+            BackupType::Incremental,
             name.clone(),
             &pd_client,
             cluster_backup_meta.clone(),
@@ -110,8 +116,7 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
                     // If incremental backup fails, restart full backup automatically.
                     match backup_cluster(
                         config.clone(),
-                        false,
-                        false,
+                        BackupType::Full,
                         name.clone(),
                         &pd_client,
                         None,
@@ -133,14 +138,14 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
 pub fn execute_full_backup(config: BackupConfig, name: String) {
     // TODO: Set safepoint before backup and delete it after backup.
     let pd_client = create_pd_client(&config.security, &config.pd);
-    if let Err(e) = backup_cluster(config, false, false, name, &pd_client, None) {
+    if let Err(e) = backup_cluster(config, BackupType::Full, name, &pd_client, None) {
         error!("Full backup fail, {:?}", e)
     }
 }
 
 pub fn execute_lightweight_backup(config: BackupConfig, name: String) {
     let pd_client = create_pd_client(&config.security, &config.pd);
-    if let Err(e) = backup_cluster(config, false, true, name, &pd_client, None) {
+    if let Err(e) = backup_cluster(config, BackupType::Lightweight, name, &pd_client, None) {
         error!("lightweight backup fail, {:?}", e)
     }
 }
@@ -163,8 +168,7 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
 // return backup file key(full path) and ClusterBackupMeta
 pub fn backup_cluster(
     config: BackupConfig,
-    incremental: bool,
-    lightweight: bool,
+    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
@@ -184,8 +188,7 @@ pub fn backup_cluster(
 
     let ret = backup_cluster_with_ts(
         config,
-        incremental,
-        lightweight,
+        backup_type,
         name,
         pd_client,
         backup_ts,
@@ -200,14 +203,12 @@ pub fn backup_cluster(
 
 pub fn backup_cluster_with_ts(
     config: BackupConfig,
-    incremental: bool,
-    lightweight: bool,
+    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    assert!(!(incremental && lightweight));
     let stores = get_all_stores_except_tiflash(pd_client)?;
     let cluster_id = pd_client.get_cluster_id()?;
 
@@ -231,7 +232,7 @@ pub fn backup_cluster_with_ts(
         // consistency.
         check_backup_meta_consistency(&meta, &stores)?;
         meta
-    } else if !incremental {
+    } else if backup_type != BackupType::Incremental {
         ClusterBackupMeta::new()
     } else {
         // If no input backup meta, load latest one from s3.
@@ -241,7 +242,7 @@ pub fn backup_cluster_with_ts(
     };
     cluster_backup_meta.set_backup_ts(backup_ts);
     cluster_backup_meta.set_cluster_id(cluster_id);
-    cluster_backup_meta.set_is_lightweight(lightweight);
+    cluster_backup_meta.set_is_lightweight(backup_type == BackupType::Lightweight);
 
     if !config.skip_keyspace_meta {
         runtime.block_on(backup_pd_keyspace_meta(&config, &mut cluster_backup_meta))?;
@@ -254,8 +255,7 @@ pub fn backup_cluster_with_ts(
             &cluster_backup_meta,
             cluster_id,
             store.id,
-            incremental,
-            lightweight,
+            backup_type.clone(),
         );
         runtime.spawn(backup_store(config, store, tx.clone()));
     }
@@ -263,7 +263,11 @@ pub fn backup_cluster_with_ts(
     for _ in 0..num_stores {
         match rx.recv().unwrap() {
             Ok(store_backup_meta) => {
-                merge_store_backup_meta(&mut cluster_backup_meta, store_backup_meta);
+                merge_store_backup_meta(
+                    backup_type.clone(),
+                    &mut cluster_backup_meta,
+                    store_backup_meta,
+                );
             }
             Err(err) => {
                 errs.push(err);
@@ -326,31 +330,39 @@ async fn backup_store(
 }
 
 fn merge_store_backup_meta(
+    backup_type: BackupType,
     cluster_backup_meta: &mut ClusterBackupMeta,
     store_backup_meta: StoreBackupMeta,
 ) {
-    // Only full backup has manifest. Full backup and lightweight backup need merge
-    // store meta.
-    if store_backup_meta.has_manifest() || cluster_backup_meta.is_lightweight {
-        // remove the old one and add the new one.
-        if let Some(index) = cluster_backup_meta
-            .stores
-            .iter()
-            .position(|s| s.store_id == store_backup_meta.store_id)
-        {
-            cluster_backup_meta.stores.remove(index);
+    match backup_type {
+        // Only full backup has manifest. Full backup and lightweight backup need merge
+        // store meta.
+        //
+        // BackupType::Full and BackupType::Lightweight.
+        BackupType::Full | BackupType::Lightweight => {
+            // remove the old one and add the new one.
+            if let Some(index) = cluster_backup_meta
+                .stores
+                .iter()
+                .position(|s| s.store_id == store_backup_meta.store_id)
+            {
+                cluster_backup_meta.stores.remove(index);
+            }
+            cluster_backup_meta.mut_stores().push(store_backup_meta);
         }
-        cluster_backup_meta.mut_stores().push(store_backup_meta);
-    } else {
-        // For incremental backup, only WAL is backed up.
-        // Append new WAL chunks to original StoreBackupMeta.
-        let store = cluster_backup_meta
-            .mut_stores()
-            .iter_mut()
-            .find(|s| s.store_id == store_backup_meta.store_id)
-            .unwrap(); // store existence is checked before.
-        for chunk in &store_backup_meta.wal_chunks {
-            store.mut_wal_chunks().push(chunk.clone());
+        BackupType::Incremental => {
+            // For incremental backup, only WAL is backed up.
+            // Append new WAL chunks to original StoreBackupMeta.
+            //
+            // BackupType::Incremental
+            let store = cluster_backup_meta
+                .mut_stores()
+                .iter_mut()
+                .find(|s| s.store_id == store_backup_meta.store_id)
+                .unwrap(); // store existence is checked before.
+            for chunk in &store_backup_meta.wal_chunks {
+                store.mut_wal_chunks().push(chunk.clone());
+            }
         }
     }
 }
@@ -359,9 +371,10 @@ fn get_backup_config(
     backup_meta: &ClusterBackupMeta,
     cluster_id: u64,
     store_id: u64,
-    incremental: bool,
-    lightweight: bool,
+    backup_type: BackupType,
 ) -> rfengine::BackupConfig {
+    let incremental = backup_type == BackupType::Incremental;
+    let lightweight = backup_type == BackupType::Lightweight;
     let mut config = rfengine::BackupConfig {
         cluster_id,
         store_id,
@@ -685,13 +698,13 @@ mod tests {
             });
         }
         // cluster_meta is empty, store meta has manifest, it is added.
-        merge_store_backup_meta(&mut cluster_meta, store_meta.clone());
+        merge_store_backup_meta(BackupType::Full, &mut cluster_meta, store_meta.clone());
         assert_eq!(cluster_meta.stores.len(), 1);
         assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
 
         // Add a new store meta
         store_meta.set_store_id(store_id + 1);
-        merge_store_backup_meta(&mut cluster_meta, store_meta.clone());
+        merge_store_backup_meta(BackupType::Full, &mut cluster_meta, store_meta.clone());
         assert_eq!(cluster_meta.stores.len(), 2);
         assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
 
@@ -700,7 +713,7 @@ mod tests {
             chunk.epoch = 2;
         }
         // replace the old one.
-        merge_store_backup_meta(&mut cluster_meta, store_meta.clone());
+        merge_store_backup_meta(BackupType::Full, &mut cluster_meta, store_meta.clone());
         assert_eq!(cluster_meta.stores.len(), 2);
         assert_eq!(cluster_meta.stores.last().unwrap().clone(), store_meta);
 
@@ -717,7 +730,11 @@ mod tests {
                 ..Default::default()
             });
         }
-        merge_store_backup_meta(&mut cluster_meta, store_meta.clone());
+        merge_store_backup_meta(
+            BackupType::Incremental,
+            &mut cluster_meta,
+            store_meta.clone(),
+        );
         assert_eq!(cluster_meta.stores.len(), 2);
         let last_meta = cluster_meta.stores.last().unwrap();
         assert_eq!(last_meta.wal_chunks.len(), 2 * wal_chunk_cnt as usize);

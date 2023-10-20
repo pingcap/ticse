@@ -15,31 +15,20 @@ use std::{
 };
 
 use api_version::ApiV2;
-use bytes::Bytes;
 use cloud_server::{RestoreShardResponse, TikvServer};
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::{Request, Uri};
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    dfs::{Dfs, S3Fs},
-    table::InnerKey,
-    IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
+    dfs::S3Fs, table::InnerKey, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
 };
 use kvenginepb as pb;
-use kvproto::{
-    metapb,
-    metapb::{PeerRole, Store},
-    raft_serverpb::MergeState,
-};
+use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
 use pd_client::{pd_control::PdControl, PdClient};
 use protobuf::Message;
 use raft::eraftpb;
-use rfengine::{
-    assemble_wal_chunks, verify_wal_chunks_integrity, wal_chunk_file_prefix, wal_chunk_file_suffix,
-    RfEngine,
-};
+use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{state::RaftState, ApplyMsgs, PreprocessContext, StoreMsg};
 use security::SecurityConfig;
@@ -51,8 +40,8 @@ use tokio::runtime::Runtime;
 
 use crate::{
     common::{
-        load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files, send_request_to_store,
-        RawRegion,
+        load_peer_raft_state, load_rf_engine_meta, now, replay_wal_logs, retain_sst_files,
+        send_request_to_store, RawRegion,
     },
     error::{
         Error,
@@ -656,58 +645,8 @@ impl BackupCluster {
         Ok(cluster)
     }
 
-    pub fn new_for_replay_wal(
-        cluster_meta: &ClusterBackupMeta, // cluster_meta should contains only one store.
-        path: PathBuf,                    // path is raftdb path.
-        pd_client: Arc<dyn PdClient>,
-        dfs: Arc<S3Fs>,
-        security_conf: SecurityConfig,
-        truncate_ts: u64,
-    ) -> Result<BackupCluster> {
-        let mut cluster = Self {
-            tag: "ALL".to_string(),
-            path,
-            pd_client,
-            dfs,
-            security_conf,
-            keyspace_id: Default::default(),
-            keyspace_start: Default::default(),
-            keyspace_end: Default::default(),
-            truncate_ts,
-            shards: Default::default(),
-            raw_metas: Default::default(),
-            raft_engines: Default::default(),
-            kv_engine: Default::default(),
-            store_shards: Default::default(),
-            sorted_shards: Default::default(),
-            shards_need_flush: Default::default(),
-            shards_need_truncate: Default::default(),
-            meta_applier: None,
-            meta_sender: None,
-        };
-        let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
-
-        for store in &cluster_meta.stores {
-            let store_id = store.get_store_id();
-            let store_config = cluster.generate_store_config(store_id, true);
-            store_configs.insert(store_id, store_config);
-
-            cluster.setup_raft_engine(
-                store_id,
-                cluster_meta,
-                store_configs.get(&store_id).unwrap(),
-            )?;
-        }
-
-        Ok(cluster)
-    }
-
     fn tag(&self) -> &str {
         &self.tag
-    }
-
-    fn is_full_restore(&self) -> bool {
-        self.tag() == "ALL"
     }
 
     fn setup_raft_engine(
@@ -745,160 +684,17 @@ impl BackupCluster {
         if is_lightweight {
             // `snap_epoch` is the lastest snapshot manifest epoch. If no snapshot found,
             // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
-            self.replay_wal_logs(store_id, cluster_backup, &rf_engine, snap_epoch.unwrap())
-                .unwrap();
+            replay_wal_logs(
+                self.pd_client.clone(),
+                self.dfs.clone(),
+                store_id,
+                cluster_backup,
+                &rf_engine,
+                snap_epoch.unwrap(),
+                false,
+            )?;
         }
         self.raft_engines.insert(store_id, rf_engine);
-        Ok(())
-    }
-
-    // TODO: Filter out the write batches of specified keyspace to replay to save
-    // memory.
-    fn replay_wal_logs(
-        &mut self,
-        store_id: u64,
-        cluster_backup: &ClusterBackupMeta,
-        rf: &RfEngine,
-        snap_epoch: u32,
-    ) -> Result<()> {
-        let mut replay_epoch = snap_epoch + 1;
-        let store_meta = cluster_backup
-            .get_stores()
-            .iter()
-            .find(|x| x.store_id == store_id)
-            .expect("store not found");
-        let backup_epoch = store_meta.get_epoch();
-        let backup_offset = store_meta.get_offset();
-        loop {
-            let scan_prefix = wal_chunk_file_prefix(store_id, replay_epoch);
-            let scan_start = wal_chunk_file_suffix(0, 0);
-            info!(
-                "replay_wal_logs list chunks with prefix {} start_after {} replay_epoch {} backup meta epoch {}",
-                scan_prefix, scan_start, replay_epoch, backup_epoch
-            );
-
-            match self.dfs.list_objects(&scan_start, Some(&scan_prefix), None) {
-                Ok((chunks, _)) => {
-                    self.replay_wal_chunks(
-                        store_id,
-                        chunks,
-                        rf,
-                        replay_epoch,
-                        backup_epoch,
-                        backup_offset,
-                    )?;
-                }
-                Err(err) => {
-                    error!("list wal chunk files failed: {:?}", err);
-                    return Err(box_err!("list wal chunk files failed: {:?}", err));
-                }
-            }
-            replay_epoch += 1;
-            if replay_epoch > backup_epoch {
-                break;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn replay_wal_chunks(
-        &mut self,
-        store_id: u64,
-        chunks: Vec<ListObjectContent>,
-        rf: &RfEngine,
-        epoch_id: u32,
-        backup_epoch: u32,
-        backup_offset: u64,
-    ) -> Result<()> {
-        if chunks.is_empty() {
-            return Ok(());
-        }
-
-        let dfs_prefix = format!("{}/", self.dfs.get_prefix());
-        let chunk_keys = chunks
-            .into_iter()
-            .map(|chunk| {
-                chunk
-                    .key
-                    .as_str()
-                    .strip_prefix(&dfs_prefix)
-                    .unwrap_or_default()
-                    .to_string()
-            })
-            .collect::<Vec<_>>();
-        if !verify_wal_chunks_integrity(&chunk_keys) {
-            return Err(box_err!("wal chunk files integrity check failed"));
-        }
-        let chunk_keys_with_option = chunk_keys
-            .into_iter()
-            .map(|chunk| (chunk, GetObjectOptions::default()))
-            .collect::<Vec<_>>();
-        // Assemble WAL chunks in memory.
-        let mut chunk_objects = self.dfs.get_objects(chunk_keys_with_option).unwrap();
-        // Sort objects by chunk name.
-        chunk_objects.sort_by(|a, b| a.0.cmp(&b.0));
-        info!(
-            "wal chunk files in epoch {} {:?}",
-            epoch_id,
-            chunk_objects
-                .iter()
-                .map(|o| o.0.clone())
-                .collect::<Vec<_>>()
-        );
-        let chunks = chunk_objects
-            .into_iter()
-            .map(|(_, chunk)| chunk)
-            .collect::<Vec<_>>();
-        let mut epoch_wal = assemble_wal_chunks(chunks).map_err(|err| Error::RfEngine(err))?;
-
-        info!(
-            "assemble wal from chunks done, epoch {} wal size {} backup offset {}",
-            epoch_id,
-            epoch_wal.len(),
-            backup_offset
-        );
-        let end_offset = if backup_epoch == epoch_id && backup_offset <= epoch_wal.len() as u64 {
-            // Replay finished.
-            backup_offset
-        } else if backup_epoch == epoch_id {
-            // If the cluster is for full restore, the wal should be integrated.
-            if self.is_full_restore() {
-                return Err(box_err!(
-                    "wal chunk is not integrated, choose a earlier backup"
-                ));
-            }
-            // Need fetch the last chunk from server then append fetched data to epoch_wal.
-            let pd_client = self.pd_client.clone();
-            let store = pd_client.get_store(store_id).unwrap();
-            let runtime = self.dfs.get_runtime();
-            let last_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
-                store,
-                epoch_id,
-                epoch_wal.len() as u64,
-                backup_offset,
-            ))?;
-            info!(
-                "fetched last wal chunk start_off {} end_off {} data len {}",
-                epoch_wal.len(),
-                backup_offset,
-                last_chunk.len()
-            );
-            epoch_wal.extend(last_chunk);
-            epoch_wal.len() as u64
-        } else {
-            // This is a previous epoch, replay all chunks.
-            u64::MAX
-        };
-
-        info!(
-            "replay wal chunk file for epoch {} size {} end_offset {}",
-            epoch_id,
-            epoch_wal.len(),
-            end_offset
-        );
-        rf.replay_wal_file(epoch_wal.freeze(), epoch_id, end_offset)?;
-
         Ok(())
     }
 
@@ -2088,21 +1884,6 @@ fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegio
     }
 
     Ok(())
-}
-
-async fn fetch_rfengine_wal_chunk(
-    store: Store,
-    epoch_id: u32,
-    start_off: u64,
-    end_off: u64,
-) -> Result<Bytes> {
-    let uri = Uri::from_str(&format!(
-        "http://{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
-        &store.status_address, epoch_id, start_off, end_off
-    ))
-    .unwrap();
-    let req = Request::get(uri).body(Body::empty()).unwrap();
-    send_request_to_store(req, &store).await
 }
 
 fn restore_snapshots(

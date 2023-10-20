@@ -11,7 +11,7 @@ use tikv_util::{
 
 use crate::{
     backup,
-    backup::{BackupConfig, IncrementalBackupFile, Result, SharedResult},
+    backup::{BackupConfig, BackupType, IncrementalBackupFile, Result, SharedResult},
     error::{Error, SharedError},
 };
 
@@ -119,24 +119,23 @@ impl BackupRunner {
         let pd_client = self.pd_client.clone();
         let last_backup_meta = self.last_backup_meta.take();
 
-        let exec_backup = |incremental: bool,
+        let exec_backup = |backup_type: BackupType,
                            last_backup_meta: Option<ClusterBackupMeta>|
          -> Result<(String, ClusterBackupMeta)> {
             backup::backup_cluster(
                 self.config.clone(),
-                incremental,
-                false,
+                backup_type,
                 "".to_string(),
                 pd_client.as_ref(),
                 last_backup_meta,
             )
         };
 
-        let (backup_path, backup_meta) = match exec_backup(true, last_backup_meta) {
+        let (backup_path, backup_meta) = match exec_backup(BackupType::Incremental, last_backup_meta) {
             Ok(res) => Ok(res),
             Err(e) if backup::need_full_backup(&e) => {
                 info!("Backup failed with {:?}, try full backup", e);
-                exec_backup(false, None)
+                exec_backup(BackupType::Full, None)
             }
             Err(e) => Err(e),
         }?;
@@ -152,8 +151,7 @@ impl BackupRunner {
         let pd_client = self.pd_client.clone();
         let (backup_path, _) = backup::backup_cluster(
             self.config.clone(),
-            false,
-            true,
+            BackupType::Lightweight,
             "".to_string(),
             pd_client.as_ref(),
             None,

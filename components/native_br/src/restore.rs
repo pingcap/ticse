@@ -1,11 +1,12 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use cloud_server::TikvServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use pd_client::PdClient;
@@ -13,10 +14,12 @@ use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
 use slog_global::info;
+use tikv::config::TikvConfig;
 
 use crate::{
-    backup::backup_file_full_path, common::generate_etcd_connect_opt,
-    restore_keyspace::BackupCluster,
+    backup::backup_file_full_path,
+    common::{generate_etcd_connect_opt, replay_wal_logs},
+    error::{Error, Result},
 };
 
 const PD_ROOT_PATH: &str = "/pd";
@@ -37,14 +40,7 @@ pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &
         dfs_conf.s3_region,
         dfs_conf.s3_bucket,
     );
-    let mut cluster_backup = get_cluster_backup_meta(&s3fs, name);
-    let store = cluster_backup
-        .take_stores()
-        .into_iter()
-        .find(|s| s.get_store_id() == store_id)
-        .unwrap();
-    // Retain only the store to be restored in cluster_backup.
-    cluster_backup.mut_stores().push(store);
+    let cluster_backup = get_cluster_backup_meta(&s3fs, name);
     let is_lightweight = cluster_backup.get_is_lightweight();
     if store_id > 0 {
         if is_lightweight {
@@ -53,15 +49,8 @@ pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &
                 "start replay wal for store {} with truncate_ts {}",
                 store_id, truncate_ts
             );
-            let _ = BackupCluster::new_for_replay_wal(
-                &cluster_backup,
-                PathBuf::from(path),
-                Arc::new(MockPdClient {}),
-                Arc::new(s3fs),
-                SecurityConfig::default(),
-                truncate_ts,
-            )
-            .unwrap();
+            let tikv_conf = generate_store_config(path);
+            setup_raft_engine(store_id, &cluster_backup, &tikv_conf, Arc::new(s3fs)).unwrap();
         } else {
             rfengine::restore(
                 Arc::new(s3fs),
@@ -72,6 +61,63 @@ pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &
             );
         }
     }
+}
+
+fn generate_store_config(path: &str) -> TikvConfig {
+    let mut config = TikvConfig::default();
+    config.raft_store.raftdb_path = path.to_string();
+    config.raft_engine.enable = false;
+
+    TikvServer::init_config(config).get_current()
+}
+
+fn setup_raft_engine(
+    store_id: u64,
+    cluster_backup: &ClusterBackupMeta,
+    conf: &TikvConfig,
+    dfs: Arc<S3Fs>,
+) -> Result<()> {
+    let is_lightweight = cluster_backup.is_lightweight;
+    let snap_epoch = if is_lightweight {
+        Some(
+            rfengine::lightweight_restore(
+                dfs.clone(),
+                &dfs.get_prefix(),
+                cluster_backup,
+                store_id,
+                Path::new(&conf.raft_store.raftdb_path),
+                None,
+            )
+            .map_err(|x| Error::RfEngine(x))?,
+        )
+    } else {
+        rfengine::restore(
+            dfs.clone(),
+            cluster_backup,
+            store_id,
+            Path::new(&conf.raft_store.raftdb_path),
+            None, // TODO: pass `Some(keyspace_id)` in.
+        );
+        None
+    };
+
+    let rf_engine = TikvServer::init_raft_engine(conf)?;
+
+    if is_lightweight {
+        // `snap_epoch` is the lastest snapshot manifest epoch. If no snapshot found,
+        // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
+        replay_wal_logs(
+            Arc::new(MockPdClient {}),
+            dfs,
+            store_id,
+            cluster_backup,
+            &rf_engine,
+            snap_epoch.unwrap(),
+            false,
+        )
+        .unwrap();
+    }
+    Ok(())
 }
 
 pub fn restore_pd(config: RestoreConfig, name: String) {
