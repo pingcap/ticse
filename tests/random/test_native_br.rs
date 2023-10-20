@@ -10,7 +10,7 @@ use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{
     backup_worker,
     error::Error,
-    restore::get_cluster_backup_meta_async,
+    restore::get_cluster_backup_meta,
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
 };
@@ -64,19 +64,9 @@ pub(crate) fn spawn_incremental_backup(
     client: ClusterClient,
     keyspace_manager: KeyspaceManager,
     backup_worker: Arc<backup_worker::BackupWorker>,
-    dfs_conf: DFSConfig,
     interval: Duration,
     timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    let dfs = Arc::new(kvengine::dfs::S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    ));
-
     tokio::spawn(async move {
         let start_time = Instant::now();
         let mut last_backup_time = start_time;
@@ -97,8 +87,8 @@ pub(crate) fn spawn_incremental_backup(
             let backup_ts = client.get_ts().into_inner();
             let ref_store = keyspace_manager.ref_stores().dump(keyspace_id);
             // Downgrade to shared lock, to enable write workloads on the keyspace, but
-            // block restore workload. As `truncate_ts` cannot truncate the
-            // extra written to keyspace after `backup_ts`.
+            // block restore workload. As `truncate_ts` cannot truncate the extra written to
+            // keyspace after `backup_ts`.
             // See https://github.com/tidbcloud/cloud-storage-engine/issues/1094.
             let shared_guard = guard.downgrade();
 
@@ -120,11 +110,9 @@ pub(crate) fn spawn_incremental_backup(
             });
             drop(shared_guard);
 
-            let backup_meta =
-                get_cluster_backup_meta_async(dfs.as_ref(), backup_file.name().to_string()).await;
             info!(
-                "backup done: keyspace {}, file {:?}, backup_meta {:?}",
-                keyspace_id, backup_file, backup_meta,
+                "backup done: keyspace {}, file {:?}",
+                keyspace_id, backup_file,
             );
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
@@ -217,6 +205,7 @@ pub(crate) fn spawn_restore_keyspace(
                 // during the whole backup process, which is not efficient.
                 // And actually there are only trivial differences between PiTR and snapshot
                 // restore.
+                let backup_name = backup.backup_name.clone();
                 match do_restore_keyspace(
                     pd_client.clone(),
                     &runtime,
@@ -224,7 +213,7 @@ pub(crate) fn spawn_restore_keyspace(
                     security_config.clone(),
                     source_keyspace,
                     target_keyspace,
-                    &backup.backup_name,
+                    &backup_name,
                     Some(backup.backup_ts),
                     reporter.clone(),
                 ) {
@@ -257,12 +246,22 @@ pub(crate) fn spawn_restore_keyspace(
                     },
                     10,
                 );
-                assert!(
-                    verify_res.is_ok(),
-                    "{} verify_keyspace_with_ref_store (after restore): {:?}",
-                    tag,
-                    verify_res
-                );
+                if verify_res.is_err() {
+                    let s3fs = S3Fs::new(
+                        dfs_config.prefix,
+                        dfs_config.s3_endpoint,
+                        dfs_config.s3_key_id,
+                        dfs_config.s3_secret_key,
+                        dfs_config.s3_region,
+                        dfs_config.s3_bucket,
+                    );
+                    let backup_meta = get_cluster_backup_meta(&s3fs, backup_name);
+                    info!("{} backup_meta: {:?}", tag, backup_meta);
+                    panic!(
+                        "{} verify_keyspace_with_ref_store (after restore): {:?}",
+                        tag, verify_res
+                    );
+                }
             }
             info!("{} restore keyspace success", tag);
             RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);

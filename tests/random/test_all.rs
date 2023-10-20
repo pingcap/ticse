@@ -133,7 +133,6 @@ fn test_random_all() {
         cluster.new_client(),
         keyspace_manager,
         backup_worker,
-        dfs_config,
         Duration::from_secs(5),
         TIMEOUT,
     )];
