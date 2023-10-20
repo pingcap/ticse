@@ -10,7 +10,7 @@ use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{
     backup_worker,
     error::Error,
-    restore::get_cluster_backup_meta,
+    restore::get_cluster_backup_meta_async,
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
 };
@@ -120,7 +120,8 @@ pub(crate) fn spawn_incremental_backup(
             });
             drop(shared_guard);
 
-            let backup_meta = get_cluster_backup_meta(dfs.as_ref(), backup_file.name().to_string());
+            let backup_meta =
+                get_cluster_backup_meta_async(dfs.as_ref(), backup_file.name().to_string()).await;
             info!(
                 "backup done: keyspace {}, file {:?}, backup_meta {:?}",
                 keyspace_id, backup_file, backup_meta,
