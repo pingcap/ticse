@@ -161,13 +161,6 @@ impl ServerCluster {
         self.confs.get(&node_id).unwrap()
     }
 
-    pub fn flush(&self) {
-        let nodes = self.get_nodes();
-        for node_id in nodes {
-            self.servers[&node_id].flush_rfengine_worker();
-        }
-    }
-
     pub fn stop(&mut self) {
         let nodes = self.get_nodes();
         for node_id in nodes {
@@ -176,7 +169,8 @@ impl ServerCluster {
     }
     pub fn stop_node(&mut self, node_id: u16) {
         if let Some(node) = self.servers.remove(&node_id) {
-            node.stop();
+            // Force stop node to cover the case wal chunk recovery.
+            node.force_stop(true);
         }
     }
 

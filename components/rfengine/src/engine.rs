@@ -398,10 +398,6 @@ impl RfEngineCore {
         });
     }
 
-    pub fn flush_worker(&self) {
-        self.task_sender.send(Task::Flush).unwrap();
-    }
-
     pub fn stop_worker(&self, force: bool) {
         let mut handle_ref = self.worker_handle.lock().unwrap();
         if let Some(h) = handle_ref.handle.take() {

@@ -121,7 +121,6 @@ impl Worker {
                     callback,
                 } => self.handle_dump(epoch_id, start_off, end_off, callback),
                 Task::Write { wb } => self.handle_write(&wb),
-                Task::Flush => self.handle_flush(),
                 Task::Snapshot => {
                     info!("{}: init trigger snapshot", self.manifest.get_engine_id());
                     self.handle_snapshot()
@@ -274,17 +273,6 @@ impl Worker {
                     .send(task)
                     .unwrap();
             }
-        }
-    }
-
-    fn handle_flush(&mut self) {
-        if self.is_lightweight_enabled() {
-            self.dfs_worker_handle
-                .as_ref()
-                .unwrap()
-                .task_sender
-                .send(ObjectStorageTask::Flush)
-                .unwrap();
         }
     }
 
@@ -725,7 +713,6 @@ pub(crate) enum Task {
     Write {
         wb: WriteBatch,
     },
-    Flush,
     Snapshot, // Used for dfs_worker callback to trigger snapshot.
 }
 

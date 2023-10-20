@@ -860,10 +860,6 @@ impl TikvServer {
         }
     }
 
-    pub fn flush_rfengine_worker(&self) {
-        self.raw_engines.raft.flush_worker();
-    }
-
     pub fn stop(self) {
         self.force_stop(false);
     }
