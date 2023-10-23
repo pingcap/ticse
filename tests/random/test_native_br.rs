@@ -87,8 +87,9 @@ pub(crate) fn spawn_incremental_backup(
             let backup_ts = client.get_ts().into_inner();
             let ref_store = keyspace_manager.ref_stores().dump(keyspace_id);
             // Downgrade to shared lock, to enable write workloads on the keyspace, but
-            // block restore workload. As `truncate_ts` cannot truncate the extra written to
-            // keyspace after `backup_ts`.
+            // block restore workload.
+            // As in scene of restoration, `truncate_ts` cannot truncate the extra restored
+            // data after `backup_ts`.
             // See https://github.com/tidbcloud/cloud-storage-engine/issues/1094.
             let shared_guard = guard.downgrade();
 
