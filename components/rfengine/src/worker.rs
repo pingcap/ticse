@@ -29,6 +29,7 @@ use tikv_util::{
     mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
+    DFS_WORKER_THREAD_NAME,
 };
 
 use crate::{
@@ -79,7 +80,7 @@ impl Worker {
                 callback,
             );
             let handle = thread::Builder::new()
-                .name("dfs_worker".to_string())
+                .name(DFS_WORKER_THREAD_NAME.to_string())
                 .spawn_wrapper(move || object_storage_worker.run())
                 .unwrap();
             Some(ObjectStorageWorkerHandle {

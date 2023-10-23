@@ -254,7 +254,6 @@ pub fn replay_wal_logs(
     snap_epoch: u32,
     full_restore: bool,
 ) -> Result<()> {
-    let mut replay_epoch = snap_epoch + 1;
     let store_meta = cluster_backup
         .get_stores()
         .iter()
@@ -262,7 +261,7 @@ pub fn replay_wal_logs(
         .expect("store not found");
     let backup_epoch = store_meta.get_epoch();
     let backup_offset = store_meta.get_offset();
-    loop {
+    for replay_epoch in snap_epoch + 1..=backup_epoch {
         let scan_prefix = wal_chunk_file_prefix(store_id, replay_epoch);
         let scan_start = wal_chunk_file_suffix(0, 0);
         info!(
@@ -290,10 +289,6 @@ pub fn replay_wal_logs(
                 return Err(box_err!("list wal chunk files failed: {:?}", err));
             }
         }
-        replay_epoch += 1;
-        if replay_epoch > backup_epoch {
-            break;
-        }
     }
 
     Ok(())
@@ -310,10 +305,6 @@ fn replay_wal_chunks(
     backup_offset: u64,
     full_restore: bool,
 ) -> Result<()> {
-    if chunks.is_empty() {
-        return Ok(());
-    }
-
     let dfs_prefix = format!("{}/", dfs.get_prefix());
     let chunk_keys = chunks
         .into_iter()
@@ -326,7 +317,7 @@ fn replay_wal_chunks(
                 .to_string()
         })
         .collect::<Vec<_>>();
-    if !verify_wal_chunks_integrity(&chunk_keys) {
+    if !verify_wal_chunks_integrity(&chunk_keys, epoch_id != backup_epoch) {
         return Err(box_err!("wal chunk files integrity check failed"));
     }
     let chunk_keys_with_option = chunk_keys

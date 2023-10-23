@@ -53,9 +53,14 @@ fn start_cluster_and_backup(
         ..Default::default()
     };
     let backup_ts = client.get_ts().into_inner();
+    let backup_type = if lightweight {
+        backup::BackupType::Lightweight
+    } else {
+        backup::BackupType::Full
+    };
     let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
-        backup::BackupType::Full,
+        backup_type,
         backup_name,
         cluster.get_pd_client().as_ref(),
         backup_ts,

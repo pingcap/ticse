@@ -104,7 +104,7 @@ fn setup_raft_engine(
     let rf_engine = TikvServer::init_raft_engine(conf)?;
 
     if is_lightweight {
-        // `snap_epoch` is the lastest snapshot manifest epoch. If no snapshot found,
+        // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found,
         // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
         replay_wal_logs(
             Arc::new(MockPdClient {}),
@@ -114,8 +114,7 @@ fn setup_raft_engine(
             &rf_engine,
             snap_epoch.unwrap(),
             false,
-        )
-        .unwrap();
+        )?;
     }
     Ok(())
 }

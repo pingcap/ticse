@@ -90,8 +90,9 @@ fn skip_dfs_worker_on_panic() -> bool {
     SKIP_DFS_WORKER_ON_PANIC.load(Ordering::SeqCst)
 }
 
+pub const DFS_WORKER_THREAD_NAME: &str = "dfs_worker";
 fn is_dfs_worker_thread(name: &str) -> bool {
-    name == "dfs_worker"
+    name == DFS_WORKER_THREAD_NAME
 }
 
 fn panic_mark_dfs_worker_file_path<P: AsRef<Path>>(data_dir: P) -> PathBuf {

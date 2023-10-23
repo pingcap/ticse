@@ -627,7 +627,7 @@ impl BackupCluster {
 
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
-            let store_config = cluster.generate_store_config(store_id, false);
+            let store_config = cluster.generate_store_config(store_id);
             store_configs.insert(store_id, store_config);
 
             cluster.setup_raft_engine(
@@ -805,15 +805,11 @@ impl BackupCluster {
         }
     }
 
-    fn generate_store_config(&self, store_id: u64, full_restore: bool) -> TikvConfig {
-        let (store_path, rf_engine_path) = if !full_restore {
-            (
-                self.path.join(store_id.to_string()),
-                self.path.join(store_id.to_string()).join("raft"),
-            )
-        } else {
-            (self.path.parent().unwrap().to_path_buf(), self.path.clone())
-        };
+    fn generate_store_config(&self, store_id: u64) -> TikvConfig {
+        let (store_path, rf_engine_path) = (
+            self.path.join(store_id.to_string()),
+            self.path.join(store_id.to_string()).join("raft"),
+        );
 
         let mut config = TikvConfig::default();
         config.storage.data_dir = store_path.to_str().unwrap().to_string();
@@ -1663,7 +1659,7 @@ impl BackupCluster {
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
-            let store_config = self.generate_store_config(store_id, false);
+            let store_config = self.generate_store_config(store_id);
             store_configs.insert(store_id, store_config);
         }
         self.load_shards()?;
