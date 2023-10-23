@@ -158,8 +158,9 @@ fn do_load_data(
         &scheduler,
         chunk_ids,
         COMPRESSION_TYPE,
-        Duration::from_secs(90), // longer than expected. TODO: inspect the reason
-    );
+        Duration::from_secs(30),
+    )
+    .unwrap();
     info!(
         "load_data: build finished, keyspace {}, table {}",
         keyspace_id, table_id

@@ -1431,29 +1431,9 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(resp);
             return;
         }
-        // Check overlap.
-        if let Some(shard) = self.ctx.global.engines.kv.get_shard(cs.get_shard_id()) {
-            let snap = shard.new_snap_access();
-            // Note: checking overlapping here is not enough, the ingest would still be
-            // conflict with changes committed but not applied yet.
-            // TODO: check overlap in meta preprocess stage.
-            if let Some((existed_table, ingest_table)) =
-                snap.overlap_ingest_files(cs.get_ingest_files())
-            {
-                let mut resp = RaftCmdResponse::default();
-                let err = resp.mut_header().mut_error();
-                // Note: clients will check error type by `INGEST_OVERLAP_ERROR_TAG`.
-                err.set_message(format!(
-                    "{}: region has overlap data, region id {}, existed table {}, ingest table {}",
-                    crate::errors::INGEST_OVERLAP_ERROR_TAG,
-                    cs.get_shard_id(),
-                    existed_table,
-                    ingest_table
-                ));
-                callback.invoke_with_response(resp);
-                return;
-            }
-        }
+
+        // Note: overlap is checked in preprocess stage.
+
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);

@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::max, collections::HashMap, iter::Iterator};
+use std::{cmp::max, collections::HashMap, iter::Iterator, ops::Deref};
 
 use api_version::api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, Bytes};
@@ -419,6 +419,32 @@ impl ShardMeta {
         ingest_files.get_l0_creates().is_empty()
             && ingest_files.get_table_creates().is_empty()
             && ingest_files.get_blob_creates().is_empty()
+    }
+
+    pub fn check_overlap_for_load_data(
+        &self,
+        ingest_files: &pb::IngestFiles,
+    ) -> Option<(
+        u64, // existed file id
+        u64, // ingest file id
+    )> {
+        // Ingest files of load data will be in level 3 and WRITE_CF only.
+        for (&existed_file_id, existed_file) in self
+            .files
+            .iter()
+            .filter(|(_, f)| f.get_cf() == WRITE_CF as i32 && f.get_level() == 3)
+        {
+            // Number of ingest files should not be large (10 ~ 20). So we don't binary
+            // search on it.
+            let overlap = ingest_files.get_table_creates().iter().find(|ingest_file| {
+                ingest_file.get_smallest() <= existed_file.biggest().deref()
+                    && existed_file.smallest().deref() <= ingest_file.get_biggest()
+            });
+            if let Some(ingest_file) = overlap {
+                return Some((existed_file_id, ingest_file.id));
+            }
+        }
+        None
     }
 
     fn apply_flush(&mut self, cs: &pb::ChangeSet) {
