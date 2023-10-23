@@ -65,6 +65,7 @@ pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &
 
 fn generate_store_config(path: &str) -> TikvConfig {
     let mut config = TikvConfig::default();
+    config.storage.data_dir = format!("{}/../", path);
     config.raft_store.raftdb_path = path.to_string();
     config.raft_engine.enable = false;
 
@@ -77,45 +78,29 @@ fn setup_raft_engine(
     conf: &TikvConfig,
     dfs: Arc<S3Fs>,
 ) -> Result<()> {
-    let is_lightweight = cluster_backup.is_lightweight;
-    let snap_epoch = if is_lightweight {
-        Some(
-            rfengine::lightweight_restore(
-                dfs.clone(),
-                &dfs.get_prefix(),
-                cluster_backup,
-                store_id,
-                Path::new(&conf.raft_store.raftdb_path),
-                None,
-            )
-            .map_err(|x| Error::RfEngine(x))?,
-        )
-    } else {
-        rfengine::restore(
-            dfs.clone(),
-            cluster_backup,
-            store_id,
-            Path::new(&conf.raft_store.raftdb_path),
-            None, // TODO: pass `Some(keyspace_id)` in.
-        );
-        None
-    };
+    let snap_epoch = rfengine::lightweight_restore(
+        dfs.clone(),
+        &dfs.get_prefix(),
+        cluster_backup,
+        store_id,
+        Path::new(&conf.raft_store.raftdb_path),
+        None,
+    )
+    .map_err(|x| Error::RfEngine(x))?;
 
     let rf_engine = TikvServer::init_raft_engine(conf)?;
 
-    if is_lightweight {
-        // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found,
-        // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
-        replay_wal_logs(
-            Arc::new(MockPdClient {}),
-            dfs,
-            store_id,
-            cluster_backup,
-            &rf_engine,
-            snap_epoch.unwrap(),
-            false,
-        )?;
-    }
+    // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found,
+    // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
+    replay_wal_logs(
+        Arc::new(MockPdClient {}),
+        dfs,
+        store_id,
+        cluster_backup,
+        &rf_engine,
+        snap_epoch,
+        true,
+    )?;
     Ok(())
 }
 
