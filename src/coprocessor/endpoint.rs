@@ -9,7 +9,7 @@ use ::tracker::{
 };
 use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
-use bytes::Buf;
+use bytes::{Buf, BufMut};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
 use futures::{channel::mpsc, prelude::*};
@@ -904,7 +904,7 @@ impl<E: Engine> Endpoint<E> {
                     let mem_size =
                         bincode::serialized_size(&rows).map_err(|e| Error::Other(e.to_string()))?;
                     let mut mem_data = Vec::with_capacity(mem_size as usize + 4);
-                    mem_data.extend_from_slice(&REMOTE_COP_MEM_FORMAT.to_be_bytes());
+                    mem_data.put_u32_le(REMOTE_COP_MEM_FORMAT);
                     bincode::serialize_into(&mut mem_data, &rows)
                         .map_err(|e| Error::Other(e.to_string()))?;
                     resp.set_mem_table_data(mem_data);
