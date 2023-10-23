@@ -367,7 +367,8 @@ pub mod tests {
                 ],
                 false,
                 true,
-            ), // last chunk is not last, ignore the last check
+            ), /* last chunk is not last,
+                                                                     * ignore the last check */
             (
                 vec![
                     wal_chunk_file_key(1, 1, 0, 100),
