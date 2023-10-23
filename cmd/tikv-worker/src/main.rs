@@ -546,7 +546,7 @@ async fn handle_remote_coprocessor(
     }
     let snap_access = snap_access_res.unwrap();
     let tag = format!(
-        "{}:{}:{}",
+        "ks{}:{}:{}",
         snap_access.get_keyspace_id(),
         snap_access.get_id(),
         snap_access.get_version()

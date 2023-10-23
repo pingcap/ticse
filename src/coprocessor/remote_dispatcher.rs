@@ -54,6 +54,7 @@ pub struct RemoteContextCore {
     pub remote_analyze_url: String,
     pub cop_worker_provider: Arc<dyn CopWorkerProvider>,
     pub cop_min_blocks: usize,
+    pub cop_white_list: Vec<u32>,
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub analyze_cache: moka::future::Cache<String, Result<Vec<u8>>>,
     pub client: hyper::Client<hyper::client::HttpConnector>,
@@ -78,6 +79,7 @@ impl RemoteContext {
         remote_analyze_url: String,
         cop_worker_url: String,
         cop_min_blocks: usize,
+        cop_white_list: Vec<u32>,
     ) -> Option<Self> {
         if remote_analyze_url.is_empty() && cop_worker_url.is_empty() {
             return None;
@@ -105,6 +107,7 @@ impl RemoteContext {
                 remote_analyze_url,
                 cop_min_blocks,
                 cop_worker_provider,
+                cop_white_list,
                 runtime,
                 analyze_cache,
                 client,
@@ -125,6 +128,10 @@ pub(crate) fn try_remote_dag_handler<E: Engine>(
     let worker_addr = remote_ctx
         .cop_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
+    let keyspace_id = snap.get_keyspace_id();
+    if !remote_ctx.cop_white_list.is_empty() && !remote_ctx.cop_white_list.contains(&keyspace_id) {
+        return None;
+    }
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -135,12 +142,7 @@ pub(crate) fn try_remote_dag_handler<E: Engine>(
     if num_blocks < remote_ctx.cop_min_blocks {
         return None;
     }
-    let tag = format!(
-        "{}:{}:{}",
-        snap.get_keyspace_id(),
-        snap.get_id(),
-        snap.get_version()
-    );
+    let tag = format!("{}:{}:{}", keyspace_id, snap.get_id(), snap.get_version());
     info!("{} send remote coprocessor blocks:{}", tag, num_blocks);
     // reassemble a coprocessor request.
     let mut cop_req = kvproto::coprocessor::Request::default();
