@@ -9,7 +9,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use futures_util::compat::Future01CompatExt;
-use kvengine::{SnapAccess, UserMeta};
+use kvengine::{SnapAccess, UserMeta, LOCK_CF};
 use kvproto::kvrpcpb::ExecDetailsV2;
 use protobuf::Message;
 use tidb_query_common::execute_stats::ExecSummary;
@@ -17,8 +17,12 @@ use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::{Engine, Statistics};
 use tikv_util::{deadline::Deadline, time::Instant, timer::GLOBAL_TIMER_HANDLE};
 use tipb::DagRequest;
+use txn_types::TsSet;
 
-use crate::coprocessor::{Error, ReqContext, RequestHandler, Result, MEMTRACE_ROOT, REQ_TYPE_DAG};
+use crate::{
+    coprocessor::{Error, ReqContext, RequestHandler, Result, MEMTRACE_ROOT, REQ_TYPE_DAG},
+    storage::txn::check_locks,
+};
 
 const ANALYZE_CACHE_CAPACITY: u64 = 64;
 pub const REMOTE_COP_MEM_FORMAT: u32 = 1;
@@ -132,6 +136,15 @@ pub(crate) fn try_remote_dag_handler<E: Engine>(
     if !remote_ctx.cop_white_list.is_empty() && !remote_ctx.cop_white_list.contains(&keyspace_id) {
         return None;
     }
+    let last_executor = dag.get_executors().last().unwrap();
+    if last_executor.has_limit() {
+        let limit = last_executor.get_limit();
+        if limit.get_partition_by().is_empty() {
+            // Do not offload coprocessor with limit because the actual cost may be much
+            // smaller.
+            return None;
+        }
+    }
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -155,6 +168,8 @@ pub(crate) fn try_remote_dag_handler<E: Engine>(
         RemoteDagDispatcher::new(
             cop_req,
             snap,
+            ranges,
+            req_ctx.bypass_locks.clone(),
             remote_ctx,
             worker_addr,
             tag,
@@ -168,6 +183,7 @@ pub struct RemoteDagDispatcher {
     req: kvproto::coprocessor::Request,
     snap: SnapAccess,
     ranges: Vec<(Bytes, Bytes)>,
+    bypass_locks: TsSet,
     remote_ctx: RemoteContext,
     worker_addr: String,
     tag: String,
@@ -179,31 +195,41 @@ impl RemoteDagDispatcher {
     fn new(
         req: kvproto::coprocessor::Request,
         snap: SnapAccess,
+        ranges: Vec<(Bytes, Bytes)>,
+        bypass_locks: TsSet,
         remote_ctx: RemoteContext,
         worker_addr: String,
         tag: String,
         deadline: Deadline,
     ) -> Self {
-        let ranges = req
-            .ranges
-            .iter()
-            .map(|x| {
-                (
-                    Bytes::copy_from_slice(&x.start),
-                    Bytes::copy_from_slice(&x.end),
-                )
-            })
-            .collect();
         Self {
             req,
             snap,
             ranges,
+            bypass_locks,
             remote_ctx,
             worker_addr,
             tag,
             exec_details: None,
             deadline,
         }
+    }
+
+    fn check_locks(&self) -> Result<()> {
+        let mut stats = Statistics::default();
+        let mut lock_iter =
+            self.snap
+                .new_iterator(LOCK_CF, false, false, Some(self.req.start_ts), true);
+        for (start, end) in &self.ranges {
+            lock_iter.set_range(start.clone(), end.clone());
+            check_locks(
+                &mut lock_iter,
+                &self.bypass_locks,
+                self.req.start_ts,
+                &mut stats,
+            )?;
+        }
+        Ok(())
     }
 
     async fn dispatch(&self, deadline: Instant) -> Result<Vec<u8>> {
@@ -306,6 +332,7 @@ impl RemoteDagDispatcher {
 #[async_trait]
 impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<kvproto::coprocessor::Response>> {
+        self.check_locks()?;
         let ret = self.dispatch_with_retry(self.deadline).await;
         match ret {
             Ok(data) => {
