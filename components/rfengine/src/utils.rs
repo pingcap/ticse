@@ -147,8 +147,9 @@ pub fn parse_wal_chunk_key(key: Option<&str>) -> Option<(u32, u64, u64, bool /* 
 }
 
 pub fn verify_wal_chunks_integrity(chunks: &[String], check_last: bool) -> bool {
+    // This is a new epoch without chunk persisted.
     if chunks.is_empty() {
-        return false;
+        return true;
     }
 
     let wal_epoch;
@@ -330,7 +331,7 @@ pub mod tests {
     #[test]
     fn test_verify_wal_chunks_integrity() {
         let cases = vec![
-            (vec![], false, false),                                 // empty
+            (vec![], false, true),                                  // empty
             (vec![wal_chunk_file_key(1, 1, 0, 100)], false, true),  // only has one chunk
             (vec![wal_chunk_file_key(1, 1, 1, 100)], false, false), // start_off is not 0
             (
