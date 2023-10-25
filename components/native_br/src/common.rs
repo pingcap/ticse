@@ -386,7 +386,7 @@ fn replay_wal_chunks(
         epoch_wal.len(),
         end_offset
     );
-    rf.replay_wal_file(epoch_wal.freeze(), epoch_id, end_offset)?;
+    rf.replay_wal_file(epoch_wal.freeze(), epoch_id, end_offset, full_restore)?;
 
     Ok(())
 }
