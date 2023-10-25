@@ -119,8 +119,8 @@ pub(crate) fn spawn_incremental_or_lightweight_backup(
             drop(shared_guard);
 
             info!(
-                "instant backup success, lightweight {}",
-                do_lightweight_backup
+                "instant backup success, keyspace {}, lightweight {}, file {:?}",
+                keyspace_id, do_lightweight_backup, backup_file
             );
 
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
