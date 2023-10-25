@@ -102,7 +102,7 @@ impl RfEngineCore {
             if full_restore {
                 self.write(wb).unwrap();
             } else {
-                // use `apply` instead of `write` to avoid unnecessary I/O.
+                // In scene of restore keyspace, we don't persist WAL to avoid unnecessray I/O, as the rfengine is only used temporarily during the restoration process.
                 self.apply(&mut wb);
             }
         })?;
