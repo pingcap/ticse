@@ -187,7 +187,10 @@ impl ServerCluster {
     pub fn restart_node(&mut self, node_id: u16, stop_dur: Duration, force: bool) {
         let store_id = self.get_store_id(node_id);
         self.stop_node_force(node_id, force);
-        info!("node {} (store {}) stopped, force {}", node_id, store_id, force);
+        info!(
+            "node {} (store {}) stopped, force {}",
+            node_id, store_id, force
+        );
 
         std::thread::sleep(stop_dur);
         self.start_node(node_id, |_, _| {});
