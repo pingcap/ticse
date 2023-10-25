@@ -147,9 +147,11 @@ pub fn parse_wal_chunk_key(key: Option<&str>) -> Option<(u32, u64, u64, bool /* 
 }
 
 pub fn verify_wal_chunks_integrity(chunks: &[String], check_last: bool) -> bool {
-    // This is a new epoch without chunk persisted.
     if chunks.is_empty() {
-        return true;
+        // `check_last` is true, it means the chunks belongs to a previous epoch, empty
+        // chunks is invalid. `check_last` is false, it means the chunks belongs
+        // to the current epoch, it is valid before the first chunk put to S3.
+        return !check_last;
     }
 
     let wal_epoch;
