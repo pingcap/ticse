@@ -15,6 +15,7 @@ use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
 use slog_global::info;
 use tikv::config::TikvConfig;
+use tikv_util::config::ensure_dir_exist;
 
 use crate::{
     backup::backup_file_full_path,
@@ -64,12 +65,12 @@ pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &
 }
 
 fn generate_store_config(path: &str) -> TikvConfig {
+    ensure_dir_exist(path).unwrap();
+
     let mut config = TikvConfig::default();
-    config.storage.data_dir = format!("{}/../", path);
     config.raft_store.raftdb_path = path.to_string();
     config.raft_engine.enable = false;
-
-    TikvServer::init_config(config).get_current()
+    config
 }
 
 fn setup_raft_engine(
