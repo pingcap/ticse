@@ -25,7 +25,6 @@ use crate::{
 };
 
 const ANALYZE_CACHE_CAPACITY: u64 = 64;
-pub const REMOTE_COP_MEM_FORMAT: u32 = 1;
 
 pub const REMOTE_ANALYZE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -73,7 +72,7 @@ pub struct StaticCopWorkerProvider {
 }
 
 impl CopWorkerProvider for StaticCopWorkerProvider {
-    fn get(&self, _tenant_id: u32, _start_ts: u64) -> Option<String> {
+    fn get(&self, _keyspace_id: u32, _start_ts: u64) -> Option<String> {
         Some(self.worker_url.clone())
     }
 }
@@ -155,7 +154,7 @@ pub(crate) fn try_remote_dag_handler<E: Engine>(
     if num_blocks < remote_ctx.cop_min_blocks {
         return None;
     }
-    let tag = format!("{}:{}:{}", keyspace_id, snap.get_id(), snap.get_version());
+    let tag = format!("ks{}:{}:{}", keyspace_id, snap.get_id(), snap.get_version());
     info!("{} send remote coprocessor blocks:{}", tag, num_blocks);
     // reassemble a coprocessor request.
     let mut cop_req = kvproto::coprocessor::Request::default();
@@ -323,7 +322,7 @@ impl RemoteDagDispatcher {
             .map_err(|e| Error::Other(e.to_string()))
             .unwrap();
         let mut mem_data = Vec::with_capacity(mem_size as usize + 4);
-        mem_data.put_u32_le(REMOTE_COP_MEM_FORMAT);
+        mem_data.put_u32_le(REMOTE_COP_FORMAT_V1);
         bincode::serialize_into(&mut mem_data, &rows).unwrap();
         mem_data
     }
@@ -384,7 +383,7 @@ pub fn encode_remote_cop_request(
     mem_data: Vec<u8>,
     snap_data: Vec<u8>,
 ) -> Vec<u8> {
-    let extra_len = 4 + (1 + 4) * 3;
+    let extra_len = 4 * 4;
     let mut req_body: Vec<u8> =
         Vec::with_capacity(extra_len + cop_req.len() + mem_data.len() + snap_data.len());
     req_body.put_u32_le(REMOTE_COP_FORMAT_V1);
@@ -434,4 +433,16 @@ pub fn decode_remote_cop_request(body: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     }
     let snap_data = &body_buf[..snap_data_len];
     Ok((req_data, mem_data, snap_data))
+}
+
+#[test]
+fn test_remote_cop_coded() {
+    let cop_req = b"cop_req".to_vec();
+    let mem_data = b"mem_data".to_vec();
+    let snap_data = b"snap_data".to_vec();
+    let req_body = encode_remote_cop_request(cop_req, mem_data, snap_data);
+    let (cop_req, mem_data, snap_data) = decode_remote_cop_request(&req_body).unwrap();
+    assert_eq!(cop_req, "cop_req".as_bytes());
+    assert_eq!(mem_data, "mem_data".as_bytes());
+    assert_eq!(snap_data, "snap_data".as_bytes());
 }

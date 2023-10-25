@@ -35,7 +35,7 @@ use crate::{
         cache::CachedRequestHandler,
         interceptors::*,
         metrics::*,
-        remote_dispatcher::{try_remote_dag_handler, RemoteContext, REMOTE_COP_MEM_FORMAT},
+        remote_dispatcher::{try_remote_dag_handler, RemoteContext, REMOTE_COP_FORMAT_V1},
         tracker::Tracker,
         Error, *,
     },
@@ -904,7 +904,7 @@ impl<E: Engine> Endpoint<E> {
                     let mem_size =
                         bincode::serialized_size(&rows).map_err(|e| Error::Other(e.to_string()))?;
                     let mut mem_data = Vec::with_capacity(mem_size as usize + 4);
-                    mem_data.put_u32_le(REMOTE_COP_MEM_FORMAT);
+                    mem_data.put_u32_le(REMOTE_COP_FORMAT_V1);
                     bincode::serialize_into(&mut mem_data, &rows)
                         .map_err(|e| Error::Other(e.to_string()))?;
                     resp.set_mem_table_data(mem_data);
