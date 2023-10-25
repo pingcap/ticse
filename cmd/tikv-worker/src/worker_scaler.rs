@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp::{max, min},
+    cmp::max,
     collections::{hash_map::Entry, HashMap},
     default::Default,
     fs,
@@ -36,8 +36,8 @@ const DEFAULT_LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 const DEFAULT_LOAD_DATA_WORKER_PORT: u16 = 19500;
 const DEFAULT_MAX_SIZE: ReadableSize = ReadableSize::gb(1024);
 const DEFAULT_SPAWN_DATA_SIZE: ReadableSize = ReadableSize::gb(2);
-const DEFAULT_SPAWN_RUNNING_TASKS: usize = 2;
-const DEFAULT_WORKER_MAX_CORES: usize = 8;
+const DEFAULT_SPAWN_RUNNING_TASKS: usize = 8;
+const DEFAULT_WORKER_MAX_CORES: f64 = 4.0;
 const DEFAULT_EXPIRE_SECONDS: i64 = 60 * 10;
 const DEFAULT_NAMESPACE: &str = "tidb-serverless";
 const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
@@ -60,7 +60,7 @@ pub struct WorkerScalerConfig {
     pub max_size: ReadableSize,
     pub spawn_data_size: ReadableSize,
     pub spawn_running_tasks: usize,
-    pub worker_max_cores: usize,
+    pub worker_max_cores: f64,
     pub expire_seconds: i64,
     pub worker_count_limit: usize,
 }
@@ -157,14 +157,17 @@ impl WorkerPod {
         if let Some(tasks) = tasks {
             if tasks.is_empty() {
                 // the task is cleaned up by client and GCed by the load data worker.
+                info!("task {} is GCed by the load data worker", self.name);
                 self.canceled = true;
             } else {
                 let task = &tasks[0];
                 if task.canceled {
                     // the task is cleaned up by client.
+                    info!("task {} is cleaned up by the client", self.name);
                     self.canceled = true;
                 }
                 if task.finished && self.finished_at == 0 {
+                    info!("task {} is finished", self.name);
                     self.finished_at = now_timestamp;
                 }
                 if self.flushed_files != task.flushed_files
@@ -175,6 +178,12 @@ impl WorkerPod {
                     self.created_files = task.created_files;
                     self.ingested_regions = task.ingested_regions;
                     self.updated_at = now_timestamp;
+                    info!("task {} progress updated", self.name;
+                        "flushed_files" => self.flushed_files,
+                        "created_files" => self.created_files,
+                        "ingested_regions" => self.ingested_regions,
+                        "updated_at" => self.updated_at,
+                    );
                 }
             }
         } else {
@@ -185,13 +194,27 @@ impl WorkerPod {
             let finished_duration = now_timestamp - self.finished_at;
             if finished_duration > expire_seconds {
                 // The client finished the task but failed to explicit clean up.
+                warn!(
+                    "task {} is finished but the client failed to explicit clean up",
+                    self.name
+                );
                 self.canceled = true;
             }
         } else {
             let updated_duration = now_timestamp - self.updated_at;
             if updated_duration > expire_seconds {
                 // The client didn't finish the task and no progress for a long time.
-                self.canceled = true;
+                warn!(
+                    "pod {} no progress for {} seconds",
+                    &self.name, updated_duration
+                );
+                if updated_duration > expire_seconds * 10 {
+                    warn!(
+                        "pod {} canceled for no progress for {} seconds",
+                        &self.name, updated_duration
+                    );
+                    self.canceled = true;
+                }
             }
         }
     }
@@ -349,7 +372,7 @@ impl WorkerScaler {
     async fn create_sts(
         &self,
         sts_name: String,
-        num_cores: usize,
+        num_cores: f64,
         storage_size_gb: usize,
     ) -> kube::Result<()> {
         let mut sts = self.sts_template.clone();
@@ -379,21 +402,25 @@ impl WorkerScaler {
         );
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
-        let cpu = format!("{}", num_cores);
-        let memory = format!("{}Gi", num_cores * 2);
+        let request_cpu = format!("{}", num_cores);
+        let request_memory = format!("{}Gi", num_cores * 2.0);
+        let limit_cpu = format!("{}", num_cores * 2.0);
+        let limit_memory = format!("{}Gi", num_cores * 4.0);
         pod_container.resources = Some(
             serde_json::from_value(json!({
                 "requests": {
-                    "cpu": cpu,
-                    "memory": memory
+                    "cpu": request_cpu,
+                    "memory": request_memory
                 },
                 "limits": {
-                    "cpu": cpu,
-                    "memory": memory
+                    "cpu": limit_cpu,
+                    "memory": limit_memory
                 },
             }))
             .unwrap(),
         );
+        // disable liveness probe because we don't want the pod to be restarted by k8s.
+        pod_container.liveness_probe = None;
         // add environment variable to prevent the load-data-worker to run
         // worker-scaler.
         let env = pod_container.env.as_mut().unwrap();
@@ -583,19 +610,17 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
     out
 }
 
-fn calculate_num_cores(data_size_gb: usize, max_cores: usize) -> usize {
-    let cores = if data_size_gb > 1024 {
-        32
-    } else if data_size_gb > 256 {
-        16
-    } else if data_size_gb > 64 {
-        8
-    } else if data_size_gb > 16 {
-        4
+fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
+    let cores: f64 = if data_size_gb > 100 {
+        4.0
+    } else if data_size_gb > 10 {
+        2.0
+    } else if data_size_gb > 1 {
+        1.0
     } else {
-        2
+        0.5
     };
-    min(cores, max_cores)
+    cores.min(max_cores)
 }
 
 #[cfg(test)]
@@ -668,7 +693,7 @@ mod tests {
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(!worker_pod.canceled);
-        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 250, 60);
+        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 800, 60);
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(worker_pod.canceled);
