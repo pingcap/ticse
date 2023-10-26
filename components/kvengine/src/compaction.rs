@@ -29,6 +29,7 @@ use crate::{
         },
         search,
         sstable::{self, builder::TableBuilderOptions, InMemFile, L0Builder, SsTable},
+        table::TableExt,
         InnerKey,
     },
     Error::{

@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::max, collections::HashMap, iter::Iterator, ops::Deref};
+use std::{cmp::max, collections::HashMap, iter::Iterator};
 
 use api_version::api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, Bytes};
@@ -9,7 +9,7 @@ use protobuf::Message;
 use slog_global::*;
 
 use super::*;
-use crate::table::InnerKey;
+use crate::table::{InnerKey, TableExt};
 
 #[derive(Default, Clone)]
 pub struct ShardMeta {
@@ -428,20 +428,16 @@ impl ShardMeta {
         u64, // existed file id
         u64, // ingest file id
     )> {
+        let ingest_tables = ingest_files.get_table_creates();
         // Ingest files of load data will be in level 3 and WRITE_CF only.
         for (&existed_file_id, existed_file) in self
             .files
             .iter()
             .filter(|(_, f)| f.get_cf() == WRITE_CF as i32 && f.get_level() == 3)
         {
-            // Number of ingest files should not be large (10 ~ 20). So we don't binary
-            // search on it.
-            let overlap = ingest_files.get_table_creates().iter().find(|ingest_file| {
-                ingest_file.get_smallest() <= existed_file.biggest().deref()
-                    && existed_file.smallest().deref() <= ingest_file.get_biggest()
-            });
-            if let Some(ingest_file) = overlap {
-                return Some((existed_file_id, ingest_file.id));
+            let overlap = existed_file.find_overlap(ingest_tables, None);
+            if let Some(i) = overlap {
+                return Some((existed_file_id, ingest_tables[i].id));
             }
         }
         None
@@ -1005,12 +1001,14 @@ impl FileMeta {
     pub fn from_blob_table(table: &kvenginepb::BlobCreate) -> Self {
         Self::new(-1, BLOB_LEVEL, table.get_smallest(), table.get_biggest())
     }
+}
 
-    pub fn smallest(&self) -> InnerKey<'_> {
+impl TableExt for FileMeta {
+    fn smallest(&self) -> InnerKey<'_> {
         InnerKey::from_inner_buf(&self.smallest)
     }
 
-    pub fn biggest(&self) -> InnerKey<'_> {
+    fn biggest(&self) -> InnerKey<'_> {
         InnerKey::from_inner_buf(&self.biggest)
     }
 }
@@ -1357,6 +1355,59 @@ mod tests {
             assert!(!is_empty);
             let expected = make_ingest_files(&[10, 11], &[12], &[13, 14]);
             assert_eq!(ingest_files, expected);
+        }
+    }
+
+    #[test]
+    fn test_check_overlap_for_load_data() {
+        let make_smallest_biggest = |t: &(usize, usize)| {
+            (
+                format!("{:04}", t.0).into_bytes(),
+                format!("{:04}", t.1).into_bytes(),
+            )
+        };
+        let make_ingest_files = |ln: &[(usize, usize)]| -> pb::IngestFiles {
+            let mut ingest_files = pb::IngestFiles::default();
+            for (id, t) in ln.iter().enumerate() {
+                let (smallest, biggest) = make_smallest_biggest(t);
+                ingest_files
+                    .mut_table_creates()
+                    .push(kvenginepb::TableCreate {
+                        id: id as u64,
+                        smallest,
+                        biggest,
+                        ..Default::default()
+                    });
+            }
+            ingest_files
+        };
+        let make_meta = |files: &[(usize, usize)]| -> ShardMeta {
+            let mut meta = ShardMeta::default();
+            for (id, t) in files.iter().enumerate() {
+                let (smallest, biggest) = make_smallest_biggest(t);
+                meta.files.insert(
+                    id as u64,
+                    FileMeta::new(WRITE_CF as i32, 3, &smallest, &biggest),
+                );
+            }
+            meta
+        };
+
+        let ingest_files = make_ingest_files(&[(1, 1), (2, 5), (10, 20)]);
+        let cases = vec![
+            (
+                vec![(0, 0)], // existed files
+                None,         // expected
+            ),
+            (vec![(0, 0), (1, 2)], Some((1, 0))),
+            (vec![(0, 0), (6, 6), (8, 11)], Some((2, 2))),
+            (vec![(0, 0), (6, 6), (7, 7), (30, 40)], None),
+        ];
+
+        for (idx, (existed_files, expected)) in cases.into_iter().enumerate() {
+            let meta = make_meta(&existed_files);
+            let overlap = meta.check_overlap_for_load_data(&ingest_files);
+            assert_eq!(overlap, expected, "case {}", idx);
         }
     }
 }
