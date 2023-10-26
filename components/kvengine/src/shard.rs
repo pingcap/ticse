@@ -25,10 +25,11 @@ use crate::{
     table::{
         self,
         blobtable::blobtable::BlobTable,
+        get_tables_in_range,
         memtable::{self, CfTable},
         search,
         sstable::{L0Table, SsTable},
-        InnerKey,
+        InnerKey, TableExt,
     },
     util::evenly_distribute,
     Iterator as TableIterator, *,

@@ -489,26 +489,10 @@ pub trait TableExt: Sized {
     /// Caller should ensure that `tables` should have no overlapped tables.
     fn find_overlap<T: TableExt>(&self, tables: &[T], is_sorted: bool) -> Option<usize> {
         if is_sorted {
-            binary_search_overlap(self, tables)
+            let (left, right) = get_tables_in_range(tables, self.smallest(), self.biggest());
+            (left < right).then_some(left)
         } else {
             linear_search_overlap(self, tables)
-        }
-    }
-}
-
-fn binary_search_overlap<T1: TableExt, T2: TableExt>(t: &T1, tables: &[T2]) -> Option<usize> {
-    match tables.binary_search_by_key(&t.smallest(), |x| x.smallest()) {
-        Ok(i) => Some(i),
-        Err(i) => {
-            if i > 0 && tables[i - 1].biggest() >= t.smallest() {
-                // Overlap with the previous one.
-                Some(i - 1)
-            } else if i < tables.len() && tables[i].smallest() <= t.biggest() {
-                // Overlap with the next one.
-                Some(i)
-            } else {
-                None
-            }
         }
     }
 }
@@ -520,6 +504,16 @@ fn linear_search_overlap<T1: TableExt, T2: TableExt>(t: &T1, tables: &[T2]) -> O
         }
     }
     None
+}
+
+pub fn get_tables_in_range<T: TableExt>(
+    tables: &[T],
+    start: InnerKey<'_>,
+    end: InnerKey<'_>,
+) -> (usize, usize) {
+    let left = search(tables.len(), |i| start <= tables[i].biggest());
+    let right = search(tables.len(), |i| end < tables[i].smallest());
+    (left, right)
 }
 
 impl TableExt for kvenginepb::TableCreate {

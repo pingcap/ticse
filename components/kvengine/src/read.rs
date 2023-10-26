@@ -19,7 +19,7 @@ use crate::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
         memtable::{CfTable, Hint, WriteBatch},
         sstable::{InMemFile, L0Table, SsTable},
-        table, InnerKey,
+        table, InnerKey, TableExt,
     },
     *,
 };
