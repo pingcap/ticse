@@ -60,7 +60,7 @@ pub(crate) fn do_restore_keyspace(
     )
 }
 
-pub(crate) fn spawn_incremental_or_lightweight_backup(
+pub(crate) fn spawn_backup(
     client: ClusterClient,
     keyspace_manager: KeyspaceManager,
     backup_worker: Arc<backup_worker::BackupWorker>,
@@ -96,9 +96,9 @@ pub(crate) fn spawn_incremental_or_lightweight_backup(
             let do_lightweight_backup = keyspace_id % 2 == 0;
 
             if do_lightweight_backup {
-                info!("spawn_incremental_or_lightweight_backup: lightweight");
+                info!("spawn lightweight backup");
             } else {
-                info!("spawn_incremental_or_lightweight_backup: incremental");
+                info!("spawn incrementabl backup");
             }
             let backup_file = match backup_worker.instant_backup(do_lightweight_backup).await {
                 Ok(backup_file) => backup_file,
@@ -129,7 +129,7 @@ pub(crate) fn spawn_incremental_or_lightweight_backup(
             tokio::time::sleep(interval.saturating_sub(backup_elapsed)).await;
             last_backup_time = Instant::now();
         }
-        info!("incremental or lightweight backup thread exit");
+        info!("backup thread exit");
     })
 }
 
