@@ -166,7 +166,7 @@ impl Worker {
     ) {
         if let Some(writer) = self.async_wal_writer.as_ref() {
             // Check the WAL chunk meta is valid.
-            if epoch_id > writer.epoch_id || epoch_id < writer.epoch_id - 3 || start_off >= end_off
+            if epoch_id > writer.epoch_id || epoch_id + 3 < writer.epoch_id || start_off >= end_off
             {
                 let msg = format!(
                     "{}: invalid dump wal chunk epoch {} start_off {} end_off {} file_off {}",
