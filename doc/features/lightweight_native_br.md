@@ -10,7 +10,7 @@ More details of native br please refer to [native_br](native_br.md)
 
 To make backups lightweight and avoid backing up WAL (Write-Ahead Log) and raft logs every time, which can lead to large backup sizes, historical epoch WAL files are persisted to S3. This means that each backup operation only needs to take a snapshot of the WAL files and save the corresponding WAL epoch and file_offset as metadata.
 
-To speed up the replay process, periodic snapshots of `rfengine` are taken, and during recovery, replay starts directly from the latest snapshot to the backup point. To simplify the snapshot handling logic, snapshots are taken immediately after `rfengine` manifest be rewritten. Manifest rewriting operations write the contents of the current `rfengine` WAL to the raft log. At this point, a snapshot is taken by saving only the raft logs of the current epoch.
+To speed up the replay process, periodic snapshots of `rfengine` are taken, and during recovery, replay starts directly from the latest snapshot to the backup point. To simplify the snapshot handling logic, snapshots are taken immediately after `rfengine` manifest be rewritten. At this point, the WAL of the epoch is compacted to the raft log. So we can only save the raft logs up to the current epoch as a snapshot of this epoch.
 
 ### WAL Persistence to S3
 
