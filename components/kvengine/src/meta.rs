@@ -427,11 +427,14 @@ impl ShardMeta {
         u64, // ingest file id
     )> {
         let ingest_tables = ingest_files.get_table_creates();
+        // Ingest tables should be sorted, but we still check here for safety.
+        let is_sorted = ingest_tables.is_sorted_by(|x, y| x.smallest().partial_cmp(&y.smallest()));
+
         // Ingest files of load data will be in bottom level of WRITE_CF only.
         for (&existed_file_id, existed_file) in self.files.iter().filter(|(_, f)| {
             f.get_cf() == WRITE_CF as i32 && f.get_level() == WRITE_CF_BOTTOM_LEVEL
         }) {
-            if let Some(i) = existed_file.find_overlap(ingest_tables, None) {
+            if let Some(i) = existed_file.find_overlap(ingest_tables, is_sorted) {
                 return Some((existed_file_id, ingest_tables[i].id));
             }
         }

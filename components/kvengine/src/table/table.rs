@@ -487,9 +487,7 @@ pub trait TableExt: Sized {
     /// or not.
     ///
     /// Caller should ensure that `tables` should have no overlapped tables.
-    fn find_overlap<T: TableExt>(&self, tables: &[T], is_sorted: Option<bool>) -> Option<usize> {
-        let is_sorted = is_sorted
-            .unwrap_or_else(|| tables.is_sorted_by(|x, y| x.smallest().partial_cmp(&y.smallest())));
+    fn find_overlap<T: TableExt>(&self, tables: &[T], is_sorted: bool) -> Option<usize> {
         if is_sorted {
             binary_search_overlap(self, tables)
         } else {
@@ -606,13 +604,13 @@ mod tests {
         for (idx, (t, expect_sorted, expect_unsorted)) in cases.into_iter().enumerate() {
             let t = make_table(t);
             assert_eq!(
-                t.find_overlap(&sorted_tables, None),
+                t.find_overlap(&sorted_tables, true),
                 expect_sorted,
                 "case {}",
                 idx
             );
             assert_eq!(
-                t.find_overlap(&unsorted_tables, None),
+                t.find_overlap(&unsorted_tables, false),
                 expect_unsorted,
                 "case {}",
                 idx
