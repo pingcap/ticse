@@ -247,28 +247,15 @@ fn test_load_data_overlap() {
     });
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
-    // match pd_client.set_keyspace_encryption(KEYSPACE_ID, KeyspaceEncryptionConfig
-    // { enabled: true }) {
-    //     Ok(_) => {}
-    //     Err(err) if pd_client::grpc_error_is_unimplemented(&err) => {
-    //         info!("set_keyspace_encryption is not supported, skip");
-    //     }
-    //     Err(err) => {
-    //         panic!("set_keyspace_encryption failed: {:?}", err)
-    //     }
-    // }
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_ID);
 
-    // Init task.
-    // Total data size is about 1.3MB = 10000 * (23 + 120)
     let load_data_config = LoadDataConfig {
         block_size: 1024,
         sst_file_size: 4 * 1024,
         region_size: 16 * 1024,
         coarse_split_size: 128 * 1024,
     };
-
     let dfs = Arc::new(kvengine::dfs::S3Fs::new(
         dfs_conf.prefix,
         dfs_conf.s3_endpoint,

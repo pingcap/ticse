@@ -23,7 +23,7 @@ use kvengine::{
     dfs::Options,
     get_shard_property,
     table::{sstable::Builder, InnerKey, Value},
-    IdVer, ShardTag, ENCRYPTION_KEY,
+    IdVer, ShardTag, ENCRYPTION_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
@@ -1034,8 +1034,8 @@ fn build_ingest_files(
         }
         let mut table_create = kvenginepb::TableCreate::new();
         table_create.set_id(sst_meta.id);
-        table_create.set_cf(0);
-        table_create.set_level(3);
+        table_create.set_cf(WRITE_CF as i32);
+        table_create.set_level(WRITE_CF_BOTTOM_LEVEL);
         table_create.set_smallest(sst_meta.smallest.clone());
         table_create.set_biggest(sst_meta.biggest.clone());
         table_creates.push(table_create);

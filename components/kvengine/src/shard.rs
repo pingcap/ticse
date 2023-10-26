@@ -1361,6 +1361,13 @@ pub fn get_shard_property(key: &str, props: &kvenginepb::Properties) -> Option<V
     None
 }
 
+/// Returns the ingest id if it is a legacy ingest request from the TiDB BR
+/// tool.
+#[inline]
+pub fn is_legacy_ingest(ingest_files: &kvenginepb::IngestFiles) -> Option<Vec<u8>> {
+    get_shard_property(INGEST_ID_KEY, ingest_files.get_properties())
+}
+
 pub fn get_splitting_start_end<'a: 'b, 'b>(
     start: &'a [u8],
     end: &'a [u8],

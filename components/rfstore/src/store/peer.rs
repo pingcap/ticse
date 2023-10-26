@@ -172,8 +172,7 @@ impl ProposalQueue {
         p: Proposal,
         preprocess_errors: &mut PreprocessErrors,
     ) -> Option<Proposal> {
-        let key = (p.term, p.index);
-        if let Some(err) = preprocess_errors.remove(&key) {
+        if let Some(err) = preprocess_errors.take_error(p.term, p.index) {
             p.cb.invoke_with_response(cmd_resp::new_error(err));
             None
         } else {
@@ -1666,8 +1665,7 @@ impl Peer {
         for entry in &committed_entries {
             if let Some(err) = preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, entry)
             {
-                let key = (entry.term, entry.index);
-                preprocess_errors.insert(key, err);
+                preprocess_errors.insert_error(entry.term, entry.index, err);
             }
         }
         self.build_apply_msg(ctx, committed_entries, new_role, preprocess_errors);
@@ -1729,7 +1727,18 @@ impl Peer {
     }
 }
 
-pub type PreprocessErrors = HashMap<(u64 /* term */, u64 /* index */), Error>;
+#[derive(Default)]
+pub struct PreprocessErrors(HashMap<(u64 /* term */, u64 /* index */), Error>);
+
+impl PreprocessErrors {
+    pub fn insert_error(&mut self, term: u64, index: u64, err: Error) {
+        self.0.insert((term, index), err);
+    }
+
+    pub fn take_error(&mut self, term: u64, index: u64) -> Option<Error> {
+        self.0.remove(&(term, index))
+    }
+}
 
 // TODO: move to individual file.
 impl<'a> PreprocessRef<'a> {
@@ -1837,12 +1846,10 @@ impl<'a> PreprocessRef<'a> {
                 "seq" => cs.get_sequence(),
             );
         } else if cs.has_ingest_files()
-            && kvengine::get_shard_property(
-                kvengine::INGEST_ID_KEY,
-                cs.get_ingest_files().get_properties(),
-            )
-            .is_none()
+            && kvengine::is_legacy_ingest(cs.get_ingest_files()).is_none()
         {
+            // It is not necessary to check overlap for legacy ingest.
+            // See `Ingest::convert_sst` & `ShardMeta::get_ingest_level`.
             if let Some((existed_file_id, ingest_file_id)) =
                 shard_meta.check_overlap_for_load_data(cs.get_ingest_files())
             {

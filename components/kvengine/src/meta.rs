@@ -345,9 +345,7 @@ impl ShardMeta {
         }
         if cs.has_ingest_files() {
             let ingest_files = cs.mut_ingest_files();
-            if let Some(ingest_id) =
-                get_shard_property(INGEST_ID_KEY, ingest_files.get_properties())
-            {
+            if let Some(ingest_id) = is_legacy_ingest(ingest_files) {
                 // For legacy BR.
                 if let Some(old_ingest_id) = self.get_property(INGEST_ID_KEY) {
                     if ingest_id.eq(&old_ingest_id) {
@@ -429,14 +427,11 @@ impl ShardMeta {
         u64, // ingest file id
     )> {
         let ingest_tables = ingest_files.get_table_creates();
-        // Ingest files of load data will be in level 3 and WRITE_CF only.
-        for (&existed_file_id, existed_file) in self
-            .files
-            .iter()
-            .filter(|(_, f)| f.get_cf() == WRITE_CF as i32 && f.get_level() == 3)
-        {
-            let overlap = existed_file.find_overlap(ingest_tables, None);
-            if let Some(i) = overlap {
+        // Ingest files of load data will be in bottom level of WRITE_CF only.
+        for (&existed_file_id, existed_file) in self.files.iter().filter(|(_, f)| {
+            f.get_cf() == WRITE_CF as i32 && f.get_level() == WRITE_CF_BOTTOM_LEVEL
+        }) {
+            if let Some(i) = existed_file.find_overlap(ingest_tables, None) {
                 return Some((existed_file_id, ingest_tables[i].id));
             }
         }

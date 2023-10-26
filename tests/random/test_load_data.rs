@@ -113,9 +113,9 @@ fn do_load_data(
     // rewrite SST files and cause the deduplicate process of load data doesn't
     // work. Currently we block major compaction by lock to work around this
     // problem.
-    // Also note that the locking solution is not robust, as execution of major
-    // compaction would be delayed (and that's why we acquire extra lock here).
-    // TODO: find a better way to solve the deduplicate problem.
+    // Also note that in production environment the retry of ingest will fail (and
+    // will never succeed) due to the conflict.
+    // See `ShardMeta::check_overlap_for_load_data`.
     let extra_guard = lock.extra_lock();
 
     // Init task.
