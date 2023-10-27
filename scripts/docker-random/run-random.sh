@@ -5,7 +5,11 @@ set -eu
 DOCKER_ID=$1
 TESTNAME=$2
 
-mkdir -p /random/logs /random/error-logs
+export DATA_PATH=/random/random_data_"$DOCKER_ID"
+export RUST_LOG="error"
+export TRACING_LOG="tikv_client=debug"
+
+mkdir -p /random/logs /random/error-logs "$DATA_PATH"
 for i in $(seq -w 1 100000)
 do
     LOG=/random/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log

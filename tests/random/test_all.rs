@@ -52,6 +52,21 @@ const TRACING_LOG_ENV: &str = "TRACING_LOG";
 #[test]
 fn test_random_all() {
     test_util::init_log_for_test();
+
+    // TODO: use non blocking writer
+    // let (non_blocking, _guard) =
+    // tracing_appender::non_blocking(std::io::stdout());
+    let fmt_layer = fmt::layer()
+        .with_file(false)
+        .with_line_number(true)
+        .with_span_events(FmtSpan::ACTIVE);
+    let filter = EnvFilter::new("warn");
+    let (filter, reload_handle) = tracing_subscriber::reload::Layer::new(filter);
+    tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(filter)
+        .init();
+
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _guard = runtime.enter();
 
@@ -171,18 +186,10 @@ fn test_random_all() {
     });
 
     // Verify.
+    reload_handle
+        .modify(|filter| *filter = EnvFilter::from_env(TRACING_LOG_ENV))
+        .unwrap();
     info!("verify cluster");
-    // TODO: use non blocking appender
-    // let (non_blocking, _guard) =
-    // tracing_appender::non_blocking(std::io::stdout());
-    let fmt_layer = fmt::layer()
-        .with_file(false)
-        .with_line_number(true)
-        .with_span_events(FmtSpan::ACTIVE);
-    tracing_subscriber::registry()
-        .with(fmt_layer)
-        .with(EnvFilter::from_env(TRACING_LOG_ENV))
-        .init();
     let verified_records_count = runtime.block_on(verify_cluster(&mut cluster));
 
     // Stop cluster.
