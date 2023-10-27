@@ -42,7 +42,8 @@ use crate::{
 #[allow(dead_code)]
 pub struct ServerCluster {
     servers: HashMap<u16 /* node_id */, TikvServer>,
-    tmp_dir: TempDir,
+    tmp_dir: Option<TempDir>,
+    data_path: PathBuf,
     env: Arc<Environment>,
     pd_client: Arc<TestPdClient>,
     pd_server: Option<test_pd::Server<test_pd_client::Service>>,
@@ -62,10 +63,29 @@ impl ServerCluster {
     where
         F: Fn(u16, &mut TikvConfig),
     {
+        Self::new_opt::<F, &Path>(nodes, update_conf, None)
+    }
+
+    // Temp dir will be created if data_dir is None.
+    pub fn new_opt<F, P>(nodes: Vec<u16>, update_conf: F, data_path: Option<P>) -> ServerCluster
+    where
+        F: Fn(u16, &mut TikvConfig),
+        P: AsRef<Path>,
+    {
+        let (data_path, tmp_dir) = match data_path {
+            Some(data_path) => (data_path.as_ref().to_path_buf(), None),
+            None => {
+                let tmp_dir = TempDir::new().unwrap();
+                let data_path = tmp_dir.path().to_path_buf();
+                (data_path, Some(tmp_dir))
+            }
+        };
+
         tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
         let mut cluster = Self {
             servers: HashMap::new(),
-            tmp_dir: TempDir::new().unwrap(),
+            tmp_dir,
+            data_path,
             env: Arc::new(EnvBuilder::new().cq_count(2).build()),
             pd_client: Arc::new(TestPdClient::new(1, false)),
             pd_server: None,
@@ -117,7 +137,7 @@ impl ServerCluster {
         let mut config = if let Some(config) = self.confs.remove(&node_id) {
             config
         } else {
-            new_test_config(self.tmp_dir.path(), node_id)
+            new_test_config(self.data_path.as_path(), node_id)
         };
         update_conf(node_id, &mut config);
         self.confs.insert(node_id, config.clone());

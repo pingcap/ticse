@@ -59,11 +59,13 @@ lazy_static::lazy_static! {
     pub static ref MANUAL_MAJOR_COMPACT_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
-pub const TIMEOUT: Duration = Duration::from_secs(90);
+pub const TIMEOUT: Duration = Duration::from_secs(10);
 pub const CONCURRENCY: usize = 4;
 
 const DEFAULT_INNER_KEY_OFFSET: usize = 4;
 const REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT: Duration = Duration::from_secs(20);
+
+const DATA_PATH_ENV: &str = "DATA_PATH";
 
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 
@@ -497,10 +499,18 @@ pub(crate) fn generate_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u
     }
 }
 
-pub(crate) fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
-    let base_dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+pub(crate) fn prepare_data_storage(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
+    let data_path = std::env::var(DATA_PATH_ENV).unwrap_or_default();
+    let mut tmp_builder = tempfile::Builder::new();
+    tmp_builder.prefix(prefix);
+    let data_dir = if data_path.is_empty() {
+        tmp_builder.tempdir()
+    } else {
+        tmp_builder.tempdir_in(data_path)
+    }
+    .unwrap();
 
-    let oss_dir = base_dir.path().join("oss");
+    let oss_dir = data_dir.path().join("oss");
     let mut oss = ObjectStorageService::new(oss_dir);
     oss.start_server();
 
@@ -515,7 +525,11 @@ pub(crate) fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSCo
         ..Default::default()
     };
 
-    (base_dir, oss, dfs_config)
+    info!(
+        "prepare_data_storage: data_dir: {}",
+        data_dir.path().to_str().unwrap()
+    );
+    (data_dir, oss, dfs_config)
 }
 
 pub(crate) fn new_security_config() -> SecurityConfig {

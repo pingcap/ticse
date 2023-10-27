@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    path::Path,
     sync::{atomic::Ordering, Arc},
     thread::{sleep, JoinHandle},
     time::Duration,
@@ -26,6 +27,7 @@ const MAX_IN_MEM_SIZE: usize = 10 * 1024; // 10KiB
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
 
 pub(crate) fn spawn_load_data(
+    data_path: &Path,
     pd_client: Arc<dyn PdClient>,
     mut client: ClusterKeyspaceClient,
     dfs_conf: DFSConfig,
@@ -35,6 +37,7 @@ pub(crate) fn spawn_load_data(
     interval: Duration,
     timeout: Duration,
 ) -> JoinHandle<()> {
+    let data_path = data_path.to_path_buf();
     std::thread::spawn(move || {
         let mut rng = rand::thread_rng();
         let runtime = Arc::new(
@@ -66,6 +69,7 @@ pub(crate) fn spawn_load_data(
             TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
             do_load_data(
+                data_path.as_path(),
                 keyspace_id,
                 table_id,
                 pd_client.clone(),
@@ -88,6 +92,7 @@ pub(crate) fn spawn_load_data(
 }
 
 fn do_load_data(
+    data_path: &Path,
     keyspace_id: u32,
     table_id: i64,
     pd_client: Arc<dyn PdClient>,
@@ -101,7 +106,7 @@ fn do_load_data(
 ) {
     let temp_dir = tempfile::Builder::new()
         .prefix("load_data")
-        .tempdir()
+        .tempdir_in(data_path)
         .unwrap();
 
     // Should lock from acquire `start_ts` to ingest ref store, to block backup.

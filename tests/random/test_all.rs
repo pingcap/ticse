@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    path::Path,
     sync::{atomic::Ordering, Arc, RwLock},
     time::Duration,
 };
@@ -22,10 +23,11 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use tracing_subscriber::{fmt, fmt::format::FmtSpan, prelude::*, EnvFilter};
 use txn_types::Key;
 
 use crate::{
-    alloc_node_id_vec, generate_keyspace_key, new_security_config, prepare_dfs,
+    alloc_node_id_vec, generate_keyspace_key, new_security_config, prepare_data_storage,
     random_node_restart, spawn_create_keyspace, spawn_gc_worker, spawn_keyspace_write,
     spawn_major_compact, spawn_merge, spawn_move, spawn_transfer,
     test_load_data::{check_load_data, spawn_load_data},
@@ -43,8 +45,9 @@ const LOAD_DATA_CONCURRENCY: usize = 2;
 // `INSTANT_BACKUP_INTERVAL` is more than 1 second as the incremental backup
 // file name has a precision of 1 second.
 const INSTANT_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
-
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
+
+const TRACING_LOG_ENV: &str = "TRACING_LOG";
 
 #[test]
 fn test_random_all() {
@@ -53,9 +56,11 @@ fn test_random_all() {
     let _guard = runtime.enter();
 
     // Prepare.
-    let (_temp_dir, _oss, dfs_config) = prepare_dfs("random_br_");
+    let (data_dir, _oss, dfs_config) = prepare_data_storage("random_");
+    let data_path = data_dir.path();
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
+        data_path,
         &dfs_config,
         &security_conf,
         NODES_COUNT,
@@ -109,6 +114,7 @@ fn test_random_all() {
     ];
     for _ in 0..RESTORE_CONCURRENCY {
         handles.push(spawn_restore_keyspace(
+            data_path,
             cluster.get_pd_client(),
             runtime.block_on(cluster.new_keyspace_client()),
             dfs_config.clone(),
@@ -119,6 +125,7 @@ fn test_random_all() {
     }
     for _ in 0..LOAD_DATA_CONCURRENCY {
         handles.push(spawn_load_data(
+            data_path,
             cluster.get_pd_client(),
             runtime.block_on(cluster.new_keyspace_client()),
             dfs_config.clone(),
@@ -165,6 +172,17 @@ fn test_random_all() {
 
     // Verify.
     info!("verify cluster");
+    // TODO: use non blocking appender
+    // let (non_blocking, _guard) =
+    // tracing_appender::non_blocking(std::io::stdout());
+    let fmt_layer = fmt::layer()
+        .with_file(false)
+        .with_line_number(true)
+        .with_span_events(FmtSpan::ACTIVE);
+    tracing_subscriber::registry()
+        .with(fmt_layer)
+        .with(EnvFilter::from_env(TRACING_LOG_ENV))
+        .init();
     let verified_records_count = runtime.block_on(verify_cluster(&mut cluster));
 
     // Stop cluster.
@@ -203,6 +221,7 @@ fn test_random_all() {
 }
 
 fn prepare_cluster(
+    data_path: &Path,
     dfs_config: &DFSConfig,
     security_conf: &SecurityConfig,
     nodes_count: usize,
@@ -230,7 +249,7 @@ fn prepare_cluster(
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
     };
-    let mut cluster = ServerCluster::new(nodes, update_conf_fn);
+    let mut cluster = ServerCluster::new_opt(nodes, update_conf_fn, Some(data_path));
     cluster.start_pd_server(1);
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();

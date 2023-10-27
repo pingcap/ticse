@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 
-mkdir -p random_logs
+export DATA_PATH=`pwd`"/random_data"
+export TRACING_LOG="tikv_client=debug"
+
+mkdir -p random_logs "$DATA_PATH"
 
 for i in {1..1000}
 do
@@ -8,6 +11,6 @@ do
     if grep -q 'TEST SUCCEED' random_logs/random_all_$i.log; then
         echo -n "$i "
         grep 'TEST SUCCEED' random_logs/random_all_$i.log;
-        rm random_logs/random_all_$i.log
+#        rm random_logs/random_all_$i.log
     fi
 done
