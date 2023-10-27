@@ -21,7 +21,10 @@ use http::{Request, Uri};
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    dfs::S3Fs, table::InnerKey, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
+    dfs,
+    dfs::{Dfs, S3Fs},
+    table::InnerKey,
+    IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -39,16 +42,17 @@ use tikv_util::{box_err, merge_range::MergeRanges, mpsc, time::Instant, HandyRwL
 use tokio::runtime::Runtime;
 
 use crate::{
+    archive::{get_cluster_backup_file_and_meta, get_incremental_backup_with_name, ArchiveReader},
     common::{
         load_peer_raft_state, load_rf_engine_meta, now, retain_sst_files, send_request_to_store,
         RawRegion,
     },
     error::{
         Error,
-        Error::{KeyspaceInnerKeyOffNotEnabled, RetryLimitExceeded},
+        Error::{KeyspaceInnerKeyOffNotEnabled, MetaNotFound, RetryLimitExceeded},
         Result,
     },
-    restore::{get_cluster_backup_meta, RestoreConfig},
+    restore::RestoreConfig,
     step,
     tiflash::remove_tiflash_replia_of_keyspace,
 };
@@ -194,7 +198,36 @@ pub fn restore_keyspace(
     let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
-    let cluster_backup = get_cluster_backup_meta(&s3fs, backup_name.to_owned());
+    let (cluster_backup, archive_reader) =
+        match get_cluster_backup_file_and_meta(&s3fs, backup_name.to_owned()) {
+            Ok((_, backup_meta)) => (backup_meta, None),
+            Err(dfs::Error::NoSuchKey(err)) => {
+                warn!(
+                    "The cluster backup meta is not found: {:?}, try the archive reader",
+                    err
+                );
+                let backup_file =
+                    get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned());
+                let backup_date = backup_file.created_at().date_naive();
+                let archive_reader =
+                    ArchiveReader::new(s3fs.clone(), &backup_date, Some(working_path.clone()))?;
+                let backup_meta = archive_reader
+                    .read_meta_file()
+                    .map_err(|_| MetaNotFound(backup_file.id()))?;
+                (backup_meta, Some(archive_reader))
+            }
+            Err(err) => {
+                warn!("get cluster backup meta failed: {:?}", err);
+                let backup_file =
+                    get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned());
+                return Err(MetaNotFound(backup_file.id()));
+            }
+        };
+    let truncate_ts = if archive_reader.is_none() {
+        truncate_ts
+    } else {
+        Some(cluster_backup.backup_ts)
+    };
     step!(
         "Start restore keyspace {} from backup <{}>, range:[{},{}), target_range:[{},{}), backup ts:{}, safe ts:{} truncate ts:{:?}",
         keyspace_tag,
@@ -227,6 +260,7 @@ pub fn restore_keyspace(
         target_keyspace_id,
         truncate_ts,
         false,
+        archive_reader,
     )?;
     step!(
         "Keyspace {} restore {} shards from backup",
@@ -559,6 +593,7 @@ pub struct BackupCluster {
     keyspace_end: Vec<u8>,
     truncate_ts: u64,
     skip_kvengine: bool,
+    archive_reader: Option<ArchiveReader>,
 
     // store_id -> rf_engine.
     raft_engines: HashMap<u64, RfEngine>,
@@ -601,6 +636,7 @@ impl BackupCluster {
         target_keyspace_id: u32,
         truncate_ts: u64,
         skip_kvengine: bool,
+        archive_reader: Option<ArchiveReader>,
     ) -> Result<BackupCluster> {
         let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
         let mut cluster = Self {
@@ -614,6 +650,7 @@ impl BackupCluster {
             keyspace_end,
             truncate_ts,
             skip_kvengine,
+            archive_reader,
             shards: Default::default(),
             raw_metas: Default::default(),
             raft_engines: Default::default(),
@@ -644,6 +681,7 @@ impl BackupCluster {
         if cluster.skip_kvengine {
             return Ok(cluster);
         }
+        cluster.check_all_shard_files()?;
 
         let stores_id: Vec<_> = cluster.get_all_stores_id().collect();
         for store_id in stores_id {
@@ -970,6 +1008,27 @@ impl BackupCluster {
             files.append(&mut shard.meta.all_file_keys());
         }
         files
+    }
+
+    // Should be called after load_shard and before setup_kv_engine.
+    pub fn check_all_shard_files(&self) -> Result<()> {
+        if let Some(archive_reader) = &self.archive_reader {
+            let files = self.get_all_shard_files();
+            for file_id in files {
+                let exist = self
+                    .dfs
+                    .get_runtime()
+                    .block_on(
+                        self.dfs
+                            .exist(self.dfs.file_key(file_id), format!("{}", file_id)),
+                    )
+                    .map_err(|e| Error::DfsError(e))?;
+                if !exist {
+                    archive_reader.restore_file(file_id)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn get_leader_shards_and_preprocess(
@@ -1643,6 +1702,7 @@ impl BackupCluster {
         if self.skip_kvengine {
             return Ok(());
         }
+        self.check_all_shard_files()?;
 
         let stores_ids: Vec<_> = self.get_all_stores_id().collect();
         for store_id in stores_ids {

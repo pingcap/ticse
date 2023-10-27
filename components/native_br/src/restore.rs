@@ -6,7 +6,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use bytes::Bytes;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use protobuf::Message;
@@ -78,25 +77,6 @@ pub fn get_cluster_backup_meta(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
         cluster_backup.stores.len()
     );
     cluster_backup
-}
-
-pub fn get_cluster_backup_meta_and_file(s3fs: &S3Fs, name: String) -> (ClusterBackupMeta, Bytes) {
-    let backup_key = backup_file_full_path(s3fs.get_prefix(), name.clone(), None);
-    let runtime = s3fs.get_runtime();
-    let data = runtime
-        .block_on(s3fs.get_object(backup_key, name, engine_traits::GetObjectOptions::default()))
-        .unwrap();
-    let mut cluster_backup = ClusterBackupMeta::new();
-    cluster_backup.merge_from_bytes(&data).unwrap();
-    info!(
-        "Restore cluster_id {}, alloc_id {}, backup_ts {}, safe_ts {}, store cnt {}",
-        cluster_backup.cluster_id,
-        cluster_backup.alloc_id,
-        cluster_backup.backup_ts,
-        cluster_backup.safe_ts,
-        cluster_backup.stores.len()
-    );
-    (cluster_backup, data)
 }
 
 // Mainly ref `recoverFromNewPDCluster` in `pd-recover`.
