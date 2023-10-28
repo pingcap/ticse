@@ -5,7 +5,7 @@ set -eu
 DOCKER_ID=$1
 TESTNAME=$2
 
-export DATA_PATH=/random/random_data_"$DOCKER_ID"
+export DATA_PATH=/random_data/docker_"$DOCKER_ID"
 export RUST_LOG="error"
 export TRACING_LOG="tikv_client=debug"
 
