@@ -1,4 +1,9 @@
-use std::{error::Error as StdError, future::Future, sync::Arc, time::Instant};
+use std::{
+    error::Error as StdError,
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bytes::Buf;
 use cloud_encryption::MasterKey;
@@ -20,9 +25,11 @@ use pd_client::RpcClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
+use tikv::coprocessor::remote_dispatcher::decode_remote_cop_request;
 use tikv_util::{
     error, info,
     metrics::{dump, dump_to},
+    quota_limiter::QuotaLimiter,
     time::InstantExt,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -40,6 +47,7 @@ pub(crate) struct Context {
     pub br_manager: Arc<NativeBrManager>,
     pub pd: Arc<RpcClient>,
     pub master_key: MasterKey,
+    pub quota_limiter: Arc<QuotaLimiter>,
 }
 
 #[macro_export]
@@ -73,6 +81,7 @@ where
         let br_manager = ctx.br_manager.clone();
         let pd = ctx.pd.clone();
         let master_key = ctx.master_key.clone();
+        let quota_limiter = ctx.quota_limiter.clone();
         async move {
             // Create a status service.
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
@@ -82,6 +91,7 @@ where
                 let br_manager = br_manager.clone();
                 let pd = pd.clone();
                 let master_key = master_key.clone();
+                let quota_limiter = quota_limiter.clone();
                 async move {
                     let path = req.uri().path().to_owned();
                     match path.as_ref() {
@@ -101,6 +111,10 @@ where
                             .await
                         }
                         "/analyze" => handle_remote_analysis(cache_fs, req, master_key).await,
+                        "/coprocessor" => {
+                            handle_remote_coprocessor(cache_fs, req, master_key, quota_limiter)
+                                .await
+                        }
                         "/load_data" => load_data::handle_load_data(load_manager, req).await,
                         "/metrics" => handle_get_metrics(req).await,
                         native_br::BACKUPS_API_PATH => {
@@ -122,6 +136,64 @@ where
         }
     }));
     Box::new(server)
+}
+
+async fn handle_remote_coprocessor(
+    dfs: Arc<dyn dfs::Dfs>,
+    req: hyper::Request<hyper::Body>,
+    master_key: MasterKey,
+    quota_limiter: Arc<QuotaLimiter>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let req_body = hyper::body::to_bytes(req.into_body()).await?;
+    let decode_res = decode_remote_cop_request(req_body.chunk());
+    if let Err(err) = decode_res {
+        let body = hyper::Body::from(format!("{:?}", err));
+        return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+    }
+    let (req_data, mem_data, snap_data) = decode_res.unwrap();
+    let mut cop_req = kvproto::coprocessor::Request::default();
+    if let Err(err) = cop_req.merge_from_bytes(req_data) {
+        let body = hyper::Body::from(format!("{:?}", err));
+        return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+    }
+    let snap_access_res =
+        SnapAccess::construct_snapshot(dfs, mem_data, snap_data, &master_key).await;
+    if let Err(err) = snap_access_res.as_ref() {
+        let body = hyper::Body::from(format!("{:?}", err));
+        return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+    }
+    let snap_access = snap_access_res.unwrap();
+    let tag = format!(
+        "ks{}:{}:{}",
+        snap_access.get_keyspace_id(),
+        snap_access.get_id(),
+        snap_access.get_version()
+    );
+    let snap = RegionSnapshot::from_snapshot(snap_access);
+    let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
+        cop_req,
+        None,
+        Duration::from_secs(60),
+        quota_limiter,
+        snap,
+    )
+    .await;
+    if let Err(err) = result {
+        error!("{} remote coprocessor failed, error {:?}", tag, err);
+        let body = hyper::Body::from(format!("{:?}", err));
+        return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+    }
+    let response = result.unwrap();
+    info!(
+        "{} finished remote coprocessor resp size {}",
+        tag,
+        response.data.len()
+    );
+    let response_data = response.write_to_bytes().unwrap();
+    Ok(hyper::Response::builder()
+        .status(200)
+        .body(response_data.into())
+        .unwrap())
 }
 
 async fn handle_remote_analysis(

@@ -29,6 +29,7 @@ use slog::Level;
 use slog_global::{error, info};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
+    quota_limiter::QuotaLimiter,
     sys::SysQuota,
     time::Instant,
 };
@@ -284,6 +285,7 @@ fn main() {
         load_manager,
         br_manager,
         master_key: master_key.clone(),
+        quota_limiter: Arc::new(QuotaLimiter::default()),
     };
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx, acceptor);
