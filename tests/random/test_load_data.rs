@@ -10,7 +10,7 @@ use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{dfs, dfs::DFSConfig, table::sstable::ZSTD_COMPRESSION};
 use load_data::task::{LoadDataConfig, LoadDataContext};
-use pd_client::PdClient;
+use pd_client::PdClientWithSecurity;
 use rand::{rngs::ThreadRng, Rng};
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -26,7 +26,7 @@ const MAX_IN_MEM_SIZE: usize = 10 * 1024; // 10KiB
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
 
 pub(crate) fn spawn_load_data(
-    pd_client: Arc<dyn PdClient>,
+    pd_client: Arc<dyn PdClientWithSecurity>,
     mut client: ClusterKeyspaceClient,
     dfs_conf: DFSConfig,
     security_config: SecurityConfig,
@@ -90,7 +90,7 @@ pub(crate) fn spawn_load_data(
 fn do_load_data(
     keyspace_id: u32,
     table_id: i64,
-    pd_client: Arc<dyn PdClient>,
+    pd_client: Arc<dyn PdClientWithSecurity>,
     client: &mut ClusterKeyspaceClient,
     runtime: Arc<Runtime>,
     dfs: Arc<dyn dfs::Dfs>,

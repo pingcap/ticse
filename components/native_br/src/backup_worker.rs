@@ -2,7 +2,7 @@
 
 use std::{fmt, mem, sync::Arc, time::Duration};
 
-use pd_client::PdClient;
+use pd_client::PdClientWithSecurity;
 use rfenginepb::ClusterBackupMeta;
 use tikv_util::{
     debug, error, info,
@@ -37,7 +37,7 @@ pub struct BackupWorker {
 impl BackupWorker {
     pub fn new(
         config: BackupConfig,
-        pd_client: Arc<dyn PdClient>,
+        pd_client: Arc<dyn PdClientWithSecurity>,
         backup_interval: Duration,
         max_concurrency: usize,
     ) -> Self {
@@ -65,7 +65,7 @@ impl BackupWorker {
 
 struct BackupRunner {
     config: BackupConfig,
-    pd_client: Arc<dyn PdClient>,
+    pd_client: Arc<dyn PdClientWithSecurity>,
     backup_interval: Duration,
     max_concurrency: usize,
     backup_request_queue: Vec<InstantBackupCallback>,
@@ -75,7 +75,7 @@ struct BackupRunner {
 impl BackupRunner {
     fn new(
         config: BackupConfig,
-        pd_client: Arc<dyn PdClient>,
+        pd_client: Arc<dyn PdClientWithSecurity>,
         backup_interval: Duration,
         max_concurrency: usize,
     ) -> Self {

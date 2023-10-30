@@ -14,6 +14,7 @@ mod feature_gate;
 pub mod metrics;
 mod tso;
 mod util;
+use security::GetSecurityManager;
 pub use util::grpc_error_is_unimplemented;
 
 mod config;
@@ -249,6 +250,10 @@ impl BucketStat {
 }
 
 pub const INVALID_ID: u64 = 0;
+
+pub trait PdClientWithSecurity: PdClient + GetSecurityManager {}
+
+impl<T: PdClient + GetSecurityManager> PdClientWithSecurity for T {}
 
 /// PdClient communicates with Placement Driver (PD).
 /// Because now one PD only supports one cluster, so it is no need to pass

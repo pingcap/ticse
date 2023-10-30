@@ -15,7 +15,7 @@ use security::{SecurityConfig, SecurityManager};
 use slog_global::error;
 use tikv_util::{box_err, codec::bytes::decode_bytes};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
 
@@ -63,8 +63,14 @@ pub fn get_tiflash_storage_stores(pd_client: &dyn PdClient) -> Result<Vec<Store>
         .collect())
 }
 
-pub async fn send_request_to_store(req: Request<Body>, store: &Store) -> Result<Bytes> {
-    let client = hyper::Client::new();
+pub async fn send_request_to_store(
+    req: Request<Body>,
+    store: &Store,
+    security_mgr: Arc<SecurityManager>,
+) -> Result<Bytes> {
+    let client = security_mgr
+        .http_client()
+        .map_err(|e| Error::Other(e.to_string().into()))?;
     let resp = client.request(req).await;
     if let Err(err) = resp {
         error!(
