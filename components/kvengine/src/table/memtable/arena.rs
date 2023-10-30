@@ -125,7 +125,13 @@ impl Arena {
     pub fn put_val(&self, buf: &[u8], entry: &WriteBatchEntry) -> ArenaAddr {
         let size = entry.encoded_val_size();
         let addr = self.values.alloc(size as u32);
-        let m_buf = self.values.get_mut_bytes(addr);
+
+        // let m_buf = self.values.get_mut_bytes(addr);
+        let m_buf = self
+            .values
+            .get_block(addr.block_idx())
+            .get_mut_bytes(addr.block_off(), addr.size());
+
         m_buf[0] = entry.meta;
         m_buf[1] = entry.user_meta_len;
         let mut offset = VALUE_VERSION_OFF;
@@ -240,6 +246,22 @@ impl ArenaSegment {
 
     #[inline(always)]
     fn get_block(&self, block_idx: usize) -> &ArenaBlock {
+        if block_idx >= self.blocks.len() {
+            let blocks = (0..self.blocks.len())
+                .into_iter()
+                .map(|idx| {
+                    let block = self.get_block(idx);
+                    (block.len.load(Ordering::Acquire), block.cap)
+                })
+                .collect::<Vec<_>>();
+            panic!(
+                "get_block out of bound, block_idx: {}, blocks: {:?}, self.block_idx: {}",
+                block_idx,
+                blocks,
+                self.block_idx.load(Ordering::Acquire)
+            );
+        }
+
         unsafe {
             if let Some(block) = self.blocks[block_idx].load(Ordering::Acquire).as_ref() {
                 block
