@@ -303,8 +303,8 @@ impl Drop for ArenaSegment {
 
 fn block_cap(idx: usize) -> u32 {
     let mut cap = (idx as u32 + 1) * 32 * 1024;
-    if cap > 640 * 1024 {
-        cap = 640 * 1024
+    if cap > 1024 * 1024 {
+        cap = 1024 * 1024
     }
     cap
 }
@@ -317,7 +317,7 @@ struct ArenaBlock {
 
 impl ArenaBlock {
     fn new(cap: u32) -> Self {
-        let mut buf: Vec<u64> = vec![0; cap as usize / 8];
+        let mut buf: Vec<u64> = vec![0; (cap + 7) as usize / 8];
         let ptr = buf.as_mut_ptr() as *mut u8;
         mem::forget(buf);
         Self {
