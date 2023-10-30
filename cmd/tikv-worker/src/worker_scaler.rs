@@ -261,7 +261,7 @@ impl WorkerScaler {
                 pvc_template_name,
                 cluster_id,
                 in_k8s,
-                http_client: security_mgr.http_client().unwrap(),
+                http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
                 security_mgr,
             }),
         };

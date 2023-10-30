@@ -866,7 +866,7 @@ async fn ingest_files_to_leader(
 ) -> Result<()> {
     let security_mgr = pd.get_security_mgr();
     let http_client = security_mgr
-        .http_client()
+        .http_client(hyper::Client::builder())
         .map_err(|e| Error::Other(format!("{}", e).into()))?;
     // Loop for retry on "not leader".
     loop {
@@ -916,7 +916,7 @@ async fn get_shard_meta(
 ) -> Result<kvenginepb::ChangeSet> {
     let security_mgr = pd.get_security_mgr();
     let http_client = security_mgr
-        .http_client()
+        .http_client(hyper::Client::builder())
         .map_err(|e| Error::Other(box_err!("{}", e)))?;
     let start_time = Instant::now_coarse();
     let mut retry = 0;

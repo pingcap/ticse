@@ -423,7 +423,7 @@ async fn register_compactor_to_store(
     let uri = security_mgr
         .build_uri(format!("{}/kvengine/compactor", store.status_address))
         .unwrap();
-    let client = security_mgr.http_client().unwrap();
+    let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(uri)

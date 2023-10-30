@@ -75,7 +75,7 @@ pub async fn send_request_to_store(
     security_mgr: Arc<SecurityManager>,
 ) -> Result<Bytes> {
     let client = security_mgr
-        .http_client()
+        .http_client(hyper::Client::builder())
         .map_err(|e| Error::Other(e.to_string().into()))?;
     let resp = client.request(req).await;
     if let Err(err) = resp {

@@ -735,6 +735,7 @@ impl BackupCluster {
                 &mut meta_iter,
                 recoverer.clone(),
                 true,
+                self.pd_client.get_security_mgr(),
             )?;
 
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.

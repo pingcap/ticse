@@ -261,7 +261,7 @@ async fn query_max_ts_store(
             .unwrap(),
     };
     let store_id = store.get_id();
-    let client = security_mgr.http_client().unwrap();
+    let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
     match client.get(uri).await {
         Ok(resp) => {
             let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();

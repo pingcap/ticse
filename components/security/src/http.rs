@@ -48,9 +48,10 @@ impl SecurityManager {
 
     pub fn http_client(
         &self,
+        client_builder: hyper::client::Builder,
     ) -> Result<hyper::Client<HttpsConnector<HttpConnector>>, Box<dyn Error>> {
         if self.cfg.ca_path.is_empty() {
-            Ok(hyper::Client::builder().build(
+            Ok(client_builder.build(
                 HttpsConnectorBuilder::new()
                     .with_native_roots()
                     .https_or_http()
@@ -71,7 +72,7 @@ impl SecurityManager {
                 .https_only()
                 .enable_http1()
                 .build();
-            Ok(hyper::Client::builder().build(connector))
+            Ok(client_builder.build(connector))
         }
     }
 }

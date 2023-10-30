@@ -342,7 +342,7 @@ impl GcWorker {
             .build_uri(format!("{}/kvengine/files", &store.status_address))
             .unwrap();
         let client = security_mgr
-            .http_client()
+            .http_client(hyper::Client::builder())
             .map_err(|e| Error::Other(e.to_string().into()))?;
         let resp = client
             .get(uri)

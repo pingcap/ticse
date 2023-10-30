@@ -251,7 +251,7 @@ pub fn backup_cluster_with_ts(
     let security_mgr = pd_client.get_security_mgr();
     let (tx, rx) = std::sync::mpsc::sync_channel(num_stores);
     for store in stores {
-      let config = get_backup_config(
+        let config = get_backup_config(
             &cluster_backup_meta,
             cluster_id,
             store.id,
