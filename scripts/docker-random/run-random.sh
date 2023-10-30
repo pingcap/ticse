@@ -6,8 +6,8 @@ DOCKER_ID=$1
 TESTNAME=$2
 
 export DATA_PATH=/random_data/docker_"$DOCKER_ID"
-export RUST_LOG="error"
-export TRACING_LOG="tikv_client=debug"
+export RUST_LOG="warn"
+export TRACING_LOG="test_cloud_server=info,tikv_client=debug"
 
 mkdir -p /random/logs /random/error-logs "$DATA_PATH"
 for i in $(seq -w 1 100000)

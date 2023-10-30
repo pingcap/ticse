@@ -7803,7 +7803,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.2.0"
-source = "git+https://github.com/pingyu/client-rust.git?branch=trace-scan#942dbfc67d9005bd9d3cdabba5c4fe59d7387153"
+source = "git+https://github.com/pingyu/client-rust.git?branch=trace-scan#56e8f4de206d1e14a589bea2d6c2c495e6c5d7e6"
 dependencies = [
  "async-recursion",
  "async-trait",

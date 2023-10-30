@@ -60,7 +60,7 @@ fn test_random_all() {
         .with_file(false)
         .with_line_number(true)
         .with_span_events(FmtSpan::ACTIVE);
-    let filter = EnvFilter::new("warn");
+    let filter = EnvFilter::from_default_env();
     let (filter, reload_handle) = tracing_subscriber::reload::Layer::new(filter);
     tracing_subscriber::registry()
         .with(fmt_layer)

@@ -200,6 +200,14 @@ pub(crate) fn spawn_restore_keyspace(
                 source_keyspace, target_keyspace, backup.backup_name
             );
 
+            let span = tracing::info_span!(
+                "test_native_br::restore_keyspace",
+                source_keyspace,
+                target_keyspace,
+                backup.backup_name
+            );
+            let _enter = span.enter();
+
             // TODO: test without blocking write workloads.
             {
                 let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
