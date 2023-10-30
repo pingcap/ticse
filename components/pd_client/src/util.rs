@@ -639,7 +639,7 @@ impl PdConnector {
             self.security_mgr.connect(cb, addr_trim)
         };
 
-        let client = TsoClientStub::new(channel.clone());
+        let client = TsoClientStub::new(channel);
         Ok(client)
     }
 
