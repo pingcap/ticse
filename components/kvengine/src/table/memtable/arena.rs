@@ -27,6 +27,7 @@ const MAX_VAL_SIZE: u32 = 1 << (24 - 1);
 
 const BLOCK_ALIGN: u32 = 8;
 const ALIGN_MASK: u32 = 0xffff_fff8;
+const MAX_NUM_BLOCKS: usize = 256;
 const BLOCK_IDX_MASK: u64 = 0xff00_0000_0000_0000;
 const BLOCK_IDX_SHIFT: u64 = 56;
 const BLOCK_OFF_MASK: u64 = 0x00ff_ffff_0000_0000;
@@ -83,8 +84,6 @@ impl ArenaAddr {
     }
 }
 
-const MAX_NUM_BLOCKS: usize = 256;
-
 pub struct Arena {
     nodes: ArenaSegment,
     values: ArenaSegment,
@@ -125,13 +124,7 @@ impl Arena {
     pub fn put_val(&self, buf: &[u8], entry: &WriteBatchEntry) -> ArenaAddr {
         let size = entry.encoded_val_size();
         let addr = self.values.alloc(size as u32);
-
-        // let m_buf = self.values.get_mut_bytes(addr);
-        let m_buf = self
-            .values
-            .get_block(addr.block_idx())
-            .get_mut_bytes(addr.block_off(), addr.size());
-
+        let m_buf = self.values.get_mut_bytes(addr);
         m_buf[0] = entry.meta;
         m_buf[1] = entry.user_meta_len;
         let mut offset = VALUE_VERSION_OFF;
@@ -192,6 +185,12 @@ impl Arena {
     pub fn size(&self) -> usize {
         self.total_size.load(Ordering::Acquire) as usize
     }
+
+    pub fn blocks_exhausted(&self) -> bool {
+        let (_, nodes_exhausted) = self.nodes.current_block_idx();
+        let (_, values_exhausted) = self.values.current_block_idx();
+        nodes_exhausted || values_exhausted
+    }
 }
 
 struct ArenaSegment {
@@ -231,7 +230,11 @@ impl ArenaSegment {
 
     fn grow(&self, min_size: u32) {
         let timer = Instant::now();
-        let block_idx = self.block_idx.load(Ordering::Acquire) as usize;
+        let (block_idx, is_exhausted) = self.current_block_idx();
+        if is_exhausted {
+            self.panic_with_debug_info("grow failed: block idx exhausted");
+        }
+
         let new_block_idx = block_idx + 1;
         let mut new_block_size = block_cap(block_idx);
         if new_block_size < min_size {
@@ -246,22 +249,6 @@ impl ArenaSegment {
 
     #[inline(always)]
     fn get_block(&self, block_idx: usize) -> &ArenaBlock {
-        if block_idx >= self.blocks.len() {
-            let blocks = (0..self.blocks.len())
-                .into_iter()
-                .map(|idx| {
-                    let block = self.get_block(idx);
-                    (block.len.load(Ordering::Acquire), block.cap)
-                })
-                .collect::<Vec<_>>();
-            panic!(
-                "get_block out of bound, block_idx: {}, blocks: {:?}, self.block_idx: {}",
-                block_idx,
-                blocks,
-                self.block_idx.load(Ordering::Acquire)
-            );
-        }
-
         unsafe {
             if let Some(block) = self.blocks[block_idx].load(Ordering::Acquire).as_ref() {
                 block
@@ -285,6 +272,27 @@ impl ArenaSegment {
         self.get_block(addr.block_idx())
             .get_mut_bytes(addr.block_off(), addr.size())
     }
+
+    fn current_block_idx(&self) -> (usize, bool /* block idx exhausted */) {
+        let block_idx = self.block_idx.load(Ordering::Acquire) as usize;
+        (block_idx, block_idx >= MAX_NUM_BLOCKS - 1)
+    }
+
+    fn panic_with_debug_info(&self, msg: &str) {
+        let blocks = (0..self.blocks.len())
+            .into_iter()
+            .map(|idx| {
+                let block = self.get_block(idx);
+                (block.len.load(Ordering::Acquire), block.cap)
+            })
+            .collect::<Vec<_>>();
+        panic!(
+            "{}: blocks: {:?}, self.block_idx: {}",
+            msg,
+            blocks,
+            self.block_idx.load(Ordering::Acquire)
+        );
+    }
 }
 
 impl Drop for ArenaSegment {
@@ -303,8 +311,8 @@ impl Drop for ArenaSegment {
 
 fn block_cap(idx: usize) -> u32 {
     let mut cap = (idx as u32 + 1) * 32 * 1024;
-    if cap > 1024 * 1024 {
-        cap = 1024 * 1024
+    if cap > 640 * 1024 {
+        cap = 640 * 1024
     }
     cap
 }
@@ -395,5 +403,27 @@ mod tests {
         let buf = arena.nodes.get_mut_bytes(addr);
         buf[0] = 3;
         println!("{:?}", arena.nodes.get_bytes(addr))
+    }
+
+    #[test]
+    fn test_arena_blocks_exhausted() {
+        let arena = Arena::new();
+        // block 0 is created on `new()` with 0 capacity.
+        for i in 1..255 {
+            if i & 0x1 == 1 {
+                arena.values.alloc(1);
+            } else {
+                arena.values.alloc(block_cap(i));
+            }
+            assert!(!arena.blocks_exhausted(), "i: {}", i);
+        }
+        arena.values.alloc(block_cap(255));
+        assert!(arena.blocks_exhausted());
+
+        // Alloc after blocks exhausted should panic.
+        let result = std::panic::catch_unwind(|| {
+            arena.values.alloc(block_cap(255));
+        });
+        assert!(result.is_err());
     }
 }
