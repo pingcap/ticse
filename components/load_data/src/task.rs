@@ -878,7 +878,7 @@ async fn ingest_files_to_leader(
         .await?;
         let uri = security_mgr
             .build_uri(format!(
-                "{}/kvengine/ingest?cluster_id={}",
+                "{}/ingest_files?cluster_id={}",
                 &store.status_address,
                 pd.get_cluster_id().unwrap()
             ))
