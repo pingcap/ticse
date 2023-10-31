@@ -535,7 +535,7 @@ pub type StubTuple = (
 #[derive(Clone)]
 pub struct PdConnector {
     pub(crate) env: Arc<Environment>,
-    security_mgr: Arc<SecurityManager>,
+    pub(crate) security_mgr: Arc<SecurityManager>,
 }
 
 impl PdConnector {

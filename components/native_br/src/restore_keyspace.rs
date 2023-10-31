@@ -24,7 +24,7 @@ use kvengine::{
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
-use pd_client::{pd_control::PdControl, PdClient, PdClientWithSecurity};
+use pd_client::{pd_control::PdControl, PdClient};
 use protobuf::Message;
 use raft::eraftpb;
 use rfengine::RfEngine;
@@ -115,7 +115,7 @@ pub fn restore_keyspace_with_cfg(
     backup_name: &str,
     working_path: Option<&str>,
     s3fs: Arc<S3Fs>,
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
@@ -172,7 +172,7 @@ pub fn restore_keyspace(
     working_path: Option<&str>,
     s3fs: Arc<S3Fs>,
     security_conf: SecurityConfig,
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
@@ -550,7 +550,7 @@ struct AlignedRegion {
 pub struct BackupCluster {
     tag: String,
     path: PathBuf,
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
     dfs: Arc<S3Fs>,
     security_conf: SecurityConfig,
     keyspace_id: u32,
@@ -592,7 +592,7 @@ impl BackupCluster {
     pub fn new(
         cluster_meta: &ClusterBackupMeta,
         path: PathBuf,
-        pd_client: Arc<dyn PdClientWithSecurity>,
+        pd_client: Arc<dyn PdClient>,
         dfs: Arc<S3Fs>,
         security_conf: SecurityConfig,
         keyspace_id: u32,
@@ -1886,7 +1886,7 @@ fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegio
 fn restore_snapshots(
     keyspace_id: u32,
     runtime: &Runtime,
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
     snapshots: Vec<pb::ChangeSet>,
     success_ranges: &mut MergeRanges,
     timeout: Duration,
@@ -1934,7 +1934,7 @@ fn restore_snapshots(
 }
 
 async fn request_restore_snapshot(
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
     cs: &pb::ChangeSet,
     timeout: Duration,
 ) -> Result<RestoreShardResponse> {

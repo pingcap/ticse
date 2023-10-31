@@ -37,7 +37,7 @@ use kvproto::{
     raft_serverpb::StoreIdent,
 };
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
-use pd_client::{pd_control::PdControl, PdClient, PdClientWithSecurity, RpcClient, INVALID_ID};
+use pd_client::{pd_control::PdControl, PdClient, RpcClient, INVALID_ID};
 use protobuf::Message;
 use raftstore::{
     coprocessor::{
@@ -149,7 +149,7 @@ impl TikvServer {
     ) -> (
         Arc<SecurityManager>,
         Arc<Environment>,
-        Arc<dyn PdClientWithSecurity>,
+        Arc<dyn PdClient>,
         Arc<dyn Dfs>,
     ) {
         // Sets the global logger ASAP.

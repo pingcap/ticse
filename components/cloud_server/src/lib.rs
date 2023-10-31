@@ -3,7 +3,6 @@
 #![feature(box_patterns)]
 #![recursion_limit = "400"]
 #![feature(type_alias_impl_trait)]
-#![feature(trait_upcasting)]
 
 #[macro_use(fail_point)]
 extern crate fail;

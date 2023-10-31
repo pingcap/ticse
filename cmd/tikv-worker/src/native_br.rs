@@ -21,7 +21,7 @@ use native_br::{
         restore_keyspace_with_cfg, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
     },
 };
-use pd_client::PdClientWithSecurity;
+use pd_client::PdClient;
 use serde::Deserialize;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{config::ReadableDuration, debug, error, info, time::Instant, HandyRwLock};
@@ -681,7 +681,7 @@ type TasksMap = HashMap<u64 /* restore_id */, RestoreTask>;
 type KeyspacesMap = HashMap<String /* keyspace */, u64 /* restore_id */>;
 
 pub(crate) struct BrContext {
-    pub pd_client: Arc<dyn PdClientWithSecurity>,
+    pub pd_client: Arc<dyn PdClient>,
     pub working_path: Option<String>,
     pub s3fs: Arc<S3Fs>,
     pub runtime: Arc<Runtime>,
@@ -939,7 +939,7 @@ pub(crate) struct NativeBrManager {
 impl NativeBrManager {
     pub(crate) fn new(
         runtime: Arc<Runtime>,
-        pd_client: Arc<dyn PdClientWithSecurity>,
+        pd_client: Arc<dyn PdClient>,
         s3fs: Arc<S3Fs>,
         working_path: Option<String>,
         config: Config,
@@ -1226,5 +1226,6 @@ mod tests {
     struct MockPdClient {}
 
     impl PdClient for MockPdClient {}
+
     impl GetSecurityManager for MockPdClient {}
 }

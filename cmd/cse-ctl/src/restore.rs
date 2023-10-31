@@ -13,7 +13,7 @@ use native_br::{
     },
     step, step_error,
 };
-use pd_client::PdClientWithSecurity;
+use pd_client::PdClient;
 use slog_global::{error, info};
 
 use crate::restore::Commands::{Keyspace, Pd, Tikv};
@@ -149,8 +149,7 @@ fn execute_restore_keyspace_impl(
     args: &RestoreKeyspaceArgs,
 ) -> native_br::Result<RestoredKeyspace> {
     let config: restore::RestoreConfig = get_restore_keyspace_config_from_args(args);
-    let pd_client: Arc<dyn PdClientWithSecurity> =
-        Arc::new(create_pd_client(&config.security, &config.pd));
+    let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_config = config.dfs.clone();
     let s3fs = S3Fs::new(
         dfs_config.prefix,

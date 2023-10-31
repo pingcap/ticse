@@ -14,7 +14,7 @@ use native_br::{
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
 };
-use pd_client::PdClientWithSecurity;
+use pd_client::PdClient;
 use rand::Rng;
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -28,7 +28,7 @@ use tokio::runtime::Runtime;
 use crate::{BACKUP_COUNTER, RESTORE_COUNTER};
 
 pub(crate) fn do_restore_keyspace(
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     dfs_config: DFSConfig,
     security_config: SecurityConfig,
@@ -160,7 +160,7 @@ pub(crate) fn check_br() {
 }
 
 pub(crate) fn spawn_restore_keyspace(
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
     mut client: ClusterKeyspaceClient,
     dfs_config: DFSConfig,
     security_config: SecurityConfig,

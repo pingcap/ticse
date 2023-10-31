@@ -159,7 +159,7 @@ impl SecurityConfig {
 
 pub trait GetSecurityManager {
     fn get_security_mgr(&self) -> Arc<SecurityManager> {
-        return Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
+        Arc::new(SecurityManager::default())
     }
 }
 

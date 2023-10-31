@@ -11,7 +11,7 @@ use http::Request;
 use hyper::Body;
 use kvengine::{EngineStats, ShardStats, ShardTruncateTsStats};
 use kvproto::metapb::Store;
-use pd_client::PdClientWithSecurity;
+use pd_client::PdClient;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, info};
 use tikv_client::transaction::{Client as TiKVClient, ResolveLocksOptions};
@@ -30,7 +30,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub fn truncate_ts_with_cfg(
     config: TruncateTsConfig,
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
     truncate_ts: u64,
     timeout: Duration,
     keyspace_id: Option<u32>,

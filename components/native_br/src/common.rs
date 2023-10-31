@@ -9,7 +9,7 @@ use http::Request;
 use hyper::Body;
 use kvengine::dfs::{Dfs, S3Fs};
 use kvproto::{metapb, metapb::Store};
-use pd_client::{PdClient, PdClientWithSecurity, RpcClient};
+use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
 use rfengine::{
     assemble_wal_chunks, verify_wal_chunks_integrity, wal_chunk_file_prefix, wal_chunk_file_suffix,
@@ -254,7 +254,7 @@ async fn fetch_rfengine_wal_chunk(
 // TODO: Filter out the write batches of specified keyspace to replay to save
 // memory.
 pub fn replay_wal_logs(
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
     dfs: Arc<S3Fs>,
     store_id: u64,
     cluster_backup: &ClusterBackupMeta,
@@ -303,7 +303,7 @@ pub fn replay_wal_logs(
 }
 
 fn replay_wal_chunks(
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
     dfs: Arc<S3Fs>,
     store_id: u64,
     chunks: Vec<ListObjectContent>,

@@ -1,7 +1,5 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-#![feature(trait_upcasting)]
-
 #[macro_use]
 extern crate serde_derive;
 

@@ -251,17 +251,13 @@ impl BucketStat {
 
 pub const INVALID_ID: u64 = 0;
 
-pub trait PdClientWithSecurity: PdClient + GetSecurityManager {}
-
-impl<T: PdClient + GetSecurityManager> PdClientWithSecurity for T {}
-
 /// PdClient communicates with Placement Driver (PD).
 /// Because now one PD only supports one cluster, so it is no need to pass
 /// cluster id in trait interface every time, so passing the cluster id when
 /// creating the PdClient is enough and the PdClient will use this cluster id
 /// all the time.
 #[async_trait]
-pub trait PdClient: Send + Sync {
+pub trait PdClient: GetSecurityManager + Send + Sync {
     /// Load a list of GlobalConfig
     fn load_global_config(&self, _list: Vec<String>) -> PdFuture<HashMap<String, String>> {
         unimplemented!();

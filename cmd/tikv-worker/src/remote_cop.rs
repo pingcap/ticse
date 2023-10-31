@@ -16,7 +16,7 @@ use kvproto::{
     coprocessor::{DelegateRequest, Request, Response},
     tikvpb::{create_tikv, Tikv, TikvClient},
 };
-use pd_client::PdClientWithSecurity;
+use pd_client::PdClient;
 use tikv::coprocessor::parse_request_and_handle_remote_cop;
 use tikv_util::{quota_limiter::QuotaLimiter, thd_name, warn};
 
@@ -34,7 +34,7 @@ pub struct RemoteCopServer {
 
 impl RemoteCopServer {
     pub fn new(
-        pd: Arc<dyn PdClientWithSecurity>,
+        pd: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
         cfg: Config,
         master_key: MasterKey,
@@ -73,7 +73,7 @@ impl RemoteCopServer {
 
 #[derive(Clone)]
 pub struct CopService {
-    pd: Arc<dyn PdClientWithSecurity>,
+    pd: Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
     env: Arc<Environment>,
     store_addrs: Arc<Mutex<HashMap<u64, String>>>,
@@ -85,7 +85,7 @@ pub struct CopService {
 
 impl CopService {
     fn new(
-        pd: Arc<dyn PdClientWithSecurity>,
+        pd: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
         env: Arc<Environment>,
         cfg: Config,

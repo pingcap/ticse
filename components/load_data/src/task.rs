@@ -25,7 +25,7 @@ use kvengine::{
     IdVer, ShardTag, ENCRYPTION_KEY,
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
-use pd_client::{PdClient, PdClientWithSecurity};
+use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
@@ -132,7 +132,7 @@ impl Default for LoadDataConfig {
 pub struct LoadDataContext {
     pub dir: PathBuf,
     pub dfs: Arc<dyn dfs::Dfs>,
-    pub pd: Arc<dyn PdClientWithSecurity>,
+    pub pd: Arc<dyn PdClient>,
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub max_in_mem_size: usize,
     pub master_key: MasterKey,
@@ -859,7 +859,7 @@ impl LoadTaskWorker {
 }
 
 async fn ingest_files_to_leader(
-    pd: Arc<dyn PdClientWithSecurity>,
+    pd: Arc<dyn PdClient>,
     cs: kvenginepb::ChangeSet,
     region: &metapb::Region,
     mut leader: metapb::Peer,
@@ -910,7 +910,7 @@ async fn ingest_files_to_leader(
 }
 
 async fn get_shard_meta(
-    pd: Arc<dyn PdClientWithSecurity>,
+    pd: Arc<dyn PdClient>,
     shard_key: &[u8],
     timeout: Duration,
 ) -> Result<kvenginepb::ChangeSet> {

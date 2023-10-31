@@ -14,7 +14,7 @@ use load_data::task::{
     LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
     LoadTaskWorker, TaskContext,
 };
-use pd_client::PdClientWithSecurity;
+use pd_client::PdClient;
 
 use crate::{
     common::{get_body, get_u64_param, make_response},
@@ -212,7 +212,7 @@ pub(crate) struct LoadDataManager {
 
 impl LoadDataManager {
     pub(crate) fn new(
-        pd: Arc<dyn PdClientWithSecurity>,
+        pd: Arc<dyn PdClient>,
         dir: PathBuf,
         dfs: Arc<dyn dfs::Dfs>,
         runtime: Arc<tokio::runtime::Runtime>,

@@ -13,7 +13,7 @@ use http::Request;
 use hyper::Body;
 use kvengine::dfs::{self, DFSConfig, S3Fs};
 use kvproto::metapb::Store;
-use pd_client::{PdClient, PdClientWithSecurity};
+use pd_client::PdClient;
 use protobuf::Message;
 use regex::Regex;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
@@ -203,7 +203,7 @@ pub fn backup_cluster(
     config: BackupConfig,
     backup_type: BackupType,
     name: String,
-    pd_client: &dyn PdClientWithSecurity,
+    pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let res = pd_client.get_min_tso();
@@ -238,7 +238,7 @@ pub fn backup_cluster_with_ts(
     config: BackupConfig,
     backup_type: BackupType,
     name: String,
-    pd_client: &dyn PdClientWithSecurity,
+    pd_client: &dyn PdClient,
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {

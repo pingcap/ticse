@@ -6,7 +6,7 @@ use api_version::ApiV2;
 use http::Request;
 use hyper::Body;
 use kvproto::metapb::Store;
-use pd_client::{pd_control::PdControl, PdClientWithSecurity};
+use pd_client::{pd_control::PdControl, PdClient};
 use security::SecurityManager;
 use slog_global::{error, info};
 use tikv_util::{box_err, time::Instant};
@@ -49,7 +49,7 @@ async fn get_tiflash_keyspace_status(
 }
 
 async fn wait_tiflash_replica_removed(
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
     keyspace_id: u32,
 ) -> Result<()> {
     let mut stores: HashMap<u64, Store> = get_tiflash_storage_stores(pd_client.as_ref())?
@@ -111,7 +111,7 @@ async fn wait_tiflash_replica_removed(
 pub async fn remove_tiflash_replia_of_keyspace(
     keyspace_id: u32,
     pd_control: &PdControl,
-    pd_client: Arc<dyn PdClientWithSecurity>,
+    pd_client: Arc<dyn PdClient>,
 ) -> Result<()> {
     let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
     let (hex_start, hex_end) = (hex::encode(keyspace_start), hex::encode(keyspace_end));
