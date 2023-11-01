@@ -103,10 +103,6 @@ impl CfTableCore {
         self.tbls.iter().map(|t| t.size()).sum()
     }
 
-    pub fn arena_blocks_exhausted(&self) -> bool {
-        self.arena.blocks_exhausted()
-    }
-
     pub fn set_version(&self, ver: u64) {
         self.ver.store(ver, Ordering::Release)
     }
