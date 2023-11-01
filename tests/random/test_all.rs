@@ -23,7 +23,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
-use tracing_subscriber::{fmt, fmt::format::FmtSpan, prelude::*, EnvFilter};
+use tracing_subscriber::{fmt, fmt::format::FmtSpan, prelude::*};
 use txn_types::Key;
 
 use crate::{
@@ -31,6 +31,7 @@ use crate::{
     random_node_restart, spawn_create_keyspace, spawn_gc_worker, spawn_keyspace_write,
     spawn_major_compact, spawn_merge, spawn_move, spawn_transfer,
     test_load_data::{check_load_data, spawn_load_data},
+    test_native_br,
     test_native_br::{check_br, spawn_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, LOAD_DATA_COUNTER,
     MANUAL_MAJOR_COMPACT_COUNTER, MERGE_COUNTER, MOVE_COUNTER, NODE_RESTART_COUNTER,
@@ -47,32 +48,48 @@ const LOAD_DATA_CONCURRENCY: usize = 2;
 const INSTANT_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
-const TRACING_LOG_ENV: &str = "TRACING_LOG";
-
 #[test]
 fn test_random_all() {
     test_util::init_log_for_test();
-
-    // TODO: use non blocking writer
-    // let (non_blocking, _guard) =
-    // tracing_appender::non_blocking(std::io::stdout());
-    let fmt_layer = fmt::layer()
-        .with_file(false)
-        .with_line_number(true)
-        .with_span_events(FmtSpan::ACTIVE);
-    let filter = EnvFilter::from_default_env();
-    let (filter, reload_handle) = tracing_subscriber::reload::Layer::new(filter);
-    tracing_subscriber::registry()
-        .with(fmt_layer)
-        .with(filter)
-        .init();
-
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _guard = runtime.enter();
 
     // Prepare.
     let (data_dir, _oss, dfs_config) = prepare_data_storage("random_");
     let data_path = data_dir.path();
+
+    // Tracer
+    // let trace_log = std::fs::File::create("trace.log").unwrap();
+
+    let (non_blocking, _guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .lossy(false)
+        .finish(std::io::stdout());
+    let fmt_layer = fmt::layer()
+        .with_writer(non_blocking)
+        .with_file(false)
+        .with_line_number(true)
+        .with_span_events(FmtSpan::ACTIVE);
+    // let filter = EnvFilter::from_default_env();
+    // let (filter, reload_handle) = tracing_subscriber::reload::Layer::new(filter);
+    let restore_filter = tracing_subscriber::filter::dynamic_filter_fn(|metadata, cx| {
+        if metadata.is_span() && metadata.name() == test_native_br::RESTORE_KEYSPACE_SPAN_NAME {
+            return true;
+        }
+
+        cx.lookup_current()
+            .and_then(|current_span| cx.span_scope(&current_span.id()))
+            .and_then(|scope| scope.from_root().next())
+            .and_then(|span| {
+                (span.name() == test_native_br::RESTORE_KEYSPACE_SPAN_NAME).then_some(())
+            })
+            .is_some()
+    });
+    tracing_subscriber::registry()
+        .with(fmt_layer)
+        // .with(filter)
+        .with(restore_filter)
+        .init();
+
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
         data_path,
@@ -186,9 +203,9 @@ fn test_random_all() {
     });
 
     // Verify.
-    reload_handle
-        .modify(|filter| *filter = EnvFilter::from_env(TRACING_LOG_ENV))
-        .unwrap();
+    // reload_handle
+    //     .modify(|filter| *filter = EnvFilter::from_env(TRACING_LOG_ENV))
+    //     .unwrap();
     info!("verify cluster");
     let verified_records_count = runtime.block_on(verify_cluster(&mut cluster));
 

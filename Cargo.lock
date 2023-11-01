@@ -1105,7 +1105,7 @@ dependencies = [
  "js-sys",
  "num-traits",
  "serde",
- "time",
+ "time 0.1.43",
  "wasm-bindgen",
  "winapi 0.3.9",
 ]
@@ -1801,6 +1801,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "deranged"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f32d04922c60427da6f9fef14d042d9edddef64cb9d4ce0d64d0685fbeb1fd3"
+
+[[package]]
 name = "derivative"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2043,7 +2049,7 @@ dependencies = [
  "tempfile",
  "tikv_alloc",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "toml",
  "tracker",
  "txn_types",
@@ -3499,7 +3505,7 @@ dependencies = [
  "tidb_query_common",
  "tikv_alloc",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tokio",
  "tracker",
  "txn_types",
@@ -5294,7 +5300,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tracker",
 ]
 
@@ -5360,7 +5366,7 @@ dependencies = [
  "tidb_query_datatype",
  "tikv_alloc",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tokio",
  "tracker",
  "txn_types",
@@ -5401,7 +5407,7 @@ dependencies = [
  "test_pd",
  "test_util",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tracker",
  "txn_types",
  "yatp",
@@ -5843,7 +5849,7 @@ dependencies = [
  "thiserror",
  "tikv_alloc",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tokio",
  "txn_types",
  "uuid 0.8.2",
@@ -7364,7 +7370,7 @@ dependencies = [
  "slog-global",
  "tempfile",
  "tikv_util",
- "time",
+ "time 0.1.43",
 ]
 
 [[package]]
@@ -7454,12 +7460,13 @@ dependencies = [
  "tikv",
  "tikv_kv",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tipb",
  "tipb_helper",
  "tokio",
  "toml",
  "tracing",
+ "tracing-appender",
  "tracing-subscriber",
  "txn_types",
  "uuid 0.8.2",
@@ -7554,7 +7561,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "yatp",
 ]
 
@@ -7658,7 +7665,7 @@ dependencies = [
  "tidb_query_common",
  "tidb_query_datatype",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tipb",
  "tipb_helper",
  "twoway",
@@ -7785,7 +7792,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_kv",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tipb",
  "tokio",
  "tokio-openssl",
@@ -7803,7 +7810,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.2.0"
-source = "git+https://github.com/pingyu/client-rust.git?branch=trace-scan#74df9f3fed9fbb4931bb19c6f6deb8ddd3dc2379"
+source = "git+https://github.com/pingyu/client-rust.git?branch=trace-scan#bab9d01b2882209a7bb7143556fd1c07939afbb8"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -7873,7 +7880,7 @@ dependencies = [
  "tikv",
  "tikv_alloc",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tokio",
  "toml",
  "txn_types",
@@ -7921,7 +7928,7 @@ dependencies = [
  "serde_json",
  "server",
  "tikv",
- "time",
+ "time 0.1.43",
  "toml",
 ]
 
@@ -8085,7 +8092,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tikv_alloc",
- "time",
+ "time 0.1.43",
  "tokio",
  "tokio-executor",
  "tokio-timer",
@@ -8104,6 +8111,34 @@ checksum = "ca8a50ef2360fbd1eeb0ecd46795a87a19024eb4b53c5dc916ca1fd95fe62438"
 dependencies = [
  "libc 0.2.132",
  "winapi 0.3.9",
+]
+
+[[package]]
+name = "time"
+version = "0.3.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0fdd63d58b18d663fbdf70e049f00a22c8e42be082203be7f26589213cd75ea"
+dependencies = [
+ "deranged",
+ "itoa 1.0.6",
+ "serde",
+ "time-core",
+ "time-macros",
+]
+
+[[package]]
+name = "time-core"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7300fbefb4dadc1af235a9cef3737cea692a9d97e1b9cbcd4ebdae6f8868e6fb"
+
+[[package]]
+name = "time-macros"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb71511c991639bb078fd5bf97757e03914361c48100d52878b8e52b46fb92cd"
+dependencies = [
+ "time-core",
 ]
 
 [[package]]
@@ -8436,6 +8471,17 @@ dependencies = [
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-appender"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09d48f71a791638519505cefafe162606f706c25592e4bde4d97600c0195312e"
+dependencies = [
+ "crossbeam-channel",
+ "time 0.3.25",
+ "tracing-subscriber",
 ]
 
 [[package]]
