@@ -25,7 +25,9 @@ use pd_client::RpcClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
-use tikv::coprocessor::remote_dispatcher::decode_remote_cop_request;
+use tikv::{
+    coprocessor::remote_dispatcher::decode_remote_cop_request, server::status_server::StatusServer,
+};
 use tikv_util::{
     error, info,
     metrics::{dump, dump_to},
@@ -117,6 +119,9 @@ where
                         }
                         "/load_data" => load_data::handle_load_data(load_manager, req).await,
                         "/metrics" => handle_get_metrics(req).await,
+                        "/debug/pprof/profile" => {
+                            StatusServer::<u8, u8>::dump_cpu_prof_to_resp(req).await
+                        }
                         native_br::BACKUPS_API_PATH => {
                             native_br::handle_backup(br_manager, req).await
                         }
