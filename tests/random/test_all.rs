@@ -68,7 +68,7 @@ fn test_random_all() {
         .with_writer(non_blocking)
         .with_file(false)
         .with_line_number(true)
-        .with_span_events(FmtSpan::ACTIVE);
+        .with_span_events(FmtSpan::ACTIVE | FmtSpan::NEW | FmtSpan::CLOSE);
     // let filter = EnvFilter::from_default_env();
     // let (filter, reload_handle) = tracing_subscriber::reload::Layer::new(filter);
     let restore_filter = tracing_subscriber::filter::dynamic_filter_fn(|metadata, cx| {
