@@ -149,6 +149,13 @@ pub struct TaskContext {
     pub encryption_key: Option<EncryptionKey>,
 }
 
+enum LoadDataWorkerState {
+    BuildingSST=10,
+    UploadedSST=50,
+    IngestingSST=80,
+    IngestedSST=100,
+}
+
 #[derive(Clone)]
 pub struct LoadTaskScheduler {
     pub sender: Sender<LoadTaskMsg>,
