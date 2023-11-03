@@ -573,6 +573,7 @@ impl LoadTaskWorker {
             );
         }
         info!("{} finish build", self.task_ctx.task_id);
+        // TODO(ystaticy) persistence checkpoint (UploadedSST => IngestingSST)
         self.ingest(sst_metas, mem::take(&mut merge_iter.duplicated_entries))
     }
 
