@@ -41,10 +41,7 @@ use tikv_util::{
     warn,
 };
 
-use crate::{
-    error::{Error, Result},
-    kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
-};
+use crate::{checkpoint::check_point_storage::CheckPointStorage, error::{Error, Result}, kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta}};
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
@@ -78,6 +75,7 @@ pub struct LoadTaskWorker {
     cached_file_ids: Vec<u64>,
     file_tx: Sender<Result<KvPairsReader>>,
     file_rx: Receiver<Result<KvPairsReader>>,
+    check_point_store: dyn CheckPointStorage,
 }
 
 pub enum LoadTaskMsg {
@@ -512,7 +510,7 @@ impl LoadTaskWorker {
             self.scheduler.set_finished(vec![]);
             return Ok(());
         }
-
+        // TODO(ystaticy) persistence checkpoint (BuildingSST)
         info!("{} start build", self.task_ctx.task_id);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
