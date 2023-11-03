@@ -338,12 +338,8 @@ impl GcWorker {
         store: Store,
         security_mgr: Arc<SecurityManager>,
     ) -> Result<Vec<(u64, Vec<u64>)>> {
-        let uri = security_mgr
-            .build_uri(format!("{}/kvengine/files", &store.status_address))
-            .unwrap();
-        let client = security_mgr
-            .http_client(hyper::Client::builder())
-            .map_err(|e| Error::Other(e.to_string().into()))?;
+        let uri = security_mgr.build_uri(format!("{}/kvengine/files", &store.status_address))?;
+        let client = security_mgr.http_client(hyper::Client::builder())?;
         let resp = client
             .get(uri)
             .await

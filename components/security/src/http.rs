@@ -10,11 +10,10 @@ use tikv_util::Either;
 
 use crate::SecurityManager;
 
+pub type Result<T> = std::result::Result<T, Box<dyn Error + Sync + Send>>;
+
 impl SecurityManager {
-    pub fn acceptor(
-        &self,
-        incoming: AddrIncoming,
-    ) -> Result<Either<AddrIncoming, TlsAcceptor>, Box<dyn Error>> {
+    pub fn acceptor(&self, incoming: AddrIncoming) -> Result<Either<AddrIncoming, TlsAcceptor>> {
         if self.cfg.ca_path.is_empty() {
             Ok(Either::Left(incoming))
         } else {
@@ -22,7 +21,7 @@ impl SecurityManager {
         }
     }
 
-    pub fn build_uri<T: AsRef<str>>(&self, rest: T) -> Result<Uri, Box<dyn Error>> {
+    pub fn build_uri<T: AsRef<str>>(&self, rest: T) -> Result<Uri> {
         let scheme = if self.cfg.ca_path.is_empty() {
             "http"
         } else {
@@ -31,7 +30,7 @@ impl SecurityManager {
         Ok(Uri::try_from(format!("{}://{}", scheme, rest.as_ref()))?)
     }
 
-    fn tls_acceptor(&self, incoming: AddrIncoming) -> Result<TlsAcceptor, Box<dyn Error>> {
+    fn tls_acceptor(&self, incoming: AddrIncoming) -> Result<TlsAcceptor> {
         let ca = load_root_store(&self.cfg.ca_path)?;
         let cert = load_certs(&self.cfg.cert_path)?;
         let key = load_key(&self.cfg.key_path)?;
@@ -51,7 +50,7 @@ impl SecurityManager {
     pub fn http_client(
         &self,
         client_builder: hyper::client::Builder,
-    ) -> Result<hyper::Client<HttpsConnector<HttpConnector>>, Box<dyn Error>> {
+    ) -> Result<hyper::Client<HttpsConnector<HttpConnector>>> {
         if self.cfg.ca_path.is_empty() {
             Ok(client_builder.build(
                 HttpsConnectorBuilder::new()

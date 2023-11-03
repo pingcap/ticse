@@ -122,7 +122,7 @@ pub fn restore_keyspace_with_cfg(
     truncate_ts: Option<u64>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
 ) -> Result<RestoredKeyspace> {
-    let pd_control = PdControl::new(config.pd.clone(), config.security.clone())?;
+    let pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     let keyspace_id = {
         let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
         assert_eq!(keyspace_name, keyspace.name);
@@ -1970,9 +1970,7 @@ async fn request_restore_snapshot(
         let tag = ShardTag::new(store.get_id(), IdVer::new(cs.shard_id, cs.shard_ver));
 
         let security_mgr = pd_client.get_security_mgr();
-        let uri = security_mgr
-            .build_uri(format!("{}/restore-shard", &store.status_address))
-            .unwrap();
+        let uri = security_mgr.build_uri(format!("{}/restore-shard", &store.status_address))?;
         let req = Request::post(uri)
             .body(Body::from(post_data.clone()))
             .unwrap();

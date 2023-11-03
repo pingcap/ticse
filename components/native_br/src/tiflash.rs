@@ -32,12 +32,10 @@ async fn get_tiflash_keyspace_status(
     store: Store,
     security_mgr: Arc<SecurityManager>,
 ) -> Result<TiFlashSycnRegionResp> {
-    let uri = security_mgr
-        .build_uri(format!(
-            "{}/tiflash/sync-region/keyspace/{}",
-            &store.status_address, keyspace_id
-        ))
-        .unwrap();
+    let uri = security_mgr.build_uri(format!(
+        "{}/tiflash/sync-region/keyspace/{}",
+        &store.status_address, keyspace_id
+    ))?;
     let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
     match send_request_to_store(req, &store, security_mgr).await {
         Ok(resp) => Ok(serde_json::from_slice(&resp).unwrap()),

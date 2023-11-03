@@ -873,9 +873,7 @@ async fn ingest_files_to_leader(
     mut leader: metapb::Peer,
 ) -> Result<()> {
     let security_mgr = pd.get_security_mgr();
-    let http_client = security_mgr
-        .http_client(hyper::Client::builder())
-        .map_err(|e| Error::Other(format!("{}", e).into()))?;
+    let http_client = security_mgr.http_client(hyper::Client::builder())?;
     // Loop for retry on "not leader".
     loop {
         let store = get_leader_store(
@@ -884,13 +882,11 @@ async fn ingest_files_to_leader(
             Some(&leader),
         )
         .await?;
-        let uri = security_mgr
-            .build_uri(format!(
-                "{}/ingest_files?cluster_id={}",
-                &store.status_address,
-                pd.get_cluster_id().unwrap()
-            ))
-            .unwrap();
+        let uri = security_mgr.build_uri(format!(
+            "{}/ingest_files?cluster_id={}",
+            &store.status_address,
+            pd.get_cluster_id().unwrap()
+        ))?;
         let body = cs.write_to_bytes().unwrap();
         let req = Request::post(uri).body(Body::from(body))?;
         let resp = http_client.request(req).await?;
@@ -928,9 +924,7 @@ async fn get_shard_meta(
     timeout: Duration,
 ) -> Result<kvenginepb::ChangeSet> {
     let security_mgr = pd.get_security_mgr();
-    let http_client = security_mgr
-        .http_client(hyper::Client::builder())
-        .map_err(|e| Error::Other(box_err!("{}", e)))?;
+    let http_client = security_mgr.http_client(hyper::Client::builder())?;
     let start_time = Instant::now_coarse();
     let mut retry = 0;
     loop {
@@ -967,12 +961,10 @@ async fn get_shard_meta(
             continue;
         }
         let store = store_res.unwrap();
-        let uri = security_mgr
-            .build_uri(format!(
-                "{}/kvengine/meta/{}",
-                &store.status_address, shard_id
-            ))
-            .unwrap();
+        let uri = security_mgr.build_uri(format!(
+            "{}/kvengine/meta/{}",
+            &store.status_address, shard_id
+        ))?;
         let req = Request::get(uri).body(Body::from(""))?;
         match http_client.request(req).await {
             Ok(resp) => {

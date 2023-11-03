@@ -21,7 +21,7 @@ use security::{SecurityConfig, SecurityManager};
 use slog_global::error;
 use tikv_util::{box_err, codec::bytes::decode_bytes, info};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
 
@@ -74,9 +74,7 @@ pub async fn send_request_to_store(
     store: &Store,
     security_mgr: Arc<SecurityManager>,
 ) -> Result<Bytes> {
-    let client = security_mgr
-        .http_client(hyper::Client::builder())
-        .map_err(|e| Error::Other(e.to_string().into()))?;
+    let client = security_mgr.http_client(hyper::Client::builder())?;
     let resp = client.request(req).await;
     if let Err(err) = resp {
         error!(
@@ -241,12 +239,10 @@ async fn fetch_rfengine_wal_chunk(
     end_off: u64,
     security_mgr: Arc<SecurityManager>,
 ) -> Result<Bytes> {
-    let uri = security_mgr
-        .build_uri(format!(
-            "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
-            &store.status_address, epoch_id, start_off, end_off
-        ))
-        .unwrap();
+    let uri = security_mgr.build_uri(format!(
+        "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
+        &store.status_address, epoch_id, start_off, end_off
+    ))?;
     let req = Request::get(uri).body(Body::empty()).unwrap();
     send_request_to_store(req, &store, security_mgr).await
 }

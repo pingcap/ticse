@@ -1134,7 +1134,7 @@ fn get_store_regions(
         }
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let pd_control = PdControl::new(conf.pd.clone(), conf.security.clone()).unwrap();
+    let pd_control = PdControl::new(conf.pd.clone(), pd.get_security_mgr()).unwrap();
     let max_store_down_time_secs = match rt.block_on(pd_control.get_config()) {
         Ok(pd_config) => {
             if !pd_config.schedule.max_store_down_time.is_empty() {
