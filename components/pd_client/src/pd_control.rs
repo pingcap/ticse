@@ -14,9 +14,9 @@ use crate::Config;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
-const PD_CONFIG_PATH: &str = "/pd/api/v1/config";
-const PD_REGIONS_STORE_PATH: &str = "/pd/api/v1/regions/store";
-const PD_KEYSPACE_PATH: &str = "/pd/api/v2/keyspaces";
+const PD_CONFIG_PATH: &str = "pd/api/v1/config";
+const PD_REGIONS_STORE_PATH: &str = "pd/api/v1/regions/store";
+const PD_KEYSPACE_PATH: &str = "pd/api/v2/keyspaces";
 const PD_PLACEMENT_RULE_GROUP_PATH: &str = "pd/api/v1/config/placement-rule";
 const PD_PLACEMENT_RULE_PATH: &str = "pd/api/v1/config/rule";
 const TIFLASH_GROUP: &str = "tiflash";
@@ -70,9 +70,7 @@ impl PdControl {
         let client = self.security_mgr.http_client(hyper::Client::builder())?;
         let mut err = None;
         for endpoint in self.endpoints.iter() {
-            let uri = self
-                .security_mgr
-                .build_uri(format!("{}/{}", endpoint, path))?;
+            let uri = self.security_mgr.build_uri(format!("{endpoint}/{path}"))?;
             let req = Request::builder()
                 .method(method.clone())
                 .uri(uri)
