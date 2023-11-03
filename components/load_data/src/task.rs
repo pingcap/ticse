@@ -30,6 +30,7 @@ use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
+use security::SecurityConfig;
 use tidb_query_datatype::codec::table;
 use tikv_util::{
     box_err,
@@ -41,10 +42,7 @@ use tikv_util::{
     warn,
 };
 
-use crate::{
-    error::{Error, Result},
-    kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
-};
+use crate::{checkpoint::check_point_storage::{CheckPointStorage,TiKVCheckPointStorage}, error::{Error, Result}, kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta}};
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
@@ -78,6 +76,8 @@ pub struct LoadTaskWorker {
     cached_file_ids: Vec<u64>,
     file_tx: Sender<Result<KvPairsReader>>,
     file_rx: Receiver<Result<KvPairsReader>>,
+    load_data_state_machine: LoadDataStateMachine,
+    check_point_store: Box<dyn CheckPointStorage>,
 }
 
 pub enum LoadTaskMsg {
@@ -137,6 +137,8 @@ pub struct LoadDataContext {
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub max_in_mem_size: usize,
     pub master_key: MasterKey,
+    pub pd_config:pd_client::Config,
+    pub security_config:SecurityConfig,
 }
 
 #[derive(Clone)]
@@ -149,45 +151,74 @@ pub struct TaskContext {
     pub encryption_key: Option<EncryptionKey>,
 }
 
-enum LoadDataWorkerState {
+#[derive(Clone, Copy,Debug,Serialize, Deserialize)]
+pub enum LoadDataWorkerState {
     BuildingSST=10,
     UploadedSST=50,
     IngestingSST=80,
     IngestedSST=100,
 }
-struct LoadDataStateMachine {
+impl PartialEq for LoadDataWorkerState {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (LoadDataWorkerState::BuildingSST, LoadDataWorkerState::BuildingSST)
+            | (LoadDataWorkerState::UploadedSST, LoadDataWorkerState::UploadedSST)
+            | (LoadDataWorkerState::IngestingSST, LoadDataWorkerState::IngestingSST)
+            | (LoadDataWorkerState::IngestedSST, LoadDataWorkerState::IngestedSST) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct LoadDataStateMachine {
     state: LoadDataWorkerState,
 }
 
 impl LoadDataStateMachine {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         LoadDataStateMachine {
             state: LoadDataWorkerState::BuildingSST,
         }
     }
 
-    fn transition(&mut self) {
+    fn transition(&mut self,new_state:LoadDataWorkerState) -> LoadDataWorkerState {
+        if !self.checkState(new_state) {
+            error!("check point check failed")
+        }
+        self.state = new_state;
+        return new_state;
+    }
+
+    fn checkState(&mut self,new_state:LoadDataWorkerState) -> bool {
+        let mut expert_state =LoadDataWorkerState::UploadedSST;
         match self.state {
             LoadDataWorkerState::BuildingSST => {
                 info!("[check point]Transition from BuildingSST to UploadedSST");
-                self.state = LoadDataWorkerState::UploadedSST;
+                expert_state=LoadDataWorkerState::UploadedSST;
             }
             LoadDataWorkerState::UploadedSST => {
                 info!("[check point]Transition from UploadedSST to IngestingSST");
-                self.state = LoadDataWorkerState::IngestingSST;
+                 expert_state=LoadDataWorkerState::IngestingSST;
             }
             LoadDataWorkerState::IngestingSST => {
                 info!("[check point]Transition from IngestingSST to IngestedSST");
-                self.state = LoadDataWorkerState::IngestedSST;
+                expert_state=LoadDataWorkerState::IngestedSST;
             }
             LoadDataWorkerState::IngestedSST => {
                 info!("[check point]Transition from IngestingSST to IngestedSST");
-                self.state = LoadDataWorkerState::IngestedSST;
+                expert_state=LoadDataWorkerState::IngestedSST;
             }
         }
+
+        if new_state!=expert_state {
+            return false
+        }
+
+        return true;
     }
 
-    fn get_state(&self) -> &LoadDataWorkerState {
+    pub fn get_state(&self) -> &LoadDataWorkerState {
         &self.state
     }
 }
@@ -275,8 +306,8 @@ impl LoadTaskWorker {
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
         Self {
             config,
-            ctx: context,
-            task_ctx,
+            ctx: context.clone(),
+            task_ctx:task_ctx.clone(),
             task_dir,
             kv_pairs: vec![],
             in_mem_size: 0,
@@ -289,6 +320,8 @@ impl LoadTaskWorker {
             cached_file_ids: vec![],
             file_tx,
             file_rx,
+            load_data_state_machine:LoadDataStateMachine::new(),
+            check_point_store:Box::new(TiKVCheckPointStorage::new(task_ctx.clone(),context.pd_config.clone(),context.security_config.clone())),  // todo(ystaticy) init check point storage by config.
         }
     }
 
@@ -512,7 +545,8 @@ impl LoadTaskWorker {
             self.scheduler.set_finished(vec![]);
             return Ok(());
         }
-
+        // TODO(ystaticy) persistence checkpoint (BuildingSST)
+        self.check_point_store.update_check_point_msg(self.load_data_state_machine.transition(LoadDataWorkerState::BuildingSST));
         info!("{} start build", self.task_ctx.task_id);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -573,6 +607,8 @@ impl LoadTaskWorker {
             );
         }
         info!("{} finish build", self.task_ctx.task_id);
+        // TODO(ystaticy) persistence checkpoint (UploadedSST => IngestingSST)
+        self.check_point_store.update_check_point_msg(self.load_data_state_machine.transition(LoadDataWorkerState::IngestingSST));
         self.ingest(sst_metas, mem::take(&mut merge_iter.duplicated_entries))
     }
 

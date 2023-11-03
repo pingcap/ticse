@@ -6,3 +6,4 @@ mod error;
 pub use error::*;
 mod kv;
 pub mod task;
+pub mod checkpoint;

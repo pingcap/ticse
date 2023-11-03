@@ -14,7 +14,8 @@ use load_data::task::{
     LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
     LoadTaskWorker, TaskContext,
 };
-use pd_client::PdClient;
+use pd_client::{Config, PdClient};
+use security::SecurityConfig;
 
 use crate::{
     common::{get_body, get_u64_param, make_response},
@@ -220,6 +221,8 @@ impl LoadDataManager {
         master_key: MasterKey,
         worker_scaler: Option<WorkerScaler>,
         worker_scaler_conf: WorkerScalerConfig,
+        pd_config: Config,
+        security_config: SecurityConfig,
     ) -> Self {
         let config = LoadDataConfig::default();
         let context = LoadDataContext {
@@ -229,6 +232,8 @@ impl LoadDataManager {
             runtime,
             max_in_mem_size,
             master_key,
+            pd_config,
+            security_config
         };
         Self {
             running_tasks: Arc::new(dashmap::DashMap::default()),

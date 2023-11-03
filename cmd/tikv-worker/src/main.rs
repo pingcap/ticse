@@ -283,6 +283,8 @@ fn main() {
         master_key.clone(),
         worker_scaler_opt,
         config.worker_scaler.clone(),
+        config.clone().pd,
+        config.clone().security,
     ));
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
