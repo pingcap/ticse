@@ -1265,6 +1265,13 @@ mod tests {
 
     #[test]
     fn test_load_data_worker_state() {
-        info!("aa")
+        let mut sm = LoadDataStateMachine::new();
+        assert_eq!(LoadDataWorkerState::BuildingSST,sm.state);
+        sm.transition();
+        assert_eq!(LoadDataWorkerState::UploadedSST,sm.state);
+        sm.transition();
+        assert_eq!(LoadDataWorkerState::IngestingSST,sm.state);
+        sm.transition();
+        assert_eq!(LoadDataWorkerState::IngestedSST,sm.state);
     }
 }
