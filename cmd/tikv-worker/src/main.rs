@@ -275,7 +275,7 @@ fn main() {
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path);
 
-    let ctx = server::Context {
+    let ctx = Arc::new(server::Context {
         compression_lvl,
         s3fs: s3fs.clone(),
         cache_fs: cache_fs.clone(),
@@ -284,7 +284,7 @@ fn main() {
         br_manager,
         master_key: master_key.clone(),
         quota_limiter: Arc::new(QuotaLimiter::default()),
-    };
+    });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx, acceptor);
 

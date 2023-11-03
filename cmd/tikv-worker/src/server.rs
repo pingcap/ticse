@@ -67,7 +67,7 @@ macro_rules! start_serve {
 }
 
 pub(crate) fn start<I, C>(
-    ctx: Context,
+    ctx: Arc<Context>,
     builder: hyper::server::Builder<I>,
 ) -> Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin>
 where
@@ -76,24 +76,18 @@ where
     I::Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let server = builder.serve(make_service_fn(move |_| {
-        let compression_lvl = ctx.compression_lvl;
-        let s3fs = ctx.s3fs.clone();
-        let cache_fs = ctx.cache_fs.clone();
-        let load_manager = ctx.load_manager.clone();
-        let br_manager = ctx.br_manager.clone();
-        let pd = ctx.pd.clone();
-        let master_key = ctx.master_key.clone();
-        let quota_limiter = ctx.quota_limiter.clone();
+        let ctx = ctx.clone();
         async move {
             // Create a status service.
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
-                let s3fs = s3fs.clone();
-                let cache_fs = cache_fs.clone();
-                let load_manager = load_manager.clone();
-                let br_manager = br_manager.clone();
-                let pd = pd.clone();
-                let master_key = master_key.clone();
-                let quota_limiter = quota_limiter.clone();
+                let compression_lvl = ctx.compression_lvl;
+                let s3fs = ctx.s3fs.clone();
+                let cache_fs = ctx.cache_fs.clone();
+                let load_manager = ctx.load_manager.clone();
+                let br_manager = ctx.br_manager.clone();
+                let pd = ctx.pd.clone();
+                let master_key = ctx.master_key.clone();
+                let quota_limiter = ctx.quota_limiter.clone();
                 async move {
                     let path = req.uri().path().to_owned();
                     match path.as_ref() {
