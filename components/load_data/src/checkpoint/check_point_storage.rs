@@ -1,5 +1,5 @@
 
-const CHECKPOINTTiKVPREFIX:String='e';
+const CHECKPOINTTiKVPREFIX:char='e';
 // CheckPointStorage is the interface for check point persistence.
 pub(crate) trait CheckPointStorage{
 
