@@ -75,7 +75,7 @@ pub struct LoadTaskWorker {
     cached_file_ids: Vec<u64>,
     file_tx: Sender<Result<KvPairsReader>>,
     file_rx: Receiver<Result<KvPairsReader>>,
-    check_point_store: dyn CheckPointStorage,
+    check_point_store: Arc<dyn CheckPointStorage>, 
 }
 
 pub enum LoadTaskMsg {
