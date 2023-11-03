@@ -1,7 +1,7 @@
 
 const CHECKPOINTTiKVPREFIX:char='e';
 // CheckPointStorage is the interface for check point persistence.
-pub(crate) trait CheckPointStorage{
+pub(crate) trait CheckPointStorage : Send {
 
     fn createCheckPointMsg(&self);
 
