@@ -80,14 +80,7 @@ where
         async move {
             // Create a status service.
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
-                let compression_lvl = ctx.compression_lvl;
-                let s3fs = ctx.s3fs.clone();
-                let cache_fs = ctx.cache_fs.clone();
-                let load_manager = ctx.load_manager.clone();
-                let br_manager = ctx.br_manager.clone();
-                let pd = ctx.pd.clone();
-                let master_key = ctx.master_key.clone();
-                let quota_limiter = ctx.quota_limiter.clone();
+                let ctx = ctx.clone();
                 async move {
                     let path = req.uri().path().to_owned();
                     match path.as_ref() {
@@ -96,34 +89,48 @@ where
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
                         "/compact" => {
-                            let allocator = Arc::new(PdIdAllocator::new(pd));
+                            let allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
                             kvengine::handle_remote_compaction(
-                                s3fs,
+                                ctx.s3fs.clone(),
                                 req,
-                                compression_lvl,
+                                ctx.compression_lvl,
                                 allocator,
-                                master_key,
+                                ctx.master_key.clone(),
                             )
                             .await
                         }
-                        "/analyze" => handle_remote_analysis(cache_fs, req, master_key).await,
-                        "/coprocessor" => {
-                            handle_remote_coprocessor(cache_fs, req, master_key, quota_limiter)
-                                .await
+                        "/analyze" => {
+                            handle_remote_analysis(
+                                ctx.cache_fs.clone(),
+                                req,
+                                ctx.master_key.clone(),
+                            )
+                            .await
                         }
-                        "/load_data" => load_data::handle_load_data(load_manager, req).await,
+                        "/coprocessor" => {
+                            handle_remote_coprocessor(
+                                ctx.cache_fs.clone(),
+                                req,
+                                ctx.master_key.clone(),
+                                ctx.quota_limiter.clone(),
+                            )
+                            .await
+                        }
+                        "/load_data" => {
+                            load_data::handle_load_data(ctx.load_manager.clone(), req).await
+                        }
                         "/metrics" => handle_get_metrics(req).await,
                         "/debug/pprof/profile" => {
                             StatusServer::<u8, u8>::dump_cpu_prof_to_resp(req).await
                         }
                         native_br::BACKUPS_API_PATH => {
-                            native_br::handle_backup(br_manager, req).await
+                            native_br::handle_backup(ctx.br_manager.clone(), req).await
                         }
                         path if path.starts_with(native_br::RESTORE_KEYSPACE_API_PATH) => {
-                            native_br::handle_restore_keyspace(br_manager, req).await
+                            native_br::handle_restore_keyspace(ctx.br_manager.clone(), req).await
                         }
                         path if path.starts_with(native_br::WHITELIST_API_PATH) => {
-                            native_br::handle_native_br_whitelist(br_manager, req).await
+                            native_br::handle_native_br_whitelist(ctx.br_manager.clone(), req).await
                         }
                         _ => Ok(hyper::Response::builder()
                             .status(404)
