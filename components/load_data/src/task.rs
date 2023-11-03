@@ -1262,4 +1262,9 @@ mod tests {
             assert_eq!(res.is_ok(), expect_is_ok, "case {}: {:?}", idx, res);
         }
     }
+
+    #[test]
+    fn test_load_data_worker_state() {
+        info!("aa")
+    }
 }
