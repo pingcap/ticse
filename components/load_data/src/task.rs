@@ -155,6 +155,42 @@ enum LoadDataWorkerState {
     IngestingSST=80,
     IngestedSST=100,
 }
+struct LoadDataStateMachine {
+    state: LoadDataWorkerState,
+}
+
+impl LoadDataStateMachine {
+    fn new() -> Self {
+        LoadDataStateMachine {
+            state: LoadDataWorkerState::BuildingSST,
+        }
+    }
+
+    fn transition(&mut self) {
+        match self.state {
+            LoadDataWorkerState::BuildingSST => {
+                info!("[check point]Transition from BuildingSST to UploadedSST");
+                self.state = LoadDataWorkerState::UploadedSST;
+            }
+            LoadDataWorkerState::UploadedSST => {
+                info!("[check point]Transition from UploadedSST to IngestingSST");
+                self.state = LoadDataWorkerState::IngestingSST;
+            }
+            LoadDataWorkerState::IngestingSST => {
+                info!("[check point]Transition from IngestingSST to IngestedSST");
+                self.state = LoadDataWorkerState::IngestedSST;
+            }
+            LoadDataWorkerState::IngestedSST => {
+                info!("[check point]Transition from IngestingSST to IngestedSST");
+                self.state = LoadDataWorkerState::IngestedSST;
+            }
+        }
+    }
+
+    fn get_state(&self) -> &LoadDataWorkerState {
+        &self.state
+    }
+}
 
 #[derive(Clone)]
 pub struct LoadTaskScheduler {
