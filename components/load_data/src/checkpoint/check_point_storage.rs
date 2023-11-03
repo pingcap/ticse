@@ -2,32 +2,31 @@
 const CHECKPOINTTiKVPREFIX:char='e';
 // CheckPointStorage is the interface for check point persistence.
 pub(crate) trait CheckPointStorage : Send {
+    fn create_check_point_msg(&self);
 
-    fn createCheckPointMsg(&self);
+    fn update_check_point_msg(&self);
 
-    fn updateCheckPointMsg(&self);
+    fn load_check_point_msg(&self);
 
-    fn loadCheckPointMsg(&self);
-
-    fn archiveCheckPointMsg(&self);
+    fn archive_check_point_msg(&self);
 }
 
 pub struct TiKVCheckPointStorage;
 
 impl CheckPointStorage for TiKVCheckPointStorage {
-    fn createCheckPointMsg(&self){
-
+    fn create_check_point_msg(&self){
+        self.update_check_point_msg()
     }
 
-    fn updateCheckPointMsg(&self){
-
+    fn update_check_point_msg(&self){
+        // TODO(ystaticy) impl by tikv
     }
 
-    fn loadCheckPointMsg(&self){
-
+    fn load_check_point_msg(&self){
+        // TODO(ystaticy) impl by tikv
     }
 
-    fn archiveCheckPointMsg(&self){
-
+    fn archive_check_point_msg(&self){
+        // TODO(ystaticy) impl by tikv
     }
 }

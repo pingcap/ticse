@@ -512,6 +512,7 @@ impl LoadTaskWorker {
             return Ok(());
         }
         // TODO(ystaticy) persistence checkpoint (BuildingSST)
+        self.check_point_store.update_check_point_msg();
         info!("{} start build", self.task_ctx.task_id);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -573,6 +574,7 @@ impl LoadTaskWorker {
         }
         info!("{} finish build", self.task_ctx.task_id);
         // TODO(ystaticy) persistence checkpoint (UploadedSST => IngestingSST)
+        self.check_point_store.update_check_point_msg();
         self.ingest(sst_metas, mem::take(&mut merge_iter.duplicated_entries))
     }
 
