@@ -134,7 +134,7 @@ pub struct RfEngineCore {
 
     pub(crate) lightweight: bool,
 
-    dfs_worker_healthy: Arc<AtomicBool>,
+    _lock: fslock::LockFile, // hold lock to avoid release
 }
 
 pub(crate) struct WorkerHandle {
@@ -153,6 +153,14 @@ impl RfEngineCore {
         let compression_threshold = cfg.batch_compression_threshold.0 as usize;
         let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
         init_wal_files(dir, wal_sync_dir.as_ref())?;
+
+        // Lock the rfengine directory to prevent concurrent opening.
+        let lock_path = dir.join("LOCK");
+        let mut lock = fslock::LockFile::open(&lock_path)?;
+        if !lock.try_lock()? {
+            panic!("rfengine lock failed, maybe already used by another process");
+        }
+
         let engine_id = Arc::new(AtomicU64::new(0));
         let manifest = Manifest::open(dir, engine_id.clone())?;
         let (tx, rx) = tikv_util::mpsc::unbounded();
@@ -180,7 +188,7 @@ impl RfEngineCore {
             }),
             engine_id,
             lightweight: cfg.lightweight_backup,
-            dfs_worker_healthy: dfs_worker_healthy.clone(),
+            _lock: lock,
         };
         let async_offset = en.load(&manifest)?;
         {
@@ -523,10 +531,6 @@ impl RfEngineCore {
         self.engine_id.load(Ordering::Acquire)
     }
 
-    pub fn is_dfs_worker_healthy(&self) -> bool {
-        self.dfs_worker_healthy.load(Ordering::Acquire)
-    }
-
     pub fn get_region_peer_map(&self) -> HashMap<u64, u64> {
         let mut region_to_peer = HashMap::with_capacity(self.peers.len());
         let mut id_pairs = Vec::with_capacity(self.peers.len());
@@ -619,26 +623,6 @@ impl RfEngineCore {
             task.file_off = writer.file_off;
         }
         self.task_sender.send(Task::Backup(task)).unwrap();
-    }
-
-    pub fn lightweight_backup(&self) -> Result<StoreBackupMeta> {
-        // Do not allow lightweight backup if dfs worker unhealthy.
-        if !self.is_dfs_worker_healthy() {
-            return Err(Error::Other("dfs worker unhelathy".to_string()));
-        }
-        let engine_id = self.get_engine_id();
-        let writer = self.writer.lock().unwrap();
-        let wal_epoch = writer.epoch_id;
-        let file_off = writer.file_off;
-        drop(writer);
-        let mut backup_meta = StoreBackupMeta::default();
-        backup_meta.set_store_id(engine_id);
-        backup_meta.set_epoch(wal_epoch);
-        backup_meta.set_offset(file_off);
-        RFENGINE_BACKUP_COUNTER
-            .with_label_values(&["lightweight_success"])
-            .inc();
-        Ok(backup_meta)
     }
 
     pub(crate) fn is_async_wal_enabled(&self) -> bool {
