@@ -1727,16 +1727,21 @@ impl Peer {
     }
 }
 
+// wrap in `Option` to reduce memory usage, as in most time there should be no
+// error.
 #[derive(Default)]
-pub struct PreprocessErrors(HashMap<(u64 /* term */, u64 /* index */), Error>);
+pub struct PreprocessErrors(Option<HashMap<(u64 /* term */, u64 /* index */), Error>>);
 
 impl PreprocessErrors {
     pub fn insert_error(&mut self, term: u64, index: u64, err: Error) {
-        self.0.insert((term, index), err);
+        if self.0.is_none() {
+            self.0 = Some(HashMap::default());
+        }
+        self.0.as_mut().unwrap().insert((term, index), err);
     }
 
     pub fn take_error(&mut self, term: u64, index: u64) -> Option<Error> {
-        self.0.remove(&(term, index))
+        self.0.as_mut().and_then(|m| m.remove(&(term, index)))
     }
 }
 
