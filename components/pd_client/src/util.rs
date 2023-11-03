@@ -24,17 +24,18 @@ use grpcio::{
 use kvproto::{
     metapb::BucketStats,
     pdpb::{
-        ErrorType, GetMembersRequest, GetMembersResponse, Member, PdClient as PdClientStub,
-        RegionHeartbeatRequest, RegionHeartbeatResponse, ReportBucketsRequest,
-        ReportBucketsResponse, ResponseHeader,
+        ErrorType, GetClusterInfoRequest, GetMembersRequest, GetMembersResponse, Member,
+        PdClient as PdClientStub, RegionHeartbeatRequest, RegionHeartbeatResponse,
+        ReportBucketsRequest, ReportBucketsResponse, ResponseHeader,
     },
-    tsopb::TsoClient as TsoClientStub,
+    tsopb::{FindGroupByKeyspaceIdRequest, KeyspaceGroup, TsoClient as TsoClientStub},
 };
 use security::SecurityManager;
 use tikv_util::{
     box_err, debug, error, info, slow_log, time::Instant, timer::GLOBAL_TIMER_HANDLE, warn, Either,
     HandyRwLock,
 };
+use tokio::sync::Mutex;
 use tokio_timer::timer::Handle;
 
 use super::{
@@ -86,7 +87,6 @@ impl TargetInfo {
 }
 
 pub struct Inner {
-    env: Arc<Environment>,
     pub hb_sender: Either<
         Option<ClientDuplexSender<RegionHeartbeatRequest>>,
         UnboundedSender<RegionHeartbeatRequest>,
@@ -100,7 +100,6 @@ pub struct Inner {
     pub client_stub: PdClientStub,
     target: TargetInfo,
     members: GetMembersResponse,
-    security_mgr: Arc<SecurityManager>,
     on_reconnect: Option<Box<dyn Fn() + Sync + Send + 'static>>,
     pub pending_heartbeat: Arc<AtomicU64>,
     pub pending_buckets: Arc<AtomicU64>,
@@ -153,23 +152,168 @@ impl Stream for HeartbeatReceiver {
     }
 }
 
+pub(crate) struct TsoServiceDiscovery {
+    cluster_id: u64,
+    keyspace_id: u32, // use 0 as default keyspace group
+    addrs: Vec<String>,
+    selected_idx: usize,
+    failure_count: usize,
+    primary_addr: String,
+    primary_tso_client: Option<TsoClientStub>,
+    pd_client: PdClientStub,
+    call_option: CallOption,
+}
+
+impl TsoServiceDiscovery {
+    fn new(
+        cluster_id: u64,
+        keyspace_id: u32,
+        addrs: Vec<String>,
+        pd_client: PdClientStub,
+        call_option: CallOption,
+    ) -> TsoServiceDiscovery {
+        TsoServiceDiscovery {
+            cluster_id,
+            keyspace_id,
+            addrs,
+            primary_addr: String::new(),
+            primary_tso_client: None,
+            selected_idx: 0,
+            failure_count: 0,
+            pd_client,
+            call_option,
+        }
+    }
+
+    // Add lock
+    pub(crate) async fn get_tso_client(
+        &mut self,
+        connector: &PdConnector,
+    ) -> Result<TsoClientStub> {
+        if self.primary_tso_client.is_none() {
+            self.update_member(connector).await?;
+        }
+        Ok(self.primary_tso_client.as_ref().unwrap().clone())
+    }
+
+    fn get_tso_urls(&self) -> Result<Vec<String>> {
+        let req = GetClusterInfoRequest::default();
+        let mut resp = self
+            .pd_client
+            .get_cluster_info_opt(&req, self.call_option.clone())?;
+        if resp.get_header().has_error() {
+            return Err(box_err!(
+                "failed to get cluster info: {:?}",
+                resp.get_header().get_error()
+            ));
+        }
+        let urls = resp.take_tso_urls().into_vec();
+        if urls.is_empty() {
+            return Err(box_err!("no tso service found"));
+        }
+        Ok(urls)
+    }
+
+    fn get_tso_server(&mut self) -> Result<String> {
+        if self.addrs.is_empty() || self.failure_count >= self.addrs.len() {
+            self.addrs = self.get_tso_urls()?;
+            self.failure_count = 0;
+            self.selected_idx = 0;
+            info!("update tso server addrs, {:?}", self.addrs);
+        }
+        let idx = self.selected_idx;
+        self.selected_idx = (self.selected_idx + 1) % self.addrs.len();
+        Ok(self.addrs[idx].clone())
+    }
+
+    pub(crate) async fn update_member(&mut self, connector: &PdConnector) -> Result<bool> {
+        let tso_server = self.get_tso_server()?;
+        info!("pd_client: update_member tso_server {:?}", tso_server);
+
+        // Find keyspace group by default keyspace id
+        let keyspace_group = self
+            .find_group_by_keyspace_id(&tso_server, self.keyspace_id, connector)
+            .await?;
+        self.failure_count = 0;
+
+        if keyspace_group.get_members().is_empty() {
+            return Err(box_err!("no tso server found"));
+        }
+
+        // Update addrs
+        self.addrs = keyspace_group
+            .get_members()
+            .iter()
+            .map(|member| member.address.clone())
+            .collect();
+
+        info!(
+            "pd_client: find_group_by_keyspace_id tso members {:?}",
+            self.addrs
+        );
+
+        // Find primary tso server
+        let primary_addr = keyspace_group
+            .get_members()
+            .iter()
+            .find(|member| member.is_primary)
+            .map(|member| member.address.clone());
+        if primary_addr.is_none() {
+            return Err(box_err!("no primary tso server found"));
+        }
+        let primary_addr = primary_addr.unwrap();
+        if primary_addr != self.primary_addr {
+            self.primary_addr = primary_addr;
+            info!("update primary tso server, {:?}", self.primary_addr);
+            self.primary_tso_client = Some(connector.connect_tso(&self.primary_addr).await?);
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    async fn find_group_by_keyspace_id(
+        &self,
+        tso_addr: &str,
+        keyspace_id: u32,
+        connector: &PdConnector,
+    ) -> Result<KeyspaceGroup> {
+        let tso_client = connector.connect_tso(tso_addr).await?;
+        let mut req = FindGroupByKeyspaceIdRequest::default();
+        let header = req.mut_header();
+        header.set_cluster_id(self.cluster_id);
+        header.set_keyspace_id(keyspace_id);
+        header.set_keyspace_group_id(0);
+        req.set_keyspace_id(keyspace_id);
+        let mut resp = tso_client.find_group_by_keyspace_id_opt(&req, self.call_option.clone())?;
+
+        if resp.get_header().has_error() {
+            return Err(box_err!(
+                "failed to find group by keyspace id: {:?}",
+                resp.get_header().get_error()
+            ));
+        }
+        Ok(resp.take_keyspace_group())
+    }
+}
+
 /// A leader client doing requests asynchronous.
 pub struct Client {
     timer: Handle,
     pub(crate) inner: RwLock<Inner>,
     pub feature_gate: FeatureGate,
     enable_forwarding: bool,
+    pd_connector: PdConnector,
 }
 
 impl Client {
     pub(crate) fn new(
-        env: Arc<Environment>,
-        security_mgr: Arc<SecurityManager>,
         client_stub: PdClientStub,
         members: GetMembersResponse,
         target: TargetInfo,
         tso: TimestampOracle,
         enable_forwarding: bool,
+        pd_connector: PdConnector,
     ) -> Client {
         if !target.direct_connected() {
             REQUEST_FORWARDED_GAUGE_VEC
@@ -185,7 +329,6 @@ impl Client {
         Client {
             timer: GLOBAL_TIMER_HANDLE.clone(),
             inner: RwLock::new(Inner {
-                env,
                 hb_sender: Either::Left(Some(hb_tx)),
                 hb_receiver: Either::Left(Some(hb_rx)),
                 buckets_sender: Either::Left(Some(buckets_tx)),
@@ -193,7 +336,6 @@ impl Client {
                 client_stub,
                 members,
                 target,
-                security_mgr,
                 on_reconnect: None,
                 pending_heartbeat: Arc::default(),
                 pending_buckets: Arc::default(),
@@ -202,6 +344,7 @@ impl Client {
             }),
             feature_gate: FeatureGate::default(),
             enable_forwarding,
+            pd_connector,
         }
     }
 
@@ -337,19 +480,42 @@ impl Client {
                     .inc();
                 return Err(box_err!("cancel reconnection due to too small interval"));
             }
-            let connector = PdConnector::new(inner.env.clone(), inner.security_mgr.clone());
             let members = inner.members.clone();
             async move {
                 let direct_connected = self.inner.rl().target_info().direct_connected();
-                connector
+                let tuple = self.pd_connector
                     .reconnect_pd(
                         members,
                         direct_connected,
                         force,
                         self.enable_forwarding,
-                        true,
                     )
-                    .await
+                    .await;
+                // Check if we need to update tso
+                let mut tso = None;
+                if let Some(tso_service_discover) = self.pd_connector.tso_service_discovery.as_ref()
+                {
+                    let mut tso_service_discover = tso_service_discover.lock().await;
+                    // Tso group leader has changed.
+                    if tso_service_discover
+                        .update_member(&self.pd_connector)
+                        .await?
+                        || force
+                    {
+                        let tso_client = tso_service_discover
+                            .get_tso_client(&self.pd_connector)
+                            .await?;
+                        tso = Some(
+                            TimestampOracle::new(
+                                tso_service_discover.cluster_id,
+                                &tso_client,
+                                call_option_inner(&self.inner.rl()),
+                            )
+                            .unwrap(),
+                        );
+                    }
+                }
+                Ok((tuple, tso))
             }
         };
 
@@ -368,30 +534,36 @@ impl Client {
         }
 
         slow_log!(start.saturating_elapsed(), "try reconnect pd");
-        let (client, target_info, members, tso) = match future.await {
+        let ((client, target_info, members), tso) = match future.await {
             Err(e) => {
                 PD_RECONNECT_COUNTER_VEC
                     .with_label_values(&["failure"])
                     .inc();
                 return Err(e);
             }
-            Ok(None) => {
+            Ok((Err(e), _)) => {
+                PD_RECONNECT_COUNTER_VEC
+                    .with_label_values(&["failure"])
+                    .inc();
+                return Err(e);
+            }
+            Ok((Ok(None), _)) => {
                 PD_RECONNECT_COUNTER_VEC
                     .with_label_values(&["no-need"])
                     .inc();
                 return Ok(());
             }
-            Ok(Some(tuple)) => {
+            Ok((Ok(tuple), tso)) => {
                 PD_RECONNECT_COUNTER_VEC
                     .with_label_values(&["success"])
                     .inc();
-                tuple
+                (tuple.unwrap(), tso.unwrap())
             }
         };
 
         fail_point!("pd_client_reconnect", |_| Ok(()));
 
-        self.update_client(client, target_info, members, tso.unwrap());
+        self.update_client(client, target_info, members, tso);
         info!("trying to update PD client done"; "spend" => ?start.saturating_elapsed());
         Ok(())
     }
@@ -530,21 +702,25 @@ pub type StubTuple = (
     TargetInfo,
     GetMembersResponse,
     // Only used by RpcClient, not by RpcClientV2.
-    Option<TimestampOracle>,
+    // Option<TimestampOracle>,
 );
 
 #[derive(Clone)]
 pub struct PdConnector {
     pub(crate) env: Arc<Environment>,
     security_mgr: Arc<SecurityManager>,
+    tso_service_discovery: Option<Arc<Mutex<TsoServiceDiscovery>>>,
 }
 
 impl PdConnector {
     pub fn new(env: Arc<Environment>, security_mgr: Arc<SecurityManager>) -> PdConnector {
-        PdConnector { env, security_mgr }
+        PdConnector { env, security_mgr, tso_service_discovery: None }
     }
 
-    pub async fn validate_endpoints(&self, cfg: &Config, build_tso: bool) -> Result<StubTuple> {
+    pub async fn validate_endpoints(
+        &mut self,
+        cfg: &Config,
+    ) -> Result<(StubTuple, TimestampOracle)> {
         let len = cfg.endpoints.len();
         let mut endpoints_set = HashSet::with_capacity_and_hasher(len, Default::default());
         let mut members = None;
@@ -585,11 +761,26 @@ impl PdConnector {
         match members {
             Some(members) => {
                 let res = self
-                    .reconnect_pd(members, true, true, cfg.enable_forwarding, build_tso)
+                    .reconnect_pd(members, true, true, cfg.enable_forwarding)
                     .await?
                     .unwrap();
                 info!("all PD endpoints are consistent"; "endpoints" => ?cfg.endpoints);
-                Ok(res)
+                // Create tso service discovery
+                let cluster_id = cluster_id.unwrap();
+                let call_option = res.1.call_option();
+                let mut tso_service_discovery = TsoServiceDiscovery::new(
+                    cluster_id,
+                    0,
+                    vec![],
+                    res.0.clone(),
+                    call_option.clone(),
+                );
+                info!("pd_client: update_member");
+                tso_service_discovery.update_member(self).await?;
+                let tso_client = tso_service_discovery.get_tso_client(self).await?;
+                self.tso_service_discovery = Some(Arc::new(Mutex::new(tso_service_discovery)));
+                let tso = TimestampOracle::new(cluster_id, &tso_client, call_option).unwrap();
+                Ok((res, tso))
             }
             _ => Err(box_err!("PD cluster failed to respond")),
         }
@@ -627,6 +818,7 @@ impl PdConnector {
     }
 
     pub async fn connect_tso(&self, addr: &str) -> Result<TsoClientStub> {
+        info!("connecting to PD TSO endpoint"; "endpoints" => addr);
         let addr_trim = trim_http_prefix(addr);
         let channel = {
             let cb = ChannelBuilder::new(self.env.clone())
@@ -715,7 +907,6 @@ impl PdConnector {
         direct_connected: bool,
         force: bool,
         enable_forwarding: bool,
-        build_tso: bool,
     ) -> Result<Option<StubTuple>> {
         let resp = self.load_members(&members_resp).await?;
         let leader = resp.get_leader();
@@ -729,17 +920,7 @@ impl PdConnector {
         match res {
             Some((client, target_url)) => {
                 let info = TargetInfo::new(target_url, "");
-                let tso = if build_tso {
-                    Some(TimestampOracle::new(
-                        resp.get_header().get_cluster_id(),
-                        &client,
-                        self.clone(),
-                        info.call_option(),
-                    )?)
-                } else {
-                    None
-                };
-                return Ok(Some((client, info, resp, tso)));
+                return Ok(Some((client, info, resp)));
             }
             None => {
                 // If the force is false, we could have already forwarded the requests.
@@ -749,17 +930,7 @@ impl PdConnector {
                 }
                 if enable_forwarding && has_network_error {
                     if let Ok(Some((client, info))) = self.try_forward(members, leader).await {
-                        let tso = if build_tso {
-                            Some(TimestampOracle::new(
-                                resp.get_header().get_cluster_id(),
-                                &client,
-                                self.clone(),
-                                info.call_option(),
-                            )?)
-                        } else {
-                            None
-                        };
-                        return Ok(Some((client, info, resp, tso)));
+                        return Ok(Some((client, info, resp)));
                     }
                 }
             }

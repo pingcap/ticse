@@ -67,7 +67,8 @@ impl RpcClient {
         shared_env: Option<Arc<Environment>>,
         security_mgr: Arc<SecurityManager>,
     ) -> Result<RpcClient> {
-        block_on(Self::new_async(cfg, shared_env, security_mgr))
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(Self::new_async(cfg, shared_env, security_mgr))
     }
 
     pub async fn new_async(
@@ -94,21 +95,21 @@ impl RpcClient {
                 .max_thread_count(1)
                 .build_future_pool(),
         );
-        let pd_connector = PdConnector::new(env.clone(), security_mgr.clone());
+        let mut pd_connector = PdConnector::new(env.clone(), security_mgr.clone());
         for i in 0..retries {
-            match pd_connector.validate_endpoints(cfg, true).await {
-                Ok((client, target, members, tso)) => {
+            match pd_connector.validate_endpoints(cfg).await {
+                Ok(((client, target, members), tso)) => {
                     let cluster_id = members.get_header().get_cluster_id();
                     let rpc_client = RpcClient {
                         cluster_id,
                         pd_client: Arc::new(Client::new(
-                            Arc::clone(&env),
-                            security_mgr.clone(),
                             client,
                             members,
                             target,
-                            tso.unwrap(),
+                            tso,
                             cfg.enable_forwarding,
+                            pd_connector,
+
                         )),
                         monitor: monitor.clone(),
                         ks_safepoint_v2: Arc::new(DashMap::default()),
