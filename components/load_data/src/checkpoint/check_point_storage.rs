@@ -10,11 +10,15 @@ pub(crate) trait CheckPointStorage{
     fn loadCheckPointMsg(&self);
 
     fn archiveCheckPointMsg(&self);
+    fn new() -> Self;
 }
 
-struct TiKVCheckPointStorage;
+pub struct TiKVCheckPointStorage;
 
 impl CheckPointStorage for TiKVCheckPointStorage {
+    fn new() -> Self {
+        Self {  }
+    }
     fn createCheckPointMsg(&self){
 
     }
