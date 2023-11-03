@@ -287,7 +287,7 @@ impl LoadTaskWorker {
             cached_file_ids: vec![],
             file_tx,
             file_rx,
-            check_point_store:TiKVCheckPointStorage::new()
+            check_point_store:Box::new(TiKVCheckPointStorage),
         }
     }
 
