@@ -209,8 +209,7 @@ pub fn restore_keyspace(
                 let backup_file =
                     get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned());
                 let backup_date = backup_file.created_at().date_naive();
-                let archive_reader =
-                    ArchiveReader::new(s3fs.clone(), &backup_date, Some(working_path.clone()))?;
+                let archive_reader = ArchiveReader::new(s3fs.clone(), &backup_date, None)?;
                 let backup_meta = archive_reader
                     .read_meta_file()
                     .map_err(|_| MetaNotFound(backup_file.id()))?;

@@ -600,6 +600,26 @@ mod tests {
             let range = random_range(&mut rng);
 
             let handle = runtime.spawn(async move {
+                let key = fs.file_key(file_id);
+                if idx % 7 == 6 {
+                    let exist = fs.exist(key.clone(), file_id.to_string()).await.unwrap();
+                    assert!(!exist);
+                    let err = fs
+                        .get_object(
+                            key.clone(),
+                            file_id.to_string(),
+                            engine_traits::GetObjectOptions::default(),
+                        )
+                        .await
+                        .err();
+                    let no_such_key = if let Some(dfs::Error::NoSuchKey(_)) = err {
+                        true
+                    } else {
+                        false
+                    };
+                    assert!(no_such_key);
+                }
+
                 fs.create(file_id, write_data.clone(), options)
                     .await
                     .unwrap();
@@ -607,7 +627,6 @@ mod tests {
                 let read_data = fs.read_file(file_id, options).await.unwrap();
                 assert_eq!(write_data, read_data);
 
-                let key = fs.file_key(file_id);
                 let exist = fs.exist(key.clone(), file_id.to_string()).await.unwrap();
                 assert!(exist);
                 let opts = engine_traits::GetObjectOptions {
@@ -623,30 +642,11 @@ mod tests {
                     start_off: range.0 as u64,
                     end_off: None,
                 };
-                let read_data = fs
-                    .get_object(key.clone(), file_id.to_string(), opts)
-                    .await
-                    .unwrap();
+                let read_data = fs.get_object(key, file_id.to_string(), opts).await.unwrap();
                 assert_eq!(write_data.slice(range.0..), read_data);
 
                 if idx % 7 == 0 {
                     fs.remove(file_id, None, options).await;
-                    let exist = fs.exist(key.clone(), file_id.to_string()).await.unwrap();
-                    assert!(!exist);
-                    let err = fs
-                        .get_object(
-                            key,
-                            file_id.to_string(),
-                            engine_traits::GetObjectOptions::default(),
-                        )
-                        .await
-                        .err();
-                    let no_such_key = if let Some(dfs::Error::NoSuchKey(_)) = err {
-                        true
-                    } else {
-                        false
-                    };
-                    assert!(no_such_key);
                 }
             });
             handles.push(handle);

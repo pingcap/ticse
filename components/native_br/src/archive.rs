@@ -34,6 +34,11 @@ use crate::{
 
 pub const OBJECT_ADDR_SIZE: usize = 20;
 
+/// Magic Number of the Archive index file. It's picked by running
+///    echo archive.idx | sha1sum
+/// and taking the leading 32 bits.
+const ARCHIVE_MAGIC_NUMBER: u32 = 0x923d4deb;
+
 pub const ARCHIVE_INDEX_FORMAT_V1: u32 = 1;
 
 // Object address format:
@@ -48,6 +53,8 @@ pub const ARCHIVE_INDEX_FORMAT_V1: u32 = 1;
 //
 // Archive index format:
 //
+// +---------------------------------+
+// |        magic number: u32        |
 // +---------------------------------+
 // |          version: u32           |
 // +---------------------------------+
@@ -114,6 +121,23 @@ pub struct ArchiveConfig {
     pub dry_run: bool,
 }
 
+#[derive(Default, Clone)]
+pub struct ArchiveBackup {
+    pub date: NaiveDate,
+    pub meta_data: Bytes,
+    pub files: HashSet<u64>,
+}
+
+impl ArchiveBackup {
+    pub fn new(date: NaiveDate, meta_data: Bytes, files: HashSet<u64>) -> Self {
+        Self {
+            date,
+            meta_data,
+            files,
+        }
+    }
+}
+
 pub fn archive_cluster_backup(
     config: ArchiveConfig,
     pd_client: Arc<dyn PdClient>,
@@ -139,27 +163,28 @@ pub fn archive_cluster_backup(
         .unwrap()
         .checked_add_days(chrono::Days::new(1))
         .unwrap();
-    let mut backup_date = end_archive_date;
+    let mut backup_date = begin_archive_date;
     info!(
         "archive from begin date {} to end date {}",
         begin_archive_date, end_archive_date,
     );
+
     let path = PathBuf::from(&config.data_dir).join("stores");
-    let mut new: Option<HashSet<u64>> = None;
+    let mut old: Option<ArchiveBackup> = None;
     loop {
-        if backup_date < begin_archive_date {
+        if backup_date > end_archive_date {
             break;
         }
-        let old = archive_backup_files(
+        let new = archive_backup_files(
             config.clone(),
             pd_client.clone(),
             s3fs.clone(),
             cluster_id,
             path.clone(),
             backup_date,
-            new,
+            old,
         )?;
-        new = Some(old);
+        old = Some(new);
         std::fs::remove_dir_all(&path).unwrap();
         backup_date -= chrono::Duration::days(1);
     }
@@ -173,8 +198,8 @@ fn archive_backup_files(
     cluster_id: u64,
     path: PathBuf,
     backup_date: NaiveDate,
-    new: Option<HashSet<u64>>,
-) -> Result<HashSet<u64>> {
+    old: Option<ArchiveBackup>,
+) -> Result<ArchiveBackup> {
     let runtime = s3fs.get_runtime();
     let (backups, _) = runtime.block_on(get_daily_incremental_backups(&s3fs, &backup_date, 1))?;
     if backups.is_empty() {
@@ -197,24 +222,44 @@ fn archive_backup_files(
         path,
         config.security.clone(),
     )?;
-    if let Some(new) = new {
-        let deleted = get_sorted_deleted_files(&files, &new);
-        info!("get deleted files {} on {}", deleted.len(), backup_date);
-        if !config.dry_run {
-            let format_date = archive_format_date(&backup_date);
-            let mut writer = ArchiveWriter::new(
-                config.max_archive_file_size,
-                s3fs.clone(),
-                format_date,
-                meta_file_data,
-            );
-            for file_id in deleted {
-                writer.append(file_id);
-            }
-            writer.finish();
-        }
+    if let Some(old_archive_backup) = old {
+        write_archive_packages_and_index(config, s3fs, old_archive_backup, &files)?
     }
-    Ok(files)
+    Ok(ArchiveBackup::new(backup_date, meta_file_data, files))
+}
+
+fn write_archive_packages_and_index(
+    config: ArchiveConfig,
+    s3fs: Arc<S3Fs>,
+    archive_backup: ArchiveBackup,
+    next_day_files: &HashSet<u64>,
+) -> Result<()> {
+    let deleted = get_sorted_deleted_files(&archive_backup.files, &next_day_files);
+    info!(
+        "get deleted files {} on {}",
+        deleted.len(),
+        archive_backup.date,
+    );
+    let format_date = archive_format_date(&archive_backup.date);
+    let exist = check_archive_index(&s3fs, format_date.clone())?;
+    info!(
+        "check whether backup was archived on {}, exsit {}",
+        format_date.clone(),
+        exist,
+    );
+    if !exist && !config.dry_run {
+        let mut writer = ArchiveWriter::new(
+            config.max_archive_file_size,
+            s3fs.clone(),
+            format_date,
+            archive_backup.meta_data,
+        );
+        for file_id in deleted {
+            writer.append(file_id);
+        }
+        writer.finish();
+    }
+    Ok(())
 }
 
 fn get_sorted_deleted_files(old: &HashSet<u64>, new: &HashSet<u64>) -> Vec<u64> {
@@ -398,11 +443,31 @@ pub async fn get_all_archive_index_paths(
     Ok((indexes, reach_limit))
 }
 
+pub fn check_archive_index(s3fs: &S3Fs, date: String) -> Result<bool> {
+    let index_key = archive_index_key(s3fs.get_prefix(), date.clone());
+    let exist = s3fs
+        .get_runtime()
+        .block_on(s3fs.exist(index_key.clone(), index_key.clone()))
+        .map_err(|e| {
+            error!(
+                "failed to check archive index with date {}, err {}",
+                date,
+                e.to_string()
+            );
+            Error::DfsError(e)
+        })?;
+    Ok(exist)
+}
+
 pub fn get_archive_index(s3fs: &S3Fs, date: String) -> Result<(ArchiveIndex, Bytes)> {
     let index_key = archive_index_key(s3fs.get_prefix(), date.clone());
     let data = s3fs
         .get_runtime()
-        .block_on(s3fs.get_object(index_key.clone(), index_key, GetObjectOptions::default()))
+        .block_on(s3fs.get_object(
+            index_key.clone(),
+            index_key.clone(),
+            GetObjectOptions::default(),
+        ))
         .map_err(|e| {
             error!(
                 "failed to get archived index with date {}, err {}",
@@ -411,7 +476,13 @@ pub fn get_archive_index(s3fs: &S3Fs, date: String) -> Result<(ArchiveIndex, Byt
             );
             Error::DfsError(e)
         })?;
-    let archive_index = ArchiveIndex::unmarshal(&data).unwrap();
+    let archive_index = ArchiveIndex::unmarshal(&data).map_err(|e| {
+        dfs::Error::Other(format!(
+            "Incorrect archive index data from s3 {}, err {}",
+            index_key,
+            e.to_string()
+        ))
+    })?;
     Ok((archive_index, data))
 }
 
@@ -532,6 +603,7 @@ impl ArchiveIndex {
     }
 
     pub fn marshal(&self, buf: &mut Vec<u8>) {
+        buf.put_u32_le(ARCHIVE_MAGIC_NUMBER);
         buf.put_u32_le(ARCHIVE_INDEX_FORMAT_V1);
         self.meta_address.marshal(buf);
         let num_file_ids = self.sst_file_ids.len();
@@ -545,10 +617,16 @@ impl ArchiveIndex {
     }
 
     pub fn unmarshal(mut buf: &[u8]) -> Result<Self> {
+        let magic_number = buf.get_u32_le();
+        if magic_number != ARCHIVE_MAGIC_NUMBER {
+            return Err(Error::ArchiveError(
+                "archive magic number mismatch".to_owned(),
+            ));
+        }
         let version = buf.get_u32_le();
         if version != ARCHIVE_INDEX_FORMAT_V1 {
             return Err(Error::ArchiveError(format!(
-                "version is not match, got {}, expect {}",
+                "archive version is not match, got {}, expect {}",
                 version, ARCHIVE_INDEX_FORMAT_V1
             )));
         }
