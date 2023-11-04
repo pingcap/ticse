@@ -4,12 +4,13 @@ use tracing_subscriber::{fmt, fmt::format::FmtSpan, prelude::*};
 
 use crate::test_native_br;
 
-pub(crate) fn tracing_init() {
+pub(crate) fn tracing_init() -> tracing_appender::non_blocking::WorkerGuard {
     // let trace_log = std::fs::File::create("trace.log").unwrap();
 
-    let (non_blocking, _guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
-        .lossy(false)
-        .finish(std::io::stdout());
+    let (non_blocking, appender_guard) =
+        tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .lossy(false)
+            .finish(std::io::stdout());
     let fmt_layer = fmt::layer()
         .with_writer(non_blocking)
         .with_file(false)
@@ -36,4 +37,6 @@ pub(crate) fn tracing_init() {
         // .with(filter)
         .with(restore_filter)
         .init();
+
+    appender_guard
 }
