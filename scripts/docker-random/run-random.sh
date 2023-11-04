@@ -21,7 +21,7 @@ do
         grep 'kv_scan timeout' "$LOG"
         mv "$LOG" /random/error-logs/
     else
-#        rm "$LOG"
-        mv "$LOG" /random/error-logs/
+        rm "$LOG"
+#        mv "$LOG" /random/error-logs/
     fi
 done
