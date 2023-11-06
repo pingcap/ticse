@@ -175,31 +175,38 @@ impl LoadDataStateMachine {
     }
 
     fn checkState(&mut self,new_state:LoadDataWorkerState) -> bool {
+        let mut expert_state =LoadDataWorkerState::UploadedSST;
         match self.state {
             LoadDataWorkerState::BuildingSST => {
                 info!("[check point]Transition from BuildingSST to UploadedSST");
-                if new_state!=LoadDataWorkerState::UploadedSST {
+                expert_state=LoadDataWorkerState::UploadedSST;
+                if new_state!=expert_state{
                     return false
                 }
             }
             LoadDataWorkerState::UploadedSST => {
                 info!("[check point]Transition from UploadedSST to IngestingSST");
+                 expert_state=LoadDataWorkerState::IngestingSST;
                 if new_state!=LoadDataWorkerState::IngestingSST {
                     return false
                 }
             }
             LoadDataWorkerState::IngestingSST => {
                 info!("[check point]Transition from IngestingSST to IngestedSST");
+                expert_state=LoadDataWorkerState::IngestedSST;
                 if new_state!=LoadDataWorkerState::IngestedSST {
                     return false
                 }
             }
             LoadDataWorkerState::IngestedSST => {
                 info!("[check point]Transition from IngestingSST to IngestedSST");
-                if new_state!=LoadDataWorkerState::IngestedSST {
-                    return false
-                }
+                expert_state=LoadDataWorkerState::IngestedSST;
+
             }
+        }
+
+        if new_state!=expert_state {
+            return false
         }
 
         return true;
