@@ -148,12 +148,23 @@ pub struct TaskContext {
     pub encryption_key: Option<EncryptionKey>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy,Debug)]
 enum LoadDataWorkerState {
     BuildingSST=10,
     UploadedSST=50,
     IngestingSST=80,
     IngestedSST=100,
+}
+impl PartialEq for LoadDataWorkerState {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (LoadDataWorkerState::BuildingSST, LoadDataWorkerState::BuildingSST)
+            | (LoadDataWorkerState::UploadedSST, LoadDataWorkerState::UploadedSST)
+            | (LoadDataWorkerState::IngestingSST, LoadDataWorkerState::IngestingSST)
+            | (LoadDataWorkerState::IngestedSST, LoadDataWorkerState::IngestedSST) => true,
+            _ => false,
+        }
+    }
 }
 pub struct LoadDataStateMachine {
     state: LoadDataWorkerState,
