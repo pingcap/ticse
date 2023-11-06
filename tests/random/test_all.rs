@@ -57,7 +57,7 @@ fn test_random_all() {
     let data_path = data_dir.path();
 
     // Trace.
-    let _appender_guard = crate::trace::tracing_init();
+    // let _appender_guard = crate::trace::tracing_init();
 
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
