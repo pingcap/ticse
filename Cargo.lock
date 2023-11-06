@@ -1019,9 +1019,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.0.81"
+version = "1.0.83"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c6b2562119bf28c3439f7f02db99faf0aa1a8cdfe5772a2ee155d32227239f0"
+checksum = "f1174fb0b6ec23863f8b971027804a42614e347eafb0a95bf0b12cdae21fc4d0"
 dependencies = [
  "jobserver",
  "libc 0.2.149",
@@ -3059,6 +3059,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hyper-rustls"
+version = "0.24.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec3efd23720e2049821a693cbc7e65ea87c72f1c58ff2f9522ff332b1491e590"
+dependencies = [
+ "futures-util",
+ "http",
+ "hyper",
+ "log",
+ "rustls",
+ "rustls-native-certs",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "hyper-timeout"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3475,6 +3491,7 @@ dependencies = [
  "hex 0.4.2",
  "http",
  "hyper",
+ "hyper-rustls",
  "hyper-tls",
  "kvenginepb",
  "lazy_static",
@@ -3494,6 +3511,7 @@ dependencies = [
  "rusoto_credential",
  "rusoto_mock",
  "rusoto_s3",
+ "security",
  "serde",
  "serde_derive",
  "serde_json",
@@ -3736,6 +3754,7 @@ dependencies = [
  "pd_client",
  "protobuf",
  "rfstore",
+ "security",
  "serde",
  "serde_derive",
  "serde_json",
@@ -5376,6 +5395,7 @@ dependencies = [
  "raft-proto",
  "rand 0.8.5",
  "resource_metering",
+ "security",
  "serde",
  "serde_derive",
  "serde_with",
@@ -5932,9 +5952,9 @@ dependencies = [
 
 [[package]]
 name = "ring"
-version = "0.17.3"
+version = "0.17.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9babe80d5c16becf6594aa32ad2be8fe08498e7ae60b77de8df700e67f191d7e"
+checksum = "fb0205304757e5d899b9c2e448b867ffd03ae7f988002e47cd24954391394d0b"
 dependencies = [
  "cc",
  "getrandom 0.2.10",
@@ -6132,9 +6152,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "446e14c5cda4f3f30fe71863c34ec70f5ac79d6087097ad0bb433e1be5edf04c"
 dependencies = [
  "log",
- "ring 0.17.3",
+ "ring 0.17.5",
  "rustls-webpki",
  "sct",
+]
+
+[[package]]
+name = "rustls-native-certs"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9aace74cb666635c918e9c12bc0d348266037aa8eb599b5cba565709a8dff00"
+dependencies = [
+ "openssl-probe",
+ "rustls-pemfile",
+ "schannel",
+ "security-framework",
 ]
 
 [[package]]
@@ -6152,7 +6184,7 @@ version = "0.101.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b6275d1ee7a1cd780b64aca7726599a1dbc893b1e64144529e55c3c2f745765"
 dependencies = [
- "ring 0.17.3",
+ "ring 0.17.5",
  "untrusted 0.9.0",
 ]
 
@@ -6305,7 +6337,11 @@ dependencies = [
  "collections",
  "encryption",
  "grpcio",
+ "hyper",
+ "hyper-rustls",
  "kvproto",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_derive",
  "serde_json",
@@ -7274,6 +7310,7 @@ dependencies = [
  "kvproto",
  "protobuf",
  "resource_metering",
+ "security",
  "test_storage",
  "tidb_query_common",
  "tidb_query_datatype",
@@ -7314,6 +7351,7 @@ dependencies = [
  "log_wrappers",
  "pd_client",
  "raft",
+ "security",
  "slog",
  "slog-global",
  "test_pd",
@@ -7763,6 +7801,7 @@ dependencies = [
  "http",
  "hyper",
  "hyper-openssl",
+ "hyper-rustls",
  "hyper-tls",
  "into_other",
  "itertools",
@@ -7995,6 +8034,7 @@ dependencies = [
  "hex 0.4.2",
  "http",
  "hyper",
+ "hyper-rustls",
  "k8s-openapi",
  "kube",
  "kvengine",
