@@ -159,7 +159,7 @@ pub struct LoadDataStateMachine {
 }
 
 impl LoadDataStateMachine {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         LoadDataStateMachine {
             state: LoadDataWorkerState::BuildingSST,
         }

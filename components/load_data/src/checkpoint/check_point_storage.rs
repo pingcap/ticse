@@ -5,7 +5,7 @@ const CHECKPOINTTiKVPREFIX:char='e';
 pub(crate) trait CheckPointStorage : Send {
     fn create_check_point_msg(&self);
 
-    fn update_check_point_msg(&self,load_data_state:*LoadDataStateMachine);
+    fn update_check_point_msg(&self,load_data_state:*const LoadDataStateMachine);
 
     fn load_check_point_msg(&self);
 
@@ -16,10 +16,11 @@ pub struct TiKVCheckPointStorage;
 
 impl CheckPointStorage for TiKVCheckPointStorage {
     fn create_check_point_msg(&self){
-        self.update_check_point_msg()
+        let state_machine=LoadDataStateMachine::new();
+        self.update_check_point_msg(&state_machine)
     }
 
-    fn update_check_point_msg(&self){
+    fn update_check_point_msg(&self,load_data_state:*const LoadDataStateMachine){
         // TODO(ystaticy) impl by tikv
     }
 
