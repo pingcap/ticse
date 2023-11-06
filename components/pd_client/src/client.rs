@@ -105,7 +105,7 @@ impl RpcClient {
             match pd_connector.validate_endpoints(cfg, true).await {
                 Ok((client, target, members, tso)) => {
                     let cluster_id = members.get_header().get_cluster_id();
-                    let rpc_client: RpcClient = RpcClient {
+                    let rpc_client = RpcClient {
                         cluster_id,
                         pd_client: Arc::new(Client::new(
                             Arc::clone(&env),
