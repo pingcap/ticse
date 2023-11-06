@@ -1,5 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
+// TODO(iosmanthus): introduce TLS support for the whole integration test.
+
 use std::{convert::TryFrom, error::Error, fs, io, iter};
 
 use hyper::{client::HttpConnector, server::conn::AddrIncoming, Uri};
