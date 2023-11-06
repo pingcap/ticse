@@ -1,10 +1,11 @@
+use crate::task::LoadDataStateMachine;
 
 const CHECKPOINTTiKVPREFIX:char='e';
 // CheckPointStorage is the interface for check point persistence.
 pub(crate) trait CheckPointStorage : Send {
     fn create_check_point_msg(&self);
 
-    fn update_check_point_msg(&self);
+    fn update_check_point_msg(&self,load_data_state:*LoadDataStateMachine);
 
     fn load_check_point_msg(&self);
 

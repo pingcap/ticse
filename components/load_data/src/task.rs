@@ -75,6 +75,7 @@ pub struct LoadTaskWorker {
     cached_file_ids: Vec<u64>,
     file_tx: Sender<Result<KvPairsReader>>,
     file_rx: Receiver<Result<KvPairsReader>>,
+    load_data_state_machine: LoadDataStateMachine,
     check_point_store: Box<dyn CheckPointStorage>,
 }
 
@@ -153,7 +154,7 @@ enum LoadDataWorkerState {
     IngestingSST=80,
     IngestedSST=100,
 }
-struct LoadDataStateMachine {
+pub struct LoadDataStateMachine {
     state: LoadDataWorkerState,
 }
 
@@ -287,6 +288,7 @@ impl LoadTaskWorker {
             cached_file_ids: vec![],
             file_tx,
             file_rx,
+            load_data_state_machine:LoadDataStateMachine::new(),
             check_point_store:Box::new(TiKVCheckPointStorage{}),
         }
     }
@@ -512,7 +514,7 @@ impl LoadTaskWorker {
             return Ok(());
         }
         // TODO(ystaticy) persistence checkpoint (BuildingSST)
-        self.check_point_store.update_check_point_msg();
+        self.check_point_store.update_check_point_msg(&self.load_data_state_machine);
         info!("{} start build", self.task_ctx.task_id);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -574,7 +576,7 @@ impl LoadTaskWorker {
         }
         info!("{} finish build", self.task_ctx.task_id);
         // TODO(ystaticy) persistence checkpoint (UploadedSST => IngestingSST)
-        self.check_point_store.update_check_point_msg();
+        self.check_point_store.update_check_point_msg(&self.load_data_state_machine);
         self.ingest(sst_metas, mem::take(&mut merge_iter.duplicated_entries))
     }
 
