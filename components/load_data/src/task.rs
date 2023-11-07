@@ -185,7 +185,7 @@ impl LoadDataStateMachine {
 
     fn transition(&mut self,new_state:LoadDataWorkerState) -> LoadDataWorkerState {
         if !self.checkState(new_state) {
-            error!("check point check failed")
+            error!("check point check failed from {:?} to {:?}",self.state,new_state)
         }
         self.state = new_state;
         return new_state;

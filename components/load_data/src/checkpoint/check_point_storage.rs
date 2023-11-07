@@ -130,7 +130,7 @@ impl CheckPointStorage for TiKVCheckPointStorage {
         Box::pin(async {
             self.puts(vec![(key, value)]).await;
         });
-        info!("[load data] check point update task_id:{},state:{:?},",self.task_ctx.task_id.clone(),load_data_state);
+        info!("[update data] check point update task_id:{},state:{:?},",self.task_ctx.task_id.clone(),load_data_state);
     }
 
     fn load_check_point_msg(&self)-> LoadDataWorkerCheckPointMsg{
