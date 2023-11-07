@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use std::cmp::Ordering;
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
@@ -152,23 +153,12 @@ pub struct TaskContext {
     pub encryption_key: Option<EncryptionKey>,
 }
 
-#[derive(Clone, Copy,Debug,Serialize, Deserialize)]
+#[derive(Clone,Copy,Debug,Serialize, Deserialize,PartialEq,PartialOrd,Eq,Ord)]
 pub enum LoadDataWorkerState {
     BuildingSST=10,
     UploadedSST=50,
     IngestingSST=80,
     IngestedSST=100,
-}
-impl PartialEq for LoadDataWorkerState {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (LoadDataWorkerState::BuildingSST, LoadDataWorkerState::BuildingSST)
-            | (LoadDataWorkerState::UploadedSST, LoadDataWorkerState::UploadedSST)
-            | (LoadDataWorkerState::IngestingSST, LoadDataWorkerState::IngestingSST)
-            | (LoadDataWorkerState::IngestedSST, LoadDataWorkerState::IngestedSST) => true,
-            _ => false,
-        }
-    }
 }
 
 #[derive(Clone)]
