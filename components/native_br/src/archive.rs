@@ -18,7 +18,7 @@ use pd_client::PdClient;
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
-use tikv_util::{error, info, time::Instant};
+use tikv_util::{error, info, time::Instant, warn};
 use tokio::{
     fs,
     fs::File,
@@ -163,10 +163,24 @@ pub fn archive_cluster_backup(
         .unwrap()
         .checked_add_days(chrono::Days::new(1))
         .unwrap();
-    let mut backup_date = begin_archive_date;
+    let mut backup_date = match get_latest_archive_date(&s3fs, &begin_archive_date) {
+        Ok(latest_archive_date) => latest_archive_date
+            .checked_add_days(chrono::Days::new(1))
+            .unwrap(),
+        Err(Error::DfsError(e)) => return Err(Error::DfsError(e)),
+        Err(e) => {
+            warn!(
+                "failed to get latest archive date from date {}, err {}",
+                begin_archive_date,
+                e.to_string()
+            );
+            begin_archive_date
+        }
+    };
+
     info!(
-        "archive from begin date {} to end date {}",
-        begin_archive_date, end_archive_date,
+        "archive from date {} to end date {}",
+        backup_date, end_archive_date,
     );
 
     let path = PathBuf::from(&config.data_dir).join("stores");
@@ -186,7 +200,7 @@ pub fn archive_cluster_backup(
         )?;
         old = Some(new);
         std::fs::remove_dir_all(&path).unwrap();
-        backup_date -= chrono::Duration::days(1);
+        backup_date += chrono::Duration::days(1);
     }
     Ok(())
 }
@@ -223,7 +237,19 @@ fn archive_backup_files(
         config.security.clone(),
     )?;
     if let Some(old_archive_backup) = old {
-        write_archive_packages_and_index(config, s3fs, old_archive_backup, &files)?
+        if old_archive_backup
+            .date
+            .checked_add_days(chrono::Days::new(1))
+            .unwrap()
+            .eq(&backup_date)
+        {
+            write_archive_packages_and_index(config, s3fs, old_archive_backup, &files)?
+        } else {
+            return Err(Error::ArchiveError(format!(
+                "old backup {} is not {}'s last day",
+                old_archive_backup.date, backup_date,
+            )));
+        }
     }
     Ok(ArchiveBackup::new(backup_date, meta_file_data, files))
 }
@@ -241,13 +267,7 @@ fn write_archive_packages_and_index(
         archive_backup.date,
     );
     let format_date = archive_format_date(&archive_backup.date);
-    let exist = check_archive_index(&s3fs, format_date.clone())?;
-    info!(
-        "check whether backup was archived on {}, exsit {}",
-        format_date.clone(),
-        exist,
-    );
-    if !exist && !config.dry_run {
+    if !config.dry_run {
         let mut writer = ArchiveWriter::new(
             config.max_archive_file_size,
             s3fs.clone(),
@@ -420,12 +440,12 @@ pub async fn get_all_archive_index_paths(
     loop {
         // TODO: pass in `max_count` for limit.
         match s3fs.list(&start_key, Some(prefix), None).await {
-            Ok((backup_files, more, next_start_after)) => {
-                let mut inc_files = backup_files
+            Ok((archive_indexes, more, next_start_after)) => {
+                let mut inc_indexes = archive_indexes
                     .into_iter()
                     .map(|f| f.key.clone())
                     .collect::<Vec<_>>();
-                indexes.append(&mut inc_files);
+                indexes.append(&mut inc_indexes);
                 if indexes.len() > max_count {
                     indexes.truncate(max_count);
                     reach_limit = true;
@@ -443,20 +463,35 @@ pub async fn get_all_archive_index_paths(
     Ok((indexes, reach_limit))
 }
 
-pub fn check_archive_index(s3fs: &S3Fs, date: String) -> Result<bool> {
-    let index_key = archive_index_key(s3fs.get_prefix(), date.clone());
-    let exist = s3fs
+pub fn get_latest_archive_date(s3fs: &S3Fs, start_date: &chrono::NaiveDate) -> Result<NaiveDate> {
+    let (indexes, _) = s3fs
         .get_runtime()
-        .block_on(s3fs.exist(index_key.clone(), index_key.clone()))
+        .block_on(get_all_archive_index_paths(
+            &s3fs,
+            archive_format_date(start_date),
+            usize::MAX,
+        ))
         .map_err(|e| {
             error!(
-                "failed to check archive index with date {}, err {}",
-                date,
+                "failed to get latest archive date from date {}, err {}",
+                start_date,
                 e.to_string()
             );
             Error::DfsError(e)
         })?;
-    Ok(exist)
+    if indexes.is_empty() {
+        return Err(Error::ArchiveError(format!(
+            "No archives have been found since that day {}",
+            start_date
+        )));
+    }
+    let latest_archive_date = NaiveDate::parse_from_str(
+        parse_index_date(indexes.last().unwrap()).as_str(),
+        INCREMENTAL_BACKUP_FOLDER_FORMAT,
+    )
+    .ok()
+    .unwrap();
+    Ok(latest_archive_date)
 }
 
 pub fn get_archive_index(s3fs: &S3Fs, date: String) -> Result<(ArchiveIndex, Bytes)> {
