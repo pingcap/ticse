@@ -212,7 +212,7 @@ impl LoadDataStateMachine {
             }
         }
 
-        if new_state!=expert_state {
+        if new_state > expert_state {
             return false
         }
 
