@@ -24,6 +24,8 @@ use crate::{i_to_key, i_to_val, LOAD_DATA_COUNTER, TABLE_COUNTER};
 
 const MAX_IN_MEM_SIZE: usize = 10 * 1024; // 10KiB
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
+// Less than 60 seconds will not be enough on not fast disks.
+const LOAD_DATA_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn spawn_load_data(
     pd_client: Arc<dyn PdClient>,
@@ -145,7 +147,7 @@ fn do_load_data(
         data_batch_size,
         generate_key,
         i_to_val,
-        Duration::from_secs(30),
+        LOAD_DATA_TIMEOUT,
         |_| 0,
     );
     info!(
@@ -154,13 +156,7 @@ fn do_load_data(
     );
 
     // Build.
-    build(
-        &scheduler,
-        chunk_ids,
-        COMPRESSION_TYPE,
-        Duration::from_secs(30),
-    )
-    .unwrap();
+    build(&scheduler, chunk_ids, COMPRESSION_TYPE, LOAD_DATA_TIMEOUT).unwrap();
     info!(
         "load_data: build finished, keyspace {}, table {}",
         keyspace_id, table_id

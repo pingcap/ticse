@@ -46,6 +46,12 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
 
     Adjust *CONCURRENCY* based on the *CPU*, *MEMORY*, and available resources of your system.
 
+    Besides, data generated during testing is placed in file system of Docker runtime (`/var/lib/docker/overlay2` by default). If you wish to run the tests on another disks (e.g. a fast NVMe disk), specify the `--tmp-path` argument:
+
+    ```
+    ./docker-run-random.sh --tmp-path /path/to/tmp
+    ```
+
 4. **Analyze the Results**: The logs of failed tests can be found in `scripts/docker-random/error-logs`. You can examine these logs to identify the causes of failure.
 
 5. **Stop the Tests**: The tests will terminate after running for 10000 x *CONCURRENCY* iterations. If you wish to stop the tests before completion, execute the following command:

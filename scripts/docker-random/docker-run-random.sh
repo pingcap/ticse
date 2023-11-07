@@ -9,11 +9,10 @@ CONCURRENCY="${CONCURRENCY:-8}"
 # Tend to use less CPU to generate more process context switches.
 CPU="${CPU:-4}"
 MEMORY="${MEMORY:-5g}"
-
 TESTNAME="${TESTNAME:-all}"
-
-HELP=0
+PWD=$(pwd)
 TMP_PATH=""
+HELP=0
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -41,13 +40,11 @@ if [ "$HELP" -eq 1 ]; then
 	exit 0
 fi
 
-PWD=$(pwd)
-
 TMP_VOLUME=""
-if [ -z "$TMP_PATH" ]; then
+if [ -n "$TMP_PATH" ]; then
+  mkdir -p "$TMP_PATH"
   ABSOLUTE_TMP_PATH=$(readlink -f "$TMP_PATH")
-  mkdir -p "$ABSOLUTE_TMP_PATH"
-  TMP_VOLUME="-v $ABSOLUTE_TMP_PATH:/tmp"
+  TMP_VOLUME="-v $ABSOLUTE_TMP_PATH:/random-tmp"
 fi
 
 for((i=0;i<"$CONCURRENCY";i++)); do
