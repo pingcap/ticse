@@ -43,6 +43,7 @@ use tikv_util::{
 };
 
 use crate::{checkpoint::check_point_storage::{CheckPointStorage,TiKVCheckPointStorage}, error::{Error, Result}, kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta}};
+use crate::checkpoint::check_point_storage::LocalFileCheckPointStorage;
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
@@ -321,7 +322,7 @@ impl LoadTaskWorker {
             file_tx,
             file_rx,
             load_data_state_machine:LoadDataStateMachine::new(),
-            check_point_store:Box::new(TiKVCheckPointStorage::new(task_ctx.clone(),context.pd_config.clone(),context.security_config.clone())),  // todo(ystaticy) init check point storage by config.
+            check_point_store:Box::new(LocalFileCheckPointStorage::new(task_ctx.clone(),context.pd_config.clone(),context.security_config.clone())),  // todo(ystaticy) init check point storage by config.
         }
     }
 

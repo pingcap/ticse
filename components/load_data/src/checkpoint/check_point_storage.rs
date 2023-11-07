@@ -165,6 +165,15 @@ pub struct LocalFileCheckPointStorage{
 }
 
 impl LocalFileCheckPointStorage{
+    pub fn new(&mut self, task_ctx: TaskContext, ) -> Self {
+        let task_key = format!("{}_{}_{}", CHECKPOINT_TiKVPREFIX.to_string(), CHECKPOINT_WORKER_PREFIX,self.task_ctx.task_id);
+        let store= LocalFileCheckPointStorage {
+            data_dir: task_key,
+            task_ctx:task_ctx,
+            check_point_msg: LoadDataWorkerCheckPointMsg { task_id: task_ctx.task_id.clone(), state: LoadDataWorkerState::BuildingSST },
+        };
+        return store;
+    }
 
     fn checkPointMsgToBinary(&self)->Vec<u8>{
         let res = serde_json::to_string(&self.check_point_msg).unwrap();
@@ -202,8 +211,7 @@ impl LocalFileCheckPointStorage{
 impl CheckPointStorage for LocalFileCheckPointStorage{
     fn create_check_point_msg(&mut self) {
         // todo(ystaticy) create file and write check point meta into the file.
-        let task_key = format!("{}_{}_{}", CHECKPOINT_TiKVPREFIX.to_string(), CHECKPOINT_WORKER_PREFIX,self.task_ctx.task_id);
-        self.data_dir=task_key;
+
     }
 
     fn update_check_point_msg(&mut self, load_data_state: LoadDataWorkerState) {
