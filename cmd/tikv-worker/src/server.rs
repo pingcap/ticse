@@ -28,7 +28,11 @@ use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use tikv::{
-    coprocessor::remote_dispatcher::decode_remote_cop_request, server::status_server::StatusServer,
+    coprocessor::{
+        remote_dispatcher::decode_remote_cop_request, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM,
+        REQ_TYPE_DAG,
+    },
+    server::status_server::StatusServer,
 };
 use tikv_util::{
     error, info,
@@ -40,6 +44,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     load_data::{self, LoadDataManager},
+    metrics::{
+        REMOTE_COPR_REQ_COUNTER_VEC, REMOTE_COPR_REQ_HANDLE_HISTOGRAM_VEC,
+        REMOTE_COPR_RESP_SIZE_VEC, REMOTE_COPR_SNAPSHOT_HISTOGRAM_VEC,
+    },
     native_br::{self, NativeBrManager},
 };
 
@@ -164,12 +172,22 @@ async fn handle_remote_coprocessor(
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
+    let req_type = match cop_req.get_tp() {
+        REQ_TYPE_DAG => "dag",
+        REQ_TYPE_ANALYZE => "analyze",
+        REQ_TYPE_CHECKSUM => "checksum",
+        _ => "",
+    };
+    let ob_start = Instant::now();
     let snap_access_res =
         SnapAccess::construct_snapshot(dfs, mem_data, snap_data, &master_key).await;
     if let Err(err) = snap_access_res.as_ref() {
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
+    REMOTE_COPR_SNAPSHOT_HISTOGRAM_VEC
+        .with_label_values(&[req_type])
+        .observe(ob_start.saturating_elapsed().as_secs_f64());
     let snap_access = snap_access_res.unwrap();
     let tag = format!(
         "ks{}:{}:{}",
@@ -178,6 +196,7 @@ async fn handle_remote_coprocessor(
         snap_access.get_version()
     );
     let snap = RegionSnapshot::from_snapshot(snap_access);
+    let ob_start = Instant::now();
     let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
         cop_req,
         None,
@@ -191,12 +210,21 @@ async fn handle_remote_coprocessor(
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
+    REMOTE_COPR_REQ_HANDLE_HISTOGRAM_VEC
+        .with_label_values(&[req_type])
+        .observe(ob_start.saturating_elapsed().as_secs_f64());
     let response = result.unwrap();
     info!(
         "{} finished remote coprocessor resp size {}",
         tag,
         response.data.len()
     );
+    REMOTE_COPR_REQ_COUNTER_VEC
+        .with_label_values(&[req_type])
+        .inc();
+    REMOTE_COPR_RESP_SIZE_VEC
+        .with_label_values(&[req_type])
+        .inc_by(response.data.len() as u64);
     let response_data = response.write_to_bytes().unwrap();
     Ok(hyper::Response::builder()
         .status(200)

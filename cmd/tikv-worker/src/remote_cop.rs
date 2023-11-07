@@ -17,16 +17,8 @@ use kvproto::{
     tikvpb::{create_tikv, Tikv, TikvClient},
 };
 use pd_client::PdClient;
-use protobuf::Message;
-use tikv::coprocessor::{
-    parse_request_and_handle_remote_cop, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
-};
-use tikv_util::{quota_limiter::QuotaLimiter, thd_name, time::Instant, warn};
-
-use crate::metrics::{
-    REMOTE_COPR_DELEGATE_REQ_HISTOGRAM_VEC, REMOTE_COPR_REQ_HANDLE_HISTOGRAM_VEC,
-    REMOTE_COPR_REQ_SIZE_VEC,
-};
+use tikv::coprocessor::parse_request_and_handle_remote_cop;
+use tikv_util::{quota_limiter::QuotaLimiter, thd_name, warn};
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -119,13 +111,6 @@ impl Tikv for CopService {
         req: Request,
         sink: grpcio::UnarySink<Response>,
     ) {
-        let req_size = req.get_cached_size() as u64;
-        let req_type = match req.get_tp() {
-            REQ_TYPE_DAG => "dag",
-            REQ_TYPE_ANALYZE => "analyze",
-            REQ_TYPE_CHECKSUM => "checksum",
-            _ => "",
-        };
         let store_id = req.get_context().get_peer().get_store_id();
         let client_res = self.get_client(store_id);
         if let Err(err) = client_res {
@@ -147,24 +132,17 @@ impl Tikv for CopService {
         delegate_req.set_context(req.get_context().clone());
         delegate_req.set_ranges(key_ranges.into());
         delegate_req.set_start_ts(req.get_start_ts());
-        REMOTE_COPR_REQ_SIZE_VEC
-            .with_label_values(&[req_type])
-            .inc_by(req_size);
         let max_handle_duration = self.cfg.max_handle_duration;
         let quota_limit = self.quota_limiter.clone();
         let peer = Some(ctx.peer());
         let dfs = self.dfs.clone();
         let master_key = self.master_key.clone();
         let future = async move {
-            let ob_start = Instant::now();
             let mut resp = client
                 .delegate_coprocessor_async(&delegate_req)
                 .unwrap()
                 .await
                 .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
-            REMOTE_COPR_DELEGATE_REQ_HISTOGRAM_VEC
-                .with_label_values(&[req_type])
-                .observe(ob_start.saturating_elapsed_secs());
             let snap_access = kvengine::SnapAccess::construct_snapshot(
                 dfs,
                 &resp.take_mem_table_data(),
@@ -174,19 +152,14 @@ impl Tikv for CopService {
             .await
             .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
             let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
-            let ob_start = Instant::now();
-            let res = parse_request_and_handle_remote_cop(
+            parse_request_and_handle_remote_cop(
                 req,
                 peer,
                 max_handle_duration,
                 quota_limit,
                 snapshot,
             )
-            .await;
-            REMOTE_COPR_REQ_HANDLE_HISTOGRAM_VEC
-                .with_label_values(&[req_type])
-                .observe(ob_start.saturating_elapsed_secs());
-            res
+            .await
         };
         let task = async move {
             match future.await {
