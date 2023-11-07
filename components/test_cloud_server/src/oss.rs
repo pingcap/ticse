@@ -612,11 +612,7 @@ mod tests {
                         )
                         .await
                         .err();
-                    let no_such_key = if let Some(dfs::Error::NoSuchKey(_)) = err {
-                        true
-                    } else {
-                        false
-                    };
+                    let no_such_key = matches!(err, Some(dfs::Error::NoSuchKey(_)));
                     assert!(no_such_key);
                 }
 

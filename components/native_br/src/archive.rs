@@ -260,7 +260,7 @@ fn write_archive_packages_and_index(
     archive_backup: ArchiveBackup,
     next_day_files: &HashSet<u64>,
 ) -> Result<()> {
-    let deleted = get_sorted_deleted_files(&archive_backup.files, &next_day_files);
+    let deleted = get_sorted_deleted_files(&archive_backup.files, next_day_files);
     info!(
         "get deleted files {} on {}",
         deleted.len(),
@@ -270,7 +270,7 @@ fn write_archive_packages_and_index(
     if !config.dry_run {
         let mut writer = ArchiveWriter::new(
             config.max_archive_file_size,
-            s3fs.clone(),
+            s3fs,
             format_date,
             archive_backup.meta_data,
         );
@@ -412,8 +412,7 @@ pub fn get_cluster_backup_file_and_meta(
     cluster_backup.merge_from_bytes(&data).map_err(|e| {
         dfs::Error::Other(format!(
             "Incorrect encoded data from s3 {}, err {}",
-            backup_key,
-            e.to_string()
+            backup_key, e
         ))
     })?;
     info!(
@@ -443,7 +442,7 @@ pub async fn get_all_archive_index_paths(
             Ok((archive_indexes, more, next_start_after)) => {
                 let mut inc_indexes = archive_indexes
                     .into_iter()
-                    .map(|f| f.key.clone())
+                    .map(|f| f.key)
                     .collect::<Vec<_>>();
                 indexes.append(&mut inc_indexes);
                 if indexes.len() > max_count {
@@ -467,7 +466,7 @@ pub fn get_latest_archive_date(s3fs: &S3Fs, start_date: &chrono::NaiveDate) -> R
     let (indexes, _) = s3fs
         .get_runtime()
         .block_on(get_all_archive_index_paths(
-            &s3fs,
+            s3fs,
             archive_format_date(start_date),
             usize::MAX,
         ))
@@ -514,8 +513,7 @@ pub fn get_archive_index(s3fs: &S3Fs, date: String) -> Result<(ArchiveIndex, Byt
     let archive_index = ArchiveIndex::unmarshal(&data).map_err(|e| {
         dfs::Error::Other(format!(
             "Incorrect archive index data from s3 {}, err {}",
-            index_key,
-            e.to_string()
+            index_key, e
         ))
     })?;
     Ok((archive_index, data))
@@ -802,7 +800,7 @@ impl ArchiveReader {
         if index_keys.is_empty() {
             return Err(Error::ArchiveError(format!(
                 "failed to get archive reader on {}",
-                start_date.clone(),
+                start_date,
             )));
         }
         let mut meta_archive_address: Option<ArchiveAddress> = None;
@@ -846,8 +844,7 @@ impl ArchiveReader {
                     cluster_backup_meta.merge_from_bytes(&data).map_err(|e| {
                         Error::ArchiveError(format!(
                             "failed to decode cluster backup meta on {}, err {}",
-                            self.start_date,
-                            e.to_string(),
+                            self.start_date, e,
                         ))
                     })?;
                     Ok(cluster_backup_meta)
@@ -861,9 +858,7 @@ impl ArchiveReader {
     }
 
     pub fn get_file_archive_addr(&self, file_id: u64) -> Option<ArchiveAddress> {
-        self.archive_addresses
-            .get(&file_id)
-            .map(|addr| addr.clone())
+        self.archive_addresses.get(&file_id).cloned()
     }
 
     pub fn read_file(&self, file_id: u64) -> Result<Bytes> {
@@ -1085,8 +1080,7 @@ mod tests {
             writer.finish();
         }
         let start_date = get_date(0);
-        let reader =
-            ArchiveReader::new(s3fs.clone(), &start_date, Some(base_dir.into_path())).unwrap();
+        let reader = ArchiveReader::new(s3fs, &start_date, Some(base_dir.into_path())).unwrap();
         {
             let cluster_backup_meta = reader.read_meta_file().unwrap();
             assert_eq!(cluster_backup_meta.cluster_id, CLUSTER_ID);
