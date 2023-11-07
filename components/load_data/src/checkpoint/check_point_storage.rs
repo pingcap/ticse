@@ -165,11 +165,11 @@ pub struct LocalFileCheckPointStorage{
 }
 
 impl LocalFileCheckPointStorage{
-    pub fn new(&mut self, task_ctx: TaskContext, ) -> Self {
-        let task_key = format!("{}_{}_{}", CHECKPOINT_TiKVPREFIX.to_string(), CHECKPOINT_WORKER_PREFIX,self.task_ctx.task_id);
+    pub fn new( task_ctx: TaskContext ) -> Self {
+        let task_key = format!("{}_{}_{}", CHECKPOINT_TiKVPREFIX.to_string(), CHECKPOINT_WORKER_PREFIX,task_ctx.task_id);
         let store= LocalFileCheckPointStorage {
             data_dir: task_key,
-            task_ctx:task_ctx,
+            task_ctx:task_ctx.clone(),
             check_point_msg: LoadDataWorkerCheckPointMsg { task_id: task_ctx.task_id.clone(), state: LoadDataWorkerState::BuildingSST },
         };
         return store;

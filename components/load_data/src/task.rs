@@ -322,7 +322,7 @@ impl LoadTaskWorker {
             file_tx,
             file_rx,
             load_data_state_machine:LoadDataStateMachine::new(),
-            check_point_store:Box::new(LocalFileCheckPointStorage::new(task_ctx.clone(),context.pd_config.clone(),context.security_config.clone())),  // todo(ystaticy) init check point storage by config.
+            check_point_store:Box::new(LocalFileCheckPointStorage::new(task_ctx.clone())),  // todo(ystaticy) init check point storage by config.
         }
     }
 
