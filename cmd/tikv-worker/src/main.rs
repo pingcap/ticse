@@ -19,7 +19,10 @@ use std::{
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use clap::{App, Arg, ArgMatches};
 use grpcio::EnvBuilder;
-use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+use kvengine::{
+    dfs::{DFSConfig, Dfs, S3Fs},
+    BLOCK_CACHE_KEY_SIZE,
+};
 use kvproto::metapb::Store;
 use pd_client::{PdClient, RpcClient};
 use security::{SecurityConfig, SecurityManager};
@@ -210,7 +213,7 @@ fn main() {
         None
     } else {
         let cache = moka::sync::SegmentedCache::builder(256)
-            .weigher(|_k, v: &bytes::Bytes| (12 + v.len()) as u32)
+            .weigher(|_k, v: &bytes::Bytes| (BLOCK_CACHE_KEY_SIZE + v.len()) as u32)
             .max_capacity(config.cop_block_cache_size.0)
             .build();
         Some(cache)
