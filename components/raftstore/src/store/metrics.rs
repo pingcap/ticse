@@ -826,7 +826,6 @@ lazy_static! {
         "Safe point used for auto gc"
     )
     .unwrap();
-
     pub static ref BLACKLIST_REGION_COUNTER: IntCounter = register_int_counter!(
         "tikv_raftstore_blacklist_region_total",
         "Total number of blacklisted regions"

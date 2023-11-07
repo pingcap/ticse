@@ -25,4 +25,25 @@ lazy_static! {
         "Total CPU cores quota for TiKV worker"
     )
     .unwrap();
+
+    pub static ref REMOTE_COPR_REQ_SIZE_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_remote_cop_requests_size",
+        "Total size of remote copr requests",
+        &["type"],
+    )
+    .unwrap();
+
+    pub static ref REMOTE_COPR_DELEGATE_REQ_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_worker_remote_cop_delegate_requests_duration_seconds",
+        "Bucketed histogram of remote copr requests duration",
+        &["type"],
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    ).unwrap();
+
+    pub static ref REMOTE_COPR_REQ_HANDLE_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_worker_remote_cop_delegate_requests_duration_seconds",
+        "Bucketed histogram of remote copr requests duration",
+        &["type"],
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    ).unwrap();
 }
