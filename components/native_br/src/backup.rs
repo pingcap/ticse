@@ -2,15 +2,14 @@
 
 use std::{
     path::Path,
-    str::FromStr,
-    sync::mpsc::SyncSender,
+    sync::{mpsc::SyncSender, Arc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures::{compat::Stream01CompatExt, executor::block_on, StreamExt};
-use http::{Request, Uri};
+use http::Request;
 use hyper::Body;
 use kvengine::dfs::{self, DFSConfig, S3Fs};
 use kvproto::metapb::Store;
@@ -18,7 +17,7 @@ use pd_client::PdClient;
 use protobuf::Message;
 use regex::Regex;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
-use security::SecurityConfig;
+use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, info, warn};
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::timer::GLOBAL_TIMER_HANDLE;
@@ -90,6 +89,14 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
         error!("Don't support non-empty name for incremental backup.");
         return;
     }
+
+    if interval.is_zero() {
+        error!(
+            "Interval must be positive for incremental backup. Use full or lightweight instead to backup once."
+        );
+        return;
+    }
+
     let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
     let start_time = Instant::now()
@@ -143,10 +150,36 @@ pub fn execute_full_backup(config: BackupConfig, name: String) {
     }
 }
 
-pub fn execute_lightweight_backup(config: BackupConfig, name: String) {
+// Backup once if interval is 0.
+pub fn execute_lightweight_backup(config: BackupConfig, name: String, interval: Duration) {
     let pd_client = create_pd_client(&config.security, &config.pd);
-    if let Err(e) = backup_cluster(config, BackupType::Lightweight, name, &pd_client, None) {
-        error!("lightweight backup fail, {:?}", e)
+
+    // Once lightweight backup.
+    if interval.is_zero() {
+        if let Err(e) = backup_cluster(config, BackupType::Lightweight, name, &pd_client, None) {
+            error!("lightweight backup fail, {:?}", e)
+        }
+        return;
+    }
+
+    // Cron lightweight backup.
+    let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
+    let start_time = Instant::now()
+        .checked_add(Duration::from_secs(gap))
+        .unwrap();
+    let mut interval = GLOBAL_TIMER_HANDLE.interval(start_time, interval).compat();
+
+    while let Some(Ok(_)) = block_on(interval.next()) {
+        if let Err(e) = backup_cluster(
+            config.clone(),
+            BackupType::Lightweight,
+            name.clone(),
+            &pd_client,
+            None,
+        ) {
+            error!("lightweight backup fail, {:?}", e)
+        }
     }
 }
 
@@ -209,7 +242,7 @@ pub fn backup_cluster_with_ts(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    let stores = get_all_stores_except_tiflash(pd_client)?;
+    let stores = get_all_stores_except_tiflash(pd_client as &dyn PdClient)?;
     let cluster_id = pd_client.get_cluster_id()?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -249,6 +282,7 @@ pub fn backup_cluster_with_ts(
     }
 
     let num_stores = stores.len();
+    let security_mgr = pd_client.get_security_mgr();
     let (tx, rx) = std::sync::mpsc::sync_channel(num_stores);
     for store in stores {
         let config = get_backup_config(
@@ -257,7 +291,12 @@ pub fn backup_cluster_with_ts(
             store.id,
             backup_type.clone(),
         );
-        runtime.spawn(backup_store(config, store, tx.clone()));
+        runtime.spawn(backup_store(
+            config,
+            store,
+            tx.clone(),
+            security_mgr.clone(),
+        ));
     }
     let mut errs = vec![];
     for _ in 0..num_stores {
@@ -310,12 +349,15 @@ async fn backup_store(
     config: rfengine::BackupConfig,
     store: Store,
     tx: SyncSender<Result<StoreBackupMeta>>,
+    security_mgr: Arc<SecurityManager>,
 ) {
-    let uri = Uri::from_str(&format!("http://{}/rfengine/backup", &store.status_address)).unwrap();
+    let uri = security_mgr
+        .build_uri(format!("{}/rfengine/backup", &store.status_address))
+        .unwrap();
     info!("Start backup with config {}", config);
     let json_string = serde_json::to_string(&config).unwrap();
     let req = Request::post(uri).body(Body::from(json_string)).unwrap();
-    match send_request_to_store(req, &store).await {
+    match send_request_to_store(req, &store, security_mgr).await {
         Ok(resp) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();

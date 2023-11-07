@@ -7,7 +7,6 @@ use std::{
     mem,
     ops::Deref,
     path::PathBuf,
-    str::FromStr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -16,14 +15,14 @@ use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
-use http::{Request, Uri};
+use http::Request;
 use hyper::Body;
 use kvengine::{
     dfs,
     dfs::Options,
     get_shard_property,
     table::{sstable::Builder, InnerKey, Value},
-    IdVer, ShardTag, ENCRYPTION_KEY,
+    IdVer, ShardTag, ENCRYPTION_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
@@ -334,7 +333,7 @@ impl LoadTaskWorker {
             let key_len = (&chunk_data[0..]).get_u16_le();
             let first_key = chunk_data.slice(2..2 + key_len as usize);
             let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
-                &self.ctx.pd,
+                self.ctx.pd.clone(),
                 first_key.chunk(),
                 GET_SHARD_META_TIMEOUT,
             ))?;
@@ -719,6 +718,19 @@ impl LoadTaskWorker {
         Ok(())
     }
 
+    fn is_ingest_error_retryable(err: &Error) -> bool {
+        match err {
+            Error::RegionNotFound(_)
+            | Error::LeaderNotFound(_)
+            | Error::RegionError(..)
+            | Error::PdError(_)
+            | Error::HyperError(_)
+            | Error::RegionsIntegrityError(_) => true,
+            Error::MultiErrors(errs) => errs.iter().all(Self::is_ingest_error_retryable),
+            _ => false,
+        }
+    }
+
     fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
         let key_prefix = self.task_ctx.key_prefix.to_vec();
         let split_keys = gen_split_keys(&key_prefix, &sst_metas, self.config.region_size, false);
@@ -735,17 +747,6 @@ impl LoadTaskWorker {
 
         let mut success_ranges = MergeRanges::default(); // keys of `success_ranges` are encoded. 
         let mut last_error: Option<Error> = None;
-        let is_error_retryable = |err: &Error| {
-            matches!(
-                err,
-                Error::RegionNotFound(_)
-                    | Error::LeaderNotFound(_)
-                    | Error::RegionError(..)
-                    | Error::PdError(_)
-                    | Error::HyperError(_)
-                    | Error::RegionsIntegrityError(_)
-            )
-        };
         for retry in 0..MAX_RETRY_TIMES {
             match self.ingest_group_to_range(
                 &key_prefix,
@@ -758,7 +759,7 @@ impl LoadTaskWorker {
                     debug_assert!(success_ranges.covered(&outer_first_key, &outer_last_key));
                     return Ok(());
                 }
-                Err(err) if is_error_retryable(&err) => {
+                Err(err) if Self::is_ingest_error_retryable(&err) => {
                     warn!(
                         "{} ingest_group_to_range failed {:?}, retry {}",
                         self.task_ctx.task_id, err, retry
@@ -797,11 +798,13 @@ impl LoadTaskWorker {
         }
         info!("scanned and filtered regions {:?}", regions);
 
-        let mut handle_ingest_res = |res: Result<metapb::Region>| -> Result<()> {
-            res.map(|mut region| {
+        let mut errors = vec![];
+        let mut handle_ingest_res = |res: Result<metapb::Region>| match res {
+            Ok(mut region) => {
                 success_ranges.insert(region.take_start_key(), region.take_end_key());
                 self.scheduler.add_ingested_regions();
-            })
+            }
+            Err(err) => errors.push(err),
         };
 
         let (tx, rx) = tikv_util::mpsc::unbounded();
@@ -831,11 +834,15 @@ impl LoadTaskWorker {
             if msg_cnt < INGEST_CONCURRENCY {
                 msg_cnt += 1;
             } else {
-                handle_ingest_res(rx.recv().unwrap())?;
+                handle_ingest_res(rx.recv().unwrap());
             }
         }
         for _ in 0..msg_cnt {
-            handle_ingest_res(rx.recv().unwrap())?;
+            handle_ingest_res(rx.recv().unwrap());
+        }
+
+        if !errors.is_empty() {
+            return Err(Error::MultiErrors(errors));
         }
         Ok(())
     }
@@ -865,16 +872,21 @@ async fn ingest_files_to_leader(
     region: &metapb::Region,
     mut leader: metapb::Peer,
 ) -> Result<()> {
-    let http_client = hyper::client::Client::new();
+    let security_mgr = pd.get_security_mgr();
+    let http_client = security_mgr.http_client(hyper::Client::builder())?;
     // Loop for retry on "not leader".
     loop {
-        let store = get_leader_store(&pd, region.get_id(), Some(&leader)).await?;
-        let uri = Uri::from_str(&format!(
-            "http://{}/ingest_files?cluster_id={}",
+        let store = get_leader_store(
+            pd.clone() as Arc<dyn PdClient>,
+            region.get_id(),
+            Some(&leader),
+        )
+        .await?;
+        let uri = security_mgr.build_uri(format!(
+            "{}/ingest_files?cluster_id={}",
             &store.status_address,
             pd.get_cluster_id().unwrap()
-        ))
-        .unwrap();
+        ))?;
         let body = cs.write_to_bytes().unwrap();
         let req = Request::post(uri).body(Body::from(body))?;
         let resp = http_client.request(req).await?;
@@ -893,6 +905,11 @@ async fn ingest_files_to_leader(
                     return Err(Error::LeaderNotFound(region.get_id()));
                 }
                 continue;
+            } else if errpb
+                .get_message()
+                .starts_with(rfstore::errors::INGEST_OVERLAP_ERROR_TAG)
+            {
+                return Err(Error::IngestOverlap(errpb.take_message()));
             } else {
                 return Err(Error::RegionError(region.get_id(), errpb));
             }
@@ -902,11 +919,12 @@ async fn ingest_files_to_leader(
 }
 
 async fn get_shard_meta(
-    pd: &Arc<dyn PdClient>,
+    pd: Arc<dyn PdClient>,
     shard_key: &[u8],
     timeout: Duration,
 ) -> Result<kvenginepb::ChangeSet> {
-    let http_client = hyper::client::Client::new();
+    let security_mgr = pd.get_security_mgr();
+    let http_client = security_mgr.http_client(hyper::Client::builder())?;
     let start_time = Instant::now_coarse();
     let mut retry = 0;
     loop {
@@ -932,7 +950,7 @@ async fn get_shard_meta(
         }
         let shard_id = region_res.unwrap().get_id();
 
-        let store_res = get_leader_store(pd, shard_id, None).await;
+        let store_res = get_leader_store(pd.clone() as Arc<dyn PdClient>, shard_id, None).await;
         if store_res.is_err() {
             error!(
                 "get_shard_meta: get leader error: {:?}, key: {:?}, shard_id: {}",
@@ -943,11 +961,10 @@ async fn get_shard_meta(
             continue;
         }
         let store = store_res.unwrap();
-        let uri = Uri::from_str(&format!(
-            "http://{}/kvengine/meta/{}",
+        let uri = security_mgr.build_uri(format!(
+            "{}/kvengine/meta/{}",
             &store.status_address, shard_id
-        ))
-        .unwrap();
+        ))?;
         let req = Request::get(uri).body(Body::from(""))?;
         match http_client.request(req).await {
             Ok(resp) => {
@@ -975,7 +992,7 @@ async fn get_shard_meta(
 }
 
 async fn get_leader_store(
-    pd: &Arc<dyn PdClient>,
+    pd: Arc<dyn PdClient>,
     region_id: u64,
     leader: Option<&metapb::Peer>,
 ) -> Result<metapb::Store> {
@@ -1021,8 +1038,8 @@ fn build_ingest_files(
         }
         let mut table_create = kvenginepb::TableCreate::new();
         table_create.set_id(sst_meta.id);
-        table_create.set_cf(0);
-        table_create.set_level(3);
+        table_create.set_cf(WRITE_CF as i32);
+        table_create.set_level(WRITE_CF_BOTTOM_LEVEL);
         table_create.set_smallest(sst_meta.smallest.clone());
         table_create.set_biggest(sst_meta.biggest.clone());
         table_creates.push(table_create);
