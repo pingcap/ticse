@@ -43,7 +43,6 @@ use tikv_util::{
     time::Instant,
     warn,
 };
-use tracing::{instrument, Instrument, Span};
 
 use crate::{
     must_wait, try_wait,
@@ -1368,7 +1367,6 @@ impl ClusterTxnClient {
     }
 
     /// Verify data by scanning the given range.
-    #[instrument(skip_all, fields(ref_cnt))]
     pub async fn verify_data_by_scan(
         &mut self,
         ref_store: &RefStore,
@@ -1386,8 +1384,6 @@ impl ClusterTxnClient {
                 ref_cnt += 1;
             }
         }
-        Span::current().record("ref_cnt", &tracing::field::display(ref_cnt));
-
         let limit = ref_cnt + 1; // +1 to check if there are more keys
         let kv_pairs = self
             .kv_scan(range, limit, Duration::from_secs(60))
@@ -1438,7 +1434,6 @@ impl ClusterTxnClient {
         Ok(ref_cnt)
     }
 
-    #[instrument(skip_all, fields(tag))]
     pub async fn kv_scan(
         &self,
         range: Option<(&[u8], &[u8])>,
@@ -1452,23 +1447,17 @@ impl ClusterTxnClient {
             (MIN_TXN_KEY, MAX_TXN_KEY)
         };
         let tag = self.tag_from_key(scan_range.0);
-        Span::current().record("tag", &tracing::field::display(&tag));
 
         let mut snapshot = self
             .inner
             .snapshot(start_ts, TransactionOptions::new_pessimistic());
 
         let start_time = Instant::now();
-        let mut retry_cnt = 0;
         let mut last_error: Option<tikv_client::Error> = None;
         while start_time.saturating_elapsed() < timeout {
-            retry_cnt += 1;
-            let span = tracing::span!(tracing::Level::INFO, "kv_scan_retry", retry_cnt);
             match tokio::time::timeout(
                 timeout,
-                snapshot
-                    .scan(scan_range.into_owned(), limit as u32)
-                    .instrument(span),
+                snapshot.scan(scan_range.into_owned(), limit as u32),
             )
             .await
             {
@@ -1484,12 +1473,7 @@ impl ClusterTxnClient {
                     return Err(err);
                 }
                 Err(elapsed) => {
-                    let err_msg = format!(
-                        "{} kv_scan timeout: {:?}: {:?}",
-                        tag,
-                        elapsed,
-                        start_time.saturating_elapsed()
-                    );
+                    let err_msg = format!("{} kv_scan timeout: {:?}", tag, elapsed);
                     error!("{}", err_msg);
                     return Err(tikv_client::Error::StringError(err_msg));
                 }

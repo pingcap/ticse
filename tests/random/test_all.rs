@@ -56,9 +56,6 @@ fn test_random_all() {
     let (data_dir, _oss, dfs_config) = prepare_data_storage("random_");
     let data_path = data_dir.path();
 
-    // Trace.
-    // let _appender_guard = crate::trace::tracing_init();
-
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
         data_path,
@@ -172,9 +169,6 @@ fn test_random_all() {
     });
 
     // Verify.
-    // reload_handle
-    //     .modify(|filter| *filter = EnvFilter::from_env(TRACING_LOG_ENV))
-    //     .unwrap();
     info!("verify cluster");
     let verified_records_count = runtime.block_on(verify_cluster(&mut cluster));
 

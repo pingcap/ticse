@@ -26,9 +26,7 @@ use test_cloud_server::{
 use tikv_util::{info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
-use crate::{BACKUP_COUNTER, RANDOM_TEST_TRACING_TARGET, RESTORE_COUNTER};
-
-pub(crate) const RESTORE_KEYSPACE_SPAN_NAME: &str = "test_native_br::restore_keyspace";
+use crate::{BACKUP_COUNTER, RESTORE_COUNTER};
 
 pub(crate) fn do_restore_keyspace(
     data_path: &Path,
@@ -201,16 +199,6 @@ pub(crate) fn spawn_restore_keyspace(
                 "{}->{}[{}]",
                 source_keyspace, target_keyspace, backup.backup_name
             );
-
-            let span = tracing::info_span!(
-                target: RANDOM_TEST_TRACING_TARGET,
-                parent: None,
-                RESTORE_KEYSPACE_SPAN_NAME,
-                source_keyspace,
-                target_keyspace,
-                backup.backup_name
-            );
-            let _enter = span.enter();
 
             // TODO: test without blocking write workloads.
             {

@@ -13,7 +13,7 @@ MEMORY="${MEMORY:-5g}"
 TESTNAME="${TESTNAME:-all}"
 
 HELP=0
-DATA_PATH="/tmp/random_data_${LOGNAME}"
+DATA_PATH=""
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -42,14 +42,19 @@ if [ "$HELP" -eq 1 ]; then
 fi
 
 PWD=$(pwd)
-ABSOLUTE_DATA_PATH=$(readlink -f "$DATA_PATH")
-mkdir -p "$ABSOLUTE_DATA_PATH"
+
+DATA_PATH_VOLUME=""
+if [ -z "$DATA_PATH" ]; then
+  ABSOLUTE_DATA_PATH=$(readlink -f "$DATA_PATH")
+  mkdir -p "$ABSOLUTE_DATA_PATH"
+  DATA_PATH_VOLUME="-v $ABSOLUTE_DATA_PATH:/random_data"
+fi
 
 for((i=0;i<"$CONCURRENCY";i++)); do
   docker run --name random-all-"$i" --cpus="$CPU" --memory="$MEMORY" \
     -itd \
     -v "$PWD":/random \
-    -v "$ABSOLUTE_DATA_PATH":/random_data \
+    $DATA_PATH_VOLUME \
     ubuntu:20.04 \
     /bin/sh /random/run-random.sh "$i" "$TESTNAME"
 done

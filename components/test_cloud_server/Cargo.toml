@@ -43,6 +43,5 @@ tikv-client = { workspace = true }
 tikv_util = { path = "../tikv_util" }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
-tracing = { workspace = true }
 url = "2"
 zipf = "7.0"
