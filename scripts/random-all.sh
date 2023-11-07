@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
-DATA_PATH=$(pwd)"/random_data"
-mkdir -p random_logs "$DATA_PATH"
+TMPDIR=$(pwd)"/random_tmp"
+export TMPDIR
 
-export DATA_PATH
+mkdir -p random_logs "$TMPDIR"
 
 for i in {1..1000}
 do

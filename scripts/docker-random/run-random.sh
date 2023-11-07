@@ -5,9 +5,7 @@ set -eu
 DOCKER_ID=$1
 TESTNAME=$2
 
-export DATA_PATH=/random_data/docker_"$DOCKER_ID" # May not be necessary to create different data path for each container.
-
-mkdir -p /random/logs /random/error-logs "$DATA_PATH"
+mkdir -p /random/logs /random/error-logs
 for i in $(seq -w 1 100000)
 do
     LOG=/random/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
