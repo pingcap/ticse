@@ -22,6 +22,7 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use file_system::IoRateLimiter;
 use fslock;
 use moka::sync::SegmentedCache;
+use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{mpsc, sys::thread::StdThreadBuildWrapper};
 
@@ -61,6 +62,7 @@ impl Debug for Engine {
 }
 
 const FILE_LOCK_SLOTS: usize = 1024;
+pub const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
 
 /// LoadTableFilterFn is used to filter tables which are not necessary to load
 /// from DFS to local disks during restoration.
@@ -79,6 +81,7 @@ impl Engine {
         rate_limiter: Arc<IoRateLimiter>,
         ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
         master_key: MasterKey,
+        security_mgr: Arc<SecurityManager>,
     ) -> Result<Engine> {
         info!("open KVEngine");
         if !opts.local_dir.exists() {
@@ -95,7 +98,7 @@ impl Engine {
             max_capacity = 512 * opts.table_builder_options.block_size;
         }
         let cache: SegmentedCache<BlockCacheKey, Bytes> = SegmentedCache::builder(256)
-            .weigher(|_k: &BlockCacheKey, v: &Bytes| (12 + v.len()) as u32)
+            .weigher(|_k: &BlockCacheKey, v: &Bytes| (BLOCK_CACHE_KEY_SIZE + v.len()) as u32)
             .max_capacity(max_capacity as u64)
             .build();
         let (flush_tx, flush_rx) = mpsc::unbounded();
@@ -121,6 +124,7 @@ impl Engine {
                 allow_fallback_local,
                 id_allocator.clone(),
                 master_key.clone(),
+                security_mgr,
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),

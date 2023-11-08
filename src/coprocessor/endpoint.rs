@@ -22,6 +22,7 @@ use kvproto::{
 use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
+use security::SecurityManager;
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::SnapshotExt;
@@ -55,6 +56,10 @@ use crate::{
 /// light ones, which means they don't need a permit from the semaphore before
 /// execution.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
+
+/// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
+/// Modify the size to reduce RU consumption.
+const SIZE_DISCOUNT_PERCENT: usize = 50;
 
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
@@ -91,6 +96,8 @@ pub struct Endpoint<E: Engine> {
     remote_ctx: Option<RemoteContext>,
 
     pub overload_protector: Option<OverloadProtector>,
+
+    security_mgr: Arc<SecurityManager>,
 }
 
 impl<E: Engine> tikv_util::AssertSend for Endpoint<E> {}
@@ -103,6 +110,7 @@ impl<E: Engine> Endpoint<E> {
         resource_tag_factory: ResourceTagFactory,
         quota_limiter: Arc<QuotaLimiter>,
         overload_protector: Option<OverloadProtector>,
+        security_mgr: Arc<SecurityManager>,
     ) -> Self {
         // FIXME: When yatp is used, we need to limit coprocessor requests in progress
         // to avoid using too much memory. However, if there are a number of large
@@ -130,6 +138,7 @@ impl<E: Engine> Endpoint<E> {
             quota_limiter,
             remote_ctx: None,
             overload_protector,
+            security_mgr,
         }
     }
 
@@ -145,6 +154,7 @@ impl<E: Engine> Endpoint<E> {
             remote_cop_url,
             remote_cop_min_blocks,
             remote_cop_white_list,
+            self.security_mgr.clone(),
         );
     }
 
@@ -1223,7 +1233,8 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
 
     let mut detail_v2 = ScanDetailV2::default();
     detail_v2.set_processed_versions(storage_stats.write.processed_keys as u64);
-    detail_v2.set_processed_versions_size(storage_stats.processed_size as u64);
+    let discounted_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
+    detail_v2.set_processed_versions_size(discounted_size as u64);
 
     let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
     exec_details_v2.set_scan_detail_v2(detail_v2);
@@ -1559,6 +1570,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
 
         // a normal request
@@ -1601,6 +1613,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
         copr.recursion_limit = 100;
 
@@ -1640,6 +1653,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
 
         let mut req = coppb::Request::default();
@@ -1664,6 +1678,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
 
         let mut req = coppb::Request::default();
@@ -1713,6 +1728,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
 
         let (tx, rx) = mpsc::channel();
@@ -1762,6 +1778,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
 
         let handler_builder =
@@ -1788,6 +1805,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
 
         // Fail immediately
@@ -1842,6 +1860,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
 
         let handler_builder = Box::new(|_, _: &_| Ok(StreamFixture::new(vec![]).into_boxed()));
@@ -1871,6 +1890,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
 
         // handler returns `finished == true` should not be called again.
@@ -1971,6 +1991,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
 
         let counter = Arc::new(atomic::AtomicIsize::new(0));
@@ -2041,6 +2062,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2365,6 +2387,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
 
         {
@@ -2429,6 +2452,7 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
+            Arc::new(SecurityManager::default()),
         );
         let mut req = coppb::Request::default();
         req.mut_context().set_isolation_level(IsolationLevel::Si);
