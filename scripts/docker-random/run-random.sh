@@ -5,8 +5,7 @@ set -eu
 DOCKER_ID=$1
 TESTNAME=$2
 
-# Containers should use different $TMPDIR, otherwise they will conflict on TIKV_LOCK_FILES.
-TMPDIR="/random-tmp/$DOCKER_ID"
+TMPDIR="/random-tmp"
 export TMPDIR
 
 mkdir -p /random/logs /random/error-logs "$TMPDIR"

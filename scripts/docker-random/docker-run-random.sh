@@ -40,14 +40,15 @@ if [ "$HELP" -eq 1 ]; then
 	exit 0
 fi
 
-TMP_VOLUME=""
-if [ -n "$TMP_PATH" ]; then
-  mkdir -p "$TMP_PATH"
-  ABSOLUTE_TMP_PATH=$(readlink -f "$TMP_PATH")
-  TMP_VOLUME="-v $ABSOLUTE_TMP_PATH:/random-tmp"
-fi
-
 for((i=0;i<"$CONCURRENCY";i++)); do
+  TMP_VOLUME=""
+  if [ -n "$TMP_PATH" ]; then
+    # Containers should use different $TMPDIR, otherwise they will conflict on TIKV_LOCK_FILES.
+    mkdir -p "$TMP_PATH/$i"
+    ABSOLUTE_TMP_PATH=$(readlink -f "$TMP_PATH/$i")
+    TMP_VOLUME="-v $ABSOLUTE_TMP_PATH:/random-tmp"
+  fi
+
   docker run --name random-all-"$i" --cpus="$CPU" --memory="$MEMORY" \
     -itd \
     -v "$PWD":/random \
