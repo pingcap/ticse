@@ -177,7 +177,9 @@ impl LoadDataStateMachine {
         if !self.checkState(new_state) {
             error!("check point check failed from {:?} to {:?}",self.state,new_state)
         }
+        info!("check point check success from {:?} to {:?}",self.state,new_state);
         self.state = new_state;
+
         return new_state;
     }
 
@@ -538,6 +540,7 @@ impl LoadTaskWorker {
         }
         // TODO(ystaticy) persistence checkpoint (BuildingSST)
         self.check_point_store.update_check_point_msg(self.load_data_state_machine.transition(LoadDataWorkerState::BuildingSST));
+        info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.load_data_state_machine.state);
         info!("{} start build", self.task_ctx.task_id);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -598,6 +601,7 @@ impl LoadTaskWorker {
             );
         }
         info!("{} finish build", self.task_ctx.task_id);
+        self.check_point_store.update_check_point_msg(self.load_data_state_machine.transition(LoadDataWorkerState::UploadedSST));
         // TODO(ystaticy) persistence checkpoint (UploadedSST => IngestingSST)
         self.check_point_store.update_check_point_msg(self.load_data_state_machine.transition(LoadDataWorkerState::IngestingSST));
         self.ingest(sst_metas, mem::take(&mut merge_iter.duplicated_entries))
@@ -786,6 +790,7 @@ impl LoadTaskWorker {
         }
         self.scheduler.set_finished(dup_entries);
         info!("{} finished ingest", self.task_ctx.task_id);
+        self.check_point_store.update_check_point_msg(self.load_data_state_machine.transition(LoadDataWorkerState::IngestedSST));
         Ok(())
     }
 
@@ -1294,11 +1299,12 @@ mod tests {
     fn test_load_data_worker_state() {
         let mut sm = LoadDataStateMachine::new();
         assert_eq!(LoadDataWorkerState::BuildingSST,sm.state);
-        sm.transition();
+        sm.transition(LoadDataWorkerState::UploadedSST);
+        print!("[test]{:?}",sm.state);
         assert_eq!(LoadDataWorkerState::UploadedSST,sm.state);
-        sm.transition();
+        sm.transition(LoadDataWorkerState::IngestingSST);
         assert_eq!(LoadDataWorkerState::IngestingSST,sm.state);
-        sm.transition();
+        sm.transition(LoadDataWorkerState::IngestedSST);
         assert_eq!(LoadDataWorkerState::IngestedSST,sm.state);
     }
 }

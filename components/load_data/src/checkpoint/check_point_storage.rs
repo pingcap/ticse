@@ -17,6 +17,7 @@ use crate::Error;
 
 const CHECKPOINT_TiKVPREFIX:char='e';
 const CHECKPOINT_WORKER_PREFIX:&str= "LOAD_DATA";
+const  local_file_prefix:&str="/Users/yaojingyi/yaojingyi_workspace/test/test_data/";
 // CheckPointStorage is the interface for check point persistence.
 pub(crate) trait CheckPointStorage : Send {
 
@@ -164,6 +165,8 @@ pub struct LocalFileCheckPointStorage{
     check_point_msg:LoadDataWorkerCheckPointMsg,
 }
 
+
+
 impl LocalFileCheckPointStorage{
     pub fn new( task_ctx: TaskContext ) -> Self {
         let task_key = format!("{}_{}_{}", CHECKPOINT_TiKVPREFIX.to_string(), CHECKPOINT_WORKER_PREFIX,task_ctx.task_id);
@@ -221,7 +224,7 @@ impl CheckPointStorage for LocalFileCheckPointStorage{
         self.check_point_msg.state = load_data_state;
         let value: Value = self.checkPointMsgToBinary().to_vec();
         self.write_atomic_file(value.as_slice());
-        info!("[load data] check point update task_id:{},state:{:?},",self.task_ctx.task_id.clone(),load_data_state);
+        info!("[check point] updated task_id:{},state:{:?},",self.task_ctx.task_id.clone(),load_data_state);
     }
 
     fn load_check_point_msg(&self) -> LoadDataWorkerCheckPointMsg {
@@ -229,7 +232,7 @@ impl CheckPointStorage for LocalFileCheckPointStorage{
         // TODO(ystaticy) impl by tikv
         let file_data=self.read_file();
         let check_point=self.binaryToCheckPoint(file_data);
-        info!("[load data] check point task_id:{},state:{:?},",check_point.task_id,check_point.state);
+        info!("[check point] loaded task_id:{},state:{:?},",check_point.task_id,check_point.state);
         return check_point;
     }
 
