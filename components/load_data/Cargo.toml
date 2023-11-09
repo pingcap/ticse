@@ -36,3 +36,4 @@ tikv_util = { path = "../tikv_util" }
 tokio = { version = "1.12", features = ["full"] }
 tikv-client = { workspace = true }
 test_pd_client = { workspace = true }
+lazy_static = { version = "1.4", features = [] }

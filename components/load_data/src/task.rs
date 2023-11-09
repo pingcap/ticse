@@ -295,7 +295,9 @@ impl LoadTaskWorker {
             thread_handle: None,
         };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
+        info!("[test-yjy] context.dir:{:?},task_ctx.task_id.as_str():{:?}",context.dir.as_path(),task_ctx.task_id.as_str());
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
+        info!("[test-yjy] task_Dir:{:?}",task_dir.as_path());
         Self {
             config,
             ctx: context.clone(),
@@ -537,6 +539,8 @@ impl LoadTaskWorker {
             self.scheduler.set_finished(vec![]);
             return Ok(());
         }
+        let msg=self.check_point_store.load_check_point_msg();
+        info!("[test-yjy]load check point msg:{:?}",msg.state);
         // TODO(ystaticy) persistence checkpoint (BuildingSST)
         self.check_point_store.update_check_point_msg(self.load_data_state_machine.transition(LoadDataWorkerState::BuildingSST));
         info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.load_data_state_machine.state);
