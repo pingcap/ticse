@@ -33,6 +33,7 @@ use test_cloud_server::{
 };
 use test_pd_client::TestPdClient;
 use tikv::config::TikvConfig;
+use tikv_client::TimestampExt;
 use tikv_util::{
     box_err,
     config::{ReadableDuration, ReadableSize},
@@ -378,7 +379,11 @@ pub(crate) fn spawn_keyspace_write(
                     continue;
                 }
                 let _guard = guard.unwrap();
-                info!("[{}] thread write on keyspace {}", idx, keyspace_id);
+                let ver = client.current_timestamp().await.unwrap().version();
+                info!(
+                    "[{}] thread write on keyspace {}, ver {}",
+                    idx, keyspace_id, ver
+                );
 
                 if put_kv {
                     client
@@ -387,7 +392,7 @@ pub(crate) fn spawn_keyspace_write(
                             table_id,
                             i..(i + 10),
                             i_to_key,
-                            generate_random_string(format!("write-{}-", idx)),
+                            generate_random_string(format!("write-{}-", ver)),
                         )
                         .await
                         .unwrap();

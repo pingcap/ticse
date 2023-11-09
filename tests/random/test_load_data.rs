@@ -145,7 +145,7 @@ fn do_load_data(
         data_count,
         data_batch_size,
         generate_key,
-        generate_random_string("ingest-{}".to_string()),
+        generate_random_string(format!("ingest-{}-", commit_ts)),
         LOAD_DATA_TIMEOUT,
         |_| 0,
     );
