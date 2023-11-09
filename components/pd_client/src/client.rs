@@ -109,7 +109,6 @@ impl RpcClient {
                             tso,
                             cfg.enable_forwarding,
                             pd_connector,
-
                         )),
                         monitor: monitor.clone(),
                         ks_safepoint_v2: Arc::new(DashMap::default()),

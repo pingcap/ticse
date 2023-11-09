@@ -130,14 +130,8 @@ impl RawClient {
         let direct_connected = self.target_info.direct_connected();
         slow_log!(start.saturating_elapsed(), "try reconnect pd");
         let connector = ctx.connector.lock().await;
-        let (stub, target_info, members) = match 
-            connector
-            .reconnect_pd(
-                members,
-                direct_connected,
-                force,
-                ctx.cfg.enable_forwarding,
-            )
+        let (stub, target_info, members) = match connector
+            .reconnect_pd(members, direct_connected, force, ctx.cfg.enable_forwarding)
             .await
         {
             Err(e) => {
@@ -506,7 +500,10 @@ impl RpcClient {
     }
 
     #[cfg(feature = "testexport")]
-    pub fn reset_to_lame_client(&mut self, env: Arc<Environment>) {
+    pub fn reset_to_lame_client(&mut self) {
+        let env = block_on(self.raw_client.core.context.connector.lock())
+            .env
+            .clone();
         let lame = PdClientStub::new(Channel::lame(env, "0.0.0.0:0"));
         self.raw_client.core.latest.lock().unwrap().stub = lame.clone();
         self.raw_client.cache.stub = lame;

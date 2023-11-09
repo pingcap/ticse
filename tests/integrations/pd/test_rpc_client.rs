@@ -296,8 +296,8 @@ fn test_validate_endpoints() {
     let eps = server.bind_addrs();
 
     let mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
-    let connector = PdConnector::new(env, mgr);
-    assert!(block_on(connector.validate_endpoints(&new_config(eps), true)).is_err());
+    let mut connector = PdConnector::new(env, mgr);
+    assert!(block_on(connector.validate_endpoints(&new_config(eps))).is_err());
 }
 
 #[test]
@@ -315,8 +315,8 @@ fn test_validate_endpoints_retry() {
     eps.insert(0, ("127.0.0.1".to_string(), mock_port));
     eps.pop();
     let mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
-    let connector = PdConnector::new(env, mgr);
-    assert!(block_on(connector.validate_endpoints(&new_config(eps), true)).is_err());
+    let mut connector = PdConnector::new(env, mgr);
+    assert!(block_on(connector.validate_endpoints(&new_config(eps))).is_err());
 }
 
 #[test]
