@@ -14,9 +14,11 @@ use std::{
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use http::StatusCode;
+use hyper::Client;
 use kvenginepb as pb;
 use pb::{BlobCreate, TableCreate};
 use protobuf::Message;
+use security::SecurityManager;
 use slog_global::error;
 use tikv_util::mpsc;
 
@@ -27,8 +29,9 @@ use crate::{
             blobtable::BlobTable,
             builder::{BlobTableBuildOptions, BlobTableBuilder},
         },
-        search,
+        get_tables_in_range,
         sstable::{self, builder::TableBuilderOptions, InMemFile, L0Builder, SsTable},
+        table::TableExt,
         InnerKey,
     },
     Error::{
@@ -82,7 +85,7 @@ pub struct CompactionClient {
     dfs: Arc<dyn dfs::Dfs>,
     id_allocator: Arc<dyn IdAllocator>,
     remote_compactors: Arc<Mutex<RemoteCompactors>>,
-    client: Option<hyper::Client<hyper::client::HttpConnector>>,
+    client: Option<security::HttpClient>,
     compression_lvl: i32,
     allow_fallback_local: bool,
     master_key: MasterKey,
@@ -96,11 +99,12 @@ impl CompactionClient {
         allow_fallback_local: bool,
         id_allocator: Arc<dyn IdAllocator>,
         master_key: MasterKey,
+        security_mgr: Arc<SecurityManager>,
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
-        let client = hyper::Client::builder()
-            .pool_max_idle_per_host(0)
-            .build_http();
+        let client = security_mgr
+            .http_client(Client::builder().pool_max_idle_per_host(0).clone())
+            .unwrap();
         Self {
             dfs,
             remote_compactors: Arc::new(Mutex::new(remote_compactors)),
@@ -1336,16 +1340,6 @@ impl KeyRange {
             self.right = Bytes::copy_from_slice(lower_biggest.deref());
         }
     }
-}
-
-pub(crate) fn get_tables_in_range(
-    tables: &[SsTable],
-    start: InnerKey<'_>,
-    end: InnerKey<'_>,
-) -> (usize, usize) {
-    let left = search(tables.len(), |i| start <= tables[i].biggest());
-    let right = search(tables.len(), |i| end < tables[i].smallest());
-    (left, right)
 }
 
 pub(crate) fn compact_l0(ctx: &CompactionCtx) -> Result<Vec<pb::TableCreate>> {

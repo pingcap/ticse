@@ -12,6 +12,7 @@ use futures_util::compat::Future01CompatExt;
 use kvengine::{SnapAccess, UserMeta, LOCK_CF};
 use kvproto::kvrpcpb::ExecDetailsV2;
 use protobuf::Message;
+use security::SecurityManager;
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::{Engine, Statistics};
@@ -20,7 +21,10 @@ use tipb::DagRequest;
 use txn_types::TsSet;
 
 use crate::{
-    coprocessor::{Error, ReqContext, RequestHandler, Result, MEMTRACE_ROOT, REQ_TYPE_DAG},
+    coprocessor::{
+        metrics::COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM, Error, ReqContext, RequestHandler,
+        Result, MEMTRACE_ROOT, REQ_TYPE_DAG,
+    },
     storage::txn::check_locks,
 };
 
@@ -60,7 +64,7 @@ pub struct RemoteContextCore {
     pub cop_white_list: Vec<u32>,
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub analyze_cache: moka::future::Cache<String, Result<Vec<u8>>>,
-    pub client: hyper::Client<hyper::client::HttpConnector>,
+    pub client: security::HttpClient,
 }
 
 pub trait CopWorkerProvider: Send + Sync {
@@ -73,6 +77,9 @@ pub struct StaticCopWorkerProvider {
 
 impl CopWorkerProvider for StaticCopWorkerProvider {
     fn get(&self, _keyspace_id: u32, _start_ts: u64) -> Option<String> {
+        if self.worker_url.is_empty() {
+            return None;
+        }
         Some(self.worker_url.clone())
     }
 }
@@ -83,6 +90,7 @@ impl RemoteContext {
         cop_worker_url: String,
         cop_min_blocks: usize,
         cop_white_list: Vec<u32>,
+        security_mgr: Arc<SecurityManager>,
     ) -> Option<Self> {
         if remote_analyze_url.is_empty() && cop_worker_url.is_empty() {
             return None;
@@ -95,9 +103,9 @@ impl RemoteContext {
                 .build()
                 .unwrap(),
         );
-        let client = hyper::Client::builder()
-            .pool_max_idle_per_host(0)
-            .build_http();
+        let client = security_mgr
+            .http_client(hyper::Client::builder().pool_max_idle_per_host(0).clone())
+            .unwrap();
         let analyze_cache = moka::future::Cache::builder()
             .max_capacity(ANALYZE_CACHE_CAPACITY)
             .time_to_live(REMOTE_ANALYZE_TIMEOUT * 2)
@@ -154,6 +162,7 @@ pub(crate) fn try_remote_dag_handler<E: Engine>(
     if num_blocks < remote_ctx.cop_min_blocks {
         return None;
     }
+    COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(num_blocks as f64);
     let tag = format!("ks{}:{}:{}", keyspace_id, snap.get_id(), snap.get_version());
     info!("{} send remote coprocessor blocks:{}", tag, num_blocks);
     // reassemble a coprocessor request.

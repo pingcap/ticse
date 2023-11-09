@@ -45,7 +45,7 @@ use kvproto::{
     },
     replication_modepb::{ReplicationStatus, StoreDrAutoSyncStatus},
 };
-use security::SecurityManager;
+use security::{GetSecurityManager, SecurityManager};
 #[allow(unused_imports)]
 use tikv_util::{
     box_err,
@@ -662,6 +662,14 @@ impl<T: Debug> Stream for CachedDuplexResponse<T> {
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+impl GetSecurityManager for RpcClient {
+    fn get_security_mgr(&self) -> Arc<SecurityManager> {
+        block_on(self.raw_client.core.context.connector.lock())
+            .security_mgr
+            .clone()
     }
 }
 

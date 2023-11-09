@@ -100,6 +100,7 @@ pub struct Inner {
     pub client_stub: PdClientStub,
     target: TargetInfo,
     members: GetMembersResponse,
+    pub security_mgr: Arc<SecurityManager>,
     on_reconnect: Option<Box<dyn Fn() + Sync + Send + 'static>>,
     pub pending_heartbeat: Arc<AtomicU64>,
     pub pending_buckets: Arc<AtomicU64>,
@@ -189,7 +190,6 @@ impl TsoServiceDiscovery {
         self.cluster_id
     }
 
-    // Add lock
     pub(crate) async fn get_tso_client(
         &mut self,
         connector: &PdConnector,
@@ -232,7 +232,7 @@ impl TsoServiceDiscovery {
 
     pub(crate) async fn update_member(&mut self, connector: &PdConnector) -> Result<bool> {
         let tso_server = self.get_tso_server()?;
-        info!("pd_client: update_member tso_server {:?}", tso_server);
+        info!("pd_client: update member from tso server {:?}", tso_server);
 
         // Find keyspace group by default keyspace id
         let keyspace_group = self
@@ -241,7 +241,7 @@ impl TsoServiceDiscovery {
         self.failure_count = 0;
 
         if keyspace_group.get_members().is_empty() {
-            return Err(box_err!("no tso server found"));
+            return Err(Error::TsoServerNotFound);
         }
 
         // Update addrs
@@ -252,7 +252,7 @@ impl TsoServiceDiscovery {
             .collect();
 
         info!(
-            "pd_client: find_group_by_keyspace_id tso members {:?}",
+            "pd_client: find default keyspace group tso members {:?}",
             self.addrs
         );
 
@@ -263,7 +263,7 @@ impl TsoServiceDiscovery {
             .find(|member| member.is_primary)
             .map(|member| member.address.clone());
         if primary_addr.is_none() {
-            return Err(box_err!("no primary tso server found"));
+            return Err(Error::TsoServerNotFound);
         }
         let primary_addr = primary_addr.unwrap();
         if primary_addr != self.primary_addr {
@@ -315,6 +315,7 @@ pub struct Client {
 
 impl Client {
     pub(crate) fn new(
+        security_mgr: Arc<SecurityManager>,
         client_stub: PdClientStub,
         members: GetMembersResponse,
         target: TargetInfo,
@@ -343,6 +344,7 @@ impl Client {
                 client_stub,
                 members,
                 target,
+                security_mgr,
                 on_reconnect: None,
                 pending_heartbeat: Arc::default(),
                 pending_buckets: Arc::default(),
@@ -573,27 +575,34 @@ impl Client {
                             PD_RECONNECT_COUNTER_VEC
                                 .with_label_values(&["success"])
                                 .inc();
-                            let tso = if let Err(err) = tso_service_discovery
+                            let tso = match tso_service_discovery
                                 .update_member(&self.pd_connector)
                                 .await
                             {
-                                warn!("pd_client: tso service not found, use legacy tso"; "err" => ?err);
-                                TimestampOracle::new_legacy(
-                                    cluster_id,
-                                    &pd_client,
-                                    target_info.call_option(),
-                                )
-                                .unwrap()
-                            } else {
-                                let tso_client = tso_service_discovery
-                                    .get_tso_client(&self.pd_connector)
-                                    .await?;
-                                TimestampOracle::new(
-                                    cluster_id,
-                                    &tso_client,
-                                    target_info.call_option(),
-                                )
-                                .unwrap()
+                                Err(Error::TsoServerNotFound) => {
+                                    warn!("pd_client: tso server not found, use legacy tso");
+                                    TimestampOracle::new_legacy(
+                                        cluster_id,
+                                        &pd_client,
+                                        target_info.call_option(),
+                                    )
+                                    .unwrap()
+                                }
+                                Err(err) => {
+                                    warn!("pd_client: tso service update member failed"; "err" => ?err);
+                                    return Err(err);
+                                }
+                                Ok(_) => {
+                                    let tso_client = tso_service_discovery
+                                        .get_tso_client(&self.pd_connector)
+                                        .await?;
+                                    TimestampOracle::new(
+                                        cluster_id,
+                                        &tso_client,
+                                        target_info.call_option(),
+                                    )
+                                    .unwrap()
+                                }
                             };
                             fail_point!("pd_client_reconnect", |_| Ok(()));
 
@@ -750,8 +759,8 @@ pub type StubTuple = (
 #[derive(Clone)]
 pub struct PdConnector {
     pub(crate) env: Arc<Environment>,
-    security_mgr: Arc<SecurityManager>,
     tso_service_discovery: Option<Arc<Mutex<TsoServiceDiscovery>>>,
+    pub(crate) security_mgr: Arc<SecurityManager>,
 }
 
 impl PdConnector {

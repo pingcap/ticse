@@ -1,12 +1,12 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{str::FromStr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::Request;
-use hyper::{Body, Uri};
+use hyper::Body;
 use kvengine::dfs::{Dfs, S3Fs};
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
@@ -19,11 +19,12 @@ use rfenginepb::ClusterBackupMeta;
 use rfstore::store::state::RaftState;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::error;
-use tikv_util::{box_err, codec::bytes::decode_bytes, info};
+use tikv_util::{box_err, codec::bytes::decode_bytes, info, time::Instant};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
+const FETCH_RFENGINE_WAL_CHUCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn create_pd_client(security_conf: &SecurityConfig, pd_conf: &pd_client::Config) -> RpcClient {
     let security_mgr = Arc::new(
@@ -69,13 +70,18 @@ pub fn get_tiflash_storage_stores(pd_client: &dyn PdClient) -> Result<Vec<Store>
         .collect())
 }
 
-pub async fn send_request_to_store(req: Request<Body>, store: &Store) -> Result<Bytes> {
-    let client = hyper::Client::new();
+pub async fn send_request_to_store(
+    req: Request<Body>,
+    store: &Store,
+    security_mgr: Arc<SecurityManager>,
+) -> Result<Bytes> {
+    let client = security_mgr.http_client(hyper::Client::builder())?;
+    let uri_str = format!("{}", req.uri());
     let resp = client.request(req).await;
     if let Err(err) = resp {
         error!(
-            "send request to store failed, store {:?}, err {:?}",
-            store, err
+            "send request to store failed, store {:?}, err {:?}, uri {:?}",
+            store, err, uri_str
         );
         return Err(err.into());
     }
@@ -89,6 +95,32 @@ pub async fn send_request_to_store(req: Request<Body>, store: &Store) -> Result<
         Ok(body) => Ok(body),
         Err(e) => Err(box_err!("{:?} {:?}", store, e)),
     }
+}
+
+pub async fn send_request_to_store_with_retry<F>(
+    build_req: F,
+    store: &Store,
+    security_mgr: Arc<SecurityManager>,
+    timeout: Duration,
+) -> Result<Bytes>
+where
+    F: Fn() -> Request<Body>,
+{
+    let is_error_retryable = |err: &Error| matches!(err, Error::HttpError(_));
+    let mut last_err: Option<Error> = None;
+    let start_time = Instant::now_coarse();
+    while start_time.saturating_elapsed() < timeout {
+        let req = build_req();
+        match send_request_to_store(req, store, security_mgr.clone()).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) if is_error_retryable(&err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap())
 }
 
 pub fn generate_etcd_connect_opt(security: &SecurityConfig) -> Result<ConnectOptions> {
@@ -233,14 +265,15 @@ async fn fetch_rfengine_wal_chunk(
     epoch_id: u32,
     start_off: u64,
     end_off: u64,
+    security_mgr: Arc<SecurityManager>,
 ) -> Result<Bytes> {
-    let uri = Uri::from_str(&format!(
-        "http://{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
+    let uri = security_mgr.build_uri(format!(
+        "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
         &store.status_address, epoch_id, start_off, end_off
-    ))
-    .unwrap();
-    let req = Request::get(uri).body(Body::empty()).unwrap();
-    send_request_to_store(req, &store).await
+    ))?;
+    let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
+    send_request_to_store_with_retry(req, &store, security_mgr, FETCH_RFENGINE_WAL_CHUCK_TIMEOUT)
+        .await
 }
 
 // TODO: Filter out the write batches of specified keyspace to replay to save
@@ -318,7 +351,11 @@ fn replay_wal_chunks(
         })
         .collect::<Vec<_>>();
     if !verify_wal_chunks_integrity(&chunk_keys, epoch_id != backup_epoch) {
-        return Err(box_err!("wal chunk files integrity check failed"));
+        let err_msg = format!(
+            "wal chunk files integrity check failed, epoch_id: {} backup_epoch: {} chunk_keys: {:?}",
+            epoch_id, backup_epoch, chunk_keys
+        );
+        return Err(box_err!(&err_msg));
     }
     let chunk_keys_with_option = chunk_keys
         .into_iter()
@@ -361,11 +398,13 @@ fn replay_wal_chunks(
         // Need fetch the last chunk from server then append fetched data to epoch_wal.
         let store = pd_client.get_store(store_id).unwrap();
         let runtime = dfs.get_runtime();
+        let security_mgr = pd_client.get_security_mgr();
         let last_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
             store,
             epoch_id,
             epoch_wal.len() as u64,
             backup_offset,
+            security_mgr,
         ))?;
         info!(
             "fetched last wal chunk start_off {} end_off {} data len {}",
