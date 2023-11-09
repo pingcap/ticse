@@ -161,6 +161,7 @@ impl ServerCluster {
         self.confs.get(&node_id).unwrap()
     }
 
+    // `stop` can be invoked more than once as it removes nodes from `self.servers`.
     pub fn stop(&mut self) {
         let nodes = self.get_nodes();
         for node_id in nodes {
@@ -418,6 +419,12 @@ impl ServerCluster {
         .await
         .unwrap();
         ClusterTxnClient::new(client, self.get_pd_client(), self.new_client())
+    }
+}
+
+impl Drop for ServerCluster {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

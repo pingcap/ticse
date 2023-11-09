@@ -130,11 +130,15 @@ fn do_load_data(
         max_in_mem_size: MAX_IN_MEM_SIZE,
         master_key,
     };
-    let scheduler = init_task(config, load_data_ctx, start_ts, commit_ts);
+    let (scheduler, worker_handle) = init_task(config, load_data_ctx, start_ts, commit_ts);
     info!(
         "load_data.init_task: keyspace {}, table {}, start_ts {}, commit_ts {}",
         keyspace_id, table_id, start_ts, commit_ts
     );
+    tikv_util::defer! {
+        // Wrap in defer! to cleanup even if panic.
+        cleanup(&scheduler, worker_handle)
+    }
 
     // Put chunks.
     let data_count = rng.gen_range(1..=10) * 1000_usize; // generate at most about 2.5MB (10000 x 256) data, 160 (2.5MB / 16KB) SST files.
@@ -186,9 +190,6 @@ fn do_load_data(
         .set_available(true);
 
     drop(guard);
-
-    // Cleanup.
-    cleanup(&scheduler);
 }
 
 pub(crate) fn check_load_data() {
