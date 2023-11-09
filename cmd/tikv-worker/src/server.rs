@@ -46,8 +46,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::{
     load_data::{self, LoadDataManager},
     metrics::{
-        REMOTE_COPR_REQ_COUNTER_VEC, REMOTE_COPR_REQ_HANDLE_HISTOGRAM_VEC,
-        REMOTE_COPR_RESP_SIZE_VEC, REMOTE_COPR_SNAPSHOT_HISTOGRAM_VEC,
+        REMOTE_COPR_DAG_REQ_COUNTER, REMOTE_COPR_DAG_RESP_SIZE,
+        REMOTE_COPR_REQ_HANDLE_HISTOGRAM_VEC, REMOTE_COPR_SNAPSHOT_HISTOGRAM_VEC,
     },
     native_br::{self, NativeBrManager},
 };
@@ -157,7 +157,8 @@ async fn handle_remote_coprocessor(
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
-    let req_type = match cop_req.get_tp() {
+    let req_type = cop_req.get_tp();
+    let req_type_str = match req_type {
         REQ_TYPE_DAG => "dag",
         REQ_TYPE_ANALYZE => "analyze",
         REQ_TYPE_CHECKSUM => "checksum",
@@ -177,7 +178,7 @@ async fn handle_remote_coprocessor(
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
     REMOTE_COPR_SNAPSHOT_HISTOGRAM_VEC
-        .with_label_values(&[req_type])
+        .with_label_values(&[req_type_str])
         .observe(ob_start.saturating_elapsed().as_secs_f64());
     let snap_access = snap_access_res.unwrap();
     let tag = format!(
@@ -202,7 +203,7 @@ async fn handle_remote_coprocessor(
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
     REMOTE_COPR_REQ_HANDLE_HISTOGRAM_VEC
-        .with_label_values(&[req_type])
+        .with_label_values(&[req_type_str])
         .observe(ob_start.saturating_elapsed().as_secs_f64());
     let response = result.unwrap();
     info!(
@@ -210,12 +211,18 @@ async fn handle_remote_coprocessor(
         tag,
         response.data.len()
     );
-    REMOTE_COPR_REQ_COUNTER_VEC
-        .with_label_values(&[req_type])
-        .inc();
-    REMOTE_COPR_RESP_SIZE_VEC
-        .with_label_values(&[req_type])
-        .inc_by(response.data.len() as u64);
+
+    match req_type {
+        REQ_TYPE_DAG => {
+            REMOTE_COPR_DAG_REQ_COUNTER.inc();
+            REMOTE_COPR_DAG_RESP_SIZE.inc_by(response.data.len() as u64);
+        }
+        // TODO: add metrics for other request types
+        REQ_TYPE_ANALYZE => {}
+        REQ_TYPE_CHECKSUM => {}
+        _ => {}
+    }
+
     let response_data = response.write_to_bytes().unwrap();
     Ok(hyper::Response::builder()
         .status(200)

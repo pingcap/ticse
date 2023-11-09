@@ -26,17 +26,15 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref REMOTE_COPR_REQ_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_worker_remote_cop_request_counter",
+    pub static ref REMOTE_COPR_DAG_REQ_COUNTER: IntCounter = register_int_counter!(
+        "tikv_worker_remote_cop_dag_request_counter",
         "Total count of remote copr requests",
-        &["type"],
     )
     .unwrap();
 
-    pub static ref REMOTE_COPR_RESP_SIZE_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_worker_remote_cop_response_size",
+    pub static ref REMOTE_COPR_DAG_RESP_SIZE: IntCounter = register_int_counter!(
+        "tikv_worker_remote_cop_dag_response_size",
         "Total size of remote copr responses",
-        &["type"],
     )
     .unwrap();
 
