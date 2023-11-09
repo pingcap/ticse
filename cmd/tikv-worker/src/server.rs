@@ -46,8 +46,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::{
     load_data::{self, LoadDataManager},
     metrics::{
-        REMOTE_COPR_DAG_REQ_COUNTER, REMOTE_COPR_DAG_RESP_SIZE,
-        REMOTE_COPR_REQ_HANDLE_HISTOGRAM_VEC, REMOTE_COPR_SNAPSHOT_HISTOGRAM_VEC,
+        REMOTE_COPR_DAG_REQ_COUNTER, REMOTE_COPR_DAG_RESP_SIZE, REMOTE_COPR_REQ_HANDLE_HISTOGRAM,
+        REMOTE_COPR_SNAPSHOT_HISTOGRAM,
     },
     native_br::{self, NativeBrManager},
 };
@@ -158,12 +158,6 @@ async fn handle_remote_coprocessor(
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
     let req_type = cop_req.get_tp();
-    let req_type_str = match req_type {
-        REQ_TYPE_DAG => "dag",
-        REQ_TYPE_ANALYZE => "analyze",
-        REQ_TYPE_CHECKSUM => "checksum",
-        _ => "",
-    };
     let ob_start = Instant::now();
     let snap_access_res = SnapAccess::construct_snapshot(
         ctx.cache_fs.clone(),
@@ -177,9 +171,7 @@ async fn handle_remote_coprocessor(
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
-    REMOTE_COPR_SNAPSHOT_HISTOGRAM_VEC
-        .with_label_values(&[req_type_str])
-        .observe(ob_start.saturating_elapsed().as_secs_f64());
+    REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(ob_start.saturating_elapsed().as_secs_f64());
     let snap_access = snap_access_res.unwrap();
     let tag = format!(
         "ks{}:{}:{}",
@@ -202,9 +194,7 @@ async fn handle_remote_coprocessor(
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
-    REMOTE_COPR_REQ_HANDLE_HISTOGRAM_VEC
-        .with_label_values(&[req_type_str])
-        .observe(ob_start.saturating_elapsed().as_secs_f64());
+    REMOTE_COPR_REQ_HANDLE_HISTOGRAM.observe(ob_start.saturating_elapsed().as_secs_f64());
     let response = result.unwrap();
     info!(
         "{} finished remote coprocessor resp size {}",
