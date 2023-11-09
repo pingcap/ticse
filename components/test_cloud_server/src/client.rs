@@ -1302,8 +1302,8 @@ impl ClusterClient {
                 "{} val not equal for key {}, db: {:?}, ref store {:?}",
                 Self::tag_from_ctx(&ctx),
                 log_wrappers::hex_encode_upper(key),
-                val.map(|v| (v.len(), log_wrappers::hex_encode_upper(v))),
-                expect_val.map(|v| (v.len(), log_wrappers::hex_encode_upper(v)))
+                val.map(|v| (v.len(), tikv_util::escape(v))),
+                expect_val.map(|v| (v.len(), tikv_util::escape(v)))
             ));
         }
         Ok(())
