@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use cloud_encryption::MasterKey;
 use flate2::{write::GzEncoder, Compression};
 use http::{
@@ -20,7 +20,8 @@ use hyper::{
     Body,
 };
 use kvengine::{
-    dfs::{self, CacheFs, S3Fs},
+    dfs::{CacheFs, S3Fs},
+    table::sstable::BlockCacheKey,
     SnapAccess,
 };
 use pd_client::RpcClient;
@@ -28,7 +29,11 @@ use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use tikv::{
-    coprocessor::remote_dispatcher::decode_remote_cop_request, server::status_server::StatusServer,
+    coprocessor::{
+        remote_dispatcher::decode_remote_cop_request, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM,
+        REQ_TYPE_DAG,
+    },
+    server::status_server::StatusServer,
 };
 use tikv_util::{
     error, info,
@@ -40,6 +45,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     load_data::{self, LoadDataManager},
+    metrics::{
+        REMOTE_COPR_DAG_REQ_COUNTER, REMOTE_COPR_DAG_RESP_SIZE, REMOTE_COPR_REQ_HANDLE_HISTOGRAM,
+        REMOTE_COPR_SNAPSHOT_HISTOGRAM,
+    },
     native_br::{self, NativeBrManager},
 };
 
@@ -52,6 +61,7 @@ pub(crate) struct Context {
     pub pd: Arc<RpcClient>,
     pub master_key: MasterKey,
     pub quota_limiter: Arc<QuotaLimiter>,
+    pub block_cache: Option<moka::sync::SegmentedCache<BlockCacheKey, Bytes>>,
 }
 
 #[macro_export]
@@ -101,23 +111,8 @@ where
                             )
                             .await
                         }
-                        "/analyze" => {
-                            handle_remote_analysis(
-                                ctx.cache_fs.clone(),
-                                req,
-                                ctx.master_key.clone(),
-                            )
-                            .await
-                        }
-                        "/coprocessor" => {
-                            handle_remote_coprocessor(
-                                ctx.cache_fs.clone(),
-                                req,
-                                ctx.master_key.clone(),
-                                ctx.quota_limiter.clone(),
-                            )
-                            .await
-                        }
+                        "/analyze" => handle_remote_analysis(ctx, req).await,
+                        "/coprocessor" => handle_remote_coprocessor(ctx, req).await,
                         "/load_data" => {
                             load_data::handle_load_data(ctx.load_manager.clone(), req).await
                         }
@@ -147,10 +142,8 @@ where
 }
 
 async fn handle_remote_coprocessor(
-    dfs: Arc<dyn dfs::Dfs>,
+    ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
-    master_key: MasterKey,
-    quota_limiter: Arc<QuotaLimiter>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
     let decode_res = decode_remote_cop_request(req_body.chunk());
@@ -164,12 +157,21 @@ async fn handle_remote_coprocessor(
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
-    let snap_access_res =
-        SnapAccess::construct_snapshot(dfs, mem_data, snap_data, &master_key).await;
+    let req_type = cop_req.get_tp();
+    let ob_start = Instant::now();
+    let snap_access_res = SnapAccess::construct_snapshot(
+        ctx.cache_fs.clone(),
+        mem_data,
+        snap_data,
+        &ctx.master_key,
+        ctx.block_cache.clone(),
+    )
+    .await;
     if let Err(err) = snap_access_res.as_ref() {
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
+    REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(ob_start.saturating_elapsed().as_secs_f64());
     let snap_access = snap_access_res.unwrap();
     let tag = format!(
         "ks{}:{}:{}",
@@ -178,11 +180,12 @@ async fn handle_remote_coprocessor(
         snap_access.get_version()
     );
     let snap = RegionSnapshot::from_snapshot(snap_access);
+    let ob_start = Instant::now();
     let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
         cop_req,
         None,
         Duration::from_secs(60),
-        quota_limiter,
+        ctx.quota_limiter.clone(),
         snap,
     )
     .await;
@@ -191,12 +194,25 @@ async fn handle_remote_coprocessor(
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
+    REMOTE_COPR_REQ_HANDLE_HISTOGRAM.observe(ob_start.saturating_elapsed().as_secs_f64());
     let response = result.unwrap();
     info!(
         "{} finished remote coprocessor resp size {}",
         tag,
         response.data.len()
     );
+
+    match req_type {
+        REQ_TYPE_DAG => {
+            REMOTE_COPR_DAG_REQ_COUNTER.inc();
+            REMOTE_COPR_DAG_RESP_SIZE.inc_by(response.data.len() as u64);
+        }
+        // TODO: add metrics for other request types
+        REQ_TYPE_ANALYZE => {}
+        REQ_TYPE_CHECKSUM => {}
+        _ => {}
+    }
+
     let response_data = response.write_to_bytes().unwrap();
     Ok(hyper::Response::builder()
         .status(200)
@@ -205,9 +221,8 @@ async fn handle_remote_coprocessor(
 }
 
 async fn handle_remote_analysis(
-    dfs: Arc<dyn dfs::Dfs>,
+    ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
-    master_key: MasterKey,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let mut start_time = Instant::now();
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
@@ -223,7 +238,14 @@ async fn handle_remote_analysis(
     let tag = format!("[:{}]", remote_req.key);
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(&remote_req.snap_bytes).unwrap();
-    let snap_access = SnapAccess::from_change_set(dfs, change_set, true, &master_key).await;
+    let snap_access = SnapAccess::from_change_set(
+        ctx.s3fs.clone(),
+        change_set,
+        true,
+        &ctx.master_key,
+        ctx.block_cache.clone(),
+    )
+    .await;
     info!(
         "start analyzing for {}, prepare snap time {:?}",
         tag,
