@@ -1,15 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::HashSet,
-    fs,
-    io::Write,
-    mem,
-    ops::Deref,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashSet, fs, io::Write, mem, ops::Deref, path::PathBuf, sync::{Arc, Mutex}, thread, time::Duration};
 use std::cmp::Ordering;
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
@@ -42,7 +33,7 @@ use tikv_util::{
     warn,
 };
 
-use crate::{checkpoint::check_point_storage::{CheckPointStorage,TiKVCheckPointStorage}, error::{Error, Result}, kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta}};
+use crate::{checkpoint::check_point_storage::CheckPointStorage, error::{Error, Result}, kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta}};
 use crate::checkpoint::check_point_storage::LocalFileCheckPointStorage;
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
@@ -509,7 +500,7 @@ impl LoadTaskWorker {
     }
 
     fn build(&mut self, chunk_ids: Vec<u64>, compression_type: u8) -> Result<()> {
-        for id in chunk_ids {
+        for id in chunk_ids.clone() {
             if !self.handled_chunks.contains(&id) {
                 return Err(Error::CheckError(format!(
                     "{} chunk {} is not handled",
@@ -539,18 +530,100 @@ impl LoadTaskWorker {
             self.scheduler.set_finished(vec![]);
             return Ok(());
         }
+
+        // check end ==========
+
         let msg=self.check_point_store.load_check_point_msg();
-        info!("[test-yjy]load check point msg:{:?}",msg.state);
-        // TODO(ystaticy) persistence checkpoint (BuildingSST)
-        self.check_point_store.update_check_point_msg(self.load_data_state_machine.transition(LoadDataWorkerState::BuildingSST));
+        info!("[test-yjy]load check point msg:{:?}",msg.clone().state);
+        self.load_data_state_machine.state=msg.clone().state;
+
+        let readers = mem::take(&mut self.readers);
+        let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
+        let mut sst_metas = vec![];
+
+        self.update_check_point(LoadDataWorkerState::BuildingSST);
+        if self.load_data_state_machine.state==LoadDataWorkerState::BuildingSST{
+            info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.load_data_state_machine.state);
+            info!("{} start build", self.task_ctx.task_id);
+            let (tx, rx) = tikv_util::mpsc::unbounded();
+            let mut sent_count = 0;
+            let mut recv_count = 0;
+            let mut errs = vec![];
+            while merge_iter.valid() {
+                let batch = self.read_batch(&mut merge_iter)?;
+                if self.scheduler.is_canceled() {
+                    break;
+                }
+                if batch.is_empty() {
+                    break;
+                }
+                let file_id = self.alloc_file_id();
+                if let Err(err) = file_id {
+                    errs.push(err);
+                    break;
+                }
+                self.spawn_build_file(file_id.unwrap(), batch, tx.clone(), compression_type);
+                sent_count += 1;
+                if sent_count > CREATE_FILE_CONCURRENCY {
+                    recv_count += 1;
+                    match rx.recv().unwrap() {
+                        Err(err) => {
+                            errs.push(err);
+                            break;
+                        }
+                        Ok(sst_meta) => {
+                            sst_metas.push(sst_meta);
+                            self.scheduler.add_created_files_count();
+                        }
+                    }
+                }
+            }
+            for _ in 0..(sent_count - recv_count) {
+                match rx.recv().unwrap() {
+                    Err(err) => {
+                        error!("{} create file failed {}", self.task_ctx.task_id, err);
+                        errs.push(err);
+                    }
+                    Ok(sst_meta) => {
+                        sst_metas.push(sst_meta);
+                        self.scheduler.add_created_files_count();
+                    }
+                }
+            }
+            if !errs.is_empty() {
+                return Err(errs.pop().unwrap());
+            }
+            if !merge_iter.duplicated_entries.is_empty() {
+                info!(
+                "got {} duplicated entries, size {}",
+                merge_iter.duplicated_entries.len(),
+                merge_iter.duplicated_entries_size
+            );
+            }
+            info!("{} finish build", self.task_ctx.task_id);
+        }else{
+            return Err(Error::CheckError(format!(
+                "Finish build,but checkpoint state is not BuildingSST"
+            )));
+        }
+
+        self.update_check_point(LoadDataWorkerState::UploadedSST);
+        if self.load_data_state_machine.state==LoadDataWorkerState::UploadedSST{
+            self.ingest(sst_metas.clone(), mem::take(&mut merge_iter.duplicated_entries.clone()))
+        }else{
+            return Err(Error::CheckError(format!(
+                "Finish build,but checkpoint state is not UploadedSST"
+            )));
+        }
+    }
+
+    fn internal_build(&mut self, chunk_ids: Vec<u64>, compression_type: u8, mut sst_metas:Vec<SstMeta>, mut merge_iter:MergeIterator) -> Result<()> {
         info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.load_data_state_machine.state);
         info!("{} start build", self.task_ctx.task_id);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
-        let readers = mem::take(&mut self.readers);
-        let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
-        let mut sst_metas = vec![];
+
         let mut errs = vec![];
         while merge_iter.valid() {
             let batch = self.read_batch(&mut merge_iter)?;
@@ -604,10 +677,14 @@ impl LoadTaskWorker {
             );
         }
         info!("{} finish build", self.task_ctx.task_id);
-        self.check_point_store.update_check_point_msg(self.load_data_state_machine.transition(LoadDataWorkerState::UploadedSST));
-        // TODO(ystaticy) persistence checkpoint (UploadedSST => IngestingSST)
-        self.check_point_store.update_check_point_msg(self.load_data_state_machine.transition(LoadDataWorkerState::IngestingSST));
-        self.ingest(sst_metas, mem::take(&mut merge_iter.duplicated_entries))
+        Ok(())
+    }
+
+    fn update_check_point(&mut self, new_state:LoadDataWorkerState){
+        self.check_point_store.update_check_point_msg(new_state);
+        self.load_data_state_machine.transition(new_state);
+        info!("[test-yjy] update checkpoint ok. sleep....................");
+        thread::sleep(Duration::from_secs(60));
     }
 
     fn spawn_build_file(
@@ -761,6 +838,7 @@ impl LoadTaskWorker {
         if sst_metas.is_empty() {
             return Ok(());
         }
+        self.update_check_point(LoadDataWorkerState::IngestingSST);
         info!("{} start ingest", self.task_ctx.task_id);
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
         let key_prefix = self.task_ctx.key_prefix.to_vec();
@@ -793,7 +871,7 @@ impl LoadTaskWorker {
         }
         self.scheduler.set_finished(dup_entries);
         info!("{} finished ingest", self.task_ctx.task_id);
-        self.check_point_store.update_check_point_msg(self.load_data_state_machine.transition(LoadDataWorkerState::IngestedSST));
+        self.update_check_point(LoadDataWorkerState::IngestedSST);
         Ok(())
     }
 
@@ -931,6 +1009,7 @@ impl LoadTaskWorker {
     }
 
     fn init_task_dir(&self) {
+        info!("[test-yjy]init_task_dir{:?}",self.task_dir);
         if let Err(err) = fs::create_dir(&self.task_dir) {
             self.scheduler.cancel(format!("{:?}", err))
         }

@@ -242,6 +242,8 @@ impl LoadDataManager {
             worker_scaler,
             worker_scaler_conf,
         }
+
+        // todo(ystaticy) read checkpoint file
     }
 
     pub(crate) fn get_task_states(&self, task_id: &str) -> Option<LoadTaskStates> {
