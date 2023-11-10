@@ -6,12 +6,12 @@ use futures::{future::ok, TryStreamExt};
 use http::{header, Response, StatusCode};
 use hyper::Body;
 
-pub(crate) fn get_u64_param(
+pub(crate) fn get_param<T:FromStr>(
     query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
     name: &str,
-) -> Option<u64> {
+) -> Option<T> {
     if let Some(x) = query_pairs.get(name) {
-        u64::from_str(x).map_or(None, |x| Some(x))
+        T::from_str(x).map_or(None, |x| Some(x))
     } else {
         None
     }
