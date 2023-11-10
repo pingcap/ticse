@@ -534,88 +534,87 @@ impl Client {
                 return Err(e);
             }
             Ok(Ok(tuple)) => {
-                if let Some(tso_service_discovery) =
-                    self.pd_connector.tso_service_discovery.as_ref()
-                {
-                    let mut tso_service_discovery = tso_service_discovery.lock().await;
-                    let cluster_id = tso_service_discovery.get_cluster_id();
-                    match tuple {
-                        None => {
-                            // api server no need to reconnect, but we still need check if tso
-                            // changed
-                            PD_RECONNECT_COUNTER_VEC
-                                .with_label_values(&["no-need"])
-                                .inc();
-
-                            // tso endpoint changed, update client tso only.
-                            if let Ok(true) = tso_service_discovery
-                                .update_member(&self.pd_connector)
-                                .await
-                            {
-                                PD_RECONNECT_COUNTER_VEC
-                                    .with_label_values(&["tso-update"])
-                                    .inc();
-                                let tso_client = tso_service_discovery
-                                    .get_tso_client(&self.pd_connector)
-                                    .await?;
-                                let tso = Some(
-                                    TimestampOracle::new(
-                                        cluster_id,
-                                        &tso_client,
-                                        call_option_inner(&self.inner.rl()),
-                                    )
-                                    .unwrap(),
-                                );
-                                self.update_client_tso(tso.unwrap());
-                            }
-                            return Ok(());
-                        }
-                        Some((pd_client, target_info, members)) => {
-                            // api server reconnected, also need update client tso.
-                            PD_RECONNECT_COUNTER_VEC
-                                .with_label_values(&["success"])
-                                .inc();
-                            let tso = match tso_service_discovery
-                                .update_member(&self.pd_connector)
-                                .await
-                            {
-                                Err(Error::TsoServerNotFound) => {
-                                    warn!("pd_client: tso server not found, use legacy tso");
-                                    TimestampOracle::new_legacy(
-                                        cluster_id,
-                                        &pd_client,
-                                        target_info.call_option(),
-                                    )
-                                    .unwrap()
-                                }
-                                Err(err) => {
-                                    warn!("pd_client: tso service update member failed"; "err" => ?err);
-                                    return Err(err);
-                                }
-                                Ok(_) => {
-                                    let tso_client = tso_service_discovery
-                                        .get_tso_client(&self.pd_connector)
-                                        .await?;
-                                    TimestampOracle::new(
-                                        cluster_id,
-                                        &tso_client,
-                                        target_info.call_option(),
-                                    )
-                                    .unwrap()
-                                }
-                            };
-                            fail_point!("pd_client_reconnect", |_| Ok(()));
-
-                            self.update_client(pd_client, target_info, members, tso);
-                            info!("trying to update PD client done"; "spend" => ?start.saturating_elapsed());
-                        }
-                    }
-                } else {
-                    return Err(box_err!("tso service discovery not initialized"));
-                }
+                self.on_reconnect_pd(tuple, start).await?;
             }
         };
 
+        Ok(())
+    }
+
+    async fn on_reconnect_pd(&self, tuple: Option<StubTuple>, start: Instant) -> Result<()> {
+        if let Some(tso_service_discovery) = self.pd_connector.tso_service_discovery.as_ref() {
+            let mut tso_service_discovery = tso_service_discovery.lock().await;
+            let cluster_id = tso_service_discovery.get_cluster_id();
+            match tuple {
+                None => {
+                    // pd api server no need to reconnect, but we still need to check if tso
+                    // changed
+                    PD_RECONNECT_COUNTER_VEC
+                        .with_label_values(&["no-need"])
+                        .inc();
+
+                    // primary tso endpoint changed, update client tso only.
+                    if let Ok(true) = tso_service_discovery
+                        .update_member(&self.pd_connector)
+                        .await
+                    {
+                        PD_RECONNECT_COUNTER_VEC
+                            .with_label_values(&["tso-update"])
+                            .inc();
+                        let tso_client = tso_service_discovery
+                            .get_tso_client(&self.pd_connector)
+                            .await?;
+                        let tso = Some(
+                            TimestampOracle::new(
+                                cluster_id,
+                                &tso_client,
+                                call_option_inner(&self.inner.rl()),
+                            )
+                            .unwrap(),
+                        );
+                        self.update_client_tso(tso.unwrap());
+                    }
+                    return Ok(());
+                }
+                Some((pd_client, target_info, members)) => {
+                    // pd api server reconnected, we also need update client tso.
+                    PD_RECONNECT_COUNTER_VEC
+                        .with_label_values(&["success"])
+                        .inc();
+                    let tso = match tso_service_discovery
+                        .update_member(&self.pd_connector)
+                        .await
+                    {
+                        Err(Error::TsoServerNotFound) => {
+                            warn!("pd_client: tso server not found, use legacy tso");
+                            TimestampOracle::new_legacy(
+                                cluster_id,
+                                &pd_client,
+                                target_info.call_option(),
+                            )
+                            .unwrap()
+                        }
+                        Err(err) => {
+                            warn!("pd_client: tso service update member failed"; "err" => ?err);
+                            return Err(err);
+                        }
+                        Ok(_) => {
+                            let tso_client = tso_service_discovery
+                                .get_tso_client(&self.pd_connector)
+                                .await?;
+                            TimestampOracle::new(cluster_id, &tso_client, target_info.call_option())
+                                .unwrap()
+                        }
+                    };
+                    fail_point!("pd_client_reconnect", |_| Ok(()));
+
+                    self.update_client(pd_client, target_info, members, tso);
+                }
+            }
+            info!("trying to update PD client done"; "spend" => ?start.saturating_elapsed());
+        } else {
+            return Err(box_err!("tso service discovery not initialized"));
+        }
         Ok(())
     }
 }
@@ -815,30 +814,30 @@ impl PdConnector {
 
         match members {
             Some(members) => {
-                let res = self
+                let (pd_client, target_info, members) = self
                     .reconnect_pd(members, true, true, cfg.enable_forwarding)
                     .await?
                     .unwrap();
                 info!("all PD endpoints are consistent"; "endpoints" => ?cfg.endpoints);
                 // Create tso service discovery
                 let cluster_id = cluster_id.unwrap();
-                let call_option = res.1.call_option();
+                let call_option = target_info.call_option();
                 let mut tso_service_discovery = TsoServiceDiscovery::new(
                     cluster_id,
                     0,
                     vec![],
-                    res.0.clone(),
+                    pd_client.clone(),
                     call_option.clone(),
                 );
                 let tso = if let Err(err) = tso_service_discovery.update_member(self).await {
                     warn!("pd_client: tso service not found, use legacy tso"; "err" => ?err);
-                    TimestampOracle::new_legacy(cluster_id, &res.0, call_option).unwrap()
+                    TimestampOracle::new_legacy(cluster_id, &pd_client, call_option).unwrap()
                 } else {
                     let tso_client = tso_service_discovery.get_tso_client(self).await?;
-                    self.tso_service_discovery = Some(Arc::new(Mutex::new(tso_service_discovery)));
                     TimestampOracle::new(cluster_id, &tso_client, call_option).unwrap()
                 };
-                Ok((res, tso))
+                self.tso_service_discovery = Some(Arc::new(Mutex::new(tso_service_discovery)));
+                Ok(((pd_client, target_info, members), tso))
             }
             _ => Err(box_err!("PD cluster failed to respond")),
         }
