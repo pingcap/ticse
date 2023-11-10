@@ -3,10 +3,8 @@
 use std::{path::PathBuf, time::Duration};
 
 use clap::Args;
-use native_br::archive::{archive_with_cfg, ArchiveConfig};
+use native_br::archive::{archive_with_cfg, ArchiveConfig, DEFAULT_MAX_ARCHIVE_FILE_SIZE};
 use tikv_util::{config::ReadableDuration, info};
-
-const DEFAULT_MAX_ARCHIVE_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 
 #[derive(Args)]
 pub struct ArchiveArgs {
@@ -67,8 +65,6 @@ fn get_archive_config_from_args(args: &ArchiveArgs) -> ArchiveConfig {
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();
     config.data_dir = args.data_dir.clone();
-    if config.data_dir.is_empty() {
-        config.data_dir = ".".to_string();
-    }
+    config.check_data_dir();
     config
 }

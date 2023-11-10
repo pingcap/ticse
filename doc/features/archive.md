@@ -30,7 +30,7 @@ Use the command `archive` in cse-ctl.
 
 **--data-dir**
 - Specifies the data dir for loading data.
-- Default: "."
+- Default: ""
 
 **--max-archive-file-size**
 - Specifies the max size of archive package file.

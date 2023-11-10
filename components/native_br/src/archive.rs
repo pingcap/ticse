@@ -32,6 +32,9 @@ use crate::{
     restore_keyspace::BackupCluster,
 };
 
+pub const DEFAULT_MAX_ARCHIVE_FILE_SIZE: u64 = 1024 * 1024 * 1024;
+const ARCHIVE_PATH_PREFIX: &str = "archive";
+
 pub const OBJECT_ADDR_SIZE: usize = 20;
 
 /// Magic Number of the Archive index file. It's picked by running
@@ -102,7 +105,30 @@ pub fn archive_with_cfg(config: ArchiveConfig) {
         dfs_conf.s3_region,
         dfs_conf.s3_bucket,
     ));
-    if let Err(e) = archive_cluster_backup(config, pd_client, s3fs) {
+    let expiration_date = NaiveDate::parse_from_str(
+        config.expiration_date.as_str(),
+        INCREMENTAL_BACKUP_FOLDER_FORMAT,
+    )
+    .unwrap();
+    let start_archive_duration = chrono::Duration::from_std(config.start_archive_duration).unwrap();
+    let end_archive_date = (chrono::Utc::now() - start_archive_duration).date_naive();
+    if expiration_date >= end_archive_date {
+        panic!(
+            "start archive duration is invalid. expiration_date {}, start_archive_duration {}",
+            expiration_date, start_archive_duration
+        );
+    }
+    let begin_archive_date = expiration_date
+        .checked_add_days(chrono::Days::new(1))
+        .unwrap();
+    if let Err(e) = archive_cluster_backup(
+        config,
+        pd_client,
+        s3fs,
+        begin_archive_date,
+        end_archive_date,
+        None,
+    ) {
         error!("failed to archive cluster backup, err {:?}", e)
     }
 }
@@ -119,6 +145,31 @@ pub struct ArchiveConfig {
     pub start_archive_duration: Duration,
     pub expiration_date: String,
     pub dry_run: bool,
+}
+
+impl ArchiveConfig {
+    pub fn default() -> Self {
+        let expiration_date_naive = chrono::Utc::now().date_naive() - chrono::Days::new(1);
+        let expiration_date = archive_format_date(&expiration_date_naive);
+        Self {
+            pd: pd_client::Config::default(),
+            security: SecurityConfig::default(),
+            dfs: DFSConfig::default(),
+            data_dir: String::default(),
+            max_archive_file_size: DEFAULT_MAX_ARCHIVE_FILE_SIZE,
+            start_archive_duration: Duration::from_secs(0),
+            expiration_date,
+            dry_run: true,
+        }
+    }
+
+    pub fn check_data_dir(&mut self) {
+        if self.data_dir.is_empty() {
+            let data_dir = tempdir::TempDir::new(ARCHIVE_PATH_PREFIX).unwrap();
+            let data_path = data_dir.path().to_path_buf();
+            self.data_dir = data_path.to_str().unwrap().to_string();
+        }
+    }
 }
 
 #[derive(Default, Clone)]
@@ -142,27 +193,11 @@ pub fn archive_cluster_backup(
     config: ArchiveConfig,
     pd_client: Arc<dyn PdClient>,
     s3fs: Arc<S3Fs>,
+    begin_archive_date: NaiveDate,
+    end_archive_date: NaiveDate,
+    keyspace_ids: Option<Vec<u32>>,
 ) -> Result<()> {
     let cluster_id = pd_client.get_cluster_id()?;
-    let expiration_date = NaiveDate::parse_from_str(
-        config.expiration_date.as_str(),
-        INCREMENTAL_BACKUP_FOLDER_FORMAT,
-    )
-    .ok();
-    if expiration_date.is_none() {
-        return Err(Error::ArchiveError("expiration date is none".to_string()));
-    }
-    let start_archive_duration = chrono::Duration::from_std(config.start_archive_duration).unwrap();
-    let end_archive_date = (chrono::Utc::now() - start_archive_duration).date_naive();
-    if expiration_date.unwrap() >= end_archive_date {
-        return Err(Error::ArchiveError(
-            "start archive duration is invalid".to_string(),
-        ));
-    }
-    let begin_archive_date = expiration_date
-        .unwrap()
-        .checked_add_days(chrono::Days::new(1))
-        .unwrap();
     let mut backup_date = match get_latest_archive_date(&s3fs, &begin_archive_date) {
         Ok(latest_archive_date) => latest_archive_date
             .checked_add_days(chrono::Days::new(1))
@@ -197,6 +232,7 @@ pub fn archive_cluster_backup(
             path.clone(),
             backup_date,
             old,
+            keyspace_ids.clone(),
         )?;
         old = Some(new);
         std::fs::remove_dir_all(&path).unwrap();
@@ -213,6 +249,7 @@ fn archive_backup_files(
     path: PathBuf,
     backup_date: NaiveDate,
     old: Option<ArchiveBackup>,
+    keyspace_ids: Option<Vec<u32>>,
 ) -> Result<ArchiveBackup> {
     let runtime = s3fs.get_runtime();
     let (backups, _) = runtime.block_on(get_daily_incremental_backups(&s3fs, &backup_date, 1))?;
@@ -235,6 +272,7 @@ fn archive_backup_files(
         cluster_backup,
         path,
         config.security.clone(),
+        keyspace_ids,
     )?;
     if let Some(old_archive_backup) = old {
         if old_archive_backup
@@ -296,6 +334,7 @@ fn get_cluster_backup_files(
     cluster_backup: ClusterBackupMeta,
     path: PathBuf,
     security_conf: SecurityConfig,
+    keyspace_ids: Option<Vec<u32>>,
 ) -> Result<HashSet<u64>> {
     if cluster_backup.cluster_id != cluster_id {
         return Err(Error::ArchiveError(format!(
@@ -303,18 +342,28 @@ fn get_cluster_backup_files(
             cluster_id, cluster_backup.cluster_id,
         )));
     }
+    if cluster_backup.is_lightweight {
+        // TODO: Support archiving lightweight backup.
+        unimplemented!("Archiving lightweight backup is unimplemented");
+    }
     let start_time = Instant::now();
-    let mut keyspace_ids = vec![];
-    for (k, v) in &cluster_backup.keyspace_meta {
-        let key_str = String::from_utf8_lossy(k);
-        if key_str.contains("/keyspaces/meta/") {
-            let mut keyspace_meta = KeyspaceMeta::default();
-            let res = keyspace_meta.merge_from_bytes(v);
-            if res.is_ok() && keyspace_meta.state == KeyspaceState::Enabled {
-                keyspace_ids.push(keyspace_meta.id);
+    let keyspace_ids = if let Some(keyspace_ids) = keyspace_ids {
+        keyspace_ids
+    } else {
+        let mut keyspace_ids = vec![];
+        for (k, v) in &cluster_backup.keyspace_meta {
+            let key_str = String::from_utf8_lossy(k);
+            if key_str.contains("/keyspaces/meta/") {
+                let mut keyspace_meta = KeyspaceMeta::default();
+                let res = keyspace_meta.merge_from_bytes(v);
+                if res.is_ok() && keyspace_meta.state == KeyspaceState::Enabled {
+                    keyspace_ids.push(keyspace_meta.id);
+                }
             }
         }
-    }
+        keyspace_ids
+    };
+
     info!("keyspace ids {}", keyspace_ids.len());
     if keyspace_ids.is_empty() {
         return Err(Error::ArchiveError("keyspace ids is empty".to_string()));
@@ -333,7 +382,9 @@ fn get_cluster_backup_files(
         None,
     )?;
     let mut all_files = HashSet::new();
-    for keyspace_id in keyspace_ids {
+    collect_all_files(&mut all_files, &cluster, keyspace_id);
+    for i in 1..keyspace_ids.len() {
+        let keyspace_id = keyspace_ids[i];
         match cluster.reset_keyspace(&cluster_backup, keyspace_id, keyspace_id) {
             Ok(_) => {}
             Err(e) => {
@@ -343,9 +394,7 @@ fn get_cluster_backup_files(
                 )));
             }
         };
-        let files = cluster.get_all_shard_files();
-        info!("keyspace id {} files {}", keyspace_id, files.len());
-        all_files.extend(files.into_iter());
+        collect_all_files(&mut all_files, &cluster, keyspace_id);
     }
     drop(cluster);
     info!(
@@ -355,6 +404,12 @@ fn get_cluster_backup_files(
         start_time.saturating_elapsed()
     );
     Ok(all_files)
+}
+
+fn collect_all_files(all_files: &mut HashSet<u64>, cluster: &BackupCluster, keyspace_id: u32) {
+    let files = cluster.get_all_shard_files();
+    info!("keyspace id {} files {}", keyspace_id, files.len());
+    all_files.extend(files.into_iter());
 }
 
 /// Return full path of daily incremental backups in S3.
@@ -894,6 +949,10 @@ impl ArchiveReader {
                 );
                 Error::DfsError(e)
             });
+    }
+
+    pub fn get_file_ids(&self) -> Vec<u64> {
+        self.archive_addresses.keys().copied().collect::<Vec<_>>()
     }
 }
 

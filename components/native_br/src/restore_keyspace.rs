@@ -202,7 +202,8 @@ pub fn restore_keyspace(
             Ok((_, backup_meta)) => (backup_meta, None),
             Err(dfs::Error::NoSuchKey(err)) => {
                 warn!(
-                    "The cluster backup meta is not found: {:?}, try the archive reader",
+                    "The cluster backup meta {} is not found: {:?}, try the archive reader",
+                    backup_name.to_owned(),
                     err
                 );
                 let backup_file =
@@ -215,10 +216,8 @@ pub fn restore_keyspace(
                 (backup_meta, Some(archive_reader))
             }
             Err(err) => {
-                warn!("get cluster backup meta failed: {:?}", err);
-                let backup_file =
-                    get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned());
-                return Err(MetaNotFound(backup_file.id()));
+                error!("get cluster backup meta {} failed: {:?}", backup_name, err);
+                return Err(Error::DfsError(err));
             }
         };
     let truncate_ts = if archive_reader.is_none() {

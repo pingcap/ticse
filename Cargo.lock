@@ -7412,6 +7412,7 @@ dependencies = [
  "bytes",
  "causal_ts",
  "cdc",
+ "chrono",
  "cloud_encryption",
  "codec",
  "collections",
