@@ -133,7 +133,7 @@ pub struct LoadDataContext {
     pub security_config:SecurityConfig,
 }
 
-#[derive(Clone)]
+#[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct TaskContext {
     pub task_id: String,
     pub start_ts: u64,
@@ -469,6 +469,7 @@ impl LoadTaskWorker {
                 self.reader_errs.push(err);
             }
             Ok(reader) => {
+                info!("[test-yjy] self.readers.push in recv_reader");
                 self.readers.push(reader);
             }
         }
@@ -514,8 +515,11 @@ impl LoadTaskWorker {
         if !self.reader_errs.is_empty() {
             return Err(self.reader_errs.pop().unwrap());
         }
+
+        info!("self.kv_pairs.len:{}",self.kv_pairs.len());
         if !self.kv_pairs.is_empty() {
             let kv_pairs = mem::take(&mut self.kv_pairs);
+            // 如果前面按 batch 刷到本地还剩余一些没刷完，这里要最后刷一次
             let reader = flush_to_local_file(
                 kv_pairs,
                 self.task_ctx.clone(),
@@ -523,6 +527,7 @@ impl LoadTaskWorker {
                 self.in_mem_size,
             )?;
             self.readers.push(reader);
+            info!("self.readers.push in build");
             self.file_idx += 1;
         }
         if self.readers.is_empty() {
@@ -541,7 +546,7 @@ impl LoadTaskWorker {
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
         let mut sst_metas = vec![];
 
-        self.update_check_point(LoadDataWorkerState::BuildingSST);
+        self.update_check_point_init(LoadDataWorkerState::BuildingSST,chunk_ids,compression_type);
         if self.load_data_state_machine.state==LoadDataWorkerState::BuildingSST{
             info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.load_data_state_machine.state);
             info!("{} start build", self.task_ctx.task_id);
@@ -679,6 +684,14 @@ impl LoadTaskWorker {
         info!("{} finish build", self.task_ctx.task_id);
         Ok(())
     }
+
+    fn update_check_point_init(&mut self, new_state:LoadDataWorkerState, chunk_ids: Vec<u64>, compression_type: u8){
+        self.check_point_store.update_check_point_msg_init(new_state,chunk_ids,compression_type);
+        self.load_data_state_machine.transition(new_state);
+        info!("[test-yjy] update checkpoint ok. sleep....................");
+        thread::sleep(Duration::from_secs(60));
+    }
+
 
     fn update_check_point(&mut self, new_state:LoadDataWorkerState){
         self.check_point_store.update_check_point_msg(new_state);
@@ -1010,8 +1023,11 @@ impl LoadTaskWorker {
 
     fn init_task_dir(&self) {
         info!("[test-yjy]init_task_dir{:?}",self.task_dir);
-        if let Err(err) = fs::create_dir(&self.task_dir) {
-            self.scheduler.cancel(format!("{:?}", err))
+        if !LocalFileCheckPointStorage::is_path_exists(self.task_dir.clone()){
+            if let Err(err) = fs::create_dir(&self.task_dir) {
+                info!("[test-yjy]init_task_dir error{:?}",self.task_dir);
+                self.scheduler.cancel(format!("{:?}", err))
+            }
         }
     }
 

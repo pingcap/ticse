@@ -10,19 +10,21 @@ use kvengine::{
     dfs,
     table::sstable::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
 };
+use load_data::checkpoint::check_point_storage::{CHECKPOINT_PATH_PREFIX, LocalFileCheckPointStorage};
 use load_data::task::{
     LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
     LoadTaskWorker, TaskContext,
 };
 use pd_client::{Config, PdClient};
 use security::SecurityConfig;
+use tikv_util::info;
 
 use crate::{
     common::{get_body, get_u64_param, make_response},
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
-pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_IN_MEM_SIZE: usize = 1 * 1024 * 1024;
 
 /// Remote load data worker API:
 ///
@@ -111,9 +113,10 @@ pub(crate) async fn handle_load_data(
                         .map(|x| x.to_string())
                         .unwrap_or_default();
                     let body = get_body(req).await?;
-                    match serde_json::from_slice(&body) {
+                    match serde_json::from_slice::<Vec<u64>>(&body) {
                         Ok(chunk_ids) => {
-                            manager.build(&task_id, &compression, chunk_ids);
+                            manager.build(&task_id, &compression, chunk_ids.clone());
+                            info!("[test-yjy] show chunk_ids:{:?}",chunk_ids.clone());
                             Ok(make_response(StatusCode::OK, ""))
                         }
                         Err(err) => {
@@ -235,6 +238,7 @@ impl LoadDataManager {
             pd_config,
             security_config
         };
+
         Self {
             running_tasks: Arc::new(dashmap::DashMap::default()),
             config,
@@ -242,8 +246,23 @@ impl LoadDataManager {
             worker_scaler,
             worker_scaler_conf,
         }
+    }
 
-        // todo(ystaticy) read checkpoint file
+    pub fn init_task_by_checkpoint(&self) {
+
+
+        // todo redo handle_load_data by checkpoint file
+        if LocalFileCheckPointStorage::is_file_exists(LocalFileCheckPointStorage::getLoadDataCheckPointFilePath(), LocalFileCheckPointStorage::getFileName()) {
+            info!("[check point] file exists");
+            // todo(ystaticy) read checkpoint file
+            let path=LocalFileCheckPointStorage::get_load_data_file_path(LocalFileCheckPointStorage::getLoadDataCheckPointFilePath(),LocalFileCheckPointStorage::getFileName());
+            let file_data=LocalFileCheckPointStorage::read_file(path);
+            let check_point=LocalFileCheckPointStorage::binaryToCheckPoint(file_data.as_str());
+            self.init_task(check_point.task_context);
+            self.build(check_point.task_id.as_str(), LoadDataManager::compressionNumToStr(check_point.compression), check_point.chunk_ids);
+        }else{
+            info!("[check point] file not exists");
+        }
     }
 
     pub(crate) fn get_task_states(&self, task_id: &str) -> Option<LoadTaskStates> {
@@ -294,6 +313,15 @@ impl LoadDataManager {
         });
         scheduler.set_thread_handle(thread_handle);
         self.running_tasks.insert(task_ctx.task_id, scheduler);
+    }
+
+    fn compressionNumToStr(compression_type:u8) -> &'static str {
+        if compression_type ==LZ4_COMPRESSION{
+            return "lz4";
+        }else if compression_type==ZSTD_COMPRESSION {
+            return "zstd";
+        }
+        return "";
     }
 
     pub(crate) fn build(&self, task_id: &str, compression: &str, chunk_ids: Vec<u64>) {
