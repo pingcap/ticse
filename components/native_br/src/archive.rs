@@ -342,10 +342,6 @@ fn get_cluster_backup_files(
             cluster_id, cluster_backup.cluster_id,
         )));
     }
-    if cluster_backup.is_lightweight {
-        // TODO: Support archiving lightweight backup.
-        unimplemented!("Archiving lightweight backup is unimplemented");
-    }
     let start_time = Instant::now();
     let keyspace_ids = if let Some(keyspace_ids) = keyspace_ids {
         keyspace_ids
