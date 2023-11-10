@@ -614,7 +614,9 @@ impl LoadTaskWorker {
 
         self.update_check_point(LoadDataWorkerState::UploadedSST);
         if self.load_data_state_machine.state==LoadDataWorkerState::UploadedSST{
-            self.ingest(sst_metas.clone(), mem::take(&mut merge_iter.duplicated_entries.clone()))
+            // self.ingest(sst_metas.clone(), mem::take(&mut merge_iter.duplicated_entries.clone()))
+            let dup_ent=Vec::new();
+            self.ingest(sst_metas.clone(), dup_ent)
         }else{
             return Err(Error::CheckError(format!(
                 "Finish build,but checkpoint state is not UploadedSST"
