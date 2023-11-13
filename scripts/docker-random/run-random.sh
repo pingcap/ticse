@@ -19,11 +19,7 @@ do
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
         rm "$LOG"
-    elif grep -q 'kv_scan timeout' "$LOG"; then
-        grep 'kv_scan timeout' "$LOG"
-        mv "$LOG" /random/error-logs/
     else
-#        rm "$LOG"
         mv "$LOG" /random/error-logs/
     fi
 done

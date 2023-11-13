@@ -66,8 +66,6 @@ pub const CONCURRENCY: usize = 4;
 const DEFAULT_INNER_KEY_OFFSET: usize = 4;
 const REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT: Duration = Duration::from_secs(20);
 
-const DATA_PATH_ENV: &str = "DATA_PATH";
-
 // pub(crate) const TRACING_LOG_ENV: &str = "TRACING_LOG";
 pub(crate) const RANDOM_TEST_TRACING_TARGET: &str = "random";
 
@@ -509,18 +507,10 @@ pub(crate) fn generate_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u
     }
 }
 
-pub(crate) fn prepare_data_storage(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
-    let data_path = std::env::var(DATA_PATH_ENV).unwrap_or_default();
-    let mut tmp_builder = tempfile::Builder::new();
-    tmp_builder.prefix(prefix);
-    let data_dir = if data_path.is_empty() {
-        tmp_builder.tempdir()
-    } else {
-        tmp_builder.tempdir_in(data_path)
-    }
-    .unwrap();
+pub(crate) fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
+    let base_dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
 
-    let oss_dir = data_dir.path().join("oss");
+    let oss_dir = base_dir.path().join("oss");
     let mut oss = ObjectStorageService::new(oss_dir);
     oss.start_server();
 
@@ -535,11 +525,7 @@ pub(crate) fn prepare_data_storage(prefix: &str) -> (TempDir, ObjectStorageServi
         ..Default::default()
     };
 
-    info!(
-        "prepare_data_storage: data_dir: {}",
-        data_dir.path().to_str().unwrap()
-    );
-    (data_dir, oss, dfs_config)
+    (base_dir, oss, dfs_config)
 }
 
 pub(crate) fn new_security_config() -> SecurityConfig {

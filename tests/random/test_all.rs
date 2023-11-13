@@ -1,8 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    path::Path,
-    sync::{atomic::Ordering, Arc, RwLock},
+        sync::{atomic::Ordering, Arc, RwLock},
     time::Duration,
 };
 
@@ -26,7 +25,7 @@ use tikv_util::{
 use txn_types::Key;
 
 use crate::{
-    alloc_node_id_vec, generate_keyspace_key, new_security_config, prepare_data_storage,
+    alloc_node_id_vec, generate_keyspace_key, new_security_config, prepare_dfs,
     random_node_restart, spawn_create_keyspace, spawn_gc_worker, spawn_keyspace_write,
     spawn_major_compact, spawn_merge, spawn_move, spawn_transfer,
     test_load_data::{check_load_data, spawn_load_data},
@@ -53,16 +52,14 @@ fn test_random_all() {
     let _guard = runtime.enter();
 
     // Prepare.
-    let (data_dir, _oss, dfs_config) = prepare_data_storage("random_");
-    let data_path = data_dir.path();
+    let (_temp_dir, _oss, dfs_config) = prepare_dfs("random_");
 
     // Trace.
     // let _appender_guard = crate::trace::tracing_init();
 
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
-        data_path,
-        &dfs_config,
+                &dfs_config,
         &security_conf,
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
@@ -115,8 +112,7 @@ fn test_random_all() {
     ];
     for _ in 0..RESTORE_CONCURRENCY {
         handles.push(spawn_restore_keyspace(
-            data_path,
-            cluster.get_pd_client(),
+                        cluster.get_pd_client(),
             runtime.block_on(cluster.new_keyspace_client()),
             dfs_config.clone(),
             security_conf.clone(),
@@ -126,8 +122,7 @@ fn test_random_all() {
     }
     for _ in 0..LOAD_DATA_CONCURRENCY {
         handles.push(spawn_load_data(
-            data_path,
-            cluster.get_pd_client(),
+                        cluster.get_pd_client(),
             runtime.block_on(cluster.new_keyspace_client()),
             dfs_config.clone(),
             security_conf.clone(),
@@ -214,8 +209,7 @@ fn test_random_all() {
 }
 
 fn prepare_cluster(
-    data_path: &Path,
-    dfs_config: &DFSConfig,
+        dfs_config: &DFSConfig,
     security_conf: &SecurityConfig,
     nodes_count: usize,
     initial_keyspace_count: usize,
@@ -242,7 +236,7 @@ fn prepare_cluster(
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
     };
-    let mut cluster = ServerCluster::new_opt(nodes, update_conf_fn, Some(data_path));
+    let mut cluster = ServerCluster::new(nodes, update_conf_fn);
     cluster.start_pd_server(1);
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();

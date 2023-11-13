@@ -1,8 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    path::Path,
-    sync::{atomic::Ordering, Arc},
+        sync::{atomic::Ordering, Arc},
     thread::{sleep, JoinHandle},
     time::Duration,
 };
@@ -28,8 +27,7 @@ const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
 const LOAD_DATA_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn spawn_load_data(
-    data_path: &Path,
-    pd_client: Arc<dyn PdClient>,
+        pd_client: Arc<dyn PdClient>,
     mut client: ClusterKeyspaceClient,
     dfs_conf: DFSConfig,
     security_config: SecurityConfig,
@@ -38,8 +36,7 @@ pub(crate) fn spawn_load_data(
     interval: Duration,
     timeout: Duration,
 ) -> JoinHandle<()> {
-    let data_path = data_path.to_path_buf();
-    std::thread::spawn(move || {
+        std::thread::spawn(move || {
         let mut rng = rand::thread_rng();
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -70,8 +67,7 @@ pub(crate) fn spawn_load_data(
             TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
             do_load_data(
-                data_path.as_path(),
-                keyspace_id,
+                                keyspace_id,
                 table_id,
                 pd_client.clone(),
                 &mut client,
@@ -93,8 +89,7 @@ pub(crate) fn spawn_load_data(
 }
 
 fn do_load_data(
-    data_path: &Path,
-    keyspace_id: u32,
+        keyspace_id: u32,
     table_id: i64,
     pd_client: Arc<dyn PdClient>,
     client: &mut ClusterKeyspaceClient,
@@ -107,7 +102,7 @@ fn do_load_data(
 ) {
     let temp_dir = tempfile::Builder::new()
         .prefix("load_data")
-        .tempdir_in(data_path)
+        .tempdir()
         .unwrap();
 
     // Should lock from acquire `start_ts` to ingest ref store, to block backup.
