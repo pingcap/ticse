@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-        sync::{atomic::Ordering, Arc, RwLock},
+    sync::{atomic::Ordering, Arc, RwLock},
     time::Duration,
 };
 
@@ -59,7 +59,7 @@ fn test_random_all() {
 
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
-                &dfs_config,
+        &dfs_config,
         &security_conf,
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
@@ -112,7 +112,7 @@ fn test_random_all() {
     ];
     for _ in 0..RESTORE_CONCURRENCY {
         handles.push(spawn_restore_keyspace(
-                        cluster.get_pd_client(),
+            cluster.get_pd_client(),
             runtime.block_on(cluster.new_keyspace_client()),
             dfs_config.clone(),
             security_conf.clone(),
@@ -122,7 +122,7 @@ fn test_random_all() {
     }
     for _ in 0..LOAD_DATA_CONCURRENCY {
         handles.push(spawn_load_data(
-                        cluster.get_pd_client(),
+            cluster.get_pd_client(),
             runtime.block_on(cluster.new_keyspace_client()),
             dfs_config.clone(),
             security_conf.clone(),
@@ -209,7 +209,7 @@ fn test_random_all() {
 }
 
 fn prepare_cluster(
-        dfs_config: &DFSConfig,
+    dfs_config: &DFSConfig,
     security_conf: &SecurityConfig,
     nodes_count: usize,
     initial_keyspace_count: usize,

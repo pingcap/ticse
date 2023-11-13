@@ -62,7 +62,7 @@ impl ServerCluster {
     where
         F: Fn(u16, &mut TikvConfig),
     {
-                tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
+        tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
         let mut cluster = Self {
             servers: HashMap::new(),
             tmp_dir: TempDir::new().unwrap(),

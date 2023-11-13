@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-        sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc},
     thread::{sleep, JoinHandle},
     time::Duration,
 };
@@ -30,7 +30,7 @@ use crate::{BACKUP_COUNTER, RANDOM_TEST_TRACING_TARGET, RESTORE_COUNTER};
 pub(crate) const RESTORE_KEYSPACE_SPAN_NAME: &str = "test_native_br::restore_keyspace";
 
 pub(crate) fn do_restore_keyspace(
-        pd_client: Arc<dyn PdClient>,
+    pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     dfs_config: DFSConfig,
     security_config: SecurityConfig,
@@ -162,14 +162,14 @@ pub(crate) fn check_br() {
 }
 
 pub(crate) fn spawn_restore_keyspace(
-        pd_client: Arc<dyn PdClient>,
+    pd_client: Arc<dyn PdClient>,
     mut client: ClusterKeyspaceClient,
     dfs_config: DFSConfig,
     security_config: SecurityConfig,
     keyspace_manager: KeyspaceManager,
     timeout: Duration,
 ) -> JoinHandle<()> {
-        std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut rng = rand::thread_rng();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -228,7 +228,7 @@ pub(crate) fn spawn_restore_keyspace(
                 // restore.
                 let backup_name = backup.backup_name.clone();
                 match do_restore_keyspace(
-                                        pd_client.clone(),
+                    pd_client.clone(),
                     &runtime,
                     dfs_config.clone(),
                     security_config.clone(),
