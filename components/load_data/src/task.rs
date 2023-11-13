@@ -253,7 +253,7 @@ impl LoadTaskScheduler {
     pub(crate) fn update_flushed_chunk(&self, writer_id: u64, chunk_id: u64) {
         let mut writers = self.writers.lock().unwrap();
         let flushed_chunk_id = writers.flushed_chunk_ids.entry(writer_id).or_insert(0);
-        assert!(*flushed_chunk_id < chunk_id);
+        assert!(*flushed_chunk_id <= chunk_id);
         *flushed_chunk_id = chunk_id;
     }
 
@@ -369,24 +369,24 @@ impl LoadTaskWorker {
     }
 
     pub(crate) fn handle_add_chunk(&mut self, writer_id: u64, chunk_id: u64, chunk_data: Bytes) -> Result<()> {
-        info!("handle add chunk {} with len {} for writer {}", chunk_id, chunk_data.len(), writer_id);
+        info!("{} handle add chunk {} with len {} for writer {}", self.task_ctx.task_id, chunk_id, chunk_data.len(), writer_id);
         if self.scheduler.is_canceled() {
             warn!(
-                "task {} is canceled, skip add chunk {}",
+                "{} is canceled, skip add chunk {}",
                 self.task_ctx.task_id, chunk_id
             );
             return Ok(());
         }
         if self.scheduler.is_finished() {
             warn!(
-                "task {} is finished, skip add chunk {}",
+                "{} is finished, skip add chunk {}",
                 self.task_ctx.task_id, chunk_id
             );
             return Ok(());
         }
 
         if chunk_data.is_empty() {
-            warn!("skip add chunk, chunk {} is empty for writer {}", chunk_id, writer_id);
+            warn!("{} skip add chunk, chunk {} is empty for writer {}", self.task_ctx.task_id, chunk_id, writer_id);
             return Ok(());
         }
         let handled_chunk_id = self.scheduler.get_handled_chunk(&writer_id);
@@ -463,7 +463,7 @@ impl LoadTaskWorker {
             self.scheduler.set_flushed_files(self.file_idx);
             std::thread::spawn(move || {
                 let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
-                tx.send((res, handled_chunk_ids, file_idx)).unwrap();
+                tx.send((res, handled_chunk_ids, file_idx)).unwrap()
             });
             while self.file_idx > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
             {
@@ -561,7 +561,7 @@ impl LoadTaskWorker {
         self.scheduler.set_flushed_files(self.file_idx);
         std::thread::spawn(move || {
             let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
-            tx.send((res, handled_chunk_ids, file_idx)).unwrap();
+            tx.send((res, handled_chunk_ids, file_idx)).unwrap()
         });
         while self.readers.len() + self.reader_errs.len() < self.file_idx {
             self.recv_reader();
