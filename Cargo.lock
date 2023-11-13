@@ -7468,6 +7468,7 @@ dependencies = [
  "bytes",
  "causal_ts",
  "cdc",
+ "chrono",
  "cloud_encryption",
  "codec",
  "collections",
@@ -7893,7 +7894,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.2.0"
-source = "git+https://github.com/pingyu/client-rust.git?branch=trace-scan#81058ee12c9fb759c4db1354e1d2019ecee746fe"
+source = "git+https://github.com/pingyu/client-rust.git?branch=trace-scan#faf135be99fe03d2b4c4393d596010c9ace6c09f"
 dependencies = [
  "async-recursion",
  "async-trait",

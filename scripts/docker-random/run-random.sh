@@ -5,11 +5,13 @@ set -eu
 DOCKER_ID=$1
 TESTNAME=$2
 
-export DATA_PATH=/random_data/docker_"$DOCKER_ID"
 export RUST_LOG="warn"
 export TRACING_LOG="test_cloud_server=info,tikv_client=debug"
 
-mkdir -p /random/logs /random/error-logs "$DATA_PATH"
+TMPDIR="/random-tmp"
+export TMPDIR
+
+mkdir -p /random/logs /random/error-logs "$TMPDIR"
 for i in $(seq -w 1 100000)
 do
     LOG=/random/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
