@@ -200,7 +200,7 @@ impl TsoServiceDiscovery {
         Ok(self.primary_tso_client.as_ref().unwrap().clone())
     }
 
-    fn get_tso_urls(&self) -> Result<Vec<String>> {
+    fn get_tso_urls(&mut self) -> Result<Vec<String>> {
         let req = GetClusterInfoRequest::default();
         let mut resp = self
             .pd_client
@@ -213,7 +213,8 @@ impl TsoServiceDiscovery {
         }
         let urls = resp.take_tso_urls().into_vec();
         if urls.is_empty() {
-            return Err(box_err!("no tso service found"));
+            self.reset_primary_tso_client();
+            return Err(Error::TsoServerNotFound);
         }
         Ok(urls)
     }
@@ -231,16 +232,40 @@ impl TsoServiceDiscovery {
     }
 
     pub(crate) async fn update_member(&mut self, connector: &PdConnector) -> Result<bool> {
-        let tso_server = self.get_tso_server()?;
-        info!("pd_client: update member from tso server {:?}", tso_server);
+        let mut tso_server = self.get_tso_server()?;
 
-        // Find keyspace group by default keyspace id
-        let keyspace_group = self
-            .find_group_by_keyspace_id(&tso_server, self.keyspace_id, connector)
-            .await?;
+        // Find keyspace group by default keyspace id.
+        // `find_group_by_keyspace_id` may be return error if some tso server is
+        // unavailable, so we need to retry to all tso servers until find a
+        // available tso server.
+        let mut keyspace_group = None;
+        for _ in 0..self.addrs.len() {
+            info!(
+                "pd_client: try to update member from tso server {:?}",
+                tso_server
+            );
+            if let Ok(group) = self
+                .find_group_by_keyspace_id(&tso_server, self.keyspace_id, connector)
+                .await
+            {
+                keyspace_group = Some(group);
+                break;
+            }
+            // Try to use next tso server to find keyspace group.
+            tso_server = self.get_tso_server()?;
+        }
+        // All tso servers are unavailable, return TsoServerNotFound error.
+        // NOTE: This will result to pd_client use the legacy tso mode. If tso server
+        // comes backup later, the tso server will be updated in `update_loop`.
+        if keyspace_group.is_none() {
+            self.reset_primary_tso_client();
+            return Err(Error::TsoServerNotFound);
+        }
         self.failure_count = 0;
 
+        let keyspace_group = keyspace_group.unwrap();
         if keyspace_group.get_members().is_empty() {
+            self.reset_primary_tso_client();
             return Err(Error::TsoServerNotFound);
         }
 
@@ -263,6 +288,7 @@ impl TsoServiceDiscovery {
             .find(|member| member.is_primary)
             .map(|member| member.address.clone());
         if primary_addr.is_none() {
+            self.reset_primary_tso_client();
             return Err(Error::TsoServerNotFound);
         }
         let primary_addr = primary_addr.unwrap();
@@ -277,6 +303,11 @@ impl TsoServiceDiscovery {
         }
 
         Ok(false)
+    }
+
+    fn reset_primary_tso_client(&mut self) {
+        self.primary_tso_client = None;
+        self.primary_addr.clear();
     }
 
     async fn find_group_by_keyspace_id(
@@ -548,12 +579,11 @@ impl Client {
             match tuple {
                 None => {
                     // pd api server no need to reconnect, but we still need to check if tso
-                    // changed
+                    // changed.
                     PD_RECONNECT_COUNTER_VEC
                         .with_label_values(&["no-need"])
                         .inc();
 
-                    // primary tso endpoint changed, update client tso only.
                     if let Ok(true) = tso_service_discovery
                         .update_member(&self.pd_connector)
                         .await
