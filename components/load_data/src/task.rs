@@ -561,69 +561,7 @@ impl LoadTaskWorker {
 
         self.update_check_point(LoadDataWorkerState::BuildingSST);
         if self.getState() ==LoadDataWorkerState::BuildingSST{
-            let readers = mem::take(&mut self.readers);
-            let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
-
-            info!("[test-yjy][check point] after flush_check_point_msg:{:?}",self.getState());
-            info!("{} start build", self.task_ctx.task_id);
-            let (tx, rx) = tikv_util::mpsc::unbounded();
-            let mut sent_count = 0;
-            let mut recv_count = 0;
-            let mut errs = vec![];
-            while merge_iter.valid() {
-                let batch = self.read_batch(&mut merge_iter)?;
-                if self.scheduler.is_canceled() {
-                    break;
-                }
-                if batch.is_empty() {
-                    break;
-                }
-                let file_id = self.alloc_file_id();
-                if let Err(err) = file_id {
-                    errs.push(err);
-                    break;
-                }
-                self.spawn_build_file(file_id.unwrap(), batch, tx.clone(), compression_type);
-                sent_count += 1;
-                if sent_count > CREATE_FILE_CONCURRENCY {
-                    recv_count += 1;
-                    match rx.recv().unwrap() {
-                        Err(err) => {
-                            errs.push(err);
-                            break;
-                        }
-                        Ok(sst_meta) => {
-                            sst_metas.push(sst_meta);
-                            self.scheduler.add_created_files_count();
-                        }
-                    }
-                }
-            }
-            for _ in 0..(sent_count - recv_count) {
-                match rx.recv().unwrap() {
-                    Err(err) => {
-                        error!("{} create file failed {}", self.task_ctx.task_id, err);
-                        errs.push(err);
-                    }
-                    Ok(sst_meta) => {
-                        sst_metas.push(sst_meta);
-                        self.scheduler.add_created_files_count();
-                    }
-                }
-            }
-            if !errs.is_empty() {
-                return Err(errs.pop().unwrap());
-            }
-            if !merge_iter.duplicated_entries.is_empty() {
-                info!(
-                "got {} duplicated entries, size {}",
-                merge_iter.duplicated_entries.len(),
-                merge_iter.duplicated_entries_size
-            );
-            }
-            info!("{} finish build,sst_metas:{:?}", self.task_ctx.task_id,sst_metas.clone());
-            self.check_point_store.update_check_point_msg_sst_meta(sst_metas.clone());
-            self.update_check_point(LoadDataWorkerState::UploadedSST);
+            self.build_sst(sst_metas,compression_type);
         }else{
             info!("[check point]Finish build,but checkpoint state is not BuildingSST");
         }
@@ -646,6 +584,73 @@ impl LoadTaskWorker {
             info!("Finish build,but checkpoint state is not UploadedSST");
         }
         Ok(())
+    }
+
+    fn build_sst(&mut self, mut sst_metas: Vec<SstMeta>,compression_type: u8) -> Result<()>{
+        let readers = mem::take(&mut self.readers);
+        let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
+        info!("[test-yjy][check point] after flush_check_point_msg:{:?}",self.getState());
+        info!("{} start build", self.task_ctx.task_id);
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let mut sent_count = 0;
+        let mut recv_count = 0;
+        let mut errs = vec![];
+        while merge_iter.valid() {
+            let batch = self.read_batch(&mut merge_iter)?;
+            if self.scheduler.is_canceled() {
+                break;
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let file_id = self.alloc_file_id();
+            if let Err(err) = file_id {
+                errs.push(err);
+                break;
+            }
+            self.spawn_build_file(file_id.unwrap(), batch, tx.clone(), compression_type);
+            sent_count += 1;
+            if sent_count > CREATE_FILE_CONCURRENCY {
+                recv_count += 1;
+                match rx.recv().unwrap() {
+                    Err(err) => {
+                        errs.push(err);
+                        break;
+                    }
+                    Ok(sst_meta) => {
+                        sst_metas.push(sst_meta);
+                        self.scheduler.add_created_files_count();
+                    }
+                }
+            }
+        }
+        for _ in 0..(sent_count - recv_count) {
+            match rx.recv().unwrap() {
+                Err(err) => {
+                    error!("{} create file failed {}", self.task_ctx.task_id, err);
+                    errs.push(err);
+                }
+                Ok(sst_meta) => {
+                    sst_metas.push(sst_meta);
+                    self.scheduler.add_created_files_count();
+                }
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs.pop().unwrap());
+        }
+        if !merge_iter.duplicated_entries.is_empty() {
+            info!(
+                "got {} duplicated entries, size {}",
+                merge_iter.duplicated_entries.len(),
+                merge_iter.duplicated_entries_size
+            );
+        }
+        info!("{} finish build,sst_metas:{:?}", self.task_ctx.task_id,sst_metas.clone());
+        self.check_point_store.update_check_point_msg_sst_meta(sst_metas.clone());
+        self.update_check_point(LoadDataWorkerState::UploadedSST);
+        Ok(())
+
     }
 
     fn update_check_point(&mut self, new_state:LoadDataWorkerState){
