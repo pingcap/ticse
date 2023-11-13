@@ -96,20 +96,11 @@ where
             .send(LoadTaskMsg::AddChunk {
                 writer_id,
                 chunk_id: *chunk_id,
-                flush: false,
                 chunk_data: buf.freeze(),
             })
             .unwrap();
     }
-    scheduler
-        .sender
-        .send(LoadTaskMsg::AddChunk {
-            writer_id: 0,
-            chunk_id: 0,
-            flush: true,
-            chunk_data: Bytes::new(),
-        })
-        .unwrap();
+    scheduler.sender.send(LoadTaskMsg::Flush).unwrap();
 
     let mut unhandled_chunk_ids = chunk_ids.clone();
     let ok = try_wait(

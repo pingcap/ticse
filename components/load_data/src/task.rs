@@ -83,13 +83,13 @@ pub enum LoadTaskMsg {
     AddChunk {
         writer_id: u64,
         chunk_id: u64,
-        flush: bool,
         chunk_data: Bytes,
     },
     Build {
         chunk_ids: HashMap<u64, u64>,
         compression_type: u8,
     },
+    Flush,
     Cleanup,
     QueryUnhandledChunks {
         chunk_ids: HashMap<u64, u64>,
@@ -310,7 +310,6 @@ impl LoadTaskWorker {
                 LoadTaskMsg::AddChunk {
                     writer_id,
                     chunk_id,
-                    flush,
                     chunk_data,
                 } => {
                     let res = self.handle_add_chunk(writer_id, chunk_id, chunk_data);
@@ -323,16 +322,6 @@ impl LoadTaskWorker {
                         self.scheduler.cancel(err_msg);
                         while self.file_idx == self.reader_errs.len() + self.readers.len() {
                             self.recv_reader();
-                        }
-                    }
-                    if flush {
-                        info!(
-                            "{} flush on add chunk for writer {}",
-                            self.task_ctx.task_id, writer_id
-                        );
-                        if let Err(err) = self.flush() {
-                            error!("flush failed {:?}", err);
-                            self.scheduler.cancel(err.to_string());
                         }
                     }
                 }
@@ -350,6 +339,21 @@ impl LoadTaskWorker {
                     }
                     if let Err(err) = self.build(chunk_ids, compression_type) {
                         error!("build failed {:?}", err);
+                        self.scheduler.cancel(err.to_string());
+                    }
+                    continue;
+                }
+                LoadTaskMsg::Flush => {
+                    if self.scheduler.is_canceled() {
+                        warn!("task {} is canceled, do not flush", self.task_ctx.task_id);
+                        continue;
+                    }
+                    if self.scheduler.is_finished() {
+                        warn!("task {} is finished, skip flush", self.task_ctx.task_id);
+                        continue;
+                    }
+                    if let Err(err) = self.flush() {
+                        error!("flush failed {:?}", err);
                         self.scheduler.cancel(err.to_string());
                     }
                     continue;
@@ -584,7 +588,7 @@ impl LoadTaskWorker {
         }
         while self.readers.len() + self.reader_errs.len() < self.file_idx {
             info!(
-                "{} wait for reader, readers {}, reader_errs {}, file_idx {}",
+                "{} wait to flush, readers {}, reader_errs {}, file_idx {}",
                 self.task_ctx.task_id,
                 self.readers.len(),
                 self.reader_errs.len(),

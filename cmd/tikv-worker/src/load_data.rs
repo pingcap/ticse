@@ -34,17 +34,20 @@ pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
 ///   key_len(2) + key(key_len) + val_len(4) + value(val_len)
 ///   key_len(2) + key(key_len) + val_len(4) + value(val_len)
 ///   ...
+/// 
+/// 3. flush:
+///   POST /load_data?cluster_id=%d&task_id=%s&flush=true
 ///
-/// 3. build task:
+/// 4. build task:
 ///   POST /load_data?cluster_id=%d&task_id=%s&build=true&compression=zstd&
 ///        split_size=%d&split_keys=%d
 ///
-/// 4. get task states:
+/// 5. get task states:
 ///   GET /load_data?cluster_id=%d&task_id=%s
 ///   {"canceled": false, "finished": false, "error": "", "created-files": 10,
 ///   "ingested-regions": 3}
 ///
-/// 5. clean up task:
+/// 6. clean up task:
 ///   DELETE /load_data?cluster_id=%d&task_id=%s
 pub(crate) async fn handle_load_data(
     manager: Arc<LoadDataManager>,
@@ -121,6 +124,13 @@ pub(crate) async fn handle_load_data(
                         }
                     }
                 }
+            } else if query_pairs.get("flush").map(|x| x.as_ref()) == Some("true") {
+                if !manager.has_task(&task_id) {
+                    Ok(make_response(StatusCode::NOT_FOUND, ""))
+                }  else {
+                    manager.build(&task_id, &compression, chunk_ids);
+                    Ok(make_response(StatusCode::OK, ""))
+                }
             } else if manager.has_task(&task_id) {
                 Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
             } else {
@@ -189,9 +199,8 @@ pub(crate) async fn handle_load_data(
             // To ensure compatibility, writer id can be None.
             // TODO: check writer_id after all remote backends are upgraded.
             let writer_id = get_param::<u64>(&query_pairs, "writer_id").unwrap_or_default();
-            let flush = get_param::<bool>(&query_pairs, "flush").unwrap_or_default();
             let body = get_body(req).await?;
-            manager.put_chunk(&task_id, writer_id, chunk_id.unwrap(), flush, body.into());
+            manager.put_chunk(&task_id, writer_id, chunk_id.unwrap(), body.into());
             let writer_state = manager.get_writer_state(&task_id, &writer_id).unwrap();
 
             let json = serde_json::to_string(&writer_state).unwrap();
@@ -337,12 +346,19 @@ impl LoadDataManager {
             .unwrap();
     }
 
+    pub(crate) fn flush(&self, task_id: &str) {
+        let scheduler = self.running_tasks.get(task_id).unwrap().clone();
+        scheduler
+            .sender
+            .send(LoadTaskMsg::Flush)
+            .unwrap();
+    }
+
     pub(crate) fn put_chunk(
         &self,
         task_id: &str,
         writer_id: u64,
         chunk_id: u64,
-        flush: bool,
         chunk_data: Bytes,
     ) {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
@@ -351,7 +367,6 @@ impl LoadDataManager {
             .send(LoadTaskMsg::AddChunk {
                 writer_id,
                 chunk_id,
-                flush,
                 chunk_data,
             })
             .unwrap();
