@@ -34,7 +34,7 @@ pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
 ///   key_len(2) + key(key_len) + val_len(4) + value(val_len)
 ///   key_len(2) + key(key_len) + val_len(4) + value(val_len)
 ///   ...
-/// 
+///
 /// 3. flush:
 ///   POST /load_data?cluster_id=%d&task_id=%s&flush=true
 ///
@@ -127,7 +127,7 @@ pub(crate) async fn handle_load_data(
             } else if query_pairs.get("flush").map(|x| x.as_ref()) == Some("true") {
                 if !manager.has_task(&task_id) {
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
-                }  else {
+                } else {
                     manager.flush(&task_id);
                     Ok(make_response(StatusCode::OK, ""))
                 }
@@ -348,10 +348,7 @@ impl LoadDataManager {
 
     pub(crate) fn flush(&self, task_id: &str) {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
-        scheduler
-            .sender
-            .send(LoadTaskMsg::Flush)
-            .unwrap();
+        scheduler.sender.send(LoadTaskMsg::Flush).unwrap();
     }
 
     pub(crate) fn put_chunk(

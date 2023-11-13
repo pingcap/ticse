@@ -59,6 +59,7 @@ const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const RETRY_SLEEP_DURATION: Duration = Duration::from_millis(100);
 const MAX_RETRY_TIMES: usize = 10;
 const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
+const WAIT_FILE_FLUSHED_DURATION: Duration = Duration::from_millis(500);
 const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct LoadTaskWorker {
@@ -593,6 +594,7 @@ impl LoadTaskWorker {
                 self.reader_errs.len(),
                 self.file_idx
             );
+            std::thread::sleep(WAIT_FILE_FLUSHED_DURATION);
             self.recv_reader();
         }
         if !self.reader_errs.is_empty() {
