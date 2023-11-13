@@ -1,0 +1,547 @@
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{ops::Deref, sync::Arc};
+
+use bytes::{Buf, BufMut, Bytes};
+
+use crate::table::{
+    search,
+    sstable::{key_diff_idx, EntrySlice},
+};
+
+const BATCH_FILE_FORMAT: u16 = 1;
+const BATCH_FILE_MAGIC: u32 = 2785588940;
+const U32_SIZE: usize = std::mem::size_of::<u32>();
+
+#[derive(Clone)]
+pub struct TxnFile {
+    inner: Arc<TxnFileInner>,
+}
+
+impl TxnFile {
+    pub fn new(id: u64, data: Bytes, user_meta: Bytes) -> Self {
+        Self {
+            inner: Arc::new(TxnFileInner::new(id, data, user_meta)),
+        }
+    }
+}
+
+impl Deref for TxnFile {
+    type Target = TxnFileInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+pub struct TxnFileInner {
+    id: u64,
+    keys: Bytes,
+    vals: Bytes,
+    index: TxnFileIndex,
+    properties: Bytes,
+    user_meta: Bytes,
+}
+
+struct TxnFileIndex {
+    block_offs: Bytes,
+    key_offs: Bytes,
+    keys: Bytes,
+    num_blocks: usize,
+}
+
+impl TxnFileIndex {
+    fn new(mut idx_data: Bytes) -> Self {
+        let num_blocks = idx_data.get_u32_le() as usize;
+        let block_offs = idx_data.slice(..(num_blocks + 1) * U32_SIZE);
+        idx_data.advance((num_blocks + 1) * U32_SIZE);
+        let key_offs = idx_data.slice(..(num_blocks + 1) * U32_SIZE);
+        idx_data.advance((num_blocks + 1) * U32_SIZE);
+        Self {
+            block_offs,
+            key_offs,
+            keys: idx_data,
+            num_blocks,
+        }
+    }
+
+    fn get_block_key_off(&self, i: usize) -> usize {
+        (&self.key_offs[i * U32_SIZE..]).get_u32_le() as usize
+    }
+
+    fn block_key(&self, i: usize) -> &[u8] {
+        let start_off = self.get_block_key_off(i);
+        let end_off = self.get_block_key_off(i + 1);
+        &self.keys[start_off..end_off]
+    }
+
+    fn seek_block(&self, key: &[u8]) -> usize {
+        search(self.num_blocks, |i| self.block_key(i) > key)
+    }
+
+    fn get_block_off(&self, i: usize) -> usize {
+        (&self.block_offs[i * U32_SIZE..]).get_u32_le() as usize
+    }
+}
+
+impl TxnFileInner {
+    pub fn new(id: u64, data: Bytes, user_meta: Bytes) -> Self {
+        let mut footer = TxnFileFooter::default();
+        let footer_off = data.len() - TXN_FILE_FOOTER_SIZE;
+        let footer_buf = &data[footer_off..];
+        footer.unmarshal(footer_buf);
+        assert_eq!(footer.magic, BATCH_FILE_MAGIC);
+        assert_eq!(footer.format_version, BATCH_FILE_FORMAT);
+        let keys = data.slice(..footer.values_offset as usize);
+        let vals = data.slice(footer.values_offset as usize..footer.index_offset as usize);
+        let idx_data = data.slice(footer.index_offset as usize..footer.properties_offset as usize);
+        let properties = data.slice(footer.properties_offset as usize..footer_off);
+        let index = TxnFileIndex::new(idx_data);
+        Self {
+            id,
+            keys,
+            vals,
+            index,
+            properties,
+            user_meta,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn properties(&self) -> &[u8] {
+        &self.properties
+    }
+}
+
+pub struct TxnFileIterator {
+    file: TxnFile,
+    block_iter: TxnFileBlockIterator,
+    num_blocks: usize,
+    block_pos: usize,
+    reverse: bool,
+}
+
+impl TxnFileIterator {
+    pub fn new(file: TxnFile, reverse: bool) -> Self {
+        let num_blocks = file.index.num_blocks;
+        Self {
+            file,
+            block_iter: TxnFileBlockIterator::default(),
+            num_blocks,
+            block_pos: 0,
+            reverse,
+        }
+    }
+
+    pub fn rewind(&mut self) {
+        if self.reverse {
+            self.block_pos = self.num_blocks - 1;
+            self.load_block();
+            self.block_iter.set_idx(self.block_iter.num_keys as i32 - 1);
+        } else {
+            self.block_pos = 0;
+            self.load_block();
+            self.block_iter.set_idx(0);
+        }
+    }
+
+    pub fn seek(&mut self, key: &[u8]) {
+        self.seek_inner(key);
+        if self.reverse && self.key() != key {
+            self.prev_inner();
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.block_iter.num_keys > 0 && !self.block_iter.eof
+    }
+
+    pub fn key(&self) -> &[u8] {
+        &self.block_iter.key_buf
+    }
+
+    pub fn value(&self) -> &[u8] {
+        self.block_iter.get_val(&self.file.vals)
+    }
+
+    pub fn user_meta(&self) -> &[u8] {
+        &self.file.user_meta
+    }
+
+    pub fn next(&mut self) {
+        if self.reverse {
+            self.prev_inner()
+        } else {
+            self.next_inner()
+        }
+    }
+
+    fn seek_inner(&mut self, key: &[u8]) {
+        self.block_pos = self.file.index.seek_block(key).saturating_sub(1);
+        self.load_block();
+        self.block_iter.seek(key);
+    }
+
+    fn load_block(&mut self) {
+        let block_start_off = self.file.index.get_block_off(self.block_pos);
+        let block_end_off = self.file.index.get_block_off(self.block_pos + 1);
+        let block = self.file.keys.slice(block_start_off..block_end_off);
+        self.block_iter.set_block(block);
+    }
+
+    fn next_inner(&mut self) {
+        self.block_iter.next();
+        if self.valid() {
+            return;
+        }
+        if self.block_pos + 1 < self.num_blocks {
+            self.block_pos += 1;
+            self.load_block();
+            self.block_iter.set_idx(0);
+        }
+    }
+
+    fn prev_inner(&mut self) {
+        self.block_iter.prev();
+        if self.valid() {
+            return;
+        }
+        if self.block_pos > 0 {
+            self.block_pos -= 1;
+            self.load_block();
+            self.block_iter.set_idx(self.block_iter.num_keys as i32 - 1);
+        }
+    }
+}
+
+#[derive(Default)]
+struct TxnFileBlockIterator {
+    num_keys: usize,
+    key_buf: Vec<u8>,
+    common_prefix_len: usize,
+    key_offs: Bytes,
+    val_offs: Bytes,
+    keys: Bytes,
+    key_idx: i32,
+    eof: bool,
+}
+
+impl TxnFileBlockIterator {
+    fn set_block(&mut self, mut block: Bytes) {
+        self.num_keys = block.get_u32_le() as usize;
+        let common_prefix_len = block.get_u16_le() as usize;
+        self.key_buf.truncate(0);
+        self.key_buf.extend_from_slice(&block[..common_prefix_len]);
+        self.common_prefix_len = common_prefix_len;
+        block.advance(common_prefix_len);
+        self.key_offs = block.slice(..(self.num_keys + 1) * U32_SIZE);
+        block.advance(self.key_offs.len());
+        self.val_offs = block.slice(..(self.num_keys + 1) * U32_SIZE);
+        block.advance(self.val_offs.len());
+        self.keys = block;
+    }
+
+    fn seek(&mut self, key: &[u8]) {
+        let common_prefix = &self.key_buf[..self.common_prefix_len];
+        if key.len() <= common_prefix.len() {
+            if key <= common_prefix {
+                self.set_idx(0);
+            } else {
+                self.set_idx(self.num_keys as i32);
+            }
+            return;
+        }
+        use std::cmp::Ordering::*;
+        match &key[..common_prefix.len()].cmp(common_prefix) {
+            Less => {
+                self.set_idx(0);
+                return;
+            }
+            Greater => {
+                self.set_idx(self.num_keys as i32);
+                return;
+            }
+            Equal => {}
+        };
+        let diff_key = &key[common_prefix.len()..];
+        let found_idx = search(self.num_keys, |i| {
+            let diff_key_start = self.get_key_off(i);
+            let diff_key_end = self.get_key_off(i + 1);
+            &self.keys[diff_key_start..diff_key_end] >= diff_key
+        });
+        self.set_idx(found_idx as i32);
+    }
+
+    fn set_idx(&mut self, i: i32) {
+        self.key_idx = i;
+        self.eof = self.key_idx < 0 || self.key_idx >= self.num_keys as i32;
+        if !self.eof {
+            let diff_key_start = self.get_key_off(self.key_idx as usize);
+            let diff_key_end = self.get_key_off(self.key_idx as usize + 1);
+            self.key_buf.truncate(self.common_prefix_len);
+            self.key_buf
+                .extend_from_slice(&self.keys[diff_key_start..diff_key_end]);
+        }
+    }
+
+    fn get_key_off(&self, i: usize) -> usize {
+        (&self.key_offs[i * U32_SIZE..]).get_u32_le() as usize
+    }
+
+    fn get_val_off(&self, i: usize) -> usize {
+        (&self.val_offs[i * U32_SIZE..]).get_u32_le() as usize
+    }
+
+    fn get_val<'a>(&'a self, values: &'a [u8]) -> &[u8] {
+        let start = self.get_val_off(self.key_idx as usize);
+        let end = self.get_val_off(self.key_idx as usize + 1);
+        &values[start..end]
+    }
+
+    fn next(&mut self) {
+        self.set_idx(self.key_idx + 1);
+    }
+
+    fn prev(&mut self) {
+        self.set_idx(self.key_idx - 1);
+    }
+}
+
+#[derive(Default)]
+pub struct TxnFileBuilder {
+    key_buf: Vec<u8>,
+    val_buf: Vec<u8>,
+    block: BatchBlockBuffer,
+    block_keys: EntrySlice,
+    block_offsets: Vec<u32>,
+    idx_buf: Vec<u8>,
+    target_block_entries: usize,
+    properties: Vec<u8>,
+}
+
+impl TxnFileBuilder {
+    pub fn new(target_block_entries: usize) -> Self {
+        let mut builder = Self::default();
+        builder.target_block_entries = target_block_entries;
+        builder
+    }
+
+    pub fn add_entry(&mut self, key: &[u8], val: &[u8]) {
+        self.block.tmp_keys.append(key);
+        self.block.tmp_vals.append(val);
+        if self.block.tmp_keys.length() == self.target_block_entries {
+            self.finish_block();
+        }
+    }
+
+    pub fn set_properties(&mut self, meta: Vec<u8>) {
+        self.properties = meta;
+    }
+
+    fn finish_block(&mut self) {
+        self.block_keys.append(self.block.tmp_keys.get_entry(0));
+        self.block_offsets.push(self.key_buf.len() as u32);
+        let common_prefix_len = self.block.common_prefix_len();
+        let num_entries = self.block.tmp_keys.length();
+        self.key_buf.put_u32_le(num_entries as u32);
+        self.key_buf.put_u16_le(common_prefix_len as u16);
+        let common_prefix = &self.block.tmp_keys.get_entry(0)[..common_prefix_len];
+        self.key_buf.extend_from_slice(common_prefix);
+        let mut key_offset = 0u32;
+        for i in 0..num_entries {
+            self.key_buf.put_u32_le(key_offset);
+            let key = self.block.tmp_keys.get_entry(i);
+            key_offset += (key.len() - common_prefix_len) as u32;
+        }
+        self.key_buf.put_u32_le(key_offset);
+        for i in 0..num_entries {
+            self.key_buf.put_u32_le(self.val_buf.len() as u32);
+            let val = self.block.tmp_vals.get_entry(i);
+            self.val_buf.extend_from_slice(val);
+        }
+        self.key_buf.put_u32_le(self.val_buf.len() as u32);
+        for i in 0..num_entries {
+            let key = self.block.tmp_keys.get_entry(i);
+            self.key_buf.extend_from_slice(&key[common_prefix_len..]);
+        }
+        self.block.reset();
+    }
+
+    fn build_index(&mut self) {
+        let num_blocks = self.block_keys.length();
+        self.idx_buf.put_u32_le(num_blocks as u32);
+        for i in 0..num_blocks {
+            let block_offset = self.block_offsets[i];
+            self.idx_buf.put_u32_le(block_offset);
+        }
+        self.idx_buf.put_u32_le(self.key_buf.len() as u32);
+        let mut offset = 0u32;
+        for i in 0..num_blocks {
+            self.idx_buf.put_u32_le(offset);
+            let block_key = self.block_keys.get_entry(i);
+            offset += block_key.len() as u32;
+        }
+        self.idx_buf.put_u32_le(offset);
+        for i in 0..num_blocks {
+            let block_key = self.block_keys.get_entry(i);
+            self.idx_buf.extend_from_slice(block_key)
+        }
+    }
+
+    pub fn finish(&mut self, data_buf: &mut Vec<u8>) {
+        if self.block.length() > 0 {
+            self.finish_block();
+        }
+        self.build_index();
+        data_buf.reserve(self.size());
+        data_buf.extend_from_slice(&self.key_buf);
+        data_buf.extend_from_slice(&self.val_buf);
+        data_buf.extend_from_slice(&self.idx_buf);
+        data_buf.extend_from_slice(&self.properties);
+        let values_offset = self.key_buf.len() as u32;
+        let index_offset = values_offset + self.val_buf.len() as u32;
+        let properties_offset = index_offset + self.idx_buf.len() as u32;
+        let footer = TxnFileFooter {
+            values_offset,
+            index_offset,
+            properties_offset,
+            reserved: 0,
+            format_version: BATCH_FILE_FORMAT,
+            magic: BATCH_FILE_MAGIC,
+        };
+        data_buf.extend_from_slice(footer.marshal());
+    }
+
+    fn size(&self) -> usize {
+        self.key_buf.len()
+            + self.val_buf.len()
+            + self.idx_buf.len()
+            + self.properties.len()
+            + TXN_FILE_FOOTER_SIZE
+    }
+}
+
+#[derive(Default)]
+struct BatchBlockBuffer {
+    tmp_keys: EntrySlice,
+    tmp_vals: EntrySlice,
+}
+
+impl BatchBlockBuffer {
+    fn length(&self) -> usize {
+        self.tmp_keys.length()
+    }
+
+    fn common_prefix_len(&self) -> usize {
+        let first_key = self.tmp_keys.get_entry(0);
+        let last_key = self.tmp_keys.get_last();
+        key_diff_idx(first_key, last_key)
+    }
+
+    fn reset(&mut self) {
+        self.tmp_keys.reset();
+        self.tmp_vals.reset();
+    }
+}
+
+pub const TXN_FILE_FOOTER_SIZE: usize = std::mem::size_of::<TxnFileFooter>();
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+struct TxnFileFooter {
+    values_offset: u32,
+    index_offset: u32,
+    properties_offset: u32,
+    reserved: u16,
+    format_version: u16,
+    magic: u32,
+}
+
+impl TxnFileFooter {
+    pub fn marshal(&self) -> &[u8] {
+        let footer_ptr = self as *const TxnFileFooter as *const u8;
+        unsafe { std::slice::from_raw_parts(footer_ptr, TXN_FILE_FOOTER_SIZE) }
+    }
+
+    pub fn unmarshal(&mut self, data: &[u8]) {
+        let footer_ptr = data.as_ptr() as *const TxnFileFooter;
+        *self = unsafe { *footer_ptr };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use crate::table::{
+        sstable::{get_test_key, get_test_value},
+        txn_file::{TxnFile, TxnFileBuilder, TxnFileIterator},
+    };
+
+    #[test]
+    fn test_batch_file() {
+        let mut batch_builder = TxnFileBuilder::new(10);
+        for i in 0..100 {
+            let key = get_test_key("batch", i);
+            let val = get_test_value(i);
+            batch_builder.add_entry(key.as_bytes(), val.as_bytes());
+        }
+        let mut data = vec![];
+        batch_builder.finish(&mut data);
+        let batch_file = TxnFile::new(1, Bytes::from(data), Bytes::new());
+        let mut iter = TxnFileIterator::new(batch_file.clone(), false);
+        iter.rewind();
+        let mut i = 0;
+        while iter.valid() {
+            let key = iter.key();
+            let val = iter.value();
+            assert_eq!(get_test_key("batch", i).as_bytes(), key);
+            assert_eq!(get_test_value(i).as_bytes(), val);
+            iter.next();
+            i += 1;
+        }
+        assert_eq!(i, 100);
+        for i in 0..100 {
+            let key = get_test_key("batch", i);
+            iter.seek(key.as_bytes());
+            assert!(iter.valid());
+            assert_eq!(key.as_bytes(), iter.key());
+        }
+        iter.seek(b"a");
+        assert!(iter.valid());
+        assert_eq!(get_test_key("batch", 0).as_bytes(), iter.key());
+        assert_eq!(get_test_value(0).as_bytes(), iter.value());
+
+        iter.seek(b"c");
+        assert!(!iter.valid());
+
+        iter = TxnFileIterator::new(batch_file, true);
+        iter.rewind();
+        i = 99;
+        while iter.valid() {
+            let key = iter.key();
+            let val = iter.value();
+            assert_eq!(get_test_key("batch", i).as_bytes(), key);
+            assert_eq!(get_test_value(i).as_bytes(), val);
+            iter.next();
+            i = i.saturating_sub(1);
+        }
+        assert_eq!(i, 0);
+        for i in 0..100 {
+            let key = get_test_key("batch", i);
+            iter.seek(key.as_bytes());
+            assert!(iter.valid());
+            assert_eq!(key.as_bytes(), iter.key());
+        }
+        iter.seek(b"a");
+        assert!(!iter.valid());
+
+        iter.seek(b"c");
+        assert!(iter.valid());
+        assert_eq!(get_test_key("batch", 99).as_bytes(), iter.key());
+        assert_eq!(get_test_value(99).as_bytes(), iter.value());
+    }
+}
