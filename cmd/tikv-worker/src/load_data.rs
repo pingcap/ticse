@@ -128,7 +128,7 @@ pub(crate) async fn handle_load_data(
                 if !manager.has_task(&task_id) {
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 }  else {
-                    manager.build(&task_id, &compression, chunk_ids);
+                    manager.flush(&task_id);
                     Ok(make_response(StatusCode::OK, ""))
                 }
             } else if manager.has_task(&task_id) {
