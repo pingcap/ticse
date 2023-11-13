@@ -517,19 +517,18 @@ impl LoadTaskWorker {
             if self.unhandled_readers[0].2 > expected_file_idx {
                 break;
             }
-            if self.unhandled_readers[0].2 == expected_file_idx {
-                let mut unhandled_reader = self.unhandled_readers.swap_remove(0);
-                match unhandled_reader.0 {
-                    Ok(reader) => {
-                        self.readers.push(reader);
-                        handled_chunk_ids = mem::take(&mut unhandled_reader.1);
-                    }
-                    Err(err) => {
-                        self.reader_errs.push(err);
-                    }
+
+            let mut unhandled_reader = self.unhandled_readers.swap_remove(0);
+            match unhandled_reader.0 {
+                Ok(reader) => {
+                    self.readers.push(reader);
+                    handled_chunk_ids = mem::take(&mut unhandled_reader.1);
                 }
-                expected_file_idx += 1;
+                Err(err) => {
+                    self.reader_errs.push(err);
+                }
             }
+            expected_file_idx += 1;
         }
 
         for (writer_id, chunk_id) in handled_chunk_ids {
