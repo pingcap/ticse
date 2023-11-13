@@ -563,28 +563,33 @@ impl LoadTaskWorker {
             return Err(self.reader_errs.pop().unwrap());
         }
 
-        if self.kv_pairs.is_empty() {
-            return Ok(());
+        if !self.kv_pairs.is_empty() {
+            info!(
+                "{} flush to local file on in_mem_size {}",
+                self.task_ctx.task_id, self.in_mem_size
+            );
+            let kv_pairs = mem::take(&mut self.kv_pairs);
+            let tx = self.file_tx.clone();
+            let task_ctx = self.task_ctx.clone();
+            let file_path = self.file_path(self.file_idx);
+            let in_mem_size = self.in_mem_size;
+            let handled_chunk_ids = self.scheduler.get_handled_chunks();
+            let file_idx = self.file_idx;
+            self.file_idx += 1;
+            self.scheduler.set_flushed_files(self.file_idx);
+            std::thread::spawn(move || {
+                let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
+                tx.send((res, handled_chunk_ids, file_idx)).unwrap()
+            });
         }
-
-        info!(
-            "{} flush to local file on in_mem_size {}",
-            self.task_ctx.task_id, self.in_mem_size
-        );
-        let kv_pairs = mem::take(&mut self.kv_pairs);
-        let tx = self.file_tx.clone();
-        let task_ctx = self.task_ctx.clone();
-        let file_path = self.file_path(self.file_idx);
-        let in_mem_size = self.in_mem_size;
-        let handled_chunk_ids = self.scheduler.get_handled_chunks();
-        let file_idx = self.file_idx;
-        self.file_idx += 1;
-        self.scheduler.set_flushed_files(self.file_idx);
-        std::thread::spawn(move || {
-            let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
-            tx.send((res, handled_chunk_ids, file_idx)).unwrap()
-        });
         while self.readers.len() + self.reader_errs.len() < self.file_idx {
+            info!(
+                "{} wait for reader, readers {}, reader_errs {}, file_idx {}",
+                self.task_ctx.task_id,
+                self.readers.len(),
+                self.reader_errs.len(),
+                self.file_idx
+            );
             self.recv_reader();
         }
         if !self.reader_errs.is_empty() {
@@ -600,7 +605,7 @@ impl LoadTaskWorker {
 
         if !self.kv_pairs.is_empty() || self.readers.len() < self.file_idx {
             return Err(Error::CheckError(format!(
-                "task {} has {} unflushed kv pairs, {} unhandled files",
+                "{} has {} unflushed kv pairs, {} unhandled files",
                 self.task_ctx.task_id,
                 self.kv_pairs.len(),
                 self.file_idx - self.readers.len()
