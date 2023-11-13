@@ -34,7 +34,7 @@ use tikv_util::{
 };
 
 use crate::{checkpoint::check_point_storage::CheckPointStorage, error::{Error, Result}, kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta}};
-use crate::checkpoint::check_point_storage::LocalFileCheckPointStorage;
+use crate::checkpoint::check_point_storage::{LoadDataWorkerCheckPointMsg, LocalFileCheckPointStorage};
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
@@ -68,8 +68,8 @@ pub struct LoadTaskWorker {
     cached_file_ids: Vec<u64>,
     file_tx: Sender<Result<KvPairsReader>>,
     file_rx: Receiver<Result<KvPairsReader>>,
-    load_data_state_machine: LoadDataStateMachine,
-    check_point_store: Box<dyn CheckPointStorage>,
+    load_data_state_machine: Arc<Mutex<LoadDataStateMachine>>,
+    check_point_store:  LocalFileCheckPointStorage,
 }
 
 pub enum LoadTaskMsg {
@@ -145,15 +145,16 @@ pub struct TaskContext {
 
 #[derive(Clone,Copy,Debug,Serialize, Deserialize,PartialEq,PartialOrd,Eq,Ord)]
 pub enum LoadDataWorkerState {
+    InitSST=0,
     BuildingSST=10,
     UploadedSST=50,
     IngestingSST=80,
     IngestedSST=100,
 }
 
-#[derive(Clone)]
+#[derive(Clone,Debug)]
 pub struct LoadDataStateMachine {
-    state: LoadDataWorkerState,
+    pub state: LoadDataWorkerState,
 }
 
 impl LoadDataStateMachine {
@@ -163,46 +164,46 @@ impl LoadDataStateMachine {
         }
     }
 
-    fn transition(&mut self,new_state:LoadDataWorkerState) -> LoadDataWorkerState {
+    pub fn transition(&mut self,new_state:LoadDataWorkerState) -> LoadDataWorkerState {
         if !self.checkState(new_state) {
             error!("check point check failed from {:?} to {:?}",self.state,new_state)
         }
-        info!("check point check success from {:?} to {:?}",self.state,new_state);
+        info!("[check point] transition check success from {:?} to {:?}",self.state,new_state);
         self.state = new_state;
-
         return new_state;
+
     }
 
-    fn checkState(&mut self,new_state:LoadDataWorkerState) -> bool {
+    pub fn checkState(&self,new_state:LoadDataWorkerState) -> bool {
         let mut expert_state =LoadDataWorkerState::UploadedSST;
         match self.state {
+            LoadDataWorkerState::InitSST => {
+                expert_state = LoadDataWorkerState::BuildingSST;
+            }
             LoadDataWorkerState::BuildingSST => {
-                info!("[check point]Transition from BuildingSST to UploadedSST");
                 expert_state=LoadDataWorkerState::UploadedSST;
             }
             LoadDataWorkerState::UploadedSST => {
-                info!("[check point]Transition from UploadedSST to IngestingSST");
                  expert_state=LoadDataWorkerState::IngestingSST;
             }
             LoadDataWorkerState::IngestingSST => {
-                info!("[check point]Transition from IngestingSST to IngestedSST");
                 expert_state=LoadDataWorkerState::IngestedSST;
             }
             LoadDataWorkerState::IngestedSST => {
-                info!("[check point]Transition from IngestingSST to IngestedSST");
                 expert_state=LoadDataWorkerState::IngestedSST;
             }
         }
 
         if new_state > expert_state {
+            info!("[check point] check state error: from {:?} to {:?}",self.state.clone(),new_state.clone());
             return false
         }
-
+        info!("[check point] check state success: from {:?} to {:?}",self.state.clone(),new_state.clone());
         return true;
     }
 
-    pub fn get_state(&self) -> &LoadDataWorkerState {
-        &self.state
+    pub fn get_state(&self) -> LoadDataWorkerState {
+        self.state
     }
 }
 
@@ -276,7 +277,7 @@ impl LoadTaskScheduler {
 }
 
 impl LoadTaskWorker {
-    pub fn new(config: LoadDataConfig, context: LoadDataContext, task_ctx: TaskContext) -> Self {
+    pub fn new(config: LoadDataConfig, context: LoadDataContext, task_ctx: TaskContext, check_point_msg: LoadDataWorkerCheckPointMsg) -> Self {
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let mut states = LoadTaskStates::default();
         states.task_id = task_ctx.task_id.clone();
@@ -289,6 +290,7 @@ impl LoadTaskWorker {
         info!("[test-yjy] context.dir:{:?},task_ctx.task_id.as_str():{:?}",context.dir.as_path(),task_ctx.task_id.as_str());
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
         info!("[test-yjy] task_Dir:{:?}",task_dir.as_path());
+        let state_machine=Arc::new(Mutex::new(LoadDataStateMachine{state:check_point_msg.state}));
         Self {
             config,
             ctx: context.clone(),
@@ -305,8 +307,8 @@ impl LoadTaskWorker {
             cached_file_ids: vec![],
             file_tx,
             file_rx,
-            load_data_state_machine:LoadDataStateMachine::new(),
-            check_point_store:Box::new(LocalFileCheckPointStorage::new(task_ctx.clone())),  // todo(ystaticy) init check point storage by config.
+            load_data_state_machine:Arc::clone(&state_machine),
+            check_point_store:LocalFileCheckPointStorage::new(task_ctx.clone(), check_point_msg.clone(),Arc::clone(&state_machine)),  // todo(ystaticy) init check point storage by config.
         }
     }
 
@@ -500,7 +502,20 @@ impl LoadTaskWorker {
         }
     }
 
+    fn getState(&mut self)->LoadDataWorkerState{
+        let a=Arc::clone(&self.load_data_state_machine);
+        let b=a.lock().unwrap();
+        return b.state;
+    }
+
+    fn checkState(&mut self,new_state:LoadDataWorkerState)->bool{
+        let a=Arc::clone(&self.load_data_state_machine);
+        let b=a.lock().unwrap();
+        return b.checkState(new_state);
+    }
+
     fn build(&mut self, chunk_ids: Vec<u64>, compression_type: u8) -> Result<()> {
+        self.check_point_store.update_check_point_build_msg(chunk_ids.clone(),compression_type);
         for id in chunk_ids.clone() {
             if !self.handled_chunks.contains(&id) {
                 return Err(Error::CheckError(format!(
@@ -530,25 +545,22 @@ impl LoadTaskWorker {
             info!("self.readers.push in build");
             self.file_idx += 1;
         }
-        if self.readers.is_empty() {
+
+        if self.getState() < LoadDataWorkerState::UploadedSST && self.readers.is_empty() {
             info!("{} build empty data", self.task_ctx.task_id);
             self.scheduler.set_finished(vec![]);
             return Ok(());
         }
 
         // check end ==========
-
-        let msg=self.check_point_store.load_check_point_msg();
-        info!("[test-yjy]load check point msg:{:?}",msg.clone().state);
-        self.load_data_state_machine.state=msg.clone().state;
-
-        let readers = mem::take(&mut self.readers);
-        let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
         let mut sst_metas = vec![];
 
-        self.update_check_point_init(LoadDataWorkerState::BuildingSST,chunk_ids,compression_type);
-        if self.load_data_state_machine.state==LoadDataWorkerState::BuildingSST{
-            info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.load_data_state_machine.state);
+        self.update_check_point(LoadDataWorkerState::BuildingSST);
+        if self.getState() ==LoadDataWorkerState::BuildingSST{
+            let readers = mem::take(&mut self.readers);
+            let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
+
+            info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.getState());
             info!("{} start build", self.task_ctx.task_id);
             let (tx, rx) = tikv_util::mpsc::unbounded();
             let mut sent_count = 0;
@@ -605,16 +617,20 @@ impl LoadTaskWorker {
                 merge_iter.duplicated_entries_size
             );
             }
-            info!("{} finish build", self.task_ctx.task_id);
+            info!("{} finish build,sst_metas:{:?}", self.task_ctx.task_id,sst_metas.clone());
+            self.check_point_store.update_check_point_msg_sst_meta(sst_metas.clone());
+            self.update_check_point(LoadDataWorkerState::UploadedSST);
         }else{
-            return Err(Error::CheckError(format!(
-                "Finish build,but checkpoint state is not BuildingSST"
-            )));
+            info!("[check point]Finish build,but checkpoint state is not BuildingSST");
+            // return Err(Error::CheckError(format!(
+            //     "Finish build,but checkpoint state is not BuildingSST"
+            // )));
         }
 
-        self.update_check_point(LoadDataWorkerState::UploadedSST);
-        if self.load_data_state_machine.state==LoadDataWorkerState::UploadedSST{
+
+        if self.getState()==LoadDataWorkerState::UploadedSST{
             // self.ingest(sst_metas.clone(), mem::take(&mut merge_iter.duplicated_entries.clone()))
+            info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.getState());
             let dup_ent=Vec::new();
             self.ingest(sst_metas.clone(), dup_ent)
         }else{
@@ -624,82 +640,12 @@ impl LoadTaskWorker {
         }
     }
 
-    fn internal_build(&mut self, chunk_ids: Vec<u64>, compression_type: u8, mut sst_metas:Vec<SstMeta>, mut merge_iter:MergeIterator) -> Result<()> {
-        info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.load_data_state_machine.state);
-        info!("{} start build", self.task_ctx.task_id);
-        let (tx, rx) = tikv_util::mpsc::unbounded();
-        let mut sent_count = 0;
-        let mut recv_count = 0;
-
-        let mut errs = vec![];
-        while merge_iter.valid() {
-            let batch = self.read_batch(&mut merge_iter)?;
-            if self.scheduler.is_canceled() {
-                break;
-            }
-            if batch.is_empty() {
-                break;
-            }
-            let file_id = self.alloc_file_id();
-            if let Err(err) = file_id {
-                errs.push(err);
-                break;
-            }
-            self.spawn_build_file(file_id.unwrap(), batch, tx.clone(), compression_type);
-            sent_count += 1;
-            if sent_count > CREATE_FILE_CONCURRENCY {
-                recv_count += 1;
-                match rx.recv().unwrap() {
-                    Err(err) => {
-                        errs.push(err);
-                        break;
-                    }
-                    Ok(sst_meta) => {
-                        sst_metas.push(sst_meta);
-                        self.scheduler.add_created_files_count();
-                    }
-                }
-            }
-        }
-        for _ in 0..(sent_count - recv_count) {
-            match rx.recv().unwrap() {
-                Err(err) => {
-                    error!("{} create file failed {}", self.task_ctx.task_id, err);
-                    errs.push(err);
-                }
-                Ok(sst_meta) => {
-                    sst_metas.push(sst_meta);
-                    self.scheduler.add_created_files_count();
-                }
-            }
-        }
-        if !errs.is_empty() {
-            return Err(errs.pop().unwrap());
-        }
-        if !merge_iter.duplicated_entries.is_empty() {
-            info!(
-                "got {} duplicated entries, size {}",
-                merge_iter.duplicated_entries.len(),
-                merge_iter.duplicated_entries_size
-            );
-        }
-        info!("{} finish build", self.task_ctx.task_id);
-        Ok(())
-    }
-
-    fn update_check_point_init(&mut self, new_state:LoadDataWorkerState, chunk_ids: Vec<u64>, compression_type: u8){
-        self.check_point_store.update_check_point_msg_init(new_state,chunk_ids,compression_type);
-        self.load_data_state_machine.transition(new_state);
-        info!("[test-yjy] update checkpoint ok. sleep....................");
-        thread::sleep(Duration::from_secs(60));
-    }
-
-
     fn update_check_point(&mut self, new_state:LoadDataWorkerState){
-        self.check_point_store.update_check_point_msg(new_state);
-        self.load_data_state_machine.transition(new_state);
-        info!("[test-yjy] update checkpoint ok. sleep....................");
-        thread::sleep(Duration::from_secs(60));
+        if self.checkState(new_state) {
+            self.check_point_store.update_check_point_msg(new_state);
+            info!("[test-yjy] update checkpoint ok. sleep....................");
+            thread::sleep(Duration::from_secs(10));
+        }
     }
 
     fn spawn_build_file(

@@ -4,9 +4,7 @@ use std::{mem, time::Duration};
 
 use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
-use load_data::task::{
-    LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker, TaskContext,
-};
+use load_data::task::{LoadDataConfig, LoadDataContext, LoadDataWorkerState, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker, TaskContext};
 use tikv_util::{error, time::Instant};
 
 use crate::{client::RefStore, try_wait};
@@ -27,7 +25,7 @@ pub fn init_task(
         encryption_key: None,
     };
 
-    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx);
+    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, LoadDataWorkerState::InitSST);
     let scheduler = worker.get_scheduler();
     std::thread::spawn(move || {
         worker.run();
