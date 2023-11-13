@@ -590,7 +590,7 @@ fn test_restore_archived_keyspace_impl(
         .unwrap()
         .date();
         let archive_reader =
-            archive::ArchiveReader::new(s3fs.clone(), &snapshot_backup_date, None).unwrap();
+            archive::ArchiveReader::new(s3fs.clone(), &snapshot_backup_date).unwrap();
         let old_file_ids = archive_reader.get_file_ids();
         s3fs.get_runtime().block_on(async {
             for idx in 0..BACKUP_DAYS - 1 {

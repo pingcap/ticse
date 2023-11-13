@@ -21,7 +21,7 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
     dfs,
-    dfs::{Dfs, S3Fs},
+    dfs::S3Fs,
     table::{InnerKey, TableExt},
     IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
 };
@@ -41,7 +41,10 @@ use tikv_util::{box_err, merge_range::MergeRanges, mpsc, time::Instant, HandyRwL
 use tokio::runtime::Runtime;
 
 use crate::{
-    archive::{get_cluster_backup_file_and_meta, get_incremental_backup_with_name, ArchiveReader},
+    archive::{
+        get_cluster_backup_file_and_meta, get_incremental_backup_with_name, get_not_found_files,
+        ArchiveReader,
+    },
     common::{
         load_peer_raft_state, load_rf_engine_meta, now, replay_wal_logs, retain_sst_files,
         send_request_to_store, RawRegion,
@@ -209,7 +212,7 @@ pub fn restore_keyspace(
                 let backup_file =
                     get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned());
                 let backup_date = backup_file.created_at().date_naive();
-                let archive_reader = ArchiveReader::new(s3fs.clone(), &backup_date, None)?;
+                let archive_reader = ArchiveReader::new(s3fs.clone(), &backup_date)?;
                 let backup_meta = archive_reader
                     .read_meta_file()
                     .map_err(|_| MetaNotFound(backup_file.id()))?;
@@ -1048,19 +1051,8 @@ impl BackupCluster {
     pub fn check_all_shard_files(&self) -> Result<()> {
         if let Some(archive_reader) = &self.archive_reader {
             let files = self.get_all_shard_files();
-            for file_id in files {
-                let exist = self
-                    .dfs
-                    .get_runtime()
-                    .block_on(
-                        self.dfs
-                            .exist(self.dfs.file_key(file_id), format!("{}", file_id)),
-                    )
-                    .map_err(|e| Error::DfsError(e))?;
-                if !exist {
-                    archive_reader.restore_file(file_id)?;
-                }
-            }
+            let not_found_files = get_not_found_files(&self.dfs, files)?;
+            archive_reader.restore_files(not_found_files)?;
         }
         Ok(())
     }

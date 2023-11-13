@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    io::SeekFrom,
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -18,12 +17,7 @@ use pd_client::PdClient;
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
-use tikv_util::{error, info, time::Instant, warn};
-use tokio::{
-    fs,
-    fs::File,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-};
+use tikv_util::{error, info, mpsc::Receiver, time::Instant, warn};
 
 use crate::{
     backup::{backup_file_full_path, IncrementalBackupFile, INCREMENTAL_BACKUP_FOLDER_FORMAT},
@@ -35,6 +29,7 @@ use crate::{
 pub const DEFAULT_MAX_ARCHIVE_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 const ARCHIVE_PATH_PREFIX: &str = "archive";
 
+pub const LOAD_FILE_CONCURRENCY: usize = 256;
 pub const OBJECT_ADDR_SIZE: usize = 20;
 
 /// Magic Number of the Archive index file. It's picked by running
@@ -312,9 +307,7 @@ fn write_archive_packages_and_index(
             format_date,
             archive_backup.meta_data,
         );
-        for file_id in deleted {
-            writer.append(file_id);
-        }
+        writer.append_files(deleted)?;
         writer.finish();
     }
     Ok(())
@@ -570,56 +563,19 @@ pub fn get_archive_index(s3fs: &S3Fs, date: String) -> Result<(ArchiveIndex, Byt
     Ok((archive_index, data))
 }
 
-pub fn get_archived_object(
-    s3fs: &S3Fs,
-    archive_addr: ArchiveAddress,
-    path: Option<PathBuf>,
-) -> Result<Bytes> {
+pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> Result<Bytes> {
     let package_key = archive_package_key(
         s3fs.get_prefix(),
         archive_addr.date.clone(),
         archive_addr.object_addr.package_id,
     );
-    if let Some(path) = path {
-        let file_path = path.join(package_key.as_str());
-        s3fs.get_runtime().block_on(async {
-            let exist = fs::metadata(file_path.to_str().unwrap()).await.is_ok();
-            if exist {
-                return;
-            }
-            let data = s3fs
-                .get_object(
-                    package_key.clone(),
-                    package_key.clone(),
-                    GetObjectOptions::default(),
-                )
-                .await
-                .unwrap();
-            let parent = file_path.parent().unwrap();
-            fs::create_dir_all(parent).await.unwrap();
-            let mut file = File::create(&file_path).await.unwrap();
-            file.write_all(data.chunk()).await.unwrap();
-            file.sync_all().await.unwrap();
-            drop(file);
-            File::open(parent).await.unwrap().sync_all().await.unwrap();
-        });
-        return s3fs.get_runtime().block_on(async {
-            let mut file = File::open(file_path).await.unwrap();
-            let start = archive_addr.object_addr.offset;
-            file.seek(SeekFrom::Start(start)).await.unwrap();
-            let mut buf = vec![0u8; archive_addr.object_addr.length as usize];
-            file.read_exact(&mut buf).await.unwrap();
-            Ok(Bytes::from(buf))
-        });
-    }
-
     let opts = GetObjectOptions {
         start_off: archive_addr.object_addr.offset,
         end_off: Some(archive_addr.object_addr.offset + archive_addr.object_addr.length),
     };
     return s3fs
-        .get_runtime()
-        .block_on(s3fs.get_object(package_key.clone(), package_key, opts))
+        .get_object(package_key.clone(), package_key, opts)
+        .await
         .map_err(|e| {
             error!(
                 "failed to get archived object with archive addr {:?}, err {}",
@@ -628,6 +584,40 @@ pub fn get_archived_object(
             );
             Error::DfsError(e)
         });
+}
+
+pub fn get_not_found_files(s3fs: &S3Fs, file_ids: Vec<u64>) -> Result<Vec<u64>> {
+    let (result_tx, result_rx) = tikv_util::mpsc::bounded(file_ids.len());
+    let mut not_found_files = Vec::default();
+    let recv_sst_existence = |not_found_files: &mut Vec<u64>,
+                              result_tx: &Receiver<dfs::Result<(u64, bool)>>|
+     -> Result<()> {
+        let (file_id, exist) = result_tx.recv().unwrap()?;
+        if !exist {
+            not_found_files.push(file_id);
+        }
+        Ok(())
+    };
+    let mut msg_count = 0;
+    for file_id in file_ids {
+        let dfs = s3fs.clone();
+        let tx = result_tx.clone();
+        s3fs.get_runtime().spawn(async move {
+            let res = dfs
+                .exist(dfs.file_key(file_id), format!("{}", file_id))
+                .await;
+            let _ = tx.send(res.map(|exist| (file_id, exist)));
+        });
+        if msg_count < LOAD_FILE_CONCURRENCY {
+            msg_count += 1;
+        } else {
+            recv_sst_existence(&mut not_found_files, &result_rx)?;
+        }
+    }
+    for _ in 0..msg_count {
+        recv_sst_existence(&mut not_found_files, &result_rx)?;
+    }
+    Ok(not_found_files)
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -763,14 +753,38 @@ impl ArchiveWriter {
         }
     }
 
-    fn append(&mut self, file_id: u64) {
+    fn append_files(&mut self, file_ids: Vec<u64>) -> Result<()> {
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(file_ids.len());
+        let mut msg_count = 0;
+        for file_id in file_ids {
+            let s3fs = self.s3fs.clone();
+            let tx = result_tx.clone();
+            self.s3fs.get_runtime().spawn(async move {
+                let res = s3fs.read_file(file_id, Options::new(0, 0)).await;
+                let _ = tx.send(res.map(|sst_data| (file_id, sst_data)));
+            });
+            if msg_count < LOAD_FILE_CONCURRENCY {
+                msg_count += 1;
+            } else {
+                self.recv_sst_data(&result_rx)?;
+            }
+        }
+        for _ in 0..msg_count {
+            self.recv_sst_data(&result_rx)?;
+        }
+        Ok(())
+    }
+
+    fn recv_sst_data(&mut self, result_tx: &Receiver<dfs::Result<(u64, Bytes)>>) -> Result<()> {
+        let (file_id, sst_data) = result_tx.recv().unwrap()?;
+        self.append_file(file_id, sst_data);
+        Ok(())
+    }
+
+    fn append_file(&mut self, file_id: u64, sst_data: Bytes) {
         if self.should_rotate() {
             self.rotate();
         }
-        let runtime = self.s3fs.get_runtime();
-        let sst_data = runtime
-            .block_on(self.s3fs.read_file(file_id, Options::new(0, 0)))
-            .unwrap();
         self.index.append(
             file_id,
             ObjectAddress::new(
@@ -837,11 +851,10 @@ pub struct ArchiveReader {
     meta_archive_address: Option<ArchiveAddress>,
     archive_addresses: HashMap<u64, ArchiveAddress>,
     s3fs: Arc<S3Fs>,
-    path: Option<PathBuf>,
 }
 
 impl ArchiveReader {
-    pub fn new(s3fs: Arc<S3Fs>, date: &NaiveDate, path: Option<PathBuf>) -> Result<Self> {
+    pub fn new(s3fs: Arc<S3Fs>, date: &NaiveDate) -> Result<Self> {
         let start_date = archive_format_date(date);
         let (index_keys, _) = s3fs.get_runtime().block_on(get_all_archive_index_paths(
             &s3fs,
@@ -873,13 +886,11 @@ impl ArchiveReader {
                 );
             }
         }
-        let archive_path = path.map(|p| p.join("archive"));
         Ok(Self {
             start_date,
             meta_archive_address,
             archive_addresses,
             s3fs,
-            path: archive_path,
         })
     }
 
@@ -889,8 +900,11 @@ impl ArchiveReader {
 
     pub fn read_meta_file(&self) -> Result<ClusterBackupMeta> {
         if let Some(archive_addr) = self.get_meta_archive_addr() {
-            return get_archived_object(&self.s3fs, archive_addr, self.path.clone()).and_then(
-                |data| {
+            return self
+                .s3fs
+                .get_runtime()
+                .block_on(get_archived_object(&self.s3fs, archive_addr))
+                .and_then(|data| {
                     let mut cluster_backup_meta = ClusterBackupMeta::new();
                     cluster_backup_meta.merge_from_bytes(&data).map_err(|e| {
                         Error::ArchiveError(format!(
@@ -899,8 +913,7 @@ impl ArchiveReader {
                         ))
                     })?;
                     Ok(cluster_backup_meta)
-                },
-            );
+                });
         }
         return Err(Error::ArchiveError(format!(
             "failed to find archive meta file on {}",
@@ -914,7 +927,10 @@ impl ArchiveReader {
 
     pub fn read_file(&self, file_id: u64) -> Result<Bytes> {
         if let Some(archive_addr) = self.get_file_archive_addr(file_id) {
-            return get_archived_object(&self.s3fs, archive_addr.clone(), self.path.clone())
+            return self
+                .s3fs
+                .get_runtime()
+                .block_on(get_archived_object(&self.s3fs, archive_addr.clone()))
                 .map_err(|e| {
                     error!(
                         "{}, file id {}, archive addr {:?}",
@@ -945,6 +961,71 @@ impl ArchiveReader {
                 );
                 Error::DfsError(e)
             });
+    }
+
+    pub fn restore_files(&self, file_ids: Vec<u64>) -> Result<()> {
+        let mut archive_addrs = Vec::default();
+        for file_id in file_ids {
+            if let Some(archive_addr) = self.get_file_archive_addr(file_id) {
+                archive_addrs.push((file_id, archive_addr));
+            } else {
+                return Err(Error::ArchiveError(format!(
+                    "failed to find archive file {}",
+                    file_id,
+                )));
+            }
+        }
+        let recv_restore_file = |result_tx: &Receiver<Result<u64>>| -> Result<()> {
+            let file_id = result_tx.recv().unwrap()?;
+            info!("restore archived sst {} done", file_id);
+            Ok(())
+        };
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(archive_addrs.len());
+        let mut msg_count = 0;
+        for (file_id, archive_addr) in archive_addrs {
+            let s3fs = self.s3fs.clone();
+            let tx = result_tx.clone();
+            self.s3fs.get_runtime().spawn(async move {
+                let res = get_archived_object(&s3fs, archive_addr.clone())
+                    .await
+                    .map_err(|e| {
+                        error!(
+                            "{}, file id {}, archive addr {:?}",
+                            e.to_string(),
+                            file_id,
+                            archive_addr
+                        );
+                        e
+                    });
+                if res.is_err() {
+                    let _ = tx.send(res.map(|_| file_id));
+                    return;
+                }
+                let data = res.unwrap();
+                let res = s3fs
+                    .create(file_id, data, Options::new(0, 0))
+                    .await
+                    .map_err(|e| {
+                        error!(
+                            "{}, file id {}, archive addr {:?}",
+                            e.to_string(),
+                            file_id,
+                            archive_addr
+                        );
+                        Error::DfsError(e)
+                    });
+                let _ = tx.send(res.map(|_| file_id));
+            });
+            if msg_count < LOAD_FILE_CONCURRENCY {
+                msg_count += 1;
+            } else {
+                recv_restore_file(&result_rx)?;
+            }
+        }
+        for _ in 0..msg_count {
+            recv_restore_file(&result_rx)?;
+        }
+        Ok(())
     }
 
     pub fn get_file_ids(&self) -> Vec<u64> {
@@ -1034,9 +1115,11 @@ mod tests {
         let backup_date = chrono::Utc::now().date_naive();
         let format_date = archive_format_date(&backup_date);
         let mut writer = ArchiveWriter::new(1024, s3fs.clone(), format_date.clone(), meta_data);
-        for i in 0..NUM_FILE_IDS {
-            writer.append(i);
+        let mut file_ids = Vec::with_capacity(NUM_FILE_IDS as usize);
+        for file_id in 0..NUM_FILE_IDS {
+            file_ids.push(file_id)
         }
+        writer.append_files(file_ids).unwrap();
         writer.finish();
         let num_packages = writer.package_id;
         s3fs.get_runtime().block_on(async {
@@ -1052,7 +1135,10 @@ mod tests {
         {
             let meta_address = archive_index.get_meta_address();
             let archive_address = ArchiveAddress::new(format_date.clone(), meta_address);
-            let data = get_archived_object(&s3fs, archive_address, None).unwrap();
+            let data = s3fs
+                .get_runtime()
+                .block_on(get_archived_object(&s3fs, archive_address))
+                .unwrap();
             let mut cluster_backup = ClusterBackupMeta::new();
             cluster_backup.merge_from_bytes(&data).unwrap();
             assert_eq!(cluster_backup.cluster_id, CLUSTER_ID);
@@ -1066,7 +1152,10 @@ mod tests {
             let file_id = archive_index.sst_file_ids[i];
             let address = archive_index.sst_addresses[i];
             let archive_address = ArchiveAddress::new(format_date.clone(), address);
-            let data = get_archived_object(&s3fs, archive_address, None).unwrap();
+            let data = s3fs
+                .get_runtime()
+                .block_on(get_archived_object(&s3fs, archive_address))
+                .unwrap();
             assert_eq!(data.len(), address.length as usize);
             let sst_data = get_sst_data(file_id);
             assert!(data.eq(&sst_data));
@@ -1128,14 +1217,16 @@ mod tests {
             let backup_date = get_date(j);
             let format_date = archive_format_date(&backup_date);
             let mut writer = ArchiveWriter::new(512, s3fs.clone(), format_date.clone(), meta_data);
+            let mut file_ids = Vec::with_capacity(num_file_ids as usize);
             for i in 0..num_file_ids {
                 let file_id = get_file_id(j, i);
-                writer.append(file_id);
+                file_ids.push(file_id)
             }
+            writer.append_files(file_ids).unwrap();
             writer.finish();
         }
         let start_date = get_date(0);
-        let reader = ArchiveReader::new(s3fs, &start_date, Some(base_dir.into_path())).unwrap();
+        let reader = ArchiveReader::new(s3fs, &start_date).unwrap();
         {
             let cluster_backup_meta = reader.read_meta_file().unwrap();
             assert_eq!(cluster_backup_meta.cluster_id, CLUSTER_ID);
