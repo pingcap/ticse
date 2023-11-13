@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use bytes::Bytes;
@@ -303,8 +304,10 @@ impl LoadDataManager {
 
     pub(crate) fn init_task_by_check_point(&self,check_point_msg: LoadDataWorkerCheckPointMsg) {
         let task_context=check_point_msg.task_context.clone();
+        let mut handle_set: HashSet<u64> = HashSet::new();
+        handle_set.extend(check_point_msg.clone().chunk_ids);
         let mut worker =
-            LoadTaskWorker::new(self.config.clone(), self.ctx.clone(), task_context.clone(),check_point_msg.clone());
+            LoadTaskWorker::new(self.config.clone(), self.ctx.clone(), task_context.clone(),check_point_msg.clone(),handle_set);
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
             worker.run();
@@ -316,7 +319,7 @@ impl LoadDataManager {
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
         let check_point=LoadDataWorkerCheckPointMsg::new(task_ctx.clone(),task_ctx.clone().task_id);
         let mut worker =
-            LoadTaskWorker::new(self.config.clone(), self.ctx.clone(), task_ctx.clone(),check_point);
+            LoadTaskWorker::new(self.config.clone(), self.ctx.clone(), task_ctx.clone(), check_point, HashSet::new());
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
             worker.run();

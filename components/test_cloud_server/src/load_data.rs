@@ -1,9 +1,11 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{mem, time::Duration};
+use std::collections::HashSet;
 
 use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
+use load_data::checkpoint::check_point_storage::LoadDataWorkerCheckPointMsg;
 use load_data::task::{LoadDataConfig, LoadDataContext, LoadDataWorkerState, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker, TaskContext};
 use tikv_util::{error, time::Instant};
 
@@ -24,8 +26,17 @@ pub fn init_task(
         key_prefix: vec![],
         encryption_key: None,
     };
+    let handle_set=HashSet::new();
+    let check_point_msg=LoadDataWorkerCheckPointMsg{
+        task_context: task_ctx.clone(),
+        task_id:task_id.clone(),
+        compression: 0,
+        chunk_ids: vec![],
+        state: LoadDataWorkerState::InitSST,
+        sstMeta: vec![],
+    };
 
-    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, LoadDataWorkerState::InitSST);
+    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx,check_point_msg,handle_set );
     let scheduler = worker.get_scheduler();
     std::thread::spawn(move || {
         worker.run();
