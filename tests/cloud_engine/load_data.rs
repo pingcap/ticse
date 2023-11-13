@@ -26,6 +26,7 @@ use crate::{alloc_node_id_vec, request_major_compact_on_store};
 
 const KEYSPACE_ID: u32 = 123;
 const DATA_COUNT: usize = 2000;
+const WRITER_COUNT: usize = 5;
 const DATA_BATCH_SIZE: usize = 10;
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
 
@@ -156,6 +157,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     };
     let (chunk_ids, ref_store) = put_chunks(
         &scheduler,
+        WRITER_COUNT,
         DATA_COUNT,
         DATA_BATCH_SIZE,
         i_to_key,
@@ -286,6 +288,7 @@ fn test_load_data_overlap() {
         let i_to_key = move |i: usize| -> Vec<u8> { i_to_key_with_prefix(&keyspace_prefix, i) };
         let (chunk_ids, ref_store) = put_chunks(
             &scheduler,
+            WRITER_COUNT,
             DATA_COUNT,
             DATA_BATCH_SIZE,
             i_to_key,

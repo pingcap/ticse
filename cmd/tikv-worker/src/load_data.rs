@@ -195,7 +195,10 @@ pub(crate) async fn handle_load_data(
             let writer_state = manager.get_writer_state(&task_id, &writer_id).unwrap();
 
             let json = serde_json::to_string(&writer_state).unwrap();
-            return Ok(Response::builder().header(header::CONTENT_TYPE, "application/json").body(json.into()).unwrap());
+            Ok(Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(json.into())
+                .unwrap())
         }
         Method::DELETE => {
             if !manager.has_task(&task_id) {
@@ -334,7 +337,14 @@ impl LoadDataManager {
             .unwrap();
     }
 
-    pub(crate) fn put_chunk(&self, task_id: &str, writer_id: u64, chunk_id: u64, flush: bool, chunk_data: Bytes) {
+    pub(crate) fn put_chunk(
+        &self,
+        task_id: &str,
+        writer_id: u64,
+        chunk_id: u64,
+        flush: bool,
+        chunk_data: Bytes,
+    ) {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
         scheduler
             .sender

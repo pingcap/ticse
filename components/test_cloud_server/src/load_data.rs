@@ -1,8 +1,8 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{mem, time::Duration};
+use std::{collections::HashMap, mem, time::Duration};
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use futures::executor::block_on;
 use load_data::task::{
     LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker, TaskContext,
@@ -43,19 +43,20 @@ pub fn init_task(
 
 pub fn put_chunks<FnKey, FnVal, FnDup>(
     scheduler: &LoadTaskScheduler,
+    writer_count: usize,
     data_count: usize,
     batch_size: usize,
     i_to_key: FnKey,
     i_to_val: FnVal,
     timeout: Duration,
     dup_count: FnDup,
-) -> (Vec<u64>, RefStore)
+) -> (HashMap<u64, u64>, RefStore)
 where
     FnKey: Fn(usize) -> Vec<u8>,
     FnVal: Fn(usize) -> Vec<u8>,
     FnDup: Fn(usize) -> usize,
 {
-    let mut chunk_ids = Vec::with_capacity((data_count as f64 / batch_size as f64).ceil() as usize);
+    let mut chunk_ids: HashMap<u64, u64> = HashMap::with_capacity(5);
     let mut ref_store = RefStore::default();
 
     let capacity = (mem::size_of::<u16>() /* key length */ + i_to_key(0).len() + mem::size_of::<u32>() /* val length */ + i_to_val(0).len())
@@ -87,17 +88,28 @@ where
             }
         }
 
-        let chunk_id = i as u64;
+        let writer_id = ((i / batch_size) % writer_count) as u64;
+        let chunk_id = chunk_ids.entry(writer_id).or_default();
+        *chunk_id += 1;
         scheduler
             .sender
             .send(LoadTaskMsg::AddChunk {
-                chunk_id,
+                writer_id,
+                chunk_id: *chunk_id,
+                flush: false,
                 chunk_data: buf.freeze(),
             })
             .unwrap();
-
-        chunk_ids.push(chunk_id)
     }
+    scheduler
+        .sender
+        .send(LoadTaskMsg::AddChunk {
+            writer_id: 0,
+            chunk_id: 0,
+            flush: true,
+            chunk_data: Bytes::new(),
+        })
+        .unwrap();
 
     let mut unhandled_chunk_ids = chunk_ids.clone();
     let ok = try_wait(
@@ -120,7 +132,7 @@ where
 
 pub fn build(
     scheduler: &LoadTaskScheduler,
-    chunk_ids: Vec<u64>,
+    chunk_ids: HashMap<u64, u64>,
     compression_type: u8,
     timeout: Duration,
 ) -> std::result::Result<(), String> {

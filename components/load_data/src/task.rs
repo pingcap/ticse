@@ -92,8 +92,8 @@ pub enum LoadTaskMsg {
     },
     Cleanup,
     QueryUnhandledChunks {
-        chunk_ids: Vec<u64>,
-        cb: Box<dyn FnOnce(Vec<u64>) + Send>,
+        chunk_ids: HashMap<u64, u64>,
+        cb: Box<dyn FnOnce(HashMap<u64, u64>) + Send>,
     },
 }
 
@@ -261,7 +261,7 @@ impl LoadTaskScheduler {
         self.thread_handle = Some(Arc::new(Mutex::new(thread_handle)))
     }
 
-    pub async fn query_unhandled_chunks(&self, chunk_ids: Vec<u64>) -> Vec<u64> {
+    pub async fn query_unhandled_chunks(&self, chunk_ids: HashMap<u64, u64>) -> HashMap<u64, u64> {
         let (cb, fut) = tikv_util::future::paired_future_callback();
         self.sender
             .send(LoadTaskMsg::QueryUnhandledChunks { chunk_ids, cb })
@@ -326,7 +326,10 @@ impl LoadTaskWorker {
                         }
                     }
                     if flush {
-                        info!("{} flush on add chunk for writer {}", self.task_ctx.task_id, writer_id);
+                        info!(
+                            "{} flush on add chunk for writer {}",
+                            self.task_ctx.task_id, writer_id
+                        );
                         if let Err(err) = self.flush() {
                             error!("flush failed {:?}", err);
                             self.scheduler.cancel(err.to_string());
@@ -355,10 +358,14 @@ impl LoadTaskWorker {
                     self.remove_local_files();
                     return;
                 }
-                // LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
-                LoadTaskMsg::QueryUnhandledChunks { chunk_ids, cb } => {
-                    // chunk_ids.drain_filter(|x| self.handled_chunks.contains(x));
-                    cb(chunk_ids);
+                LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
+                    let mut res: HashMap<u64, u64> = HashMap::new();
+                    for (writer_id, chunk_id) in chunk_ids.drain() {
+                        if self.scheduler.get_handled_chunk(&writer_id) != chunk_id {
+                            res.insert(writer_id, chunk_id);
+                        }
+                    }
+                    cb(res);
                 }
             }
         }
@@ -368,8 +375,19 @@ impl LoadTaskWorker {
         self.scheduler.clone()
     }
 
-    pub(crate) fn handle_add_chunk(&mut self, writer_id: u64, chunk_id: u64, chunk_data: Bytes) -> Result<()> {
-        info!("{} handle add chunk {} with len {} for writer {}", self.task_ctx.task_id, chunk_id, chunk_data.len(), writer_id);
+    pub(crate) fn handle_add_chunk(
+        &mut self,
+        writer_id: u64,
+        chunk_id: u64,
+        chunk_data: Bytes,
+    ) -> Result<()> {
+        info!(
+            "{} handle add chunk {} with len {} for writer {}",
+            self.task_ctx.task_id,
+            chunk_id,
+            chunk_data.len(),
+            writer_id
+        );
         if self.scheduler.is_canceled() {
             warn!(
                 "{} is canceled, skip add chunk {}",
@@ -386,14 +404,20 @@ impl LoadTaskWorker {
         }
 
         if chunk_data.is_empty() {
-            warn!("{} skip add chunk, chunk {} is empty for writer {}", self.task_ctx.task_id, chunk_id, writer_id);
+            warn!(
+                "{} skip add chunk, chunk {} is empty for writer {}",
+                self.task_ctx.task_id, chunk_id, writer_id
+            );
             return Ok(());
         }
         let handled_chunk_id = self.scheduler.get_handled_chunk(&writer_id);
         if handled_chunk_id != chunk_id - 1 {
             warn!(
                 "{} skip chunk {} for writer {}, expect chunk {}",
-                self.task_ctx.task_id, chunk_id, writer_id, handled_chunk_id + 1
+                self.task_ctx.task_id,
+                chunk_id,
+                writer_id,
+                handled_chunk_id + 1
             );
             return Ok(());
         }
@@ -465,7 +489,8 @@ impl LoadTaskWorker {
                 let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
                 tx.send((res, handled_chunk_ids, file_idx)).unwrap()
             });
-            while self.file_idx > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
+            while self.file_idx
+                > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
             {
                 self.recv_reader();
             }
@@ -475,21 +500,14 @@ impl LoadTaskWorker {
     }
 
     fn recv_reader(&mut self) {
-        loop {
-            match self.file_rx.try_recv() {
-                Ok(data) => {
-                    self.unhandled_readers.push(data);
-                }
-                Err(_) => {
-                    break;
-                }
-            }
+        while let Ok(data) = self.file_rx.try_recv() {
+            self.unhandled_readers.push(data);
         }
         self.unhandled_readers.sort_by(|a, b| a.2.cmp(&b.2));
 
         let mut expected_file_idx = self.readers.len() + self.reader_errs.len();
         let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
-        while self.unhandled_readers.len() != 0 {
+        while !self.unhandled_readers.is_empty() {
             assert!(self.unhandled_readers[0].2 >= expected_file_idx);
 
             if self.unhandled_readers[0].2 > expected_file_idx {
@@ -507,10 +525,10 @@ impl LoadTaskWorker {
                     }
                 }
                 expected_file_idx += 1;
-            } 
+            }
         }
 
-        for (writer_id, chunk_id) in handled_chunk_ids{
+        for (writer_id, chunk_id) in handled_chunk_ids {
             self.scheduler.update_flushed_chunk(writer_id, chunk_id);
         }
     }
@@ -549,7 +567,10 @@ impl LoadTaskWorker {
             return Ok(());
         }
 
-        info!("{} flush to local file on in_mem_size {}", self.task_ctx.task_id, self.in_mem_size);
+        info!(
+            "{} flush to local file on in_mem_size {}",
+            self.task_ctx.task_id, self.in_mem_size
+        );
         let kv_pairs = mem::take(&mut self.kv_pairs);
         let tx = self.file_tx.clone();
         let task_ctx = self.task_ctx.clone();
@@ -571,7 +592,7 @@ impl LoadTaskWorker {
         }
 
         self.in_mem_size = 0;
-        return Ok(());
+        Ok(())
     }
 
     fn build(&mut self, chunk_ids: HashMap<u64, u64>, compression_type: u8) -> Result<()> {

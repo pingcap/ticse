@@ -6,7 +6,7 @@ use futures::{future::ok, TryStreamExt};
 use http::{header, Response, StatusCode};
 use hyper::Body;
 
-pub(crate) fn get_param<T:FromStr>(
+pub(crate) fn get_param<T: FromStr>(
     query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
     name: &str,
 ) -> Option<T> {
