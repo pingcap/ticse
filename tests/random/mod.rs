@@ -3,6 +3,7 @@
 mod test_all;
 mod test_load_data;
 mod test_native_br;
+mod trace;
 
 use std::{
     str::FromStr,
@@ -64,6 +65,9 @@ pub const CONCURRENCY: usize = 4;
 
 const DEFAULT_INNER_KEY_OFFSET: usize = 4;
 const REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT: Duration = Duration::from_secs(20);
+
+// pub(crate) const TRACING_LOG_ENV: &str = "TRACING_LOG";
+pub(crate) const RANDOM_TEST_TRACING_TARGET: &str = "random";
 
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 

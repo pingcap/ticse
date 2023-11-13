@@ -5,6 +5,9 @@ set -eu
 DOCKER_ID=$1
 TESTNAME=$2
 
+export RUST_LOG="warn"
+export TRACING_LOG="test_cloud_server=info,tikv_client=debug"
+
 TMPDIR="/random-tmp"
 export TMPDIR
 

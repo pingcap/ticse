@@ -43,7 +43,6 @@ const LOAD_DATA_CONCURRENCY: usize = 2;
 // `INSTANT_BACKUP_INTERVAL` is more than 1 second as the incremental backup
 // file name has a precision of 1 second.
 const INSTANT_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
-
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 #[test]
@@ -54,6 +53,10 @@ fn test_random_all() {
 
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("random_");
+
+    // Trace.
+    // let _appender_guard = crate::trace::tracing_init();
+
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
         &dfs_config,
@@ -164,6 +167,9 @@ fn test_random_all() {
     });
 
     // Verify.
+    // reload_handle
+    //     .modify(|filter| *filter = EnvFilter::from_env(TRACING_LOG_ENV))
+    //     .unwrap();
     info!("verify cluster");
     let verified_records_count = runtime.block_on(verify_cluster(&mut cluster));
 

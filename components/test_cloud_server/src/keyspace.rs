@@ -20,6 +20,7 @@ use rand::{
 };
 use tikv_util::info;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tracing::instrument;
 
 use crate::{
     client::{ClusterTxnClient, RefStore, Result},
@@ -340,6 +341,7 @@ impl ClusterKeyspaceClient {
         Ok(())
     }
 
+    #[instrument(skip(self))]
     pub async fn verify_keyspace_with_ref_store(&mut self, keyspace_id: u32) -> Result<usize> {
         let ref_store = self
             .keyspace_manager

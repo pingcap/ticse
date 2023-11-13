@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 
+export RUST_LOG="warn"
+export TRACING_LOG="tikv_client=debug"
+
 TMPDIR=$(pwd)"/random_tmp"
 export TMPDIR
 
