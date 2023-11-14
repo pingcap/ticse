@@ -12,6 +12,7 @@ use pd_client::PdClient;
 use tikv_util::info;
 use crate::Error;
 use std::sync::Mutex;
+use kvproto::encryptionpb::FileInfo;
 use crate::kv::SstMeta;
 
 const CHECKPOINT_WORKER_PREFIX:&str= "LOAD_DATA";
@@ -29,6 +30,8 @@ pub(crate) trait CheckPointStorage : Send {
 
     fn flush_check_point_msg(&mut self,task_ctx:TaskContext, new_state: LoadDataWorkerState);
 
+    fn update_sst_file_info(&mut self,path:PathBuf,kv_count:usize);
+
     fn load_check_point_msg(&self)-> LoadDataWorkerCheckPointMsg;
 }
 
@@ -40,6 +43,13 @@ pub struct LoadDataWorkerCheckPointMsg{
     pub chunk_ids:Vec<u64>,
     pub state :LoadDataWorkerState,
     pub sstMeta: Vec<SstMeta>,
+    pub sst_file_infos: Vec<SSTFileInfo>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct SSTFileInfo{
+    pub path:PathBuf,
+    pub kv_count:usize,
 }
 
 impl LoadDataWorkerCheckPointMsg{
@@ -51,22 +61,9 @@ impl LoadDataWorkerCheckPointMsg{
             chunk_ids: vec![],
             state: LoadDataWorkerState::InitSST,
             sstMeta:vec![],
+            sst_file_infos:vec![],
         }
     }
-
-    fn setState(&mut self, state :LoadDataWorkerState){
-        self.state=state;
-    }
-
-    fn set_task_id(&mut self,task_id: String,){
-        self.task_id=task_id;
-    }
-
-    fn set_chunk_ids(&mut self,chunk_ids:Vec<u64>){
-        self.chunk_ids=chunk_ids;
-    }
-
-
 }
 
 pub struct LocalFileCheckPointStorage{
@@ -254,9 +251,7 @@ impl CheckPointStorage for LocalFileCheckPointStorage{
         self.check_point_msg.sstMeta=sstMetas;
     }
 
-
     fn flush_check_point_msg(&mut self,task_ctx:TaskContext, new_state: LoadDataWorkerState) {
-
         info!("[check point] will trans state from {:?} to {:?}",self.getState(), new_state);
         if !self.checkState(new_state){
             return ;
@@ -269,6 +264,12 @@ impl CheckPointStorage for LocalFileCheckPointStorage{
         self.trans(new_state);
         println!("[check point] updated check_point_msg:{:?},",self.check_point_msg.clone());
         info!("[check point] updated check_point_msg:{:?},",self.check_point_msg.clone());
+    }
+
+    fn update_sst_file_info(&mut self,path:PathBuf,kv_count:usize) {
+        let file_info=SSTFileInfo{path, kv_count };
+        self.check_point_msg.sst_file_infos.push(file_info);
+        info!("[check point] update file path {:?}",self.check_point_msg.sst_file_infos.clone());
     }
 
     fn load_check_point_msg(&self) -> LoadDataWorkerCheckPointMsg {
@@ -317,6 +318,7 @@ mod tests {
             chunk_ids,
             state: LoadDataWorkerState::InitSST,
             sstMeta: vec![],
+            sst_file_infos:vec![],
         };
         let mut store =LocalFileCheckPointStorage::new(task_ctx.clone(), check_point,state_machine );
         let mut loaddata_checkpoint_msg =store.load_check_point_msg();

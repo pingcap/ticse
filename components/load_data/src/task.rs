@@ -2,6 +2,8 @@
 
 use std::{collections::HashSet, fs, io::Write, mem, ops::Deref, path::PathBuf, sync::{Arc, Mutex}, thread, time::Duration};
 use std::cmp::Ordering;
+use std::fs::File;
+use std::sync::MutexGuard;
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
@@ -17,10 +19,12 @@ use kvengine::{
     IdVer, ShardTag, ENCRYPTION_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
+use kvproto::brpb::Local;
 use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
+use kvengine::table::sstable::LocalFile;
 use security::SecurityConfig;
 use tidb_query_datatype::codec::table;
 use tikv_util::{
@@ -34,7 +38,7 @@ use tikv_util::{
 };
 
 use crate::{checkpoint::check_point_storage::CheckPointStorage, error::{Error, Result}, kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta}};
-use crate::checkpoint::check_point_storage::{LoadDataWorkerCheckPointMsg, LocalFileCheckPointStorage};
+use crate::checkpoint::check_point_storage::{LoadDataWorkerCheckPointMsg, LocalFileCheckPointStorage, SSTFileInfo};
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
@@ -69,7 +73,7 @@ pub struct LoadTaskWorker {
     file_tx: Sender<Result<KvPairsReader>>,
     file_rx: Receiver<Result<KvPairsReader>>,
     load_data_state_machine: Arc<Mutex<LoadDataStateMachine>>,
-    check_point_store:  LocalFileCheckPointStorage,
+    check_point_store:  Arc<Mutex<LocalFileCheckPointStorage>>,
 }
 
 pub enum LoadTaskMsg {
@@ -146,9 +150,11 @@ pub struct TaskContext {
 #[derive(Clone,Copy,Debug,Serialize, Deserialize,PartialEq,PartialOrd,Eq,Ord)]
 pub enum LoadDataWorkerState {
     InitSST=0,
-    BuildingSST=10,
-    UploadedSST=50,
-    IngestingSST=80,
+    AddingChunks=20,
+    AddedChunks=40,
+    BuildingSST=60,
+    UploadedSST=80,
+    IngestingSST=90,
     IngestedSST=100,
 }
 
@@ -178,6 +184,12 @@ impl LoadDataStateMachine {
         let mut expert_state =LoadDataWorkerState::UploadedSST;
         match self.state {
             LoadDataWorkerState::InitSST => {
+                expert_state = LoadDataWorkerState::AddingChunks;
+            }
+            LoadDataWorkerState::AddingChunks => {
+                expert_state = LoadDataWorkerState::AddedChunks;
+            }
+            LoadDataWorkerState::AddedChunks => {
                 expert_state = LoadDataWorkerState::BuildingSST;
             }
             LoadDataWorkerState::BuildingSST => {
@@ -194,8 +206,13 @@ impl LoadDataStateMachine {
             }
         }
 
-        if new_state < expert_state {
-            info!("[check point] check state error: from {:?} to {:?}",self.state.clone(),new_state.clone());
+        if self.state.clone() == new_state{
+            info!("[check point] check state success: from {:?} to {:?}",self.state.clone(),new_state.clone());
+            return true;
+        }
+
+        if new_state != expert_state {
+            info!("[check point] check state error: from {:?} to {:?},expert_state:{:?}",self.state.clone(),new_state.clone(),expert_state.clone());
             return false
         }
         info!("[check point] check state success: from {:?} to {:?}",self.state.clone(),new_state.clone());
@@ -294,6 +311,7 @@ impl LoadTaskWorker {
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
         info!("[test-yjy] task_Dir:{:?}",task_dir.as_path());
         let state_machine=Arc::new(Mutex::new(LoadDataStateMachine{state:check_point_msg.state}));
+        let check_point_store_arc=Arc::new(Mutex::new(LocalFileCheckPointStorage::new(task_ctx.clone(), check_point_msg.clone(),Arc::clone(&state_machine))));
         Self {
             config,
             ctx: context.clone(),
@@ -311,7 +329,7 @@ impl LoadTaskWorker {
             file_tx,
             file_rx,
             load_data_state_machine:Arc::clone(&state_machine),
-            check_point_store:LocalFileCheckPointStorage::new(task_ctx.clone(), check_point_msg.clone(),Arc::clone(&state_machine)),  // todo(ystaticy) init check point storage by config.
+            check_point_store:Arc::clone(&check_point_store_arc),  // todo(ystaticy) init check point storage by config.
         }
     }
 
@@ -370,6 +388,8 @@ impl LoadTaskWorker {
     pub fn get_scheduler(&self) -> LoadTaskScheduler {
         self.scheduler.clone()
     }
+
+
 
     pub(crate) fn handle_add_chunk(&mut self, chunk_id: u64, chunk_data: Bytes) -> Result<()> {
         info!("handle add chunk {}, len {}", chunk_id, chunk_data.len());
@@ -455,8 +475,10 @@ impl LoadTaskWorker {
             let in_mem_size = self.in_mem_size;
             self.file_idx += 1;
             self.scheduler.set_flushed_files(self.file_idx);
+            let check_point_store_mutex=Arc::clone(&self.check_point_store);
             std::thread::spawn(move || {
-                let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
+                let mut check_point_store_guard =check_point_store_mutex.lock().unwrap();
+                let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size,&mut check_point_store_guard);
                 tx.send(res).unwrap();
             });
             if self.file_idx > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
@@ -505,21 +527,41 @@ impl LoadTaskWorker {
         }
     }
 
-    fn getState(&mut self)->LoadDataWorkerState{
+    fn getState(&self)->LoadDataWorkerState{
         let a=Arc::clone(&self.load_data_state_machine);
         let b=a.lock().unwrap();
         return b.state;
     }
 
-    fn checkState(&mut self,new_state:LoadDataWorkerState)->bool{
+    fn checkState(&self,new_state:LoadDataWorkerState)->bool{
         let a=Arc::clone(&self.load_data_state_machine);
         let b=a.lock().unwrap();
         return b.checkState(new_state);
     }
 
     fn build(&mut self, chunk_ids: Vec<u64>, compression_type: u8) -> Result<()> {
+        // update check point build msg.
+        let check_point_store_mutex=Arc::clone(&self.check_point_store);
+        let mut check_point_store_guard =check_point_store_mutex.lock().unwrap();
+        self.update_check_point(&mut check_point_store_guard, LoadDataWorkerState::AddedChunks);
         info!("start build{:?}",self.handled_chunks);
-        self.check_point_store.update_check_point_build_msg(chunk_ids.clone(),compression_type);
+
+        if self.getState() ==LoadDataWorkerState::AddedChunks{
+
+            // rebuild reader from checkpoint.
+            let msg=check_point_store_guard.load_check_point_msg();
+            let paths=msg.sst_file_infos;
+            for sst_file_info in paths.iter() {
+                let reader=reload_reader_meta(sst_file_info,self.task_ctx.clone());
+                self.readers.push(reader);
+            }
+        } else {
+            info!("[check point]Finish build,but checkpoint state is not AddedChunks");
+        }
+
+
+        check_point_store_guard.update_check_point_build_msg(chunk_ids.clone(),compression_type);
+        //self.getCheckPointStorage().update_check_point_build_msg(chunk_ids.clone(),compression_type);
         for id in chunk_ids.clone() {
             if !self.handled_chunks.contains(&id) {
                 return Err(Error::CheckError(format!(
@@ -544,11 +586,14 @@ impl LoadTaskWorker {
                 self.task_ctx.clone(),
                 self.file_path(self.file_idx),
                 self.in_mem_size,
+                &mut check_point_store_guard
             )?;
             self.readers.push(reader);
             info!("self.readers.push in build");
             self.file_idx += 1;
         }
+
+        info!("[test-yjy] build 01");
 
         if self.getState() < LoadDataWorkerState::UploadedSST && self.readers.is_empty() {
             info!("{} build empty data", self.task_ctx.task_id);
@@ -556,20 +601,24 @@ impl LoadTaskWorker {
             return Ok(());
         }
 
-        // check end ==========
-        let mut sst_metas = vec![];
+        info!("[test-yjy] build 02");
 
-        self.update_check_point(LoadDataWorkerState::BuildingSST);
+        // check end ==========
+        let sst_metas = vec![];
+
+        self.update_check_point(&mut check_point_store_guard,LoadDataWorkerState::BuildingSST);
         if self.getState() ==LoadDataWorkerState::BuildingSST{
-            self.build_sst(sst_metas,compression_type);
+            info!("[test-yjy] build 03");
+            self.build_sst(&mut check_point_store_guard,sst_metas,compression_type);
+            info!("[test-yjy] build 04");
         }else{
             info!("[check point]Finish build,but checkpoint state is not BuildingSST");
         }
-
+        info!("[test-yjy] build 05");
         if self.getState()==LoadDataWorkerState::UploadedSST{
             // self.ingest(sst_metas.clone(), mem::take(&mut merge_iter.duplicated_entries.clone()))
             info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.getState());
-            self.update_check_point(LoadDataWorkerState::IngestingSST);
+            self.update_check_point(&mut check_point_store_guard, LoadDataWorkerState::IngestingSST);
         }else{
             info!("Finish UploadedSST,but checkpoint state is not UploadedSST");
         }
@@ -578,15 +627,15 @@ impl LoadTaskWorker {
             // self.ingest(sst_metas.clone(), mem::take(&mut merge_iter.duplicated_entries.clone()))
             info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.getState());
             let dup_ent=Vec::new();
-            let sst_metas=self.check_point_store.get_sst_meta();
-            self.ingest(sst_metas.clone(), dup_ent);
+            let sst_metas=check_point_store_guard.get_sst_meta();
+            self.ingest(sst_metas.clone(), dup_ent,&mut check_point_store_guard);
         }else{
             info!("Finish build,but checkpoint state is not UploadedSST");
         }
         Ok(())
     }
 
-    fn build_sst(&mut self, mut sst_metas: Vec<SstMeta>,compression_type: u8) -> Result<()>{
+    fn build_sst(&mut self,  check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>, mut sst_metas: Vec<SstMeta>,compression_type: u8) -> Result<()>{
         let readers = mem::take(&mut self.readers);
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
         info!("[test-yjy][check point] after flush_check_point_msg:{:?}",self.getState());
@@ -647,16 +696,18 @@ impl LoadTaskWorker {
             );
         }
         info!("{} finish build,sst_metas:{:?}", self.task_ctx.task_id,sst_metas.clone());
-        self.check_point_store.update_check_point_msg_sst_meta(sst_metas.clone());
-        self.update_check_point(LoadDataWorkerState::UploadedSST);
+        check_point_store_guard.update_check_point_msg_sst_meta(sst_metas.clone());
+        self.update_check_point(check_point_store_guard, LoadDataWorkerState::UploadedSST);
         Ok(())
 
     }
 
-    fn update_check_point(&mut self, new_state:LoadDataWorkerState){
+    fn update_check_point(&mut self, check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>, new_state:LoadDataWorkerState){
+        info!("[test-yjy] update_check_point,prepare....................");
         if self.checkState(new_state) {
-            self.check_point_store.flush_check_point_msg(self.task_ctx.clone(),new_state);
-            info!("[test-yjy] update checkpoint ok. sleep....................");
+            info!("[test-yjy] update_check_point01");
+            check_point_store_guard.flush_check_point_msg(self.task_ctx.clone(),new_state);
+            info!("[test-yjy] update_check_point04");
             thread::sleep(Duration::from_secs(30));
         }
     }
@@ -808,6 +859,7 @@ impl LoadTaskWorker {
         &mut self,
         mut sst_metas: Vec<SstMeta>,
         dup_entries: Vec<DuplicateEntry>,
+        check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>,
     ) -> Result<()> {
         if sst_metas.is_empty() {
             info!("[check point]sst_meta empty");
@@ -845,7 +897,7 @@ impl LoadTaskWorker {
         }
         self.scheduler.set_finished(dup_entries);
         info!("{} finished ingest", self.task_ctx.task_id);
-        self.update_check_point(LoadDataWorkerState::IngestedSST);
+        self.update_check_point( check_point_store_guard, LoadDataWorkerState::IngestedSST);
         Ok(())
     }
 
@@ -1239,6 +1291,7 @@ fn flush_to_local_file(
     task_ctx: TaskContext,
     path: PathBuf,
     in_mem_size: usize,
+    check_point_store_guard:&mut MutexGuard<LocalFileCheckPointStorage>,
 ) -> Result<KvPairsReader> {
     kv_pairs.sort_by(|a, b| a.key.cmp(&b.key));
     let file = fs::OpenOptions::new()
@@ -1275,14 +1328,51 @@ fn flush_to_local_file(
         writer.write_all(&buf)?;
     }
     writer.flush()?;
-    let file = fs::File::open(path)?;
+    let file = fs::File::open(path.clone())?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
+
+    // todo(ystaticy) : flush check point
+    info!("[check point] flush check point file info.path:{:?},task_ctx:{:?}",path,task_ctx);
+
+
+    // self.check_point_store.update_file_path(path.clone());
+    check_point_store_guard.update_sst_file_info(path.clone(),kv_pairs.len());
+    check_point_store_guard.flush_check_point_msg(task_ctx.clone(),LoadDataWorkerState::AddingChunks);
+
     Ok(KvPairsReader::new(
-        task_ctx.start_ts,
-        task_ctx.commit_ts,
+        task_ctx.clone().start_ts,
+        task_ctx.clone().commit_ts,
         kv_pairs.len(),
         reader,
     ))
+}
+
+fn reload_reader_meta(sst_file_info: &SSTFileInfo, task_ctx:TaskContext) -> KvPairsReader {
+    let file = fs::File::open(sst_file_info.clone().path).unwrap();
+
+    let (method, key) = if let Some(key) = &task_ctx.encryption_key {
+        (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
+    } else {
+        (EncryptionMethod::Plaintext, "".as_bytes())
+    };
+
+    let iv = if task_ctx.encryption_key.is_some() {
+        let mut iv_buf = Vec::with_capacity(16);
+        iv_buf.put_u64(task_ctx.start_ts);
+        iv_buf.put_u64(task_ctx.commit_ts);
+        Iv::from_slice(&iv_buf).unwrap()
+    } else {
+        Iv::Empty
+    };
+
+    let reader = DecrypterReader::new(file, method, key, iv).unwrap();
+    KvPairsReader::new(
+        task_ctx.clone().start_ts,
+        task_ctx.clone().commit_ts,
+        sst_file_info.kv_count,
+        reader,
+    )
+
 }
 
 fn verify_regions_boundary(
