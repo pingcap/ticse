@@ -625,7 +625,10 @@ impl LoadTaskWorker {
                 - self.readers.len()
                 - self.reader_errs.len()
                 - self.unhandled_readers.len();
-            info!("{} receive {} readers", self.task_ctx.task_id, recv_count);
+            info!(
+                "{} still needs to receive {} readers",
+                self.task_ctx.task_id, recv_count
+            );
             self.recv_reader(recv_count);
         }
         if !self.reader_errs.is_empty() {
@@ -648,35 +651,15 @@ impl LoadTaskWorker {
             )));
         }
 
-        for (writer_id, chunk_id) in chunk_ids {
-            let flushed_chunk_ids = self.scheduler.get_flushed_chunks();
-            let flushed_chunk_id = flushed_chunk_ids.get(&writer_id);
-            if flushed_chunk_id.is_none() {
-                error!(
-                    "{} failed to do build, writer {} is missing",
-                    self.task_ctx.task_id, writer_id
-                );
-                return Err(Error::CheckError(format!(
-                    "writer {} is missing",
-                    writer_id
-                )));
-            }
-            if *(flushed_chunk_id.unwrap()) != chunk_id {
-                error!(
-                    "{} failed to do build, writer {} flushed chunk {}, request chunk {}",
-                    self.task_ctx.task_id,
-                    writer_id,
-                    chunk_id,
-                    flushed_chunk_id.unwrap_or(&0)
-                );
-                return Err(Error::CheckError(format!(
-                    "writer {} mismatch chunk id, expected {}, got {}",
-                    writer_id,
-                    flushed_chunk_id.unwrap_or(&0),
-                    chunk_id,
-                )));
-            }
+        let flushed_chunk_ids = self.scheduler.get_flushed_chunks();
+        if !chunk_ids.eq(&flushed_chunk_ids) {
+            error!(
+                "{} chunks id mismatch, expected {:?}, got {:?}",
+                self.task_ctx.task_id, flushed_chunk_ids, chunk_ids
+            );
+            return Err(Error::CheckError(format!("chunkds id mismatch")));
         }
+
         if self.readers.is_empty() {
             info!("{} build empty data", self.task_ctx.task_id);
             self.scheduler.set_finished(vec![]);
