@@ -241,7 +241,7 @@ impl RaftBatchSystem {
         }
         let mut workers = self.workers.take().unwrap();
         // Wait all workers finish.
-        workers.gc_worker.stop_worker();
+        workers.gc_worker.stop();
         workers.pd_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();

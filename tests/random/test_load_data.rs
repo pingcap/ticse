@@ -101,7 +101,7 @@ fn do_load_data(
     config: LoadDataConfig,
 ) {
     let temp_dir = tempfile::Builder::new()
-        .prefix("load_data")
+        .prefix("load_data_")
         .tempdir()
         .unwrap();
 
@@ -135,10 +135,6 @@ fn do_load_data(
         "load_data.init_task: keyspace {}, table {}, start_ts {}, commit_ts {}",
         keyspace_id, table_id, start_ts, commit_ts
     );
-    tikv_util::defer! {
-        // Wrap in defer! to cleanup even if panic.
-        cleanup(&scheduler, worker_handle)
-    }
 
     // Put chunks.
     let data_count = rng.gen_range(1..=10) * 1000_usize; // generate at most about 2.5MB (10000 x 256) data, 160 (2.5MB / 16KB) SST files.
@@ -190,6 +186,9 @@ fn do_load_data(
         .set_available(true);
 
     drop(guard);
+
+    // Cleanup.
+    cleanup(&scheduler, worker_handle);
 }
 
 pub(crate) fn check_load_data() {

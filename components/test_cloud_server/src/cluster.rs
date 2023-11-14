@@ -63,9 +63,14 @@ impl ServerCluster {
         F: Fn(u16, &mut TikvConfig),
     {
         tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
+        // Use prefix to generate `tmp_dir` to indicate the usage of dir more clearly.
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("cluster_")
+            .tempdir()
+            .unwrap();
         let mut cluster = Self {
             servers: HashMap::new(),
-            tmp_dir: TempDir::new().unwrap(),
+            tmp_dir,
             env: Arc::new(EnvBuilder::new().cq_count(2).build()),
             pd_client: Arc::new(TestPdClient::new(1, false)),
             pd_server: None,
@@ -161,7 +166,6 @@ impl ServerCluster {
         self.confs.get(&node_id).unwrap()
     }
 
-    // `stop` can be invoked more than once as it removes nodes from `self.servers`.
     pub fn stop(&mut self) {
         let nodes = self.get_nodes();
         for node_id in nodes {
@@ -419,12 +423,6 @@ impl ServerCluster {
         .await
         .unwrap();
         ClusterTxnClient::new(client, self.get_pd_client(), self.new_client())
-    }
-}
-
-impl Drop for ServerCluster {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 

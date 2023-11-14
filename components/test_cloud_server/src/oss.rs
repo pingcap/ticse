@@ -74,8 +74,8 @@ impl ServiceContext {
 pub struct ObjectStorageService {
     store_path: PathBuf,
     svc_handle: Option<JoinHandle<()>>,
-    close_tx: Option<oneshot::Sender<()>>, // for graceful shutdown
     notify: Arc<tokio::sync::Notify>,      // for shutdown
+    close_tx: Option<oneshot::Sender<()>>, // for graceful shutdown
     port: Arc<AtomicU16>,
     runtime: Runtime,
 }
@@ -91,8 +91,8 @@ impl ObjectStorageService {
         Self {
             store_path: store_path.into(),
             svc_handle: None,
-            close_tx: None,
             notify: Arc::new(tokio::sync::Notify::new()),
+            close_tx: None,
             port: Default::default(),
             runtime,
         }
@@ -704,7 +704,7 @@ mod tests {
         test_util::init_log_for_test();
 
         let base_dir = tempfile::Builder::new()
-            .prefix("test_oss_")
+            .prefix("test_oss_shutdown")
             .tempdir()
             .unwrap();
 
@@ -722,8 +722,6 @@ mod tests {
 
         let runtime = s3fs.get_runtime();
         let fs = s3fs.clone();
-        runtime.block_on(fs.ping()).unwrap();
-
         let handle: JoinHandle<kvengine::dfs::Result<()>> = runtime.spawn(async move {
             let start = Instant::now_coarse();
             while start.saturating_elapsed() < Duration::from_secs(5) {
@@ -733,6 +731,8 @@ mod tests {
             Ok(())
         });
 
+        runtime.block_on(s3fs.ping()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
         oss.shutdown();
         runtime.block_on(handle).unwrap().unwrap_err();
     }
