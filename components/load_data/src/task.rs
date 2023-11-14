@@ -438,7 +438,16 @@ impl LoadTaskWorker {
             return Ok(());
         }
         let handled_chunk_id = self.scheduler.get_handled_chunk(&writer_id);
-        assert!(handled_chunk_id == chunk_id - 1);
+        if handled_chunk_id != chunk_id - 1 {
+            warn!(
+                "{} skip chunk {} for writer {}, expect chunk {}",
+                self.task_ctx.task_id,
+                chunk_id,
+                writer_id,
+                handled_chunk_id + 1
+            );
+            return Ok(());
+        }
 
         if self.task_ctx.inner_key_off.is_none() {
             let key_len = (&chunk_data[0..]).get_u16_le();
