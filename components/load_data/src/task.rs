@@ -59,7 +59,6 @@ const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const RETRY_SLEEP_DURATION: Duration = Duration::from_millis(100);
 const MAX_RETRY_TIMES: usize = 10;
 const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
-// const WAIT_FILE_FLUSHED_DURATION: Duration = Duration::from_millis(500);
 const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct LoadTaskWorker {
@@ -187,6 +186,19 @@ impl LoadTaskScheduler {
         let mut states = self.states.lock().unwrap();
         states.canceled = true;
         states.error = err;
+    }
+
+    pub fn check_task_thread_finished(&self) {
+        let thread_finished = self
+            .thread_handle
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_finished();
+        if thread_finished {
+            self.cancel("task thread finished unexpectedly".to_string());
+        }
     }
 
     pub fn is_canceled(&self) -> bool {
@@ -327,8 +339,12 @@ impl LoadTaskWorker {
                             self.reader_errs.first().unwrap().to_string()
                         };
                         self.scheduler.cancel(err_msg);
-                        while self.file_idx == self.reader_errs.len() + self.readers.len() {
-                            self.recv_reader();
+                        if self.file_idx > self.reader_errs.len() + self.readers.len() {
+                            let recv_count = self.file_idx
+                                - self.reader_errs.len()
+                                - self.readers.len()
+                                - self.unhandled_readers.len();
+                            self.recv_reader(recv_count);
                         }
                     }
                 }
@@ -497,32 +513,42 @@ impl LoadTaskWorker {
                 .unwrap();
             });
             while self.file_idx
-                > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
+                > self.readers.len()
+                    + self.reader_errs.len()
+                    + self.unhandled_readers.len()
+                    + FLUSH_FILE_CONCURRENCY
             {
-                self.recv_reader();
+                self.recv_reader(1);
             }
             self.in_mem_size = 0;
         }
         Ok(())
     }
 
-    fn recv_reader(&mut self) {
-        while let Ok(data) = self.file_rx.try_recv() {
-            self.unhandled_readers.push(data);
+    fn recv_reader(&mut self, mut recv_count: usize) {
+        while recv_count != 0 {
+            let reader = self.file_rx.recv().unwrap();
+            self.unhandled_readers.push(reader);
+            recv_count -= 1;
         }
         self.unhandled_readers
-            .sort_by(|a, b| b.file_idx.cmp(&a.file_idx));
+            .sort_by(|a, b| a.file_idx.cmp(&b.file_idx));
 
-        let mut expected_file_idx = self.readers.len() + self.reader_errs.len();
-        let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
-        while !self.unhandled_readers.is_empty() {
-            assert!(self.unhandled_readers.last().unwrap().file_idx >= expected_file_idx);
-
-            if self.unhandled_readers.last().unwrap().file_idx > expected_file_idx {
+        let handled_file_idx = self.readers.len() + self.reader_errs.len();
+        let mut need_handled = self.unhandled_readers.len();
+        for (idx, unhandled_reader) in self.unhandled_readers.iter().enumerate() {
+            assert!(unhandled_reader.file_idx >= handled_file_idx + idx);
+            if unhandled_reader.file_idx > handled_file_idx + idx {
+                need_handled = idx;
                 break;
             }
+        }
 
-            let mut unhandled_reader = self.unhandled_readers.pop().unwrap();
+        if need_handled == 0 {
+            return;
+        }
+        let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
+        for mut unhandled_reader in self.unhandled_readers.drain(0..need_handled) {
             match unhandled_reader.reader {
                 Ok(reader) => {
                     self.readers.push(reader);
@@ -532,12 +558,12 @@ impl LoadTaskWorker {
                     self.reader_errs.push(err);
                 }
             }
-            expected_file_idx += 1;
         }
-
         for (writer_id, chunk_id) in handled_chunk_ids {
             self.scheduler.update_flushed_chunk(writer_id, chunk_id);
         }
+
+        info!("{} handle {} readers", self.task_ctx.task_id, need_handled);
     }
 
     fn alloc_file_id(&mut self) -> Result<u64> {
@@ -594,16 +620,13 @@ impl LoadTaskWorker {
                 .unwrap();
             });
         }
-        while self.readers.len() + self.reader_errs.len() < self.file_idx {
-            info!(
-                "{} wait to flush, readers {}, reader_errs {}, file_idx {}",
-                self.task_ctx.task_id,
-                self.readers.len(),
-                self.reader_errs.len(),
-                self.file_idx
-            );
-            // std::thread::sleep(WAIT_FILE_FLUSHED_DURATION);
-            self.recv_reader();
+        if self.readers.len() + self.reader_errs.len() < self.file_idx {
+            let recv_count = self.file_idx
+                - self.readers.len()
+                - self.reader_errs.len()
+                - self.unhandled_readers.len();
+            info!("{} receive {} readers", self.task_ctx.task_id, recv_count);
+            self.recv_reader(recv_count);
         }
         if !self.reader_errs.is_empty() {
             return Err(self.reader_errs.pop().unwrap());

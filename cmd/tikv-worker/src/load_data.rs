@@ -261,32 +261,15 @@ impl LoadDataManager {
 
     pub(crate) fn get_task_states(&self, task_id: &str) -> Option<LoadTaskStates> {
         self.running_tasks.get(task_id).map(|x| {
-            let thread_finished = x
-                .thread_handle
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .is_finished();
-            if thread_finished {
-                x.cancel("task thread finished unexpectedly".to_string());
-            }
+            x.check_task_thread_finished();
             x.states.lock().unwrap().clone()
         })
     }
 
     pub(crate) fn get_writer_state(&self, task_id: &str, writer_id: &u64) -> Option<WriterState> {
         self.running_tasks.get(task_id).map(|x| {
-            let thread_finished = x
-                .thread_handle
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .is_finished();
-            if thread_finished {
-                x.cancel("task thread finished unexpectedly".to_string());
-            }
+            x.check_task_thread_finished();
+
             let handled_chunk_id = x.get_handled_chunk(writer_id);
             let flushed_chunk_id = x.get_flushed_chunk(writer_id);
             WriterState {
@@ -300,16 +283,7 @@ impl LoadDataManager {
         self.running_tasks
             .iter()
             .map(|x| {
-                let thread_finished = x
-                    .thread_handle
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .is_finished();
-                if thread_finished {
-                    x.cancel("task thread finished unexpectedly".to_string());
-                }
+                x.check_task_thread_finished();
                 x.states.lock().unwrap().clone()
             })
             .collect()

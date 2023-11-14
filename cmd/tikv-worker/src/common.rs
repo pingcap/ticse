@@ -10,11 +10,7 @@ pub(crate) fn get_param<T: FromStr>(
     query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
     name: &str,
 ) -> Option<T> {
-    if let Some(x) = query_pairs.get(name) {
-        T::from_str(x).map_or(None, |x| Some(x))
-    } else {
-        None
-    }
+    query_pairs.get(name).and_then(|x| T::from_str(x).ok())
 }
 
 pub(crate) async fn get_body(req: hyper::Request<hyper::Body>) -> hyper::Result<Vec<u8>> {
