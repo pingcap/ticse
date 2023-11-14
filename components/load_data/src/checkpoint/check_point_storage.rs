@@ -222,7 +222,7 @@ impl LocalFileCheckPointStorage{
     fn checkState(&mut self,new_state:LoadDataWorkerState)->bool{
         let a=Arc::clone(&self.check_point_machine);
         let b=a.lock().unwrap();
-        return b.checkState(new_state);
+        return b.check_state(new_state);
     }
 
     fn trans(&mut self,new_state:LoadDataWorkerState){

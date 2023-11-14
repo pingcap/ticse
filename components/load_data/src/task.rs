@@ -171,7 +171,7 @@ impl LoadDataStateMachine {
     }
 
     pub fn transition(&mut self,new_state:LoadDataWorkerState) -> LoadDataWorkerState {
-        if !self.checkState(new_state) {
+        if !self.check_state(new_state) {
             error!("check point check failed from {:?} to {:?}",self.state,new_state)
         }
         info!("[check point] transition check success from {:?} to {:?}",self.state,new_state);
@@ -180,7 +180,7 @@ impl LoadDataStateMachine {
 
     }
 
-    pub fn checkState(&self,new_state:LoadDataWorkerState) -> bool {
+    pub fn check_state(&self, new_state:LoadDataWorkerState) -> bool {
         let mut expert_state =LoadDataWorkerState::UploadedSST;
         match self.state {
             LoadDataWorkerState::InitSST => {
@@ -536,7 +536,7 @@ impl LoadTaskWorker {
     fn checkState(&self,new_state:LoadDataWorkerState)->bool{
         let a=Arc::clone(&self.load_data_state_machine);
         let b=a.lock().unwrap();
-        return b.checkState(new_state);
+        return b.check_state(new_state);
     }
 
     fn build(&mut self, chunk_ids: Vec<u64>, compression_type: u8) -> Result<()> {
