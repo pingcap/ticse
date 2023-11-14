@@ -53,7 +53,11 @@ fn test_random_all() {
     let _guard = runtime.enter();
 
     // Prepare.
-    let (_temp_dir, _oss, dfs_config) = prepare_dfs("random_");
+    let (temp_dir, mut oss, dfs_config) = prepare_dfs("random_");
+    tikv_util::defer! {{
+        oss.shutdown();
+        temp_dir.close();
+    }}
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
         &dfs_config,

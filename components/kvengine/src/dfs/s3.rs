@@ -664,6 +664,18 @@ impl S3FsCore {
             STORAGE_CLASS_DEFAULT
         }
     }
+
+    /// Ping S3 service by get object with empty key.
+    pub async fn ping(&self) -> crate::dfs::Result<()> {
+        let mut req = self.new_request("GET", "");
+        req.add_header("Range", "bytes=0-0");
+        let result = self.dispatch(req, GetObjectError::from_response).await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(RusotoError::Unknown(resp)) if resp.status == StatusCode::NOT_FOUND => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 
 impl ObjectStorage for S3Fs {
