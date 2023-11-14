@@ -114,7 +114,7 @@ pub(crate) async fn handle_load_data(
                         .map(|x| x.to_string())
                         .unwrap_or_default();
                     let body = get_body(req).await?;
-                    match process_json(&body) {
+                    match parse_build_request(&body) {
                         Ok(chunk_ids) => {
                             manager.build(&task_id, &compression, chunk_ids);
                             Ok(make_response(StatusCode::OK, ""))
@@ -379,7 +379,7 @@ impl LoadDataManager {
 
 // to be compatible with old remote backend.
 // TODO: remove this function after remote backend is upgraded.
-fn process_json(json_data: &[u8]) -> Result<HashMap<u64, u64>> {
+fn parse_build_request(json_data: &[u8]) -> Result<HashMap<u64, u64>> {
     let json_value: Value = serde_json::from_slice(json_data)?;
 
     let mut result_map: HashMap<u64, u64> = HashMap::new();

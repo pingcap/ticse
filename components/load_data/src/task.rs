@@ -59,7 +59,7 @@ const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const RETRY_SLEEP_DURATION: Duration = Duration::from_millis(100);
 const MAX_RETRY_TIMES: usize = 10;
 const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
-const WAIT_FILE_FLUSHED_DURATION: Duration = Duration::from_millis(500);
+// const WAIT_FILE_FLUSHED_DURATION: Duration = Duration::from_millis(500);
 const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct LoadTaskWorker {
@@ -74,10 +74,16 @@ pub struct LoadTaskWorker {
     reader_errs: Vec<Error>,
     scheduler: LoadTaskScheduler,
     receiver: Receiver<LoadTaskMsg>,
-    unhandled_readers: Vec<(Result<KvPairsReader>, HashMap<u64, u64>, usize)>,
+    unhandled_readers: Vec<UnhandleReader>,
     cached_file_ids: Vec<u64>,
-    file_tx: Sender<(Result<KvPairsReader>, HashMap<u64, u64>, usize)>,
-    file_rx: Receiver<(Result<KvPairsReader>, HashMap<u64, u64>, usize)>,
+    file_tx: Sender<UnhandleReader>,
+    file_rx: Receiver<UnhandleReader>,
+}
+
+pub struct UnhandleReader {
+    pub reader: Result<KvPairsReader>,
+    pub handled_chunk_ids: HashMap<u64, u64>,
+    pub file_idx: usize,
 }
 
 pub enum LoadTaskMsg {
@@ -416,16 +422,7 @@ impl LoadTaskWorker {
             return Ok(());
         }
         let handled_chunk_id = self.scheduler.get_handled_chunk(&writer_id);
-        if handled_chunk_id != chunk_id - 1 {
-            warn!(
-                "{} skip chunk {} for writer {}, expect chunk {}",
-                self.task_ctx.task_id,
-                chunk_id,
-                writer_id,
-                handled_chunk_id + 1
-            );
-            return Ok(());
-        }
+        assert!(handled_chunk_id == chunk_id - 1);
 
         if self.task_ctx.inner_key_off.is_none() {
             let key_len = (&chunk_data[0..]).get_u16_le();
@@ -492,7 +489,12 @@ impl LoadTaskWorker {
             self.scheduler.set_flushed_files(self.file_idx);
             std::thread::spawn(move || {
                 let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
-                tx.send((res, handled_chunk_ids, file_idx)).unwrap()
+                tx.send(UnhandleReader {
+                    reader: res,
+                    handled_chunk_ids,
+                    file_idx,
+                })
+                .unwrap();
             });
             while self.file_idx
                 > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
@@ -508,22 +510,23 @@ impl LoadTaskWorker {
         while let Ok(data) = self.file_rx.try_recv() {
             self.unhandled_readers.push(data);
         }
-        self.unhandled_readers.sort_by(|a, b| a.2.cmp(&b.2));
+        self.unhandled_readers
+            .sort_by(|a, b| b.file_idx.cmp(&a.file_idx));
 
         let mut expected_file_idx = self.readers.len() + self.reader_errs.len();
         let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
         while !self.unhandled_readers.is_empty() {
-            assert!(self.unhandled_readers[0].2 >= expected_file_idx);
+            assert!(self.unhandled_readers.last().unwrap().file_idx >= expected_file_idx);
 
-            if self.unhandled_readers[0].2 > expected_file_idx {
+            if self.unhandled_readers.last().unwrap().file_idx > expected_file_idx {
                 break;
             }
 
-            let mut unhandled_reader = self.unhandled_readers.swap_remove(0);
-            match unhandled_reader.0 {
+            let mut unhandled_reader = self.unhandled_readers.pop().unwrap();
+            match unhandled_reader.reader {
                 Ok(reader) => {
                     self.readers.push(reader);
-                    handled_chunk_ids = mem::take(&mut unhandled_reader.1);
+                    handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
                 }
                 Err(err) => {
                     self.reader_errs.push(err);
@@ -583,7 +586,12 @@ impl LoadTaskWorker {
             self.scheduler.set_flushed_files(self.file_idx);
             std::thread::spawn(move || {
                 let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
-                tx.send((res, handled_chunk_ids, file_idx)).unwrap()
+                tx.send(UnhandleReader {
+                    reader: res,
+                    handled_chunk_ids,
+                    file_idx,
+                })
+                .unwrap();
             });
         }
         while self.readers.len() + self.reader_errs.len() < self.file_idx {
@@ -594,7 +602,7 @@ impl LoadTaskWorker {
                 self.reader_errs.len(),
                 self.file_idx
             );
-            std::thread::sleep(WAIT_FILE_FLUSHED_DURATION);
+            // std::thread::sleep(WAIT_FILE_FLUSHED_DURATION);
             self.recv_reader();
         }
         if !self.reader_errs.is_empty() {
