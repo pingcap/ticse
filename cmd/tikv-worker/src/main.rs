@@ -295,7 +295,7 @@ fn main() {
         s3fs: s3fs.clone(),
         cache_fs,
         pd: pd.clone(),
-        load_manager:load_manager.clone(),
+        load_manager: load_manager.clone(),
         br_manager,
         master_key,
         quota_limiter: Arc::new(QuotaLimiter::default()),

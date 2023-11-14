@@ -1,6 +1,5 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-#[macro_use]
 extern crate serde_derive;
 
 use std::{ops::Deref, sync::Arc};
@@ -12,8 +11,7 @@ use openssl::{
     symm::{Cipher, Crypter, Mode},
 };
 use rand::RngCore;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde::ser::SerializeStruct;
+use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 
 type Hmac256 = Hmac<sha2::Sha256>;
 
@@ -25,7 +23,7 @@ pub struct KeyspaceEncryptionConfig {
     pub enabled: bool,
 }
 
-#[derive(Clone,Debug)]
+#[derive(Clone, Debug)]
 pub struct EncryptionKey {
     pub core: Arc<EncryptionKeyCore>,
 }
@@ -56,7 +54,7 @@ impl Deref for EncryptionKey {
     }
 }
 
-#[derive(Clone,Debug)]
+#[derive(Clone, Debug)]
 pub struct EncryptionKeyCore {
     pub cipher_text: Vec<u8>,
     pub plain_text: Vec<u8>,
@@ -143,8 +141,8 @@ impl EncryptionKeyCore {
 
 impl<'de> Deserialize<'de> for EncryptionKeyCore {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: Deserializer<'de>,
+    where
+        D: Deserializer<'de>,
     {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -167,8 +165,8 @@ impl<'de> Deserialize<'de> for EncryptionKeyCore {
 
 impl Serialize for EncryptionKeyCore {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
+    where
+        S: Serializer,
     {
         let mut state = serializer.serialize_struct("EncryptionKeyCore", 4)?;
         state.serialize_field("cipher_text", &self.cipher_text)?;
@@ -181,8 +179,8 @@ impl Serialize for EncryptionKeyCore {
 
 impl Serialize for EncryptionKey {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
+    where
+        S: Serializer,
     {
         self.core.serialize(serializer)
     }
@@ -190,8 +188,8 @@ impl Serialize for EncryptionKey {
 
 impl<'de> Deserialize<'de> for EncryptionKey {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: Deserializer<'de>,
+    where
+        D: Deserializer<'de>,
     {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]

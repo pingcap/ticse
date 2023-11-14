@@ -1,7 +1,10 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
@@ -11,8 +14,13 @@ use kvengine::{
     dfs,
     table::sstable::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
 };
-use load_data::checkpoint::check_point_storage::{LoadDataWorkerCheckPointMsg, LocalFileCheckPointStorage};
-use load_data::task::{LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, LoadTaskWorker, TaskContext};
+use load_data::{
+    checkpoint::check_point_storage::{LoadDataWorkerCheckPointMsg, LocalFileCheckPointStorage},
+    task::{
+        LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
+        LoadTaskWorker, TaskContext,
+    },
+};
 use pd_client::{Config, PdClient};
 use security::SecurityConfig;
 use tikv_util::info;
@@ -114,7 +122,7 @@ pub(crate) async fn handle_load_data(
                     match serde_json::from_slice::<Vec<u64>>(&body) {
                         Ok(chunk_ids) => {
                             manager.build(&task_id, &compression, chunk_ids.clone());
-                            info!("[test-yjy] show chunk_ids:{:?}",chunk_ids.clone());
+                            info!("[test-yjy] show chunk_ids:{:?}", chunk_ids.clone());
                             Ok(make_response(StatusCode::OK, ""))
                         }
                         Err(err) => {
@@ -234,7 +242,7 @@ impl LoadDataManager {
             max_in_mem_size,
             master_key,
             pd_config,
-            security_config
+            security_config,
         };
 
         Self {
@@ -248,16 +256,27 @@ impl LoadDataManager {
 
     pub fn init_task_by_checkpoint(&self) {
         // todo redo handle_load_data by checkpoint file
-        if LocalFileCheckPointStorage::is_file_exists(LocalFileCheckPointStorage::get_load_data_check_point_file_path(), LocalFileCheckPointStorage::get_file_name()) {
+        if LocalFileCheckPointStorage::is_file_exists(
+            LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
+            LocalFileCheckPointStorage::get_file_name(),
+        ) {
             // todo(ystaticy) read checkpoint file
-            let path=LocalFileCheckPointStorage::get_load_data_file_path(LocalFileCheckPointStorage::get_load_data_check_point_file_path(), LocalFileCheckPointStorage::get_file_name());
-            let file_data=LocalFileCheckPointStorage::read_file(path);
-            let check_point_msg=LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
-            info!("[check point] file exists {}",file_data);
+            let path = LocalFileCheckPointStorage::get_load_data_file_path(
+                LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
+                LocalFileCheckPointStorage::get_file_name(),
+            );
+            let file_data = LocalFileCheckPointStorage::read_file(path);
+            let check_point_msg =
+                LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
+            info!("[check point] file exists {}", file_data);
             self.init_task_by_check_point(check_point_msg.clone());
 
-            self.build(check_point_msg.clone().task_id.as_str(), LoadDataManager::compression_num_to_str(check_point_msg.clone().compression), check_point_msg.clone().chunk_ids);
-        }else{
+            self.build(
+                check_point_msg.clone().task_id.as_str(),
+                LoadDataManager::compression_num_to_str(check_point_msg.clone().compression),
+                check_point_msg.clone().chunk_ids,
+            );
+        } else {
             info!("[check point] file not exists!");
         }
     }
@@ -301,36 +320,49 @@ impl LoadDataManager {
         self.running_tasks.contains_key(task_id)
     }
 
-    pub(crate) fn init_task_by_check_point(&self,check_point_msg: LoadDataWorkerCheckPointMsg) {
-        let task_context=check_point_msg.task_context.clone();
+    pub(crate) fn init_task_by_check_point(&self, check_point_msg: LoadDataWorkerCheckPointMsg) {
+        let task_context = check_point_msg.task_context.clone();
         let mut handle_set: HashSet<u64> = HashSet::new();
         handle_set.extend(check_point_msg.clone().chunk_ids);
-        let mut worker =
-            LoadTaskWorker::new(self.config.clone(), self.ctx.clone(), task_context.clone(),check_point_msg.clone(),handle_set);
+        let mut worker = LoadTaskWorker::new(
+            self.config.clone(),
+            self.ctx.clone(),
+            task_context.clone(),
+            check_point_msg.clone(),
+            handle_set,
+        );
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
             worker.run();
         });
         scheduler.set_thread_handle(thread_handle);
-        self.running_tasks.insert(task_context.clone().task_id, scheduler);
+        self.running_tasks
+            .insert(task_context.clone().task_id, scheduler);
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
-        let check_point=LoadDataWorkerCheckPointMsg::new(task_ctx.clone(),task_ctx.clone().task_id);
-        let mut worker =
-            LoadTaskWorker::new(self.config.clone(), self.ctx.clone(), task_ctx.clone(), check_point, HashSet::new());
+        let check_point =
+            LoadDataWorkerCheckPointMsg::new(task_ctx.clone(), task_ctx.clone().task_id);
+        let mut worker = LoadTaskWorker::new(
+            self.config.clone(),
+            self.ctx.clone(),
+            task_ctx.clone(),
+            check_point,
+            HashSet::new(),
+        );
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
             worker.run();
         });
         scheduler.set_thread_handle(thread_handle);
-        self.running_tasks.insert(task_ctx.clone().task_id, scheduler);
+        self.running_tasks
+            .insert(task_ctx.clone().task_id, scheduler);
     }
 
-    fn compression_num_to_str(compression_type:u8) -> &'static str {
-        if compression_type ==LZ4_COMPRESSION{
+    fn compression_num_to_str(compression_type: u8) -> &'static str {
+        if compression_type == LZ4_COMPRESSION {
             return "lz4";
-        }else if compression_type==ZSTD_COMPRESSION {
+        } else if compression_type == ZSTD_COMPRESSION {
             return "zstd";
         }
         return "";
