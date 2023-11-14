@@ -626,7 +626,7 @@ pub struct BackupConfig {
 ///
 /// Manual backups without name also follow this rule.
 
-const INCREMENTAL_BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
+pub const INCREMENTAL_BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
 const INCREMENTAL_BACKUP_FILE_NAME_FORMAT: &str = "%H%M%S";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
