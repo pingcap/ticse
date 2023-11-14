@@ -256,23 +256,26 @@ impl Scheduler {
             Some((left, right)) => (left, right),
             None => return false,
         };
+
+        // To avoid deadlock, we need lock region in same order. Lock left region first.
+        let mutex = self.get_region_mutex(left.id);
+        let _guard = mutex.lock().unwrap();
+        if self.is_region_changed(left) {
+            return false;
+        }
+
+        // Also need to lock the target region to avoid scheduler conflicts.
+        let target_mutex = self.get_region_mutex(right.id);
+        let _target_guard = target_mutex.lock().unwrap();
+        if self.is_region_changed(right) {
+            return false;
+        }
+
         let (source, target) = if rng.gen_ratio(1, 2) {
             (left, right)
         } else {
             (right, left)
         };
-        let mutex = self.get_region_mutex(source.id);
-        let _guard = mutex.lock().unwrap();
-        if self.is_region_changed(source) {
-            return false;
-        }
-
-        // Also need to lock the target region to avoid scheduler conflicts.
-        let target_mutex = self.get_region_mutex(target.id);
-        let _target_guard = target_mutex.lock().unwrap();
-        if self.is_region_changed(target) {
-            return false;
-        }
 
         let source_stores: HashSet<u64> = source.get_peers().iter().map(|p| p.store_id).collect();
         let target_stores: Vec<u64> = target.get_peers().iter().map(|p| p.store_id).collect();
