@@ -33,7 +33,7 @@ pub fn init_task(
         compression: 0,
         chunk_ids: vec![],
         state: LoadDataWorkerState::InitSST,
-        sstMeta: vec![],
+        sst_metas: vec![],
     };
 
     let mut worker = LoadTaskWorker::new(config, ctx, task_ctx,check_point_msg,handle_set );

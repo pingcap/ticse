@@ -2,7 +2,6 @@
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use std::collections::HashSet;
-use std::sync::Mutex;
 
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
@@ -12,8 +11,8 @@ use kvengine::{
     dfs,
     table::sstable::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
 };
-use load_data::checkpoint::check_point_storage::{CHECKPOINT_PATH_PREFIX, LoadDataWorkerCheckPointMsg, LocalFileCheckPointStorage};
-use load_data::task::{LoadDataConfig, LoadDataContext, LoadDataStateMachine, LoadDataWorkerState, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, LoadTaskWorker, TaskContext};
+use load_data::checkpoint::check_point_storage::{LoadDataWorkerCheckPointMsg, LocalFileCheckPointStorage};
+use load_data::task::{LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, LoadTaskWorker, TaskContext};
 use pd_client::{Config, PdClient};
 use security::SecurityConfig;
 use tikv_util::info;
@@ -249,15 +248,15 @@ impl LoadDataManager {
 
     pub fn init_task_by_checkpoint(&self) {
         // todo redo handle_load_data by checkpoint file
-        if LocalFileCheckPointStorage::is_file_exists(LocalFileCheckPointStorage::getLoadDataCheckPointFilePath(), LocalFileCheckPointStorage::getFileName()) {
+        if LocalFileCheckPointStorage::is_file_exists(LocalFileCheckPointStorage::get_load_data_check_point_file_path(), LocalFileCheckPointStorage::get_file_name()) {
             // todo(ystaticy) read checkpoint file
-            let path=LocalFileCheckPointStorage::get_load_data_file_path(LocalFileCheckPointStorage::getLoadDataCheckPointFilePath(),LocalFileCheckPointStorage::getFileName());
+            let path=LocalFileCheckPointStorage::get_load_data_file_path(LocalFileCheckPointStorage::get_load_data_check_point_file_path(), LocalFileCheckPointStorage::get_file_name());
             let file_data=LocalFileCheckPointStorage::read_file(path);
-            let check_point_msg=LocalFileCheckPointStorage::binaryToCheckPoint(file_data.as_str());
+            let check_point_msg=LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
             info!("[check point] file exists {}",file_data);
             self.init_task_by_check_point(check_point_msg.clone());
 
-            self.build(check_point_msg.clone().task_id.as_str(), LoadDataManager::compressionNumToStr(check_point_msg.clone().compression), check_point_msg.clone().chunk_ids);
+            self.build(check_point_msg.clone().task_id.as_str(), LoadDataManager::compression_num_to_str(check_point_msg.clone().compression), check_point_msg.clone().chunk_ids);
         }else{
             info!("[check point] file not exists!");
         }
@@ -328,7 +327,7 @@ impl LoadDataManager {
         self.running_tasks.insert(task_ctx.clone().task_id, scheduler);
     }
 
-    fn compressionNumToStr(compression_type:u8) -> &'static str {
+    fn compression_num_to_str(compression_type:u8) -> &'static str {
         if compression_type ==LZ4_COMPRESSION{
             return "lz4";
         }else if compression_type==ZSTD_COMPRESSION {

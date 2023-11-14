@@ -1,8 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{collections::HashSet, fs, io::Write, mem, ops::Deref, path::PathBuf, sync::{Arc, Mutex}, thread, time::Duration};
-use std::cmp::Ordering;
-use std::fs::File;
 use std::sync::MutexGuard;
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
@@ -19,12 +17,10 @@ use kvengine::{
     IdVer, ShardTag, ENCRYPTION_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
-use kvproto::brpb::Local;
 use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
-use kvengine::table::sstable::LocalFile;
 use security::SecurityConfig;
 use tidb_query_datatype::codec::table;
 use tikv_util::{
@@ -164,12 +160,6 @@ pub struct LoadDataStateMachine {
 }
 
 impl LoadDataStateMachine {
-    pub(crate) fn new() -> Self {
-        LoadDataStateMachine {
-            state: LoadDataWorkerState::BuildingSST,
-        }
-    }
-
     pub fn transition(&mut self,new_state:LoadDataWorkerState) -> LoadDataWorkerState {
         if !self.check_state(new_state) {
             error!("check point check failed from {:?} to {:?}",self.state,new_state)
@@ -181,7 +171,7 @@ impl LoadDataStateMachine {
     }
 
     pub fn check_state(&self, new_state:LoadDataWorkerState) -> bool {
-        let mut expert_state =LoadDataWorkerState::UploadedSST;
+        let expert_state :LoadDataWorkerState;
         match self.state {
             LoadDataWorkerState::InitSST => {
                 expert_state = LoadDataWorkerState::AddingChunks;
@@ -527,13 +517,13 @@ impl LoadTaskWorker {
         }
     }
 
-    fn getState(&self)->LoadDataWorkerState{
+    fn get_state(&self) ->LoadDataWorkerState{
         let a=Arc::clone(&self.load_data_state_machine);
         let b=a.lock().unwrap();
         return b.state;
     }
 
-    fn checkState(&self,new_state:LoadDataWorkerState)->bool{
+    fn check_state(&self, new_state:LoadDataWorkerState) ->bool{
         let a=Arc::clone(&self.load_data_state_machine);
         let b=a.lock().unwrap();
         return b.check_state(new_state);
@@ -546,7 +536,7 @@ impl LoadTaskWorker {
         self.update_check_point(&mut check_point_store_guard, LoadDataWorkerState::AddedChunks);
         info!("start build{:?}",self.handled_chunks);
 
-        if self.getState() ==LoadDataWorkerState::AddedChunks{
+        if self.get_state() ==LoadDataWorkerState::AddedChunks{
 
             // rebuild reader from checkpoint.
             let msg=check_point_store_guard.load_check_point_msg();
@@ -595,7 +585,7 @@ impl LoadTaskWorker {
 
         info!("[test-yjy] build 01");
 
-        if self.getState() < LoadDataWorkerState::UploadedSST && self.readers.is_empty() {
+        if self.get_state() < LoadDataWorkerState::UploadedSST && self.readers.is_empty() {
             info!("{} build empty data", self.task_ctx.task_id);
             self.scheduler.set_finished(vec![]);
             return Ok(());
@@ -607,7 +597,7 @@ impl LoadTaskWorker {
         let sst_metas = vec![];
 
         self.update_check_point(&mut check_point_store_guard,LoadDataWorkerState::BuildingSST);
-        if self.getState() ==LoadDataWorkerState::BuildingSST{
+        if self.get_state() ==LoadDataWorkerState::BuildingSST{
             info!("[test-yjy] build 03");
             self.build_sst(&mut check_point_store_guard,sst_metas,compression_type);
             info!("[test-yjy] build 04");
@@ -615,17 +605,17 @@ impl LoadTaskWorker {
             info!("[check point]Finish build,but checkpoint state is not BuildingSST");
         }
         info!("[test-yjy] build 05");
-        if self.getState()==LoadDataWorkerState::UploadedSST{
+        if self.get_state()==LoadDataWorkerState::UploadedSST{
             // self.ingest(sst_metas.clone(), mem::take(&mut merge_iter.duplicated_entries.clone()))
-            info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.getState());
+            info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.get_state());
             self.update_check_point(&mut check_point_store_guard, LoadDataWorkerState::IngestingSST);
         }else{
             info!("Finish UploadedSST,but checkpoint state is not UploadedSST");
         }
 
-        if self.getState()==LoadDataWorkerState::IngestingSST{
+        if self.get_state()==LoadDataWorkerState::IngestingSST{
             // self.ingest(sst_metas.clone(), mem::take(&mut merge_iter.duplicated_entries.clone()))
-            info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.getState());
+            info!("[test-yjy][check point] after update_check_point_msg:{:?}",self.get_state());
             let dup_ent=Vec::new();
             let sst_metas=check_point_store_guard.get_sst_meta();
             self.ingest(sst_metas.clone(), dup_ent,&mut check_point_store_guard);
@@ -638,7 +628,7 @@ impl LoadTaskWorker {
     fn build_sst(&mut self,  check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>, mut sst_metas: Vec<SstMeta>,compression_type: u8) -> Result<()>{
         let readers = mem::take(&mut self.readers);
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
-        info!("[test-yjy][check point] after flush_check_point_msg:{:?}",self.getState());
+        info!("[test-yjy][check point] after flush_check_point_msg:{:?}",self.get_state());
         info!("{} start build", self.task_ctx.task_id);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -704,7 +694,7 @@ impl LoadTaskWorker {
 
     fn update_check_point(&mut self, check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>, new_state:LoadDataWorkerState){
         info!("[test-yjy] update_check_point,prepare....................");
-        if self.checkState(new_state) {
+        if self.check_state(new_state) {
             info!("[test-yjy] update_check_point01");
             check_point_store_guard.flush_check_point_msg(self.task_ctx.clone(),new_state);
             info!("[test-yjy] update_check_point04");
@@ -1451,7 +1441,7 @@ mod tests {
 
     #[test]
     fn test_load_data_worker_state() {
-        let mut sm = LoadDataStateMachine::new();
+        let mut sm = LoadDataStateMachine{state:LoadDataWorkerState::BuildingSST};
         assert_eq!(LoadDataWorkerState::BuildingSST,sm.state);
         sm.transition(LoadDataWorkerState::UploadedSST);
         print!("[test]{:?}",sm.state);
