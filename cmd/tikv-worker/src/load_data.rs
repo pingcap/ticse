@@ -21,8 +21,7 @@ use load_data::{
         LoadTaskWorker, TaskContext,
     },
 };
-use pd_client::{Config, PdClient};
-use security::SecurityConfig;
+use pd_client::PdClient;
 use tikv_util::info;
 
 use crate::{
@@ -230,8 +229,6 @@ impl LoadDataManager {
         master_key: MasterKey,
         worker_scaler: Option<WorkerScaler>,
         worker_scaler_conf: WorkerScalerConfig,
-        pd_config: Config,
-        security_config: SecurityConfig,
     ) -> Self {
         let config = LoadDataConfig::default();
         let context = LoadDataContext {
@@ -241,8 +238,6 @@ impl LoadDataManager {
             runtime,
             max_in_mem_size,
             master_key,
-            pd_config,
-            security_config,
         };
 
         Self {
@@ -255,12 +250,10 @@ impl LoadDataManager {
     }
 
     pub fn init_task_by_checkpoint(&self) {
-        // todo redo handle_load_data by checkpoint file
         if LocalFileCheckPointStorage::is_file_exists(
             LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
             LocalFileCheckPointStorage::get_file_name(),
         ) {
-            // todo(ystaticy) read checkpoint file
             let path = LocalFileCheckPointStorage::get_load_data_file_path(
                 LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
                 LocalFileCheckPointStorage::get_file_name(),

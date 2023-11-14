@@ -29,7 +29,6 @@ use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
-use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table;
 use tikv_util::{
@@ -143,8 +142,6 @@ pub struct LoadDataContext {
     pub runtime: Arc<tokio::runtime::Runtime>,
     pub max_in_mem_size: usize,
     pub master_key: MasterKey,
-    pub pd_config: pd_client::Config,
-    pub security_config: SecurityConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
