@@ -719,22 +719,48 @@ mod tests {
             "local".to_string(),
             "cse_test".to_string(),
         );
-
         let runtime = s3fs.get_runtime();
+
+        let file_id = 42;
+        let key = s3fs.file_key(file_id);
+        runtime
+            .block_on(s3fs.create(
+                file_id,
+                Bytes::from("test_oss_shutdown".to_string()),
+                Options::new(0, 0),
+            ))
+            .unwrap();
+
         let fs = s3fs.clone();
-        let handle: JoinHandle<kvengine::dfs::Result<()>> = runtime.spawn(async move {
+        let key_clone = key.clone();
+        let handle: JoinHandle<bool /* request_timeout */> = runtime.spawn(async move {
             let start = Instant::now_coarse();
             while start.saturating_elapsed() < Duration::from_secs(5) {
-                fs.ping().await?;
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                // When oss is shutdown, the exist request must timeout.
+                match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fs.exist(key_clone.clone(), file_id.to_string()),
+                )
+                .await
+                {
+                    Ok(exist) => {
+                        assert!(exist.unwrap());
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(_) => return true,
+                }
             }
-            Ok(())
+            false
         });
 
-        runtime.block_on(s3fs.ping()).unwrap();
+        let exist = runtime
+            .block_on(s3fs.exist(key, file_id.to_string()))
+            .unwrap();
+        assert!(exist);
         std::thread::sleep(Duration::from_millis(500));
         oss.shutdown();
-        runtime.block_on(handle).unwrap().unwrap_err();
+        let request_timeout = runtime.block_on(handle).unwrap();
+        assert!(request_timeout);
     }
 
     #[test]
