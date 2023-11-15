@@ -35,7 +35,7 @@ pub fn init_task(
         task_context: task_ctx.clone(),
         compression: 0,
         chunk_ids: vec![],
-        state: LoadDataWorkerState::InitSST,
+        state: LoadDataWorkerState::InitSst,
         sst_metas: vec![],
         sst_file_infos: vec![],
         duplicated_entries: vec![],

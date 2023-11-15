@@ -29,7 +29,7 @@ use crate::{
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
-pub(crate) const MAX_IN_MEM_SIZE: usize = 1 * 1024 * 1024;
+pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
 
 /// Remote load data worker API:
 ///
@@ -120,7 +120,7 @@ pub(crate) async fn handle_load_data(
                     let body = get_body(req).await?;
                     match serde_json::from_slice::<Vec<u64>>(&body) {
                         Ok(chunk_ids) => {
-                            manager.build(&task_id, &compression, chunk_ids.clone());
+                            manager.build(&task_id, &compression, chunk_ids);
                             Ok(make_response(StatusCode::OK, ""))
                         }
                         Err(err) => {
@@ -265,7 +265,7 @@ impl LoadDataManager {
             self.build(
                 check_point_msg.clone().task_context.task_id.as_str(),
                 LoadDataManager::compression_num_to_str(check_point_msg.clone().compression),
-                check_point_msg.clone().chunk_ids,
+                check_point_msg.chunk_ids,
             );
         } else {
             info!("[check point] file not exists!");
@@ -319,7 +319,7 @@ impl LoadDataManager {
             self.config.clone(),
             self.ctx.clone(),
             task_context.clone(),
-            check_point_msg.clone(),
+            check_point_msg,
             chunk_ids,
             true,
         );
@@ -329,7 +329,7 @@ impl LoadDataManager {
         });
         scheduler.set_thread_handle(thread_handle);
         self.running_tasks
-            .insert(task_context.clone().task_id, scheduler);
+            .insert(task_context.task_id, scheduler);
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
@@ -348,7 +348,7 @@ impl LoadDataManager {
         });
         scheduler.set_thread_handle(thread_handle);
         self.running_tasks
-            .insert(task_ctx.clone().task_id, scheduler);
+            .insert(task_ctx.task_id, scheduler);
     }
 
     fn compression_num_to_str(compression_type: u8) -> &'static str {
@@ -357,7 +357,7 @@ impl LoadDataManager {
         } else if compression_type == ZSTD_COMPRESSION {
             return "zstd";
         }
-        return "";
+        ""
     }
 
     pub(crate) fn build(&self, task_id: &str, compression: &str, chunk_ids: Vec<u64>) {

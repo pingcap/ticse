@@ -302,7 +302,7 @@ fn main() {
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
 
-    load_manager.clone().init_task_by_checkpoint();
+    load_manager.init_task_by_checkpoint();
 
     if config.register {
         let remote_compact_url = security_mgr
