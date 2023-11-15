@@ -55,10 +55,10 @@ pub struct SSTFileInfo {
 }
 
 impl LoadDataWorkerCheckPointMsg {
-    pub fn new(task_context: TaskContext, task_id: String) -> Self {
+    pub fn new() -> Self {
         Self {
             task_context,
-            task_id,
+            0,
             compression: 0,
             chunk_ids: vec![],
             state: LoadDataWorkerState::InitSST,
@@ -72,7 +72,6 @@ impl LoadDataWorkerCheckPointMsg {
 pub struct LocalFileCheckPointStorage {
     data_path: PathBuf,
     file_name: String,
-    task_ctx: TaskContext,
     pub check_point_machine: Arc<Mutex<LoadDataStateMachine>>,
     pub check_point_msg: LoadDataWorkerCheckPointMsg,
 }
@@ -96,7 +95,6 @@ impl LocalFileCheckPointStorage {
         let mut store = LocalFileCheckPointStorage {
             data_path: data_path.clone(),
             file_name,
-            task_ctx: task_ctx.clone(),
             check_point_machine: machine,
             check_point_msg,
         };
@@ -325,7 +323,6 @@ impl CheckPointStorage for LocalFileCheckPointStorage {
                     .unwrap()
             );
             return LoadDataWorkerCheckPointMsg::new(
-                self.task_ctx.clone(),
                 self.task_ctx.task_id.clone(),
             );
         }
