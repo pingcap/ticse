@@ -146,16 +146,6 @@ impl LocalFileCheckPointStorage {
             LocalFileCheckPointStorage::init_data_dir(self.data_path.clone())?;
         }
 
-        if !LocalFileCheckPointStorage::is_file_exists(
-            LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
-            LocalFileCheckPointStorage::get_file_name(),
-        ) {
-            self.flush_check_point_msg_with_state(
-                self.check_point_msg.task_context.clone(),
-                LoadDataWorkerState::InitSST,
-            )?;
-        }
-
         // Create temp file.
         let temp_file_name = format!("{}.tmp", self.file_name.clone());
         let temp_file_path = self.data_path.join(temp_file_name);

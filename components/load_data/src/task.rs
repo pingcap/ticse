@@ -517,6 +517,7 @@ impl LoadTaskWorker {
                     in_mem_size,
                     &mut check_point_store_guard,
                 );
+                info!("finish flush_to_local_file");
                 tx.send(res).unwrap();
             });
             if self.file_idx > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
@@ -1406,8 +1407,11 @@ fn flush_to_local_file(
     let file = fs::File::open(path.clone())?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
 
+    info!("flush file before update sst info");
     // Update checkpoint.
     check_point_store_guard.update_sst_file_info(path.clone(), kv_pairs.len(), task_ctx.clone())?;
+
+    info!("flush file after update sst info");
 
     Ok(KvPairsReader::new(
         task_ctx.clone().start_ts,
