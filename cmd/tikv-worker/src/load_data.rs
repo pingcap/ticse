@@ -264,7 +264,7 @@ impl LoadDataManager {
             self.exec_task_by_check_point(check_point_msg.clone());
 
             self.build(
-                check_point_msg.clone().task_id.as_str(),
+                check_point_msg.clone().task_context.task_id.as_str(),
                 LoadDataManager::compression_num_to_str(check_point_msg.clone().compression),
                 check_point_msg.clone().chunk_ids,
             );
@@ -335,7 +335,7 @@ impl LoadDataManager {
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
         let check_point =
-            LoadDataWorkerCheckPointMsg::new(task_ctx.clone(), task_ctx.clone().task_id);
+            LoadDataWorkerCheckPointMsg::new(task_ctx.clone());
         let mut worker = LoadTaskWorker::new(
             self.config.clone(),
             self.ctx.clone(),

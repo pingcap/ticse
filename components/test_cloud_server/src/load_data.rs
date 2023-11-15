@@ -33,12 +33,12 @@ pub fn init_task(
     let handle_set = HashSet::new();
     let check_point_msg = LoadDataWorkerCheckPointMsg {
         task_context: task_ctx.clone(),
-        task_id: task_id.clone(),
         compression: 0,
         chunk_ids: vec![],
         state: LoadDataWorkerState::InitSST,
         sst_metas: vec![],
         sst_file_infos: vec![],
+        duplicated_entries: vec![],
     };
 
     let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, check_point_msg, handle_set,false);

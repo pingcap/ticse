@@ -214,6 +214,11 @@ impl LoadDataStateMachine {
         }
 
         if self.state.clone() == new_state {
+            println!(
+                "[check point] check state success: from {:?} to {:?}",
+                self.state.clone(),
+                new_state.clone()
+            );
             info!(
                 "[check point] check state success: from {:?} to {:?}",
                 self.state.clone(),
@@ -223,6 +228,12 @@ impl LoadDataStateMachine {
         }
 
         if new_state != expert_state {
+            println!(
+                "[check point] check state error: from {:?} to {:?},expert_state:{:?}",
+                self.state.clone(),
+                new_state.clone(),
+                expert_state.clone()
+            );
             info!(
                 "[check point] check state error: from {:?} to {:?},expert_state:{:?}",
                 self.state.clone(),
@@ -231,6 +242,11 @@ impl LoadDataStateMachine {
             );
             return false;
         }
+        println!(
+            "[check point] check state success: from {:?} to {:?}",
+            self.state.clone(),
+            new_state.clone()
+        );
         info!(
             "[check point] check state success: from {:?} to {:?}",
             self.state.clone(),
@@ -604,7 +620,7 @@ impl LoadTaskWorker {
         }
 
         // Update chunk_ids and compression_type to check point.
-        check_point_store_guard.update_check_point_build_msg(chunk_ids.clone(), compression_type);
+        check_point_store_guard.update_check_point_build_msg(chunk_ids.clone(), compression_type,self.task_ctx.clone());
 
         // ==================== check start ====================
         for id in chunk_ids.clone() {
@@ -752,8 +768,8 @@ impl LoadTaskWorker {
             self.task_ctx.task_id,
             sst_metas.clone()
         );
-        check_point_store_guard.update_check_point_msg_sst_meta(sst_metas.clone());
-        check_point_store_guard.update_duplicated_entries(merge_iter.duplicated_entries);
+        check_point_store_guard.update_check_point_msg_sst_meta(sst_metas.clone(),self.task_ctx.clone());
+        check_point_store_guard.update_duplicated_entries(merge_iter.duplicated_entries,self.task_ctx.clone());
         self.update_check_point(check_point_store_guard, LoadDataWorkerState::UploadedSST);
         Ok(())
     }
@@ -766,7 +782,7 @@ impl LoadTaskWorker {
         info!("[test-yjy] update_check_point,prepare....................");
         if self.check_state(new_state) {
             info!("[test-yjy] update_check_point01");
-            check_point_store_guard.flush_check_point_msg(self.task_ctx.clone(), new_state);
+            check_point_store_guard.flush_check_point_msg_with_state(self.task_ctx.clone(), new_state);
             info!("[test-yjy] update_check_point04");
             thread::sleep(Duration::from_secs(10));
         }
@@ -1395,7 +1411,7 @@ fn flush_to_local_file(
     // Update checkpoint.
     check_point_store_guard.update_sst_file_info(path.clone(), kv_pairs.len());
     check_point_store_guard
-        .flush_check_point_msg(task_ctx.clone(), LoadDataWorkerState::AddingChunks);
+        .flush_check_point_msg_with_state(task_ctx.clone(), LoadDataWorkerState::AddingChunks);
 
     Ok(KvPairsReader::new(
         task_ctx.clone().start_ts,
