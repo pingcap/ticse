@@ -666,7 +666,7 @@ impl LoadTaskWorker {
                 "{} chunks id mismatch, expected {:?}, got {:?}",
                 self.task_ctx.task_id, flushed_chunk_ids, chunk_ids
             );
-            return Err(Error::CheckError(format!("chunkds id mismatch")));
+            return Err(Error::CheckError("chunkds id mismatch".to_string()));
         }
 
         if self.readers.is_empty() {
