@@ -392,16 +392,16 @@ impl RequestHandler for RemoteDagDispatcher {
 /// offloading to remote coprocessor is non-significant, we can decreases the
 /// min blocks to reduce the tikv-server resource consumption.
 fn calc_min_blocks(start_ts: TimeStamp, config_min_blocks: usize) -> usize {
-    const LONG_QUERY_MS: u64 = 30 * 1000;
+    const LONG_QUERY_MS: u64 = 15 * 1000;
     let elapsed_ms = TimeStamp::physical_now().saturating_sub(start_ts.physical());
     if elapsed_ms > LONG_QUERY_MS * 4 {
-        // 120s
+        // 60s
         config_min_blocks / 8
     } else if elapsed_ms > LONG_QUERY_MS * 2 {
-        // 60s
+        // 30s
         config_min_blocks / 4
     } else if elapsed_ms > LONG_QUERY_MS {
-        // 30s
+        // 15s
         config_min_blocks / 2
     } else {
         config_min_blocks
@@ -486,13 +486,13 @@ fn test_calc_min_blocks() {
     assert_eq!(calc_min_blocks(ts, conf_min_blocks), 512);
 
     let phys_now = TimeStamp::physical_now();
-    let ts = TimeStamp::compose(phys_now - 130 * 1000, 1);
-    assert_eq!(calc_min_blocks(ts, conf_min_blocks), 64);
     let ts = TimeStamp::compose(phys_now - 70 * 1000, 1);
-    assert_eq!(calc_min_blocks(ts, conf_min_blocks), 128);
+    assert_eq!(calc_min_blocks(ts, conf_min_blocks), 64);
     let ts = TimeStamp::compose(phys_now - 40 * 1000, 1);
-    assert_eq!(calc_min_blocks(ts, conf_min_blocks), 256);
+    assert_eq!(calc_min_blocks(ts, conf_min_blocks), 128);
     let ts = TimeStamp::compose(phys_now - 20 * 1000, 1);
+    assert_eq!(calc_min_blocks(ts, conf_min_blocks), 256);
+    let ts = TimeStamp::compose(phys_now - 10 * 1000, 1);
     assert_eq!(calc_min_blocks(ts, conf_min_blocks), 512);
     let ts = TimeStamp::compose(phys_now + 20 * 1000, 1);
     assert_eq!(calc_min_blocks(ts, conf_min_blocks), 512);
