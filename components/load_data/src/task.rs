@@ -95,7 +95,9 @@ pub enum LoadTaskMsg {
         chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
         compression_type: u8,
     },
-    Flush,
+    Flush {
+        cb: Box<dyn FnOnce(HashMap<u64, u64>) + Send>,
+    },
     Cleanup,
     QueryUnhandledChunks {
         chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
@@ -366,7 +368,7 @@ impl LoadTaskWorker {
                     }
                     continue;
                 }
-                LoadTaskMsg::Flush => {
+                LoadTaskMsg::Flush { cb } => {
                     if self.scheduler.is_canceled() {
                         warn!("task {} is canceled, do not flush", self.task_ctx.task_id);
                         continue;
@@ -379,6 +381,8 @@ impl LoadTaskWorker {
                         error!("flush failed {:?}", err);
                         self.scheduler.cancel(err.to_string());
                     }
+                    let flushed_chunks = self.scheduler.get_flushed_chunks();
+                    cb(flushed_chunks);
                     continue;
                 }
                 LoadTaskMsg::Cleanup => {

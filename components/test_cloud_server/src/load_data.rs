@@ -100,9 +100,7 @@ where
             })
             .unwrap();
     }
-    scheduler.sender.send(LoadTaskMsg::Flush).unwrap();
 
-    let mut unhandled_chunk_ids = chunk_ids.clone();
     let ok = try_wait(
         || {
             assert!(
@@ -110,9 +108,10 @@ where
                 "task canceled: {}",
                 scheduler.error_msg()
             );
-            let mut res = block_on(scheduler.query_unhandled_chunks(unhandled_chunk_ids.clone()));
-            unhandled_chunk_ids = mem::take(&mut res);
-            unhandled_chunk_ids.is_empty()
+            let (cb, fut) = tikv_util::future::paired_future_callback();
+            scheduler.sender.send(LoadTaskMsg::Flush { cb }).unwrap();
+            let flushed_chunks = block_on(fut).unwrap();
+            flushed_chunks.eq(&chunk_ids)
         },
         timeout.as_secs() as usize,
     );

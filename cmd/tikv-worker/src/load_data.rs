@@ -4,6 +4,7 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
+use futures::executor::block_on;
 use http::{header, Method, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
@@ -128,8 +129,12 @@ pub(crate) async fn handle_load_data(
                 if !manager.has_task(&task_id) {
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
-                    manager.flush(&task_id);
-                    Ok(make_response(StatusCode::OK, ""))
+                    let flushed_chunks = manager.flush(&task_id);
+                    let json = serde_json::to_string(&flushed_chunks).unwrap();
+                    Ok(Response::builder()
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(json.into())
+                        .unwrap())
                 }
             } else if manager.has_task(&task_id) {
                 Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
@@ -320,9 +325,11 @@ impl LoadDataManager {
             .unwrap();
     }
 
-    pub(crate) fn flush(&self, task_id: &str) {
+    pub(crate) fn flush(&self, task_id: &str) -> HashMap<u64, u64> {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
-        scheduler.sender.send(LoadTaskMsg::Flush).unwrap();
+        let (cb, fut) = tikv_util::future::paired_future_callback();
+        scheduler.sender.send(LoadTaskMsg::Flush { cb }).unwrap();
+        block_on(fut).unwrap()
     }
 
     pub(crate) fn put_chunk(
@@ -352,7 +359,7 @@ impl LoadDataManager {
 }
 
 // to be compatible with old remote backend, we accept two kinds of json format:
-// 1. [chunk_id1, chunk_id2, ...]
+// 1. [chunk_id1, chunk_id2, ...], like [1, 2, 3, ...]
 // 2. {"writer_id1": chunk_id1, "writer_id2": chunk_id2, ...}
 // retrun a map of writer_id -> chunk_id.
 // writer_id is optional, if not specified, we use 0 as default.
@@ -364,6 +371,7 @@ fn parse_build_request(json_data: &[u8]) -> Result<HashMap<u64, u64>> {
     let mut result_map: HashMap<u64, u64> = HashMap::new();
     match json_value {
         Value::Array(array) => {
+            // the chunk ids are sorted in ascending order, so we use the last chunk id
             if let Some(last_value) = array.last() {
                 result_map.insert(0, last_value.as_u64().unwrap());
             }
