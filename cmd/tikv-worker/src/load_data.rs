@@ -351,7 +351,12 @@ impl LoadDataManager {
     }
 }
 
-// to be compatible with old remote backend.
+// to be compatible with old remote backend, we accept two kinds of json format:
+// 1. [chunk_id1, chunk_id2, ...]
+// 2. {"writer_id1": chunk_id1, "writer_id2": chunk_id2, ...}
+// retrun a map of writer_id -> chunk_id.
+// writer_id is optional, if not specified, we use 0 as default.
+// chunk_id is the last chunk id of the writer.
 // TODO: remove this function after remote backend is upgraded.
 fn parse_build_request(json_data: &[u8]) -> Result<HashMap<u64, u64>> {
     let json_value: Value = serde_json::from_slice(json_data)?;

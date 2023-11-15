@@ -81,8 +81,8 @@ pub struct LoadTaskWorker {
 
 pub struct UnhandleReader {
     pub reader: Result<KvPairsReader>,
-    pub handled_chunk_ids: HashMap<u64, u64>,
-    pub file_idx: usize,
+    pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+    pub file_idx: usize, // used to keep readers in order as kv pairs are flush asynchronously.
 }
 
 pub enum LoadTaskMsg {
@@ -92,13 +92,13 @@ pub enum LoadTaskMsg {
         chunk_data: Bytes,
     },
     Build {
-        chunk_ids: HashMap<u64, u64>,
+        chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
         compression_type: u8,
     },
     Flush,
     Cleanup,
     QueryUnhandledChunks {
-        chunk_ids: HashMap<u64, u64>,
+        chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
         cb: Box<dyn FnOnce(HashMap<u64, u64>) + Send>,
     },
 }
@@ -107,8 +107,8 @@ pub enum LoadTaskMsg {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct WritersStates {
-    pub handled_chunk_ids: HashMap<u64, u64>,
-    pub flushed_chunk_ids: HashMap<u64, u64>,
+    pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+    pub flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]
@@ -388,7 +388,7 @@ impl LoadTaskWorker {
                 LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
                     let mut res: HashMap<u64, u64> = HashMap::new();
                     for (writer_id, chunk_id) in chunk_ids.drain() {
-                        if self.scheduler.get_handled_chunk(&writer_id) != chunk_id {
+                        if self.scheduler.get_flushed_chunk(&writer_id) < chunk_id {
                             res.insert(writer_id, chunk_id);
                         }
                     }
@@ -521,7 +521,7 @@ impl LoadTaskWorker {
                 })
                 .unwrap();
             });
-            while self.file_idx
+            if self.file_idx
                 > self.readers.len()
                     + self.reader_errs.len()
                     + self.unhandled_readers.len()
@@ -600,34 +600,38 @@ impl LoadTaskWorker {
         }
     }
 
+    fn flush_mem_buf(&mut self) {
+        info!(
+            "{} flush to local file on in_mem_size {}",
+            self.task_ctx.task_id, self.in_mem_size
+        );
+        let kv_pairs = mem::take(&mut self.kv_pairs);
+        let tx = self.file_tx.clone();
+        let task_ctx = self.task_ctx.clone();
+        let file_path = self.file_path(self.file_idx);
+        let in_mem_size = self.in_mem_size;
+        let handled_chunk_ids = self.scheduler.get_handled_chunks();
+        let file_idx = self.file_idx;
+        self.file_idx += 1;
+        self.scheduler.set_flushed_files(self.file_idx);
+        std::thread::spawn(move || {
+            let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
+            tx.send(UnhandleReader {
+                reader: res,
+                handled_chunk_ids,
+                file_idx,
+            })
+            .unwrap();
+        });
+    }
+
     fn flush(&mut self) -> Result<()> {
         if !self.reader_errs.is_empty() {
             return Err(self.reader_errs.pop().unwrap());
         }
 
         if !self.kv_pairs.is_empty() {
-            info!(
-                "{} flush to local file on in_mem_size {}",
-                self.task_ctx.task_id, self.in_mem_size
-            );
-            let kv_pairs = mem::take(&mut self.kv_pairs);
-            let tx = self.file_tx.clone();
-            let task_ctx = self.task_ctx.clone();
-            let file_path = self.file_path(self.file_idx);
-            let in_mem_size = self.in_mem_size;
-            let handled_chunk_ids = self.scheduler.get_handled_chunks();
-            let file_idx = self.file_idx;
-            self.file_idx += 1;
-            self.scheduler.set_flushed_files(self.file_idx);
-            std::thread::spawn(move || {
-                let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
-                tx.send(UnhandleReader {
-                    reader: res,
-                    handled_chunk_ids,
-                    file_idx,
-                })
-                .unwrap();
-            });
+            self.flush_mem_buf();
         }
         if self.readers.len() + self.reader_errs.len() < self.file_idx {
             let recv_count = self.file_idx
@@ -649,6 +653,8 @@ impl LoadTaskWorker {
     }
 
     fn build(&mut self, chunk_ids: HashMap<u64, u64>, compression_type: u8) -> Result<()> {
+        // to be compatible with old remote backend, we need to flush all kv pairs before build.
+        // TODO: remove it after all remote backend upgraded.
         self.flush()?;
 
         if !self.kv_pairs.is_empty() || self.readers.len() < self.file_idx {
