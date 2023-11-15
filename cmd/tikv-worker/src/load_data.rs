@@ -334,8 +334,7 @@ impl LoadDataManager {
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
-        let check_point =
-            LoadDataWorkerCheckPointMsg::new(task_ctx.clone());
+        let check_point = LoadDataWorkerCheckPointMsg::new(task_ctx.clone());
         let mut worker = LoadTaskWorker::new(
             self.config.clone(),
             self.ctx.clone(),

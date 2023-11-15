@@ -41,7 +41,7 @@ pub fn init_task(
         duplicated_entries: vec![],
     };
 
-    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, check_point_msg, handle_set,false);
+    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, check_point_msg, handle_set, false);
     let scheduler = worker.get_scheduler();
     std::thread::spawn(move || {
         worker.run();
