@@ -340,11 +340,11 @@ impl LoadTaskWorker {
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
         info!("[test-yjy] task_Dir:{:?}", task_dir.as_path());
         let state = Arc::new(Mutex::new(check_point_msg.state));
-        let check_point_store_arc = Arc::new(Mutex::new(LocalFileCheckPointStorage::new(
-            task_ctx.clone(),
-            check_point_msg.clone(),
-            Arc::clone(&state),
-        )));
+
+        let check_point_store =
+            LocalFileCheckPointStorage::new(check_point_msg.clone(), Arc::clone(&state));
+
+        let check_point_store_arc = Arc::new(Mutex::new(check_point_store));
         Self {
             config,
             ctx: context.clone(),
@@ -591,7 +591,7 @@ impl LoadTaskWorker {
         self.update_check_point(
             &mut check_point_store_guard,
             LoadDataWorkerState::AddedChunks,
-        );
+        )?;
 
         // If it's recover from check point, it need reload readers by check point.
         if self.is_recover {
@@ -604,7 +604,7 @@ impl LoadTaskWorker {
             chunk_ids.clone(),
             compression_type,
             self.task_ctx.clone(),
-        );
+        )?;
 
         let res = self.check_before_build(chunk_ids.clone(), &mut check_point_store_guard);
         match res {
@@ -617,7 +617,7 @@ impl LoadTaskWorker {
         self.update_check_point(
             &mut check_point_store_guard,
             LoadDataWorkerState::BuildingSST,
-        );
+        )?;
 
         if self.get_state() == LoadDataWorkerState::BuildingSST {
             let res = self.build_sst(
@@ -632,7 +632,7 @@ impl LoadTaskWorker {
             self.update_check_point(
                 &mut check_point_store_guard,
                 LoadDataWorkerState::IngestingSST,
-            );
+            )?;
         }
 
         if self.get_state() == LoadDataWorkerState::IngestingSST {
@@ -762,9 +762,9 @@ impl LoadTaskWorker {
             sst_metas.clone()
         );
         check_point_store_guard
-            .update_check_point_msg_sst_meta(sst_metas.clone(), self.task_ctx.clone());
+            .update_check_point_msg_sst_meta(sst_metas.clone(), self.task_ctx.clone())?;
         check_point_store_guard
-            .update_duplicated_entries(merge_iter.duplicated_entries, self.task_ctx.clone());
+            .update_duplicated_entries(merge_iter.duplicated_entries, self.task_ctx.clone())?;
 
         Ok(())
     }
@@ -972,7 +972,7 @@ impl LoadTaskWorker {
         }
         self.scheduler.set_finished(dup_entries);
         info!("{} finished ingest", self.task_ctx.task_id);
-        self.update_check_point(check_point_store_guard, LoadDataWorkerState::IngestedSST);
+        self.update_check_point(check_point_store_guard, LoadDataWorkerState::IngestedSST)?;
         Ok(())
     }
 
@@ -1407,7 +1407,7 @@ fn flush_to_local_file(
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
 
     // Update checkpoint.
-    check_point_store_guard.update_sst_file_info(path.clone(), kv_pairs.len(), task_ctx.clone());
+    check_point_store_guard.update_sst_file_info(path.clone(), kv_pairs.len(), task_ctx.clone())?;
 
     Ok(KvPairsReader::new(
         task_ctx.clone().start_ts,

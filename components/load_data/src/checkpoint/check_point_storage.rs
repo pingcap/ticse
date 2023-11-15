@@ -29,20 +29,29 @@ pub(crate) trait CheckPointStorage: Send {
         chunk_ids: Vec<u64>,
         compression_type: u8,
         tast_ctx: TaskContext,
-    );
-    fn update_check_point_msg_sst_meta(&mut self, sst_metas: Vec<SstMeta>, task_ctx: TaskContext);
+    ) -> Result<()>;
+    fn update_check_point_msg_sst_meta(
+        &mut self,
+        sst_metas: Vec<SstMeta>,
+        task_ctx: TaskContext,
+    ) -> Result<()>;
     fn update_duplicated_entries(
         &mut self,
         duplicated_entries: Vec<DuplicateEntry>,
         tast_ctx: TaskContext,
-    );
+    ) -> Result<()>;
     fn flush_check_point_msg_with_state(
         &mut self,
         task_ctx: TaskContext,
         new_state: LoadDataWorkerState,
     ) -> Result<()>;
     fn flush_check_point_msg(&mut self, task_ctx: TaskContext) -> Result<()>;
-    fn update_sst_file_info(&mut self, path: PathBuf, kv_count: usize, task_ctx: TaskContext);
+    fn update_sst_file_info(
+        &mut self,
+        path: PathBuf,
+        kv_count: usize,
+        task_ctx: TaskContext,
+    ) -> Result<()>;
     fn load_check_point_msg(&self) -> LoadDataWorkerCheckPointMsg;
 }
 
@@ -94,44 +103,24 @@ impl LocalFileCheckPointStorage {
         return task_key;
     }
     pub fn new(
-        task_ctx: TaskContext,
         check_point_msg: LoadDataWorkerCheckPointMsg,
         state: Arc<Mutex<LoadDataWorkerState>>,
     ) -> Self {
         let data_path = LocalFileCheckPointStorage::get_load_data_check_point_file_path();
         let file_name = LocalFileCheckPointStorage::get_file_name();
-        let mut store = LocalFileCheckPointStorage {
+        let store = LocalFileCheckPointStorage {
             data_path: data_path.clone(),
             file_name,
             check_point_state: state,
             check_point_msg,
         };
-
-        if !LocalFileCheckPointStorage::is_path_exists(
-            LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
-        ) {
-            LocalFileCheckPointStorage::init_data_dir(data_path.clone());
-        }
-
-        if !LocalFileCheckPointStorage::is_file_exists(
-            LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
-            LocalFileCheckPointStorage::get_file_name(),
-        ) {
-            store.flush_check_point_msg_with_state(task_ctx.clone(), LoadDataWorkerState::InitSST);
-        }
         info!("LocalFileCheckPointStorage new end .");
         return store;
     }
 
-    fn init_data_dir(data_path: PathBuf) {
-        match fs::create_dir_all(data_path) {
-            Ok(_) => {
-                println!("[test-yjy] init_data_dir success.")
-            }
-            Err(err) => {
-                println!("[test-yjy] init_data_dir error.{:?}", err)
-            }
-        }
+    fn init_data_dir(data_path: PathBuf) -> Result<()> {
+        fs::create_dir_all(data_path)?;
+        Ok(())
     }
 
     fn check_point_msg_to_binary(&self) -> Vec<u8> {
@@ -147,9 +136,25 @@ impl LocalFileCheckPointStorage {
         return deserialized;
     }
 
-    fn write_atomic_file(&self, content: &[u8]) -> Result<()> {
+    fn write_atomic_file(&mut self, content: &[u8]) -> Result<()> {
         // Get mutex lock.
         let _lock = FILE_LOCK.lock();
+
+        if !LocalFileCheckPointStorage::is_path_exists(
+            LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
+        ) {
+            LocalFileCheckPointStorage::init_data_dir(self.data_path.clone())?;
+        }
+
+        if !LocalFileCheckPointStorage::is_file_exists(
+            LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
+            LocalFileCheckPointStorage::get_file_name(),
+        ) {
+            self.flush_check_point_msg_with_state(
+                self.check_point_msg.task_context.clone(),
+                LoadDataWorkerState::InitSST,
+            )?;
+        }
 
         // Create temp file.
         let temp_file_name = format!("{}.tmp", self.file_name.clone());
@@ -227,34 +232,47 @@ impl CheckPointStorage for LocalFileCheckPointStorage {
         chunk_ids: Vec<u64>,
         compression_type: u8,
         tast_ctx: TaskContext,
-    ) {
+    ) -> Result<()> {
         self.check_point_msg.chunk_ids = chunk_ids;
         self.check_point_msg.compression = compression_type;
-        self.flush_check_point_msg(tast_ctx);
+        self.flush_check_point_msg(tast_ctx)?;
+        Ok(())
     }
 
-    fn update_check_point_msg_sst_meta(&mut self, sst_metas: Vec<SstMeta>, tast_ctx: TaskContext) {
+    fn update_check_point_msg_sst_meta(
+        &mut self,
+        sst_metas: Vec<SstMeta>,
+        tast_ctx: TaskContext,
+    ) -> Result<()> {
         self.check_point_msg.sst_metas = sst_metas;
-        self.flush_check_point_msg(tast_ctx);
+        self.flush_check_point_msg(tast_ctx)?;
+        Ok(())
     }
 
     fn update_duplicated_entries(
         &mut self,
         duplicated_entries: Vec<DuplicateEntry>,
         tast_ctx: TaskContext,
-    ) {
+    ) -> Result<()> {
         self.check_point_msg.duplicated_entries = duplicated_entries;
-        self.flush_check_point_msg(tast_ctx);
+        self.flush_check_point_msg(tast_ctx)?;
+        Ok(())
     }
 
-    fn update_sst_file_info(&mut self, path: PathBuf, kv_count: usize, tast_ctx: TaskContext) {
+    fn update_sst_file_info(
+        &mut self,
+        path: PathBuf,
+        kv_count: usize,
+        tast_ctx: TaskContext,
+    ) -> Result<()> {
         let file_info = SSTFileInfo { path, kv_count };
         self.check_point_msg.sst_file_infos.push(file_info);
         info!(
             "[check point] update sst_file_infos {:?}",
             self.check_point_msg.sst_file_infos.clone()
         );
-        self.flush_check_point_msg_with_state(tast_ctx, LoadDataWorkerState::AddingChunks);
+        self.flush_check_point_msg_with_state(tast_ctx, LoadDataWorkerState::AddingChunks)?;
+        Ok(())
     }
 
     fn flush_check_point_msg_with_state(
@@ -343,7 +361,7 @@ mod tests {
             encryption_key: None,
         };
         let check_point = LoadDataWorkerCheckPointMsg::new(task_ctx.clone());
-        let mut store = LocalFileCheckPointStorage::new(task_ctx.clone(), check_point, state);
+        let mut store = LocalFileCheckPointStorage::new(check_point, state);
         let mut loaddata_checkpoint_msg = store.load_check_point_msg();
         store.flush_check_point_msg_with_state(task_ctx.clone(), expect_state);
         loaddata_checkpoint_msg = store.load_check_point_msg();
