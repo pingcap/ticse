@@ -653,8 +653,8 @@ impl LoadTaskWorker {
     }
 
     fn build(&mut self, chunk_ids: HashMap<u64, u64>, compression_type: u8) -> Result<()> {
-        // to be compatible with old remote backend, we need to flush all kv pairs before build.
-        // TODO: remove it after all remote backend upgraded.
+        // to be compatible with old remote backend, we need to flush all kv pairs
+        // before build. TODO: remove it after all remote backend upgraded.
         self.flush()?;
 
         if !self.kv_pairs.is_empty() || self.readers.len() < self.file_idx {
