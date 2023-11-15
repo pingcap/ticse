@@ -41,7 +41,7 @@ pub fn init_task(
         sst_file_infos: vec![],
     };
 
-    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, check_point_msg, handle_set);
+    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, check_point_msg, handle_set,false);
     let scheduler = worker.get_scheduler();
     std::thread::spawn(move || {
         worker.run();

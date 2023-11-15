@@ -15,6 +15,7 @@ use crate::{
     task::{LoadDataStateMachine, LoadDataWorkerState, TaskContext},
     Error,
 };
+use crate::kv::DuplicateEntry;
 
 const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA";
 pub const CHECKPOINT_PATH_PREFIX: &str = "load_data_checkpoint";
@@ -24,9 +25,9 @@ lazy_static::lazy_static! {
 // CheckPointStorage is the interface for check point persistence.
 pub(crate) trait CheckPointStorage: Send {
     fn create_check_point_msg(&mut self);
-
     fn update_check_point_build_msg(&mut self, chunk_ids: Vec<u64>, compression_type: u8);
     fn update_check_point_msg_sst_meta(&mut self, sst_metas: Vec<SstMeta>);
+    fn update_duplicated_entries(&mut self,duplicated_entries:Vec<DuplicateEntry>);
 
     fn flush_check_point_msg(&mut self, task_ctx: TaskContext, new_state: LoadDataWorkerState);
 
@@ -44,6 +45,7 @@ pub struct LoadDataWorkerCheckPointMsg {
     pub state: LoadDataWorkerState,
     pub sst_metas: Vec<SstMeta>,
     pub sst_file_infos: Vec<SSTFileInfo>,
+    pub duplicated_entries:Vec<DuplicateEntry>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -62,6 +64,7 @@ impl LoadDataWorkerCheckPointMsg {
             state: LoadDataWorkerState::InitSST,
             sst_metas: vec![],
             sst_file_infos: vec![],
+            duplicated_entries: vec![],
         }
     }
 }
@@ -71,7 +74,7 @@ pub struct LocalFileCheckPointStorage {
     file_name: String,
     task_ctx: TaskContext,
     pub check_point_machine: Arc<Mutex<LoadDataStateMachine>>,
-    check_point_msg: LoadDataWorkerCheckPointMsg,
+    pub check_point_msg: LoadDataWorkerCheckPointMsg,
 }
 
 impl LocalFileCheckPointStorage {
@@ -121,13 +124,13 @@ impl LocalFileCheckPointStorage {
 
     fn check_point_msg_to_binary(&self) -> Vec<u8> {
         let res = serde_json::to_string(&self.check_point_msg.clone()).unwrap();
-        println!("[test-yjy] read check point {}", res);
+        println!("[test-yjy] will write check point {}", res);
         let res_bytes = res.as_bytes();
         return res_bytes.to_owned();
     }
 
     pub fn binary_to_check_point(json_str: &str) -> LoadDataWorkerCheckPointMsg {
-        println!("json_string {}", json_str);
+        println!("read check point {}", json_str);
         let deserialized: LoadDataWorkerCheckPointMsg = serde_json::from_str(json_str).unwrap();
         return deserialized;
     }
@@ -264,6 +267,10 @@ impl CheckPointStorage for LocalFileCheckPointStorage {
         self.check_point_msg.sst_metas = sst_metas;
     }
 
+    fn update_duplicated_entries(&mut self, duplicated_entries: Vec<DuplicateEntry>) {
+        self.check_point_msg.duplicated_entries=duplicated_entries;
+    }
+
     fn flush_check_point_msg(&mut self, task_ctx: TaskContext, new_state: LoadDataWorkerState) {
         info!(
             "[check point] will trans state from {:?} to {:?}",
@@ -293,7 +300,7 @@ impl CheckPointStorage for LocalFileCheckPointStorage {
         let file_info = SSTFileInfo { path, kv_count };
         self.check_point_msg.sst_file_infos.push(file_info);
         info!(
-            "[check point] update file path {:?}",
+            "[check point] update sst_file_infos {:?}",
             self.check_point_msg.sst_file_infos.clone()
         );
     }
@@ -366,6 +373,7 @@ mod tests {
             state: LoadDataWorkerState::InitSST,
             sst_metas: vec![],
             sst_file_infos: vec![],
+            duplicated_entries: vec![],
         };
         let mut store =
             LocalFileCheckPointStorage::new(task_ctx.clone(), check_point, state_machine);

@@ -239,7 +239,6 @@ impl LoadDataManager {
             max_in_mem_size,
             master_key,
         };
-
         Self {
             running_tasks: Arc::new(dashmap::DashMap::default()),
             config,
@@ -262,7 +261,7 @@ impl LoadDataManager {
             let check_point_msg =
                 LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
             info!("[check point] file exists {}", file_data);
-            self.init_task_by_check_point(check_point_msg.clone());
+            self.exec_task_by_check_point(check_point_msg.clone());
 
             self.build(
                 check_point_msg.clone().task_id.as_str(),
@@ -313,16 +312,17 @@ impl LoadDataManager {
         self.running_tasks.contains_key(task_id)
     }
 
-    pub(crate) fn init_task_by_check_point(&self, check_point_msg: LoadDataWorkerCheckPointMsg) {
+    pub(crate) fn exec_task_by_check_point(&self, check_point_msg: LoadDataWorkerCheckPointMsg) {
         let task_context = check_point_msg.task_context.clone();
-        let mut handle_set: HashSet<u64> = HashSet::new();
-        handle_set.extend(check_point_msg.clone().chunk_ids);
+        let mut chunk_ids: HashSet<u64> = HashSet::new();
+        chunk_ids.extend(check_point_msg.clone().chunk_ids);
         let mut worker = LoadTaskWorker::new(
             self.config.clone(),
             self.ctx.clone(),
             task_context.clone(),
             check_point_msg.clone(),
-            handle_set,
+            chunk_ids,
+            true,
         );
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
@@ -342,6 +342,7 @@ impl LoadDataManager {
             task_ctx.clone(),
             check_point,
             HashSet::new(),
+            false,
         );
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
