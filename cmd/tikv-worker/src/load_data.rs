@@ -121,7 +121,6 @@ pub(crate) async fn handle_load_data(
                     match serde_json::from_slice::<Vec<u64>>(&body) {
                         Ok(chunk_ids) => {
                             manager.build(&task_id, &compression, chunk_ids.clone());
-                            info!("[test-yjy] show chunk_ids:{:?}", chunk_ids.clone());
                             Ok(make_response(StatusCode::OK, ""))
                         }
                         Err(err) => {

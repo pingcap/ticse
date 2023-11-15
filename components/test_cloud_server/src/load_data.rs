@@ -30,7 +30,7 @@ pub fn init_task(
         key_prefix: vec![],
         encryption_key: None,
     };
-    let handle_set = HashSet::new();
+    let handled_chunks = HashSet::new();
     let check_point_msg = LoadDataWorkerCheckPointMsg {
         task_context: task_ctx.clone(),
         compression: 0,
@@ -41,7 +41,14 @@ pub fn init_task(
         duplicated_entries: vec![],
     };
 
-    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, check_point_msg, handle_set, false);
+    let mut worker = LoadTaskWorker::new(
+        config,
+        ctx,
+        task_ctx,
+        check_point_msg,
+        handled_chunks,
+        false,
+    );
     let scheduler = worker.get_scheduler();
     std::thread::spawn(move || {
         worker.run();

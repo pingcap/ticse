@@ -320,7 +320,7 @@ impl LoadTaskWorker {
         context: LoadDataContext,
         task_ctx: TaskContext,
         check_point_msg: LoadDataWorkerCheckPointMsg,
-        handle_set: HashSet<u64>,
+        handled_chunks: HashSet<u64>,
         is_recover: bool,
     ) -> Self {
         let (sender, receiver) = tikv_util::mpsc::unbounded();
@@ -357,7 +357,7 @@ impl LoadTaskWorker {
             reader_errs: vec![],
             scheduler,
             receiver,
-            handled_chunks: handle_set,
+            handled_chunks,
             cached_file_ids: vec![],
             file_tx,
             file_rx,
