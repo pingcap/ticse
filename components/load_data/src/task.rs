@@ -73,13 +73,13 @@ pub struct LoadTaskWorker {
     reader_errs: Vec<Error>,
     scheduler: LoadTaskScheduler,
     receiver: Receiver<LoadTaskMsg>,
-    unhandled_readers: Vec<UnhandleReader>,
+    unhandled_readers: Vec<UnhandledReader>,
     cached_file_ids: Vec<u64>,
-    file_tx: Sender<UnhandleReader>,
-    file_rx: Receiver<UnhandleReader>,
+    file_tx: Sender<UnhandledReader>,
+    file_rx: Receiver<UnhandledReader>,
 }
 
-pub struct UnhandleReader {
+pub struct UnhandledReader {
     pub reader: Result<KvPairsReader>,
     pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     pub file_idx: usize, // used to keep readers in order as kv pairs are flush asynchronously.
@@ -514,7 +514,7 @@ impl LoadTaskWorker {
             self.scheduler.set_flushed_files(self.file_idx);
             std::thread::spawn(move || {
                 let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
-                tx.send(UnhandleReader {
+                tx.send(UnhandledReader {
                     reader: res,
                     handled_chunk_ids,
                     file_idx,
@@ -616,7 +616,7 @@ impl LoadTaskWorker {
         self.scheduler.set_flushed_files(self.file_idx);
         std::thread::spawn(move || {
             let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
-            tx.send(UnhandleReader {
+            tx.send(UnhandledReader {
                 reader: res,
                 handled_chunk_ids,
                 file_idx,
