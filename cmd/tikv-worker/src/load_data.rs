@@ -11,8 +11,8 @@ use kvengine::{
     table::sstable::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
 };
 use load_data::task::{
-    LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
-    LoadTaskWorker, TaskContext, WriterState, FlushResult,
+    FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
+    LoadTaskWorker, TaskContext, WriterState,
 };
 use pd_client::PdClient;
 use serde_json::{Result, Value};

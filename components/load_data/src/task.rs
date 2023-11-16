@@ -382,7 +382,7 @@ impl LoadTaskWorker {
                         warn!("task {} is canceled, do not build", self.task_ctx.task_id);
                         flush_res.error = self.scheduler.error_msg();
                         cb(flush_res);
-                        continue
+                        continue;
                     }
                     if self.scheduler.is_finished() {
                         warn!("task {} is finished, skip flush", self.task_ctx.task_id);
