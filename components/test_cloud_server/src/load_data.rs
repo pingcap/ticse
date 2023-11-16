@@ -110,8 +110,8 @@ where
             );
             let (cb, fut) = tikv_util::future::paired_future_callback();
             scheduler.sender.send(LoadTaskMsg::Flush { cb }).unwrap();
-            let flushed_chunks = block_on(fut).unwrap();
-            flushed_chunks.eq(&chunk_ids)
+            let flushed_res = block_on(fut).unwrap();
+            flushed_res.error.is_empty() && flushed_res.flushed_chunk_ids.eq(&chunk_ids)
         },
         timeout.as_secs() as usize,
     );

@@ -12,7 +12,7 @@ use kvengine::{
 };
 use load_data::task::{
     LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
-    LoadTaskWorker, TaskContext, WriterState,
+    LoadTaskWorker, TaskContext, WriterState, FlushResult,
 };
 use pd_client::PdClient;
 use serde_json::{Result, Value};
@@ -128,8 +128,8 @@ pub(crate) async fn handle_load_data(
                 if !manager.has_task(&task_id) {
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
-                    let flushed_chunks = manager.flush(&task_id).await;
-                    let json = serde_json::to_string(&flushed_chunks).unwrap();
+                    let flush_res = manager.flush(&task_id).await;
+                    let json = serde_json::to_string(&flush_res).unwrap();
                     Ok(Response::builder()
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(json.into())
@@ -324,7 +324,7 @@ impl LoadDataManager {
             .unwrap();
     }
 
-    pub(crate) async fn flush(&self, task_id: &str) -> HashMap<u64, u64> {
+    pub(crate) async fn flush(&self, task_id: &str) -> FlushResult {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
         let (cb, fut) = tikv_util::future::paired_future_callback();
         scheduler.sender.send(LoadTaskMsg::Flush { cb }).unwrap();

@@ -96,7 +96,7 @@ pub enum LoadTaskMsg {
         compression_type: u8,
     },
     Flush {
-        cb: Box<dyn FnOnce(HashMap<u64, u64>) + Send>,
+        cb: Box<dyn FnOnce(FlushResult) + Send>,
     },
     Cleanup,
     QueryUnhandledChunks {
@@ -119,6 +119,14 @@ pub struct WritersStates {
 pub struct WriterState {
     pub handled_chunk_id: u64,
     pub flushed_chunk_id: u64,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct FlushResult {
+    pub flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+    pub error: String,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]
@@ -369,20 +377,27 @@ impl LoadTaskWorker {
                     continue;
                 }
                 LoadTaskMsg::Flush { cb } => {
+                    let mut flush_res = FlushResult::default();
                     if self.scheduler.is_canceled() {
-                        warn!("task {} is canceled, do not flush", self.task_ctx.task_id);
-                        continue;
+                        warn!("task {} is canceled, do not build", self.task_ctx.task_id);
+                        flush_res.error = self.scheduler.error_msg();
+                        cb(flush_res);
+                        continue
                     }
                     if self.scheduler.is_finished() {
                         warn!("task {} is finished, skip flush", self.task_ctx.task_id);
+                        flush_res.error = self.scheduler.error_msg();
+                        flush_res.flushed_chunk_ids = self.scheduler.get_flushed_chunks();
+                        cb(flush_res);
                         continue;
                     }
                     if let Err(err) = self.flush() {
                         error!("flush failed {:?}", err);
                         self.scheduler.cancel(err.to_string());
                     }
-                    let flushed_chunks = self.scheduler.get_flushed_chunks();
-                    cb(flushed_chunks);
+                    flush_res.error = self.scheduler.error_msg();
+                    flush_res.flushed_chunk_ids = self.scheduler.get_flushed_chunks();
+                    cb(flush_res);
                     continue;
                 }
                 LoadTaskMsg::Cleanup => {
