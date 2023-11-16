@@ -4,7 +4,6 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
-use futures::executor::block_on;
 use http::{header, Method, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
@@ -129,7 +128,7 @@ pub(crate) async fn handle_load_data(
                 if !manager.has_task(&task_id) {
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
-                    let flushed_chunks = manager.flush(&task_id);
+                    let flushed_chunks = manager.flush(&task_id).await;
                     let json = serde_json::to_string(&flushed_chunks).unwrap();
                     Ok(Response::builder()
                         .header(header::CONTENT_TYPE, "application/json")
@@ -325,11 +324,11 @@ impl LoadDataManager {
             .unwrap();
     }
 
-    pub(crate) fn flush(&self, task_id: &str) -> HashMap<u64, u64> {
+    pub(crate) async fn flush(&self, task_id: &str) -> HashMap<u64, u64> {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
         let (cb, fut) = tikv_util::future::paired_future_callback();
         scheduler.sender.send(LoadTaskMsg::Flush { cb }).unwrap();
-        block_on(fut).unwrap()
+        fut.await.unwrap()
     }
 
     pub(crate) fn put_chunk(
