@@ -182,7 +182,7 @@ impl LoadDataWorkerState {
         true
     }
     pub fn check_state(&self, new_state: LoadDataWorkerState) -> bool {
-        let expert_state=self.get_next_state();
+        let expert_state = self.get_next_state();
 
         if *self == new_state {
             info!(
@@ -212,24 +212,12 @@ impl LoadDataWorkerState {
 
     fn get_next_state(&self) -> LoadDataWorkerState {
         match self {
-            LoadDataWorkerState::InitSst => {
-                LoadDataWorkerState::AddingChunks
-            }
-            LoadDataWorkerState::AddingChunks => {
-                LoadDataWorkerState::AddedChunks
-            }
-            LoadDataWorkerState::AddedChunks => {
-                LoadDataWorkerState::BuildingSst
-            }
-            LoadDataWorkerState::BuildingSst => {
-                LoadDataWorkerState::IngestingSst
-            }
-            LoadDataWorkerState::IngestingSst => {
-                LoadDataWorkerState::IngestedSst
-            }
-            LoadDataWorkerState::IngestedSst => {
-                LoadDataWorkerState::IngestedSst
-            }
+            LoadDataWorkerState::InitSst => LoadDataWorkerState::AddingChunks,
+            LoadDataWorkerState::AddingChunks => LoadDataWorkerState::AddedChunks,
+            LoadDataWorkerState::AddedChunks => LoadDataWorkerState::BuildingSst,
+            LoadDataWorkerState::BuildingSst => LoadDataWorkerState::IngestingSst,
+            LoadDataWorkerState::IngestingSst => LoadDataWorkerState::IngestedSst,
+            LoadDataWorkerState::IngestedSst => LoadDataWorkerState::IngestedSst,
         }
     }
 }
@@ -562,7 +550,7 @@ impl LoadTaskWorker {
 
     fn recover_readers(
         &mut self,
-        check_point_store_guard: &MutexGuard<'_,LocalFileCheckPointStorage>,
+        check_point_store_guard: &MutexGuard<'_, LocalFileCheckPointStorage>,
     ) {
         let msg = check_point_store_guard.load_check_point_msg();
         let paths = msg.sst_file_infos;
@@ -606,7 +594,7 @@ impl LoadTaskWorker {
         )?;
 
         if self.get_state() == LoadDataWorkerState::BuildingSst {
-           self.build_sst(
+            self.build_sst(
                 &mut check_point_store_guard,
                 &mut sst_metas,
                 compression_type,
@@ -636,7 +624,7 @@ impl LoadTaskWorker {
     fn check_before_build(
         &mut self,
         chunk_ids: Vec<u64>,
-        check_point_store_guard: &mut MutexGuard<'_,LocalFileCheckPointStorage>,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
     ) -> Result<()> {
         for id in chunk_ids {
             if !self.handled_chunks.contains(&id) {
@@ -675,7 +663,7 @@ impl LoadTaskWorker {
 
     fn build_sst(
         &mut self,
-        check_point_store_guard: &mut MutexGuard<'_,LocalFileCheckPointStorage>,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
         sst_metas: &mut Vec<SstMeta>,
         compression_type: u8,
     ) -> Result<()> {
@@ -753,7 +741,7 @@ impl LoadTaskWorker {
 
     fn update_check_point(
         &mut self,
-        check_point_store_guard: &mut MutexGuard<'_,LocalFileCheckPointStorage>,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
         new_state: LoadDataWorkerState,
     ) -> Result<()> {
         info!("[test-yjy] update_check_point01");
@@ -916,7 +904,7 @@ impl LoadTaskWorker {
         &mut self,
         mut sst_metas: Vec<SstMeta>,
         dup_entries: Vec<DuplicateEntry>,
-        check_point_store_guard: &mut MutexGuard<'_,LocalFileCheckPointStorage>,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
     ) -> Result<()> {
         if sst_metas.is_empty() {
             info!("[check point]sst_meta empty");
@@ -1348,7 +1336,7 @@ fn flush_to_local_file(
     task_ctx: TaskContext,
     path: PathBuf,
     in_mem_size: usize,
-    check_point_store_guard: &mut MutexGuard<'_,LocalFileCheckPointStorage>,
+    check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
 ) -> Result<KvPairsReader> {
     kv_pairs.sort_by(|a, b| a.key.cmp(&b.key));
     let file = fs::OpenOptions::new()
@@ -1505,20 +1493,29 @@ mod tests {
 
     #[test]
     fn test_load_data_worker_state() {
-        // let mut sm =  {
-        //     state: LoadDataWorkerState::BuildingSST,
-        // };
-        // assert_eq!(LoadDataWorkerState::BuildingSST, sm.state);
-        // sm.transition(LoadDataWorkerState::UploadedSST);
-        // print!("[test]{:?}", sm.state);
-        // assert_eq!(LoadDataWorkerState::UploadedSST, sm.state);
-        // sm.transition(LoadDataWorkerState::IngestingSST);
-        // assert_eq!(LoadDataWorkerState::IngestingSST, sm.state);
-        // sm.transition(LoadDataWorkerState::IngestedSST);
-        // assert_eq!(LoadDataWorkerState::IngestedSST, sm.state);
-        let mut state=LoadDataWorkerState::InitSst;
-        let is_succ=state.transition(LoadDataWorkerState::InitSst);
-        assert_eq!(true,is_succ);
+        let mut state = LoadDataWorkerState::InitSst;
+        let is_succ = state.transition(LoadDataWorkerState::InitSst);
+        assert_eq!(true, is_succ);
 
+        let is_succ = state.transition(LoadDataWorkerState::AddingChunks);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::AddedChunks);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::BuildingSst);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::IngestingSst);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::IngestedSst);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::IngestedSst);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::IngestingSst);
+        assert_eq!(false, is_succ);
     }
 }

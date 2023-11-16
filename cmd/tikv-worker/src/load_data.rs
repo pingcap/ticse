@@ -328,8 +328,7 @@ impl LoadDataManager {
             worker.run();
         });
         scheduler.set_thread_handle(thread_handle);
-        self.running_tasks
-            .insert(task_context.task_id, scheduler);
+        self.running_tasks.insert(task_context.task_id, scheduler);
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
@@ -347,8 +346,7 @@ impl LoadDataManager {
             worker.run();
         });
         scheduler.set_thread_handle(thread_handle);
-        self.running_tasks
-            .insert(task_ctx.task_id, scheduler);
+        self.running_tasks.insert(task_ctx.task_id, scheduler);
     }
 
     fn compression_num_to_str(compression_type: u8) -> &'static str {

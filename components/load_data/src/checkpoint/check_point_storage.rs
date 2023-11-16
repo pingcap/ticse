@@ -155,7 +155,7 @@ impl LocalFileCheckPointStorage {
     }
 
     fn get_file_path(&self) -> PathBuf {
-         LocalFileCheckPointStorage::get_load_data_file_path(
+        LocalFileCheckPointStorage::get_load_data_file_path(
             self.data_path.clone(),
             self.file_name.clone(),
         )
@@ -344,7 +344,9 @@ mod tests {
         };
         let check_point = LoadDataWorkerCheckPointMsg::new(task_ctx.clone());
         let mut store = LocalFileCheckPointStorage::new(check_point, state);
-        store.flush_check_point_msg_with_state(task_ctx, expect_state).unwrap();
+        store
+            .flush_check_point_msg_with_state(task_ctx.clone(), expect_state)
+            .unwrap();
         let loaddata_checkpoint_msg = store.load_check_point_msg();
         let res_task_id = loaddata_checkpoint_msg.task_context.task_id;
 
@@ -357,6 +359,60 @@ mod tests {
             expect_state, loaddata_checkpoint_msg.state,
             "case {:?}: {:?}",
             expect_state, loaddata_checkpoint_msg.state
+        );
+
+        let chunk_ids = vec![1, 2, 3];
+        let compression_type = 1;
+
+        // update_check_point_build_msg
+        store
+            .update_check_point_build_msg(chunk_ids.clone(), compression_type, task_ctx.clone())
+            .unwrap();
+        let loaddata_checkpoint_msg = store.load_check_point_msg();
+        assert_eq!(chunk_ids, loaddata_checkpoint_msg.chunk_ids);
+        assert_eq!(compression_type, loaddata_checkpoint_msg.compression);
+
+        // update_check_point_msg_sst_meta
+        let smallest = vec![1, 2, 3];
+        let biggest = vec![4, 5, 6];
+
+        let sst_meta = SstMeta {
+            id: 1,
+            smallest,
+            biggest,
+            size: 3,
+            keys: 3,
+        };
+
+        let sst_metas = vec![sst_meta.clone()];
+        store
+            .update_check_point_msg_sst_meta(sst_metas, task_ctx.clone())
+            .unwrap();
+        let loaddata_checkpoint_msg = store.load_check_point_msg();
+        assert_eq!(sst_meta, loaddata_checkpoint_msg.sst_metas[0]);
+
+        // update_duplicated_entries
+        let key = "test_key".to_string();
+        let values = vec!["value1".to_string(), "value2".to_string()];
+        let entry = DuplicateEntry { key, values };
+        let entries = vec![entry.clone()];
+        store
+            .update_duplicated_entries(entries, task_ctx.clone())
+            .unwrap();
+        let loaddata_checkpoint_msg = store.load_check_point_msg();
+        assert_eq!(entry, loaddata_checkpoint_msg.duplicated_entries[0]);
+
+        // update_sst_file_info
+        let path = Path::new("test_path").to_path_buf();
+        let kv_count = 1;
+        store
+            .update_sst_file_info(path.clone(), kv_count, task_ctx)
+            .unwrap();
+        let loaddata_checkpoint_msg = store.load_check_point_msg();
+        assert_eq!(path, loaddata_checkpoint_msg.sst_file_infos[0].path);
+        assert_eq!(
+            kv_count.clone(),
+            loaddata_checkpoint_msg.sst_file_infos[0].kv_count
         );
     }
 }
