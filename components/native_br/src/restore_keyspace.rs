@@ -54,6 +54,7 @@ use crate::{
         Error::{KeyspaceInnerKeyOffNotEnabled, MetaNotFound, RetryLimitExceeded},
         Result,
     },
+    lock::LockResolver,
     restore::RestoreConfig,
     step,
     tiflash::remove_tiflash_replia_of_keyspace,
@@ -67,6 +68,8 @@ const RESTORE_KEYSPACE_MAX_RETRY: usize = 20;
 
 const REPLICAS: usize = 3; // Number of replicas for each region.
 const QUORUM_REPLICAS: usize = REPLICAS / 2 + 1; // Number of replicas to form a quorum.
+
+const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoredKeyspace {
@@ -102,6 +105,7 @@ pub enum RestoreStep {
     RemoveTiFlashReplicas,
     LoadBackupMeta,
     ExtractBackupShards,
+    ResolveLocks,
     FlushShards,
     TruncateTs,
     SplitRegions,
@@ -269,7 +273,24 @@ pub fn restore_keyspace(
         cluster.shards_count()
     );
 
-    // trigger initial flush & flush mem-table to S3
+    // Resolve locks
+    // In order to avoid data inconsistency, it is necessary to commit all locks of
+    // secondary keys of a committed transaction that are in the backup.
+    // If this is not done, uncommitted secondary keys may be dropped when the
+    // committed record of primary key is compacted after restoration.
+    // This is likely to happen because the timestamp of restored data is generally
+    // smaller than the GC safepoint at that time.
+    reporter.report_step(RestoreStep::ResolveLocks);
+    let lock_resolver = LockResolver::new(
+        &keyspace_tag,
+        cluster.get_kvengine(),
+        truncate_ts,
+        RESOLVE_LOCKS_BATCH_SIZE,
+    );
+    runtime.block_on(lock_resolver.resolve_locks())?;
+    step!("Keyspace {keyspace_tag} resolve locks");
+
+    // Trigger initial flush & flush mem-table to S3
     // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
     reporter.report_step(RestoreStep::FlushShards);
     let flush_cnt = cluster.flush_shards()?;
