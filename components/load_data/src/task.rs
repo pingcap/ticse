@@ -394,6 +394,27 @@ impl LoadTaskWorker {
         self.scheduler.clone()
     }
 
+    pub fn set_encryption_key(&mut self, first_key: Bytes) -> Result<()> {
+        if self.task_ctx.inner_key_off.is_none() {
+            let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
+                self.ctx.pd.clone(),
+                first_key.chunk(),
+                GET_SHARD_META_TIMEOUT,
+            ))?;
+            let snapshot = shard_meta.get_snapshot();
+            self.task_ctx.inner_key_off = Some(snapshot.inner_key_off as usize);
+            self.task_ctx.key_prefix = first_key.slice(..snapshot.inner_key_off as usize).to_vec();
+            self.task_ctx.encryption_key =
+                get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
+                    self.ctx
+                        .master_key
+                        .decrypt_encryption_key(&exported_key)
+                        .unwrap()
+                });
+        }
+        Ok(())
+    }
+
     pub(crate) fn handle_add_chunk(&mut self, chunk_id: u64, chunk_data: Bytes) -> Result<()> {
         info!("handle add chunk {}, len {}", chunk_id, chunk_data.len());
         if self.handled_chunks.contains(&chunk_id) {
@@ -421,26 +442,13 @@ impl LoadTaskWorker {
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         self.handled_chunks.insert(chunk_id);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
-        check_point_store_guard.update_handled_chunks(chunk_id, self.task_ctx.clone())?;
+        check_point_store_guard.update_handled_chunks(chunk_id)?;
 
         if self.task_ctx.inner_key_off.is_none() {
             let key_len = (&chunk_data[0..]).get_u16_le();
             let first_key = chunk_data.slice(2..2 + key_len as usize);
-            let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
-                self.ctx.pd.clone(),
-                first_key.chunk(),
-                GET_SHARD_META_TIMEOUT,
-            ))?;
-            let snapshot = shard_meta.get_snapshot();
-            self.task_ctx.inner_key_off = Some(snapshot.inner_key_off as usize);
-            self.task_ctx.key_prefix = first_key.slice(..snapshot.inner_key_off as usize).to_vec();
-            self.task_ctx.encryption_key =
-                get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
-                    self.ctx
-                        .master_key
-                        .decrypt_encryption_key(&exported_key)
-                        .unwrap()
-                });
+            self.set_encryption_key(first_key.clone())?;
+            check_point_store_guard.check_point_msg.first_key = first_key;
         }
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let mut offset = 0;
@@ -585,15 +593,13 @@ impl LoadTaskWorker {
             let check_point_ctx = check_point_store_guard.load_check_point_msg();
             info!("[check point ] recover readers");
             self.recover_readers(check_point_ctx.clone());
+            self.set_encryption_key(check_point_ctx.first_key)?;
             self.handled_chunks = check_point_ctx.handled_chunks;
         }
 
         // Check point: Update chunk_ids and compression_type to check point.
-        check_point_store_guard.update_check_point_build_msg(
-            chunk_ids.clone(),
-            compression_type,
-            self.task_ctx.clone(),
-        )?;
+        check_point_store_guard
+            .update_check_point_build_msg(chunk_ids.clone(), compression_type)?;
 
         // Check the condition before build sst，and flush cache to local file.
         self.check_before_build(chunk_ids, &mut check_point_store_guard)?;
@@ -734,10 +740,8 @@ impl LoadTaskWorker {
             );
         }
         info!("{} finish build", self.task_ctx.task_id);
-        check_point_store_guard
-            .update_check_point_msg_sst_meta(sst_metas.clone(), self.task_ctx.clone())?;
-        check_point_store_guard
-            .update_duplicated_entries(merge_iter.duplicated_entries, self.task_ctx.clone())?;
+        check_point_store_guard.update_check_point_msg_sst_meta(sst_metas.clone())?;
+        check_point_store_guard.update_duplicated_entries(merge_iter.duplicated_entries)?;
 
         Ok(())
     }
@@ -747,8 +751,7 @@ impl LoadTaskWorker {
         check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
         new_state: LoadDataWorkerState,
     ) -> Result<()> {
-        check_point_store_guard
-            .flush_check_point_msg_with_state(self.task_ctx.clone(), new_state)?;
+        check_point_store_guard.flush_check_point_msg_with_state(new_state)?;
         Ok(())
     }
 
@@ -1373,7 +1376,7 @@ fn flush_to_local_file(
     let file = fs::File::open(path.clone())?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
     // Update checkpoint.
-    check_point_store_guard.update_sst_file_info(path, kv_pairs.len(), task_ctx.clone())?;
+    check_point_store_guard.update_sst_file_info(path, kv_pairs.len())?;
 
     Ok(KvPairsReader::new(
         task_ctx.clone().start_ts,

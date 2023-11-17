@@ -267,7 +267,7 @@ impl LoadDataManager {
             self.exec_task_by_check_point(check_point_msg.clone());
 
             self.build(
-                check_point_msg.clone().task_context.task_id.as_str(),
+                check_point_msg.clone().task_id.as_str(),
                 LoadDataManager::compression_num_to_str(check_point_msg.clone().compression),
                 check_point_msg.chunk_ids,
             );
@@ -316,7 +316,14 @@ impl LoadDataManager {
     }
 
     pub(crate) fn exec_task_by_check_point(&self, check_point_msg: LoadDataCheckPointCtx) {
-        let task_context = check_point_msg.task_context.clone();
+        let task_context = TaskContext {
+            task_id: check_point_msg.clone().task_id,
+            start_ts: check_point_msg.start_ts,
+            commit_ts: check_point_msg.commit_ts,
+            inner_key_off: None,
+            key_prefix: vec![],
+            encryption_key: None,
+        };
         let mut chunk_ids: HashSet<u64> = HashSet::new();
         chunk_ids.extend(check_point_msg.clone().chunk_ids);
         let mut worker = LoadTaskWorker::new(
@@ -330,6 +337,7 @@ impl LoadDataManager {
         let thread_handle = std::thread::spawn(move || {
             worker.run();
         });
+
         scheduler.set_thread_handle(thread_handle);
         self.running_tasks.insert(task_context.task_id, scheduler);
     }
