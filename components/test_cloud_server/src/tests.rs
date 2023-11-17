@@ -47,6 +47,9 @@ fn it_works() {
     client.try_put_kv(150..300, i_to_key, prefixed_i_to_val("no".to_string()), CommitAction::NoCommit).unwrap();
     client.verify_data_with_ref_store();
 
+    client.try_del_kv(100..200, i_to_key, CommitAction::AsyncCommitSecondaryKeys(Duration::MAX)).unwrap();
+    client.verify_data_with_ref_store();
+
     cluster.stop();
 }
 

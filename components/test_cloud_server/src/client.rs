@@ -49,6 +49,8 @@ use crate::{
     txnlock::lock_resolver::{LockResolver, ResolveLocksOptions},
 };
 
+const MAX_WAIT_LOCK_DURATION: Duration = Duration::from_millis(500);
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Other error {0}")]
@@ -265,6 +267,13 @@ impl ClusterClient {
     where
         F: Fn(usize) -> Vec<u8>,
     {
+        self.try_del_kv(rng, gen_key, CommitAction::SyncCommit).unwrap();
+    }
+
+    pub fn try_del_kv<F>(&mut self, rng: Range<usize>, gen_key: F, commit_action: CommitAction) -> Result<()>
+    where
+        F: Fn(usize) -> Vec<u8>,
+    {
         let start_key = gen_key(rng.start);
         let start_ts = self.get_ts();
 
@@ -276,11 +285,19 @@ impl ClusterClient {
             mutations.push(m)
         }
         let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
-        self.kv_prewrite(mutations.clone(), start_key, start_ts);
+        self.kv_prewrite(mutations.clone(), start_key.clone(), start_ts);
         let commit_ts = self.get_ts();
-        self.kv_commit(keys, start_ts, commit_ts);
+
+        match commit_action {
+            CommitAction::NoCommit => {
+                return Ok(());
+            }
+            commit_action => self.kv_commit_ext(keys, start_ts, commit_ts, start_key, commit_action),
+        }
+
         self.del_kv_in_ref_store(mutations);
         self.set_max_ts(commit_ts.into_inner());
+        Ok(())
     }
 
     fn del_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
@@ -344,24 +361,10 @@ impl ClusterClient {
         let commit_ts = self.get_ts();
 
         match commit_action {
-            CommitAction::SyncCommit => {
-                self.kv_commit(keys, start_ts, commit_ts);
-            }
-            CommitAction::AsyncCommitSecondaryKeys(delay) => {
-                self.kv_commit(vec![start_key], start_ts, commit_ts);
-
-                if delay < Duration::MAX {
-                    let secondary_keys = keys[1..].to_vec();
-                    let mut client = self.clone();
-                    thread::spawn(move || {
-                        thread::sleep(delay);
-                        client.kv_commit(secondary_keys, start_ts, commit_ts);
-                    });
-                }
-            }
             CommitAction::NoCommit => {
                 return Ok(());
             }
+            commit_action => self.kv_commit_ext(keys, start_ts, commit_ts, start_key, commit_action),
         }
 
         let first = mutations.first().unwrap();
@@ -488,6 +491,27 @@ impl ClusterClient {
         let groups = self.group_keys_by_region(keys);
         for (id_ver, group_keys) in groups {
             self.kv_commit_single_region(id_ver, group_keys, start_ts, commit_ts);
+        }
+    }
+
+    pub fn kv_commit_ext(&mut self, keys: Vec<Vec<u8>>, start_ts: TimeStamp, commit_ts: TimeStamp, pk: Vec<u8>, commit_action: CommitAction) {
+        match commit_action {
+            CommitAction::SyncCommit => {
+                self.kv_commit(keys, start_ts, commit_ts);
+            }
+            CommitAction::AsyncCommitSecondaryKeys(delay) => {
+                self.kv_commit(vec![pk], start_ts, commit_ts);
+
+                if delay < Duration::MAX {
+                    let secondary_keys = keys[1..].to_vec();
+                    let mut client = self.clone();
+                    thread::spawn(move || {
+                        thread::sleep(delay);
+                        client.kv_commit(secondary_keys, start_ts, commit_ts);
+                    });
+                }
+            }
+            CommitAction::NoCommit => {}
         }
     }
 
@@ -886,7 +910,8 @@ impl ClusterClient {
                 start_ts,
                 res.until_expire_ms()
             );
-            sleep(Duration::from_millis(res.until_expire_ms()));
+            // Sleep no more than MAX_WAIT_LOCK_DURATION to speed up tests.
+            sleep(Duration::from_millis(res.until_expire_ms()).min(MAX_WAIT_LOCK_DURATION));
         } else {
             info!(
                 "{} txn {} resolve_locks: all locks are resolved",

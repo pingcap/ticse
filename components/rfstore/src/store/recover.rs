@@ -340,10 +340,17 @@ pub fn apply_custom_log_in_recover(
     let apply_state = RaftApplyState::new(applied_index, applied_index_term);
 
     let snap = shard.new_snap_access();
+
+    let store_id = engine.get_engine_id();
     let mut region_meta = metapb::Region::default();
     region_meta.set_id(shard.id); // Need complete region_meta ?
+    let mut peer = metapb::Peer::default();
+    peer.set_id(shard.id);
+    peer.set_store_id(store_id);
+    region_meta.mut_peers().push(peer);
+
     let mut applier =
-        Applier::new_for_recover(engine.get_engine_id(), region_meta, snap, apply_state);
+        Applier::new_for_recover(store_id, region_meta, snap, apply_state);
     ctx.exec_log_index = applied_index + 1;
     ctx.exec_log_term = applied_index_term;
     let _ = applier.exec_custom_log(&mut ctx, &custom)?;
