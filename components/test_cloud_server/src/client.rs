@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    thread::sleep,
+    thread::{self, sleep},
     time::Duration,
 };
 
@@ -212,6 +212,42 @@ impl RawRegion {
     }
 }
 
+pub enum CommitAction {
+    /// Sync commit all keys.
+    SyncCommit,
+    /// Sync commit the primary key, then async commit the secondary keys.
+    /// When `delay == Duration::MAX`, the secondary keys will not be committed.
+    AsyncCommitSecondaryKeys(Duration /* delay */),
+    /// No key is committed. The transaction should be rolled back.
+    NoCommit,
+}
+
+impl Clone for ClusterClient {
+    fn clone(&self) -> Self {
+        // Do not copy region cache to reduce memory usage.
+        let make_clone = || -> Self {
+            Self {
+                pd_client: self.pd_client.clone(),
+                channels: self.channels.clone(),
+                region_ranges: Default::default(),
+                regions: Default::default(),
+                ref_store: self.ref_store.clone(),
+                max_ts: Default::default(),
+                lock_resolver: None,
+                api_version: self.api_version,
+            }
+        };
+        let mut cloned = make_clone();
+        let lock_resolver = if self.lock_resolver.is_some() {
+            Some(LockResolver::new(make_clone()))
+        } else {
+            None
+        };
+        cloned.lock_resolver = lock_resolver.map(|x| Box::new(x));
+        cloned
+    }
+}
+
 impl ClusterClient {
     pub fn get_ts(&self) -> TimeStamp {
         block_on(self.pd_client.get_tso()).unwrap()
@@ -276,10 +312,17 @@ impl ClusterClient {
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
     {
-        self.try_put_kv(rng, gen_key, gen_val).unwrap();
+        self.try_put_kv(rng, gen_key, gen_val, CommitAction::SyncCommit)
+            .unwrap();
     }
 
-    pub fn try_put_kv<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G) -> Result<()>
+    pub fn try_put_kv<F, G>(
+        &mut self,
+        rng: Range<usize>,
+        gen_key: F,
+        gen_val: G,
+        commit_action: CommitAction,
+    ) -> Result<()>
     where
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
@@ -297,9 +340,30 @@ impl ClusterClient {
         }
         let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
         let put_time = Instant::now();
-        self.kv_prewrite(mutations.clone(), start_key, start_ts);
+        self.kv_prewrite(mutations.clone(), start_key.clone(), start_ts);
         let commit_ts = self.get_ts();
-        self.kv_commit(keys, start_ts, commit_ts);
+
+        match commit_action {
+            CommitAction::SyncCommit => {
+                self.kv_commit(keys, start_ts, commit_ts);
+            }
+            CommitAction::AsyncCommitSecondaryKeys(delay) => {
+                self.kv_commit(vec![start_key], start_ts, commit_ts);
+
+                if delay < Duration::MAX {
+                    let secondary_keys = keys[1..].to_vec();
+                    let mut client = self.clone();
+                    thread::spawn(move || {
+                        thread::sleep(delay);
+                        client.kv_commit(secondary_keys, start_ts, commit_ts);
+                    });
+                }
+            }
+            CommitAction::NoCommit => {
+                return Ok(());
+            }
+        }
+
         let first = mutations.first().unwrap();
         self.verify_key_value(
             first.get_key(),
