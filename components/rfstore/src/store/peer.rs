@@ -2240,15 +2240,17 @@ impl Peer {
             return;
         }
 
+        let (term, idx) = self.pending_truncate.unwrap();
         if ctx.global.engines.raft.has_dependents(self.region_id) {
             info!(
-                "{} has dependents, skip truncate pending raft log",
-                self.tag()
+                "{} has dependents, skip truncate pending raft log, term {} index {}",
+                self.tag(),
+                term,
+                idx
             );
             return;
         }
 
-        let (term, idx) = self.pending_truncate.unwrap();
         if self.get_store().truncated_index() < idx && idx <= applied_index {
             self.mut_store()
                 .truncate_raft_log(&mut ctx.raft_wb, idx, term);
