@@ -5,10 +5,10 @@ use std::{collections::HashSet, mem, time::Duration};
 use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
 use load_data::{
-    checkpoint::check_point_storage::LoadDataWorkerCheckPointMsg,
+    checkpoint::check_point_storage::LoadDataCheckPointCtx,
     task::{
-        LoadDataConfig, LoadDataContext, LoadDataWorkerState, LoadTaskMsg, LoadTaskScheduler,
-        LoadTaskWorker, TaskContext,
+        LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker,
+        TaskContext,
     },
 };
 use tikv_util::{error, time::Instant};
@@ -31,24 +31,9 @@ pub fn init_task(
         encryption_key: None,
     };
     let handled_chunks = HashSet::new();
-    let check_point_msg = LoadDataWorkerCheckPointMsg {
-        task_context: task_ctx.clone(),
-        compression: 0,
-        chunk_ids: vec![],
-        state: LoadDataWorkerState::InitSst,
-        sst_metas: vec![],
-        sst_file_infos: vec![],
-        duplicated_entries: vec![],
-    };
+    let check_point_msg = LoadDataCheckPointCtx::new(task_ctx.clone());
 
-    let mut worker = LoadTaskWorker::new(
-        config,
-        ctx,
-        task_ctx,
-        check_point_msg,
-        handled_chunks,
-        false,
-    );
+    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, check_point_msg, handled_chunks);
     let scheduler = worker.get_scheduler();
     let worker_handle = std::thread::spawn(move || {
         worker.run();

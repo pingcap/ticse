@@ -15,7 +15,7 @@ use kvengine::{
     table::sstable::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
 };
 use load_data::{
-    checkpoint::check_point_storage::{LoadDataWorkerCheckPointMsg, LocalFileCheckPointStorage},
+    checkpoint::check_point_storage::{LoadDataCheckPointCtx, LocalFileCheckPointStorage},
     task::{
         LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
         LoadTaskWorker, TaskContext,
@@ -257,9 +257,13 @@ impl LoadDataManager {
                 LocalFileCheckPointStorage::get_file_name(),
             );
             let file_data = LocalFileCheckPointStorage::read_file(path);
-            let check_point_msg =
+            let mut check_point_msg =
                 LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
-            info!("[check point] file exists {}", file_data);
+            check_point_msg.is_recover = true;
+            info!(
+                "[check point] try recover task from checkpoint, file exists {}",
+                file_data
+            );
             self.exec_task_by_check_point(check_point_msg.clone());
 
             self.build(
@@ -268,7 +272,7 @@ impl LoadDataManager {
                 check_point_msg.chunk_ids,
             );
         } else {
-            info!("[check point] file not exists!");
+            info!("[check point] try recover task from checkpoint, file not exists!");
         }
     }
 
@@ -311,7 +315,7 @@ impl LoadDataManager {
         self.running_tasks.contains_key(task_id)
     }
 
-    pub(crate) fn exec_task_by_check_point(&self, check_point_msg: LoadDataWorkerCheckPointMsg) {
+    pub(crate) fn exec_task_by_check_point(&self, check_point_msg: LoadDataCheckPointCtx) {
         let task_context = check_point_msg.task_context.clone();
         let mut chunk_ids: HashSet<u64> = HashSet::new();
         chunk_ids.extend(check_point_msg.clone().chunk_ids);
@@ -321,7 +325,6 @@ impl LoadDataManager {
             task_context.clone(),
             check_point_msg,
             chunk_ids,
-            true,
         );
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
@@ -332,14 +335,13 @@ impl LoadDataManager {
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
-        let check_point = LoadDataWorkerCheckPointMsg::new(task_ctx.clone());
+        let check_point = LoadDataCheckPointCtx::new(task_ctx.clone());
         let mut worker = LoadTaskWorker::new(
             self.config.clone(),
             self.ctx.clone(),
             task_ctx.clone(),
             check_point,
             HashSet::new(),
-            false,
         );
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {

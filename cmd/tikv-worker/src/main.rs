@@ -302,6 +302,7 @@ fn main() {
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
 
+    // try recover task from checkpoint.
     load_manager.init_task_by_checkpoint();
 
     if config.register {
