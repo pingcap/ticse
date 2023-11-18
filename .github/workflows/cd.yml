@@ -14,7 +14,7 @@ on:
 jobs:
   build-arm64:
     name: Build ARM64 Image
-    runs-on: [arm64, cse]
+    runs-on: [arm64]
     timeout-minutes: 120
     steps:
       - name: Check out Code
@@ -26,10 +26,10 @@ jobs:
           platforms: "linux/arm64"
           push: true
           tags: |
-            xexplorersun/tikv:cse-${{ github.sha }}-arm64
+            hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}-arm64
   build-amd64:
     name: Build AMD64 Image
-    runs-on: [amd64, cse]
+    runs-on: [amd64]
     timeout-minutes: 120
     outputs:
       image: tikv-cse:${{ github.sha }}-amd64
@@ -43,24 +43,24 @@ jobs:
           platforms: "linux/amd64"
           push: true
           tags: |
-            xexplorersun/tikv:cse-${{ github.sha }}-amd64
+            hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}-amd64
   multi-arch:
     name: Create Multi-Architecture Image
-    runs-on: [amd64, cse]
+    runs-on: [amd64]
     needs: ["build-arm64", "build-amd64"]
     steps:
       - name: create-manifest
         run: |
-          docker manifest create xexplorersun/tikv:cse-${{ github.sha }} \
-          --amend xexplorersun/tikv:cse-${{ github.sha }}-amd64 \
-          --amend xexplorersun/tikv:cse-${{ github.sha }}-arm64
+          docker manifest create hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }} \
+          --amend hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}-amd64 \
+          --amend hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}-arm64
       - name: push-manifest
         run: |
-          docker manifest push xexplorersun/tikv:cse-${{ github.sha }}
+          docker manifest push hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}
 
   sync-image:
     name: Sync image to GCR
-    runs-on: [amd64, cse]
+    runs-on: [amd64]
     needs: [ "multi-arch" ]
     if: ${{ inputs.overwrite_gcr || github.ref == 'refs/heads/cloud-engine' }}
     env:
@@ -84,5 +84,5 @@ jobs:
           chmod +x regctl-linux-${{ env.ARCH }}
       - name: Sync Image
         run: |
-          ./regctl-linux-${{ env.ARCH }} image copy xexplorersun/tikv:cse-${{ github.sha }} ${{ env.GCR_IMAGE }} -v info
-          ./regctl-linux-${{ env.ARCH }} image copy xexplorersun/tikv:cse-${{ github.sha }} ${{ env.ADDITIONAL_TAG }} -v info
+          ./regctl-linux-${{ env.ARCH }} image copy hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }} ${{ env.GCR_IMAGE }} -v info
+          ./regctl-linux-${{ env.ARCH }} image copy hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }} ${{ env.ADDITIONAL_TAG }} -v info
