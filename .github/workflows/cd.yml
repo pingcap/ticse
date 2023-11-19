@@ -32,7 +32,7 @@ jobs:
           platforms: "linux/arm64"
           push: true
           tags: |
-            hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}-arm64
+            hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-arm64
   build-amd64:
     name: Build AMD64 Image
     runs-on: amd64
@@ -55,7 +55,7 @@ jobs:
           platforms: "linux/amd64"
           push: true
           tags: |
-            hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}-amd64
+            hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-amd64
   multi-arch:
     name: Create Multi-Architecture Image
     runs-on: amd64
@@ -71,12 +71,12 @@ jobs:
           docker manifest push xexplorersun/tikv:cse-${{ github.sha }}
       - name: create-manifest-harbor
         run: |
-          docker manifest create hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }} \
-          --amend hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}-amd64 \
-          --amend hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}-arm64
+          docker manifest create hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }} \
+          --amend hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-amd64 \
+          --amend hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-arm64
       - name: push-manifest-harbor
         run: |
-          docker manifest push hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}
+          docker manifest push hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}
 
   sync-image:
     name: Sync image to GCR
