@@ -19,8 +19,14 @@ jobs:
     steps:
       - name: Check out Code
         uses: actions/checkout@v2
-
       - name: Build Image
+        uses: docker/build-push-action@v2
+        with:
+          platforms: "linux/arm64"
+          push: true
+          tags: |
+            xexplorersun/tikv:cse-${{ github.sha }}-arm64
+      - name: Build Image Harbor
         uses: docker/build-push-action@v2
         with:
           platforms: "linux/arm64"
@@ -36,8 +42,14 @@ jobs:
     steps:
       - name: Check out Code
         uses: actions/checkout@v2
-
       - name: Build Image
+        uses: docker/build-push-action@v2
+        with:
+          platforms: "linux/amd64"
+          push: true
+          tags: |
+            xexplorersun/tikv:cse-${{ github.sha }}-amd64
+      - name: Build Image Harbor
         uses: docker/build-push-action@v2
         with:
           platforms: "linux/amd64"
@@ -51,10 +63,18 @@ jobs:
     steps:
       - name: create-manifest
         run: |
+          docker manifest create xexplorersun/tikv:cse-${{ github.sha }} \
+          --amend xexplorersun/tikv:cse-${{ github.sha }}-amd64 \
+          --amend xexplorersun/tikv:cse-${{ github.sha }}-arm64
+      - name: push-manifest
+        run: |
+          docker manifest push xexplorersun/tikv:cse-${{ github.sha }}
+      - name: create-manifest-harbor
+        run: |
           docker manifest create hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }} \
           --amend hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}-amd64 \
           --amend hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}-arm64
-      - name: push-manifest
+      - name: push-manifest-harbor
         run: |
           docker manifest push hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }}
 
@@ -84,5 +104,5 @@ jobs:
           chmod +x regctl-linux-${{ env.ARCH }}
       - name: Sync Image
         run: |
-          ./regctl-linux-${{ env.ARCH }} image copy hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }} ${{ env.GCR_IMAGE }} -v info
-          ./regctl-linux-${{ env.ARCH }} image copy hub.pingcap.net/sunxiaoguang/serverless/tikv:cse-${{ github.sha }} ${{ env.ADDITIONAL_TAG }} -v info
+          ./regctl-linux-${{ env.ARCH }} image copy xexplorersun/tikv:cse-${{ github.sha }} ${{ env.GCR_IMAGE }} -v info
+          ./regctl-linux-${{ env.ARCH }} image copy xexplorersun/tikv:cse-${{ github.sha }} ${{ env.ADDITIONAL_TAG }} -v info
