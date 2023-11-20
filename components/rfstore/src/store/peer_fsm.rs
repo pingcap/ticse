@@ -1724,8 +1724,10 @@ impl<'a> PeerMsgHandler<'a> {
 
         // Check if we need to handle pending_truncate.
         if let Some((_, idx)) = self.peer.pending_truncate {
-            to_truncate_idx = cmp::min(to_truncate_idx, idx);
-            self.peer.pending_truncate = None;
+            if idx <= applied_idx {
+                to_truncate_idx = idx;
+                self.peer.pending_truncate = None;
+            }
         }
 
         let truncated_idx = self.peer.get_store().truncated_index();
