@@ -12,7 +12,7 @@ use cloud_server::TikvServer;
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
-use kvengine::{dfs::Dfs, ShardStats, CF_LEVELS, WRITE_CF};
+use kvengine::{dfs::Dfs, ShardStats};
 use kvproto::{
     kvrpcpb,
     kvrpcpb::{Mutation, Op},
@@ -425,30 +425,12 @@ impl ServerCluster {
         ClusterTxnClient::new(client, self.get_pd_client(), self.new_client())
     }
 
-    pub fn wait_for_major_compaction(&self, region_id: u64, timeout: Duration) -> bool {
-        let mut curr_shard_stats;
-        let mut major_compacted;
-        let node_ids = self.get_nodes();
-        let start = Instant::now_coarse();
-        loop {
-            curr_shard_stats = node_ids
-                .iter()
-                .map(|id| self.get_kvengine(*id).get_shard_stat(region_id))
-                .collect::<Vec<_>>();
-            major_compacted = curr_shard_stats.iter().all(|curr| {
-                let bottom_most_level = curr.cfs[WRITE_CF].levels.last().unwrap();
-                bottom_most_level.level == CF_LEVELS[WRITE_CF]
-                    && bottom_most_level.num_tables != 0
-            });
-            if major_compacted {
-                break;
-            }
-            if start.saturating_elapsed() >= timeout {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+
+    pub fn set_gc_safe_point(&self, ts: u64) {
+        self.pd_client.set_gc_safe_point(ts);
+        for node_id in self.get_nodes() {
+            self.get_kvengine(node_id).update_managed_safe_ts(ts);
         }
-        major_compacted
     }
 }
 

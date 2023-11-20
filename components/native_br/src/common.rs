@@ -1,5 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration, fmt};
 
 use bytes::Bytes;
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
@@ -158,13 +158,25 @@ pub fn load_peer_raft_state(
     Some(raft_state)
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct RawRegion {
     pub id: u64,
     pub raw_start: Vec<u8>,
     pub raw_end: Vec<u8>,
     pub epoch: metapb::RegionEpoch,
     pub peers: Vec<metapb::Peer>,
+}
+
+impl fmt::Debug for RawRegion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawRegion")
+            .field("id", &self.id)
+            .field("raw_start", &hex::encode_upper(&self.raw_start))
+            .field("raw_end", &hex::encode_upper(&self.raw_end))
+            .field("epoch", &self.epoch)
+            .field("peers", &self.peers)
+            .finish()
+    }
 }
 
 impl RawRegion {
@@ -174,6 +186,16 @@ impl RawRegion {
 
     pub fn get_end_key(&self) -> &[u8] {
         self.raw_end.as_slice()
+    }
+
+    pub fn compare_with_key(&self, key: &[u8]) -> std::cmp::Ordering {
+        if self.raw_end.as_slice() <= key {
+            std::cmp::Ordering::Less
+        } else if self.raw_start.as_slice() > key {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
     }
 }
 

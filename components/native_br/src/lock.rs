@@ -29,6 +29,8 @@ pub struct LockResolver {
 impl LockResolver {
     pub fn new(tag: &str, en: kvengine::Engine, truncate_ts: u64, batch_size: usize) -> Self {
         let shards = Arc::new(Self::collect_shards(&en));
+        info!("{} collect_shards", tag; "shards" => ?shards);
+        
         let txn_status = TxnStatus {
             en: en.clone(),
             shards: shards.clone(),
@@ -261,15 +263,7 @@ impl TxnStatus {
 
     fn get_shard_by_key(&self, key: &[u8]) -> Option<u64 /* shard_id */> {
         self.shards
-            .binary_search_by(|x| {
-                if key < x.raw_start.as_slice() {
-                    std::cmp::Ordering::Less
-                } else if key >= x.raw_end.as_slice() {
-                    std::cmp::Ordering::Greater
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
+            .binary_search_by(|x| x.compare_with_key(key))
             .ok()
             .map(|idx| self.shards[idx].id)
     }

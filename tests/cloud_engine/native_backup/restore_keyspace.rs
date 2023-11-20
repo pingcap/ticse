@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+use kvengine::{
+    dfs::{DFSConfig, Dfs, S3Fs},
+    ShardStats, CF_LEVELS, WRITE_CF,
+};
 use kvproto::metapb;
 use native_br::{
     archive, backup,
@@ -728,6 +731,12 @@ fn test_restore_archived_keyspace_impl(
     step!("verify more writes done");
 }
 
+/// This test is to verify that `restore_keyspace` can resolve locks.
+///
+/// Resolving locks is necessary when a backup is performed after the primary
+/// key is committed but the secondary keys are not in a transaction.
+///
+/// See https://github.com/tidbcloud/cloud-storage-engine/issues/1134.
 #[test]
 fn test_restore_keyspace_with_resolve_locks() {
     const KEYSPACE_ID: u32 = 1;
@@ -745,17 +754,20 @@ fn test_restore_keyspace_with_resolve_locks() {
     let reporter = Arc::new(DummyStepReporter::default());
     let runtime = Runtime::new().unwrap();
 
-    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, conf: &mut TikvConfig| {
-        conf.dfs = dfs_config.clone();
-        // Set small mem-table size to make data reach L0+.
-        conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
-        conf.coprocessor.region_split_size = ReadableSize::kb(128); // kv_opts.base_size = 8kb
-        conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
-        conf.rfengine.target_file_size = ReadableSize::mb(1);
-        conf.rfengine.lightweight_backup = true;
-        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
-        conf.enable_inner_key_offset = true;
-    });
+    let mut cluster = ServerCluster::new(
+        alloc_node_id_vec(NODES_COUNT),
+        |_, conf: &mut TikvConfig| {
+            conf.dfs = dfs_config.clone();
+            // Set small mem-table size to make data reach L0+.
+            conf.rocksdb.writecf.write_buffer_size = ReadableSize(128);
+            conf.coprocessor.region_split_size = ReadableSize::kb(128); // kv_opts.base_size = 8kb
+            conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
+            conf.rfengine.target_file_size = ReadableSize::mb(1);
+            conf.rfengine.lightweight_backup = true;
+            conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
+            conf.enable_inner_key_offset = true;
+        },
+    );
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     let mut client = cluster.new_client();
@@ -765,18 +777,32 @@ fn test_restore_keyspace_with_resolve_locks() {
     // Import data
     let i_to_key = gen_keyspace_key(KEYSPACE_ID);
     client.put_kv(0..100, &i_to_key, i_to_val(BASIC_DATA_LEN));
-    client
+    // Delete data without committing secondary keys, to simulate the case that if
+    // we don't resolve locks during restoration, the secondary keys will be rolled
+    // back unexpectedly after deletion of primary key is compacted.
+    for range in vec![0..25, 25..50, 50..100] {
+        client
         .try_del_kv(
-            10..20,
+            range,
             &i_to_key,
             CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
         )
         .unwrap();
+
+    }
     let origin_ref_store = client.dump_ref_store();
 
     // Major compact to move data to L3, and trigger
     // `kvengine::Engine::load_unloaded_tables`.
-    request_major_compaction(&runtime, &cluster, &pd_client, KEYSPACE_ID);
+    request_major_compaction(&runtime, &pd_client, KEYSPACE_ID);
+    wait_for_write_cf_l3_files(
+        &runtime,
+        &cluster,
+        &pd_client,
+        KEYSPACE_ID,
+        |n| n > 0,
+        Duration::from_secs(10),
+    );
 
     // Perform backup.
     let snapshot_backup_name = generate_backup_name();
@@ -813,6 +839,20 @@ fn test_restore_keyspace_with_resolve_locks() {
         reporter.clone(),
     )
     .unwrap();
+
+    // Invoke major compaction to compact the deletion of primary key.
+    let ts = client.get_ts();
+    cluster.set_gc_safe_point(ts.into_inner());
+    request_major_compaction(&runtime, &pd_client, KEYSPACE_ID);
+    wait_for_write_cf_l3_files(
+        &runtime,
+        &cluster,
+        &pd_client,
+        KEYSPACE_ID,
+        |n| n == 0,
+        Duration::from_secs(10),
+    );
+    std::thread::sleep(Duration::from_secs(10));
 
     // Verify restored data.
     client
@@ -943,24 +983,29 @@ fn generate_backup_name() -> String {
     format!("{:04}", BACKUP_ID.fetch_add(1, Ordering::Relaxed))
 }
 
-fn request_major_compaction(
-    runtime: &Runtime,
-    cluster: &ServerCluster,
-    pd_client: &TestPdClient,
-    keyspace_id: u32,
-) {
+fn request_major_compaction(runtime: &Runtime, pd_client: &TestPdClient, keyspace_id: u32) {
     let stores = pd_client.get_all_stores(true).unwrap();
     let mut handles = Vec::with_capacity(stores.len());
     for store in stores {
         handles.push(runtime.spawn(async move {
             let query = format!("major_compact=true&keyspace_id={}", keyspace_id);
-            request_major_compact_on_store(&store, query.as_str()).await;
+            request_major_compact_on_store(&store, query.as_str(), true).await;
         }));
     }
     for handle in handles {
         runtime.block_on(handle).unwrap();
     }
+}
 
+/// Wait for write cf L3 files to be generated.
+fn wait_for_write_cf_l3_files(
+    runtime: &Runtime,
+    cluster: &ServerCluster,
+    pd_client: &TestPdClient,
+    keyspace_id: u32,
+    expect: impl Fn(usize) -> bool,
+    timeout: Duration,
+) {
     let regions = runtime
         .block_on(pd_client.scan_regions(
             encode_bytes(&get_keyspace_prefix(keyspace_id)),
@@ -970,18 +1015,25 @@ fn request_major_compaction(
         .unwrap();
     info!("regions {:?}", regions);
     let node_ids = cluster.get_nodes();
-    for region in regions {
-        let ok = cluster.wait_for_major_compaction(region.get_region().id, Duration::from_secs(10));
-        let shard_stats = node_ids
+    let get_stats = |region_id: u64| -> Vec<ShardStats> {
+        node_ids
             .iter()
-            .map(|&id| {
-                cluster
-                    .get_kvengine(id)
-                    .get_shard_stat(region.get_region().id)
-            })
-            .collect::<Vec<_>>();
-        info!("shard stats {:?}", shard_stats);
-        assert!(ok, "{:?}", shard_stats);
+            .filter_map(|id| cluster.get_kvengine(*id).get_shard_stat_opt(region_id))
+            .collect()
+    };
+    for region in regions {
+        let region_id = region.get_region().id;
+        let ok = try_wait(
+            || {
+                get_stats(region_id).iter().all(|stats| {
+                    let bottom_most_level = stats.cfs[WRITE_CF].levels.last().unwrap();
+                    bottom_most_level.level == CF_LEVELS[WRITE_CF]
+                        && expect(bottom_most_level.num_tables)
+                })
+            },
+            timeout.as_secs() as usize,
+        );
+        assert!(ok, "{:?}", get_stats(region_id));
     }
 }
 

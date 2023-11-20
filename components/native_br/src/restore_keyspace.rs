@@ -824,12 +824,13 @@ impl BackupCluster {
             self.kv_engine = Some(kv_engine);
         }
 
-        let shards_need_load = self.get_shards_need_flush_and_truncate(store_id);
+        // let shards_need_load = self.get_shards_need_flush_and_truncate(store_id);
+        let store_shards = self.store_shards.get(&store_id).unwrap().to_owned(); // all shards should be loaded for scanning locks.
         let raw_metas = self.take_raw_metas(store_id);
         let kv_engine = self.kv_engine.as_mut().unwrap();
-        if !shards_need_load.is_empty() {
+        if !store_shards.is_empty() {
             let mut meta_iter =
-                MetaIterator::new(kv_engine.get_engine_id(), shards_need_load, raw_metas);
+                MetaIterator::new(kv_engine.get_engine_id(), store_shards, raw_metas);
             let metas = kv_engine.read_meta(&mut meta_iter)?;
             info!(
                 "Keyspace {} kv_engine load {} shards in restore keyspace",
