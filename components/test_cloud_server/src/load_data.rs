@@ -50,7 +50,7 @@ pub fn put_chunks<FnKey, FnVal, FnDup>(
     i_to_val: FnVal,
     timeout: Duration,
     dup_count: FnDup,
-) -> (HashMap<u64, u64>, RefStore)
+) -> RefStore
 where
     FnKey: Fn(usize) -> Vec<u8>,
     FnVal: Fn(usize) -> Vec<u8>,
@@ -90,6 +90,7 @@ where
 
         let writer_id = ((i / batch_size) % writer_count) as u64;
         let chunk_id = chunk_ids.entry(writer_id).or_default();
+        let (cb, fut) = tikv_util::future::paired_future_callback();
         *chunk_id += 1;
         scheduler
             .sender
@@ -97,8 +98,17 @@ where
                 writer_id,
                 chunk_id: *chunk_id,
                 chunk_data: buf.freeze(),
+                cb,
             })
             .unwrap();
+        let put_chunk_res = block_on(fut).unwrap();
+        assert!(!put_chunk_res.is_canceled);
+        assert!(!put_chunk_res.is_finished);
+        assert!(
+            put_chunk_res.error.is_empty(),
+            "put_chunks error: {}",
+            put_chunk_res.error
+        );
     }
 
     let ok = try_wait(
@@ -111,27 +121,26 @@ where
             let (cb, fut) = tikv_util::future::paired_future_callback();
             scheduler.sender.send(LoadTaskMsg::Flush { cb }).unwrap();
             let flushed_res = block_on(fut).unwrap();
-            flushed_res.error.is_empty() && flushed_res.flushed_chunk_ids.eq(&chunk_ids)
+            !flushed_res.is_canceled
+                && !flushed_res.is_finished
+                && flushed_res.error.is_empty()
+                && flushed_res.flushed_chunk_ids.eq(&chunk_ids)
         },
         timeout.as_secs() as usize,
     );
     assert!(ok, "put_chunks timeout, states: {:?}", scheduler.states());
 
-    (chunk_ids, ref_store)
+    ref_store
 }
 
 pub fn build(
     scheduler: &LoadTaskScheduler,
-    chunk_ids: HashMap<u64, u64>,
     compression_type: u8,
     timeout: Duration,
 ) -> std::result::Result<(), String> {
     scheduler
         .sender
-        .send(LoadTaskMsg::Build {
-            chunk_ids,
-            compression_type,
-        })
+        .send(LoadTaskMsg::Build { compression_type })
         .unwrap();
 
     let start_time = Instant::now_coarse();

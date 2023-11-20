@@ -12,10 +12,9 @@ use kvengine::{
 };
 use load_data::task::{
     FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
-    LoadTaskWorker, TaskContext, WriterState,
+    LoadTaskWorker, PutChunkResult, TaskContext,
 };
 use pd_client::PdClient;
-use serde_json::{Result, Value};
 
 use crate::{
     common::{get_body, get_param, make_response},
@@ -113,16 +112,8 @@ pub(crate) async fn handle_load_data(
                         .get("compression")
                         .map(|x| x.to_string())
                         .unwrap_or_default();
-                    let body = get_body(req).await?;
-                    match parse_build_request(&body) {
-                        Ok(chunk_ids) => {
-                            manager.build(&task_id, &compression, chunk_ids);
-                            Ok(make_response(StatusCode::OK, ""))
-                        }
-                        Err(err) => {
-                            Ok(make_response(StatusCode::BAD_REQUEST, format!("{:?}", err)))
-                        }
-                    }
+                    manager.build(&task_id, &compression);
+                    Ok(make_response(StatusCode::OK, ""))
                 }
             } else if query_pairs.get("flush").map(|x| x.as_ref()) == Some("true") {
                 if !manager.has_task(&task_id) {
@@ -204,10 +195,11 @@ pub(crate) async fn handle_load_data(
             // TODO: check writer_id after all remote backends are upgraded.
             let writer_id = get_param::<u64>(&query_pairs, "writer_id").unwrap_or_default();
             let body = get_body(req).await?;
-            manager.put_chunk(&task_id, writer_id, chunk_id.unwrap(), body.into());
-            let writer_state = manager.get_writer_state(&task_id, &writer_id).unwrap();
+            let put_chunk_res = manager
+                .put_chunk(&task_id, writer_id, chunk_id.unwrap(), body.into())
+                .await;
 
-            let json = serde_json::to_string(&writer_state).unwrap();
+            let json = serde_json::to_string(&put_chunk_res).unwrap();
             Ok(Response::builder()
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(json.into())
@@ -270,19 +262,6 @@ impl LoadDataManager {
         })
     }
 
-    pub(crate) fn get_writer_state(&self, task_id: &str, writer_id: &u64) -> Option<WriterState> {
-        self.running_tasks.get(task_id).map(|x| {
-            x.check_task_thread_finished();
-
-            let handled_chunk_id = x.get_handled_chunk(writer_id);
-            let flushed_chunk_id = x.get_flushed_chunk(writer_id);
-            WriterState {
-                handled_chunk_id,
-                flushed_chunk_id,
-            }
-        })
-    }
-
     pub(crate) fn list_tasks(&self) -> Vec<LoadTaskStates> {
         self.running_tasks
             .iter()
@@ -308,7 +287,7 @@ impl LoadDataManager {
         self.running_tasks.insert(task_ctx.task_id, scheduler);
     }
 
-    pub(crate) fn build(&self, task_id: &str, compression: &str, chunk_ids: HashMap<u64, u64>) {
+    pub(crate) fn build(&self, task_id: &str, compression: &str) {
         let compression_type = match compression {
             "lz4" => LZ4_COMPRESSION,
             "zstd" => ZSTD_COMPRESSION,
@@ -317,10 +296,7 @@ impl LoadDataManager {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
         scheduler
             .sender
-            .send(LoadTaskMsg::Build {
-                chunk_ids,
-                compression_type,
-            })
+            .send(LoadTaskMsg::Build { compression_type })
             .unwrap();
     }
 
@@ -331,22 +307,25 @@ impl LoadDataManager {
         fut.await.unwrap()
     }
 
-    pub(crate) fn put_chunk(
+    pub(crate) async fn put_chunk(
         &self,
         task_id: &str,
         writer_id: u64,
         chunk_id: u64,
         chunk_data: Bytes,
-    ) {
+    ) -> PutChunkResult {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
+        let (cb, fut) = tikv_util::future::paired_future_callback();
         scheduler
             .sender
             .send(LoadTaskMsg::AddChunk {
                 writer_id,
                 chunk_id,
                 chunk_data,
+                cb,
             })
             .unwrap();
+        fut.await.unwrap()
     }
 
     pub(crate) fn delete(&self, task_id: &str) {
@@ -355,34 +334,4 @@ impl LoadDataManager {
             scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
         }
     }
-}
-
-// to be compatible with old remote backend, we accept two kinds of json format:
-// 1. [chunk_id1, chunk_id2, ...], like [1, 2, 3, ...]
-// 2. {"writer_id1": chunk_id1, "writer_id2": chunk_id2, ...}
-// retrun a map of writer_id -> chunk_id.
-// writer_id is optional, if not specified, we use 0 as default.
-// chunk_id is the last chunk id of the writer.
-// TODO: remove this function after remote backend is upgraded.
-fn parse_build_request(json_data: &[u8]) -> Result<HashMap<u64, u64>> {
-    let json_value: Value = serde_json::from_slice(json_data)?;
-
-    let mut result_map: HashMap<u64, u64> = HashMap::new();
-    match json_value {
-        Value::Array(array) => {
-            // the chunk ids are sorted in ascending order, so we use the last chunk id
-            if let Some(last_value) = array.last() {
-                result_map.insert(0, last_value.as_u64().unwrap());
-            }
-        }
-        Value::Object(obj) => {
-            for (key, value) in obj {
-                if let (Ok(key), value) = (key.parse::<u64>(), value.as_u64().unwrap()) {
-                    result_map.insert(key, value);
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(result_map)
 }

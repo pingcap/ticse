@@ -90,9 +90,9 @@ pub enum LoadTaskMsg {
         writer_id: u64,
         chunk_id: u64,
         chunk_data: Bytes,
+        cb: Box<dyn FnOnce(PutChunkResult) + Send>,
     },
     Build {
-        chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
         compression_type: u8,
     },
     Flush {
@@ -116,9 +116,12 @@ pub struct WritersStates {
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct WriterState {
+pub struct PutChunkResult {
     pub handled_chunk_id: u64,
     pub flushed_chunk_id: u64,
+    pub is_canceled: bool,
+    pub is_finished: bool,
+    pub error: String,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]
@@ -126,6 +129,8 @@ pub struct WriterState {
 #[serde(rename_all = "kebab-case")]
 pub struct FlushResult {
     pub flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+    pub is_canceled: bool,
+    pub is_finished: bool,
     pub error: String,
 }
 
@@ -340,8 +345,9 @@ impl LoadTaskWorker {
                     writer_id,
                     chunk_id,
                     chunk_data,
+                    cb,
                 } => {
-                    let res = self.handle_add_chunk(writer_id, chunk_id, chunk_data);
+                    let res = self.handle_add_chunk(writer_id, chunk_id, chunk_data, cb);
                     if res.is_err() || !self.reader_errs.is_empty() {
                         let err_msg = if let Err(e) = res {
                             e.to_string()
@@ -358,10 +364,7 @@ impl LoadTaskWorker {
                         }
                     }
                 }
-                LoadTaskMsg::Build {
-                    chunk_ids,
-                    compression_type,
-                } => {
+                LoadTaskMsg::Build { compression_type } => {
                     if self.scheduler.is_canceled() {
                         warn!("task {} is canceled, do not build", self.task_ctx.task_id);
                         continue;
@@ -370,7 +373,7 @@ impl LoadTaskWorker {
                         warn!("task {} is finished, skip build", self.task_ctx.task_id);
                         continue;
                     }
-                    if let Err(err) = self.build(chunk_ids, compression_type) {
+                    if let Err(err) = self.build(compression_type) {
                         error!("build failed {:?}", err);
                         self.scheduler.cancel(err.to_string());
                     }
@@ -426,6 +429,7 @@ impl LoadTaskWorker {
         writer_id: u64,
         chunk_id: u64,
         chunk_data: Bytes,
+        cb: Box<dyn FnOnce(PutChunkResult) + Send>,
     ) -> Result<()> {
         info!(
             "{} handle add chunk {} with len {} for writer {}",
@@ -434,11 +438,21 @@ impl LoadTaskWorker {
             chunk_data.len(),
             writer_id
         );
+        let handled_chunk_id = self.scheduler.get_handled_chunk(&writer_id);
+        let flushed_chunk_id = self.scheduler.get_flushed_chunk(&writer_id);
+        let mut put_chunk_res = PutChunkResult {
+            handled_chunk_id,
+            flushed_chunk_id,
+            is_canceled: self.scheduler.is_canceled(),
+            is_finished: self.scheduler.is_finished(),
+            error: self.scheduler.error_msg(),
+        };
         if self.scheduler.is_canceled() {
             warn!(
                 "{} is canceled, skip add chunk {}",
                 self.task_ctx.task_id, chunk_id
             );
+            cb(put_chunk_res);
             return Ok(());
         }
         if self.scheduler.is_finished() {
@@ -446,6 +460,7 @@ impl LoadTaskWorker {
                 "{} is finished, skip add chunk {}",
                 self.task_ctx.task_id, chunk_id
             );
+            cb(put_chunk_res);
             return Ok(());
         }
 
@@ -454,6 +469,7 @@ impl LoadTaskWorker {
                 "{} skip add chunk, chunk {} is empty for writer {}",
                 self.task_ctx.task_id, chunk_id, writer_id
             );
+            cb(put_chunk_res);
             return Ok(());
         }
         let handled_chunk_id = self.scheduler.get_handled_chunk(&writer_id);
@@ -465,8 +481,19 @@ impl LoadTaskWorker {
                 writer_id,
                 handled_chunk_id + 1
             );
+            put_chunk_res.error = format!(
+                "skip chunk {} for writer {}, expect chunk {}",
+                chunk_id,
+                writer_id,
+                handled_chunk_id + 1
+            );
+            cb(put_chunk_res);
             return Ok(());
         }
+        self.scheduler.update_handled_chunk(writer_id, chunk_id);
+        put_chunk_res.handled_chunk_id = chunk_id;
+        // call `cb` early to avoid waiting for flush
+        cb(put_chunk_res);
 
         if self.task_ctx.inner_key_off.is_none() {
             let key_len = (&chunk_data[0..]).get_u16_le();
@@ -515,7 +542,6 @@ impl LoadTaskWorker {
             self.kv_pairs.push(KvPair::new(inner_key, val));
             self.in_mem_size += 2 + key_len as usize + 4 + val_len as usize;
         }
-        self.scheduler.update_handled_chunk(writer_id, chunk_id);
 
         if self.in_mem_size > self.ctx.max_in_mem_size {
             info!(
@@ -671,7 +697,7 @@ impl LoadTaskWorker {
         Ok(())
     }
 
-    fn build(&mut self, chunk_ids: HashMap<u64, u64>, compression_type: u8) -> Result<()> {
+    fn build(&mut self, compression_type: u8) -> Result<()> {
         // to be compatible with old remote backend, we need to flush all kv pairs
         // before build. TODO: remove it after all remote backend upgraded.
         self.flush()?;
@@ -683,15 +709,6 @@ impl LoadTaskWorker {
                 self.kv_pairs.len(),
                 self.file_idx - self.readers.len()
             )));
-        }
-
-        let flushed_chunk_ids = self.scheduler.get_flushed_chunks();
-        if !chunk_ids.eq(&flushed_chunk_ids) {
-            error!(
-                "{} chunks id mismatch, expected {:?}, got {:?}",
-                self.task_ctx.task_id, flushed_chunk_ids, chunk_ids
-            );
-            return Err(Error::CheckError("chunkds id mismatch".to_string()));
         }
 
         if self.readers.is_empty() {
