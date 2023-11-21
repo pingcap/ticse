@@ -250,6 +250,9 @@ impl TsoServiceDiscovery {
             {
                 keyspace_group = Some(group);
                 break;
+            } else {
+                // If all tso servers fails, `get_tso_server()` will get tso urls from pd.
+                self.failure_count += 1;
             }
             // Try to use next tso server to find keyspace group.
             tso_server = self.get_tso_server()?;
@@ -573,8 +576,8 @@ impl Client {
     }
 
     async fn on_reconnect_pd(&self, tuple: Option<StubTuple>, start: Instant) -> Result<()> {
-        if let Some(tso_service_discovery) = self.pd_connector.tso_service_discovery.as_ref() {
-            let mut tso_service_discovery = tso_service_discovery.lock().await;
+        let mut guard = self.pd_connector.tso_service_discovery.lock().await;
+        if let Some(tso_service_discovery) = guard.as_mut() {
             let cluster_id = tso_service_discovery.get_cluster_id();
             match tuple {
                 None => {
@@ -788,7 +791,7 @@ pub type StubTuple = (
 #[derive(Clone)]
 pub struct PdConnector {
     pub(crate) env: Arc<Environment>,
-    tso_service_discovery: Option<Arc<Mutex<TsoServiceDiscovery>>>,
+    tso_service_discovery: Arc<Mutex<Option<TsoServiceDiscovery>>>,
     pub(crate) security_mgr: Arc<SecurityManager>,
 }
 
@@ -797,14 +800,11 @@ impl PdConnector {
         PdConnector {
             env,
             security_mgr,
-            tso_service_discovery: None,
+            tso_service_discovery: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub async fn validate_endpoints(
-        &mut self,
-        cfg: &Config,
-    ) -> Result<(StubTuple, TimestampOracle)> {
+    pub async fn validate_endpoints(&self, cfg: &Config) -> Result<(StubTuple, TimestampOracle)> {
         let len = cfg.endpoints.len();
         let mut endpoints_set = HashSet::with_capacity_and_hasher(len, Default::default());
         let mut members = None;
@@ -866,7 +866,10 @@ impl PdConnector {
                     let tso_client = tso_service_discovery.get_tso_client(self).await?;
                     TimestampOracle::new(cluster_id, &tso_client, call_option).unwrap()
                 };
-                self.tso_service_discovery = Some(Arc::new(Mutex::new(tso_service_discovery)));
+                self.tso_service_discovery
+                    .lock()
+                    .await
+                    .replace(tso_service_discovery);
                 Ok(((pd_client, target_info, members), tso))
             }
             _ => Err(box_err!("PD cluster failed to respond")),

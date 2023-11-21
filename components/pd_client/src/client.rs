@@ -101,7 +101,7 @@ impl RpcClient {
                 .max_thread_count(1)
                 .build_future_pool(),
         );
-        let mut pd_connector = PdConnector::new(env.clone(), security_mgr.clone());
+        let pd_connector = PdConnector::new(env.clone(), security_mgr.clone());
         for i in 0..retries {
             match pd_connector.validate_endpoints(cfg).await {
                 Ok(((client, target, members), tso)) => {

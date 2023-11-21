@@ -97,7 +97,7 @@ impl RawClient {
             -1 => std::isize::MAX,
             v => v.saturating_add(1),
         };
-        let mut connector = ctx.connector.lock().await;
+        let connector = ctx.connector.lock().await;
         for i in 0..retries {
             match connector.validate_endpoints(&ctx.cfg).await {
                 Ok(((stub, target_info, members), _)) => {
