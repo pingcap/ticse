@@ -141,10 +141,10 @@ impl LockResolver {
                     locks_cnt += 1;
 
                     if mvcc_txn.write_size() >= tikv::storage::mvcc::MAX_TXN_WRITE_SIZE {
-                        let mt = std::mem::replace(&mut mvcc_txn, MvccTxn::new(
-                            TimeStamp::zero(),
-                            self.cm.clone(),
-                        ));
+                        let mt = std::mem::replace(
+                            &mut mvcc_txn,
+                            MvccTxn::new(TimeStamp::zero(), self.cm.clone()),
+                        );
                         self.apply(&shard, mt)?;
                     }
                 }
