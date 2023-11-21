@@ -16,6 +16,11 @@ use txn_types::{Lock, ReqType, TimeStamp};
 
 use crate::{common::RawRegion, error::Error, Result};
 
+// Limit the batch size to avoid exceed the size of mem tables.
+// At the same time, the batch size should not be too small to reduce the
+// overhead of creating applier.
+const DEFAULT_TXN_BATCH_SIZE: usize = 32 * 1024 * 1024; // 32MB
+
 #[derive(Clone)]
 pub struct LockResolver {
     tag: Arc<String>,
@@ -140,7 +145,7 @@ impl LockResolver {
                     Self::commit_lock(&self.tag, &mut mvcc_txn, key, &lock, commit_ts.into())?;
                     locks_cnt += 1;
 
-                    if mvcc_txn.write_size() >= tikv::storage::mvcc::MAX_TXN_WRITE_SIZE {
+                    if mvcc_txn.write_size() >= DEFAULT_TXN_BATCH_SIZE {
                         let mt = std::mem::replace(
                             &mut mvcc_txn,
                             MvccTxn::new(TimeStamp::zero(), self.cm.clone()),
