@@ -782,13 +782,12 @@ fn test_restore_keyspace_with_resolve_locks() {
     // back unexpectedly after deletion of primary key is compacted.
     for range in vec![0..25, 25..50, 50..100] {
         client
-        .try_del_kv(
-            range,
-            &i_to_key,
-            CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
-        )
-        .unwrap();
-
+            .try_del_kv(
+                range,
+                &i_to_key,
+                CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+            )
+            .unwrap();
     }
     let origin_ref_store = client.dump_ref_store();
 
@@ -1033,7 +1032,11 @@ fn wait_for_write_cf_l3_files(
             },
             timeout.as_secs() as usize,
         );
-        assert!(ok, "{:?}", get_stats(region_id));
+        assert!(
+            ok,
+            "wait_for_write_cf_l3_files timeout, stats: {:?}",
+            get_stats(region_id)
+        );
     }
 }
 

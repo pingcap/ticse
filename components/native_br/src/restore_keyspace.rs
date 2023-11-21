@@ -287,8 +287,13 @@ pub fn restore_keyspace(
         truncate_ts,
         RESOLVE_LOCKS_BATCH_SIZE,
     );
-    runtime.block_on(lock_resolver.resolve_locks())?;
-    step!("Keyspace {keyspace_tag} resolve locks");
+    let resolved_locks = runtime.block_on(lock_resolver.resolve_locks())?;
+    cluster.add_shards_need_flush(&resolved_locks.resolved_shards);
+    step!(
+        "Keyspace {keyspace_tag} resolve {} locks of shards {:?}",
+        resolved_locks.total_locks_cnt,
+        resolved_locks.resolved_shards
+    );
 
     // Trigger initial flush & flush mem-table to S3
     // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
@@ -630,10 +635,10 @@ pub struct BackupCluster {
     store_shards: HashMap<u64, Vec<u64>>,
     // shard_id sorted by start_key.
     sorted_shards: Vec<u64>,
-    // store_id -> Vec<shard_id>.
-    shards_need_flush: HashMap<u64, Vec<u64>>,
-    // store_id -> Vec<shard_id>.
-    shards_need_truncate: HashMap<u64, Vec<u64>>,
+    // Set<shard_id>.
+    shards_need_flush: HashSet<u64>,
+    // Set<shard_id>.
+    shards_need_truncate: HashSet<u64>,
 
     meta_applier: Option<Arc<MetaApplier>>,
 
@@ -775,13 +780,11 @@ impl BackupCluster {
         raw_metas
     }
 
-    fn get_shards_need_flush_and_truncate(&self, store_id: u64) -> Vec<u64> {
-        let mut ret_shards = self.shards_need_flush.get(&store_id).unwrap().to_owned();
-        let mut shard_need_truncate = self.shards_need_truncate.get(&store_id).unwrap().to_owned();
-        ret_shards.append(&mut shard_need_truncate);
-        ret_shards.sort_unstable();
-        ret_shards.dedup();
-        ret_shards
+    fn get_shards_need_flush_and_truncate(&self) -> Vec<u64> {
+        self.shards_need_flush
+            .union(&self.shards_need_truncate)
+            .cloned()
+            .collect()
     }
 
     fn setup_kv_engine(&mut self, store_id: u64, conf: &TikvConfig) -> Result<()> {
@@ -841,13 +844,7 @@ impl BackupCluster {
             // Load the following tables from DFS:
             // 1. Tables of shards need truncate, to get the `max_ts`.
             // 2. Tables has locks (L0 & LOCK_CF) to replay commit requests.
-            let shard_need_truncate: HashSet<u64> = HashSet::from_iter(
-                self.shards_need_truncate
-                    .get(&store_id)
-                    .unwrap()
-                    .iter()
-                    .copied(),
-            );
+            let shard_need_truncate = self.shards_need_truncate.clone();
             let table_filter = move |shard_id: u64, tb: &kvengine::FileMeta| -> bool {
                 shard_need_truncate.contains(&shard_id) || tb.has_locks()
             };
@@ -1041,21 +1038,18 @@ impl BackupCluster {
                 .insert(shard_id, shard.raw_meta.take().unwrap());
         }
 
-        for (&store_id, shards) in &self.store_shards {
-            let shards_need_flush = shards
-                .iter()
-                .filter(|&&shard_id| self.get_shard(shard_id).unwrap().need_flush)
-                .copied()
-                .collect();
-            self.shards_need_flush.insert(store_id, shards_need_flush);
-            let shards_need_truncate = shards
-                .iter()
-                .filter(|&&id| self.get_shard(id).unwrap().meta.max_ts >= self.truncate_ts)
-                .copied()
-                .collect();
-            self.shards_need_truncate
-                .insert(store_id, shards_need_truncate);
-        }
+        self.shards_need_flush = self
+            .shards
+            .iter()
+            .filter(|(_, shard)| shard.need_flush)
+            .map(|(&shard_id, _)| shard_id)
+            .collect();
+        self.shards_need_truncate = self
+            .shards
+            .iter()
+            .filter(|(_, shard)| shard.meta.max_ts >= self.truncate_ts)
+            .map(|(&shard_id, _)| shard_id)
+            .collect();
 
         self.verify_shards()
     }
@@ -1405,12 +1399,18 @@ impl BackupCluster {
         self.store_shards.keys().copied()
     }
 
+    pub fn add_shards_need_flush(&mut self, shard_ids: &[u64]) {
+        self.shards_need_flush.extend(shard_ids);
+    }
+
     pub fn flush_shards(&mut self) -> Result<usize /* number of flushed shards */> {
-        let mut flush_cnt = 0_usize;
-        for store_id in self.get_all_stores_id() {
-            let shards_id = self.shards_need_flush.get(&store_id).unwrap();
-            // TODO: run in parallel.
-            flush_cnt += self.flush_shards_for_store(shards_id)?;
+        let kv_engine = self.kv_engine.as_ref().unwrap();
+        // TODO: run in parallel.
+        for &shard_id in &self.shards_need_flush {
+            let engine_shard = kv_engine
+                .get_shard(shard_id)
+                .unwrap_or_else(|| panic!("shard not found: {}", shard_id));
+            kv_engine.flush_shard_for_restore(&engine_shard);
         }
 
         self.check_flushed(Duration::from_secs(30))?;
@@ -1419,22 +1419,7 @@ impl BackupCluster {
         let mut shards = self.meta_applier.as_ref().unwrap().take_shards().unwrap();
         self.shards = mem::take(&mut shards);
 
-        Ok(flush_cnt)
-    }
-
-    fn flush_shards_for_store(
-        &self,
-        shards_id: &[u64],
-    ) -> Result<usize /* number of flushed shards */> {
-        let kv_engine = self.kv_engine.as_ref().unwrap();
-        for shard_id in shards_id {
-            let engine_shard = kv_engine
-                .get_shard(*shard_id)
-                .unwrap_or_else(|| panic!("shard not found: {}", *shard_id));
-            kv_engine.flush_shard_for_restore(&engine_shard);
-        }
-
-        Ok(shards_id.len())
+        Ok(self.shards_need_flush.len())
     }
 
     fn check_flushed(&self, timeout: Duration) -> Result<()> {
@@ -1469,12 +1454,8 @@ impl BackupCluster {
 
     fn truncate_ts(&mut self) -> Result<usize> {
         let mut truncate_cnt = 0_usize;
-        let stores_id: Vec<u64> = self.get_all_stores_id().collect();
-        for store_id in stores_id {
-            let shards_need_truncate = self.get_shards_need_flush_and_truncate(store_id);
-            for id in shards_need_truncate {
-                truncate_cnt += self.truncate_shard_ts(id)? as usize;
-            }
+        for shard_id in self.get_shards_need_flush_and_truncate() {
+            truncate_cnt += self.truncate_shard_ts(shard_id)? as usize;
         }
         Ok(truncate_cnt)
     }

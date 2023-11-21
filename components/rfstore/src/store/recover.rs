@@ -349,8 +349,7 @@ pub fn apply_custom_log_in_recover(
     peer.set_store_id(store_id);
     region_meta.mut_peers().push(peer);
 
-    let mut applier =
-        Applier::new_for_recover(store_id, region_meta, snap, apply_state);
+    let mut applier = Applier::new_for_recover(store_id, region_meta, snap, apply_state);
     ctx.exec_log_index = applied_index + 1;
     ctx.exec_log_term = applied_index_term;
     let _ = applier.exec_custom_log(&mut ctx, &custom)?;

@@ -267,10 +267,16 @@ impl ClusterClient {
     where
         F: Fn(usize) -> Vec<u8>,
     {
-        self.try_del_kv(rng, gen_key, CommitAction::SyncCommit).unwrap();
+        self.try_del_kv(rng, gen_key, CommitAction::SyncCommit)
+            .unwrap();
     }
 
-    pub fn try_del_kv<F>(&mut self, rng: Range<usize>, gen_key: F, commit_action: CommitAction) -> Result<()>
+    pub fn try_del_kv<F>(
+        &mut self,
+        rng: Range<usize>,
+        gen_key: F,
+        commit_action: CommitAction,
+    ) -> Result<()>
     where
         F: Fn(usize) -> Vec<u8>,
     {
@@ -292,7 +298,9 @@ impl ClusterClient {
             CommitAction::NoCommit => {
                 return Ok(());
             }
-            commit_action => self.kv_commit_ext(keys, start_ts, commit_ts, start_key, commit_action),
+            commit_action => {
+                self.kv_commit_ext(keys, start_ts, commit_ts, start_key, commit_action)
+            }
         }
 
         self.del_kv_in_ref_store(mutations);
@@ -364,7 +372,9 @@ impl ClusterClient {
             CommitAction::NoCommit => {
                 return Ok(());
             }
-            commit_action => self.kv_commit_ext(keys, start_ts, commit_ts, start_key, commit_action),
+            commit_action => {
+                self.kv_commit_ext(keys, start_ts, commit_ts, start_key, commit_action)
+            }
         }
 
         let first = mutations.first().unwrap();
@@ -494,7 +504,14 @@ impl ClusterClient {
         }
     }
 
-    pub fn kv_commit_ext(&mut self, keys: Vec<Vec<u8>>, start_ts: TimeStamp, commit_ts: TimeStamp, pk: Vec<u8>, commit_action: CommitAction) {
+    pub fn kv_commit_ext(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+        start_ts: TimeStamp,
+        commit_ts: TimeStamp,
+        pk: Vec<u8>,
+        commit_action: CommitAction,
+    ) {
         match commit_action {
             CommitAction::SyncCommit => {
                 self.kv_commit(keys, start_ts, commit_ts);

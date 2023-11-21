@@ -10,7 +10,7 @@ use tikv_client::TimestampExt;
 use tikv_util::{codec::bytes::encode_bytes, info};
 use tokio::runtime::Runtime;
 
-use crate::{ServerCluster, client::CommitAction};
+use crate::{client::CommitAction, ServerCluster};
 
 #[test]
 fn it_works() {
@@ -41,13 +41,33 @@ fn it_works() {
     }
     client.verify_data_with_ref_store();
 
-    client.try_put_kv(50..250, i_to_key, prefixed_i_to_val("async".to_string()), CommitAction::AsyncCommitSecondaryKeys(Duration::from_millis(100))).unwrap();
+    client
+        .try_put_kv(
+            50..250,
+            i_to_key,
+            prefixed_i_to_val("async".to_string()),
+            CommitAction::AsyncCommitSecondaryKeys(Duration::from_millis(100)),
+        )
+        .unwrap();
     client.verify_data_with_ref_store();
 
-    client.try_put_kv(150..300, i_to_key, prefixed_i_to_val("no".to_string()), CommitAction::NoCommit).unwrap();
+    client
+        .try_put_kv(
+            150..300,
+            i_to_key,
+            prefixed_i_to_val("no".to_string()),
+            CommitAction::NoCommit,
+        )
+        .unwrap();
     client.verify_data_with_ref_store();
 
-    client.try_del_kv(100..200, i_to_key, CommitAction::AsyncCommitSecondaryKeys(Duration::MAX)).unwrap();
+    client
+        .try_del_kv(
+            100..200,
+            i_to_key,
+            CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+        )
+        .unwrap();
     client.verify_data_with_ref_store();
 
     cluster.stop();
@@ -240,6 +260,8 @@ fn i_to_val(i: usize) -> Vec<u8> {
 
 fn prefixed_i_to_val(prefix: String) -> impl Fn(usize) -> Vec<u8> {
     move |i| {
-        format!("{}:{:04}", prefix, i).repeat(i % 32 + 1).into_bytes()
+        format!("{}:{:04}", prefix, i)
+            .repeat(i % 32 + 1)
+            .into_bytes()
     }
 }

@@ -24,7 +24,7 @@ use hyper::{
     service::{make_service_fn, service_fn},
     Body, HeaderMap, Method, Request, Response, Server, StatusCode,
 };
-use kvengine::dfs::{ListObjects, Tagging, STORAGE_CLASS_DEFAULT, DFSConfig};
+use kvengine::dfs::{DFSConfig, ListObjects, Tagging, STORAGE_CLASS_DEFAULT};
 use rand::Rng;
 use tempfile::TempDir;
 use tikv_util::{debug, error, info, time::Instant};
@@ -606,7 +606,6 @@ pub fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
 
     (base_dir, oss, dfs_config)
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -1,5 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{sync::Arc, time::Duration, fmt};
+use std::{fmt, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
@@ -171,8 +171,8 @@ impl fmt::Debug for RawRegion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RawRegion")
             .field("id", &self.id)
-            .field("raw_start", &hex::encode_upper(&self.raw_start))
-            .field("raw_end", &hex::encode_upper(&self.raw_end))
+            .field("raw_start", &log_wrappers::hex_encode_upper(&self.raw_start))
+            .field("raw_end", &log_wrappers::hex_encode_upper(&self.raw_end))
             .field("epoch", &self.epoch)
             .field("peers", &self.peers)
             .finish()

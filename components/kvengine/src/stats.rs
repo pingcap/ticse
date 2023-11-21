@@ -68,9 +68,7 @@ impl super::Engine {
     }
 
     pub fn get_shard_stat_opt(&self, region_id: u64) -> Option<ShardStats> {
-        self.shards
-            .get(&region_id)
-            .map(|shard| shard.get_stats())
+        self.shards.get(&region_id).map(|shard| shard.get_stats())
     }
 
     pub fn get_engine_stats(mut shard_stats: Vec<ShardStats>) -> EngineStats {

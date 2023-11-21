@@ -425,7 +425,6 @@ impl ServerCluster {
         ClusterTxnClient::new(client, self.get_pd_client(), self.new_client())
     }
 
-
     pub fn set_gc_safe_point(&self, ts: u64) {
         self.pd_client.set_gc_safe_point(ts);
         for node_id in self.get_nodes() {

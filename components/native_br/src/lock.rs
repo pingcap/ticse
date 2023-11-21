@@ -26,11 +26,17 @@ pub struct LockResolver {
     txn_status: TxnStatus,
 }
 
+#[derive(Debug)]
+pub struct ResolvedLocks {
+    pub total_locks_cnt: usize,
+    pub resolved_shards: Vec<u64>, // The shards that have locks which are resolved.
+}
+
 impl LockResolver {
     pub fn new(tag: &str, en: kvengine::Engine, truncate_ts: u64, batch_size: usize) -> Self {
         let shards = Arc::new(Self::collect_shards(&en));
         info!("{} collect_shards", tag; "shards" => ?shards);
-        
+
         let txn_status = TxnStatus {
             en: en.clone(),
             shards: shards.clone(),
@@ -46,14 +52,11 @@ impl LockResolver {
         }
     }
 
-    pub async fn resolve_locks(
-        &self,
-    ) -> Result<(
-        usize,    // total_locks_cnt
-        Vec<u64>, // resolved shards
-    )> {
-        let mut total_locks_cnt = 0;
-        let mut resolved_shards = vec![];
+    pub async fn resolve_locks(&self) -> Result<ResolvedLocks> {
+        let mut resolved_locks = ResolvedLocks {
+            total_locks_cnt: 0,
+            resolved_shards: vec![],
+        };
         let mut handles = Vec::with_capacity(self.shards.len());
         let shards = self.shards.clone();
         for shard in shards.iter() {
@@ -67,11 +70,11 @@ impl LockResolver {
         for (shard_id, handle) in handles {
             let locks_cnt = handle.await.unwrap()?;
             if locks_cnt > 0 {
-                total_locks_cnt += locks_cnt;
-                resolved_shards.push(shard_id);
+                resolved_locks.total_locks_cnt += locks_cnt;
+                resolved_locks.resolved_shards.push(shard_id);
             }
         }
-        Ok((total_locks_cnt, resolved_shards))
+        Ok(resolved_locks)
     }
 
     fn collect_shards(en: &kvengine::Engine) -> Vec<RawRegion> {
