@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use serde_derive::{Deserialize, Serialize};
 use tikv_client::Value;
-use tikv_util::info;
+use tikv_util::{debug, info};
 
 use crate::{
     kv::{DuplicateEntry, SstMeta},
