@@ -472,7 +472,6 @@ impl LoadTaskWorker {
             cb(put_chunk_res);
             return Ok(());
         }
-        let handled_chunk_id = self.scheduler.get_handled_chunk(&writer_id);
         if handled_chunk_id != chunk_id - 1 {
             warn!(
                 "{} skip chunk {} for writer {}, expect chunk {}",
