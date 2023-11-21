@@ -47,7 +47,7 @@ use crate::{
     },
     common::{
         load_peer_raft_state, load_rf_engine_meta, now, replay_wal_logs, retain_sst_files,
-        send_request_to_store, RawRegion,
+        send_request_to_store, RawRegion, RegionMetaGetter, StorePeer,
     },
     error::{
         Error,
@@ -286,6 +286,7 @@ pub fn restore_keyspace(
         cluster.get_kvengine(),
         truncate_ts,
         RESOLVE_LOCKS_BATCH_SIZE,
+        cluster.get_shard_meta_getter(),
     );
     let resolved_locks = runtime.block_on(lock_resolver.resolve_locks())?;
     cluster.add_shards_need_flush(&resolved_locks.resolved_shards);
@@ -633,6 +634,8 @@ pub struct BackupCluster {
     raw_metas: HashMap<u64, pb::ChangeSet>,
     // store_id -> Vec<shard_id>.
     store_shards: HashMap<u64, Vec<u64>>,
+    // shard_id -> StorePeer{store_id, peer_id}. Used to resolve locks.
+    shards_store_map: Option<Arc<HashMap<u64 /* shard_id */, StorePeer>>>,
     // shard_id sorted by start_key.
     sorted_shards: Vec<u64>,
     // Set<shard_id>.
@@ -683,6 +686,7 @@ impl BackupCluster {
             raft_engines: Default::default(),
             kv_engine: Default::default(),
             store_shards: Default::default(),
+            shards_store_map: Default::default(),
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             shards_need_truncate: Default::default(),
@@ -1040,18 +1044,32 @@ impl BackupCluster {
                 .insert(shard_id, shard.raw_meta.take().unwrap());
         }
 
-        self.shards_need_flush = self
-            .shards
-            .iter()
-            .filter(|(_, shard)| shard.need_flush)
-            .map(|(&shard_id, _)| shard_id)
-            .collect();
-        self.shards_need_truncate = self
-            .shards
-            .iter()
-            .filter(|(_, shard)| shard.meta.max_ts >= self.truncate_ts)
-            .map(|(&shard_id, _)| shard_id)
-            .collect();
+        self.shards_store_map = Some(Arc::new(
+            self.shards
+                .iter()
+                .map(|(&shard_id, shard)| {
+                    (
+                        shard_id,
+                        StorePeer {
+                            store_id: shard.store_id,
+                            peer_id: shard.peer_id,
+                        },
+                    )
+                })
+                .collect(),
+        ));
+        self.shards_need_flush.extend(
+            self.shards
+                .iter()
+                .filter(|(_, shard)| shard.need_flush)
+                .map(|(&shard_id, _)| shard_id),
+        );
+        self.shards_need_truncate.extend(
+            self.shards
+                .iter()
+                .filter(|(_, shard)| shard.meta.max_ts >= self.truncate_ts)
+                .map(|(&shard_id, _)| shard_id),
+        );
 
         self.verify_shards()
     }
@@ -1396,6 +1414,13 @@ impl BackupCluster {
         self.kv_engine.as_ref().unwrap().clone()
     }
 
+    pub fn get_shard_meta_getter(&self) -> RegionMetaGetter {
+        RegionMetaGetter {
+            shard_store_map: self.shards_store_map.as_ref().unwrap().clone(),
+            raft_engines: Arc::new(self.raft_engines.clone()),
+        }
+    }
+
     #[inline]
     fn get_all_stores_id(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
         self.store_shards.keys().copied()
@@ -1718,6 +1743,7 @@ impl BackupCluster {
         self.sorted_shards.clear();
         self.raw_metas.clear();
         self.store_shards.clear();
+        self.shards_store_map = None;
         self.shards.clear();
         self.shards_need_flush.clear();
         self.shards_need_truncate.clear();

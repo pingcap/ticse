@@ -14,7 +14,11 @@ use tikv_util::{box_err, info};
 use tokio::sync::RwLock;
 use txn_types::{Lock, ReqType, TimeStamp};
 
-use crate::{common::RawRegion, error::Error, Result};
+use crate::{
+    common::{RawRegion, RegionMetaGetter},
+    error::Error,
+    Result,
+};
 
 // Limit the batch size to avoid exceed the size of mem tables.
 // At the same time, the batch size should not be too small to reduce the
@@ -26,6 +30,7 @@ pub struct LockResolver {
     tag: Arc<String>,
     en: kvengine::Engine,
     shards: Arc<Vec<RawRegion>>,
+    shard_meta_getter: RegionMetaGetter,
     truncate_ts: u64,
     batch_size: usize,
     txn_status: TxnStatus,
@@ -40,7 +45,13 @@ pub struct ResolvedLocks {
 }
 
 impl LockResolver {
-    pub fn new(tag: &str, en: kvengine::Engine, truncate_ts: u64, batch_size: usize) -> Self {
+    pub fn new(
+        tag: &str,
+        en: kvengine::Engine,
+        truncate_ts: u64,
+        batch_size: usize,
+        shard_meta_getter: RegionMetaGetter,
+    ) -> Self {
         let shards = Arc::new(Self::collect_shards(&en));
         info!("{} collect_shards", tag; "shards" => ?shards);
 
@@ -53,6 +64,7 @@ impl LockResolver {
             tag: Arc::new(tag.to_string()),
             en,
             shards,
+            shard_meta_getter,
             truncate_ts,
             batch_size,
             txn_status,
@@ -201,19 +213,31 @@ impl LockResolver {
     }
 
     fn apply(&self, shard: &Arc<Shard>, txn: MvccTxn) -> Result<()> {
+        let region_meta = self
+            .shard_meta_getter
+            .load_region_meta(shard.id, shard.ver)
+            .ok_or::<Error>(
+                box_err!(
+                    "{} apply: load_region_meta failed, shard_id {}, shard_ver {}, shard_meta_getter {:?}",
+                    self.tag,
+                    shard.id,
+                    shard.ver,
+                    self.shard_meta_getter
+                )
+            )?;
+
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::Commit); // We don't rollback locks, so `Commit` is used.
         let custom_req = modifies_to_requests(&kvrpcpb::Context::default(), &mut write_data);
-        rfstore::store::apply_custom_log_in_recover(&self.en, shard, custom_req).map_err(
-            |err| -> Error {
+        rfstore::store::apply_custom_log_in_recover(&self.en, shard, region_meta, custom_req)
+            .map_err(|err| -> Error {
                 box_err!(
                     "{} apply_custom_log_in_recover error: shard_id {:?}, err {:?}",
                     self.tag,
                     shard.id,
                     err
                 )
-            },
-        )?;
+            })?;
         Ok(())
     }
 }

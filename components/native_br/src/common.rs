@@ -1,5 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{fmt, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
@@ -456,4 +456,48 @@ fn replay_wal_chunks(
     rf.replay_wal_file(epoch_wal.freeze(), epoch_id, end_offset, full_restore)?;
 
     Ok(())
+}
+
+#[derive(Debug)]
+pub struct StorePeer {
+    pub store_id: u64,
+    pub peer_id: u64,
+}
+
+#[derive(Clone)]
+pub struct RegionMetaGetter {
+    pub shard_store_map: Arc<HashMap<u64 /* shard_id */, StorePeer>>,
+    pub raft_engines: Arc<HashMap<u64 /* store_id */, rfengine::RfEngine>>,
+}
+
+impl fmt::Debug for RegionMetaGetter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShardMetaGetter")
+            .field("shard_store_map", &self.shard_store_map)
+            .field(
+                "raft_engines",
+                &self.raft_engines.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl RegionMetaGetter {
+    pub fn load_region_meta(&self, shard_id: u64, shard_ver: u64) -> Option<metapb::Region> {
+        self.shard_store_map.get(&shard_id).and_then(|sp| {
+            self.raft_engines.get(&sp.store_id).map(|rf| {
+                let mut region_state =
+                    rf.load_region_state(sp.peer_id, shard_ver)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{}:{} failed to get region state, state key {:?}",
+                                shard_id,
+                                shard_ver,
+                                rfengine::region_state_key(shard_ver),
+                            );
+                        });
+                region_state.take_region()
+            })
+        })
+    }
 }
