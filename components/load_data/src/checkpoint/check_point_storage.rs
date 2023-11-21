@@ -255,7 +255,7 @@ impl LocalFileCheckPointStorage {
     pub fn flush_check_point_msg(&mut self) -> Result<()> {
         let value: Value = self.check_point_msg_to_binary().to_vec();
         self.write_atomic_file(value.as_slice())?;
-        info!(
+        debug!(
             "[check point] updated check_point_msg:{:?},",
             self.check_point_msg.clone()
         );
