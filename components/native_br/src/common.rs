@@ -483,7 +483,12 @@ impl fmt::Debug for RegionMetaGetter {
 }
 
 impl RegionMetaGetter {
-    pub fn load_region_meta(&self, shard_id: u64, shard_ver: u64) -> Option<metapb::Region> {
+    pub fn load_region_meta(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        kvengine_store_id: u64,
+    ) -> Option<metapb::Region> {
         self.shard_store_map.get(&shard_id).and_then(|sp| {
             self.raft_engines.get(&sp.store_id).map(|rf| {
                 let mut region_state =
@@ -496,7 +501,24 @@ impl RegionMetaGetter {
                                 rfengine::region_state_key(shard_ver),
                             );
                         });
-                region_state.take_region()
+                let mut region = region_state.take_region();
+
+                // Filter the leader peer by store id.
+                let mut peers = region.take_peers().into_vec();
+                peers.retain(|p| p.store_id == sp.store_id);
+                assert!(
+                    peers.len() == 1,
+                    "leader peer not found, region {:?}, store_id {}",
+                    rf.load_region_state(sp.peer_id, shard_ver).unwrap(),
+                    sp.store_id
+                );
+                // Move the peer to the same store with kvengine.
+                // To keep the region meta consistent with kvengine during applying committing
+                // locks.
+                peers[0].store_id = kvengine_store_id;
+                region.mut_peers().push(peers.pop().unwrap());
+
+                region
             })
         })
     }

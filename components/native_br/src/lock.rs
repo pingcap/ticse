@@ -213,9 +213,10 @@ impl LockResolver {
     }
 
     fn apply(&self, shard: &Arc<Shard>, txn: MvccTxn) -> Result<()> {
+        let store_id = self.en.get_engine_id();
         let region_meta = self
             .shard_meta_getter
-            .load_region_meta(shard.id, shard.ver)
+            .load_region_meta(shard.id, shard.ver, store_id)
             .ok_or::<Error>(
                 box_err!(
                     "{} apply: load_region_meta failed, shard_id {}, shard_ver {}, shard_meta_getter {:?}",
@@ -229,15 +230,21 @@ impl LockResolver {
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::Commit); // We don't rollback locks, so `Commit` is used.
         let custom_req = modifies_to_requests(&kvrpcpb::Context::default(), &mut write_data);
-        rfstore::store::apply_custom_log_in_recover(&self.en, shard, region_meta, custom_req)
-            .map_err(|err| -> Error {
-                box_err!(
-                    "{} apply_custom_log_in_recover error: shard_id {:?}, err {:?}",
-                    self.tag,
-                    shard.id,
-                    err
-                )
-            })?;
+        rfstore::store::apply_custom_log_in_recover(
+            &self.en,
+            store_id,
+            shard,
+            region_meta,
+            custom_req,
+        )
+        .map_err(|err| -> Error {
+            box_err!(
+                "{} apply_custom_log_in_recover error: shard_id {:?}, err {:?}",
+                self.tag,
+                shard.id,
+                err
+            )
+        })?;
         Ok(())
     }
 }

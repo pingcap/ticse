@@ -330,6 +330,7 @@ impl kvengine::MetaIterator for RecoverHandler {
 
 pub fn apply_custom_log_in_recover(
     engine: &Engine,
+    store_id: u64,
     shard: &Arc<Shard>,
     region_meta: metapb::Region,
     custom_req: CustomRequest,
@@ -341,7 +342,6 @@ pub fn apply_custom_log_in_recover(
     let apply_state = RaftApplyState::new(applied_index, applied_index_term);
 
     let snap = shard.new_snap_access();
-    let store_id = engine.get_engine_id();
     let mut applier = Applier::new_for_recover(store_id, region_meta, snap, apply_state);
     ctx.exec_log_index = applied_index + 1;
     ctx.exec_log_term = applied_index_term;
