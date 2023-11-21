@@ -125,6 +125,9 @@ impl MvccTxn {
     /// committing, a non-zero `commit_ts` needs to be provided; otherwise if
     /// the lock is removed due to rolling back, `commit_ts` must be set to
     /// zero.
+    ///
+    /// Note: This method is also used by resolving locks during restoring
+    /// keyspace.
     pub fn unlock_key(
         &mut self,
         key: Key,
@@ -150,6 +153,8 @@ impl MvccTxn {
         self.modifies.push(write);
     }
 
+    /// Note: This method is also used by resolving locks during restoring
+    /// keyspace.
     pub fn put_write(&mut self, key: Key, ts: TimeStamp, value: Value) {
         let write = Modify::Put(CF_WRITE, key.append_ts(ts), value);
         self.write_size += write.size();

@@ -171,7 +171,10 @@ impl fmt::Debug for RawRegion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RawRegion")
             .field("id", &self.id)
-            .field("raw_start", &log_wrappers::hex_encode_upper(&self.raw_start))
+            .field(
+                "raw_start",
+                &log_wrappers::hex_encode_upper(&self.raw_start),
+            )
             .field("raw_end", &log_wrappers::hex_encode_upper(&self.raw_end))
             .field("epoch", &self.epoch)
             .field("peers", &self.peers)
@@ -188,6 +191,9 @@ impl RawRegion {
         self.raw_end.as_slice()
     }
 
+    /// Equal: `key` is within the boundary of the region.
+    /// Less: region is to the left of `key`.
+    /// Greater: region is to the right of `key`.
     pub fn compare_with_key(&self, key: &[u8]) -> std::cmp::Ordering {
         if self.raw_end.as_slice() <= key {
             std::cmp::Ordering::Less

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use kvengine::dfs;
-use tikv::storage;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -70,7 +69,7 @@ pub enum Error {
     #[error("Archive error {0}")]
     ArchiveError(String),
     #[error("Mvcc error {0}")]
-    MvccError(#[from] storage::mvcc::Error),
+    MvccError(#[from] tikv::storage::mvcc::Error),
 }
 
 impl From<dfs::Error> for Error {

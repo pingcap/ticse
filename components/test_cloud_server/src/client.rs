@@ -291,16 +291,14 @@ impl ClusterClient {
             mutations.push(m)
         }
         let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
-        self.kv_prewrite(mutations.clone(), start_key.clone(), start_ts);
+        self.kv_prewrite(mutations.clone(), start_key, start_ts);
         let commit_ts = self.get_ts();
 
         match commit_action {
             CommitAction::NoCommit => {
                 return Ok(());
             }
-            commit_action => {
-                self.kv_commit_ext(keys, start_ts, commit_ts, start_key, commit_action)
-            }
+            commit_action => self.kv_commit_ext(keys, start_ts, commit_ts, commit_action),
         }
 
         self.del_kv_in_ref_store(mutations);
@@ -365,16 +363,14 @@ impl ClusterClient {
         }
         let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
         let put_time = Instant::now();
-        self.kv_prewrite(mutations.clone(), start_key.clone(), start_ts);
+        self.kv_prewrite(mutations.clone(), start_key, start_ts);
         let commit_ts = self.get_ts();
 
         match commit_action {
             CommitAction::NoCommit => {
                 return Ok(());
             }
-            commit_action => {
-                self.kv_commit_ext(keys, start_ts, commit_ts, start_key, commit_action)
-            }
+            commit_action => self.kv_commit_ext(keys, start_ts, commit_ts, commit_action),
         }
 
         let first = mutations.first().unwrap();
@@ -504,12 +500,12 @@ impl ClusterClient {
         }
     }
 
+    /// Primary key is the first item of `keys`.
     pub fn kv_commit_ext(
         &mut self,
         keys: Vec<Vec<u8>>,
         start_ts: TimeStamp,
         commit_ts: TimeStamp,
-        pk: Vec<u8>,
         commit_action: CommitAction,
     ) {
         match commit_action {
@@ -517,6 +513,7 @@ impl ClusterClient {
                 self.kv_commit(keys, start_ts, commit_ts);
             }
             CommitAction::AsyncCommitSecondaryKeys(delay) => {
+                let pk = keys[0].clone();
                 self.kv_commit(vec![pk], start_ts, commit_ts);
 
                 if delay < Duration::MAX {

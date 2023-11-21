@@ -827,8 +827,10 @@ impl BackupCluster {
             self.kv_engine = Some(kv_engine);
         }
 
-        // let shards_need_load = self.get_shards_need_flush_and_truncate(store_id);
-        let store_shards = self.store_shards.get(&store_id).unwrap().to_owned(); // all shards should be loaded for scanning locks.
+        // Load L0 & LOCK_CF of all shards for scanning locks.
+        // TODO: L0 & LOCK_CF with `max_ts` < `safe_ts` can be skipped.
+        // (Currently there is no `max_ts` for LOCK_CF of L0)
+        let store_shards = self.store_shards.get(&store_id).unwrap().to_owned();
         let raw_metas = self.take_raw_metas(store_id);
         let kv_engine = self.kv_engine.as_mut().unwrap();
         if !store_shards.is_empty() {

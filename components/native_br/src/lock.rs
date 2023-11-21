@@ -102,7 +102,7 @@ impl LockResolver {
 
         let shard = self.en.get_shard(shard_id).unwrap();
         let snap = shard.new_snap_access();
-        let mut reader = CloudReader::new(snap, false); // TODO: enable fill_cache
+        let mut reader = CloudReader::new(snap, false); // TODO: check memory usage & enable fill_cache
         let mut start = Key::from_raw(&shard.outer_start);
         let end = Key::from_raw(&shard.outer_end);
         loop {
@@ -249,7 +249,7 @@ impl TxnStatus {
             snap = self.en.get_snap_access(shard_id).unwrap();
         }
 
-        let mut cloud_reader = CloudReader::new(snap, false); // TODO: enable cache
+        let mut cloud_reader = CloudReader::new(snap, false); // TODO: check memory usage & enable fill_cache
         // Ref: check_txn_status_missing_lock
         match cloud_reader.get_txn_commit_record(&Key::from_raw(&lock.primary), lock.ts)? {
             TxnCommitRecord::SingleRecord { commit_ts, write } => {
