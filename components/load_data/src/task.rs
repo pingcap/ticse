@@ -544,28 +544,7 @@ impl LoadTaskWorker {
         }
 
         if self.in_mem_size > self.ctx.max_in_mem_size {
-            info!(
-                "{} flush to local file on in_mem_size {}",
-                self.task_ctx.task_id, self.in_mem_size
-            );
-            let kv_pairs = mem::take(&mut self.kv_pairs);
-            let tx = self.file_tx.clone();
-            let task_ctx = self.task_ctx.clone();
-            let file_idx = self.file_idx;
-            let file_path = self.file_path(file_idx);
-            let in_mem_size = self.in_mem_size;
-            let handled_chunk_ids = self.scheduler.get_handled_chunks();
-            self.file_idx += 1;
-            self.scheduler.set_flushed_files(self.file_idx);
-            std::thread::spawn(move || {
-                let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
-                tx.send(UnhandledReader {
-                    reader: res,
-                    handled_chunk_ids,
-                    file_idx,
-                })
-                .unwrap();
-            });
+            self.flush_mem_buf();
             if self.file_idx
                 > self.readers.len()
                     + self.reader_errs.len()
