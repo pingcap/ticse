@@ -808,7 +808,7 @@ fn test_restore_keyspace_with_resolve_locks() {
     {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
-            dfs: dfs_config.clone(),
+            dfs: dfs_config,
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -830,12 +830,12 @@ fn test_restore_keyspace_with_resolve_locks() {
         KEYSPACE_ID,
         &snapshot_backup_name,
         None,
-        s3fs.clone(),
+        s3fs,
         SecurityConfig::default(),
         cluster.get_pd_client(),
         &runtime,
         None,
-        reporter.clone(),
+        reporter,
     )
     .unwrap();
 
