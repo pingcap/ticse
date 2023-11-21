@@ -24,6 +24,8 @@ pub struct LockResolver {
     truncate_ts: u64,
     batch_size: usize,
     txn_status: TxnStatus,
+    // `cm` is actually not used but meet the requirement of `MvccTxn`.
+    cm: concurrency_manager::ConcurrencyManager,
 }
 
 #[derive(Debug)]
@@ -49,6 +51,7 @@ impl LockResolver {
             truncate_ts,
             batch_size,
             txn_status,
+            cm: concurrency_manager::ConcurrencyManager::new(1.into()),
         }
     }
 
@@ -97,8 +100,7 @@ impl LockResolver {
 
     async fn resolve_shard(&self, shard_id: u64) -> Result<usize /* locks_cnt */> {
         let mut locks_cnt = 0;
-        let cm = concurrency_manager::ConcurrencyManager::new(1.into());
-        let mut mvcc_txn = MvccTxn::new(TimeStamp::zero(), cm);
+        let mut mvcc_txn = MvccTxn::new(TimeStamp::zero(), self.cm.clone());
 
         let shard = self.en.get_shard(shard_id).unwrap();
         let snap = shard.new_snap_access();
@@ -137,6 +139,14 @@ impl LockResolver {
                 if commit_ts > 0 {
                     Self::commit_lock(&self.tag, &mut mvcc_txn, key, &lock, commit_ts.into())?;
                     locks_cnt += 1;
+
+                    if mvcc_txn.write_size() >= tikv::storage::mvcc::MAX_TXN_WRITE_SIZE {
+                        let mt = std::mem::replace(&mut mvcc_txn, MvccTxn::new(
+                            TimeStamp::zero(),
+                            self.cm.clone(),
+                        ));
+                        self.apply(&shard, mt)?;
+                    }
                 }
             }
 
