@@ -7511,6 +7511,7 @@ dependencies = [
  "tidb_query_executors",
  "tidb_query_expr",
  "tikv",
+ "tikv-client",
  "tikv_kv",
  "tikv_util",
  "time",
@@ -9319,3 +9320,8 @@ dependencies = [
  "libc 0.2.149",
  "pkg-config",
 ]
+
+[[patch.unused]]
+name = "tikv-client"
+version = "0.3.0"
+source = "git+https://github.com/pingyu/client-rust.git?branch=trace-scan#c2325e2ab5e0cbbda7021c25d218a3c820ff0995"

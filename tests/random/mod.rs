@@ -23,17 +23,18 @@ use pd_client::PdClient;
 use rand::{prelude::SliceRandom, Rng, RngCore};
 use security::SecurityConfig;
 use test_cloud_server::{
-    client::ClusterClient,
+    client::{ClusterClient, ClusterTxnClient},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
     try_wait, ServerCluster,
 };
 use test_pd_client::TestPdClient;
 use tikv::config::TikvConfig;
+use tikv_client::TimestampExt;
 use tikv_util::{
     box_err,
     config::{ReadableDuration, ReadableSize},
-    info,
+    error, info,
     time::Instant,
     warn,
 };
@@ -54,6 +55,7 @@ lazy_static::lazy_static! {
     pub static ref KEYSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref TABLE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref MANUAL_MAJOR_COMPACT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref GC_RESOLVED_LOCKS_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(90);
@@ -141,7 +143,7 @@ fn test_random_merge() {
         info!("start node {}", node_id);
         cluster.start_node(node_id, update_conf_fn);
         sleep(Duration::from_secs(10));
-        pd_client.set_gc_safe_point(ts.into_inner());
+        let _ = pd_client.set_gc_safe_point(ts.into_inner()).unwrap();
     }
     info!("stop node thread exit");
     for handle in handles {
@@ -236,18 +238,42 @@ pub(crate) fn spawn_transfer(scheduler: Scheduler) -> JoinHandle<()> {
     })
 }
 
-pub(crate) fn spawn_gc_worker(pd_client: Arc<TestPdClient>, timeout: Duration) -> JoinHandle<()> {
-    std::thread::spawn(move || {
+pub(crate) fn spawn_gc_worker(
+    client: ClusterTxnClient,
+    timeout: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
-            let ts = block_on(pd_client.get_tso()).unwrap();
-            sleep(Duration::from_secs(10));
-            pd_client.set_gc_safe_point(ts.into_inner());
+            let safepoint = client.current_timestamp().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            info!("gc_worker: try advance safepoint to {}", safepoint.version());
+            match client.gc(safepoint.clone()).await {
+                Ok(success) => {
+                    if success {
+                        info!("gc_worker: advance safepoint to {}", safepoint.version());
+                        GC_RESOLVED_LOCKS_COUNTER.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        warn!("gc_worker: update safepoint failed"; "safepoint" => ?safepoint);
+                    }
+                }
+                Err(err) => {
+                    error!("gc_worker: resolve locks failed"; "err" => ?err, "safepoint" => ?safepoint);
+                }
+            }
         }
-        info!("gc worker thread exit");
+        info!("gc_worker thread exit");
     })
 }
 
+pub(crate) fn check_gc() {
+    let gc_resolved_locks_count = GC_RESOLVED_LOCKS_COUNTER.load(Ordering::SeqCst);
+    assert!(
+        gc_resolved_locks_count > 5,
+        "gc worker resolved locks times less than expected, actual {}",
+        gc_resolved_locks_count,
+    );
+}
 pub(crate) fn spawn_major_compact(
     pd_client: Arc<TestPdClient>,
     keyspace_manager: KeyspaceManager,
