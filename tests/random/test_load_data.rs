@@ -101,7 +101,7 @@ fn do_load_data(
     config: LoadDataConfig,
 ) {
     let temp_dir = tempfile::Builder::new()
-        .prefix("load_data")
+        .prefix("load_data_")
         .tempdir()
         .unwrap();
 
@@ -130,7 +130,7 @@ fn do_load_data(
         max_in_mem_size: MAX_IN_MEM_SIZE,
         master_key,
     };
-    let scheduler = init_task(config, load_data_ctx, start_ts, commit_ts);
+    let (scheduler, worker_handle) = init_task(config, load_data_ctx, start_ts, commit_ts);
     info!(
         "load_data.init_task: keyspace {}, table {}, start_ts {}, commit_ts {}",
         keyspace_id, table_id, start_ts, commit_ts
@@ -139,9 +139,11 @@ fn do_load_data(
     // Put chunks.
     let data_count = rng.gen_range(1..=10) * 1000_usize; // generate at most about 2.5MB (10000 x 256) data, 160 (2.5MB / 16KB) SST files.
     let data_batch_size = rng.gen_range(1..=10) * 10_usize;
+    let writer_count = rng.gen_range(1..=5);
     let generate_key = move |i: usize| -> Vec<u8> { make_key(keyspace_id, table_id, &i_to_key(i)) };
-    let (chunk_ids, ref_store) = put_chunks(
+    let ref_store = put_chunks(
         &scheduler,
+        writer_count,
         data_count,
         data_batch_size,
         generate_key,
@@ -155,7 +157,7 @@ fn do_load_data(
     );
 
     // Build.
-    build(&scheduler, chunk_ids, COMPRESSION_TYPE, LOAD_DATA_TIMEOUT).unwrap();
+    build(&scheduler, COMPRESSION_TYPE, LOAD_DATA_TIMEOUT).unwrap();
     info!(
         "load_data: build finished, keyspace {}, table {}",
         keyspace_id, table_id
@@ -188,7 +190,7 @@ fn do_load_data(
     drop(guard);
 
     // Cleanup.
-    cleanup(&scheduler);
+    cleanup(&scheduler, worker_handle);
 }
 
 pub(crate) fn check_load_data() {

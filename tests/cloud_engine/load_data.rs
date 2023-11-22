@@ -26,6 +26,7 @@ use crate::{alloc_node_id_vec, request_major_compact_on_store};
 
 const KEYSPACE_ID: u32 = 123;
 const DATA_COUNT: usize = 2000;
+const WRITER_COUNT: usize = 5;
 const DATA_BATCH_SIZE: usize = 10;
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
 
@@ -139,10 +140,11 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
         let query = format!("major_compact=true&keyspace_id={}", KEYSPACE_ID);
         load_data_ctx
             .runtime
-            .block_on(request_major_compact_on_store(store, query.as_str()))
+            .block_on(request_major_compact_on_store(store, query.as_str(), false))
     }
 
-    let scheduler = init_task(load_data_config, load_data_ctx, start_ts, commit_ts);
+    let (scheduler, worker_handle) =
+        init_task(load_data_config, load_data_ctx, start_ts, commit_ts);
 
     // Put chunks.
     let keyspace_prefix = table_key_prefix(5);
@@ -154,8 +156,9 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
             0
         }
     };
-    let (chunk_ids, ref_store) = put_chunks(
+    let ref_store = put_chunks(
         &scheduler,
+        WRITER_COUNT,
         DATA_COUNT,
         DATA_BATCH_SIZE,
         i_to_key,
@@ -165,13 +168,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     );
 
     // Build.
-    build(
-        &scheduler,
-        chunk_ids,
-        COMPRESSION_TYPE,
-        Duration::from_secs(10),
-    )
-    .unwrap();
+    build(&scheduler, COMPRESSION_TYPE, Duration::from_secs(10)).unwrap();
     let states = scheduler.states();
     assert_eq!(
         states.duplicated_entries.len(),
@@ -195,7 +192,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     }
 
     // Cleanup.
-    cleanup(&scheduler);
+    cleanup(&scheduler, worker_handle);
 
     // Verify data consistency.
     let verified_count = client
@@ -279,13 +276,15 @@ fn test_load_data_overlap() {
             max_in_mem_size: 1024, // 1KB
             master_key: master_key.clone(),
         };
-        let scheduler = init_task(load_data_config.clone(), load_data_ctx, start_ts, commit_ts);
+        let (scheduler, worker_handle) =
+            init_task(load_data_config.clone(), load_data_ctx, start_ts, commit_ts);
 
         // Put chunks.
         let keyspace_prefix = table_key_prefix(5);
         let i_to_key = move |i: usize| -> Vec<u8> { i_to_key_with_prefix(&keyspace_prefix, i) };
-        let (chunk_ids, ref_store) = put_chunks(
+        let ref_store = put_chunks(
             &scheduler,
+            WRITER_COUNT,
             DATA_COUNT,
             DATA_BATCH_SIZE,
             i_to_key,
@@ -295,15 +294,10 @@ fn test_load_data_overlap() {
         );
 
         // Build.
-        build(
-            &scheduler,
-            chunk_ids,
-            COMPRESSION_TYPE,
-            Duration::from_secs(10),
-        )?;
+        build(&scheduler, COMPRESSION_TYPE, Duration::from_secs(10))?;
 
         // Cleanup.
-        cleanup(&scheduler);
+        cleanup(&scheduler, worker_handle);
 
         Ok(ref_store)
     };
