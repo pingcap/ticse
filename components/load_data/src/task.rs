@@ -157,7 +157,6 @@ pub struct TaskContext {
 pub enum LoadDataWorkerState {
     InitSst = 0,
     AddingChunks = 20,
-    AddedChunks = 40,
     BuildingSst = 60,
     IngestingSst = 90,
     IngestedSst = 100,
@@ -188,17 +187,12 @@ impl LoadDataWorkerState {
         match self {
             LoadDataWorkerState::InitSst => {
                 if new_state == LoadDataWorkerState::AddingChunks
-                    || new_state == LoadDataWorkerState::AddedChunks
+                    || new_state == LoadDataWorkerState::BuildingSst
                 {
                     return true;
                 }
             }
             LoadDataWorkerState::AddingChunks => {
-                if new_state == LoadDataWorkerState::AddedChunks {
-                    return true;
-                }
-            }
-            LoadDataWorkerState::AddedChunks => {
                 if new_state == LoadDataWorkerState::BuildingSst {
                     return true;
                 }
@@ -608,11 +602,6 @@ impl LoadTaskWorker {
             self.scheduler.set_finished(vec![]);
             return Ok(());
         }
-
-        self.update_check_point(
-            &mut check_point_store_guard,
-            LoadDataWorkerState::AddedChunks,
-        )?;
 
         let mut sst_metas = vec![];
 
@@ -1494,9 +1483,6 @@ mod tests {
         assert_eq!(true, is_succ);
 
         let is_succ = state.transition(LoadDataWorkerState::AddingChunks);
-        assert_eq!(true, is_succ);
-
-        let is_succ = state.transition(LoadDataWorkerState::AddedChunks);
         assert_eq!(true, is_succ);
 
         let is_succ = state.transition(LoadDataWorkerState::BuildingSst);
