@@ -139,6 +139,7 @@ pub fn execute_show_backup(args: ShowBackupArgs) {
         .map(|store| store.get_manifest().get_peers().len())
         .sum::<usize>();
     let keyspaces_count = cluster_backup.keyspace_meta.len();
+    let is_lightweight = cluster_backup.is_lightweight;
 
     println!("[Backup {}]", args.name);
     println!("  cluster_id: {}", cluster_backup.cluster_id);
@@ -148,20 +149,34 @@ pub fn execute_show_backup(args: ShowBackupArgs) {
     println!("  peers count: {}", peers_count);
     println!("  alloc_id: {}", cluster_backup.alloc_id);
     println!("  keyspaces count: {}", keyspaces_count);
+    println!("  lightweight: {}", is_lightweight);
 
     if args.verbose {
         for store in &cluster_backup.stores {
             println!();
             println!("[Store {}]", store.store_id);
-            println!("  WAL chunks:");
-            for file_key in store.get_wal_chunks().iter().map(|chunk| {
-                rfengine::wal_file_key(store.store_id, chunk.epoch, chunk.start_off, chunk.end_off)
-            }) {
+            if is_lightweight {
                 println!(
-                    "    epoch: {}, file_key: {}",
-                    store.get_manifest().epoch_id,
-                    file_key
+                    "  Backup epoch: {} latest snapshot epoch: {} offset: {}",
+                    store.epoch, 0, store.offset
                 );
+                // Get latest snapshot epoch
+            } else {
+                println!("  WAL chunks:");
+                for file_key in store.get_wal_chunks().iter().map(|chunk| {
+                    rfengine::wal_file_key(
+                        store.store_id,
+                        chunk.epoch,
+                        chunk.start_off,
+                        chunk.end_off,
+                    )
+                }) {
+                    println!(
+                        "    Backup epoch: {}, file_key: {}",
+                        store.get_manifest().epoch_id,
+                        file_key
+                    );
+                }
             }
             // TODO: output some readable information of `store.manifest`.
         }
