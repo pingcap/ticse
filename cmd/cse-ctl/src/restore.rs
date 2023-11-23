@@ -15,6 +15,7 @@ use native_br::{
 };
 use pd_client::PdClient;
 use slog_global::{error, info};
+use tikv_util::config::ReadableSize;
 
 use crate::restore::Commands::{Keyspace, Pd, Tikv};
 
@@ -48,9 +49,15 @@ pub struct RestoreTikvArgs {
     /// The store id in backup meta to restore.
     #[clap(long)]
     pub store_id: u64,
-    /// The new store id to restore to rfengine.
+    /// The base id of the new store id to restore to rfengine. Please make sure
+    /// there is no conflict with existing store ids. We can specify the
+    /// `new_store_id_base` as the biggest store_id in cluster.
+    /// `new_store_id = new_store_id_base + old_store_id`.
     #[clap(long)]
-    pub new_store_id: u64,
+    pub new_store_id_base: u64,
+    /// WAL target file size.
+    #[clap(long, default_value = "512MB")]
+    pub wal_target_size: ReadableSize,
 }
 
 #[derive(Args)]
@@ -120,7 +127,7 @@ fn execute_restore_tikv(args: RestoreTikvArgs) {
         &config,
         args.name,
         args.store_id,
-        args.new_store_id,
+        args.new_store_id_base,
         &args.path,
     );
 }
@@ -223,6 +230,8 @@ fn get_restore_tikv_config_from_args(args: &RestoreTikvArgs) -> RestoreConfig {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
         config = toml::from_slice(&data).unwrap();
     }
+    // Override config file from args
+    config.wal_target_size = args.wal_target_size;
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();
     config.skip_resolve_lock = false;
