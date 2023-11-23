@@ -122,6 +122,10 @@ pub fn execute_restore_command(cmd: RestoreCommand) {
 }
 
 fn execute_restore_tikv(args: RestoreTikvArgs) {
+    assert!(
+        args.new_store_id_base > 0,
+        "--new-store-id-base must be set"
+    );
     let config = get_restore_tikv_config_from_args(&args);
     restore_tikv(
         &config,
