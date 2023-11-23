@@ -446,7 +446,15 @@ impl LoadTaskWorker {
                                 - self.reader_errs.len()
                                 - self.readers.len()
                                 - self.unhandled_readers.len();
-                            self.recv_reader(recv_count);
+                            let recv_res = self.recv_reader(recv_count);
+                            if recv_res.is_err() || !self.reader_errs.is_empty() {
+                                let err_msg = if let Err(recv_err) = recv_res {
+                                    recv_err.to_string()
+                                } else {
+                                    self.reader_errs.first().unwrap().to_string()
+                                };
+                                self.scheduler.cancel(err_msg);
+                            }
                         }
                     }
                 }
@@ -650,14 +658,14 @@ impl LoadTaskWorker {
                     + self.unhandled_readers.len()
                     + FLUSH_FILE_CONCURRENCY
             {
-                self.recv_reader(1);
+                self.recv_reader(1)?;
             }
             self.in_mem_size = 0;
         }
         Ok(())
     }
 
-    fn recv_reader(&mut self, mut recv_count: usize) {
+    fn recv_reader(&mut self, mut recv_count: usize) -> Result<()> {
         while recv_count != 0 {
             let reader = self.file_rx.recv().unwrap();
             self.unhandled_readers.push(reader);
@@ -677,7 +685,7 @@ impl LoadTaskWorker {
         }
 
         if need_handled == 0 {
-            return;
+            return Ok(());
         }
         let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
         for mut unhandled_reader in self.unhandled_readers.drain(0..need_handled) {
@@ -694,9 +702,17 @@ impl LoadTaskWorker {
         }
         for (writer_id, chunk_id) in handled_chunk_ids {
             self.scheduler.update_flushed_chunk(writer_id, chunk_id);
+            self.update_checkpoint_flushed_chunk(writer_id, chunk_id)?;
         }
-
         info!("{} handle {} readers", self.task_ctx.task_id, need_handled);
+        Ok(())
+    }
+
+    fn update_checkpoint_flushed_chunk(&mut self, writer_id: u64, chunk_id: u64) -> Result<()> {
+        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+        let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
+        check_point_store_guard.update_check_point_flushed_chunks(writer_id, chunk_id)?;
+        Ok(())
     }
 
     fn alloc_file_id(&mut self) -> Result<u64> {
@@ -865,7 +881,7 @@ impl LoadTaskWorker {
                 "{} still needs to receive {} readers",
                 self.task_ctx.task_id, recv_count
             );
-            self.recv_reader(recv_count);
+            self.recv_reader(recv_count)?;
             info!("[test-yjy] recv_reader after");
         }
         info!("[test-yjy] start flush 03");

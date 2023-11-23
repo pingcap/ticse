@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     fs::File,
     io::Write,
@@ -47,10 +47,8 @@ pub struct LoadDataCheckPointCtx {
                                                   * task is recovered using checkpoint
                                                   * information. */
     pub handled_chunks: HashSet<u64>,
-}
 
-pub struct RecoverEncryptionKey {
-    pub first_key: Bytes,
+    pub flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -74,6 +72,7 @@ impl LoadDataCheckPointCtx {
             is_recover: false,
             handled_chunks: Default::default(),
             first_key: Default::default(),
+            flushed_chunk_ids: Default::default(),
         }
     }
 }
@@ -204,6 +203,22 @@ impl LocalFileCheckPointStorage {
 
     pub fn update_check_point_build_msg(&mut self, compression_type: u8) -> Result<()> {
         self.check_point_msg.compression = compression_type;
+        self.flush_check_point_msg()?;
+        Ok(())
+    }
+
+    pub fn update_check_point_flushed_chunks(
+        &mut self,
+        writer_id: u64,
+        chunk_id: u64,
+    ) -> Result<()> {
+        let flushed_chunk_id = self
+            .check_point_msg
+            .flushed_chunk_ids
+            .entry(writer_id)
+            .or_insert(0);
+        assert!(*flushed_chunk_id <= chunk_id);
+        *flushed_chunk_id = chunk_id;
         self.flush_check_point_msg()?;
         Ok(())
     }
