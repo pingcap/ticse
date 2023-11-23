@@ -32,7 +32,7 @@ use crate::{
         InnerKey, TableExt,
     },
     util::evenly_distribute,
-    Iterator as TableIterator, *,
+    *,
 };
 
 #[derive(Clone)]

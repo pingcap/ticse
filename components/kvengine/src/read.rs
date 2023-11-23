@@ -468,15 +468,13 @@ impl SnapAccessCore {
             let v = if i == 0 && cf == 0 {
                 // only use hint for the first mem-table and cf 0.
                 let mut hint = self.get_hint.lock().unwrap();
-                tbl.get_with_hint(inner_key.deref(), version, &mut hint)
+                tbl.get_with_hint(inner_key, version, &mut hint, out_val_owner)
             } else {
-                tbl.get(inner_key.deref(), version)
+                tbl.get(inner_key, version, out_val_owner)
             };
             path.mem_table += 1;
             if v.is_valid() {
-                out_val_owner.resize(v.encoded_size(), 0);
-                v.encode(out_val_owner.as_mut_slice());
-                return table::Value::decode(out_val_owner.as_slice());
+                return v;
             }
         }
         let key_hash = farmhash::fingerprint64(inner_key.deref());
@@ -521,7 +519,7 @@ impl SnapAccessCore {
     ) -> Box<dyn table::Iterator> {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         for mem_tbl in &self.data.mem_tbls {
-            iters.push(Box::new(mem_tbl.get_cf(cf).new_iterator(reversed)));
+            iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
@@ -549,7 +547,7 @@ impl SnapAccessCore {
     pub fn new_mem_table_iterator(&self, cf: usize, reversed: bool) -> Box<dyn table::Iterator> {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         for mem_tbl in &self.data.mem_tbls {
-            iters.push(Box::new(mem_tbl.get_cf(cf).new_iterator(reversed)));
+            iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
         }
         table::new_merge_iterator(iters, reversed)
     }
@@ -584,8 +582,9 @@ impl SnapAccessCore {
 
     pub(crate) fn contains_in_older_table(&self, key: InnerKey<'_>, cf: usize) -> bool {
         let key_hash = farmhash::fingerprint64(key.deref());
+        let mut outer_val_owner = vec![];
         for tbl in &self.data.mem_tbls[1..] {
-            let val = tbl.get_cf(cf).get(key.deref(), u64::MAX);
+            let val = tbl.get_cf(cf).get(key, u64::MAX, &mut outer_val_owner);
             if val.is_valid() {
                 return !val.is_deleted();
             }
@@ -769,11 +768,9 @@ impl SnapAccessCore {
         let key_hash = farmhash::fingerprint64(inner_key.deref());
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
-            let v = tbl.get_newer(inner_key.deref(), version);
+            let v = tbl.get_newer(inner_key, version, out_val_owner);
             if v.is_valid() {
-                out_val_owner.resize(v.encoded_size(), 0);
-                v.encode(out_val_owner.as_mut_slice());
-                return table::Value::decode(out_val_owner.as_slice());
+                return v;
             }
         }
         for l0 in &self.data.l0_tbls {

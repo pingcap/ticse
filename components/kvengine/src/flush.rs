@@ -23,7 +23,7 @@ use crate::{
         memtable::CfTable,
         sstable,
         sstable::{L0Builder, L0Table, SsTable},
-        InnerKey, Iterator,
+        InnerKey,
     },
     *,
 };

@@ -3,15 +3,52 @@
 use std::{ops::Deref, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes};
+use tikv_util::codec::number::NumberEncoder;
 
-use crate::table::{
-    search,
-    sstable::{key_diff_idx, EntrySlice},
+use crate::{
+    table::{
+        search,
+        sstable::{key_diff_idx, EntrySlice},
+        InnerKey, Iterator, Value,
+    },
+    USER_META_SIZE,
 };
 
 const BATCH_FILE_FORMAT: u16 = 1;
 const BATCH_FILE_MAGIC: u32 = 2785588940;
 const U32_SIZE: usize = std::mem::size_of::<u32>();
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxnFileId {
+    pub start_ts: u64,
+    pub chunk_id: u32,
+}
+
+impl TxnFileId {
+    pub fn new(start_ts: u64, chunk_id: u32) -> Self {
+        Self { start_ts, chunk_id }
+    }
+}
+
+pub struct TxnCtx {
+    user_meta: Vec<u8>,
+    lock_val_prefix: Vec<u8>,
+    version: u64,
+}
+
+impl TxnCtx {
+    pub fn new(user_meta: Vec<u8>, lock_val_prefix: Vec<u8>, version: u64) -> Self {
+        Self {
+            user_meta,
+            lock_val_prefix,
+            version,
+        }
+    }
+
+    pub fn is_lock(&self) -> bool {
+        !self.lock_val_prefix.is_empty()
+    }
+}
 
 #[derive(Clone)]
 pub struct TxnFile {
@@ -19,9 +56,9 @@ pub struct TxnFile {
 }
 
 impl TxnFile {
-    pub fn new(id: u64, data: Bytes, user_meta: Bytes) -> Self {
+    pub fn new(id: TxnFileId, data: Bytes, txn_ctx: TxnCtx) -> Self {
         Self {
-            inner: Arc::new(TxnFileInner::new(id, data, user_meta)),
+            inner: Arc::new(TxnFileInner::new(id, data, txn_ctx)),
         }
     }
 }
@@ -35,12 +72,12 @@ impl Deref for TxnFile {
 }
 
 pub struct TxnFileInner {
-    id: u64,
+    id: TxnFileId,
     keys: Bytes,
     vals: Bytes,
     index: TxnFileIndex,
     properties: Bytes,
-    user_meta: Bytes,
+    txn_ctx: TxnCtx,
 }
 
 struct TxnFileIndex {
@@ -85,7 +122,7 @@ impl TxnFileIndex {
 }
 
 impl TxnFileInner {
-    pub fn new(id: u64, data: Bytes, user_meta: Bytes) -> Self {
+    pub fn new(id: TxnFileId, data: Bytes, txn_ctx: TxnCtx) -> Self {
         let mut footer = TxnFileFooter::default();
         let footer_off = data.len() - TXN_FILE_FOOTER_SIZE;
         let footer_buf = &data[footer_off..];
@@ -103,16 +140,20 @@ impl TxnFileInner {
             vals,
             index,
             properties,
-            user_meta,
+            txn_ctx,
         }
     }
 
-    pub fn id(&self) -> u64 {
+    pub fn id(&self) -> TxnFileId {
         self.id
     }
 
     pub fn properties(&self) -> &[u8] {
         &self.properties
+    }
+
+    pub fn version(&self) -> u64 {
+        self.txn_ctx.version
     }
 }
 
@@ -122,61 +163,29 @@ pub struct TxnFileIterator {
     num_blocks: usize,
     block_pos: usize,
     reverse: bool,
+    val_buf: Vec<u8>,
 }
 
 impl TxnFileIterator {
     pub fn new(file: TxnFile, reverse: bool) -> Self {
         let num_blocks = file.index.num_blocks;
+        let val_buf = if file.txn_ctx.is_lock() {
+            file.txn_ctx.lock_val_prefix.to_vec()
+        } else {
+            file.txn_ctx.user_meta.to_vec()
+        };
         Self {
             file,
             block_iter: TxnFileBlockIterator::default(),
             num_blocks,
             block_pos: 0,
             reverse,
+            val_buf,
         }
     }
 
-    pub fn rewind(&mut self) {
-        if self.reverse {
-            self.block_pos = self.num_blocks - 1;
-            self.load_block();
-            self.block_iter.set_idx(self.block_iter.num_keys as i32 - 1);
-        } else {
-            self.block_pos = 0;
-            self.load_block();
-            self.block_iter.set_idx(0);
-        }
-    }
-
-    pub fn seek(&mut self, key: &[u8]) {
-        self.seek_inner(key);
-        if self.reverse && self.key() != key {
-            self.prev_inner();
-        }
-    }
-
-    pub fn valid(&self) -> bool {
-        self.block_iter.num_keys > 0 && !self.block_iter.eof
-    }
-
-    pub fn key(&self) -> &[u8] {
+    pub fn outer_key(&self) -> &[u8] {
         &self.block_iter.key_buf
-    }
-
-    pub fn value(&self) -> &[u8] {
-        self.block_iter.get_val(&self.file.vals)
-    }
-
-    pub fn user_meta(&self) -> &[u8] {
-        &self.file.user_meta
-    }
-
-    pub fn next(&mut self) {
-        if self.reverse {
-            self.prev_inner()
-        } else {
-            self.next_inner()
-        }
     }
 
     fn seek_inner(&mut self, key: &[u8]) {
@@ -214,6 +223,76 @@ impl TxnFileIterator {
             self.load_block();
             self.block_iter.set_idx(self.block_iter.num_keys as i32 - 1);
         }
+    }
+
+    fn sync_val(&mut self) {
+        if !self.valid() {
+            return;
+        }
+        let val = self.block_iter.get_val(&self.file.vals);
+        if self.file.txn_ctx.is_lock() {
+            self.val_buf
+                .truncate(self.file.txn_ctx.lock_val_prefix.len());
+            self.val_buf.push(txn_types::SHORT_VALUE_PREFIX);
+            self.val_buf.encode_var_u64(val.len() as u64).unwrap();
+            self.val_buf.extend_from_slice(val);
+        } else {
+            self.val_buf.truncate(USER_META_SIZE);
+            self.val_buf.extend_from_slice(val);
+        }
+    }
+}
+
+impl Iterator for TxnFileIterator {
+    fn next(&mut self) {
+        if self.reverse {
+            self.prev_inner()
+        } else {
+            self.next_inner()
+        }
+        self.sync_val();
+    }
+
+    fn next_version(&mut self) -> bool {
+        false
+    }
+
+    fn rewind(&mut self) {
+        if self.reverse {
+            self.block_pos = self.num_blocks - 1;
+            self.load_block();
+            self.block_iter.set_idx(self.block_iter.num_keys as i32 - 1);
+        } else {
+            self.block_pos = 0;
+            self.load_block();
+            self.block_iter.set_idx(0);
+        }
+        self.sync_val();
+    }
+
+    fn seek(&mut self, key: InnerKey<'_>) {
+        self.seek_inner(key.deref());
+        if self.reverse && self.key() != key {
+            self.prev_inner();
+        }
+        self.sync_val();
+    }
+
+    fn key(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(&self.block_iter.key_buf)
+    }
+
+    fn value(&self) -> Value {
+        Value::new_with_meta_version(
+            0,
+            self.file.txn_ctx.version,
+            self.file.txn_ctx.user_meta.len() as u8,
+            &self.val_buf,
+        )
+    }
+
+    fn valid(&self) -> bool {
+        self.block_iter.num_keys > 0 && !self.block_iter.eof
     }
 }
 
@@ -474,11 +553,17 @@ impl TxnFileFooter {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Deref;
+
     use bytes::Bytes;
 
-    use crate::table::{
-        sstable::{get_test_key, get_test_value},
-        txn_file::{TxnFile, TxnFileBuilder, TxnFileIterator},
+    use crate::{
+        table::{
+            sstable::{get_test_key, get_test_value},
+            txn_file::{TxnCtx, TxnFile, TxnFileBuilder, TxnFileId, TxnFileIterator},
+            InnerKey,
+        },
+        Iterator, UserMeta,
     };
 
     #[test]
@@ -491,31 +576,37 @@ mod tests {
         }
         let mut data = vec![];
         batch_builder.finish(&mut data);
-        let batch_file = TxnFile::new(1, Bytes::from(data), Bytes::new());
+        let txn_ctx = TxnCtx {
+            user_meta: UserMeta::new(3, 5).to_array().into(),
+            lock_val_prefix: Default::default(),
+            version: 1,
+        };
+        let id = TxnFileId::new(1, 1);
+        let batch_file = TxnFile::new(id, Bytes::from(data), txn_ctx);
         let mut iter = TxnFileIterator::new(batch_file.clone(), false);
         iter.rewind();
         let mut i = 0;
         while iter.valid() {
             let key = iter.key();
             let val = iter.value();
-            assert_eq!(get_test_key("batch", i).as_bytes(), key);
-            assert_eq!(get_test_value(i).as_bytes(), val);
+            assert_eq!(get_test_key("batch", i).as_bytes(), key.deref());
+            assert_eq!(get_test_value(i).as_bytes(), val.get_value());
             iter.next();
             i += 1;
         }
         assert_eq!(i, 100);
         for i in 0..100 {
             let key = get_test_key("batch", i);
-            iter.seek(key.as_bytes());
+            iter.seek(InnerKey::from_inner_buf(key.as_bytes()));
             assert!(iter.valid());
-            assert_eq!(key.as_bytes(), iter.key());
+            assert_eq!(key.as_bytes(), iter.key().deref());
         }
-        iter.seek(b"a");
+        iter.seek(InnerKey::from_inner_buf(b"a"));
         assert!(iter.valid());
-        assert_eq!(get_test_key("batch", 0).as_bytes(), iter.key());
-        assert_eq!(get_test_value(0).as_bytes(), iter.value());
+        assert_eq!(get_test_key("batch", 0).as_bytes(), iter.key().deref());
+        assert_eq!(get_test_value(0).as_bytes(), iter.value().get_value());
 
-        iter.seek(b"c");
+        iter.seek(InnerKey::from_inner_buf(b"c"));
         assert!(!iter.valid());
 
         iter = TxnFileIterator::new(batch_file, true);
@@ -524,24 +615,24 @@ mod tests {
         while iter.valid() {
             let key = iter.key();
             let val = iter.value();
-            assert_eq!(get_test_key("batch", i).as_bytes(), key);
-            assert_eq!(get_test_value(i).as_bytes(), val);
+            assert_eq!(get_test_key("batch", i).as_bytes(), key.deref());
+            assert_eq!(get_test_value(i).as_bytes(), val.get_value());
             iter.next();
             i = i.saturating_sub(1);
         }
         assert_eq!(i, 0);
         for i in 0..100 {
             let key = get_test_key("batch", i);
-            iter.seek(key.as_bytes());
+            iter.seek(InnerKey::from_inner_buf(key.as_bytes()));
             assert!(iter.valid());
-            assert_eq!(key.as_bytes(), iter.key());
+            assert_eq!(key.as_bytes(), iter.key().deref());
         }
-        iter.seek(b"a");
+        iter.seek(InnerKey::from_inner_buf(b"a"));
         assert!(!iter.valid());
 
-        iter.seek(b"c");
+        iter.seek(InnerKey::from_inner_buf(b"c"));
         assert!(iter.valid());
-        assert_eq!(get_test_key("batch", 99).as_bytes(), iter.key());
-        assert_eq!(get_test_value(99).as_bytes(), iter.value());
+        assert_eq!(get_test_key("batch", 99).as_bytes(), iter.key().deref());
+        assert_eq!(get_test_value(99).as_bytes(), iter.value().get_value());
     }
 }

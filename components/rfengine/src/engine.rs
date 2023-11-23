@@ -298,6 +298,7 @@ impl RfEngineCore {
         if rotated {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
         }
+        drop(writer);
         if self.is_async_wal_enabled() {
             self.task_sender.send(Task::Write { wb }).unwrap();
         }
