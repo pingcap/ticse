@@ -45,9 +45,12 @@ pub struct RestoreTikvArgs {
     /// The local path to load store files.
     #[clap(long)]
     pub path: String,
-    /// The store id to restore.
+    /// The store id in backup meta to restore.
     #[clap(long)]
     pub store_id: u64,
+    /// The new store id to restore to rfengine.
+    #[clap(long)]
+    pub new_store_id: u64,
 }
 
 #[derive(Args)]
@@ -113,7 +116,13 @@ pub fn execute_restore_command(cmd: RestoreCommand) {
 
 fn execute_restore_tikv(args: RestoreTikvArgs) {
     let config = get_restore_tikv_config_from_args(&args);
-    restore_tikv(&config, args.name, args.store_id, &args.path);
+    restore_tikv(
+        &config,
+        args.name,
+        args.store_id,
+        args.new_store_id,
+        &args.path,
+    );
 }
 
 fn execute_restore_pd(args: RestorePdArgs) {

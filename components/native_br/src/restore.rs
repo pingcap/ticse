@@ -9,8 +9,10 @@ use std::{
 use cloud_server::TikvServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+use kvproto::raft_serverpb::StoreIdent;
 use pd_client::PdClient;
 use protobuf::Message;
+use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfenginepb::ClusterBackupMeta;
 use security::{GetSecurityManager, SecurityConfig};
 use slog_global::info;
@@ -33,7 +35,13 @@ impl PdClient for MockPdClient {}
 
 impl GetSecurityManager for MockPdClient {}
 
-pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &str) {
+pub fn restore_tikv(
+    config: &RestoreConfig,
+    name: String,
+    store_id: u64,
+    new_store_id: u64,
+    path: &str,
+) {
     let dfs_conf = config.dfs.clone();
     let s3fs = S3Fs::new(
         dfs_conf.prefix,
@@ -53,8 +61,16 @@ pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &
                 store_id, truncate_ts
             );
             let tikv_conf = generate_store_config(path);
-            setup_raft_engine(store_id, &cluster_backup, &tikv_conf, Arc::new(s3fs)).unwrap();
+            setup_raft_engine(
+                store_id,
+                new_store_id,
+                &cluster_backup,
+                &tikv_conf,
+                Arc::new(s3fs),
+            )
+            .unwrap();
         } else {
+            // TODO: update store id
             rfengine::restore(
                 Arc::new(s3fs),
                 &cluster_backup,
@@ -64,6 +80,24 @@ pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &
             );
         }
     }
+}
+
+fn load_store_ident(rf: &RfEngine) -> Option<StoreIdent> {
+    match rf.get_state(0, STORE_IDENT_KEY) {
+        None => None,
+        Some(bin) => {
+            let mut ident = StoreIdent::default();
+            ident.merge_from_bytes(&bin).unwrap();
+            Some(ident)
+        }
+    }
+}
+
+fn put_store_ident(rf: &RfEngine, ident: &StoreIdent) {
+    let val = ident.write_to_bytes().unwrap();
+    let mut wb = rfengine::WriteBatch::new();
+    wb.set_state(0, 0, STORE_IDENT_KEY, val.as_slice());
+    rf.write(wb).unwrap();
 }
 
 fn generate_store_config(path: &str) -> TikvConfig {
@@ -78,6 +112,7 @@ fn generate_store_config(path: &str) -> TikvConfig {
 
 fn setup_raft_engine(
     store_id: u64,
+    new_store_id: u64,
     cluster_backup: &ClusterBackupMeta,
     conf: &TikvConfig,
     dfs: Arc<S3Fs>,
@@ -105,6 +140,17 @@ fn setup_raft_engine(
         snap_epoch,
         true,
     )?;
+
+    load_store_ident(&rf_engine).map(|mut store_ident| {
+        info!(
+            "replace store id {} with new store id {}",
+            store_ident.get_store_id(),
+            new_store_id
+        );
+        store_ident.set_store_id(new_store_id);
+        put_store_ident(&rf_engine, &store_ident);
+    });
+
     Ok(())
 }
 
