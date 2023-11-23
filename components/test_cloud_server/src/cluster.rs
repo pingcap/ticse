@@ -63,9 +63,14 @@ impl ServerCluster {
         F: Fn(u16, &mut TikvConfig),
     {
         tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
+        // Use prefix to generate `tmp_dir` to indicate the usage of dir more clearly.
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("cluster_")
+            .tempdir()
+            .unwrap();
         let mut cluster = Self {
             servers: HashMap::new(),
-            tmp_dir: TempDir::new().unwrap(),
+            tmp_dir,
             env: Arc::new(EnvBuilder::new().cq_count(2).build()),
             pd_client: Arc::new(TestPdClient::new(1, false)),
             pd_server: None,
@@ -418,6 +423,13 @@ impl ServerCluster {
         .await
         .unwrap();
         ClusterTxnClient::new(client, self.get_pd_client(), self.new_client())
+    }
+
+    pub fn set_gc_safe_point(&self, ts: u64) {
+        self.pd_client.set_gc_safe_point(ts);
+        for node_id in self.get_nodes() {
+            self.get_kvengine(node_id).update_managed_safe_ts(ts);
+        }
     }
 }
 
