@@ -137,12 +137,17 @@ fn test_random_all() {
     let mut async_handles = vec![
         spawn_backup(
             cluster.new_client(),
-            keyspace_manager,
+            keyspace_manager.clone(),
             backup_worker,
             Duration::from_secs(5),
             TIMEOUT,
         ),
-        spawn_gc_worker(runtime.block_on(cluster.new_txn_client()), TIMEOUT),
+        spawn_gc_worker(
+            runtime.block_on(cluster.new_txn_client()),
+            pd_client.clone(),
+            keyspace_manager,
+            TIMEOUT,
+        ),
     ];
     for idx in 0..CONCURRENCY {
         async_handles.push(spawn_keyspace_write(
