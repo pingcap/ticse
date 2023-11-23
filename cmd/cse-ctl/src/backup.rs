@@ -1,14 +1,14 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use clap::Args;
 use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::backup::{
     execute_full_backup, execute_incremental_backup, execute_lightweight_backup, BackupConfig,
 };
+use rfengine::parse_epoch_from_snapshot_key;
 use tikv_util::info;
-
 const INCREMENTAL_BACKUP_INTERVAL: u64 = 30; // seconds.
 
 #[derive(Args)]
@@ -118,7 +118,7 @@ pub fn execute_show_backup(args: ShowBackupArgs) {
     config.dfs.override_from_env();
 
     let s3fs = S3Fs::new(
-        config.dfs.prefix,
+        config.dfs.prefix.clone(),
         config.dfs.s3_endpoint,
         config.dfs.s3_key_id,
         config.dfs.s3_secret_key,
@@ -156,9 +156,21 @@ pub fn execute_show_backup(args: ShowBackupArgs) {
             println!();
             println!("[Store {}]", store.store_id);
             if is_lightweight {
+                let object_storage = Arc::new(s3fs.clone());
+                let snap_key = rfengine::find_latest_snapshot(
+                    object_storage.clone(),
+                    &config.dfs.prefix,
+                    store,
+                )
+                .unwrap();
+                let snap_epoch =
+                    parse_epoch_from_snapshot_key(snap_key.as_deref()).unwrap_or_default();
                 println!(
-                    "  Backup epoch: {} latest snapshot epoch: {} offset: {}",
-                    store.epoch, 0, store.offset
+                    "  Backup epoch: {}, latest snapshot epoch: {}, offset: {}, {} epoch need to replay",
+                    store.epoch,
+                    snap_epoch,
+                    store.offset,
+                    store.epoch - snap_epoch
                 );
                 // Get latest snapshot epoch
             } else {
@@ -177,8 +189,8 @@ pub fn execute_show_backup(args: ShowBackupArgs) {
                         file_key
                     );
                 }
+                // TODO: output some readable information of `store.manifest`.
             }
-            // TODO: output some readable information of `store.manifest`.
         }
     }
 }
