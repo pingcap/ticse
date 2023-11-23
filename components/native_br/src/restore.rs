@@ -107,7 +107,7 @@ fn update_local_region_state_store_id(rf: &RfEngine, new_store_id_base: u64) {
         if let Some(val) = rf.get_state(peer_id, KV_ENGINE_META_KEY) {
             let mut cs = kvenginepb::ChangeSet::default();
             cs.merge_from_bytes(&val).unwrap();
-            let mut region_local_state = load_region_state(&rf, peer_id, cs.shard_ver).unwrap();
+            let mut region_local_state = load_region_state(rf, peer_id, cs.shard_ver).unwrap();
             let peers = region_local_state.mut_region().mut_peers();
             for peer in peers.iter_mut() {
                 let new_store_id = new_store_id_base + peer.get_store_id();
@@ -136,8 +136,11 @@ fn update_local_region_state_store_id(rf: &RfEngine, new_store_id_base: u64) {
 }
 
 fn setup_raft_engine_new_store_id(rf: &RfEngine, store_id: u64, new_store_id_base: u64) {
+    // Update all peers' store id in local region state.
     update_local_region_state_store_id(rf, new_store_id_base);
-    load_store_ident(rf).map(|mut store_ident| {
+
+    // Update store id in raft engine.
+    if let Some(mut store_ident) = load_store_ident(rf) {
         let new_store_id = store_id + new_store_id_base;
         info!(
             "replace store id {} with new store id {}",
@@ -146,7 +149,7 @@ fn setup_raft_engine_new_store_id(rf: &RfEngine, store_id: u64, new_store_id_bas
         );
         store_ident.set_store_id(new_store_id);
         put_store_ident(rf, &store_ident);
-    });
+    };
 }
 
 fn generate_store_config(path: &str, wal_target_size: ReadableSize) -> TikvConfig {
@@ -184,7 +187,7 @@ fn setup_raft_engine(
     } else {
         rfengine::restore(
             dfs.clone(),
-            &cluster_backup,
+            cluster_backup,
             store_id,
             &PathBuf::from(path),
             None,

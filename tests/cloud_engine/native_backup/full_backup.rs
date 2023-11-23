@@ -101,6 +101,7 @@ fn restore_cluster(
             &restore_config,
             backup_name.to_string(),
             store.get_store_id(),
+            100,
             raft_db_path.to_str().unwrap(),
         );
     }
