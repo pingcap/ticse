@@ -202,12 +202,7 @@ impl LocalFileCheckPointStorage {
         self.check_point_msg.first_key.clone()
     }
 
-    pub fn update_check_point_build_msg(
-        &mut self,
-        chunk_ids: Vec<u64>,
-        compression_type: u8,
-    ) -> Result<()> {
-        self.check_point_msg.chunk_ids = chunk_ids;
+    pub fn update_check_point_build_msg(&mut self, compression_type: u8) -> Result<()> {
         self.check_point_msg.compression = compression_type;
         self.flush_check_point_msg()?;
         Ok(())
@@ -342,7 +337,7 @@ mod tests {
 
         // update_check_point_build_msg
         store
-            .update_check_point_build_msg(chunk_ids.clone(), compression_type)
+            .update_check_point_build_msg(compression_type)
             .unwrap();
         let loaddata_checkpoint_msg = store.load_check_point_msg();
         assert_eq!(chunk_ids, loaddata_checkpoint_msg.chunk_ids);

@@ -9,7 +9,7 @@ use openssl::{
     symm::{Cipher, Crypter, Mode},
 };
 use rand::RngCore;
-use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
+use serde_derive::{Deserialize, Serialize};
 
 type Hmac256 = Hmac<sha2::Sha256>;
 
@@ -21,7 +21,7 @@ pub struct KeyspaceEncryptionConfig {
     pub enabled: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EncryptionKey {
     pub core: Arc<EncryptionKeyCore>,
 }
@@ -52,7 +52,6 @@ impl Deref for EncryptionKey {
     }
 }
 
-#[derive(Clone, Debug)]
 pub struct EncryptionKeyCore {
     pub cipher_text: Vec<u8>,
     pub plain_text: Vec<u8>,
@@ -134,71 +133,6 @@ impl EncryptionKeyCore {
 
     pub fn encryption_block_size(&self) -> usize {
         Cipher::aes_256_ctr().block_size()
-    }
-}
-
-impl<'de> Deserialize<'de> for EncryptionKeyCore {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct EncryptionKeyCoreDeserializeHelper {
-            cipher_text: Vec<u8>,
-            plain_text: Vec<u8>,
-            current_key: Vec<u8>,
-            current_ver: u32,
-        }
-
-        let helper = EncryptionKeyCoreDeserializeHelper::deserialize(deserializer)?;
-        Ok(EncryptionKeyCore {
-            cipher_text: helper.cipher_text,
-            plain_text: helper.plain_text,
-            current_key: helper.current_key,
-            current_ver: helper.current_ver,
-        })
-    }
-}
-
-impl Serialize for EncryptionKeyCore {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("EncryptionKeyCore", 4)?;
-        state.serialize_field("cipher_text", &self.cipher_text)?;
-        state.serialize_field("plain_text", &self.plain_text)?;
-        state.serialize_field("current_key", &self.current_key)?;
-        state.serialize_field("current_ver", &self.current_ver)?;
-        state.end()
-    }
-}
-
-impl Serialize for EncryptionKey {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.core.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for EncryptionKey {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct EncryptionKeyDeserializeHelper {
-            core: EncryptionKeyCore,
-        }
-
-        let helper = EncryptionKeyDeserializeHelper::deserialize(deserializer)?;
-        Ok(EncryptionKey {
-            core: Arc::new(helper.core),
-        })
     }
 }
 
