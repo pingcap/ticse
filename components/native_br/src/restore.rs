@@ -12,7 +12,7 @@ use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use kvproto::raft_serverpb::StoreIdent;
 use pd_client::PdClient;
 use protobuf::Message;
-use rfengine::{region_state_key, RfEngine, KV_ENGINE_META_KEY, STORE_IDENT_KEY};
+use rfengine::{load_store_ident, region_state_key, RfEngine, KV_ENGINE_META_KEY, STORE_IDENT_KEY};
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::load_region_state;
 use security::{GetSecurityManager, SecurityConfig};
@@ -76,17 +76,6 @@ pub fn restore_tikv(
             Arc::new(s3fs),
         )
         .unwrap();
-    }
-}
-
-fn load_store_ident(rf: &RfEngine) -> Option<StoreIdent> {
-    match rf.get_state(0, STORE_IDENT_KEY) {
-        None => None,
-        Some(bin) => {
-            let mut ident = StoreIdent::default();
-            ident.merge_from_bytes(&bin).unwrap();
-            Some(ident)
-        }
     }
 }
 
