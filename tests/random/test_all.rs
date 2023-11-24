@@ -30,7 +30,7 @@ use crate::{
     spawn_move, spawn_transfer,
     test_load_data::{check_load_data, spawn_load_data},
     test_native_br::{check_br, spawn_backup, spawn_restore_keyspace},
-    TikvConfig, BACKUP_COUNTER, CONCURRENCY, GC_RESOLVED_LOCKS_COUNTER, KEYSPACE_COUNTER,
+    TikvConfig, BACKUP_COUNTER, CONCURRENCY, GC_ADVANCE_SAFE_POINT_COUNTER, KEYSPACE_COUNTER,
     LOAD_DATA_COUNTER, MANUAL_MAJOR_COMPACT_COUNTER, MERGE_COUNTER, MOVE_COUNTER,
     NODE_RESTART_COUNTER, RESTORE_COUNTER, TABLE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
 };
@@ -195,7 +195,7 @@ fn test_random_all() {
     let total_restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
     let total_load_data_count = LOAD_DATA_COUNTER.load(Ordering::SeqCst);
     let total_manual_major_compact = MANUAL_MAJOR_COMPACT_COUNTER.load(Ordering::SeqCst);
-    let total_gc_resolved_locks = GC_RESOLVED_LOCKS_COUNTER.load(Ordering::SeqCst);
+    let total_gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
         "TEST SUCCEED: write {}, keyspace {}, table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, verified_records {}, gc {}",
