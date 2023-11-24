@@ -55,6 +55,7 @@ impl DirectWriter {
 
 pub fn open_direct_file(filename: &PathBuf, sync: bool) -> io::Result<File> {
     let mut flag = o_direct_flag();
+    assert_eq!(flag, 0x10000);
     if sync {
         flag |= libc::O_DSYNC;
     }

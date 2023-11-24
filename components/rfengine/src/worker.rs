@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use core::slice::SlicePattern;
 use std::{
     cmp::min,
     collections::HashMap,
@@ -43,6 +44,7 @@ use crate::{
 const MAX_WAL_CHUNK_SIZE: u64 = 128 * 1024 * 1024;
 pub(crate) struct Worker {
     dir: PathBuf,
+    wal_sync_dir: Option<PathBuf>,
     manifest: Manifest,
     task_rx: Receiver<Task>,
     dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
@@ -55,6 +57,7 @@ pub(crate) struct Worker {
 impl Worker {
     pub(crate) fn new(
         dir: PathBuf,
+        wal_sync_dir: Option<PathBuf>,
         task_rx: Receiver<Task>,
         callback: Sender<Task>,
         manifest: Manifest,
@@ -93,6 +96,7 @@ impl Worker {
         };
         Self {
             dir,
+            wal_sync_dir,
             manifest,
             task_rx,
             dfs_worker_handle,
@@ -290,11 +294,26 @@ impl Worker {
         let timer = Instant::now_coarse();
         let mut batch = WriteBatch::default();
         let mut it = WalIterator::new(self.dir.clone(), epoch_id);
-        it.iterate_batch(|data, _| {
+        let res = it.iterate_batch(|data, _| {
             WalIterator::iterate_peer_batch(data, |region_batch| {
                 batch.merge_peer(region_batch);
             });
-        })?;
+        });
+        if let Err(Error::Corruption{msg, epoch_id, offset, data}) = res {
+            let mut sync_it = WalIterator::new(self.wal_sync_dir.as_ref().unwrap().clone(), epoch_id);
+            match sync_it.read_speicified_batch(self.wal_sync_dir.as_deref().unwrap(), offset) {
+                Ok(batch) => {
+                    error!("batch of sync wal";
+                        "batch" => log_wrappers::hex_encode_upper(batch.as_slice()),
+                    );
+                }
+                Err(err) => {
+                    error!("batch of sync wal error"; "error" => ?err);
+                }
+            }
+            panic!("compact: Corruption: {}", err);
+        }
+
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);
         let mut generated_files = 0;
