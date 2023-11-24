@@ -369,22 +369,42 @@ impl S3FsCore {
         }
     }
 
-    pub async fn exist(&self, key: String, file_name: String) -> Result<bool, dfs::Error> {
+    pub async fn head_object(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+    ) -> Result<Option<ObjectContent>, dfs::Error> {
         let mut retry_cnt = 0;
         loop {
-            let req = self.new_request("HEAD", &key);
+            let mut req = self.new_request("HEAD", &key);
+            if !opts.is_full_range() {
+                req.add_header("Range", &format!("bytes={}", opts.range_string()));
+            }
             let result = self.dispatch(req, HeadObjectError::from_response).await;
             if result.is_ok() {
-                return Ok(true);
+                let mut object_content = ObjectContent::default();
+                object_content.key = key;
+                let headers = result.unwrap().resp.headers;
+                if let Some(v) = headers.get("Last-Modified") {
+                    object_content.last_modified = v.to_string();
+                };
+                if let Some(v) = headers.get("Content-Length") {
+                    object_content.length = v.parse::<u64>().unwrap();
+                };
+                if let Some(v) = headers.get("x-amz-storage-class") {
+                    object_content.storage_class = v.to_string();
+                };
+                return Ok(Some(object_content));
             }
             let err = result.unwrap_err();
             if let RusotoError::Service(HeadObjectError::NoSuchKey(err_msg)) = &err {
                 warn!("file {} not exist, err msg {}", &file_name, err_msg);
-                return Ok(false);
+                return Ok(None);
             }
             if self.is_err_not_found(&err) {
                 warn!("file {} not exist, err {}", &file_name, err.to_string());
-                return Ok(false);
+                return Ok(None);
             }
             if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
             {
@@ -396,6 +416,12 @@ impl S3FsCore {
             }
             return Err(dfs::Error::S3(err.to_string()));
         }
+    }
+
+    pub async fn exist(&self, key: String, file_name: String) -> Result<bool, dfs::Error> {
+        self.head_object(key, file_name, GetObjectOptions::default())
+            .await
+            .map(|object_content| object_content.is_some())
     }
 
     fn new_request(&self, method: &str, key: &str) -> SignedRequest {
@@ -929,6 +955,16 @@ impl Dfs for S3Fs {
 pub struct ListObjects {
     pub contents: Vec<ListObjectContent>,
     pub is_truncated: bool,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+pub struct ObjectContent {
+    pub key: String,
+    pub last_modified: String,
+    pub storage_class: String,
+    pub length: u64, // in bytes.
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
