@@ -211,8 +211,9 @@ fn setup_raft_engine(
             true,
         )?;
     }
-
-    setup_raft_engine_new_store_id(&rf_engine, store_id, new_store_id_base);
+    if new_store_id_base > 0 {
+        setup_raft_engine_new_store_id(&rf_engine, store_id, new_store_id_base);
+    }
 
     Ok(())
 }
