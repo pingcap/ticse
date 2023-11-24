@@ -16,11 +16,10 @@ use rfengine::{load_store_ident, region_state_key, RfEngine, KV_ENGINE_META_KEY,
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::load_region_state;
 use security::{GetSecurityManager, SecurityConfig};
-use slog_global::info;
 use tikv::config::TikvConfig;
 use tikv_util::{
     config::{ensure_dir_exist, ReadableSize},
-    debug,
+    debug, info, warn,
 };
 
 use crate::{
@@ -92,17 +91,27 @@ fn put_store_ident(rf: &RfEngine, ident: &StoreIdent) {
 fn update_local_region_state_store_id(rf: &RfEngine, new_store_id_base: u64) {
     let mut wb = rfengine::WriteBatch::new();
     let region_to_peers = rf.get_region_peer_map();
-    for (_, peer_id) in region_to_peers {
+    for (region_id, peer_id) in region_to_peers {
+        debug!("region: {} peer: {}", region_id, peer_id);
         if let Some(val) = rf.get_state(peer_id, KV_ENGINE_META_KEY) {
             let mut cs = kvenginepb::ChangeSet::default();
             cs.merge_from_bytes(&val).unwrap();
             let mut region_local_state = load_region_state(rf, peer_id, cs.shard_ver).unwrap();
             let peers = region_local_state.mut_region().mut_peers();
+
+            // Remove learner peer if exists to remove TiFlash replica.
+            if let Some(pos) = peers
+                .iter()
+                .position(|peer| peer.get_role() == kvproto::metapb::PeerRole::Learner)
+            {
+                peers.remove(pos);
+            }
+
             for peer in peers.iter_mut() {
                 let new_store_id = new_store_id_base + peer.get_store_id();
                 debug!(
                     "update peer {} store id from {} to {}",
-                    peer_id,
+                    peer.get_id(),
                     peer.get_store_id(),
                     new_store_id
                 );
@@ -116,6 +125,11 @@ fn update_local_region_state_store_id(rf: &RfEngine, new_store_id_base: u64) {
                 cs.shard_id,
                 region_state_key.as_ref(),
                 region_state_val.as_slice(),
+            );
+        } else {
+            warn!(
+                "region: {} peer: {} has no raft local state",
+                region_id, peer_id
             );
         }
     }
