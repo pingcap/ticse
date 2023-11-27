@@ -294,12 +294,11 @@ pub fn restore_pd(config: RestoreConfig, name: String) {
         dfs_conf.s3_bucket,
     );
     let cluster_backup = get_cluster_backup_meta(&s3fs, name);
-    let s3fs_clone = s3fs.clone();
     // Get the alloc_id in the cluster latest backup meta.
-    let latest_cluster_backup = s3fs_clone
+    let latest_cluster_backup = s3fs
         .get_runtime()
         .block_on(get_latest_backup_meta(
-            &s3fs_clone,
+            &s3fs,
             cluster_backup.cluster_id,
             true,
         ))
