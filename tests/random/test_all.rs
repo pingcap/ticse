@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     sync::{atomic::Ordering, Arc, RwLock},
     time::Duration,
 };
@@ -15,7 +16,7 @@ use native_br::{backup, backup_worker};
 use pd_client::PdClient;
 use rand::Rng;
 use security::SecurityConfig;
-use test_cloud_server::{oss::prepare_dfs, try_wait, try_wait_result, ServerCluster};
+use test_cloud_server::{oss::prepare_dfs, try_wait_result, ServerCluster};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -36,6 +37,7 @@ use crate::{
     RESTORE_COUNTER, TABLE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
 };
 
+const REPLICAS_COUNT: usize = 3;
 const INITIAL_KEYSPACE_COUNT: usize = 10;
 const INITIAL_TABLE_COUNT: usize = 3;
 const NODES_COUNT: usize = 4;
@@ -181,8 +183,6 @@ fn test_random_all() {
         }
     });
 
-    try_wait_del_prefixes(&cluster, 30); // Should be bigger than `kvengine.max_del_range_delay`. 
-
     // Verify.
     info!("verify cluster");
     let verified_records_count = runtime.block_on(verify_cluster(&mut cluster));
@@ -253,7 +253,7 @@ fn prepare_cluster(
         conf.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
-        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(10));
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(5));
     };
     let mut cluster = ServerCluster::new(nodes, update_conf_fn);
     cluster.start_pd_server(1);
@@ -364,11 +364,41 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     check_br();
     check_load_data();
     check_gc();
+    check_drop_table(cluster, 5);
 
     records_cnt
 }
 
-fn try_wait_del_prefixes(cluster: &ServerCluster, seconds: usize) {
-    let ok = try_wait(|| !cluster.has_any_del_prefixes(), seconds);
-    assert!(ok, "{:?}", cluster.get_shards_has_del_prefixes());
+fn check_drop_table(cluster: &ServerCluster, allow_pending: usize) {
+    let counter = DROP_TABLE_COUNTER.load(Ordering::SeqCst);
+    assert!(counter > 3, "too few drop table: {}", counter);
+
+    // Check shards with pending del_prefixes.
+    let mut pending_shards = HashMap::new();
+    for shard in cluster.get_shards_has_del_prefixes() {
+        pending_shards
+            .entry(shard.id)
+            .or_insert_with(|| Vec::with_capacity(REPLICAS_COUNT))
+            .push(shard);
+    }
+
+    // Verify that the `del_prefix` property is consistent among peers.
+    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1056.
+    pending_shards.iter().for_each(|(&shard_id, shards)| {
+        assert_eq!(
+            shards.len(),
+            REPLICAS_COUNT,
+            "has_del_prefixes inconsistent: shards with del_prefixes {:?}, all shards {:?}",
+            shards,
+            cluster.get_shard_stats(shard_id)
+        );
+    });
+
+    // Allow only a few shards has pending del_prefixes due to data in mem-tables.
+    // See `Shard::ready_to_destroy_range`.
+    assert!(
+        pending_shards.len() <= allow_pending,
+        "too many shards with pending del_prefixes, shards {:?}",
+        pending_shards
+    );
 }

@@ -402,6 +402,18 @@ impl ServerCluster {
         stats
     }
 
+    pub fn get_shard_stats(&self, shard_id: u64) -> ClusterDataStats {
+        let mut stats = ClusterDataStats::default();
+        for server in self.servers.values() {
+            let store_id = server.get_store_id();
+            let kv_engine = server.get_kv_engine();
+            if let Some(shard_stats) = kv_engine.get_shard_stat_opt(shard_id) {
+                stats.add(store_id, vec![shard_stats]);
+            }
+        }
+        stats
+    }
+
     // Return true if any shard has del prefixes.
     pub fn has_any_del_prefixes(&self) -> bool {
         self.servers.values().any(|server| {

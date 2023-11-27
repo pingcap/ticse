@@ -527,7 +527,7 @@ impl Shard {
             && {
                 let after_scheduled_time = del_prefixes.after_scheduled_time();
                 if !after_scheduled_time {
-                    info!("not ready to destroy range, before scheduled time"; "del_prefix" => ?del_prefixes);
+                    debug!("not ready to destroy range, before scheduled time"; "del_prefix" => ?del_prefixes);
                 }
                 after_scheduled_time
             }
@@ -539,7 +539,7 @@ impl Shard {
                         .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
                 });
                 if memtable_contains {
-                    info!(
+                    debug!(
                         "not ready to destroy range: memtable contains";
                         "del_prefixes" => ?del_prefixes,
                     );
