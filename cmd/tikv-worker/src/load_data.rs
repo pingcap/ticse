@@ -11,13 +11,13 @@ use kvengine::{
     table::sstable::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
 };
 use load_data::task::{
-    LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
-    LoadTaskWorker, TaskContext,
+    FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
+    LoadTaskWorker, PutChunkResult, TaskContext,
 };
 use pd_client::PdClient;
 
 use crate::{
-    common::{get_body, get_u64_param, make_response},
+    common::{get_body, get_param, make_response},
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
@@ -26,32 +26,35 @@ pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
 /// Remote load data worker API:
 ///
 /// 1. init task:
-///   POST /load_data?cluster_id=%d&start_ts=%d&commit_ts=%d
+///   POST /load_data?cluster_id=%d&task_id=%s&start_ts=%d&commit_ts=%d
 ///
 /// 2. put chunk:
-///   PUT /load_data?cluster_id=%d&start_ts=%d&chunk_id=%d
+///   PUT /load_data?cluster_id=%d&task_id=%s&writer_id=%d&chunk_id=%d
 ///   key_len(2) + key(key_len) + val_len(4) + value(val_len)
 ///   key_len(2) + key(key_len) + val_len(4) + value(val_len)
 ///   ...
 ///
-/// 3. build task:
-///   POST /load_data?cluster_id=%d&start_ts=%d&build=true&compression=zstd&
+/// 3. flush:
+///   POST /load_data?cluster_id=%d&task_id=%s&flush=true
+///
+/// 4. build task:
+///   POST /load_data?cluster_id=%d&task_id=%s&build=true&compression=zstd&
 ///        split_size=%d&split_keys=%d
 ///
-/// 4. get task states:
-///   GET /load_data?cluster_id=%d&start_ts=%d
+/// 5. get task states:
+///   GET /load_data?cluster_id=%d&task_id=%s
 ///   {"canceled": false, "finished": false, "error": "", "created-files": 10,
 ///   "ingested-regions": 3}
 ///
-/// 5. clean up task:
-///   DELETE /load_data?cluster_id=%d&start_ts=%d
+/// 6. clean up task:
+///   DELETE /load_data?cluster_id=%d&task_id=%s
 pub(crate) async fn handle_load_data(
     manager: Arc<LoadDataManager>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-    let cluster_id = get_u64_param(&query_pairs, "cluster_id").unwrap_or_default();
+    let cluster_id = get_param::<u64>(&query_pairs, "cluster_id").unwrap_or_default();
     let pd_cluster_id = manager.ctx.pd.get_cluster_id().unwrap();
     if cluster_id != pd_cluster_id {
         return Ok(make_response(
@@ -62,8 +65,11 @@ pub(crate) async fn handle_load_data(
             ),
         ));
     }
-    let start_ts = get_u64_param(&query_pairs, "start_ts").unwrap_or_default();
-    if start_ts == 0 {
+    let task_id = query_pairs
+        .get("task_id")
+        .map(|x| x.to_string())
+        .unwrap_or_default();
+    if task_id.is_empty() {
         if *req.method() == Method::GET {
             let tasks = manager.list_tasks();
             let json = serde_json::to_string(&tasks).unwrap();
@@ -72,48 +78,60 @@ pub(crate) async fn handle_load_data(
                 .body(json.into())
                 .unwrap());
         }
-        return Ok(make_response(
-            StatusCode::BAD_REQUEST,
-            "start_ts is missing",
-        ));
+        return Ok(make_response(StatusCode::BAD_REQUEST, "task_id is missing"));
     }
     match *req.method() {
         Method::GET => {
-            if let Some(states) = manager.get_task_states(start_ts) {
+            if let Some(states) = manager.get_task_states(&task_id) {
                 let json = serde_json::to_string(&states).unwrap();
-                Ok(Response::builder()
+                return Ok(Response::builder()
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(json.into())
-                    .unwrap())
-            } else {
-                Ok(make_response(StatusCode::NOT_FOUND, ""))
+                    .unwrap());
             }
+            if manager.worker_scaler.is_some() {
+                let worker_scaler = manager.worker_scaler.as_ref().unwrap();
+                let worker_pod_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
+                if let Some(addr) = worker_pod_addr {
+                    let resp = Response::builder()
+                        .header("Location", addr)
+                        .status(StatusCode::FOUND)
+                        .body(Body::empty())
+                        .unwrap();
+                    return Ok(resp);
+                }
+            }
+            Ok(make_response(StatusCode::NOT_FOUND, ""))
         }
         Method::POST => {
             if query_pairs.get("build").map(|x| x.as_ref()) == Some("true") {
-                if !manager.has_task(start_ts) {
+                if !manager.has_task(&task_id) {
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
                     let compression = query_pairs
                         .get("compression")
                         .map(|x| x.to_string())
                         .unwrap_or_default();
-                    let body = get_body(req).await?;
-                    match serde_json::from_slice(&body) {
-                        Ok(chunk_ids) => {
-                            manager.build(start_ts, &compression, chunk_ids);
-                            Ok(make_response(StatusCode::OK, ""))
-                        }
-                        Err(err) => {
-                            Ok(make_response(StatusCode::BAD_REQUEST, format!("{:?}", err)))
-                        }
-                    }
+                    manager.build(&task_id, &compression);
+                    Ok(make_response(StatusCode::OK, ""))
                 }
-            } else if manager.has_task(start_ts) {
+            } else if query_pairs.get("flush").map(|x| x.as_ref()) == Some("true") {
+                if !manager.has_task(&task_id) {
+                    Ok(make_response(StatusCode::NOT_FOUND, ""))
+                } else {
+                    let flush_res = manager.flush(&task_id).await;
+                    let json = serde_json::to_string(&flush_res).unwrap();
+                    Ok(Response::builder()
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(json.into())
+                        .unwrap())
+                }
+            } else if manager.has_task(&task_id) {
                 Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
             } else {
-                let commit_ts = get_u64_param(&query_pairs, "commit_ts").unwrap_or_default();
-                let data_size = get_u64_param(&query_pairs, "data_size").unwrap_or_default();
+                let start_ts = get_param::<u64>(&query_pairs, "start_ts").unwrap_or_default();
+                let commit_ts = get_param::<u64>(&query_pairs, "commit_ts").unwrap_or_default();
+                let data_size = get_param::<u64>(&query_pairs, "data_size").unwrap_or_default();
                 if data_size > manager.worker_scaler_conf.max_size.0 {
                     return Ok(make_response(
                         StatusCode::BAD_REQUEST,
@@ -132,7 +150,7 @@ pub(crate) async fn handle_load_data(
                     let worker_scaler = manager.worker_scaler.as_ref().unwrap();
                     let data_size_gb = data_size / 1024 / 1024 / 1024;
                     let worker_pod_res = worker_scaler
-                        .create_worker(start_ts, data_size_gb as usize)
+                        .create_worker(&task_id, data_size_gb as usize)
                         .await;
                     match worker_pod_res {
                         Ok(worker_pod) => {
@@ -153,6 +171,7 @@ pub(crate) async fn handle_load_data(
                     }
                 }
                 let task_ctx = TaskContext {
+                    task_id,
                     start_ts,
                     commit_ts,
                     inner_key_off: None,
@@ -165,23 +184,33 @@ pub(crate) async fn handle_load_data(
             }
         }
         Method::PUT => {
-            let chunk_id = get_u64_param(&query_pairs, "chunk_id").unwrap_or_default();
-            if chunk_id == 0 {
+            let chunk_id = get_param::<u64>(&query_pairs, "chunk_id");
+            if chunk_id.is_none() {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
                     "chunk id is missing",
                 ));
             }
+            // To ensure compatibility, writer id can be None.
+            // TODO: check writer_id after all remote backends are upgraded.
+            let writer_id = get_param::<u64>(&query_pairs, "writer_id").unwrap_or_default();
             let body = get_body(req).await?;
-            manager.put_chunk(start_ts, chunk_id, body.into());
-            Ok(make_response(StatusCode::OK, ""))
+            let put_chunk_res = manager
+                .put_chunk(&task_id, writer_id, chunk_id.unwrap(), body.into())
+                .await;
+
+            let json = serde_json::to_string(&put_chunk_res).unwrap();
+            Ok(Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(json.into())
+                .unwrap())
         }
         Method::DELETE => {
-            if !manager.has_task(start_ts) {
+            if !manager.has_task(&task_id) {
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             } else {
                 // step 4: on finish, client call DELETE task
-                manager.delete(start_ts);
+                manager.delete(&task_id);
                 Ok(make_response(StatusCode::OK, ""))
             }
         }
@@ -190,7 +219,7 @@ pub(crate) async fn handle_load_data(
 }
 
 pub(crate) struct LoadDataManager {
-    running_tasks: Arc<dashmap::DashMap<u64, LoadTaskScheduler>>,
+    running_tasks: Arc<dashmap::DashMap<String, LoadTaskScheduler>>,
     config: LoadDataConfig,
     ctx: LoadDataContext,
     worker_scaler: Option<WorkerScaler>,
@@ -226,18 +255,9 @@ impl LoadDataManager {
         }
     }
 
-    pub(crate) fn get_task_states(&self, start_ts: u64) -> Option<LoadTaskStates> {
-        self.running_tasks.get(&start_ts).map(|x| {
-            let thread_finished = x
-                .thread_handle
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .is_finished();
-            if thread_finished {
-                x.cancel("task thread finished unexpectedly".to_string());
-            }
+    pub(crate) fn get_task_states(&self, task_id: &str) -> Option<LoadTaskStates> {
+        self.running_tasks.get(task_id).map(|x| {
+            x.check_task_thread_finished();
             x.states.lock().unwrap().clone()
         })
     }
@@ -246,23 +266,14 @@ impl LoadDataManager {
         self.running_tasks
             .iter()
             .map(|x| {
-                let thread_finished = x
-                    .thread_handle
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .is_finished();
-                if thread_finished {
-                    x.cancel("task thread finished unexpectedly".to_string());
-                }
+                x.check_task_thread_finished();
                 x.states.lock().unwrap().clone()
             })
             .collect()
     }
 
-    pub(crate) fn has_task(&self, start_ts: u64) -> bool {
-        self.running_tasks.contains_key(&start_ts)
+    pub(crate) fn has_task(&self, task_id: &str) -> bool {
+        self.running_tasks.contains_key(task_id)
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
@@ -273,38 +284,52 @@ impl LoadDataManager {
             worker.run();
         });
         scheduler.set_thread_handle(thread_handle);
-        self.running_tasks.insert(task_ctx.start_ts, scheduler);
+        self.running_tasks.insert(task_ctx.task_id, scheduler);
     }
 
-    pub(crate) fn build(&self, start_ts: u64, compression: &str, chunk_ids: Vec<u64>) {
+    pub(crate) fn build(&self, task_id: &str, compression: &str) {
         let compression_type = match compression {
             "lz4" => LZ4_COMPRESSION,
             "zstd" => ZSTD_COMPRESSION,
             _ => NO_COMPRESSION,
         };
-        let scheduler = self.running_tasks.get(&start_ts).unwrap().clone();
+        let scheduler = self.running_tasks.get(task_id).unwrap().clone();
         scheduler
             .sender
-            .send(LoadTaskMsg::Build {
-                chunk_ids,
-                compression_type,
-            })
+            .send(LoadTaskMsg::Build { compression_type })
             .unwrap();
     }
 
-    pub(crate) fn put_chunk(&self, start_ts: u64, chunk_id: u64, chunk_data: Bytes) {
-        let scheduler = self.running_tasks.get(&start_ts).unwrap().clone();
+    pub(crate) async fn flush(&self, task_id: &str) -> FlushResult {
+        let scheduler = self.running_tasks.get(task_id).unwrap().clone();
+        let (cb, fut) = tikv_util::future::paired_future_callback();
+        scheduler.sender.send(LoadTaskMsg::Flush { cb }).unwrap();
+        fut.await.unwrap()
+    }
+
+    pub(crate) async fn put_chunk(
+        &self,
+        task_id: &str,
+        writer_id: u64,
+        chunk_id: u64,
+        chunk_data: Bytes,
+    ) -> PutChunkResult {
+        let scheduler = self.running_tasks.get(task_id).unwrap().clone();
+        let (cb, fut) = tikv_util::future::paired_future_callback();
         scheduler
             .sender
             .send(LoadTaskMsg::AddChunk {
+                writer_id,
                 chunk_id,
                 chunk_data,
+                cb,
             })
             .unwrap();
+        fut.await.unwrap()
     }
 
-    pub(crate) fn delete(&self, start_ts: u64) {
-        if let Some((_, scheduler)) = self.running_tasks.remove(&start_ts) {
+    pub(crate) fn delete(&self, task_id: &str) {
+        if let Some((_, scheduler)) = self.running_tasks.remove(task_id) {
             scheduler.cancel("deleted".to_string());
             scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
         }

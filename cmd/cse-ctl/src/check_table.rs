@@ -151,6 +151,8 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         keyspace_id,
         keyspace_id,
         cluster_backup.backup_ts,
+        false,
+        None,
     )
     .unwrap();
     let check_table_ts = if config.timestamp > 0 {
@@ -517,6 +519,7 @@ impl BackupReader {
             meta.to_change_set(),
             false,
             &self.master_key,
+            None,
         ));
         let mut guard = self.snap_cache.lock().unwrap();
         *guard = Some(snap.clone());

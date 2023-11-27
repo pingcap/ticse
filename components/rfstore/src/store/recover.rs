@@ -7,9 +7,14 @@ use bytes::Buf;
 use collections::HashSet;
 use kvengine::{Engine, Shard, ShardMeta};
 use kvenginepb::ChangeSet;
-use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb};
+use kvproto::{
+    metapb,
+    raft_cmdpb::{CustomRequest, RaftCmdRequest},
+    raft_serverpb,
+};
 use protobuf::Message;
 use raft_proto::eraftpb;
+use raftstore::store::metrics::BLACKLIST_REGION_GAUGE;
 use rfengine::{raft_state_key, region_state_key, WriteBatch, KV_ENGINE_META_KEY, STORE_IDENT_KEY};
 use slog_global::info;
 use tikv_util::warn;
@@ -38,6 +43,7 @@ pub struct BlackList {
 
 impl BlackList {
     pub fn new(mut keyspace_ids: Vec<u32>, mut region_ids: Vec<u64>) -> Self {
+        BLACKLIST_REGION_GAUGE.add(region_ids.len() as i64);
         Self {
             keyspace_ids: HashSet::from_iter(keyspace_ids.drain(..)),
             region_ids: HashSet::from_iter(region_ids.drain(..)),
@@ -47,6 +53,7 @@ impl BlackList {
     pub(crate) fn check_blocked(&mut self, region_id: u64, start: &[u8], end: &[u8]) -> bool {
         if let Some(keyspace_id) = get_keyspace_id(start, end) {
             if self.keyspace_ids.contains(&keyspace_id) {
+                BLACKLIST_REGION_GAUGE.inc();
                 self.region_ids.insert(region_id);
             }
         }
@@ -62,6 +69,7 @@ impl BlackList {
     }
 
     pub fn add_regions(&mut self, region_ids: Vec<u64>) {
+        BLACKLIST_REGION_GAUGE.add(region_ids.len() as i64);
         self.region_ids.extend(region_ids.into_iter());
     }
 }
@@ -318,4 +326,25 @@ impl kvengine::MetaIterator for RecoverHandler {
     fn engine_id(&self) -> u64 {
         self.store_id
     }
+}
+
+pub fn apply_custom_log_in_recover(
+    engine: &Engine,
+    store_id: u64,
+    shard: &Arc<Shard>,
+    region_meta: metapb::Region,
+    custom_req: CustomRequest,
+) -> crate::errors::Result<()> {
+    let custom = CustomRaftLog::new_from_data(custom_req.get_data());
+    let applied_index = shard.get_write_sequence();
+    let mut ctx = ApplyContext::new(engine.clone(), None);
+    let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
+    let apply_state = RaftApplyState::new(applied_index, applied_index_term);
+
+    let snap = shard.new_snap_access();
+    let mut applier = Applier::new_for_recover(store_id, region_meta, snap, apply_state);
+    ctx.exec_log_index = applied_index + 1;
+    ctx.exec_log_term = applied_index_term;
+    let _ = applier.exec_custom_log(&mut ctx, &custom)?;
+    Ok(())
 }

@@ -1,7 +1,8 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
 use http::Request;
@@ -10,14 +11,20 @@ use kvengine::dfs::{Dfs, S3Fs};
 use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
+use rfengine::{
+    assemble_wal_chunks, verify_wal_chunks_integrity, wal_chunk_file_prefix, wal_chunk_file_suffix,
+    RfEngine,
+};
+use rfenginepb::ClusterBackupMeta;
 use rfstore::store::state::RaftState;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::error;
-use tikv_util::{box_err, codec::bytes::decode_bytes};
+use tikv_util::{box_err, codec::bytes::decode_bytes, info, time::Instant};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
+const FETCH_RFENGINE_WAL_CHUCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn create_pd_client(security_conf: &SecurityConfig, pd_conf: &pd_client::Config) -> RpcClient {
     let security_mgr = Arc::new(
@@ -63,13 +70,18 @@ pub fn get_tiflash_storage_stores(pd_client: &dyn PdClient) -> Result<Vec<Store>
         .collect())
 }
 
-pub async fn send_request_to_store(req: Request<Body>, store: &Store) -> Result<Bytes> {
-    let client = hyper::Client::new();
+pub async fn send_request_to_store(
+    req: Request<Body>,
+    store: &Store,
+    security_mgr: Arc<SecurityManager>,
+) -> Result<Bytes> {
+    let client = security_mgr.http_client(hyper::Client::builder())?;
+    let uri_str = format!("{}", req.uri());
     let resp = client.request(req).await;
     if let Err(err) = resp {
         error!(
-            "send request to store failed, store {:?}, err {:?}",
-            store, err
+            "send request to store failed, store {:?}, err {:?}, uri {:?}",
+            store, err, uri_str
         );
         return Err(err.into());
     }
@@ -83,6 +95,32 @@ pub async fn send_request_to_store(req: Request<Body>, store: &Store) -> Result<
         Ok(body) => Ok(body),
         Err(e) => Err(box_err!("{:?} {:?}", store, e)),
     }
+}
+
+pub async fn send_request_to_store_with_retry<F>(
+    build_req: F,
+    store: &Store,
+    security_mgr: Arc<SecurityManager>,
+    timeout: Duration,
+) -> Result<Bytes>
+where
+    F: Fn() -> Request<Body>,
+{
+    let is_error_retryable = |err: &Error| matches!(err, Error::HttpError(_));
+    let mut last_err: Option<Error> = None;
+    let start_time = Instant::now_coarse();
+    while start_time.saturating_elapsed() < timeout {
+        let req = build_req();
+        match send_request_to_store(req, store, security_mgr.clone()).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) if is_error_retryable(&err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap())
 }
 
 pub fn generate_etcd_connect_opt(security: &SecurityConfig) -> Result<ConnectOptions> {
@@ -120,13 +158,28 @@ pub fn load_peer_raft_state(
     Some(raft_state)
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct RawRegion {
     pub id: u64,
     pub raw_start: Vec<u8>,
     pub raw_end: Vec<u8>,
     pub epoch: metapb::RegionEpoch,
     pub peers: Vec<metapb::Peer>,
+}
+
+impl fmt::Debug for RawRegion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawRegion")
+            .field("id", &self.id)
+            .field(
+                "raw_start",
+                &log_wrappers::hex_encode_upper(&self.raw_start),
+            )
+            .field("raw_end", &log_wrappers::hex_encode_upper(&self.raw_end))
+            .field("epoch", &self.epoch)
+            .field("peers", &self.peers)
+            .finish()
+    }
 }
 
 impl RawRegion {
@@ -136,6 +189,19 @@ impl RawRegion {
 
     pub fn get_end_key(&self) -> &[u8] {
         self.raw_end.as_slice()
+    }
+
+    /// Equal: `key` is within the boundary of the region.
+    /// Less: region is to the left of `key`.
+    /// Greater: region is to the right of `key`.
+    pub fn compare_with_key(&self, key: &[u8]) -> std::cmp::Ordering {
+        if self.raw_end.as_slice() <= key {
+            std::cmp::Ordering::Less
+        } else if self.raw_start.as_slice() > key {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
     }
 }
 
@@ -220,4 +286,240 @@ fn retain_sst_files_in_batch(file_ids: &[u64], s3fs: &S3Fs, first_batch: bool) -
         ));
     }
     Ok(succeed_cnt)
+}
+
+async fn fetch_rfengine_wal_chunk(
+    store: Store,
+    epoch_id: u32,
+    start_off: u64,
+    end_off: u64,
+    security_mgr: Arc<SecurityManager>,
+) -> Result<Bytes> {
+    let uri = security_mgr.build_uri(format!(
+        "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
+        &store.status_address, epoch_id, start_off, end_off
+    ))?;
+    let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
+    send_request_to_store_with_retry(req, &store, security_mgr, FETCH_RFENGINE_WAL_CHUCK_TIMEOUT)
+        .await
+}
+
+// TODO: Filter out the write batches of specified keyspace to replay to save
+// memory.
+pub fn replay_wal_logs(
+    pd_client: Arc<dyn PdClient>,
+    dfs: Arc<S3Fs>,
+    store_id: u64,
+    cluster_backup: &ClusterBackupMeta,
+    rf: &RfEngine,
+    snap_epoch: u32,
+    full_restore: bool,
+) -> Result<()> {
+    let store_meta = cluster_backup
+        .get_stores()
+        .iter()
+        .find(|x| x.store_id == store_id)
+        .expect("store not found");
+    let backup_epoch = store_meta.get_epoch();
+    let backup_offset = store_meta.get_offset();
+    for replay_epoch in snap_epoch + 1..=backup_epoch {
+        let scan_prefix = wal_chunk_file_prefix(store_id, replay_epoch);
+        let scan_start = wal_chunk_file_suffix(0, 0);
+        info!(
+            "replay_wal_logs list chunks with prefix {} start_after {} replay_epoch {} backup meta epoch {}",
+            scan_prefix, scan_start, replay_epoch, backup_epoch
+        );
+
+        let dfs_clone = dfs.clone();
+        match dfs.list_objects(&scan_start, Some(&scan_prefix), None) {
+            Ok((chunks, _)) => {
+                replay_wal_chunks(
+                    pd_client.clone(),
+                    dfs_clone,
+                    store_id,
+                    chunks,
+                    rf,
+                    replay_epoch,
+                    backup_epoch,
+                    backup_offset,
+                    full_restore,
+                )?;
+            }
+            Err(err) => {
+                error!("list wal chunk files failed: {:?}", err);
+                return Err(box_err!("list wal chunk files failed: {:?}", err));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn replay_wal_chunks(
+    pd_client: Arc<dyn PdClient>,
+    dfs: Arc<S3Fs>,
+    store_id: u64,
+    chunks: Vec<ListObjectContent>,
+    rf: &RfEngine,
+    epoch_id: u32,
+    backup_epoch: u32,
+    backup_offset: u64,
+    full_restore: bool,
+) -> Result<()> {
+    let dfs_prefix = format!("{}/", dfs.get_prefix());
+    let chunk_keys = chunks
+        .into_iter()
+        .map(|chunk| {
+            chunk
+                .key
+                .as_str()
+                .strip_prefix(&dfs_prefix)
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    if !verify_wal_chunks_integrity(&chunk_keys, epoch_id != backup_epoch) {
+        let err_msg = format!(
+            "wal chunk files integrity check failed, epoch_id: {} backup_epoch: {} chunk_keys: {:?}",
+            epoch_id, backup_epoch, chunk_keys
+        );
+        return Err(box_err!(&err_msg));
+    }
+    let chunk_keys_with_option = chunk_keys
+        .into_iter()
+        .map(|chunk| (chunk, GetObjectOptions::default()))
+        .collect::<Vec<_>>();
+    // Assemble WAL chunks in memory.
+    let mut chunk_objects = dfs.get_objects(chunk_keys_with_option).unwrap();
+    // Sort objects by chunk name.
+    chunk_objects.sort_by(|a, b| a.0.cmp(&b.0));
+    info!(
+        "wal chunk files in epoch {} {:?}",
+        epoch_id,
+        chunk_objects
+            .iter()
+            .map(|o| o.0.clone())
+            .collect::<Vec<_>>()
+    );
+    let chunks = chunk_objects
+        .into_iter()
+        .map(|(_, chunk)| chunk)
+        .collect::<Vec<_>>();
+    let mut epoch_wal = assemble_wal_chunks(chunks)?;
+
+    info!(
+        "assemble wal from chunks done, epoch {} wal size {} backup offset {}",
+        epoch_id,
+        epoch_wal.len(),
+        backup_offset
+    );
+    let end_offset = if backup_epoch == epoch_id && backup_offset <= epoch_wal.len() as u64 {
+        // Replay finished.
+        backup_offset
+    } else if backup_epoch == epoch_id {
+        // If the cluster is for full restore, the wal should be integrated.
+        if full_restore {
+            return Err(box_err!(
+                "wal chunk is not integrated, choose a earlier backup"
+            ));
+        }
+        // Need fetch the last chunk from server then append fetched data to epoch_wal.
+        let store = pd_client.get_store(store_id).unwrap();
+        let runtime = dfs.get_runtime();
+        let security_mgr = pd_client.get_security_mgr();
+        let last_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
+            store,
+            epoch_id,
+            epoch_wal.len() as u64,
+            backup_offset,
+            security_mgr,
+        ))?;
+        info!(
+            "fetched last wal chunk start_off {} end_off {} data len {}",
+            epoch_wal.len(),
+            backup_offset,
+            last_chunk.len()
+        );
+        epoch_wal.extend(last_chunk);
+        epoch_wal.len() as u64
+    } else {
+        // This is a previous epoch, replay all chunks.
+        u64::MAX
+    };
+
+    info!(
+        "replay wal chunk file for epoch {} size {} end_offset {}",
+        epoch_id,
+        epoch_wal.len(),
+        end_offset
+    );
+    rf.replay_wal_file(epoch_wal.freeze(), epoch_id, end_offset, full_restore)?;
+
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct StorePeer {
+    pub store_id: u64,
+    pub peer_id: u64,
+}
+
+#[derive(Clone)]
+pub struct RegionMetaGetter {
+    pub shard_store_map: Arc<HashMap<u64 /* shard_id */, StorePeer>>,
+    pub raft_engines: Arc<HashMap<u64 /* store_id */, rfengine::RfEngine>>,
+}
+
+impl fmt::Debug for RegionMetaGetter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShardMetaGetter")
+            .field("shard_store_map", &self.shard_store_map)
+            .field(
+                "raft_engines",
+                &self.raft_engines.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl RegionMetaGetter {
+    pub fn load_region_meta(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        kvengine_store_id: u64,
+    ) -> Option<metapb::Region> {
+        self.shard_store_map.get(&shard_id).and_then(|sp| {
+            self.raft_engines.get(&sp.store_id).map(|rf| {
+                let mut region_state =
+                    rf.load_region_state(sp.peer_id, shard_ver)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{}:{} failed to get region state, state key {:?}",
+                                shard_id,
+                                shard_ver,
+                                rfengine::region_state_key(shard_ver),
+                            );
+                        });
+                let mut region = region_state.take_region();
+
+                // Filter the leader peer by store id.
+                let mut peers = region.take_peers().into_vec();
+                peers.retain(|p| p.store_id == sp.store_id);
+                assert!(
+                    peers.len() == 1,
+                    "leader peer not found, region {:?}, store_id {}",
+                    rf.load_region_state(sp.peer_id, shard_ver).unwrap(),
+                    sp.store_id
+                );
+                // Move the peer to the same store with kvengine.
+                // To keep the region meta consistent with kvengine during applying committing
+                // locks.
+                peers[0].store_id = kvengine_store_id;
+                region.mut_peers().push(peers.pop().unwrap());
+
+                region
+            })
+        })
+    }
 }

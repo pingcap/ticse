@@ -1431,17 +1431,9 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(resp);
             return;
         }
-        // Check overlap.
-        if let Some(shard) = self.ctx.global.engines.kv.get_shard(cs.get_shard_id()) {
-            let snap = shard.new_snap_access();
-            if snap.overlap_ingest_files(cs.get_ingest_files()) {
-                let mut resp = RaftCmdResponse::default();
-                let err = resp.mut_header().mut_error();
-                err.set_message(format!("region {} has overlap data", cs.get_shard_id()));
-                callback.invoke_with_response(resp);
-                return;
-            }
-        }
+
+        // Note: overlap is checked in preprocess stage.
+
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
@@ -1729,6 +1721,14 @@ impl<'a> PeerMsgHandler<'a> {
         // Shouldn't truncate unpersisted logs.
         let persisted_log_idx = self.peer.get_store().data_persisted_log_index().unwrap();
         to_truncate_idx = cmp::min(to_truncate_idx, persisted_log_idx);
+
+        // Check if we need to handle pending_truncate.
+        if let Some((_, idx)) = self.peer.pending_truncate {
+            if idx <= applied_idx {
+                to_truncate_idx = idx;
+                self.peer.pending_truncate = None;
+            }
+        }
 
         let truncated_idx = self.peer.get_store().truncated_index();
         if to_truncate_idx > truncated_idx {
@@ -2186,7 +2186,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn check_gc_tombstones(&self) {
         let kv = &self.ctx.global.engines.kv;
         if let Some(shard) = kv.get_shard(self.region_id()) {
-            let safe_ts = kv.get_keyspace_gc_safepoint_v2(self.region().get_start_key());
+            let safe_ts = kv.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
             if shard.check_need_gc_tombstones(safe_ts) {
                 kv.trigger_compact(shard.id_ver());
             }

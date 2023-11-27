@@ -4,7 +4,7 @@ use std::cmp;
 
 use bytes::Bytes;
 
-use crate::{metrics::ENGINE_OPEN_FILES, IdVer, EXTRA_CF, NUM_CFS, WRITE_CF};
+use crate::{metrics::ENGINE_OPEN_FILES, table::TableExt, IdVer, EXTRA_CF, NUM_CFS, WRITE_CF};
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -64,9 +64,11 @@ impl super::Engine {
     }
 
     pub fn get_shard_stat(&self, region_id: u64) -> ShardStats {
-        self.shards
-            .get(&region_id)
-            .map_or(ShardStats::default(), |shard| shard.get_stats())
+        self.get_shard_stat_opt(region_id).unwrap_or_default()
+    }
+
+    pub fn get_shard_stat_opt(&self, region_id: u64) -> Option<ShardStats> {
+        self.shards.get(&region_id).map(|shard| shard.get_stats())
     }
 
     pub fn get_engine_stats(mut shard_stats: Vec<ShardStats>) -> EngineStats {

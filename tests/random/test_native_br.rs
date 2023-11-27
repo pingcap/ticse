@@ -10,6 +10,7 @@ use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{
     backup_worker,
     error::Error,
+    restore::get_cluster_backup_meta,
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
 };
@@ -59,7 +60,7 @@ pub(crate) fn do_restore_keyspace(
     )
 }
 
-pub(crate) fn spawn_incremental_backup(
+pub(crate) fn spawn_backup(
     client: ClusterClient,
     keyspace_manager: KeyspaceManager,
     backup_worker: Arc<backup_worker::BackupWorker>,
@@ -85,9 +86,21 @@ pub(crate) fn spawn_incremental_backup(
             let guard = lock.mutex_lock().await;
             let backup_ts = client.get_ts().into_inner();
             let mut keyspace_backup = keyspace_manager.backup_keyspace(keyspace_id, backup_ts);
+            // Downgrade to shared lock, to enable write workloads on the keyspace, but
+            // block restore workload.
+            // As in scene of restoration, `truncate_ts` cannot truncate the extra restored
+            // data after `backup_ts`.
+            // See https://github.com/tidbcloud/cloud-storage-engine/issues/1094.
             let shared_guard = guard.downgrade();
 
-            let backup_file = match backup_worker.instant_backup().await {
+            let do_lightweight_backup = keyspace_id % 2 == 0;
+
+            if do_lightweight_backup {
+                info!("spawn lightweight backup");
+            } else {
+                info!("spawn incremental backup");
+            }
+            let backup_file = match backup_worker.instant_backup(do_lightweight_backup).await {
                 Ok(backup_file) => backup_file,
                 Err(err) if is_backup_error_retryable(&err) => {
                     warn!("backup failed, retry: {:?}", err);
@@ -103,16 +116,17 @@ pub(crate) fn spawn_incremental_backup(
             drop(shared_guard);
 
             info!(
-                "backup done: keyspace {}, file {:?}",
-                keyspace_id, backup_file,
+                "instant backup success, keyspace {}, lightweight {}, file {:?}",
+                keyspace_id, do_lightweight_backup, backup_file
             );
+
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
             let backup_elapsed = last_backup_time.saturating_elapsed();
             tokio::time::sleep(interval.saturating_sub(backup_elapsed)).await;
             last_backup_time = Instant::now();
         }
-        info!("incremental backup thread exit");
+        info!("backup thread exit");
     })
 }
 
@@ -174,12 +188,8 @@ pub(crate) fn spawn_restore_keyspace(
             let source_keyspace = backup.keyspace_id;
             // TODO: test data branching.
             let target_keyspace = source_keyspace;
-            let tag = format!(
-                "{}->{}[{}]",
-                source_keyspace,
-                target_keyspace,
-                backup.backup_name()
-            );
+            let backup_name = backup.backup_name().to_string();
+            let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name,);
 
             // TODO: test without blocking write workloads.
             {
@@ -206,7 +216,7 @@ pub(crate) fn spawn_restore_keyspace(
                     security_config.clone(),
                     source_keyspace,
                     target_keyspace,
-                    backup.backup_name(),
+                    &backup_name,
                     Some(backup.backup_ts),
                     reporter.clone(),
                 ) {
@@ -238,12 +248,22 @@ pub(crate) fn spawn_restore_keyspace(
                     },
                     10,
                 );
-                assert!(
-                    verify_res.is_ok(),
-                    "{} verify_keyspace_with_ref_store (after restore): {:?}",
-                    tag,
-                    verify_res
-                );
+                if verify_res.is_err() {
+                    let s3fs = S3Fs::new(
+                        dfs_config.prefix,
+                        dfs_config.s3_endpoint,
+                        dfs_config.s3_key_id,
+                        dfs_config.s3_secret_key,
+                        dfs_config.s3_region,
+                        dfs_config.s3_bucket,
+                    );
+                    let backup_meta = get_cluster_backup_meta(&s3fs, backup_name);
+                    info!("{} backup_meta: {:?}", tag, backup_meta);
+                    panic!(
+                        "{} verify_keyspace_with_ref_store (after restore): {:?}",
+                        tag, verify_res
+                    );
+                }
             }
             info!("{} restore keyspace success", tag);
             RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);

@@ -24,8 +24,9 @@ use hyper::{
     service::{make_service_fn, service_fn},
     Body, HeaderMap, Method, Request, Response, Server, StatusCode,
 };
-use kvengine::dfs::{ListObjects, Tagging, STORAGE_CLASS_DEFAULT};
+use kvengine::dfs::{DFSConfig, ListObjects, Tagging, STORAGE_CLASS_DEFAULT};
 use rand::Rng;
+use tempfile::TempDir;
 use tikv_util::{debug, error, info, time::Instant};
 use tokio::{
     fs,
@@ -74,7 +75,8 @@ impl ServiceContext {
 pub struct ObjectStorageService {
     store_path: PathBuf,
     svc_handle: Option<JoinHandle<()>>,
-    close_tx: Option<oneshot::Sender<()>>,
+    notify: Arc<tokio::sync::Notify>,      // for shutdown
+    close_tx: Option<oneshot::Sender<()>>, // for graceful shutdown
     port: Arc<AtomicU16>,
     runtime: Runtime,
 }
@@ -90,6 +92,7 @@ impl ObjectStorageService {
         Self {
             store_path: store_path.into(),
             svc_handle: None,
+            notify: Arc::new(tokio::sync::Notify::new()),
             close_tx: None,
             port: Default::default(),
             runtime,
@@ -173,6 +176,48 @@ impl ObjectStorageService {
         } else {
             None
         }
+    }
+
+    async fn handle_head_object(
+        ctx: Arc<Mutex<ServiceContext>>,
+        req: Request<Body>,
+    ) -> Result<Response<Body>> {
+        let (parts, _) = req.into_parts();
+        let path = ctx.lock().unwrap().store_path.to_owned();
+        let file_path = Self::make_file_path(&path, parts.uri.path());
+        info!(
+            "handle_head_object: file_path {}",
+            file_path.to_str().unwrap()
+        );
+        let res = match fs::metadata(file_path.to_str().unwrap()).await {
+            Ok(_) => Response::new(Body::empty()),
+            Err(_) => {
+                info!("handle_get_object: path not found: {}", parts.uri.path());
+                Self::not_found()
+            }
+        };
+        Ok(res)
+    }
+
+    async fn handle_delete_object(
+        ctx: Arc<Mutex<ServiceContext>>,
+        req: Request<Body>,
+    ) -> Result<Response<Body>> {
+        let (parts, _) = req.into_parts();
+        let path = ctx.lock().unwrap().store_path.to_owned();
+        let file_path = Self::make_file_path(&path, parts.uri.path());
+        info!(
+            "handle_delete_object: file_path {}",
+            file_path.to_str().unwrap()
+        );
+        let res = match fs::remove_file(file_path.to_str().unwrap()).await {
+            Ok(_) => Response::new(Body::empty()),
+            Err(_) => {
+                info!("handle_get_object: path not found: {}", parts.uri.path());
+                Self::not_found()
+            }
+        };
+        Ok(res)
     }
 
     async fn handle_get_object(
@@ -430,10 +475,12 @@ impl ObjectStorageService {
             Method::GET if Self::is_list_objects_request(&req) => {
                 Self::handle_list_objects(ctx, req).await
             }
+            Method::HEAD => Self::handle_head_object(ctx, req).await,
             Method::GET => Self::handle_get_object(ctx, req).await,
             Method::DELETE if Self::is_tagging_object_request(&req) => {
                 Self::handle_delete_object_tag(ctx, req)
             }
+            Method::DELETE => Self::handle_delete_object(ctx, req).await,
             _ => Ok(Self::method_not_found()),
         };
         res.or_else(|e| {
@@ -479,14 +526,24 @@ impl ObjectStorageService {
         let (close_tx, close_rx) = oneshot::channel();
 
         let port = self.port.clone();
+        let notify = self.notify.clone();
         let svc_handle = self.runtime.spawn(async move {
             let server = Server::bind(&addr).serve(make_svc);
             port.store(server.local_addr().port(), Ordering::Release);
             let graceful = server.with_graceful_shutdown(async {
                 close_rx.await.ok();
             });
-            if let Err(e) = graceful.await {
-                error!("server error: {}", e);
+            tokio::select! {
+                _ = notify.notified() => {
+                    info!("server shutdown");
+                }
+                res = graceful => {
+                    if let Err(e) = res {
+                        error!("server error: {}", e);
+                    } else {
+                        info!("server graceful shutdown");
+                    }
+                }
             }
         });
         self.svc_handle = Some(svc_handle);
@@ -502,10 +559,17 @@ impl ObjectStorageService {
         info!("start_server on port {}", self.port());
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn graceful_shutdown(&mut self) {
         if let Some(handle) = self.svc_handle.take() {
             let close_tx = self.close_tx.take().unwrap();
             close_tx.send(()).unwrap();
+            self.runtime.block_on(async { handle.await.unwrap() })
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(handle) = self.svc_handle.take() {
+            self.notify.notify_waiters();
             self.runtime.block_on(async { handle.await.unwrap() })
         }
     }
@@ -522,10 +586,34 @@ fn visit_path(path: PathBuf, cb: &mut dyn FnMut(PathBuf)) {
     }
 }
 
+pub fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
+    let base_dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+
+    let oss_dir = base_dir.path().join("oss");
+    let mut oss = ObjectStorageService::new(oss_dir);
+    oss.start_server();
+
+    let dfs_config = DFSConfig {
+        prefix: prefix.to_string(),
+        s3_endpoint: format!("http://127.0.0.1:{}", oss.port()),
+        s3_key_id: "admin".to_string(),
+        s3_secret_key: "admin".to_string(),
+        s3_bucket: prefix.to_string(),
+        s3_region: "local".to_string(),
+        zstd_compression_level: "3".to_string(),
+        ..Default::default()
+    };
+
+    (base_dir, oss, dfs_config)
+}
+
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use kvengine::dfs::{Dfs, Options, S3Fs};
+    use kvengine::{
+        dfs,
+        dfs::{Dfs, Options, S3Fs},
+    };
     use rand::prelude::ThreadRng;
 
     use super::*;
@@ -583,6 +671,8 @@ mod tests {
                 assert_eq!(write_data, read_data);
 
                 let key = fs.file_key(file_id);
+                let exist = fs.exist(key.clone(), file_id.to_string()).await.unwrap();
+                assert!(exist);
                 let opts = engine_traits::GetObjectOptions {
                     start_off: range.0 as u64,
                     end_off: Some(range.1 as u64),
@@ -596,18 +686,103 @@ mod tests {
                     start_off: range.0 as u64,
                     end_off: None,
                 };
-                let read_data = fs.get_object(key, file_id.to_string(), opts).await.unwrap();
+                let read_data = fs
+                    .get_object(key.clone(), file_id.to_string(), opts)
+                    .await
+                    .unwrap();
                 assert_eq!(write_data.slice(range.0..), read_data);
 
                 if idx % 7 == 0 {
                     fs.remove(file_id, None, options).await;
+                }
+
+                if idx % 7 == 6 {
+                    fs.delete_object(key.clone(), file_id.to_string())
+                        .await
+                        .unwrap();
+                    let exist = fs.exist(key.clone(), file_id.to_string()).await.unwrap();
+                    assert!(!exist);
+                    let err = fs
+                        .get_object(
+                            key,
+                            file_id.to_string(),
+                            engine_traits::GetObjectOptions::default(),
+                        )
+                        .await
+                        .err();
+                    let no_such_key = matches!(err, Some(dfs::Error::NoSuchKey(_)));
+                    assert!(no_such_key);
                 }
             });
             handles.push(handle);
         }
 
         runtime.block_on(futures::future::join_all(handles));
+        oss.graceful_shutdown();
+    }
+
+    #[test]
+    fn test_oss_shutdown() {
+        test_util::init_log_for_test();
+
+        let base_dir = tempfile::Builder::new()
+            .prefix("test_oss_shutdown")
+            .tempdir()
+            .unwrap();
+
+        let mut oss = ObjectStorageService::new(base_dir.path());
+        oss.start_server();
+
+        let s3fs = S3Fs::new(
+            "oss_test".to_string(),
+            format!("http://127.0.0.1:{}", oss.port()),
+            "admin".to_string(),
+            "admin".to_string(),
+            "local".to_string(),
+            "cse_test".to_string(),
+        );
+        let runtime = s3fs.get_runtime();
+
+        let file_id = 42;
+        let key = s3fs.file_key(file_id);
+        runtime
+            .block_on(s3fs.create(
+                file_id,
+                Bytes::from("test_oss_shutdown".to_string()),
+                Options::new(0, 0),
+            ))
+            .unwrap();
+
+        let fs = s3fs.clone();
+        let key_clone = key.clone();
+        let handle: JoinHandle<bool /* request_timeout */> = runtime.spawn(async move {
+            let start = Instant::now_coarse();
+            while start.saturating_elapsed() < Duration::from_secs(5) {
+                // When oss is shutdown, the exist request must timeout.
+                match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fs.exist(key_clone.clone(), file_id.to_string()),
+                )
+                .await
+                {
+                    Ok(exist) => {
+                        assert!(exist.unwrap());
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(_) => return true,
+                }
+            }
+            false
+        });
+
+        let exist = runtime
+            .block_on(s3fs.exist(key, file_id.to_string()))
+            .unwrap();
+        assert!(exist);
+        std::thread::sleep(Duration::from_millis(500));
         oss.shutdown();
+        let request_timeout = runtime.block_on(handle).unwrap();
+        assert!(request_timeout);
     }
 
     #[test]
@@ -656,7 +831,7 @@ mod tests {
         }
 
         runtime.block_on(futures::future::join_all(handles));
-        oss.shutdown();
+        oss.graceful_shutdown();
     }
 
     #[test]
@@ -777,6 +952,6 @@ mod tests {
             }
         });
 
-        oss.shutdown();
+        oss.graceful_shutdown();
     }
 }

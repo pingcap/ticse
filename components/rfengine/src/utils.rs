@@ -45,10 +45,16 @@ fn is_api_v2_region(region: &metapb::Region) -> bool {
 
 pub fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> std::io::Result<usize> {
     let compress_bound: i32 = unsafe { lz4::liblz4::LZ4_compressBound(uncompressed.len() as i32) };
-    compressed_buf.resize(4 + compress_bound as usize, 0);
-    let size = lz4::block::compress_to_buffer(uncompressed, None, true, compressed_buf)?;
-    compressed_buf.truncate(size);
-    Ok(size)
+    let existed_bytes = compressed_buf.len();
+    compressed_buf.resize(existed_bytes + 4 + compress_bound as usize, 0);
+    let size = lz4::block::compress_to_buffer(
+        uncompressed,
+        None,
+        true,
+        &mut compressed_buf[existed_bytes..],
+    )?;
+    compressed_buf.truncate(existed_bytes + size);
+    Ok(existed_bytes + size)
 }
 
 pub fn decompress_lz4(content: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -89,7 +95,6 @@ pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) 
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn snapshot_store_meta_key(store_id: u64, epoch: u32) -> String {
     format!(
         "store_backup/{:016x}/snapshots/m{:08x}.meta",
@@ -97,7 +102,6 @@ pub(crate) fn snapshot_store_meta_key(store_id: u64, epoch: u32) -> String {
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn snapshot_rlog_key(store_id: u64, epoch: u32) -> String {
     format!(
         "store_backup/{:016x}/snapshots/r{:08x}.rlog",
@@ -105,12 +109,10 @@ pub(crate) fn snapshot_rlog_key(store_id: u64, epoch: u32) -> String {
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn snapshot_rlog_key_suffix(epoch: u32) -> String {
     format!("{:08x}.rlog", epoch)
 }
 
-#[allow(dead_code)]
 pub(crate) fn snapshot_rlog_key_prefix(store_id: u64) -> String {
     format!("store_backup/{:016x}/snapshots/r", store_id)
 }
@@ -128,7 +130,7 @@ pub fn parse_epoch_from_snapshot_key(key: Option<&str>) -> Option<u32> {
     })
 }
 
-pub fn parse_wal_chunk_key(key: Option<&str>) -> Option<(u32, u64, u64)> {
+pub fn parse_wal_chunk_key(key: Option<&str>) -> Option<(u32, u64, u64, bool /* is last chunk */)> {
     key.and_then(|key| {
         let re = Regex::new(r"e([0-9a-fA-F]+)_([0-9a-fA-F]+)_([0-9a-fA-F]+)\.wal").unwrap();
         if let Some(captures) = re.captures(key) {
@@ -138,33 +140,38 @@ pub fn parse_wal_chunk_key(key: Option<&str>) -> Option<(u32, u64, u64)> {
             let epoch = u32::from_str_radix(epoch_hex, 16).unwrap();
             let start_off = u64::from_str_radix(start_off_hex, 16).unwrap();
             let end_off = u64::from_str_radix(end_off_hex, 16).unwrap();
-            return Some((epoch, start_off, end_off));
+            return Some((epoch, start_off, end_off, key.ends_with(".last")));
         }
         None
     })
 }
 
-pub fn verify_wal_chunks_integrity(chunks: &[String]) -> bool {
+pub fn verify_wal_chunks_integrity(chunks: &[String], check_last: bool) -> bool {
     if chunks.is_empty() {
-        return false;
+        // `check_last` is true, it means the chunks belongs to a previous epoch, empty
+        // chunks is invalid. `check_last` is false, it means the chunks belongs
+        // to the current epoch, it is valid before the first chunk put to S3.
+        return !check_last;
     }
 
     let wal_epoch;
     let mut last_end_off;
+    let mut has_last_chunk;
 
     let first_chunk = chunks.first().unwrap();
-    if let Some((epoch, start_off, end_off)) = parse_wal_chunk_key(Some(first_chunk)) {
+    if let Some((epoch, start_off, end_off, last)) = parse_wal_chunk_key(Some(first_chunk)) {
         if start_off != 0 {
             return false;
         }
         wal_epoch = epoch;
         last_end_off = end_off;
+        has_last_chunk = last;
     } else {
         return false;
     }
 
     for chunk in &chunks[1..] {
-        if let Some((epoch, start_off, end_off)) = parse_wal_chunk_key(Some(chunk)) {
+        if let Some((epoch, start_off, end_off, last)) = parse_wal_chunk_key(Some(chunk)) {
             if epoch != wal_epoch {
                 return false;
             }
@@ -172,18 +179,38 @@ pub fn verify_wal_chunks_integrity(chunks: &[String]) -> bool {
                 return false;
             }
             last_end_off = end_off;
+            has_last_chunk = last;
         } else {
             return false;
         }
     }
-
-    true
+    if !check_last { true } else { has_last_chunk }
 }
 
 pub fn wal_chunk_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
+    wal_chunk_file_key_with_suffix(store_id, epoch_id, start_off, end_off, false)
+}
+
+pub fn last_wal_chunk_file_key(
+    store_id: u64,
+    epoch_id: u32,
+    start_off: u64,
+    end_off: u64,
+) -> String {
+    wal_chunk_file_key_with_suffix(store_id, epoch_id, start_off, end_off, true)
+}
+
+fn wal_chunk_file_key_with_suffix(
+    store_id: u64,
+    epoch_id: u32,
+    start_off: u64,
+    end_off: u64,
+    last: bool,
+) -> String {
+    let suffix = if last { ".last" } else { "" };
     format!(
-        "store_backup/{:016x}/wal_chunks/e{:08x}_{:016x}_{:016x}.wal",
-        store_id, epoch_id, start_off, end_off,
+        "store_backup/{:016x}/wal_chunks/e{:08x}_{:016x}_{:016x}.wal{}",
+        store_id, epoch_id, start_off, end_off, suffix,
     )
 }
 
@@ -208,8 +235,9 @@ pub mod tests {
     use kvproto::metapb::Region;
 
     use crate::{
-        get_region_keyspace_id, get_region_keyspace_id_str, parse_epoch_from_snapshot_key,
-        parse_wal_chunk_key, snapshot_rlog_key, verify_wal_chunks_integrity, wal_chunk_file_key,
+        get_region_keyspace_id, get_region_keyspace_id_str, last_wal_chunk_file_key,
+        parse_epoch_from_snapshot_key, parse_wal_chunk_key, snapshot_rlog_key,
+        verify_wal_chunks_integrity, wal_chunk_file_key,
     };
 
     #[test]
@@ -268,11 +296,14 @@ pub mod tests {
     #[test]
     fn test_parse_wal_chunk_key() {
         let cases = vec![
-            (wal_chunk_file_key(1, 1, 10, 20), Some((1, 10, 20))),
-            (wal_chunk_file_key(1, 1000, 10, 20), Some((1000, 10, 20))),
+            (wal_chunk_file_key(1, 1, 10, 20), Some((1, 10, 20, false))),
             (
-                wal_chunk_file_key(1, 1000, 1000, 2000),
-                Some((1000, 1000, 2000)),
+                wal_chunk_file_key(1, 1000, 10, 20),
+                Some((1000, 10, 20, false)),
+            ),
+            (
+                last_wal_chunk_file_key(1, 1000, 1000, 2000),
+                Some((1000, 1000, 2000, true)),
             ),
             ("xxxxx".to_string(), None),
             ("".to_string(), None),
@@ -291,19 +322,26 @@ pub mod tests {
         assert!(size < data.len());
         let decompressed = super::decompress_lz4(&compressed).unwrap();
         assert_eq!(data, decompressed);
+
+        let mut compressed_with_data = b"header".to_vec();
+        let _ = super::compress_lz4(&data, &mut compressed_with_data).unwrap();
+        assert_eq!(compressed_with_data.len(), size + 6);
+        assert_eq!(&compressed_with_data[0..6], b"header".as_slice());
+        assert_eq!(&compressed_with_data[6..], compressed.as_slice());
     }
 
     #[test]
     fn test_verify_wal_chunks_integrity() {
         let cases = vec![
-            (vec![], false),                                 // empty
-            (vec![wal_chunk_file_key(1, 1, 0, 100)], true),  // only has one chunk
-            (vec![wal_chunk_file_key(1, 1, 1, 100)], false), // start_off is not 0
+            (vec![], false, true),                                  // empty
+            (vec![wal_chunk_file_key(1, 1, 0, 100)], false, true),  // only has one chunk
+            (vec![wal_chunk_file_key(1, 1, 1, 100)], false, false), // start_off is not 0
             (
                 vec![
                     wal_chunk_file_key(1, 1, 1, 100),
                     wal_chunk_file_key(1, 1, 100, 200),
                 ],
+                false,
                 false,
             ), // start_off is not 0
             (
@@ -313,6 +351,7 @@ pub mod tests {
                     wal_chunk_file_key(1, 1, 200, 300),
                 ],
                 false,
+                false,
             ), // offset is not continuous
             (
                 vec![
@@ -321,6 +360,7 @@ pub mod tests {
                     wal_chunk_file_key(1, 2, 200, 300),
                 ],
                 false,
+                false,
             ), // epoch is not consistent
             (
                 vec![
@@ -328,12 +368,41 @@ pub mod tests {
                     wal_chunk_file_key(1, 1, 100, 200),
                     wal_chunk_file_key(1, 1, 200, 300),
                 ],
+                false,
                 true,
-            ),
+            ), /* last chunk is not last,
+                                                                     * ignore the last check */
+            (
+                vec![
+                    wal_chunk_file_key(1, 1, 0, 100),
+                    wal_chunk_file_key(1, 1, 100, 200),
+                    wal_chunk_file_key(1, 1, 200, 300),
+                ],
+                true,
+                false,
+            ), // last chunk is not last, check the last
+            (
+                vec![
+                    wal_chunk_file_key(1, 1, 0, 100),
+                    wal_chunk_file_key(1, 1, 100, 200),
+                    last_wal_chunk_file_key(1, 1, 200, 300),
+                ],
+                false,
+                true,
+            ), // last chunk is last, ignore the last check
+            (
+                vec![
+                    wal_chunk_file_key(1, 1, 0, 100),
+                    wal_chunk_file_key(1, 1, 100, 200),
+                    last_wal_chunk_file_key(1, 1, 200, 300),
+                ],
+                true,
+                true,
+            ), // last chunk is last, check the last
         ];
 
         for case in cases {
-            assert_eq!(verify_wal_chunks_integrity(&case.0), case.1);
+            assert_eq!(verify_wal_chunks_integrity(&case.0, case.1), case.2);
         }
     }
 }

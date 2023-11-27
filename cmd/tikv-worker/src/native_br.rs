@@ -28,7 +28,7 @@ use tikv_util::{config::ReadableDuration, debug, error, info, time::Instant, Han
 use tokio::runtime::Runtime;
 
 use crate::{
-    common::{get_u64_param, make_json_response, make_response},
+    common::{get_param, make_json_response, make_response},
     error::Error,
     metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
     Config,
@@ -70,7 +70,7 @@ pub(crate) async fn handle_backup(
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-    match get_u64_param(&query_pairs, "cluster_id") {
+    match get_param::<u64>(&query_pairs, "cluster_id") {
         Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
         _ => {
             return Ok(make_response(
@@ -160,7 +160,7 @@ async fn get_backup_from_query(
 ) -> Result<RestoreSource> {
     match restore_type {
         RestoreType::Normal => {
-            let backup_id = match get_u64_param(query_pairs, "backup_id") {
+            let backup_id = match get_param::<u64>(query_pairs, "backup_id") {
                 Some(id) => id,
                 None => {
                     return Err(Error::CheckError("Backup ID is invalid".to_string()));
@@ -210,7 +210,7 @@ pub(crate) async fn handle_restore_keyspace(
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
-    match get_u64_param(&query_pairs, "cluster_id") {
+    match get_param::<u64>(&query_pairs, "cluster_id") {
         Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
         _ => {
             return Ok(make_response(
@@ -446,7 +446,7 @@ pub(crate) async fn handle_native_br_whitelist(
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
-    match get_u64_param(&query_pairs, "cluster_id") {
+    match get_param::<u64>(&query_pairs, "cluster_id") {
         Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
         _ => {
             return Ok(make_response(
@@ -646,6 +646,7 @@ impl RestoreProgressReporter {
             RestoreStep::RemoveTiFlashReplicas => (30, "remove tiflash replicas"),
             RestoreStep::LoadBackupMeta => (35, "load backup meta"),
             RestoreStep::ExtractBackupShards => (40, "extract backup shards"),
+            RestoreStep::ResolveLocks => (48, "resolve locks"),
             RestoreStep::FlushShards => (50, "flush shards"),
             RestoreStep::TruncateTs => (52, "truncate ts"),
             RestoreStep::SplitRegions => (55, "split regions"),
@@ -774,7 +775,10 @@ impl BrContext {
         // Otherwise the data from previous backup to now will be lost, and can not be
         // restored by PiTR.
         progress_reporter.report_step(RestoreStep::InstantBackup);
-        let instant_backup = self.runtime.block_on(self.backup_worker.instant_backup())?;
+        let lightweight = config.native_br.enable_lightweight_backup;
+        let instant_backup = self
+            .runtime
+            .block_on(self.backup_worker.instant_backup(lightweight))?;
 
         let get_truncate_ts =
             |utc_time: Option<DateTime<Utc>>, restore_type: RestoreType| -> Option<u64> {
@@ -914,6 +918,8 @@ pub struct NativeBrConfig {
     whitelist: WhiteList,
     // The time-to-live when restore task has been in final state.
     restore_task_ttl: ReadableDuration,
+    // Enable lightweight instant backup during restore.
+    enable_lightweight_backup: bool,
 }
 
 impl Default for NativeBrConfig {
@@ -921,6 +927,7 @@ impl Default for NativeBrConfig {
         Self {
             whitelist: WhiteList::default(),
             restore_task_ttl: ReadableDuration::minutes(60),
+            enable_lightweight_backup: false,
         }
     }
 }
@@ -1132,6 +1139,8 @@ mod tests {
     use std::str::FromStr;
 
     use kvengine::dfs::test_util::new_test_s3fs;
+    use pd_client::PdClient;
+    use security::GetSecurityManager;
     use tikv_util::config::ReadableDuration;
 
     use super::*;
@@ -1218,4 +1227,6 @@ mod tests {
     struct MockPdClient {}
 
     impl PdClient for MockPdClient {}
+
+    impl GetSecurityManager for MockPdClient {}
 }

@@ -15,7 +15,7 @@ use native_br::{backup, backup_worker};
 use pd_client::PdClient;
 use rand::Rng;
 use security::SecurityConfig;
-use test_cloud_server::{try_wait, try_wait_result, ServerCluster};
+use test_cloud_server::{oss::prepare_dfs, try_wait, try_wait_result, ServerCluster};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -25,14 +25,15 @@ use tikv_util::{
 use txn_types::Key;
 
 use crate::{
-    alloc_node_id_vec, generate_keyspace_key, new_security_config, prepare_dfs,
-    random_node_restart, spawn_create_keyspace, spawn_drop_table, spawn_gc_worker,
-    spawn_keyspace_write, spawn_major_compact, spawn_merge, spawn_move, spawn_transfer,
+    alloc_node_id_vec, check_gc, generate_keyspace_key, new_security_config, random_node_restart,
+    spawn_create_keyspace, spawn_drop_table, spawn_gc_worker, spawn_keyspace_write,
+    spawn_major_compact, spawn_merge, spawn_move, spawn_transfer,
     test_load_data::{check_load_data, spawn_load_data},
-    test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
+    test_native_br::{check_br, spawn_backup, spawn_restore_keyspace},
     TikvConfig, BACKUP_COUNTER, CONCURRENCY, DEFAULT_INNER_KEY_OFFSET, DROP_TABLE_COUNTER,
-    KEYSPACE_COUNTER, LOAD_DATA_COUNTER, MANUAL_MAJOR_COMPACT_COUNTER, MERGE_COUNTER, MOVE_COUNTER,
-    NODE_RESTART_COUNTER, RESTORE_COUNTER, TABLE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
+    GC_ADVANCE_SAFE_POINT_COUNTER, KEYSPACE_COUNTER, LOAD_DATA_COUNTER,
+    MANUAL_MAJOR_COMPACT_COUNTER, MERGE_COUNTER, MOVE_COUNTER, NODE_RESTART_COUNTER,
+    RESTORE_COUNTER, TABLE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
 };
 
 const INITIAL_KEYSPACE_COUNT: usize = 10;
@@ -49,11 +50,16 @@ const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 #[test]
 fn test_random_all() {
     test_util::init_log_for_test();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(4)
+        .thread_name("random-workload")
+        .build()
+        .unwrap();
     let _guard = runtime.enter();
 
     // Prepare.
-    let (_temp_dir, _oss, dfs_config) = prepare_dfs("random_br_");
+    let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
         &dfs_config,
@@ -63,13 +69,14 @@ fn test_random_all() {
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
+
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config.clone(),
+        tolerate_err: 0, // TODO: enable tolerate_err = 1.
+        skip_keyspace_meta: true,
+        ..Default::default()
+    };
     let backup_worker = {
-        let backup_config = backup::BackupConfig {
-            dfs: dfs_config.clone(),
-            tolerate_err: 0, // TODO: enable tolerate_err = 1.
-            skip_keyspace_meta: true,
-            ..Default::default()
-        };
         Arc::new(backup_worker::BackupWorker::new(
             backup_config,
             pd_client.clone(),
@@ -97,7 +104,6 @@ fn test_random_all() {
         spawn_merge(cluster.new_scheduler(), true),
         spawn_transfer(cluster.new_scheduler()),
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
-        spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
         spawn_create_keyspace(
             cluster.get_pd_client(),
             keyspace_manager.clone(),
@@ -130,11 +136,17 @@ fn test_random_all() {
     }
 
     let mut async_handles = vec![
-        spawn_incremental_backup(
+        spawn_backup(
             cluster.new_client(),
-            keyspace_manager,
+            keyspace_manager.clone(),
             backup_worker,
             Duration::from_secs(5),
+            TIMEOUT,
+        ),
+        spawn_gc_worker(
+            runtime.block_on(cluster.new_txn_client()),
+            pd_client.clone(),
+            keyspace_manager,
             TIMEOUT,
         ),
         spawn_drop_table(
@@ -192,9 +204,10 @@ fn test_random_all() {
     let total_restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
     let total_load_data_count = LOAD_DATA_COUNTER.load(Ordering::SeqCst);
     let total_manual_major_compact = MANUAL_MAJOR_COMPACT_COUNTER.load(Ordering::SeqCst);
+    let total_gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, verified_records {}",
+        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, verified_records {}, gc {}",
         total_write_count,
         total_keyspace_count,
         total_table_count,
@@ -209,6 +222,7 @@ fn test_random_all() {
         total_load_data_count,
         total_manual_major_compact,
         verified_records_count,
+        total_gc_resolved_locks,
     );
 }
 
@@ -230,9 +244,11 @@ fn prepare_cluster(
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
         conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
-        conf.rfengine.target_file_size = ReadableSize::mb(1);
+        conf.rfengine.target_file_size = ReadableSize::mb(8);
         conf.rfengine.batch_compression_threshold =
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
+        conf.rfengine.lightweight_backup = true;
+        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
         // TODO: test for both enable and disable inner_key_offset
         conf.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
@@ -347,6 +363,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
 
     check_br();
     check_load_data();
+    check_gc();
 
     records_cnt
 }

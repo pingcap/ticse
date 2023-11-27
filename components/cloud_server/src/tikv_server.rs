@@ -229,8 +229,13 @@ impl TikvServer {
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
-        let raw_engines =
-            Self::init_raw_engines(pd_client.clone(), &config, dfs, io_rate_limiter.clone());
+        let raw_engines = Self::init_raw_engines(
+            pd_client.clone(),
+            &config,
+            dfs,
+            io_rate_limiter.clone(),
+            security_mgr.clone(),
+        );
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
@@ -647,8 +652,14 @@ impl TikvServer {
             resource_tag_factory,
             Arc::new(QuotaLimiter::default()),
             Some(self.overload_protector.clone()),
+            self.security_mgr.clone(),
         );
-        copr.set_remote_url(self.config.dfs.remote_analyzer_addr.clone());
+        copr.set_remote_url(
+            self.config.dfs.remote_analyzer_addr.clone(),
+            self.config.kvengine.remote_coprocessor_addr.clone(),
+            self.config.kvengine.remote_coprocessor_min_blocks,
+            self.config.kvengine.remote_coprocessor_white_list.clone(),
+        );
         // Create server
         let server = Server::new(
             node.id(),
@@ -861,6 +872,10 @@ impl TikvServer {
     }
 
     pub fn stop(self) {
+        self.force_stop(false);
+    }
+
+    pub fn force_stop(self, force: bool) {
         tikv_util::thread_group::mark_shutdown();
         let mut servers = self.servers.unwrap();
         servers
@@ -874,7 +889,7 @@ impl TikvServer {
         servers.lock_mgr.stop();
 
         self.to_stop.into_iter().for_each(|s| s.stop());
-        self.raw_engines.raft.stop_worker();
+        self.raw_engines.raft.stop_worker(force);
         self.overload_protector.stop();
         self.background_worker.stop();
     }
@@ -904,18 +919,25 @@ impl TikvServer {
     // This method is also used by cse-ctl for cluster restore.
     pub fn init_raft_engine(conf: &TikvConfig) -> rfengine::Result<RfEngine> {
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-        RfEngine::open(raft_db_path, &conf.rfengine)
+        let data_dir = Path::new(&conf.storage.data_dir);
+        RfEngine::open(
+            raft_db_path,
+            &conf.rfengine,
+            Some(data_dir),
+            Some(conf.dfs.clone()),
+        )
     }
 
     // This method is also used by cse-ctl for cluster restore.
     pub fn init_kv_engine(
-        pd: Arc<dyn pd_client::PdClient>,
+        pd: Arc<dyn PdClient>,
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
         meta_iter: &mut impl kvengine::MetaIterator,
         recoverer: impl kvengine::RecoverHandler + 'static,
         for_restore: bool,
+        security_mgr: Arc<SecurityManager>,
     ) -> kvengine::Result<(
         kvengine::Engine,
         mpsc::Sender<StoreMsg>,
@@ -933,6 +955,13 @@ impl TikvServer {
         kv_opts.local_dir = kv_engine_path;
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
+        if kv_opts.max_mem_table_size > kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE {
+            fatal!(
+                "max_mem_table_size {} is too large, should be no more than {}",
+                kv_opts.max_mem_table_size,
+                kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE
+            );
+        }
         // base_size affects compaction priority a lot, we should cap it to a smaller
         // size when we increase the region_split_size.
         kv_opts.base_size = (conf.coprocessor.region_split_size.0 / 16).min(32 * 1024 * 1024);
@@ -981,15 +1010,17 @@ impl TikvServer {
             rate_limiter,
             opt_ks_gc_sp_cache,
             master_key,
+            security_mgr,
         )?;
         Ok((kv_engine, sender, receiver))
     }
 
     fn init_raw_engines(
-        pd: Arc<dyn pd_client::PdClient>,
+        pd: Arc<dyn PdClient>,
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
+        security_mgr: Arc<SecurityManager>,
     ) -> Engines {
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
         let black_list_regions = panic_regions
@@ -1018,6 +1049,7 @@ impl TikvServer {
             &mut meta_iter,
             recoverer,
             false,
+            security_mgr,
         )
         .unwrap();
         Engines::new(
@@ -1102,7 +1134,7 @@ fn get_store_regions(
         }
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let pd_control = PdControl::new(conf.pd.clone(), conf.security.clone()).unwrap();
+    let pd_control = PdControl::new(conf.pd.clone(), pd.get_security_mgr()).unwrap();
     let max_store_down_time_secs = match rt.block_on(pd_control.get_config()) {
         Ok(pd_config) => {
             if !pd_config.schedule.max_store_down_time.is_empty() {

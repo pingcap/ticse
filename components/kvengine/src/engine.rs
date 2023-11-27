@@ -22,6 +22,7 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use file_system::IoRateLimiter;
 use fslock;
 use moka::sync::SegmentedCache;
+use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{mpsc, sys::thread::StdThreadBuildWrapper};
 
@@ -32,7 +33,7 @@ use crate::{
     table::{
         memtable::CfTable,
         sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},
-        InnerKey,
+        InnerKey, TableExt,
     },
     *,
 };
@@ -61,6 +62,7 @@ impl Debug for Engine {
 }
 
 const FILE_LOCK_SLOTS: usize = 1024;
+pub const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
 
 /// LoadTableFilterFn is used to filter tables which are not necessary to load
 /// from DFS to local disks during restoration.
@@ -79,6 +81,7 @@ impl Engine {
         rate_limiter: Arc<IoRateLimiter>,
         ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
         master_key: MasterKey,
+        security_mgr: Arc<SecurityManager>,
     ) -> Result<Engine> {
         info!("open KVEngine");
         if !opts.local_dir.exists() {
@@ -95,7 +98,7 @@ impl Engine {
             max_capacity = 512 * opts.table_builder_options.block_size;
         }
         let cache: SegmentedCache<BlockCacheKey, Bytes> = SegmentedCache::builder(256)
-            .weigher(|_k: &BlockCacheKey, v: &Bytes| (12 + v.len()) as u32)
+            .weigher(|_k: &BlockCacheKey, v: &Bytes| (BLOCK_CACHE_KEY_SIZE + v.len()) as u32)
             .max_capacity(max_capacity as u64)
             .build();
         let (flush_tx, flush_rx) = mpsc::unbounded();
@@ -121,6 +124,7 @@ impl Engine {
                 allow_fallback_local,
                 id_allocator.clone(),
                 master_key.clone(),
+                security_mgr,
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
@@ -340,6 +344,12 @@ impl EngineCore {
     fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {
         let engine_id = self.engine_id.load(Ordering::Acquire);
         let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone(), &self.master_key);
+        info!(
+            "ingest shard {} mem_table_version {}, change {:?}",
+            shard.tag(),
+            shard.load_mem_table_version(),
+            &cs,
+        );
         let (l0s, blob_tbls, scfs) =
             create_snapshot_tables(cs.get_snapshot(), &cs, self.opts.for_restore);
         let data = ShardData::new(
@@ -629,7 +639,8 @@ impl EngineCore {
         }
     }
 
-    fn collect_shard_id_vers(&self) -> Vec<IdVer> {
+    // Use `get_all_shard_id_vers` first.
+    pub fn collect_shard_id_vers(&self) -> Vec<IdVer> {
         self.shards
             .iter()
             .map(|x| IdVer::new(x.id, x.ver))

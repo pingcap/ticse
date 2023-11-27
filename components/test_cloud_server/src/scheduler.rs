@@ -3,6 +3,7 @@
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
@@ -12,6 +13,7 @@ use kvproto::metapb::{Peer, PeerRole, Region};
 use pd_client::PdClient;
 use rand::Rng;
 use test_pd_client::TestPdClient;
+use tikv_util::{time::Instant, warn};
 
 use crate::{must_wait, try_wait};
 
@@ -254,16 +256,28 @@ impl Scheduler {
             Some((left, right)) => (left, right),
             None => return false,
         };
+
+        // To avoid deadlock, we need lock regions in same order. Lock the left region
+        // first.
+        let left_mutex = self.get_region_mutex(left.id);
+        let _left_guard = left_mutex.lock().unwrap();
+        if self.is_region_changed(left) {
+            return false;
+        }
+
+        // Also need to lock the right region to avoid schedule conflicts.
+        let right_mutex = self.get_region_mutex(right.id);
+        let _right_guard = right_mutex.lock().unwrap();
+        if self.is_region_changed(right) {
+            return false;
+        }
+
         let (source, target) = if rng.gen_ratio(1, 2) {
             (left, right)
         } else {
             (right, left)
         };
-        let mutex = self.get_region_mutex(source.id);
-        let _guard = mutex.lock().unwrap();
-        if self.is_region_changed(source) {
-            return false;
-        }
+
         let source_stores: HashSet<u64> = source.get_peers().iter().map(|p| p.store_id).collect();
         let target_stores: Vec<u64> = target.get_peers().iter().map(|p| p.store_id).collect();
         for target_store_id in &target_stores {
@@ -273,14 +287,21 @@ impl Scheduler {
             }
         }
         self.pd.try_merge_region(source.id, target.id);
-        try_wait(
-            || {
-                let region = block_on(self.pd.get_region_by_id(target.id))
-                    .unwrap()
-                    .unwrap();
-                region.start_key.eq(&left.start_key) && region.end_key.eq(&right.end_key)
-            },
-            5,
-        )
+
+        let start_time = Instant::now_coarse();
+        while start_time.saturating_elapsed() < Duration::from_secs(5) {
+            let region = match block_on(self.pd.get_region_by_id(target.id)).unwrap() {
+                Some(region) => region,
+                None => {
+                    warn!("Scheduler::merge_random_region: target region not exists"; "target" => ?target, "source" => ?source);
+                    return false;
+                }
+            };
+            if region.start_key.eq(&left.start_key) && region.end_key.eq(&right.end_key) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
     }
 }

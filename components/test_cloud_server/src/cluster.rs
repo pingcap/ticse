@@ -64,9 +64,14 @@ impl ServerCluster {
         F: Fn(u16, &mut TikvConfig),
     {
         tikv_util::thread_group::set_properties(Some(GroupProperties::default()));
+        // Use prefix to generate `tmp_dir` to indicate the usage of dir more clearly.
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("cluster_")
+            .tempdir()
+            .unwrap();
         let mut cluster = Self {
             servers: HashMap::new(),
-            tmp_dir: TempDir::new().unwrap(),
+            tmp_dir,
             env: Arc::new(EnvBuilder::new().cq_count(2).build()),
             pd_client: Arc::new(TestPdClient::new(1, false)),
             pd_server: None,
@@ -168,20 +173,33 @@ impl ServerCluster {
             self.stop_node(node_id);
         }
     }
+
+    // Stop node gracefully.
     pub fn stop_node(&mut self, node_id: u16) {
         if let Some(node) = self.servers.remove(&node_id) {
-            node.stop();
+            // Force stop node to cover the case wal chunk recovery.
+            node.force_stop(false);
         }
     }
 
-    pub fn restart_node(&mut self, node_id: u16, stop_dur: Duration) {
+    // Stop node without flush rfengine dfs worker if force is true.
+    fn stop_node_force(&mut self, node_id: u16, force: bool) {
+        if let Some(node) = self.servers.remove(&node_id) {
+            // Force stop node to cover the case wal chunk recovery.
+            node.force_stop(force);
+        }
+    }
+
+    pub fn restart_node(&mut self, node_id: u16, stop_dur: Duration, force: bool) {
         let store_id = self.get_store_id(node_id);
-        self.stop_node(node_id);
-        info!("node {} (store {}) stopped", node_id, store_id);
+        self.stop_node_force(node_id, force);
+        info!(
+            "node stopped"; "node" => node_id, "store" => store_id, "force" => force,
+        );
 
         std::thread::sleep(stop_dur);
         self.start_node(node_id, |_, _| {});
-        info!("node {} (store {}) restarted", node_id, store_id);
+        info!("node restarted"; "node" => node_id, "store" => store_id);
     }
 
     pub fn get_kvengine(&self, node_id: u16) -> kvengine::Engine {
@@ -258,7 +276,12 @@ impl ServerCluster {
     }
 
     pub fn wait_pd_region_count(&self, count: usize) {
-        for _ in 0..10 {
+        self.wait_pd_region_count_opt(count, Duration::from_secs(5));
+    }
+
+    pub fn wait_pd_region_count_opt(&self, count: usize, timeout: Duration) {
+        let start_time = Instant::now_coarse();
+        while start_time.saturating_elapsed() < timeout {
             if self.pd_client.get_regions_number() == count {
                 return;
             }
@@ -447,6 +470,13 @@ impl ServerCluster {
         .await
         .unwrap();
         ClusterTxnClient::new(client, self.get_pd_client(), self.new_client())
+    }
+
+    pub fn set_gc_safe_point(&self, ts: u64) {
+        let _ = self.pd_client.set_gc_safe_point(ts).unwrap();
+        for node_id in self.get_nodes() {
+            self.get_kvengine(node_id).update_managed_safe_ts(ts);
+        }
     }
 }
 
