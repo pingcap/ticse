@@ -523,13 +523,29 @@ impl Shard {
         del_prefixes: &DeletePrefixes,
         shard_data: &ShardData,
     ) -> bool {
-        !del_prefixes.is_empty() && del_prefixes.after_scheduled_time()
-        // No memtable contains data covered by deleted prefixes.
-        && !shard_data.mem_tbls.iter().any(|mem_tbl| {
-            del_prefixes
-                .inner_delete_ranges()
-                .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
-        })
+        !del_prefixes.is_empty()
+            && {
+                let after_scheduled_time = del_prefixes.after_scheduled_time();
+                if !after_scheduled_time {
+                    info!("not ready to destroy range, before scheduled time"; "del_prefix" => ?del_prefixes);
+                }
+                after_scheduled_time
+            }
+            && {
+                // No memtable contains data covered by deleted prefixes.
+                let memtable_contains = shard_data.mem_tbls.iter().any(|mem_tbl| {
+                    del_prefixes
+                        .inner_delete_ranges()
+                        .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
+                });
+                if memtable_contains {
+                    info!(
+                        "not ready to destroy range: memtable contains";
+                        "del_prefixes" => ?del_prefixes,
+                    );
+                }
+                !memtable_contains
+            }
     }
 
     fn ready_to_truncate_ts(truncate_ts: &Option<TruncateTs>, shard_data: &ShardData) -> bool {
