@@ -199,7 +199,7 @@ impl ops::DerefMut for KeyspaceMeta {
     }
 }
 
-/// Used for keyspace meta backup & restore.
+/// Used for keyspace meta backup & restore without locks.
 #[derive(Clone)]
 pub struct KeyspaceMetaCore {
     inner_key_off: usize,
@@ -468,7 +468,6 @@ impl ClusterKeyspaceClient {
             .await
     }
 
-    /// Verify keyspace
     pub async fn verify_keyspace_and_skip_destroyed_ranges(
         &mut self,
         keyspace_id: u32,

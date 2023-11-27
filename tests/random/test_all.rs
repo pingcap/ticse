@@ -181,7 +181,7 @@ fn test_random_all() {
         }
     });
 
-    try_wait_del_prefixes(&cluster, 15); // Should be bigger than `kvengine.max_del_range_delay`. 
+    try_wait_del_prefixes(&cluster, 30); // Should be bigger than `kvengine.max_del_range_delay`. 
 
     // Verify.
     info!("verify cluster");

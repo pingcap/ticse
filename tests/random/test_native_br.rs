@@ -196,6 +196,8 @@ pub(crate) fn spawn_restore_keyspace(
                 let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                 let _guard = runtime.block_on(lock.mutex_lock());
 
+                // The process of destroying ranges is not determined. So skip verifying the
+                // destroying ranges.
                 runtime
                     .block_on(client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace))
                     .unwrap_or_else(|err| {
