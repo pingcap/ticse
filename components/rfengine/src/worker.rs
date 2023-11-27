@@ -1,6 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use core::slice::SlicePattern;
 use std::{
     cmp::min,
     collections::HashMap,
@@ -299,16 +298,28 @@ impl Worker {
                 batch.merge_peer(region_batch);
             });
         });
-        if let Err(Error::Corruption{msg, epoch_id, offset, data}) = res {
-            let mut sync_it = WalIterator::new(self.wal_sync_dir.as_ref().unwrap().clone(), epoch_id);
-            match sync_it.read_speicified_batch(self.wal_sync_dir.as_deref().unwrap(), offset) {
-                Ok(batch) => {
-                    error!("batch of sync wal";
-                        "batch" => log_wrappers::hex_encode_upper(batch.as_slice()),
-                    );
-                }
-                Err(err) => {
-                    error!("batch of sync wal error"; "error" => ?err);
+        if let Err(
+            ref err @ Error::Corruption {
+                epoch_id,
+                offset,
+                ref data,
+                ..
+            },
+        ) = res
+        {
+            if let Some(wal_sync_dir) = self.wal_sync_dir.as_ref() {
+                let mut sync_it =
+                    WalIterator::new(wal_sync_dir.clone(), epoch_id);
+                match sync_it.read_speicified_batch(self.wal_sync_dir.as_deref().unwrap(), offset) {
+                    Ok(batch) => {
+                        info!("read_speicified_batch of sync wal";
+                            "batch" => log_wrappers::hex_encode_upper(batch.chunk()),
+                            "corrupted_data" => log_wrappers::hex_encode_upper(data),
+                        );
+                    }
+                    Err(e) => {
+                        error!("read_speicified_batch of sync wal error"; "error" => ?e);
+                    }
                 }
             }
             panic!("compact: Corruption: {}", err);
@@ -723,15 +734,30 @@ impl RlogHeader {
 
     pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
         if buf.len() < Self::len() {
-            return Err(Error::Corruption("rlog header mismatch".to_owned()));
+            return Err(Error::Corruption {
+                msg: "rlog header mismatch".to_owned(),
+                epoch_id: 0,
+                offset: 0,
+                data: buf.to_vec(),
+            });
         }
         let magic_number = buf.get_u64_le();
         if magic_number != RLOG_MAGIC_NUMBER {
-            return Err(Error::Corruption("rlog magic number mismatch".to_owned()));
+            return Err(Error::Corruption {
+                msg: "rlog magic number mismatch".to_owned(),
+                epoch_id: 0,
+                offset: 0,
+                data: buf.to_vec(),
+            });
         }
         let version = buf.get_u64_le();
         if version != RlogVersion::V1 as u64 {
-            return Err(Error::Corruption("rlog version mismatch".to_owned()));
+            return Err(Error::Corruption {
+                msg: "rlog version mismatch".to_owned(),
+                epoch_id: 0,
+                offset: 0,
+                data: buf.to_vec(),
+            });
         }
         let count = buf.get_u32_le();
         Ok(Self {
@@ -898,6 +924,7 @@ mod tests {
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let mut worker = Worker::new(
             tmp_path.to_path_buf(),
+            None,
             rx,
             tx,
             manifest,
@@ -1011,6 +1038,7 @@ mod tests {
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let mut worker = Worker::new(
             tmp_path.to_path_buf(),
+            None,
             rx,
             tx,
             manifest,

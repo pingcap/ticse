@@ -53,11 +53,11 @@ pub enum Error {
     #[error("Open error: {0}")]
     Open(String),
     #[error("Corruption: {msg}, epoch_id {epoch_id}, offset {offset}")]
-    Corruption{
+    Corruption {
         msg: String,
         epoch_id: u32,
         offset: u64,
-        data: Option<Vec<u8>>,
+        data: Vec<u8>,
     },
     #[error("Other error: {0}")]
     Other(String),
