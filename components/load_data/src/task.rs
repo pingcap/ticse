@@ -742,7 +742,6 @@ impl LoadTaskWorker {
             info!("[test-yjy] update_local_file_info");
             check_point_store_guard.update_local_file_info(local_file_info.path,local_file_info.kv_count);
         }
-        //info!("[test-yjy] recv_reader-run 07");
 
         info!("{} handle {} readers", self.task_ctx.task_id, need_handled);
         Ok(())
@@ -966,6 +965,7 @@ impl LoadTaskWorker {
         let mut sent_count = 0;
         let mut recv_count = 0;
         let readers = mem::take(&mut self.readers);
+        info!("[test-yjy]readers.len():{}",readers.len());
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
 
         let mut errs = vec![];
