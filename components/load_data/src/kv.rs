@@ -4,6 +4,7 @@ use std::{
     fs::File,
     io::{BufReader, Read},
 };
+use std::path::PathBuf;
 
 use bytes::Bytes;
 use encryption::DecrypterReader;

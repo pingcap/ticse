@@ -1,10 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::{HashMap, HashSet}, fs, path::PathBuf, sync::Arc};
 
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
@@ -17,10 +13,12 @@ use kvengine::{
 use load_data::{
     checkpoint::check_point_storage::{LoadDataCheckPointCtx, LocalFileCheckPointStorage},
     task::{
-        FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
-        LoadTaskStates, LoadTaskWorker, PutChunkResult, TaskContext,
+        FlushResult, LoadDataConfig, LoadDataContext, LoadDataWorkerState::BuildingSst,
+        LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, LoadTaskWorker, PutChunkResult,
+        TaskContext,
     },
 };
+use load_data::checkpoint::check_point_storage;
 use pd_client::PdClient;
 use tikv_util::info;
 
@@ -29,7 +27,7 @@ use crate::{
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
-pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_IN_MEM_SIZE: usize =  500 * 1024;
 
 /// Remote load data worker API:
 ///
@@ -109,11 +107,13 @@ pub(crate) async fn handle_load_data(
                     return Ok(resp);
                 }
             }
+            info!("[test-yjy]NOT_FOUND03");
             Ok(make_response(StatusCode::NOT_FOUND, ""))
         }
         Method::POST => {
             if query_pairs.get("build").map(|x| x.as_ref()) == Some("true") {
                 if !manager.has_task(&task_id) {
+                    info!("[test-yjy]NOT_FOUND02");
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
                     let compression = query_pairs
@@ -125,6 +125,7 @@ pub(crate) async fn handle_load_data(
                 }
             } else if query_pairs.get("flush").map(|x| x.as_ref()) == Some("true") {
                 if !manager.has_task(&task_id) {
+                    info!("[test-yjy]NOT_FOUND01:{}",task_id);
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
                     let flush_res = manager.flush(&task_id).await;
@@ -215,6 +216,7 @@ pub(crate) async fn handle_load_data(
         }
         Method::DELETE => {
             if !manager.has_task(&task_id) {
+                info!("[test-yjy]NOT_FOUND04:{}",task_id);
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             } else {
                 // step 4: on finish, client call DELETE task
@@ -264,30 +266,72 @@ impl LoadDataManager {
     }
 
     pub fn init_task_by_checkpoint(&self) {
-        if LocalFileCheckPointStorage::is_file_exists(
-            LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
-            LocalFileCheckPointStorage::get_file_name(),
-        ) {
-            let path = LocalFileCheckPointStorage::get_load_data_file_path(
-                LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
-                LocalFileCheckPointStorage::get_file_name(),
-            );
-            let file_data = LocalFileCheckPointStorage::read_file(path);
-            let mut check_point_msg =
-                LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
-            check_point_msg.is_recover = true;
-            info!(
+        self.init_task_by_check_point_files();
+
+        // if LocalFileCheckPointStorage::is_file_exists(
+        //     LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
+        //     LocalFileCheckPointStorage::get_file_name(),
+        // ) {
+        //     let path = LocalFileCheckPointStorage::get_load_data_file_path(
+        //         LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
+        //         LocalFileCheckPointStorage::get_file_name(),
+        //     );
+        //     let file_data = LocalFileCheckPointStorage::read_file(path);
+        //     let mut check_point_msg =
+        //         LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
+        //     check_point_msg.is_recover = true;
+        //     info!(
+        //         "[check point] try recover task from checkpoint, file exists {}",
+        //         file_data
+        //     );
+        //     self.exec_task_by_check_point(check_point_msg.clone());
+        //
+        //     if check_point_msg.state >= BuildingSst {
+        //         self.build(
+        //             check_point_msg.task_id.as_str(),
+        //             LoadDataManager::compression_num_to_str(check_point_msg.clone().compression),
+        //         );
+        //     }
+        // } else {
+        //     info!("[check point] try recover task from checkpoint, file not exists!");
+        // }
+    }
+
+    fn init_task_by_check_point_file(&self,path:PathBuf){
+        let file_data = LocalFileCheckPointStorage::read_file(path);
+        let mut check_point_msg =
+            LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
+        check_point_msg.is_recover = true;
+        info!(
                 "[check point] try recover task from checkpoint, file exists {}",
                 file_data
             );
-            self.exec_task_by_check_point(check_point_msg.clone());
+        self.exec_task_by_check_point(check_point_msg.clone());
 
+        if check_point_msg.state >= BuildingSst {
             self.build(
                 check_point_msg.task_id.as_str(),
                 LoadDataManager::compression_num_to_str(check_point_msg.clone().compression),
             );
-        } else {
-            info!("[check point] try recover task from checkpoint, file not exists!");
+        }
+    }
+
+    fn init_task_by_check_point_files(&self){
+        let check_point_dir=LocalFileCheckPointStorage::get_load_data_check_point_file_path();
+        if !LocalFileCheckPointStorage::is_path_exists(check_point_dir.clone()) {
+            return;
+        }
+
+        let files = fs::read_dir(check_point_dir).unwrap();
+        for file in files.filter_map(Result::ok) {
+            let file_name = file.file_name();
+            let str_file_name = file_name.to_string_lossy();
+
+            if str_file_name.starts_with(check_point_storage::CHECKPOINT_WORKER_PREFIX) {
+                let path=file.path();
+                info!("[test-yjy] get check point file begin:{:?}",path.clone());
+                self.init_task_by_check_point_file(path.clone());
+            }
         }
     }
 
@@ -336,7 +380,8 @@ impl LoadDataManager {
         });
 
         scheduler.set_thread_handle(thread_handle);
-        self.running_tasks.insert(task_context.task_id, scheduler);
+        self.running_tasks.insert(task_context.clone().task_id, scheduler);
+        info!("[test-yjy]init task by checkpoint running_tasks.insert end:{}",task_context.clone().task_id);
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
@@ -353,7 +398,8 @@ impl LoadDataManager {
             worker.run();
         });
         scheduler.set_thread_handle(thread_handle);
-        self.running_tasks.insert(task_ctx.task_id, scheduler);
+        self.running_tasks.insert(task_ctx.clone().task_id, scheduler);
+        info!("[test-yjy]init task running_tasks.insert end:{}",task_ctx.clone().task_id);
     }
 
     fn compression_num_to_str(compression_type: u8) -> &'static str {

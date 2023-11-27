@@ -304,6 +304,7 @@ fn main() {
 
     // try recover task from checkpoint.
     load_manager.init_task_by_checkpoint();
+    info!("[test-yjy]load_manager.init_task_by_checkpoint(); end");
 
     if config.register {
         let remote_compact_url = security_mgr
