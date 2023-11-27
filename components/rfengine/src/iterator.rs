@@ -147,9 +147,9 @@ impl WalIterator {
         reader: &mut Box<dyn std::io::Read>,
         header: &WalHeader,
     ) -> Result<Bytes> {
-        let mut header_buf = [0u8; BATCH_HEADER_SIZE];
-        reader.read_exact(header_buf.as_mut_slice())?;
-        let mut header_buf = header_buf.as_slice();
+        let mut header_array = [0u8; BATCH_HEADER_SIZE];
+        reader.read_exact(header_array.as_mut_slice())?;
+        let mut header_buf = header_array.as_slice();
         let epoch_id = header_buf.get_u32_le();
         let checksum = header_buf.get_u32_le();
         let length = header_buf.get_u32_le() as usize;
@@ -161,7 +161,7 @@ impl WalIterator {
                 msg: "epoch mismatch".to_owned(),
                 epoch_id,
                 offset: self.offset,
-                data: header_buf.to_vec(),
+                data: header_array.to_vec(),
             });
         }
         if length > MAX_BATCH_SIZE {
@@ -169,7 +169,7 @@ impl WalIterator {
                 msg: "length mismatch".to_owned(),
                 epoch_id,
                 offset: self.offset,
-                data: header_buf.to_vec(),
+                data: header_array.to_vec(),
             });
         }
         let aligned_length = DmaBuffer::aligned_len(BATCH_HEADER_SIZE + length);
@@ -187,8 +187,9 @@ impl WalIterator {
                 "aligned_length" => aligned_length,
                 "remained_length" => remained_length,
                 "self.offset" => self.offset,
-                "header_buf" => log_wrappers::hex_encode_upper(header_buf),
+                "header" => log_wrappers::hex_encode_upper(header_array),
                 "buf" => log_wrappers::hex_encode_upper(self.buf.chunk()),
+                "batch" => log_wrappers::hex_encode_upper(batch),
             );
             return Err(Error::Corruption {
                 msg: "checksum mismatch".to_owned(),

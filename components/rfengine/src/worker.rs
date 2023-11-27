@@ -298,23 +298,20 @@ impl Worker {
                 batch.merge_peer(region_batch);
             });
         });
-        if let Err(
-            ref err @ Error::Corruption {
-                epoch_id,
-                offset,
-                ref data,
-                ..
-            },
-        ) = res
+        if let Err(Error::Corruption {
+            msg,
+            epoch_id,
+            offset,
+            data,
+            ..
+        }) = res
         {
             if let Some(wal_sync_dir) = self.wal_sync_dir.as_ref() {
-                let mut sync_it =
-                    WalIterator::new(wal_sync_dir.clone(), epoch_id);
+                let mut sync_it = WalIterator::new(wal_sync_dir.clone(), epoch_id);
                 match sync_it.read_speicified_batch(self.wal_sync_dir.as_deref().unwrap(), offset) {
                     Ok(batch) => {
                         info!("read_speicified_batch of sync wal";
                             "batch" => log_wrappers::hex_encode_upper(batch.chunk()),
-                            "corrupted_data" => log_wrappers::hex_encode_upper(data),
                         );
                     }
                     Err(e) => {
@@ -322,7 +319,13 @@ impl Worker {
                     }
                 }
             }
-            panic!("compact: Corruption: {}", err);
+            panic!(
+                "compact: Corruption: {}, epoch_id {}, offet {}, corrupted_data {}",
+                msg,
+                epoch_id,
+                offset,
+                log_wrappers::hex_encode_upper(&data)
+            );
         }
 
         let mut change_set = rfenginepb::ChangeSet::default();
