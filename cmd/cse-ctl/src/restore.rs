@@ -49,12 +49,11 @@ pub struct RestoreTikvArgs {
     /// The store id in backup meta to restore.
     #[clap(long)]
     pub store_id: u64,
-    /// The base id of the new store id to restore to rfengine. Please make sure
-    /// there is no conflict with existing store ids. We can specify the
-    /// `new_store_id_base` as the biggest store_id in cluster.
-    /// `new_store_id = new_store_id_base + old_store_id`.
-    #[clap(long)]
-    pub new_store_id_base: u64,
+    /// Add delta to generate the new store_id. Please keep the delta same in
+    /// the same cluster. This should be kept unchanged unless in particular
+    /// cases.
+    #[clap(long, default_value = "0")]
+    pub new_store_id_delta: u64,
     /// WAL target file size.
     #[clap(long, default_value = "512MB")]
     pub wal_target_size: ReadableSize,
@@ -68,18 +67,23 @@ struct RestorePdArgs {
     /// The name of the backup file.
     #[clap(long)]
     pub name: String,
-    /// PD endpoints, use `,` to separate multiple PDs
+    /// PD endpoints, use `,` to separate multiple PDs.
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// Path of file that contains list of trusted SSL CAs
+    /// Path of file that contains list of trusted SSL CAs.
     #[clap(long, default_value = "")]
     pub cacert: PathBuf,
-    /// Path of file that contains X509 certificate in PEM format
+    /// Path of file that contains X509 certificate in PEM format.
     #[clap(long, default_value = "")]
     pub cert: PathBuf,
-    /// Path of file that contains X509 key in PEM format
+    /// Path of file that contains X509 key in PEM format.
     #[clap(long, default_value = "")]
     pub key: PathBuf,
+    /// Add delta to generate the new store_id. Please keep the delta same with
+    /// restore tikv. This should be kept unchanged unless in particular
+    /// cases.
+    #[clap(long, default_value = "0")]
+    pub new_store_id_delta: u64,
 }
 
 #[derive(Args)]
@@ -99,16 +103,16 @@ pub struct RestoreKeyspaceArgs {
     /// The local working path for temporary files during restore.
     #[clap(long)]
     pub working_path: Option<String>,
-    /// PD endpoints, use `,` to separate multiple PDs
+    /// PD endpoints, use `,` to separate multiple PDs.
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// Path of file that contains list of trusted SSL CAs
+    /// Path of file that contains list of trusted SSL CAs.
     #[clap(long, default_value = "")]
     pub cacert: PathBuf,
-    /// Path of file that contains X509 certificate in PEM format
+    /// Path of file that contains X509 certificate in PEM format.
     #[clap(long, default_value = "")]
     pub cert: PathBuf,
-    /// Path of file that contains X509 key in PEM format
+    /// Path of file that contains X509 key in PEM format.
     #[clap(long, default_value = "")]
     pub key: PathBuf,
 }
@@ -127,7 +131,7 @@ fn execute_restore_tikv(args: RestoreTikvArgs) {
         &config,
         args.name,
         args.store_id,
-        args.new_store_id_base,
+        args.new_store_id_delta,
         &args.path,
     );
 }
@@ -219,6 +223,7 @@ fn get_restore_pd_config_from_args(args: &RestorePdArgs) -> RestoreConfig {
     if args.key.exists() {
         config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
+    config.new_store_id_delta = args.new_store_id_delta;
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();
     config
