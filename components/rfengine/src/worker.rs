@@ -324,7 +324,7 @@ impl Worker {
                 msg,
                 epoch_id,
                 offset,
-                log_wrappers::hex_encode_upper(&data)
+                log_wrappers::hex_encode_upper(data)
             );
         }
 
