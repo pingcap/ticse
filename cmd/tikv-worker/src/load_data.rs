@@ -3,6 +3,7 @@
 use std::{collections::{HashMap, HashSet}, fs, path::PathBuf, sync::Arc};
 
 use bytes::Bytes;
+use crc32c::crc32c;
 use cloud_encryption::MasterKey;
 use http::{header, Method, Response, StatusCode};
 use hyper::Body;
@@ -88,6 +89,7 @@ pub(crate) async fn handle_load_data(
     }
     match *req.method() {
         Method::GET => {
+            info!("[test-yjy] http get");
             if let Some(states) = manager.get_task_states(&task_id) {
                 let json = serde_json::to_string(&states).unwrap();
                 return Ok(Response::builder()
@@ -111,6 +113,7 @@ pub(crate) async fn handle_load_data(
             Ok(make_response(StatusCode::NOT_FOUND, ""))
         }
         Method::POST => {
+            info!("[test-yjy] http post");
             if query_pairs.get("build").map(|x| x.as_ref()) == Some("true") {
                 if !manager.has_task(&task_id) {
                     info!("[test-yjy]NOT_FOUND02");
@@ -193,6 +196,7 @@ pub(crate) async fn handle_load_data(
             }
         }
         Method::PUT => {
+            info!("[test-yjy] http put");
             let chunk_id = get_param::<u64>(&query_pairs, "chunk_id");
             if chunk_id.is_none() {
                 return Ok(make_response(
@@ -204,6 +208,10 @@ pub(crate) async fn handle_load_data(
             // TODO: check writer_id after all remote backends are upgraded.
             let writer_id = get_param::<u64>(&query_pairs, "writer_id").unwrap_or_default();
             let body = get_body(req).await?;
+
+            let crc32c_value = crc32c(&body);
+            info!("[test-yjy] http put body: chunk_id:{},checksum:{}",chunk_id.unwrap(),crc32c_value);
+
             let put_chunk_res = manager
                 .put_chunk(&task_id, writer_id, chunk_id.unwrap(), body.into())
                 .await;
@@ -215,6 +223,7 @@ pub(crate) async fn handle_load_data(
                 .unwrap())
         }
         Method::DELETE => {
+            info!("[test-yjy] http delete");
             if !manager.has_task(&task_id) {
                 info!("[test-yjy]NOT_FOUND04:{}",task_id);
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
@@ -267,34 +276,6 @@ impl LoadDataManager {
 
     pub fn init_task_by_checkpoint(&self) {
         self.init_task_by_check_point_files();
-
-        // if LocalFileCheckPointStorage::is_file_exists(
-        //     LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
-        //     LocalFileCheckPointStorage::get_file_name(),
-        // ) {
-        //     let path = LocalFileCheckPointStorage::get_load_data_file_path(
-        //         LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
-        //         LocalFileCheckPointStorage::get_file_name(),
-        //     );
-        //     let file_data = LocalFileCheckPointStorage::read_file(path);
-        //     let mut check_point_msg =
-        //         LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
-        //     check_point_msg.is_recover = true;
-        //     info!(
-        //         "[check point] try recover task from checkpoint, file exists {}",
-        //         file_data
-        //     );
-        //     self.exec_task_by_check_point(check_point_msg.clone());
-        //
-        //     if check_point_msg.state >= BuildingSst {
-        //         self.build(
-        //             check_point_msg.task_id.as_str(),
-        //             LoadDataManager::compression_num_to_str(check_point_msg.clone().compression),
-        //         );
-        //     }
-        // } else {
-        //     info!("[check point] try recover task from checkpoint, file not exists!");
-        // }
     }
 
     fn init_task_by_check_point_file(&self,path:PathBuf){
@@ -365,14 +346,11 @@ impl LoadDataManager {
             key_prefix: vec![],
             encryption_key: None,
         };
-        let mut chunk_ids: HashSet<u64> = HashSet::new();
-        chunk_ids.extend(check_point_msg.clone().chunk_ids);
         let mut worker = LoadTaskWorker::new(
             self.config.clone(),
             self.ctx.clone(),
             task_context.clone(),
             check_point_msg,
-            chunk_ids,
         );
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
@@ -391,7 +369,6 @@ impl LoadDataManager {
             self.ctx.clone(),
             task_ctx.clone(),
             check_point,
-            HashSet::new(),
         );
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {

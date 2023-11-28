@@ -376,7 +376,6 @@ impl LoadTaskWorker {
         context: LoadDataContext,
         task_ctx: TaskContext,
         check_point_msg: LoadDataCheckPointCtx,
-        handled_chunks: HashSet<u64>,
     ) -> Self {
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let mut states = LoadTaskStates::default();
@@ -386,8 +385,8 @@ impl LoadTaskWorker {
             writers.flushed_chunk_ids = check_point_msg.clone().flushed_chunk_ids;
             writers.handled_chunk_ids = check_point_msg.clone().flushed_chunk_ids;
             file_idx=check_point_msg.clone().flushed_file_idx;
-            info!("[test-yjy] writers.flushed_chunk_ids:{:?},writers.handled_chunk_ids:{:?},file_idx:{}",writers.flushed_chunk_ids,writers.handled_chunk_ids,file_idx);
         }
+        info!("[test-yjy] writers.flushed_chunk_ids:{:?},writers.handled_chunk_ids:{:?},file_idx:{}",writers.flushed_chunk_ids,writers.handled_chunk_ids,file_idx);
         states.task_id = task_ctx.task_id.clone();
         let scheduler = LoadTaskScheduler {
             sender,
@@ -432,6 +431,7 @@ impl LoadTaskWorker {
     pub fn run(&mut self) {
         self.init_task_dir();
         while let Ok(msg) = self.receiver.recv() {
+
             match msg {
                 LoadTaskMsg::AddChunk {
                     writer_id,
@@ -439,6 +439,7 @@ impl LoadTaskWorker {
                     chunk_data,
                     cb,
                 } => {
+                    info!("[test-yjy] receiver msg: AddChunk");
                     let res = self.handle_add_chunk(writer_id, chunk_id, chunk_data, cb);
                     if res.is_err() || !self.reader_errs.is_empty() {
                         let err_msg = if let Err(e) = res {
@@ -470,6 +471,7 @@ impl LoadTaskWorker {
                     }
                 }
                 LoadTaskMsg::Build { compression_type } => {
+                    info!("[test-yjy] receiver msg: Build");
                     if self.scheduler.is_canceled() {
                         warn!("task {} is canceled, do not build", self.task_ctx.task_id);
                         continue;
@@ -485,6 +487,7 @@ impl LoadTaskWorker {
                     continue;
                 }
                 LoadTaskMsg::Flush { cb } => {
+                    info!("[test-yjy] receiver msg: Flush");
                     let mut flush_res = FlushResult::default();
                     if self.scheduler.is_canceled() {
                         warn!("task {} is canceled, do not build", self.task_ctx.task_id);
@@ -513,10 +516,12 @@ impl LoadTaskWorker {
                     continue;
                 }
                 LoadTaskMsg::Cleanup => {
+                    info!("[test-yjy] receiver msg: Cleanup");
                     self.remove_local_files();
                     return;
                 }
                 LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
+                    info!("[test-yjy] receiver msg: QueryUnhandledChunks");
                     let mut res: HashMap<u64, u64> = HashMap::new();
                     for (writer_id, chunk_id) in chunk_ids.drain() {
                         if self.scheduler.get_flushed_chunk(&writer_id) < chunk_id {
@@ -630,7 +635,7 @@ impl LoadTaskWorker {
             self.set_encryption_key(first_key.clone())?;
             let check_point_store_mutex = Arc::clone(&self.check_point_store);
             let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
-            check_point_store_guard.check_point_msg.first_key = first_key;
+            check_point_store_guard.update_check_point_first_key(first_key.clone());
         }
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let mut offset = 0;
@@ -713,7 +718,7 @@ impl LoadTaskWorker {
             match unhandled_reader.reader {
                 Ok(reader) => {
                     self.readers.push(reader);
-                   // info!("[test-yjy] recv_reader");
+                    // info!("[test-yjy] recv_reader");
                     handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
 
                 }
@@ -736,7 +741,7 @@ impl LoadTaskWorker {
         //info!("[test-yjy] recv_reader-run 05");
         self.update_check_point_flushed_file_idx(max_file_idx,check_point_store_guard)?;
         //info!("[test-yjy] recv_reader-run 06");
-        info!("[test-yjy] unhandled_readers.len():{}",self.unhandled_readers.len());
+        //info!("[test-yjy] unhandled_readers.len():{}",self.unhandled_readers.len());
         for mut local_file_info in local_file_info  {
             // path,kv count
             info!("[test-yjy] update_local_file_info");
@@ -809,14 +814,6 @@ impl LoadTaskWorker {
         // Check point: Update chunk_ids and compression_type to check point.
         check_point_store_guard.update_check_point_build_msg(compression_type)?;
 
-        // // Check the condition before build sst，and flush cache to local file.
-        // self.check_before_build(chunk_ids, &mut check_point_store_guard)?;
-        if self.readers.is_empty() {
-            info!("{} build empty data", self.task_ctx.task_id);
-            self.scheduler.set_finished(vec![]);
-            return Ok(());
-        }
-
         let mut sst_metas = vec![];
 
         if self.get_state()<LoadDataWorkerState::BuildingSst{
@@ -874,13 +871,8 @@ impl LoadTaskWorker {
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         std::thread::spawn(move || {
             info!("[test-yjy] flush_mem_buf 01");
-            let res = flush_to_local_file(
-                kv_pairs,
-                task_ctx,
-                file_path.clone(),
-                in_mem_size,
-            );
-            info!("[test-yjy] flush_mem_buf 02");
+            let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size);
+            info!("[test-yjy] flush_to_local_file finished");
             tx.send(UnhandledReader {
                 reader: res,
                 handled_chunk_ids,
@@ -972,14 +964,17 @@ impl LoadTaskWorker {
         while merge_iter.valid() {
             let batch = self.read_batch(&mut merge_iter)?;
             if self.scheduler.is_canceled() {
+                info!("[test-yjy]self.scheduler.is_canceled skip.");
                 break;
             }
             if batch.is_empty() {
+                info!("[test-yjy]batch.is_empty skip.");
                 break;
             }
             let file_id = self.alloc_file_id();
             if let Err(err) = file_id {
                 errs.push(err);
+                info!("[test-yjy]Err(err) skip.");
                 break;
             }
             self.spawn_build_file(file_id.unwrap(), batch, tx.clone(), compression_type);
@@ -1368,7 +1363,6 @@ impl LoadTaskWorker {
                 if let Ok(dir_entry) = path {
                     let file_name = dir_entry.file_name();
                     if let Ok(str_file_name) = file_name.into_string() {
-
                         let file_idx=self.get_idx_from_file_name(str_file_name.clone());
                         if file_idx >= self.file_idx {
                             if let Err(err) = fs::remove_file(dir_entry.path()) {
@@ -1377,11 +1371,10 @@ impl LoadTaskWorker {
                                 info!("remove file succeed {:?}", dir_entry.path());
                             }
                         }
-
-                        // todo(ystaticy) remove localfiles from checkpoint;
                         let check_point_store_mutex = Arc::clone(&self.check_point_store);
                         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
                         check_point_store_guard.remove_local_file_info(dir_entry.path());
+                        check_point_store_guard.print_log();
                     }
                 }
             }
@@ -1696,6 +1689,12 @@ fn flush_to_local_file(
     } else {
         Iv::Empty
     };
+    if task_ctx.encryption_key.is_some() {
+        info!("[test-yjy] have  task_ctx.encryption_key");
+    }else{
+        info!("[test-yjy] task_ctx.encryption_key is empty");
+    }
+
     let (method, key) = if let Some(key) = &task_ctx.encryption_key {
         (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
     } else {

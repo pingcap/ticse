@@ -38,7 +38,6 @@ pub struct LoadDataCheckPointCtx {
 
     // From build req.
     pub compression: u8,     // Used to build sst.
-    pub chunk_ids: Vec<u64>, // Used to build sst.
 
     pub state: LoadDataWorkerState,
     pub sst_metas: Vec<SstMeta>,                 // Used to ingest.
@@ -64,7 +63,6 @@ impl LoadDataCheckPointCtx {
             start_ts: task_ctx.start_ts,
             commit_ts: task_ctx.commit_ts,
             compression: 0,
-            chunk_ids: vec![],
             state: LoadDataWorkerState::InitSst,
             sst_metas: vec![],
             local_file_infos: vec![],
@@ -246,6 +244,17 @@ impl LocalFileCheckPointStorage {
         Ok(())
     }
 
+    pub fn update_check_point_first_key(
+        &mut self,
+        first_key: Bytes,
+    ) -> Result<()> {
+        self
+            .check_point_msg
+            .first_key = first_key;
+        self.flush_check_point_msg()?;
+        Ok(())
+    }
+
     pub fn update_check_point_msg_sst_meta(&mut self, sst_metas: Vec<SstMeta>) -> Result<()> {
         self.check_point_msg.sst_metas = sst_metas;
         self.flush_check_point_msg()?;
@@ -307,8 +316,8 @@ impl LocalFileCheckPointStorage {
         let duplicated_entries_size=cp.duplicated_entries.len();
         cp.duplicated_entries=vec![];
         info!(
-            "[check point] updated check_point_msg:{:?},duplicated_entries_size:{},",
-            cp,duplicated_entries_size
+            "[check point] print_log check_point_msg:{:?},duplicated_entries_size:{},sst_metas.len():{},",
+            cp,duplicated_entries_size,cp.sst_metas.len()
         );
     }
 
@@ -395,7 +404,6 @@ mod tests {
             expect_state, loaddata_checkpoint_msg.state
         );
 
-        let chunk_ids = vec![1, 2, 3];
         let compression_type = 1;
 
         // update_check_point_build_msg
@@ -403,7 +411,6 @@ mod tests {
             .update_check_point_build_msg(compression_type)
             .unwrap();
         let loaddata_checkpoint_msg = store.load_check_point_msg();
-        assert_eq!(chunk_ids, loaddata_checkpoint_msg.chunk_ids);
         assert_eq!(compression_type, loaddata_checkpoint_msg.compression);
 
         // update_check_point_msg_sst_meta
