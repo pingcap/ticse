@@ -534,13 +534,6 @@ impl ServerCluster {
 
         let store_id = ctx.get_peer().get_store_id();
         let version = ctx.get_region_epoch().get_version();
-        let node_id = self.get_server_node_id(store_id);
-        let term = self
-            .get_kvengine(node_id)
-            .get_shard(region_id)
-            .unwrap()
-            .get_term()
-            .unwrap();
 
         let tag = format!("{}:{}:{}", store_id, region_id, version);
         let mut req = RaftCmdRequest::default();
@@ -548,7 +541,8 @@ impl ServerCluster {
         header.set_region_id(ctx.get_region_id());
         header.set_peer(ctx.get_peer().clone());
         header.set_region_epoch(ctx.get_region_epoch().clone());
-        header.set_term(term);
+        // header.set_term is not necessary, server side will skip checking term when
+        // it's not set.
 
         info!("{} flush_memtable, header {:?}", tag, header);
         req.set_header(header);
