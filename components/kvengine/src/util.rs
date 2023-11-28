@@ -44,6 +44,7 @@ impl PropertiesHelper {
         )
     }
 
+    // TODO: use for region merge.
     pub fn new_from_shard(shard: &Shard) -> Self {
         Self::new(
             shard.get_property(DEL_PREFIXES_KEY),
@@ -69,6 +70,7 @@ impl PropertiesHelper {
         );
     }
 
+    // TODO: use for region merge.
     pub fn merge_snapshot(&mut self, other: &kvenginepb::Snapshot) {
         self.merge(
             get_shard_property(DEL_PREFIXES_KEY, other.get_properties()),
@@ -96,6 +98,7 @@ impl PropertiesHelper {
         }
     }
 
+    // TODO: use for region merge.
     pub fn build_to_shard(&self, shard: &mut Shard) {
         if !self.del_prefixes.prefixes.is_empty() {
             shard.set_property(DEL_PREFIXES_KEY, &self.del_prefixes.marshal());

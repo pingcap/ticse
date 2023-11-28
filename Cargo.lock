@@ -5080,12 +5080,12 @@ dependencies = [
 
 [[package]]
 name = "prost"
-version = "0.12.3"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "146c289cda302b98a28d40c8b3b90498d6e526dd24ac2ecea73e4e491685b94a"
+checksum = "f4fdd22f3b9c31b53c060df4a0613a1c7f062d4115a2b984dd15b1858f7e340d"
 dependencies = [
  "bytes",
- "prost-derive 0.12.3",
+ "prost-derive 0.12.1",
 ]
 
 [[package]]
@@ -5125,9 +5125,9 @@ dependencies = [
 
 [[package]]
 name = "prost-derive"
-version = "0.12.3"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efb6c9a1dd1def8e2124d17e83a20af56f1570d6c2d2bd9e266ccb768df3840e"
+checksum = "265baba7fabd416cf5078179f7d2cbeca4ce7a9041111900675ea7c4cb8a4c32"
 dependencies = [
  "anyhow",
  "itertools",
@@ -7259,7 +7259,6 @@ dependencies = [
  "test_raftstore",
  "test_util",
  "thiserror",
- "tidb_query_common",
  "tikv",
  "tikv-client",
  "tikv_util",
@@ -7875,7 +7874,7 @@ dependencies = [
  "log",
  "pin-project",
  "prometheus",
- "prost 0.12.3",
+ "prost 0.12.1",
  "rand 0.8.5",
  "regex",
  "semver 1.0.4",
@@ -8417,7 +8416,7 @@ dependencies = [
  "hyper-timeout",
  "percent-encoding",
  "pin-project",
- "prost 0.12.3",
+ "prost 0.12.1",
  "rustls",
  "rustls-pemfile",
  "tokio",

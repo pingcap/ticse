@@ -1,7 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_all;
-mod test_drop_table;
 mod test_load_data;
 mod test_native_br;
 
@@ -56,7 +55,6 @@ lazy_static::lazy_static! {
     pub static ref LOAD_DATA_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref KEYSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref TABLE_COUNTER: AtomicUsize = AtomicUsize::new(0);
-    pub static ref DROP_TABLE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref MANUAL_MAJOR_COMPACT_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref GC_ADVANCE_SAFE_POINT_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
@@ -520,45 +518,6 @@ pub fn spawn_create_keyspace(
             TABLE_COUNTER.fetch_add(initial_table_count, Ordering::Relaxed);
         }
         info!("create keyspace thread exit");
-    })
-}
-
-pub fn spawn_drop_table(
-    mut client: ClusterKeyspaceClient,
-    interval: Duration,
-    timeout: Duration,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let start_time = Instant::now();
-        while start_time.saturating_elapsed() < timeout {
-            let random = || {
-                let mut rng = rand::thread_rng();
-                let keyspace_id = client.keyspace_manager().get_zipf_random_keyspace(&mut rng);
-                let table_id = client
-                    .keyspace_manager()
-                    .get_random_available_table(keyspace_id, &mut rng);
-                (keyspace_id, table_id)
-            };
-            let (keyspace_id, table_id) = random();
-            let table_id = match table_id {
-                Some(table_id) => table_id,
-                None => continue,
-            };
-
-            client.drop_table(keyspace_id, table_id).await.unwrap();
-            DROP_TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-            // Add a new table to keep number of tables.
-            client
-                .keyspace_manager()
-                .get_keyspace_meta(keyspace_id)
-                .unwrap()
-                .new_table(true);
-            TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-            tokio::time::sleep(interval).await;
-        }
-        info!("drop table thread exit");
     })
 }
 
