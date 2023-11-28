@@ -1,10 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{HashMap, HashSet},
-    mem,
-    time::Duration,
-};
+use std::{collections::HashMap, mem, time::Duration};
 
 use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
@@ -34,10 +30,9 @@ pub fn init_task(
         key_prefix: vec![],
         encryption_key: None,
     };
-    let handled_chunks = HashSet::new();
     let check_point_msg = LoadDataCheckPointCtx::new(task_ctx.clone());
 
-    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, check_point_msg, handled_chunks);
+    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, check_point_msg);
     let scheduler = worker.get_scheduler();
     let worker_handle = std::thread::spawn(move || {
         worker.run();
