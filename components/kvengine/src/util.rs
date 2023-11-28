@@ -2,7 +2,7 @@
 
 use bytes::{Buf, Bytes};
 
-use crate::{get_shard_property, DeletePrefixes, Shard, ShardMeta, DEL_PREFIXES_KEY};
+use crate::{DeletePrefixes, ShardMeta, DEL_PREFIXES_KEY};
 
 /// A helper function to evenly distribute `total` into `count` parts.
 /// Note: when `total` <= `count`, return `[1; total]`.
@@ -44,14 +44,6 @@ impl PropertiesHelper {
         )
     }
 
-    // TODO: use for region merge.
-    pub fn new_from_shard(shard: &Shard) -> Self {
-        Self::new(
-            shard.get_property(DEL_PREFIXES_KEY),
-            shard.range.inner_key_off,
-        )
-    }
-
     fn new(del_prefixes_bytes: Option<Bytes>, inner_key_off: usize) -> Self {
         let del_prefixes = if let Some(bs) = del_prefixes_bytes {
             DeletePrefixes::unmarshal(bs.chunk(), inner_key_off)
@@ -70,13 +62,7 @@ impl PropertiesHelper {
         );
     }
 
-    // TODO: use for region merge.
-    pub fn merge_snapshot(&mut self, other: &kvenginepb::Snapshot) {
-        self.merge(
-            get_shard_property(DEL_PREFIXES_KEY, other.get_properties()),
-            other.inner_key_off as usize,
-        );
-    }
+    // TODO: pub fn merge_shard(..)
 
     fn merge(&mut self, del_prefixes_bytes: Option<Vec<u8>>, inner_key_off: usize) {
         // `self.del_prefixes.inner_key_off` & `inner_key_off` are not necessarily
@@ -95,13 +81,6 @@ impl PropertiesHelper {
                 self.del_prefixes
             );
             meta.set_property(DEL_PREFIXES_KEY, &self.del_prefixes.marshal());
-        }
-    }
-
-    // TODO: use for region merge.
-    pub fn build_to_shard(&self, shard: &mut Shard) {
-        if !self.del_prefixes.prefixes.is_empty() {
-            shard.set_property(DEL_PREFIXES_KEY, &self.del_prefixes.marshal());
         }
     }
 
