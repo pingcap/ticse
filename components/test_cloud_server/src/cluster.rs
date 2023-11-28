@@ -16,10 +16,13 @@ use kvengine::{dfs::Dfs, ShardStats};
 use kvproto::{
     kvrpcpb,
     kvrpcpb::{Mutation, Op},
-    raft_cmdpb::RaftCmdRequest,
+    raft_cmdpb::{RaftCmdRequest, RaftRequestHeader},
 };
 use pd_client::PdClient;
-use rfstore::{store::Callback, RaftStoreRouter};
+use rfstore::{
+    store::{Callback, CustomBuilder},
+    RaftStoreRouter,
+};
 use security::SecurityManager;
 use tempfile::TempDir;
 use test_pd_client::TestPdClient;
@@ -402,13 +405,13 @@ impl ServerCluster {
         stats
     }
 
-    pub fn get_shard_stats(&self, shard_id: u64) -> ClusterDataStats {
-        let mut stats = ClusterDataStats::default();
+    pub fn get_shard_stats(&self, shard_id: u64) -> RegionShardStats {
+        let mut stats = RegionShardStats::new(shard_id);
         for server in self.servers.values() {
             let store_id = server.get_store_id();
             let kv_engine = server.get_kv_engine();
             if let Some(shard_stats) = kv_engine.get_shard_stat_opt(shard_id) {
-                stats.add(store_id, vec![shard_stats]);
+                stats.shard_stats.insert(store_id, shard_stats);
             }
         }
         stats
@@ -490,6 +493,100 @@ impl ServerCluster {
             self.get_kvengine(node_id).update_managed_safe_ts(ts);
         }
     }
+
+    pub fn flush_memtable(&self, region_id: u64) {
+        let mut client = self.new_client();
+        let ctx = client.new_rpc_ctx(region_id).unwrap();
+
+        let store_id = ctx.get_peer().get_store_id();
+        let version = ctx.get_region_epoch().get_version();
+        let node_id = self.get_server_node_id(store_id);
+        let term = self
+            .get_kvengine(node_id)
+            .get_shard(region_id)
+            .unwrap()
+            .get_term()
+            .unwrap();
+
+        let tag = format!("{}:{}:{}", store_id, region_id, version);
+        let mut req = RaftCmdRequest::default();
+        let mut header = RaftRequestHeader::default();
+        header.set_region_id(ctx.get_region_id());
+        header.set_peer(ctx.get_peer().clone());
+        header.set_region_epoch(ctx.get_region_epoch().clone());
+        header.set_term(term);
+        req.set_header(header);
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_switch_mem_table(1);
+        req.set_custom_request(custom_builder.build());
+
+        info!("{} flush_memtable", tag);
+        // TODO: get & handle error.
+        self.send_raft_command(req);
+    }
+
+    /// NOTE: Used only when there is no writes.
+    pub fn wait_for_memtable_flushed(&self, region_id: u64, timeout: Duration) -> bool {
+        try_wait(
+            || {
+                self.get_shard_stats(region_id)
+                    .shard_stats
+                    .iter()
+                    .all(|(_, shard)| shard.mem_table_size == 0 && shard.mem_table_count == 1)
+            },
+            timeout.as_secs() as usize,
+        )
+    }
+
+    /// Wait for destroy range finished.
+    pub fn wait_for_destroy_range(&self, timeout: Duration) {
+        let get_pending_shards =
+            |filter_not_ready: bool| -> HashMap<u64 /* region_id */, Vec<ShardStats>> {
+                let mut pending_shards = HashMap::new();
+                for shard in self.get_shards_has_del_prefixes() {
+                    if filter_not_ready && shard.ready_to_destroy_range {
+                        continue;
+                    }
+
+                    pending_shards
+                        .entry(shard.id)
+                        .or_insert_with(|| Vec::with_capacity(3 /* replicas count */))
+                        .push(shard);
+                }
+                pending_shards
+            };
+
+        // Flush mem-table for pending shards which are not ready to destroy range.
+        let ok = try_wait(
+            || {
+                let pending_shards = get_pending_shards(true);
+                if pending_shards.is_empty() {
+                    return true;
+                }
+                for &region_id in pending_shards.keys() {
+                    self.flush_memtable(region_id);
+                }
+                sleep(Duration::from_millis(500));
+                pending_shards
+                    .iter()
+                    .all(|(&region_id, _)| self.wait_for_memtable_flushed(region_id, timeout / 5))
+            },
+            timeout.as_secs() as usize,
+        );
+        assert!(
+            ok,
+            "wait flush_memtable timeout, pending_shards: {:?}",
+            get_pending_shards(true)
+        );
+
+        // Wait for delete prefixes.
+        let ok = try_wait(|| !self.has_any_del_prefixes(), timeout.as_secs() as usize);
+        assert!(
+            ok,
+            "wait del_prefixes timeout, pending_shards: {:?}",
+            get_pending_shards(false)
+        );
+    }
 }
 
 pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
@@ -562,6 +659,7 @@ where
     panic!("{}", fail_msg);
 }
 
+#[must_use]
 pub fn try_wait<F>(mut f: F, seconds: usize) -> bool
 where
     F: FnMut() -> bool,

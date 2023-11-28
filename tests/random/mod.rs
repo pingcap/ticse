@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_all;
+mod test_drop_table;
 mod test_load_data;
 mod test_native_br;
 

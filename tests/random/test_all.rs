@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
     sync::{atomic::Ordering, Arc, RwLock},
     time::Duration,
 };
@@ -25,19 +24,8 @@ use tikv_util::{
 };
 use txn_types::Key;
 
-use crate::{
-    alloc_node_id_vec, check_gc, generate_keyspace_key, new_security_config, random_node_restart,
-    spawn_create_keyspace, spawn_drop_table, spawn_gc_worker, spawn_keyspace_write,
-    spawn_major_compact, spawn_merge, spawn_move, spawn_transfer,
-    test_load_data::{check_load_data, spawn_load_data},
-    test_native_br::{check_br, spawn_backup, spawn_restore_keyspace},
-    TikvConfig, BACKUP_COUNTER, CONCURRENCY, DEFAULT_INNER_KEY_OFFSET, DROP_TABLE_COUNTER,
-    GC_ADVANCE_SAFE_POINT_COUNTER, KEYSPACE_COUNTER, LOAD_DATA_COUNTER,
-    MANUAL_MAJOR_COMPACT_COUNTER, MERGE_COUNTER, MOVE_COUNTER, NODE_RESTART_COUNTER,
-    RESTORE_COUNTER, TABLE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
-};
+use crate::{test_drop_table::*, test_load_data::*, test_native_br::*, TikvConfig, *};
 
-const REPLICAS_COUNT: usize = 3;
 const INITIAL_KEYSPACE_COUNT: usize = 10;
 const INITIAL_TABLE_COUNT: usize = 3;
 const NODES_COUNT: usize = 4;
@@ -182,6 +170,11 @@ fn test_random_all() {
             handle.await.unwrap();
         }
     });
+
+    // Read requests can still get data before destroy range is done by compaction.
+    // So must wait for destroy range to finish before verifying.
+    info!("wait destroy range");
+    cluster.wait_for_destroy_range(Duration::from_secs(30));
 
     // Verify.
     info!("verify cluster");
@@ -364,41 +357,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     check_br();
     check_load_data();
     check_gc();
-    check_drop_table(cluster, 5);
+    check_drop_table();
 
     records_cnt
-}
-
-fn check_drop_table(cluster: &ServerCluster, allow_pending: usize) {
-    let counter = DROP_TABLE_COUNTER.load(Ordering::SeqCst);
-    assert!(counter > 3, "too few drop table: {}", counter);
-
-    // Check shards with pending del_prefixes.
-    let mut pending_shards = HashMap::new();
-    for shard in cluster.get_shards_has_del_prefixes() {
-        pending_shards
-            .entry(shard.id)
-            .or_insert_with(|| Vec::with_capacity(REPLICAS_COUNT))
-            .push(shard);
-    }
-
-    // Verify that the `del_prefix` property is consistent among peers.
-    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1056.
-    pending_shards.iter().for_each(|(&shard_id, shards)| {
-        assert_eq!(
-            shards.len(),
-            REPLICAS_COUNT,
-            "has_del_prefixes inconsistent: shards with del_prefixes {:?}, all shards {:?}",
-            shards,
-            cluster.get_shard_stats(shard_id)
-        );
-    });
-
-    // Allow only a few shards has pending del_prefixes due to data in mem-tables.
-    // See `Shard::ready_to_destroy_range`.
-    assert!(
-        pending_shards.len() <= allow_pending,
-        "too many shards with pending del_prefixes, shards {:?}",
-        pending_shards
-    );
 }

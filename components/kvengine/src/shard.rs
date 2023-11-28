@@ -35,6 +35,10 @@ use crate::{
     Iterator as TableIterator, *,
 };
 
+// Original defined in rfstore::store::TERM_KEY.
+// Define again to avoid cyclic dependency.
+const TERM_KEY: &str = "term";
+
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
     pub(crate) del_prefixes: Arc<DeletePrefixes>,
@@ -426,6 +430,10 @@ impl Shard {
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
         self.properties.get(key)
+    }
+
+    pub fn get_term(&self) -> Option<u64> {
+        self.get_property(TERM_KEY).map(|v| v.chunk().get_u64_le())
     }
 
     pub fn set_property(&self, key: &str, val: &[u8]) {
