@@ -35,10 +35,6 @@ use crate::{
     Iterator as TableIterator, *,
 };
 
-// Original defined in rfstore::store::TERM_KEY.
-// Define again to avoid cyclic dependency.
-const TERM_KEY: &str = "term";
-
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
     pub(crate) del_prefixes: Arc<DeletePrefixes>,
@@ -432,10 +428,6 @@ impl Shard {
         self.properties.get(key)
     }
 
-    pub fn get_term(&self) -> Option<u64> {
-        self.get_property(TERM_KEY).map(|v| v.chunk().get_u64_le())
-    }
-
     pub fn set_property(&self, key: &str, val: &[u8]) {
         self.properties.set(key, val);
         // sync shard pending ops when set shard property.
@@ -531,29 +523,13 @@ impl Shard {
         del_prefixes: &DeletePrefixes,
         shard_data: &ShardData,
     ) -> bool {
-        !del_prefixes.is_empty()
-            && {
-                let after_scheduled_time = del_prefixes.after_scheduled_time();
-                if !after_scheduled_time {
-                    debug!("not ready to destroy range, before scheduled time"; "del_prefix" => ?del_prefixes);
-                }
-                after_scheduled_time
-            }
-            && {
-                // No memtable contains data covered by deleted prefixes.
-                let memtable_contains = shard_data.mem_tbls.iter().any(|mem_tbl| {
-                    del_prefixes
-                        .inner_delete_ranges()
-                        .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
-                });
-                if memtable_contains {
-                    debug!(
-                        "not ready to destroy range: memtable contains";
-                        "del_prefixes" => ?del_prefixes,
-                    );
-                }
-                !memtable_contains
-            }
+        !del_prefixes.is_empty() && del_prefixes.after_scheduled_time()
+        // No memtable contains data covered by deleted prefixes.
+        && !shard_data.mem_tbls.iter().any(|mem_tbl| {
+            del_prefixes
+                .inner_delete_ranges()
+                .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
+        })
     }
 
     fn ready_to_truncate_ts(truncate_ts: &Option<TruncateTs>, shard_data: &ShardData) -> bool {
@@ -1509,9 +1485,10 @@ impl DeletePrefixes {
 
     /// Merges multiple prefixes & self into a new one.
     ///
-    /// `sorted_prefixes` must be sorted. If `sorted_prefixes` contains a prefix
-    /// that is covered by another prefix in it, the covered one will not be
-    /// dropped.
+    /// `sorted_prefixes` must be sorted.
+    ///
+    /// If `sorted_prefixes` contains a prefix that is covered by another prefix
+    /// in it, the covered one will not be dropped.
     ///
     /// `schedule_at` & `inner_key_off` are copied from self.
     #[must_use]

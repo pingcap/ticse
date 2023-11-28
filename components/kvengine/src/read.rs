@@ -168,19 +168,7 @@ impl Deref for SnapAccess {
 
 impl Debug for SnapAccess {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "snap access {}, seq: {}, data: {:?}",
-            self.tag,
-            self.write_sequence,
-            self.to_change_set(
-                &[(
-                    Bytes::from_static(b""),
-                    Bytes::from_static(GLOBAL_SHARD_END_KEY)
-                )],
-                false
-            )
-        )
+        write!(f, "snap access {}, seq: {}", self.tag, self.write_sequence,)
     }
 }
 
