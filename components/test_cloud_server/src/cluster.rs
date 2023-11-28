@@ -16,11 +16,11 @@ use kvengine::{dfs::Dfs, ShardStats};
 use kvproto::{
     kvrpcpb,
     kvrpcpb::{Mutation, Op},
-    raft_cmdpb::{RaftCmdRequest, RaftRequestHeader},
+    raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
 use pd_client::PdClient;
 use rfstore::{
-    store::{Callback, CustomBuilder},
+    store::{cmd_resp::message_error, Callback, CustomBuilder},
     RaftStoreRouter,
 };
 use security::SecurityManager;
@@ -29,11 +29,13 @@ use test_pd_client::TestPdClient;
 use test_raftstore::find_peer;
 use tikv::{config::TikvConfig, import::SstImporter};
 use tikv_util::{
+    box_err,
     codec::bytes::encode_bytes,
     config::{ReadableDuration, ReadableSize},
-    info,
+    error, info,
     thread_group::GroupProperties,
     time::Instant,
+    warn,
 };
 
 use crate::{
@@ -42,6 +44,8 @@ use crate::{
     scheduler::Scheduler,
     txnlock::lock_resolver::LockResolver,
 };
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 #[allow(dead_code)]
 pub struct ServerCluster {
@@ -248,14 +252,44 @@ impl ServerCluster {
         server.get_sst_importer()
     }
 
-    pub fn send_raft_command(&self, cmd: RaftCmdRequest) {
+    /// Return `None` when peer with specified `store_id` is not found.
+    pub fn send_raft_command(&self, cmd: RaftCmdRequest) -> Option<RaftCmdResponse> {
         let store_id = cmd.get_header().get_peer().get_store_id();
+        let tag = format!(
+            "{}:{}:{}",
+            store_id,
+            cmd.get_header().get_region_id(),
+            cmd.get_header().get_region_epoch().get_version()
+        );
+
         for server in self.servers.values() {
             if server.get_store_id() == store_id {
-                server.get_raft_router().send_command(cmd, Callback::None);
-                return;
+                let (cb, fut) = tikv_util::future::paired_future_callback();
+                let callback = Callback::write(Box::new(move |res| {
+                    cb(res);
+                }));
+
+                server.get_raft_router().send_command(cmd, callback);
+
+                return match block_on(fut) {
+                    Ok(res) => {
+                        if res.response.get_header().has_error() {
+                            warn!(
+                                "{} send_raft_command return error: {:?}",
+                                tag,
+                                res.response.get_header().get_error()
+                            );
+                        }
+                        Some(res.response)
+                    }
+                    Err(e) => {
+                        warn!("{} send_raft_command fail to get response: {:?}", tag, e);
+                        Some(message_error("fail to get response"))
+                    }
+                };
             }
         }
+        None
     }
 
     pub fn wait_region_replicated(&self, key: &[u8], replica_cnt: usize) {
@@ -494,7 +528,7 @@ impl ServerCluster {
         }
     }
 
-    pub fn flush_memtable(&self, region_id: u64) {
+    pub fn flush_memtable(&self, region_id: u64) -> std::result::Result<(), Error> {
         let mut client = self.new_client();
         let ctx = client.new_rpc_ctx(region_id).unwrap();
 
@@ -515,14 +549,22 @@ impl ServerCluster {
         header.set_peer(ctx.get_peer().clone());
         header.set_region_epoch(ctx.get_region_epoch().clone());
         header.set_term(term);
+
+        info!("{} flush_memtable, header {:?}", tag, header);
         req.set_header(header);
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_switch_mem_table(1);
         req.set_custom_request(custom_builder.build());
-
-        info!("{} flush_memtable", tag);
-        // TODO: get & handle error.
-        self.send_raft_command(req);
+        match self.send_raft_command(req) {
+            Some(res) => {
+                if res.get_header().has_error() {
+                    Err(box_err!("{} flush_memtable err {:?}", tag, res))
+                } else {
+                    Ok(())
+                }
+            }
+            None => Err(box_err!("{} flush_memtable leader peer not found", tag)),
+        }
     }
 
     /// NOTE: Used only when there is no writes.
@@ -564,7 +606,9 @@ impl ServerCluster {
                     return true;
                 }
                 for &region_id in pending_shards.keys() {
-                    self.flush_memtable(region_id);
+                    if let Err(err) = self.flush_memtable(region_id) {
+                        error!("flush_memtable err: {:?}", err);
+                    }
                 }
                 sleep(Duration::from_millis(500));
                 pending_shards
