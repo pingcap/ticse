@@ -143,14 +143,13 @@ impl KeyspaceManagerCore {
         }
     }
 
-    pub fn restore_keyspace(&self, tag: &str, mut backup: KeyspaceBackup, target_keyspace: u32) {
-        let inner_key_off = backup.meta.inner_key_off;
-        self.set_keyspace_meta(
-            target_keyspace,
-            mem::replace(&mut backup.meta, KeyspaceMetaCore::new(inner_key_off)), // to avoid clone.
-        );
+    pub fn restore_keyspace(&self, tag: &str, backup: KeyspaceBackup, target_keyspace: u32) {
+        let KeyspaceBackup {
+            ref_store, meta, ..
+        } = backup;
+        self.set_keyspace_meta(target_keyspace, meta);
         self.ref_stores
-            .restore_keyspace(tag, backup, target_keyspace);
+            .restore_keyspace(tag, ref_store, target_keyspace);
     }
 
     pub fn destroy_range(&self, keyspace_id: u32, start: &[u8], end: &[u8]) {
@@ -226,16 +225,6 @@ impl fmt::Debug for KeyspaceMetaCore {
             )
             .field("del_prefixes", &self.del_prefixes)
             .finish()
-    }
-}
-
-impl KeyspaceMetaCore {
-    fn new(inner_key_off: usize) -> Self {
-        Self {
-            inner_key_off,
-            tables: DashMap::default(),
-            del_prefixes: kvengine::DeletePrefixes::new_with_inner_key_off(inner_key_off),
-        }
     }
 }
 
@@ -601,23 +590,13 @@ impl KeyspaceRefStores {
             .clone()
     }
 
-    pub fn restore_keyspace(&self, tag: &str, backup: KeyspaceBackup, target_keyspace_id: u32) {
+    pub fn restore_keyspace(&self, tag: &str, ref_store: RefStore, target_keyspace_id: u32) {
+        if ref_store.is_empty() {
+            info!("{} ref store is empty in backup", tag);
+        }
         let target_ref_store = self.get_keyspace_ref_store(target_keyspace_id);
         let mut target_ref_store = target_ref_store.lock().unwrap();
-        if !backup.ref_store.is_empty() {
-            *target_ref_store = backup.ref_store;
-        } else {
-            // Empty ref store actually verify nothing. So set None to all entries.
-            // TODO: use kv_scan for data verification.
-            info!(
-                "{} ref store is empty in backup {}, set target_ref_store to all none",
-                tag,
-                backup.backup_name()
-            );
-            for v in target_ref_store.values_mut() {
-                *v = None;
-            }
-        }
+        *target_ref_store = ref_store;
     }
 
     pub fn keyspace_put_kv(&self, keyspace_id: u32, mutations: Vec<Mutation>) {

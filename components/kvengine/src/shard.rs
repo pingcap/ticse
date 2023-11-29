@@ -1668,8 +1668,9 @@ impl DeletePrefixes {
             if prefix.as_slice() >= outer_end {
                 break;
             }
-            // `start` may be equal to `prefix`.
-            // e.q. prefix: vec![00001, 00002].
+            // `start` is possible to be equal to `prefix` here.
+            // e.q. prefixes: [00001, 00002] will generate iterations (00001, 00002),
+            // (00002, 00003).
             if &start < prefix {
                 ranges.push((start.clone(), prefix.clone()));
             }

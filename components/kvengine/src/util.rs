@@ -2,7 +2,7 @@
 
 use bytes::{Buf, Bytes};
 
-use crate::{get_shard_property, DeletePrefixes, Shard, ShardMeta, DEL_PREFIXES_KEY};
+use crate::{DeletePrefixes, Shard, ShardMeta, DEL_PREFIXES_KEY};
 
 /// A helper function to evenly distribute `total` into `count` parts.
 /// Note: when `total` <= `count`, return `[1; total]`.
@@ -69,12 +69,7 @@ impl PropertiesHelper {
         );
     }
 
-    pub fn merge_snapshot(&mut self, other: &kvenginepb::Snapshot) {
-        self.merge(
-            get_shard_property(DEL_PREFIXES_KEY, other.get_properties()),
-            other.inner_key_off as usize,
-        );
-    }
+    // TODO: pub fn merge_shard(..)
 
     fn merge(&mut self, del_prefixes_bytes: Option<Vec<u8>>, inner_key_off: usize) {
         // `self.del_prefixes.inner_key_off` & `inner_key_off` are not necessarily
@@ -93,12 +88,6 @@ impl PropertiesHelper {
                 self.del_prefixes
             );
             meta.set_property(DEL_PREFIXES_KEY, &self.del_prefixes.marshal());
-        }
-    }
-
-    pub fn build_to_shard(&self, shard: &mut Shard) {
-        if !self.del_prefixes.prefixes.is_empty() {
-            shard.set_property(DEL_PREFIXES_KEY, &self.del_prefixes.marshal());
         }
     }
 

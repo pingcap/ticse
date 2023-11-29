@@ -189,7 +189,7 @@ pub(crate) fn spawn_restore_keyspace(
             // TODO: test data branching.
             let target_keyspace = source_keyspace;
             let backup_name = backup.backup_name().to_string();
-            let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name,);
+            let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
             // TODO: test without blocking write workloads.
             {
