@@ -119,8 +119,8 @@ pub struct WritersStates {
 pub struct PutChunkResult {
     pub handled_chunk_id: u64,
     pub flushed_chunk_id: u64,
-    pub is_canceled: bool,
-    pub is_finished: bool,
+    pub canceled: bool,
+    pub finished: bool,
     pub error: String,
 }
 
@@ -129,8 +129,8 @@ pub struct PutChunkResult {
 #[serde(rename_all = "kebab-case")]
 pub struct FlushResult {
     pub flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
-    pub is_canceled: bool,
-    pub is_finished: bool,
+    pub canceled: bool,
+    pub finished: bool,
     pub error: String,
 }
 
