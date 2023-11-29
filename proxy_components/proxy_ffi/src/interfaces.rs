@@ -11,14 +11,13 @@ pub mod root {
             _unused: [u8; 0],
         }
         pub type RawCppStringPtr = *mut root::DB::RawCppString;
-        pub use raftstore::coprocessor::ColumnFamilyType;
-        // #[repr(u8)]
-        // #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-        // pub enum ColumnFamilyType {
-        //     Lock = 0,
-        //     Write = 1,
-        //     Default = 2,
-        // }
+        #[repr(u8)]
+        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        pub enum ColumnFamilyType {
+            Lock = 0,
+            Write = 1,
+            Default = 2,
+        }
         #[repr(u8)]
         #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
         pub enum FileEncryptionRes {
@@ -235,6 +234,19 @@ pub mod root {
         }
         #[repr(C)]
         #[derive(Debug)]
+        pub struct RustStrWithView {
+            pub buff: root::DB::BaseBuffView,
+            pub inner: root::DB::RawRustPtr,
+        }
+        #[repr(C)]
+        #[derive(Debug)]
+        pub struct RustStrWithViewVec {
+            pub buffs: *const root::DB::BaseBuffView,
+            pub len: u64,
+            pub inner: root::DB::RawRustPtr,
+        }
+        #[repr(C)]
+        #[derive(Debug)]
         pub struct SSTReaderInterfaces {
             pub fn_get_sst_reader: ::std::option::Option<
                 unsafe extern "C" fn(
@@ -310,6 +322,13 @@ pub mod root {
             NoSuitable = 3,
             BadData = 4,
             FailedInject = 5,
+        }
+        #[repr(u8)]
+        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        pub enum PrehandledSnapshotType {
+            None = 0,
+            Legacy = 1,
+            FAPCheckpoint = 2,
         }
         #[repr(C)]
         #[derive(Debug)]
@@ -591,6 +610,13 @@ pub mod root {
                     arg3: root::DB::RawCppPtrType,
                 ),
             >,
+            pub fn_apply_fap_snapshot: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: *mut root::DB::EngineStoreServerWrap,
+                    arg2: u64,
+                    arg3: u64,
+                ),
+            >,
             pub fn_handle_http_request: ::std::option::Option<
                 unsafe extern "C" fn(
                     arg1: *mut root::DB::EngineStoreServerWrap,
@@ -667,7 +693,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 8142728127937313804;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 12141267773579044505;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }
