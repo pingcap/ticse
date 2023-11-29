@@ -509,11 +509,7 @@ pub async fn get_all_incremental_backups(
 }
 
 // If backup exist, return the latest one, else create a new ClusterBackupMeta.
-pub async fn get_latest_backup_meta(
-    s3fs: &S3Fs,
-    cluster_id: u64,
-    pre_check: bool,
-) -> Result<ClusterBackupMeta> {
+pub async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterBackupMeta> {
     let now = Utc::now();
     let (files, _) = get_all_incremental_backups(s3fs, &now.date_naive(), None, usize::MAX).await?;
     if files.is_empty() {
@@ -535,10 +531,7 @@ pub async fn get_latest_backup_meta(
     if meta.cluster_id != cluster_id {
         return Err(Error::MetaNotFound(cluster_id));
     }
-    if meta.is_lightweight && !pre_check {
-        info!("latest cluster backup meta is lightweight, fallback to full backup");
-        return Err(Error::MetaNotFound(cluster_id));
-    }
+
     info!(
         "Get cluster {} latest backup meta {}, store cnt {}",
         meta.cluster_id,

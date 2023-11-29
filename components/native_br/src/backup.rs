@@ -270,7 +270,11 @@ pub fn backup_cluster_with_ts(
         ClusterBackupMeta::new()
     } else {
         // If no input backup meta, load latest one from s3.
-        let meta = runtime.block_on(get_latest_backup_meta(&s3fs, cluster_id, false))?;
+        let meta = runtime.block_on(get_latest_backup_meta(&s3fs, cluster_id))?;
+        if meta.is_lightweight {
+            info!("latest cluster backup meta is lightweight, fallback to full backup");
+            return Err(Error::MetaNotFound(cluster_id));
+        }
         check_backup_meta_consistency(&meta, &stores)?;
         meta
     };
@@ -812,7 +816,7 @@ mod tests {
                 format!("{}/backup/check_table", prefix)
             );
 
-            let _ = get_latest_backup_meta(&s3fs, CLUSTER_ID_INCREMENTAL, false)
+            let _ = get_latest_backup_meta(&s3fs, CLUSTER_ID_INCREMENTAL)
                 .await
                 .unwrap();
         });

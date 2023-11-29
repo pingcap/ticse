@@ -79,7 +79,6 @@ pub fn restore_tikv(
         .block_on(get_latest_backup_meta(
             &s3fs_clone,
             cluster_backup.cluster_id,
-            true,
         ))
         .unwrap_or_else(|_| cluster_backup.clone());
     let alloc_id = latest_cluster_backup.alloc_id + new_store_id_delta;
@@ -297,11 +296,7 @@ pub fn restore_pd(config: RestoreConfig, name: String) {
     // Get the alloc_id in the cluster latest backup meta.
     let latest_cluster_backup = s3fs
         .get_runtime()
-        .block_on(get_latest_backup_meta(
-            &s3fs,
-            cluster_backup.cluster_id,
-            true,
-        ))
+        .block_on(get_latest_backup_meta(&s3fs, cluster_backup.cluster_id))
         .unwrap_or_else(|_| cluster_backup.clone());
     let new_alloc_id = latest_cluster_backup.alloc_id
         + cluster_backup.get_stores().len() as u64
