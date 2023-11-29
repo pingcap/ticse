@@ -1,1 +1,0 @@
-{"task_id":"task_id_001","start_ts":1,"commit_ts":1,"local_file_infos":[{"path":"test_path","kv_count":1}],"first_key":[],"compression":1,"state":"AddingChunks","sst_metas":[{"id":1,"smallest":[1,2,3],"biggest":[4,5,6],"size":3,"keys":3}],"duplicated_entries":[{"key":"test_key","values":["value1","value2"]}],"is_recover":false,"flushed_chunk_ids":{},"flushed_file_idx":0}
