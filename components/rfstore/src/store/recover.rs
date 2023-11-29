@@ -302,7 +302,7 @@ impl kvengine::MetaIterator for RecoverHandler {
 
                 // Check if the store exists in the region peers. The peer is already destroyed
                 // but the region meta is not persisted yet. It's safe to destroy it.
-                let store_id = self.rf_engine.get_engine_id();
+                let store_id = self.engine_id();
                 if !region_local_state
                     .get_region()
                     .get_peers()
