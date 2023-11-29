@@ -3,7 +3,7 @@
 use std::{
     alloc::{self, Layout},
     cmp,
-    fs::File,
+    fs::{File, OpenOptions},
     io::Read,
     os::unix::prelude::FileExt,
     path::{Path, PathBuf},
@@ -13,6 +13,7 @@ use std::{
         Arc,
     },
 };
+use std::os::unix::fs::OpenOptionsExt;
 
 use bytes::{Buf, BufMut};
 use file_system::open_direct_file;
@@ -317,7 +318,18 @@ impl WalWriter {
     pub(crate) fn open_file(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
         self.epoch_id = epoch_id;
         self.file_off = file_off;
-        let file = open_direct_file(&wal_file_name(&self.dir, epoch_id), true)?;
+        let filename = wal_file_name(&self.dir, epoch_id);
+        let file = if self.is_async {
+            open_direct_file(&filename, true)?
+        } else {
+            let flag = libc::O_DSYNC;
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .custom_flags(flag)
+                .open(filename)?
+        };
         self.fd = Some(file);
         if file_off == 0 {
             self.current_version = self.version;
@@ -370,6 +382,7 @@ impl WalWriter {
         batch_header.put_u32_le(self.epoch_id);
         batch_header.put_u32_le(checksum);
         batch_header.put_u32_le(batch_payload.len() as u32);
+        // TODO: not necessary to align for async writer.
         self.buf.pad_to_align();
         let aligned_len = self.buf.len();
         // An empty batch header is added after each new batch to differentiate the old
