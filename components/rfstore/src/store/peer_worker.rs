@@ -112,8 +112,6 @@ impl RaftWorker {
         loop {
             self.handle_store_msg();
             if self.store_fsm.stopped {
-                // There may have other messages handled. Persist state before stop if needed.
-                self.persist_state();
                 self.stop();
                 return;
             }
