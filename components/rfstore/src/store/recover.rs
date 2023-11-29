@@ -209,19 +209,6 @@ impl kvengine::RecoverHandler for RecoverHandler {
                 kvengine::Error::ErrOpen(err_msg)
             })?;
 
-        let store_exists_in_region = region_meta
-            .get_peers()
-            .iter()
-            .any(|p| p.get_store_id() == self.store_id);
-        if !store_exists_in_region {
-            warn!(
-                "{} try to recover but store {} not in region {:?}, set it to tombstone",
-                shard.tag(),
-                self.store_id,
-                region_meta
-            );
-            return Ok(());
-        }
         let snap = shard.new_snap_access();
         let mut applier = Applier::new_for_recover(self.store_id, region_meta, snap, apply_state);
 
