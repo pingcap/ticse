@@ -350,7 +350,7 @@ impl EngineCore {
             shard.load_mem_table_version(),
             &cs,
         );
-        let (l0s, blob_tbls, scfs) =
+        let (l0s, blob_tbls, scfs, lock_txn_files) =
             create_snapshot_tables(cs.get_snapshot(), &cs, self.opts.for_restore);
         let data = ShardData::new(
             shard.range.clone(),
@@ -359,6 +359,7 @@ impl EngineCore {
             Arc::new(blob_tbls),
             scfs,
             cs.unloaded_tables,
+            lock_txn_files,
         );
         shard.set_data(data);
         shard

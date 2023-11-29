@@ -20,7 +20,9 @@ use crate::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
         memtable::{CfTable, Hint, WriteBatch},
         sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
-        table, InnerKey, TableExt,
+        table,
+        txn_file::TxnFileIterator,
+        InnerKey, TableExt,
     },
     *,
 };
@@ -304,7 +306,8 @@ impl SnapAccessCore {
             panic!("errors is not empty: {:?}", errors);
         }
         let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), master_key);
-        let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs, ignore_lock);
+        let (l0s, blob_tbls, scfs, lock_txn_files) =
+            create_snapshot_tables(cs.get_snapshot(), &cs, ignore_lock);
         let data = ShardData::new(
             shard.range.clone(),
             mem_tbls,
@@ -312,6 +315,7 @@ impl SnapAccessCore {
             Arc::new(blob_tbls),
             scfs,
             HashMap::new(),
+            lock_txn_files,
         );
         shard.id = cs.shard_id;
         shard.set_data(data);
@@ -463,6 +467,14 @@ impl SnapAccessCore {
         path: &mut AccessPath,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
+        if cf == LOCK_CF {
+            for txn_file in &self.data.lock_txn_files {
+                let val = txn_file.get_value(inner_key, out_val_owner);
+                if val.is_valid() {
+                    return val;
+                }
+            }
+        }
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
             let v = if i == 0 && cf == 0 {
@@ -518,6 +530,11 @@ impl SnapAccessCore {
         fill_cache: bool,
     ) -> Box<dyn table::Iterator> {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+        if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
+            for txn_file in &self.data.lock_txn_files {
+                iters.push(Box::new(TxnFileIterator::new(txn_file.clone(), false)))
+            }
+        }
         for mem_tbl in &self.data.mem_tbls {
             iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
         }
@@ -1112,7 +1129,8 @@ mod tests {
             &master_key,
         );
 
-        let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs, false);
+        let (l0s, blob_tbls, scfs, lock_txn_files) =
+            create_snapshot_tables(cs.get_snapshot(), &cs, false);
         let data = ShardData::new(
             shard.range.clone(),
             vec![CfTable::new()],
@@ -1120,6 +1138,7 @@ mod tests {
             Arc::new(blob_tbls),
             scfs,
             HashMap::new(),
+            lock_txn_files,
         );
         shard.set_data(data);
         let snap = shard.new_snap_access();

@@ -120,6 +120,13 @@ impl Engine {
                     new_cfs[cf].set_level(new_level);
                 }
             }
+            let mut new_txn_files = vec![];
+            for txn_file in &old_data.lock_txn_files {
+                if new_shard.overlap_table(txn_file.smallest(), txn_file.biggest()) {
+                    new_txn_files
+                        .push(txn_file.new_split(new_shard.inner_start(), new_shard.inner_end()));
+                }
+            }
             let new_data = ShardData::new(
                 new_shard.range.clone(),
                 new_mem_tbls,
@@ -127,6 +134,7 @@ impl Engine {
                 Arc::new(new_blob_tbl_map),
                 new_cfs,
                 old_data.unloaded_tbls.clone(),
+                new_txn_files,
             );
             new_shard.set_data(new_data);
         }
@@ -341,6 +349,8 @@ impl Engine {
             for (&id, tbl) in old_data.unloaded_tbls.iter() {
                 unloaded_tbls.insert(id, tbl.clone());
             }
+            let mut lock_txn_files = old_data.lock_txn_files.clone();
+            lock_txn_files.extend_from_slice(&source.lock_txn_files);
             ShardData::new(
                 new_shard.range.clone(),
                 mem_tbls,
@@ -348,6 +358,7 @@ impl Engine {
                 Arc::new(blob_tbl_map),
                 new_cfs,
                 unloaded_tbls,
+                lock_txn_files,
             )
         } else {
             info!(
@@ -365,6 +376,7 @@ impl Engine {
                 old_data.blob_tbl_map.clone(),
                 old_data.cfs.clone(),
                 old_data.unloaded_tbls.clone(),
+                old_data.lock_txn_files.clone(),
             )
         };
         new_shard.set_data(data);

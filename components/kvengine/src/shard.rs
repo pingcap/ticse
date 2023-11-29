@@ -29,6 +29,7 @@ use crate::{
         memtable::{self, CfTable},
         search,
         sstable::{L0Table, SsTable},
+        txn_file::TxnFile,
         InnerKey, TableExt,
     },
     util::evenly_distribute,
@@ -758,6 +759,7 @@ impl Shard {
             shard_data.blob_tbl_map.clone(),
             shard_data.cfs.clone(),
             shard_data.unloaded_tbls.clone(),
+            shard_data.lock_txn_files.clone(),
         );
         self.set_data(new_data);
     }
@@ -813,6 +815,7 @@ impl ShardData {
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
+            vec![],
         )
     }
 
@@ -823,6 +826,7 @@ impl ShardData {
         blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
         cfs: [ShardCf; 3],
         unloaded_tbls: HashMap<u64, FileMeta>,
+        lock_txn_files: Vec<TxnFile>,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -834,6 +838,7 @@ impl ShardData {
                 blob_tbl_map,
                 cfs,
                 unloaded_tbls,
+                lock_txn_files,
             }),
         }
     }
@@ -842,6 +847,7 @@ impl ShardData {
 pub(crate) struct ShardDataCore {
     pub(crate) range: ShardRange,
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
+    pub(crate) lock_txn_files: Vec<TxnFile>,
     pub(crate) l0_tbls: Vec<L0Table>,
     pub(crate) blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
     pub(crate) cfs: [ShardCf; 3],
