@@ -5,7 +5,7 @@ use std::{
     cmp,
     fs::{File, OpenOptions},
     io::Read,
-    os::unix::prelude::FileExt,
+    os::unix::{fs::OpenOptionsExt, prelude::FileExt},
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{
@@ -13,7 +13,6 @@ use std::{
         Arc,
     },
 };
-use std::os::unix::fs::OpenOptionsExt;
 
 use bytes::{Buf, BufMut};
 use file_system::open_direct_file;
