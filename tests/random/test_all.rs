@@ -246,7 +246,7 @@ fn prepare_cluster(
         conf.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
-        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(5));
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
     };
     let mut cluster = ServerCluster::new(nodes, update_conf_fn);
     cluster.start_pd_server(1);

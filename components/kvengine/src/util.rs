@@ -2,7 +2,7 @@
 
 use bytes::{Buf, Bytes};
 
-use crate::{DeletePrefixes, Shard, ShardMeta, DEL_PREFIXES_KEY};
+use crate::{DeletePrefixes, ShardMeta, DEL_PREFIXES_KEY};
 
 /// A helper function to evenly distribute `total` into `count` parts.
 /// Note: when `total` <= `count`, return `[1; total]`.
@@ -41,13 +41,6 @@ impl PropertiesHelper {
         Self::new(
             meta.get_property(DEL_PREFIXES_KEY),
             meta.range.inner_key_off,
-        )
-    }
-
-    pub fn new_from_shard(shard: &Shard) -> Self {
-        Self::new(
-            shard.get_property(DEL_PREFIXES_KEY),
-            shard.range.inner_key_off,
         )
     }
 

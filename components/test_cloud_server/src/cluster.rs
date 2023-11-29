@@ -226,12 +226,12 @@ impl ServerCluster {
     }
 
     /// Return `None` when there is no active shard.
-    pub fn get_node_id_of_active_shard(&self, shard_id: u64) -> Option<u16> {
-        self.servers.iter().find_map(|(&node_id, server)| {
+    pub fn get_active_shard(&self, shard_id: u64) -> Option<Arc<kvengine::Shard>> {
+        self.servers.values().find_map(|server| {
             server
                 .get_kv_engine()
                 .get_shard(shard_id)
-                .and_then(|shard| shard.is_active().then_some(node_id))
+                .and_then(|shard| shard.is_active().then_some(shard))
         })
     }
 
@@ -240,11 +240,8 @@ impl ServerCluster {
     /// Return `None` when there is no active shard.
     pub fn get_active_snap(&self, key: &[u8]) -> Option<kvengine::SnapAccess> {
         let region = self.pd_client.get_region(&encode_bytes(key)).unwrap();
-        self.get_node_id_of_active_shard(region.id).map(|node_id| {
-            self.get_kvengine(node_id)
-                .get_snap_access(region.id)
-                .unwrap()
-        })
+        let snap = self.get_active_shard(region.id)?.new_snap_access();
+        Some(snap)
     }
 
     pub fn get_sst_importer(&self, node_id: u16) -> Arc<SstImporter> {
@@ -451,17 +448,6 @@ impl ServerCluster {
         stats
     }
 
-    // Return true if any shard has del prefixes.
-    pub fn has_any_del_prefixes(&self) -> bool {
-        self.servers.values().any(|server| {
-            server
-                .get_kv_engine()
-                .get_all_shard_stats()
-                .iter()
-                .any(|stat| stat.has_del_prefixes)
-        })
-    }
-
     pub fn get_shards_has_del_prefixes(&self) -> Vec<ShardStats> {
         self.servers
             .values()
@@ -531,11 +517,10 @@ impl ServerCluster {
     pub fn flush_memtable(&self, region_id: u64) -> std::result::Result<(), Error> {
         let mut client = self.new_client();
         let ctx = client.new_rpc_ctx(region_id).unwrap();
-
         let store_id = ctx.get_peer().get_store_id();
         let version = ctx.get_region_epoch().get_version();
-
         let tag = format!("{}:{}:{}", store_id, region_id, version);
+
         let mut req = RaftCmdRequest::default();
         let mut header = RaftRequestHeader::default();
         header.set_region_id(ctx.get_region_id());
@@ -575,12 +560,16 @@ impl ServerCluster {
     }
 
     /// Wait for destroy range finished.
+    ///
+    /// Trigger switch mem-tables if necessary.
+    ///
+    /// NOTE: Used only when there is no writes.
     pub fn wait_for_destroy_range(&self, timeout: Duration) {
         let get_pending_shards =
-            |filter_not_ready: bool| -> HashMap<u64 /* region_id */, Vec<ShardStats>> {
+            |not_ready_only: bool| -> HashMap<u64 /* region_id */, Vec<ShardStats>> {
                 let mut pending_shards = HashMap::new();
                 for shard in self.get_shards_has_del_prefixes() {
-                    if filter_not_ready && shard.ready_to_destroy_range {
+                    if not_ready_only && shard.ready_to_destroy_range {
                         continue;
                     }
 
@@ -618,7 +607,10 @@ impl ServerCluster {
         );
 
         // Wait for delete prefixes.
-        let ok = try_wait(|| !self.has_any_del_prefixes(), timeout.as_secs() as usize);
+        let ok = try_wait(
+            || self.get_shards_has_del_prefixes().is_empty(),
+            timeout.as_secs() as usize,
+        );
         assert!(
             ok,
             "wait del_prefixes timeout, pending_shards: {:?}",

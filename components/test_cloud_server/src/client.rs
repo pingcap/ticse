@@ -1660,7 +1660,7 @@ impl ClusterTxnClient {
     ) -> Result<()> {
         let tag = self.tag_from_key("kv_unsafe_destroy_range", start);
         let is_error_retryable = |err: &tikv_client::Error| {
-            // Get `MultipleKeyErrors` when region version not match.
+            // Will get `MultipleKeyErrors` when region version not match.
             matches!(err, tikv_client::Error::MultipleKeyErrors(_))
                 || Self::is_kv_error_retryable(&tag, err)
         };

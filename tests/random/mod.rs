@@ -523,45 +523,6 @@ pub fn spawn_create_keyspace(
     })
 }
 
-pub fn spawn_drop_table(
-    mut client: ClusterKeyspaceClient,
-    interval: Duration,
-    timeout: Duration,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let start_time = Instant::now();
-        while start_time.saturating_elapsed() < timeout {
-            let random = || {
-                let mut rng = rand::thread_rng();
-                let keyspace_id = client.keyspace_manager().get_zipf_random_keyspace(&mut rng);
-                let table_id = client
-                    .keyspace_manager()
-                    .get_random_available_table(keyspace_id, &mut rng);
-                (keyspace_id, table_id)
-            };
-            let (keyspace_id, table_id) = random();
-            let table_id = match table_id {
-                Some(table_id) => table_id,
-                None => continue,
-            };
-
-            client.drop_table(keyspace_id, table_id).await.unwrap();
-            DROP_TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-            // Add a new table to keep number of tables.
-            client
-                .keyspace_manager()
-                .get_keyspace_meta(keyspace_id)
-                .unwrap()
-                .new_table(true);
-            TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-            tokio::time::sleep(interval).await;
-        }
-        info!("drop table thread exit");
-    })
-}
-
 fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32) {
     let keys = vec![
         ApiV2::get_txn_keyspace_prefix(keyspace_id),

@@ -260,7 +260,7 @@ fn test_txn_client() {
             assert!(snap200.has_data_in_prefix(prefix2));
 
             // Wait for del prefixes finished.
-            let ok = try_wait(|| !cluster.has_any_del_prefixes(), 10);
+            let ok = try_wait(|| cluster.get_shards_has_del_prefixes().is_empty(), 10);
             assert!(ok, "{:?}", cluster.get_shards_has_del_prefixes());
 
             let verified = txn_client
