@@ -288,17 +288,17 @@ impl LoadDataManager {
         let file_data = LocalFileCheckPointStorage::read_file(path);
         let mut check_point_msg =
             LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
-        check_point_msg.is_recover = true;
+        check_point_msg.set_is_recover(true);
         info!(
             "[check point] try recover task from checkpoint, file exists {}",
             file_data
         );
         self.exec_task_by_check_point(check_point_msg.clone());
 
-        if check_point_msg.state >= BuildingSst {
+        if check_point_msg.get_state() >= BuildingSst {
             self.build(
-                check_point_msg.task_id.as_str(),
-                LoadDataManager::compression_num_to_str(check_point_msg.clone().compression),
+                check_point_msg.get_task_id().as_str(),
+                LoadDataManager::compression_num_to_str(check_point_msg.clone().get_compression()),
             );
         }
     }
@@ -345,9 +345,9 @@ impl LoadDataManager {
 
     pub(crate) fn exec_task_by_check_point(&self, check_point_msg: LoadDataCheckPointCtx) {
         let task_context = TaskContext {
-            task_id: check_point_msg.clone().task_id,
-            start_ts: check_point_msg.start_ts,
-            commit_ts: check_point_msg.commit_ts,
+            task_id: check_point_msg.get_task_id(),
+            start_ts: check_point_msg.get_start_ts(),
+            commit_ts: check_point_msg.get_commit_ts(),
             inner_key_off: None,
             key_prefix: vec![],
             encryption_key: None,

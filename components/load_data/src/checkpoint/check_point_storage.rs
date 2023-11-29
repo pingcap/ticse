@@ -29,25 +29,25 @@ lazy_static::lazy_static! {
 pub struct LoadDataCheckPointCtx {
     // From TaskContext.
     pub task_id: String,
-    pub start_ts: u64,  // Used to recover readers.
-    pub commit_ts: u64, // Used to recover readers.
+    start_ts: u64,  // Used to recover readers.
+    commit_ts: u64, // Used to recover readers.
 
-    pub local_file_infos: Vec<LocalFileInfo>, // Used to recover readers.
+    local_file_infos: Vec<LocalFileInfo>, // Used to recover readers.
 
-    pub first_key: Bytes,
+    first_key: Bytes,
 
     // From build req.
-    pub compression: u8, // Used to build sst.
+    compression: u8, // Used to build sst.
 
-    pub state: LoadDataWorkerState,
-    pub sst_metas: Vec<SstMeta>,                 // Used to ingest.
-    pub duplicated_entries: Vec<DuplicateEntry>, // Used to ingest.
-    pub is_recover: bool,                        /* If is_recover is true, it means that the
-                                                  * task is recovered using checkpoint
-                                                  * information. */
+    state: LoadDataWorkerState,
+    sst_metas: Vec<SstMeta>,                 // Used to ingest.
+    duplicated_entries: Vec<DuplicateEntry>, // Used to ingest.
+    is_recover: bool,                        /* If is_recover is true, it means that the
+                                              * task is recovered using checkpoint
+                                              * information. */
 
-    pub flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
-    pub flushed_file_idx: usize,
+    flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+    flushed_file_idx: usize,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -72,6 +72,58 @@ impl LoadDataCheckPointCtx {
             flushed_chunk_ids: Default::default(),
             flushed_file_idx: 0,
         }
+    }
+
+    pub fn get_first_key(&self) -> Bytes {
+        self.first_key.clone()
+    }
+
+    pub fn get_local_file_infos(&self) -> Vec<LocalFileInfo> {
+        self.local_file_infos.clone()
+    }
+
+    pub fn get_compression(&self) -> u8 {
+        self.compression
+    }
+
+    pub fn get_state(&self) -> LoadDataWorkerState {
+        self.state
+    }
+
+    pub fn get_sst_metas(&self) -> Vec<SstMeta> {
+        self.sst_metas.clone()
+    }
+
+    pub fn get_duplicated_entries(&self) -> Vec<DuplicateEntry> {
+        self.duplicated_entries.clone()
+    }
+
+    pub fn get_flushed_chunk_ids(&self) -> HashMap<u64 /* writer_id */, u64 /* chunk_id */> {
+        self.flushed_chunk_ids.clone()
+    }
+
+    pub fn get_flushed_file_idx(&self) -> usize {
+        self.flushed_file_idx
+    }
+
+    pub fn get_is_recover(&self) -> bool {
+        self.is_recover
+    }
+
+    pub fn set_is_recover(&mut self, is_recover: bool) {
+        self.is_recover = is_recover;
+    }
+
+    pub fn get_commit_ts(&self) -> u64 {
+        self.commit_ts
+    }
+
+    pub fn get_start_ts(&self) -> u64 {
+        self.start_ts
+    }
+
+    pub fn get_task_id(&self) -> String {
+        self.task_id.clone()
     }
 }
 
@@ -208,10 +260,6 @@ impl LocalFileCheckPointStorage {
         self.check_point_msg.sst_metas.clone()
     }
 
-    pub fn get_first_key(&self) -> Bytes {
-        self.check_point_msg.first_key.clone()
-    }
-
     pub fn update_check_point_build_msg(&mut self, compression_type: u8) -> Result<()> {
         self.check_point_msg.compression = compression_type;
         self.flush_check_point_msg()?;
@@ -270,6 +318,16 @@ impl LocalFileCheckPointStorage {
         );
         self.flush_check_point_msg_with_state(LoadDataWorkerState::AddingChunks)?;
         Ok(())
+    }
+
+    pub fn update_is_recover(&mut self, is_recover: bool) -> Result<()> {
+        self.check_point_msg.is_recover = is_recover;
+        self.flush_check_point_msg()?;
+        Ok(())
+    }
+
+    pub fn get_local_file_infos(&self) -> Vec<LocalFileInfo> {
+        self.check_point_msg.local_file_infos.clone()
     }
 
     pub fn remove_local_file_info(&mut self, path: PathBuf) -> Result<()> {
