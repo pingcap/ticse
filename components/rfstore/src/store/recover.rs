@@ -298,7 +298,16 @@ impl kvengine::MetaIterator for RecoverHandler {
                 assert_eq!(region_id, cs.shard_id);
 
                 let region_local_state =
-                    load_region_state(&self.rf_engine, peer_id, cs.shard_ver).unwrap();
+                    match load_region_state(&self.rf_engine, peer_id, cs.shard_ver) {
+                        Some(state) => state,
+                        None => {
+                            warn!(
+                                "region {} peer {} shard_ver {} region meta not found, skip",
+                                region_id, peer_id, cs.shard_ver
+                            );
+                            continue;
+                        }
+                    };
 
                 // Check if the store exists in the region peers. The peer may be already
                 // removed in region local state, but not destroyed yet. It's safe to destroy
