@@ -19,7 +19,7 @@ use crate::{
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
-pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_";
+pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
 pub const CHECKPOINT_PATH_PREFIX: &str = "load_data_checkpoint";
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
@@ -28,16 +28,15 @@ lazy_static::lazy_static! {
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct LoadDataCheckPointCtx {
     // From TaskContext.
-    pub task_id: String,
-    start_ts: u64,  // Used to recover readers.
-    commit_ts: u64, // Used to recover readers.
+    pub task_id: String, // Comes from TaskContext.
+    start_ts: u64,       // Comes from TaskContext, Used to recover readers.
+    commit_ts: u64,      // Comes from TaskContext, Used to recover readers.
 
     local_file_infos: Vec<LocalFileInfo>, // Used to recover readers.
 
     first_key: Bytes,
 
-    // From build req.
-    compression: u8, // Used to build sst.
+    compression: u8, // Comes from build request, Used to build sst.
 
     state: LoadDataWorkerState,
     sst_metas: Vec<SstMeta>,                 // Used to ingest.
@@ -227,11 +226,14 @@ impl LocalFileCheckPointStorage {
             if metadata.is_dir() {
                 return true;
             } else {
-                info!("data_path is a dir, but it need to be a file.");
+                info!(
+                    "[check point store] data_path is a dir, but it need to be a file. path:{:?}",
+                    path
+                );
                 return false;
             }
         }
-        info!("file is not exist.{:?}", path);
+        info!("[check point store] file is not exist.{:?}", path);
         false
     }
 
@@ -242,11 +244,11 @@ impl LocalFileCheckPointStorage {
             if metadata.is_file() {
                 return true;
             } else {
-                info!("data_path is a dir, but it need to be a file.");
+                info!("[check point store] data_path is a dir, but it need to be a file.");
                 return false;
             }
         }
-        info!("[is_file_exists]file is not exist.");
+        info!("[check point store] file is not exist.");
         false
     }
 
@@ -313,7 +315,7 @@ impl LocalFileCheckPointStorage {
         let file_info = LocalFileInfo { path, kv_count };
         self.check_point_msg.local_file_infos.push(file_info);
         info!(
-            "[check point] update local_file_infos {:?}",
+            "[check point store] update local_file_infos {:?}",
             self.check_point_msg.local_file_infos.clone()
         );
         self.flush_check_point_msg_with_state(LoadDataWorkerState::AddingChunks)?;
@@ -334,7 +336,7 @@ impl LocalFileCheckPointStorage {
         self.check_point_msg
             .local_file_infos
             .retain(|item| item.path != path);
-        info!("[check point] remove_local_file_info {:?}", path);
+        info!("[check point store] remove local file info {:?}", path);
         self.flush_check_point_msg_with_state(LoadDataWorkerState::AddingChunks)?;
         Ok(())
     }
@@ -359,11 +361,10 @@ impl LocalFileCheckPointStorage {
     }
 
     pub fn print_log(&self) {
-        let mut cp = self.check_point_msg.clone();
+        let cp = self.check_point_msg.clone();
         let duplicated_entries_size = cp.duplicated_entries.len();
-        cp.duplicated_entries = vec![];
         info!(
-            "[check point] print_log check_point_msg:{:?},duplicated_entries_size:{},sst_metas.len():{},",
+            "[check point store] check point context:{:?},duplicated_entries_size:{},sst_metas.len():{},",
             cp,
             duplicated_entries_size,
             cp.sst_metas.len()
@@ -374,7 +375,7 @@ impl LocalFileCheckPointStorage {
         // When restart tikv worker, it need read check point msg from storage.
         if !LocalFileCheckPointStorage::is_path_exists(self.data_path.clone()) {
             info!(
-                "[check point] loaded file not exists {},",
+                "[check point store] loaded file not exists {},",
                 self.data_path
                     .clone()
                     .into_os_string()
@@ -391,24 +392,17 @@ impl LocalFileCheckPointStorage {
             };
 
             let check_point = LoadDataCheckPointCtx::new(task_ctx);
-            info!("[check point] loaded check point:{:?},", check_point);
+            info!("[check point store] loaded check point:{:?},", check_point);
             return check_point;
         }
 
         let file_data = LocalFileCheckPointStorage::read_file(self.get_file_path());
         let check_point = LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
-        info!("[check point] loaded check point:{:?},", check_point);
+        info!("[check point store] loaded check point:{:?},", check_point);
         check_point
     }
 
-    ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     pub fn get_sst_meta_from_map(&self, task_id: String) -> Option<Vec<SstMeta>> {
-        // let ctx = self.check_point_msgs.get(task_id.as_str());
-        // match ctx {
-        //     None => return None,
-        //     Some(ctx) => return Some(ctx.sst_metas.clone()),
-        // }
-
         if let Some(ctx) = self.check_point_msgs.get(task_id.as_str()) {
             return Some(ctx.sst_metas.clone());
         }

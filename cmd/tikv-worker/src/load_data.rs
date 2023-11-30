@@ -4,7 +4,6 @@ use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
 
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
-use crc32c::crc32c;
 use http::{header, Method, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
@@ -30,7 +29,7 @@ use crate::{
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
-pub(crate) const MAX_IN_MEM_SIZE: usize = 500 * 1024;
+pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
 
 /// Remote load data worker API:
 ///
@@ -91,7 +90,6 @@ pub(crate) async fn handle_load_data(
     }
     match *req.method() {
         Method::GET => {
-            info!("[test-yjy] http get");
             if let Some(states) = manager.get_task_states(&task_id) {
                 let json = serde_json::to_string(&states).unwrap();
                 return Ok(Response::builder()
@@ -111,14 +109,11 @@ pub(crate) async fn handle_load_data(
                     return Ok(resp);
                 }
             }
-            info!("[test-yjy]NOT_FOUND03");
             Ok(make_response(StatusCode::NOT_FOUND, ""))
         }
         Method::POST => {
-            info!("[test-yjy] http post");
             if query_pairs.get("build").map(|x| x.as_ref()) == Some("true") {
                 if !manager.has_task(&task_id) {
-                    info!("[test-yjy]NOT_FOUND02");
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
                     let compression = query_pairs
@@ -130,7 +125,6 @@ pub(crate) async fn handle_load_data(
                 }
             } else if query_pairs.get("flush").map(|x| x.as_ref()) == Some("true") {
                 if !manager.has_task(&task_id) {
-                    info!("[test-yjy]NOT_FOUND01:{}", task_id);
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
                     let flush_res = manager.flush(&task_id).await;
@@ -198,7 +192,6 @@ pub(crate) async fn handle_load_data(
             }
         }
         Method::PUT => {
-            info!("[test-yjy] http put");
             let chunk_id = get_param::<u64>(&query_pairs, "chunk_id");
             if chunk_id.is_none() {
                 return Ok(make_response(
@@ -210,14 +203,6 @@ pub(crate) async fn handle_load_data(
             // TODO: check writer_id after all remote backends are upgraded.
             let writer_id = get_param::<u64>(&query_pairs, "writer_id").unwrap_or_default();
             let body = get_body(req).await?;
-
-            let crc32c_value = crc32c(&body);
-            info!(
-                "[test-yjy] http put body: chunk_id:{},checksum:{}",
-                chunk_id.unwrap(),
-                crc32c_value
-            );
-
             let put_chunk_res = manager
                 .put_chunk(&task_id, writer_id, chunk_id.unwrap(), body.into())
                 .await;
@@ -229,9 +214,7 @@ pub(crate) async fn handle_load_data(
                 .unwrap())
         }
         Method::DELETE => {
-            info!("[test-yjy] http delete");
             if !manager.has_task(&task_id) {
-                info!("[test-yjy]NOT_FOUND04:{}", task_id);
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             } else {
                 // step 4: on finish, client call DELETE task
@@ -316,7 +299,6 @@ impl LoadDataManager {
 
             if str_file_name.starts_with(check_point_storage::CHECKPOINT_WORKER_PREFIX) {
                 let path = file.path();
-                info!("[test-yjy] get check point file begin:{:?}", path.clone());
                 self.init_task_by_check_point_file(path.clone());
             }
         }
@@ -364,12 +346,7 @@ impl LoadDataManager {
         });
 
         scheduler.set_thread_handle(thread_handle);
-        self.running_tasks
-            .insert(task_context.clone().task_id, scheduler);
-        info!(
-            "[test-yjy]init task by checkpoint running_tasks.insert end:{}",
-            task_context.task_id
-        );
+        self.running_tasks.insert(task_context.task_id, scheduler);
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
@@ -385,12 +362,7 @@ impl LoadDataManager {
             worker.run();
         });
         scheduler.set_thread_handle(thread_handle);
-        self.running_tasks
-            .insert(task_ctx.clone().task_id, scheduler);
-        info!(
-            "[test-yjy]init task running_tasks.insert end:{}",
-            task_ctx.task_id
-        );
+        self.running_tasks.insert(task_ctx.task_id, scheduler);
     }
 
     fn compression_num_to_str(compression_type: u8) -> &'static str {
