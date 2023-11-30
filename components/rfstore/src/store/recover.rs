@@ -274,12 +274,12 @@ impl kvengine::MetaIterator for RecoverHandler {
     {
         let mut wb = WriteBatch::new();
         let region_to_peers = self.rf_engine.get_region_peer_map();
-        let destroy_region = |rf: &RfEngine,
-                              mut region_local_state: RegionLocalState,
-                              wb: &mut WriteBatch,
-                              region_id,
-                              peer_id,
-                              shard_ver| {
+        let destroy_peer = |rf: &RfEngine,
+                            mut region_local_state: RegionLocalState,
+                            wb: &mut WriteBatch,
+                            region_id,
+                            peer_id,
+                            shard_ver| {
             rf.iterate_peer_states(peer_id, false, |k, _| {
                 wb.set_state(peer_id, region_id, k, &[]);
             });
@@ -300,8 +300,9 @@ impl kvengine::MetaIterator for RecoverHandler {
                 let region_local_state =
                     load_region_state(&self.rf_engine, peer_id, cs.shard_ver).unwrap();
 
-                // Check if the store exists in the region peers. The peer is already destroyed
-                // but the region meta is not persisted yet. It's safe to destroy it.
+                // Check if the store exists in the region peers. The peer may be already
+                // removed in region local state, but not destroyed yet. It's safe to destroy
+                // it.
                 let store_id = self.engine_id();
                 if !region_local_state
                     .get_region()
@@ -314,7 +315,7 @@ impl kvengine::MetaIterator for RecoverHandler {
                         store_id,
                         region_local_state.get_region()
                     );
-                    destroy_region(
+                    destroy_peer(
                         &self.rf_engine,
                         region_local_state,
                         &mut wb,
@@ -332,7 +333,7 @@ impl kvengine::MetaIterator for RecoverHandler {
                             wb.set_state(peer_id, region_id, k, &[]);
                         });
 
-                        destroy_region(
+                        destroy_peer(
                             &self.rf_engine,
                             region_local_state,
                             &mut wb,
