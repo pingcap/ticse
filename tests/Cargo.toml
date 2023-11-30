@@ -135,6 +135,7 @@ tidb_query_datatype = { workspace = true }
 tidb_query_executors = { workspace = true }
 tidb_query_expr = { workspace = true }
 tikv = { workspace = true }
+tikv-client = { workspace = true }
 tikv_util = { workspace = true }
 time = "0.1"
 tipb = { workspace = true }
@@ -182,6 +183,7 @@ test_sst_importer = { workspace = true }
 test_storage = { workspace = true }
 test_util = { workspace = true }
 tidb_query_datatype = { workspace = true }
+tikv-client = { workspace = true }
 tikv_kv = { workspace = true }
 tipb_helper = { workspace = true }
 tokio = { version = "1.5", features = ["rt-multi-thread"] }
