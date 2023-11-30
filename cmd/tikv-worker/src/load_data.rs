@@ -263,10 +263,6 @@ impl LoadDataManager {
         }
     }
 
-    pub fn init_task_by_checkpoint(&self) {
-        self.init_task_by_check_point_files();
-    }
-
     fn init_task_by_check_point_file(&self, path: PathBuf) {
         let file_data = LocalFileCheckPointStorage::read_file(path);
         let mut check_point_msg =
@@ -286,7 +282,7 @@ impl LoadDataManager {
         }
     }
 
-    fn init_task_by_check_point_files(&self) {
+    pub fn init_task_by_check_point_files(&self) {
         let check_point_dir = LocalFileCheckPointStorage::get_load_data_check_point_file_path();
         if !LocalFileCheckPointStorage::is_path_exists(check_point_dir.clone()) {
             return;

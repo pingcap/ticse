@@ -196,7 +196,7 @@ pub struct TaskContext {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, PartialOrd, Eq, Ord)]
 pub enum LoadDataWorkerState {
-    InitSst = 0,
+    InitTask = 0,
     AddingChunks = 20,
     BuildingSst = 60,
     IngestingSst = 90,
@@ -226,7 +226,7 @@ impl LoadDataWorkerState {
         }
 
         match self {
-            LoadDataWorkerState::InitSst => {
+            LoadDataWorkerState::InitTask => {
                 if new_state == LoadDataWorkerState::AddingChunks
                     || new_state == LoadDataWorkerState::BuildingSst
                 {
@@ -391,7 +391,7 @@ impl LoadTaskWorker {
         let mut writers = WritersStates::default();
         let mut file_idx = 0;
         if check_point_msg.get_is_recover()
-            && check_point_msg.get_state() > LoadDataWorkerState::InitSst
+            && check_point_msg.get_state() > LoadDataWorkerState::InitTask
         {
             writers.flushed_chunk_ids = check_point_msg.get_flushed_chunk_ids();
             writers.handled_chunk_ids = check_point_msg.get_flushed_chunk_ids();
@@ -1799,8 +1799,8 @@ mod tests {
 
     #[test]
     fn test_load_data_worker_state() {
-        let mut state = LoadDataWorkerState::InitSst;
-        let is_succ = state.transition(LoadDataWorkerState::InitSst);
+        let mut state = LoadDataWorkerState::InitTask;
+        let is_succ = state.transition(LoadDataWorkerState::InitTask);
         assert_eq!(true, is_succ);
 
         let is_succ = state.transition(LoadDataWorkerState::AddingChunks);

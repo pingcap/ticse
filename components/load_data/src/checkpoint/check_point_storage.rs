@@ -62,7 +62,7 @@ impl LoadDataCheckPointCtx {
             start_ts: task_ctx.start_ts,
             commit_ts: task_ctx.commit_ts,
             compression: 0,
-            state: LoadDataWorkerState::InitSst,
+            state: LoadDataWorkerState::InitTask,
             sst_metas: vec![],
             local_file_infos: vec![],
             duplicated_entries: vec![],
@@ -418,7 +418,7 @@ mod tests {
     fn test_local_file_store() {
         let expect_task_id = "task_id_001".to_string();
         let expect_state = LoadDataWorkerState::AddingChunks;
-        let state = Arc::new(Mutex::new(LoadDataWorkerState::InitSst));
+        let state = Arc::new(Mutex::new(LoadDataWorkerState::InitTask));
         let task_ctx = TaskContext {
             task_id: expect_task_id.clone(),
             start_ts: 1_u64,
