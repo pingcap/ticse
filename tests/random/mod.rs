@@ -71,6 +71,8 @@ const KEYSPACE_CLEANUP_LOCKS_CONCURRENCY: usize = 4;
 const KEYSPACE_CLEANUP_LOCKS_TIMEOUT: Duration = Duration::from_secs(30);
 const GC_INTERVAL: Duration = Duration::from_secs(10);
 
+const DROP_TABLE_CONCURRENCY: usize = 2; // More than 1 thread to reduce the chance of blocked by other mutual-exclusive workloads for a long time.
+
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 
 pub(crate) fn alloc_node_id() -> u16 {

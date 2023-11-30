@@ -13,8 +13,9 @@ pub fn spawn_drop_table(
     timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let start_time = Instant::now();
+        let start_time = Instant::now_coarse();
         while start_time.saturating_elapsed() < timeout {
+            let loop_start_time = Instant::now_coarse();
             let random = || {
                 let mut rng = rand::thread_rng();
                 let keyspace_id = client.keyspace_manager().get_zipf_random_keyspace(&mut rng);
@@ -40,7 +41,8 @@ pub fn spawn_drop_table(
                 .new_table(true);
             TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
-            tokio::time::sleep(interval).await;
+            let sleep_time = interval.saturating_sub(loop_start_time.saturating_elapsed());
+            tokio::time::sleep(sleep_time).await;
         }
         info!("drop table thread exit");
     })

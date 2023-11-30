@@ -139,12 +139,14 @@ fn test_random_all() {
             keyspace_manager,
             TIMEOUT,
         ),
-        spawn_drop_table(
+    ];
+    for _ in 0..DROP_TABLE_CONCURRENCY {
+        async_handles.push(spawn_drop_table(
             runtime.block_on(cluster.new_keyspace_client()),
             Duration::from_secs(10),
             TIMEOUT,
-        ),
-    ];
+        ));
+    }
     for idx in 0..CONCURRENCY {
         async_handles.push(spawn_keyspace_write(
             idx,
