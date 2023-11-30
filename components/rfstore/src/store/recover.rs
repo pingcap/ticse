@@ -297,22 +297,22 @@ impl kvengine::MetaIterator for RecoverHandler {
                 }
                 assert_eq!(region_id, cs.shard_id);
 
-                let region_local_state =
-                    match load_region_state(&self.rf_engine, peer_id, cs.shard_ver) {
-                        Some(state) => state,
-                        None => {
-                            warn!(
-                                "region {} peer {} shard_ver {} region meta not found, skip",
-                                region_id, peer_id, cs.shard_ver
-                            );
-                            continue;
-                        }
-                    };
+                let store_id = self.engine_id();
+                let region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver)
+                    .unwrap_or_else(|| {
+                        tikv_util::set_current_region(region_id);
+                        panic!(
+                            "{}:{}:{} failed to get region state, state key {:?}",
+                            store_id,
+                            region_id,
+                            cs.shard_ver,
+                            region_state_key(cs.shard_ver),
+                        );
+                    });
 
                 // Check if the store exists in the region peers. The peer may be already
                 // removed in region local state, but not destroyed yet. It's safe to destroy
                 // it.
-                let store_id = self.engine_id();
                 if !region_local_state
                     .get_region()
                     .get_peers()
