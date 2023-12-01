@@ -206,16 +206,8 @@ pub enum LoadDataWorkerState {
 impl LoadDataWorkerState {
     pub fn transition(&mut self, new_state: LoadDataWorkerState) -> bool {
         if !self.check_state(new_state) {
-            error!(
-                "[check point] transition try check state failed, from {:?} to {:?}",
-                self, new_state
-            );
             return false;
         }
-        info!(
-            "[check point] transition try check state success, from {:?} to {:?}",
-            self, new_state
-        );
         *self = new_state;
         true
     }
@@ -821,6 +813,10 @@ impl LoadTaskWorker {
 
         check_point_store_guard.update_check_point_build_msg(compression_type)?;
 
+        // to be compatible with old remote backend, we need to flush all kv pairs
+        // before build. TODO: remove it after all remote backend upgraded.
+        self.flush(&mut check_point_store_guard)?;
+
         let mut sst_metas = vec![];
 
         if self.get_state() < LoadDataWorkerState::BuildingSst {
@@ -932,10 +928,6 @@ impl LoadTaskWorker {
         sst_metas: &mut Vec<SstMeta>,
         compression_type: u8,
     ) -> Result<()> {
-        // to be compatible with old remote backend, we need to flush all kv pairs
-        // before build. TODO: remove it after all remote backend upgraded.
-        self.flush(check_point_store_guard)?;
-
         if !self.kv_pairs.is_empty() || self.readers.len() < self.file_idx {
             debug!(
                 "{} has {} not yet flushed kv pairs, {} unhandled files",
@@ -1406,11 +1398,11 @@ impl LoadTaskWorker {
     }
 
     fn remove_local_files(&self) {
-        if let Err(err) = fs::remove_dir_all(&self.task_dir) {
-            error!("failed to remove task {}, {:?}", self.task_ctx.task_id, err);
-        } else {
-            info!("removed local files for task {}", self.task_ctx.task_id);
-        }
+        // if let Err(err) = fs::remove_dir_all(&self.task_dir) {
+        //     error!("failed to remove task {}, {:?}", self.task_ctx.task_id,
+        // err); } else {
+        //     info!("removed local files for task {}", self.task_ctx.task_id);
+        // }
     }
 }
 

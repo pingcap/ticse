@@ -10,7 +10,7 @@ use std::{
 use bytes::Bytes;
 use serde_derive::{Deserialize, Serialize};
 use tikv_client::Value;
-use tikv_util::info;
+use tikv_util::{error, info};
 
 use crate::{
     kv::{DuplicateEntry, SstMeta},
@@ -131,7 +131,6 @@ pub struct LocalFileCheckPointStorage {
     file_name: String,
     pub check_point_state: Arc<Mutex<LoadDataWorkerState>>,
     pub check_point_msg: LoadDataCheckPointCtx,
-    pub check_point_msgs: HashMap<String, LoadDataCheckPointCtx>,
 }
 
 impl LocalFileCheckPointStorage {
@@ -164,7 +163,6 @@ impl LocalFileCheckPointStorage {
             file_name,
             check_point_state: state,
             check_point_msg,
-            check_point_msgs: Default::default(),
         })
     }
 
@@ -255,7 +253,19 @@ impl LocalFileCheckPointStorage {
     fn transition(&mut self, new_state: LoadDataWorkerState) -> bool {
         let a = Arc::clone(&self.check_point_state);
         let mut b = a.lock().unwrap();
-        b.transition(new_state)
+        let is_succ = b.transition(new_state);
+        if !is_succ {
+            error!(
+                "{} [check point] transition try check state failed, from {:?} to {:?}",
+                self.check_point_msg.task_id, b, new_state
+            );
+        } else {
+            info!(
+                "{} [check point] transition try check state succeed, from {:?} to {:?}",
+                self.check_point_msg.task_id, b, new_state
+            );
+        }
+        is_succ
     }
 
     pub fn get_sst_meta(&self) -> Vec<SstMeta> {
@@ -315,7 +325,8 @@ impl LocalFileCheckPointStorage {
         let file_info = LocalFileInfo { path, kv_count };
         self.check_point_msg.local_file_infos.push(file_info);
         info!(
-            "[check point store] update local_file_infos {:?}",
+            "{} [check point store] update local_file_infos {:?}",
+            self.check_point_msg.task_id,
             self.check_point_msg.local_file_infos.clone()
         );
         self.flush_check_point_msg_with_state(LoadDataWorkerState::AddingChunks)?;
@@ -336,7 +347,10 @@ impl LocalFileCheckPointStorage {
         self.check_point_msg
             .local_file_infos
             .retain(|item| item.path != path);
-        info!("[check point store] remove local file info {:?}", path);
+        info!(
+            "{} [check point store] remove local file info {:?}",
+            self.check_point_msg.task_id, path
+        );
         self.flush_check_point_msg_with_state(LoadDataWorkerState::AddingChunks)?;
         Ok(())
     }
@@ -364,7 +378,8 @@ impl LocalFileCheckPointStorage {
         let cp = self.check_point_msg.clone();
         let duplicated_entries_size = cp.duplicated_entries.len();
         info!(
-            "[check point store] check point context:{:?},duplicated_entries_size:{},sst_metas.len():{},",
+            "{} [check point store] check point context:{:?},duplicated_entries_size:{},sst_metas.len():{},",
+            self.check_point_msg.task_id,
             cp,
             duplicated_entries_size,
             cp.sst_metas.len()
@@ -375,7 +390,8 @@ impl LocalFileCheckPointStorage {
         // When restart tikv worker, it need read check point msg from storage.
         if !LocalFileCheckPointStorage::is_path_exists(self.data_path.clone()) {
             info!(
-                "[check point store] loaded file not exists {},",
+                "{} [check point store] loaded file not exists {},",
+                self.check_point_msg.task_id,
                 self.data_path
                     .clone()
                     .into_os_string()
@@ -392,21 +408,20 @@ impl LocalFileCheckPointStorage {
             };
 
             let check_point = LoadDataCheckPointCtx::new(task_ctx);
-            info!("[check point store] loaded check point:{:?},", check_point);
+            info!(
+                "{} [check point store] loaded check point:{:?},",
+                self.check_point_msg.task_id, check_point
+            );
             return check_point;
         }
 
         let file_data = LocalFileCheckPointStorage::read_file(self.get_file_path());
         let check_point = LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
-        info!("[check point store] loaded check point:{:?},", check_point);
+        info!(
+            "{} [check point store] loaded check point:{:?},",
+            self.check_point_msg.task_id, check_point
+        );
         check_point
-    }
-
-    pub fn get_sst_meta_from_map(&self, task_id: String) -> Option<Vec<SstMeta>> {
-        if let Some(ctx) = self.check_point_msgs.get(task_id.as_str()) {
-            return Some(ctx.sst_metas.clone());
-        }
-        None
     }
 }
 
