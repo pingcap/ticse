@@ -215,6 +215,10 @@ impl MasterKeyCore {
             symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text).unwrap();
         Ok(EncryptionKey::new(cipher_text, plain_text, key_ver))
     }
+
+    pub fn export(&self) -> Vec<u8> {
+        self.master_key.clone()
+    }
 }
 
 #[cfg(test)]
