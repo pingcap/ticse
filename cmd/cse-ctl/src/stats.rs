@@ -12,11 +12,7 @@ use std::{
 use bytes::Buf;
 use chrono::DateTime;
 use clap::Args;
-use engine_traits::GetObjectOptions;
-use kvengine::{
-    dfs,
-    dfs::{DFSConfig, Dfs, S3Fs},
-};
+use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use kvproto::metapb::Store;
 use native_br::{
     common::{create_pd_client, get_all_stores_except_tiflash},
@@ -27,6 +23,29 @@ use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use tikv_util::{box_err, error, info};
 use tokio::sync::{mpsc::Sender, Semaphore};
 
+pub const STORAGE_SIZE_KB: f64 = 1024f64;
+pub const STORAGE_SIZE_MB: f64 = 1024f64 * 1024f64;
+pub const STORAGE_SIZE_GB: f64 = 1024f64 * 1024f64 * 1024f64;
+pub const STORAGE_SIZE_TB: f64 = 1024f64 * 1024f64 * 1024f64 * 1024f64;
+pub const STORAGE_SIZE_PB: f64 = 1024f64 * 1024f64 * 1024f64 * 1024f64 * 1024f64;
+
+pub fn format_size(size: u64) -> String {
+    let size = size as f64;
+    if size > STORAGE_SIZE_PB {
+        format!("{:.1} PB", size / STORAGE_SIZE_PB)
+    } else if size > STORAGE_SIZE_TB {
+        format!("{:.1} TB", size / STORAGE_SIZE_TB)
+    } else if size > STORAGE_SIZE_GB {
+        format!("{:.1} GB", size / STORAGE_SIZE_GB)
+    } else if size > STORAGE_SIZE_MB {
+        format!("{:.1} MB", size / STORAGE_SIZE_MB)
+    } else if size > STORAGE_SIZE_KB {
+        format!("{:.1} KB", size / STORAGE_SIZE_KB)
+    } else {
+        format!("{:.0} B", size)
+    }
+}
+
 #[derive(Args)]
 pub struct StatsArgs {
     /// The path of the config file.
@@ -34,14 +53,8 @@ pub struct StatsArgs {
     pub config: PathBuf,
 
     /// Concurrently do s3 requests.
-    #[clap(long, default_value = "50")]
+    #[clap(long, default_value = "32")]
     pub concurrency: usize,
-    /// Stats all files.
-    #[clap(long)]
-    pub all: bool,
-    /// Stats SST files.
-    #[clap(long)]
-    pub sst: bool,
 
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
@@ -70,23 +83,15 @@ pub(crate) fn execute_stats(arg: StatsArgs) {
         config.dfs.s3_bucket,
     );
 
-    let mut stats_worker = StatsWorker::new(pd_client, s3fs, arg.concurrency, arg.all, arg.sst);
+    let mut stats_worker = StatsWorker::new(pd_client, s3fs, arg.concurrency);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let mut stats = || -> Result<()> {
-        if stats_worker.all {
-            if stats_worker.sst {
-                runtime.block_on(stats_worker.stats_all_sst_files())?;
-                return Ok(());
-            }
-            runtime.block_on(stats_worker.stats_all_files())?;
-            return Ok(());
-        }
         stats_worker.collect_valid_files()?;
-        runtime.block_on(stats_worker.stats_in_used_files())?;
+        runtime.block_on(stats_worker.stats_files())?;
         Ok(())
     };
     if let Err(err) = stats() {
@@ -136,25 +141,77 @@ struct StatsWorker {
     s3fs: S3Fs,
     valid_files: Arc<HashSet<u64>>,
     concurrency: usize,
-    all: bool,
-    sst: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Copy, Clone)]
+struct StatContent {
+    num_of_objs: u64,
+    storage: u64,
+}
+
+impl StatContent {
+    fn add(&mut self, storage: u64) {
+        self.num_of_objs += 1;
+        self.storage += storage;
+    }
+
+    fn append(&mut self, stat_content: StatContent) {
+        self.num_of_objs += stat_content.num_of_objs;
+        self.storage += stat_content.storage;
+    }
+}
+
+impl fmt::Display for StatContent {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "[{} / {}]", self.num_of_objs, format_size(self.storage))
+    }
+}
+
+#[derive(Default, Copy, Clone)]
 struct ObjectStat {
-    checked: usize,
-    in_a_day: usize,
-    in_a_week: usize,
-    in_a_month: usize,
-    in_three_months: usize,
-    more_than_three_months: usize,
+    checked: StatContent,
+    in_a_day: StatContent,
+    in_a_week: StatContent,
+    in_a_month: StatContent,
+    in_three_months: StatContent,
+    more_than_three_months: StatContent,
+}
+
+impl ObjectStat {
+    fn add(&mut self, duration: chrono::Duration, storage: u64) {
+        if duration < chrono::Duration::days(1) {
+            self.in_a_day.add(storage);
+        }
+        if duration < chrono::Duration::days(7) {
+            self.in_a_week.add(storage);
+        }
+        if duration < chrono::Duration::days(30) {
+            self.in_a_month.add(storage);
+        }
+        if duration < chrono::Duration::days(90) {
+            self.in_three_months.add(storage);
+        } else {
+            self.more_than_three_months.add(storage);
+        }
+        self.checked.add(storage);
+    }
+
+    fn append(&mut self, object_stat: ObjectStat) {
+        self.in_a_day.append(object_stat.in_a_day);
+        self.in_a_week.append(object_stat.in_a_week);
+        self.in_a_month.append(object_stat.in_a_month);
+        self.in_three_months.append(object_stat.in_three_months);
+        self.more_than_three_months
+            .append(object_stat.more_than_three_months);
+        self.checked.append(object_stat.checked);
+    }
 }
 
 impl fmt::Display for ObjectStat {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} files checked, {} files in a day, {} in a week, {} files in a month, {} files in three months, {} files more than three months",
+            "{} checked, {} in a day, {} in a week, {} in a month, {} in three months, {} more than three months",
             self.checked,
             self.in_a_day,
             self.in_a_week,
@@ -165,15 +222,36 @@ impl fmt::Display for ObjectStat {
     }
 }
 
+#[derive(Default, Copy, Clone)]
+struct Stats {
+    all_stat: ObjectStat,
+    sst_stat: ObjectStat,
+    in_used_sst_stat: ObjectStat,
+    wal_stat: ObjectStat,
+    rlog_stat: ObjectStat,
+    meta_stat: ObjectStat,
+    pack_stat: ObjectStat,
+}
+
+impl Stats {
+    fn append(&mut self, stats: Stats) {
+        self.all_stat.append(stats.all_stat);
+        self.sst_stat.append(stats.sst_stat);
+        self.in_used_sst_stat.append(stats.in_used_sst_stat);
+        self.wal_stat.append(stats.wal_stat);
+        self.rlog_stat.append(stats.rlog_stat);
+        self.meta_stat.append(stats.meta_stat);
+        self.pack_stat.append(stats.pack_stat);
+    }
+}
+
 impl StatsWorker {
-    fn new(pd: Arc<RpcClient>, s3fs: S3Fs, concurrency: usize, all: bool, sst: bool) -> Self {
+    fn new(pd: Arc<RpcClient>, s3fs: S3Fs, concurrency: usize) -> Self {
         Self {
             pd,
             s3fs,
             valid_files: Arc::new(HashSet::default()),
             concurrency,
-            all,
-            sst,
         }
     }
 
@@ -235,94 +313,73 @@ impl StatsWorker {
         Ok(serde_json::from_slice(body.chunk()).unwrap())
     }
 
-    async fn stats_all_files(&self) -> Result<()> {
-        let mut stat = ObjectStat::default();
-        let mut start_after = String::default();
-        loop {
-            info!("loop start: {}", start_after);
-            let (files, _, next_start_after) =
-                self.s3fs.list(start_after.as_str(), None, None).await?;
-            info!("listed {} files", files.len());
-            for obj in files {
-                let last_modified: DateTime<chrono::Utc> =
-                    DateTime::parse_from_rfc3339(&obj.last_modified)
-                        .expect("parse last_modified")
-                        .into();
-                let duration = chrono::Utc::now() - last_modified;
-                if duration < chrono::Duration::days(1) {
-                    stat.in_a_day += 1;
-                } else if duration < chrono::Duration::days(7) {
-                    stat.in_a_week += 1;
-                } else if duration < chrono::Duration::days(30) {
-                    stat.in_a_month += 1;
-                } else if duration < chrono::Duration::days(90) {
-                    stat.in_three_months += 1;
-                } else {
-                    stat.more_than_three_months += 1;
-                }
-                stat.checked += 1;
-            }
-            if let Some(next_start_after) = next_start_after {
-                start_after = next_start_after;
-            } else {
-                break;
-            }
-        }
-        info!("finished: all files valid, {}", stat);
-        Ok(())
-    }
-
-    async fn stats_all_sst_files(&self) -> Result<()> {
-        let (tx, mut rx) =
-            tokio::sync::mpsc::channel::<(String, Result<ObjectStat>)>(self.concurrency);
+    async fn stats_files(&self) -> Result<()> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, Result<Stats>)>(self.concurrency);
         let sema = Arc::new(Semaphore::new(self.concurrency));
 
-        let mut stat = ObjectStat::default();
+        let mut stats = Stats::default();
 
-        for idx in 0u8..=255 {
-            let prefix = format!("{:02x}/", idx);
-            self.spawn_stats_all_sst_files_with_prefix(prefix, tx.clone(), sema.clone());
+        let start_time = Instant::now();
+        let prefixes = self
+            .s3fs
+            .list_folders("", None)
+            .await
+            .map_err(|e| Error::DfsError(e))?;
+        let prefixes_len = prefixes.len();
+        let strip_prefix = format!("{}/", self.s3fs.get_prefix());
+        for prefix in prefixes {
+            let prefix = prefix.strip_prefix(&strip_prefix).unwrap().to_owned();
+            self.spawn_stats_files_with_prefix(prefix, tx.clone(), sema.clone());
         }
-        for _ in 0u8..=255 {
+        for _ in 0..prefixes_len {
             let (prefix, result) = rx.recv().await.unwrap();
             if let Err(e) = result {
                 error!("{} result error: {:?}", prefix, e);
                 return Err(e);
             }
-            let stat_with_prefix = result.unwrap();
-            stat.in_a_day += stat_with_prefix.in_a_day;
-            stat.in_a_week += stat_with_prefix.in_a_week;
-            stat.in_a_month += stat_with_prefix.in_a_month;
-            stat.in_three_months += stat_with_prefix.in_three_months;
-            stat.more_than_three_months += stat_with_prefix.more_than_three_months;
-            stat.checked += stat_with_prefix.checked;
+            let stats_with_prefix = result.unwrap();
+            stats.append(stats_with_prefix);
         }
+        let elapsed = start_time.elapsed();
 
-        info!("finished: all sst files valid, {}", stat);
+        info!(
+            "finished in {:?}: all files valid, {}",
+            elapsed, stats.all_stat
+        );
+        info!("finished: sst files valid, {}", stats.sst_stat);
+        info!(
+            "finished: {} in-used sst files valid, {}",
+            self.valid_files.len(),
+            stats.in_used_sst_stat
+        );
+        info!("finished: wal files valid, {}", stats.wal_stat);
+        info!("finished: rlog files valid, {}", stats.rlog_stat);
+        info!("finished: meta files valid, {}", stats.meta_stat);
+        info!("finished: pack files valid, {}", stats.pack_stat);
         Ok(())
     }
 
-    fn spawn_stats_all_sst_files_with_prefix(
+    fn spawn_stats_files_with_prefix(
         &self,
         prefix: String,
-        tx: Sender<(String, Result<ObjectStat>)>,
+        tx: Sender<(String, Result<Stats>)>,
         sema: Arc<Semaphore>,
     ) {
         let stats_worker = self.clone();
         self.s3fs.get_runtime().spawn(async move {
             let permit = sema.acquire().await.unwrap();
-            let res = stats_worker
-                .stats_all_sst_files_with_prefix(prefix.clone())
-                .await;
+            let res = stats_worker.stats_files_with_prefix(prefix.clone()).await;
             drop(permit);
             let _ = tx.send((prefix, res)).await;
             Ok::<(), String>(())
         });
     }
 
-    async fn stats_all_sst_files_with_prefix(&self, prefix: String) -> Result<ObjectStat> {
-        let mut stat = ObjectStat::default();
+    async fn stats_files_with_prefix(&self, prefix: String) -> Result<Stats> {
+        let mut stats = Stats::default();
         let mut start_after = "".to_string();
+        let start_time = Instant::now();
+        info!("stats files with prefix: {}", prefix);
         loop {
             info!("loop start: {}", start_after);
             let (files, _, next_start_after) = self
@@ -331,34 +388,28 @@ impl StatsWorker {
                 .await
                 .map_err(|e| Error::DfsError(e))?;
             info!("listed {} files", files.len());
-            let file_objs = files
-                .into_iter()
-                .filter_map(|obj| {
-                    if self.sst {
-                        self.s3fs.try_parse_file_id(&obj.key).map(|_file_id| obj)
-                    } else {
-                        Some(obj)
-                    }
-                })
-                .collect::<Vec<_>>();
-            for obj in file_objs {
+            for obj in files {
+                let size = obj.size;
                 let last_modified: DateTime<chrono::Utc> =
                     DateTime::parse_from_rfc3339(&obj.last_modified)
                         .expect("parse last_modified")
                         .into();
                 let duration = chrono::Utc::now() - last_modified;
-                if duration < chrono::Duration::days(1) {
-                    stat.in_a_day += 1;
-                } else if duration < chrono::Duration::days(7) {
-                    stat.in_a_week += 1;
-                } else if duration < chrono::Duration::days(30) {
-                    stat.in_a_month += 1;
-                } else if duration < chrono::Duration::days(90) {
-                    stat.in_three_months += 1;
-                } else {
-                    stat.more_than_three_months += 1;
+                if obj.key.ends_with(".wal") {
+                    stats.wal_stat.add(duration, size);
+                } else if obj.key.ends_with(".rlog") {
+                    stats.rlog_stat.add(duration, size);
+                } else if obj.key.ends_with(".meta") {
+                    stats.meta_stat.add(duration, size);
+                } else if obj.key.ends_with(".pack") {
+                    stats.pack_stat.add(duration, size);
+                } else if let Some(file_id) = self.s3fs.try_parse_file_id(&obj.key) {
+                    if self.valid_files.contains(&file_id) {
+                        stats.in_used_sst_stat.add(duration, size);
+                    }
+                    stats.sst_stat.add(duration, size);
                 }
-                stat.checked += 1;
+                stats.all_stat.add(duration, size);
             }
             if let Some(next_start_after) = next_start_after {
                 start_after = next_start_after;
@@ -366,84 +417,35 @@ impl StatsWorker {
                 break;
             }
         }
+        let elapsed = start_time.elapsed();
         info!(
-            "finished: all sst files with prefix {} valid, {}",
-            prefix, stat
+            "finished in {:?}: all files with prefix {} valid, {}",
+            elapsed, prefix, stats.all_stat
         );
-        Ok(stat)
-    }
-
-    async fn stats_in_used_files(&self) -> Result<()> {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, Result<Option<dfs::ObjectContent>>)>(
-            self.concurrency,
-        );
-        let sema = Arc::new(Semaphore::new(self.concurrency));
-
-        let mut stat = ObjectStat::default();
-
-        for file_id in self.valid_files.iter() {
-            self.spawn_head_file_task(tx.clone(), sema.clone(), *file_id);
-        }
-        for _ in 0..self.valid_files.len() {
-            let (file_id, result) = rx.recv().await.unwrap();
-            if let Err(e) = result {
-                error!("{} result error: {:?}", file_id, e);
-                return Err(e);
-            }
-            if let Some(obj) = result.unwrap() {
-                info!(
-                    "file_id {}, key {}, last_modified {}, storage_class {}, length {}",
-                    file_id, obj.key, obj.last_modified, obj.storage_class, obj.length
-                );
-                let last_modified: DateTime<chrono::Utc> =
-                    DateTime::parse_from_rfc2822(&obj.last_modified)
-                        .expect("parse last_modified")
-                        .into();
-                let duration = chrono::Utc::now() - last_modified;
-                if duration < chrono::Duration::days(1) {
-                    stat.in_a_day += 1;
-                } else if duration < chrono::Duration::days(7) {
-                    stat.in_a_week += 1;
-                } else if duration < chrono::Duration::days(30) {
-                    stat.in_a_month += 1;
-                } else if duration < chrono::Duration::days(90) {
-                    stat.in_three_months += 1;
-                } else {
-                    stat.more_than_three_months += 1;
-                }
-            }
-            stat.checked += 1;
-        }
-
         info!(
-            "finished: {} in used files valid, {}",
-            self.valid_files.len(),
-            stat
+            "finished: sst files with prefix {} valid, {}",
+            prefix, stats.sst_stat
         );
-        Ok(())
-    }
-
-    fn spawn_head_file_task(
-        &self,
-        tx: Sender<(u64, Result<Option<dfs::ObjectContent>>)>,
-        sema: Arc<Semaphore>,
-        file_id: u64,
-    ) {
-        let stats_worker = self.clone();
-        self.s3fs.get_runtime().spawn(async move {
-            let permit = sema.acquire().await.unwrap();
-            let res = stats_worker
-                .s3fs
-                .head_object(
-                    stats_worker.s3fs.file_key(file_id),
-                    file_id.to_string(),
-                    GetObjectOptions::default(),
-                )
-                .await
-                .map_err(|e| Error::DfsError(e));
-            drop(permit);
-            let _ = tx.send((file_id, res)).await;
-            Ok::<(), String>(())
-        });
+        info!(
+            "finished: in-used sst files with prefix {} valid, {}",
+            prefix, stats.in_used_sst_stat
+        );
+        info!(
+            "finished: wal files with prefix {} valid, {}",
+            prefix, stats.wal_stat
+        );
+        info!(
+            "finished: rlog files with prefix {} valid, {}",
+            prefix, stats.rlog_stat
+        );
+        info!(
+            "finished: meta files with prefix {} valid, {}",
+            prefix, stats.meta_stat
+        );
+        info!(
+            "finished: pack files with prefix {} valid, {}",
+            prefix, stats.pack_stat
+        );
+        Ok(stats)
     }
 }

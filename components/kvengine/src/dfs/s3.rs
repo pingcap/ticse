@@ -325,6 +325,57 @@ impl S3FsCore {
         }
     }
 
+    pub async fn list_folders(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+    ) -> crate::dfs::Result<Vec<String>> {
+        let prefix = format!("{}/{}", self.prefix.clone(), prefix);
+        let delimiter = delimiter.unwrap_or("/");
+        let mut retry_cnt = 0;
+        loop {
+            let mut req = self.new_request("GET", "");
+            let mut params = Params::new();
+            params.put("list-type", "2");
+            params.put("start-after", &prefix);
+            params.put("prefix", &prefix);
+            params.put("delimiter", delimiter);
+            req.set_params(params);
+            let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
+            if result.is_ok() {
+                let response = result.unwrap();
+                let body_res = self.read_body(response).await;
+                if body_res.is_ok() {
+                    let body = body_res.unwrap();
+                    let body_str = body.to_str().unwrap();
+                    let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
+                    let prefixes = list
+                        .common_prefixes
+                        .into_iter()
+                        .map(|p| p.prefix)
+                        .collect::<Vec<_>>();
+                    return Ok(prefixes);
+                } else {
+                    result = Err(body_res.unwrap_err().into());
+                }
+            }
+            let err = result.unwrap_err();
+            if self.is_err_not_found(&err) {
+                return Ok(vec![]);
+            } else if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
+                retry_cnt += 1;
+                let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                continue;
+            }
+            error!(
+                "failed to list folders prefix {}, reach max retry count {}, err {:?}",
+                prefix, MAX_RETRY_COUNT, err,
+            );
+            return Err(err.into());
+        }
+    }
+
     pub async fn is_removed(&self, file_id: u64) -> Result<bool, dfs::Error> {
         let mut retry_cnt = 0;
         loop {
@@ -369,42 +420,22 @@ impl S3FsCore {
         }
     }
 
-    pub async fn head_object(
-        &self,
-        key: String,
-        file_name: String,
-        opts: GetObjectOptions,
-    ) -> Result<Option<ObjectContent>, dfs::Error> {
+    pub async fn exist(&self, key: String, file_name: String) -> Result<bool, dfs::Error> {
         let mut retry_cnt = 0;
         loop {
-            let mut req = self.new_request("HEAD", &key);
-            if !opts.is_full_range() {
-                req.add_header("Range", &format!("bytes={}", opts.range_string()));
-            }
+            let req = self.new_request("HEAD", &key);
             let result = self.dispatch(req, HeadObjectError::from_response).await;
             if result.is_ok() {
-                let mut object_content = ObjectContent::default();
-                object_content.key = key;
-                let headers = result.unwrap().resp.headers;
-                if let Some(v) = headers.get("Last-Modified") {
-                    object_content.last_modified = v.to_string();
-                };
-                if let Some(v) = headers.get("Content-Length") {
-                    object_content.length = v.parse::<u64>().unwrap();
-                };
-                if let Some(v) = headers.get("x-amz-storage-class") {
-                    object_content.storage_class = v.to_string();
-                };
-                return Ok(Some(object_content));
+                return Ok(true);
             }
             let err = result.unwrap_err();
             if let RusotoError::Service(HeadObjectError::NoSuchKey(err_msg)) = &err {
                 warn!("file {} not exist, err msg {}", &file_name, err_msg);
-                return Ok(None);
+                return Ok(false);
             }
             if self.is_err_not_found(&err) {
                 warn!("file {} not exist, err {}", &file_name, err.to_string());
-                return Ok(None);
+                return Ok(false);
             }
             if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
             {
@@ -416,12 +447,6 @@ impl S3FsCore {
             }
             return Err(dfs::Error::S3(err.to_string()));
         }
-    }
-
-    pub async fn exist(&self, key: String, file_name: String) -> Result<bool, dfs::Error> {
-        self.head_object(key, file_name, GetObjectOptions::default())
-            .await
-            .map(|object_content| object_content.is_some())
     }
 
     fn new_request(&self, method: &str, key: &str) -> SignedRequest {
@@ -953,6 +978,7 @@ impl Dfs for S3Fs {
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ListObjects {
+    pub common_prefixes: Vec<CommonPrefix>,
     pub contents: Vec<ListObjectContent>,
     pub is_truncated: bool,
 }
@@ -960,11 +986,8 @@ pub struct ListObjects {
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
-pub struct ObjectContent {
-    pub key: String,
-    pub last_modified: String,
-    pub storage_class: String,
-    pub length: u64, // in bytes.
+pub struct CommonPrefix {
+    pub prefix: String,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
