@@ -30,9 +30,9 @@ pub fn init_task(
         key_prefix: vec![],
         encryption_key: None,
     };
-    let check_point_msg = LoadDataCheckPointCtx::new(task_ctx.clone());
+    let check_point_ctx = LoadDataCheckPointCtx::new(task_ctx.clone());
 
-    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, check_point_msg);
+    let mut worker = LoadTaskWorker::new(config, ctx, task_ctx, check_point_ctx);
     let scheduler = worker.get_scheduler();
     let worker_handle = std::thread::spawn(move || {
         worker.run();

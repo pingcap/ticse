@@ -266,19 +266,19 @@ impl LoadDataManager {
 
     fn init_task_by_check_point_file(&self, path: PathBuf) {
         let file_data = LocalFileCheckPointStorage::read_file(path);
-        let mut check_point_msg =
+        let mut check_point_ctx =
             LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
-        check_point_msg.set_is_recover(true);
+        check_point_ctx.set_is_recover(true);
         info!(
             "[check point] try recover task from checkpoint, file exists {}",
             file_data
         );
-        self.exec_task_by_check_point(check_point_msg.clone());
+        self.exec_task_by_check_point(check_point_ctx.clone());
 
-        if check_point_msg.get_state() >= BuildingSst {
+        if check_point_ctx.get_state() >= BuildingSst {
             self.build(
-                check_point_msg.get_task_id().as_str(),
-                LoadDataManager::compression_num_to_str(check_point_msg.clone().get_compression()),
+                check_point_ctx.get_task_id().as_str(),
+                LoadDataManager::compression_num_to_str(check_point_ctx.clone().get_compression()),
             );
         }
     }
@@ -322,11 +322,11 @@ impl LoadDataManager {
         self.running_tasks.contains_key(task_id)
     }
 
-    pub(crate) fn exec_task_by_check_point(&self, check_point_msg: LoadDataCheckPointCtx) {
+    pub(crate) fn exec_task_by_check_point(&self, check_point_ctx: LoadDataCheckPointCtx) {
         let task_context = TaskContext {
-            task_id: check_point_msg.get_task_id(),
-            start_ts: check_point_msg.get_start_ts(),
-            commit_ts: check_point_msg.get_commit_ts(),
+            task_id: check_point_ctx.get_task_id(),
+            start_ts: check_point_ctx.get_start_ts(),
+            commit_ts: check_point_ctx.get_commit_ts(),
             inner_key_off: None,
             key_prefix: vec![],
             encryption_key: None,
@@ -335,7 +335,7 @@ impl LoadDataManager {
             self.config.clone(),
             self.ctx.clone(),
             task_context.clone(),
-            check_point_msg,
+            check_point_ctx,
         );
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
