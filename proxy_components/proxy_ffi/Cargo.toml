@@ -27,6 +27,7 @@ kvengine = { path = "../../components/kvengine" }
 kvenginepb = { path = "../../components/kvenginepb" }
 kvproto = { workspace = true }
 lazy_static = "1.3"
+pd_client = { workspace = true, default-features = false }
 protobuf = { version = "2.8", features = ["bytes"] }
 raftstore = { workspace = true, default-features = false }
 slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }

@@ -16,6 +16,7 @@ mod config;
 pub mod errors;
 use std::{cmp::Ordering, ops::Deref, sync::Arc, time::Duration};
 
+use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::future::BoxFuture;
 use kvproto::{
     metapb, pdpb,
@@ -497,6 +498,10 @@ pub trait PdClient: Send + Sync {
 
     /// Region's Leader uses this to report buckets to PD.
     fn report_region_buckets(&self, _bucket_stat: &BucketStat, _period: Duration) -> PdFuture<()> {
+        unimplemented!();
+    }
+
+    fn get_keyspace_encryption(&self, _keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
         unimplemented!();
     }
 }

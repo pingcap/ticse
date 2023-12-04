@@ -5,8 +5,9 @@ use std::sync::{
     Arc, RwLock,
 };
 
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::MasterKey;
 use encryption::DataKeyManager;
+use pd_client::RpcClient;
 
 use super::{
     interfaces_ffi::{ConstRawVoidPtr, RaftProxyStatus, RaftStoreProxyPtr},
@@ -24,6 +25,7 @@ pub struct RaftStoreProxy {
     pub cloud_helper: CloudHelper,
     pub master_key: Option<MasterKey>,
     proxy_config_str: String,
+    pub pd_client: Option<Arc<RpcClient>>,
 }
 
 impl RaftStoreProxy {
@@ -35,6 +37,7 @@ impl RaftStoreProxy {
         dfs: Arc<dyn kvengine::dfs::Dfs>,
         master_key: Option<MasterKey>,
         proxy_config_str: String,
+        pd_client: Option<Arc<RpcClient>>,
     ) -> Self {
         RaftStoreProxy {
             status,
@@ -44,6 +47,7 @@ impl RaftStoreProxy {
             cloud_helper: CloudHelper::new(dfs),
             master_key,
             proxy_config_str,
+            pd_client,
         }
     }
 }
@@ -103,6 +107,14 @@ impl RaftStoreProxyFFI for RaftStoreProxy {
 
     fn maybe_key_manager(&self) -> &Option<Arc<DataKeyManager>> {
         &self.key_manager
+    }
+
+    fn maybe_pd_client(&self) -> &Option<Arc<RpcClient>> {
+        &self.pd_client
+    }
+
+    fn maybe_master_key(&self) -> &Option<MasterKey> {
+        &self.master_key
     }
 
     fn set_status(&mut self, s: RaftProxyStatus) {

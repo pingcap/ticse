@@ -10,8 +10,10 @@ use std::{
     time,
 };
 
+use cloud_encryption::MasterKey;
 use encryption::DataKeyManager;
 use kvproto::kvrpcpb;
+use pd_client::RpcClient;
 use protobuf::Message;
 
 use super::{
@@ -46,6 +48,8 @@ pub trait RaftStoreProxyFFI: Sync {
     fn set_status(&mut self, s: RaftProxyStatus);
     fn maybe_key_manager(&self) -> &Option<Arc<DataKeyManager>>;
     fn maybe_read_index_client(&self) -> &Option<Box<dyn read_index_helper::ReadIndex>>;
+    fn maybe_pd_client(&self) -> &Option<Arc<RpcClient>>;
+    fn maybe_master_key(&self) -> &Option<MasterKey>;
     // Only for test.
     fn set_read_index_client(&mut self, _: Option<Box<dyn read_index_helper::ReadIndex>>);
     // fn get_value_cf<F>(&self, cf: &str, key: &[u8], cb: F)
@@ -106,9 +110,9 @@ pub extern "C" fn ffi_notify_compact_log(
 }
 
 unsafe extern "C" fn ffi_get_cluster_raftstore_version(
-    proxy_ptr: RaftStoreProxyPtr,
-    refresh_strategy: u8,
-    timeout_ms: i64,
+    _proxy_ptr: RaftStoreProxyPtr,
+    _refresh_strategy: u8,
+    _timeout_ms: i64,
 ) -> RaftstoreVer {
     RaftstoreVer::V1
 }

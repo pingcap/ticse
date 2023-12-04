@@ -1065,6 +1065,7 @@ name = "cloud_encryption"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "derive_more",
  "hmac",
  "openssl",
  "rand 0.8.5",
@@ -3106,7 +3107,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-7.0-serverless#6ef62791545c31a9b473e1f916810d6121a2289d"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-6.6-keyspace#6c1d2027bc8c279ebddea0f0d1dfdca7d0604716"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
@@ -4205,6 +4206,7 @@ checksum = "c5d65c4d95931acda4498f675e332fcbdc9a06705cd07086c510e9b6009cd1c1"
 name = "pd_client"
 version = "0.1.0"
 dependencies = [
+ "cloud_encryption",
  "collections",
  "error_code",
  "fail",
@@ -4220,6 +4222,7 @@ dependencies = [
  "semver 0.10.0",
  "serde",
  "serde_derive",
+ "serde_json",
  "slog",
  "slog-global",
  "thiserror",
@@ -4746,6 +4749,7 @@ dependencies = [
  "kvenginepb",
  "kvproto",
  "lazy_static",
+ "pd_client",
  "protobuf",
  "raftstore",
  "slog",

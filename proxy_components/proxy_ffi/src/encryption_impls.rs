@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use engine_traits::{EncryptionKeyManager, EncryptionMethod, FileEncryptionInfo};
+use pd_client::PdClient;
 
 use super::{
     get_engine_store_server_helper,
@@ -161,6 +162,33 @@ pub extern "C" fn ffi_handle_link_file(
                     |_| FileEncryptionInfoRaw::new(FileEncryptionRes::Ok),
                 )
             },
+        )
+    }
+}
+
+pub extern "C" fn ffi_get_keyspace_encryption(
+    proxy_ptr: RaftStoreProxyPtr,
+    keyspace_id: u32,
+) -> bool {
+    unsafe {
+        proxy_ptr
+            .as_ref()
+            .maybe_pd_client()
+            .as_ref()
+            .map_or(false, |pd_client| {
+                pd_client
+                    .as_ref()
+                    .get_keyspace_encryption(keyspace_id)
+                    .map_or(false, |x| x.enabled)
+            })
+    }
+}
+
+pub extern "C" fn ffi_get_master_key(proxy_ptr: RaftStoreProxyPtr) -> RawCppStringPtr {
+    unsafe {
+        proxy_ptr.as_ref().maybe_master_key().as_ref().map_or(
+            get_engine_store_server_helper().gen_cpp_string(b""),
+            |master_key| get_engine_store_server_helper().gen_cpp_string(&master_key.export()),
         )
     }
 }

@@ -330,10 +330,7 @@ pub fn is_whole_keyspace_range(mut start: &[u8], mut end: &[u8]) -> bool {
 mod tests {
     use txn_types::{Key, TimeStamp};
 
-    use crate::{
-        api_v2::{is_whole_keyspace_range, TXN_KEY_PREFIX},
-        ApiV2, KvFormat, RawValue,
-    };
+    use crate::{api_v2::is_whole_keyspace_range, ApiV2, KvFormat, RawValue};
 
     #[test]
     fn test_key_decode_err() {
