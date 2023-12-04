@@ -323,8 +323,9 @@ impl WalWriter {
 
         let filename = wal_file_name(&self.dir, epoch_id);
         let file = if self.is_async {
-            // Must not use Direct I/O for async writer, as readers is not using Direct I/O
-            // and will get incomplete data.
+            // Must not use Direct I/O for async writer.
+            // Otherwise readers (`Worker` & `ObjectStorageWorker`) using buffer I/O would
+            // get incomplete data.
             let flag = libc::O_DSYNC;
             OpenOptions::new()
                 .read(true)
