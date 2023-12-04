@@ -283,7 +283,7 @@ impl LoadDataManager {
     }
 
     pub fn init_task_by_check_point_files(&self) {
-        let check_point_dir = LocalFileCheckPointStorage::get_load_data_check_point_file_path();
+        let check_point_dir = LocalFileCheckPointStorage::get_check_point_file_dir();
         if !LocalFileCheckPointStorage::is_path_exists(check_point_dir.clone()) {
             return;
         }

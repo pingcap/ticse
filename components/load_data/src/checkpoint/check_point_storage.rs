@@ -20,7 +20,7 @@ use crate::{
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
-pub const CHECKPOINT_PATH_PREFIX: &str = "load_data_checkpoint";
+pub const CHECKPOINT_FILE_DIR: &str = "load_data_checkpoint";
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
 }
@@ -134,8 +134,8 @@ pub struct LocalFileCheckPointStorage {
 }
 
 impl LocalFileCheckPointStorage {
-    pub fn get_load_data_check_point_file_path() -> PathBuf {
-        return Path::new(CHECKPOINT_PATH_PREFIX).to_path_buf();
+    pub fn get_check_point_file_dir() -> PathBuf {
+        return Path::new(CHECKPOINT_FILE_DIR).to_path_buf();
     }
 
     pub fn get_file_name() -> String {
@@ -149,12 +149,10 @@ impl LocalFileCheckPointStorage {
         check_point_msg: LoadDataCheckPointCtx,
         state: Arc<Mutex<LoadDataWorkerState>>,
     ) -> Result<Self> {
-        let data_path = LocalFileCheckPointStorage::get_load_data_check_point_file_path();
+        let data_path = LocalFileCheckPointStorage::get_check_point_file_dir();
         let file_name =
             LocalFileCheckPointStorage::get_file_name_by_taskid(check_point_msg.clone().task_id);
-        if !LocalFileCheckPointStorage::is_path_exists(
-            LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
-        ) {
+        if !LocalFileCheckPointStorage::is_path_exists(data_path.clone()) {
             LocalFileCheckPointStorage::init_data_dir(data_path.clone())?;
         }
 
@@ -185,7 +183,7 @@ impl LocalFileCheckPointStorage {
         let _lock = FILE_LOCK.lock();
 
         if !LocalFileCheckPointStorage::is_path_exists(
-            LocalFileCheckPointStorage::get_load_data_check_point_file_path(),
+            LocalFileCheckPointStorage::get_check_point_file_dir(),
         ) {
             LocalFileCheckPointStorage::init_data_dir(self.data_path.clone())?;
         }
@@ -371,6 +369,7 @@ impl LocalFileCheckPointStorage {
     pub fn flush_check_point_msg(&mut self) -> Result<()> {
         let value: Value = self.check_point_msg_to_binary().to_vec();
         self.write_atomic_file(value.as_slice())?;
+        self.print_log();
         Ok(())
     }
 
