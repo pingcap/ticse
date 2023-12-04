@@ -2,11 +2,12 @@
 
 use std::{
     fs,
-    io::{BufReader, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    io::{BufReader, Read},
+    path::PathBuf,
 };
 
 use bytes::{Buf, Bytes, BytesMut};
+use tikv_util::error;
 
 use crate::{
     worker::wal_file_name,
@@ -95,26 +96,6 @@ impl WalIterator {
         }
     }
 
-    pub(crate) fn read_speicified_batch(
-        &mut self,
-        dir: &Path,
-        offset: u64,
-    ) -> Result<bytes::Bytes> {
-        let filename = wal_file_name(dir, self.epoch_id);
-        let mut fd = fs::File::open(filename)?;
-        if offset > 0 {
-            fd.seek(SeekFrom::Start(offset))?;
-        }
-        self.offset = offset;
-        let mut reader: Box<dyn std::io::Read> = Box::new(BufReader::new(fd));
-        let header = WalHeader {
-            version: Version::V1, // set V1 to get raw bytes without decompression.
-            epoch_id: self.epoch_id,
-        };
-
-        self.read_batch(&mut reader, &header)
-    }
-
     pub(crate) fn check_wal_header(
         &mut self,
         reader: &mut Box<dyn std::io::Read>,
@@ -158,7 +139,10 @@ impl WalIterator {
         }
         if epoch_id != self.epoch_id {
             return Err(Error::Corruption {
-                msg: "epoch mismatch".to_owned(),
+                msg: format!(
+                    "epoch mismatch: header.epoch_id {} != self.epoch_id {}",
+                    epoch_id, self.epoch_id
+                ),
                 epoch_id,
                 offset: self.offset,
                 data: header_array.to_vec(),
@@ -166,7 +150,7 @@ impl WalIterator {
         }
         if length > MAX_BATCH_SIZE {
             return Err(Error::Corruption {
-                msg: "length mismatch".to_owned(),
+                msg: format!("length mismatch: length {}", length),
                 epoch_id,
                 offset: self.offset,
                 data: header_array.to_vec(),
@@ -179,7 +163,7 @@ impl WalIterator {
         let batch = &self.buf[..length];
         let actual_checksum = crc32c::crc32c(batch);
         if checksum != actual_checksum {
-            tikv_util::error!("read_batch:checksum mismatch";
+            error!("read_batch:checksum mismatch";
                 "epoch_id" => epoch_id,
                 "checksum" => checksum,
                 "actual_checksum" => actual_checksum,
@@ -188,11 +172,13 @@ impl WalIterator {
                 "remained_length" => remained_length,
                 "self.offset" => self.offset,
                 "header" => log_wrappers::hex_encode_upper(header_array),
-                "buf" => log_wrappers::hex_encode_upper(self.buf.chunk()),
                 "batch" => log_wrappers::hex_encode_upper(batch),
             );
             return Err(Error::Corruption {
-                msg: "checksum mismatch".to_owned(),
+                msg: format!(
+                    "checksum mismatch: header.checksum {:x}, batch.checksum {:x}",
+                    checksum, actual_checksum
+                ),
                 epoch_id,
                 offset: self.offset,
                 data: batch.to_vec(),

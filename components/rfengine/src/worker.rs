@@ -43,7 +43,6 @@ use crate::{
 const MAX_WAL_CHUNK_SIZE: u64 = 128 * 1024 * 1024;
 pub(crate) struct Worker {
     dir: PathBuf,
-    wal_sync_dir: Option<PathBuf>,
     manifest: Manifest,
     task_rx: Receiver<Task>,
     dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
@@ -56,7 +55,6 @@ pub(crate) struct Worker {
 impl Worker {
     pub(crate) fn new(
         dir: PathBuf,
-        wal_sync_dir: Option<PathBuf>,
         task_rx: Receiver<Task>,
         callback: Sender<Task>,
         manifest: Manifest,
@@ -95,7 +93,6 @@ impl Worker {
         };
         Self {
             dir,
-            wal_sync_dir,
             manifest,
             task_rx,
             dfs_worker_handle,
@@ -293,41 +290,11 @@ impl Worker {
         let timer = Instant::now_coarse();
         let mut batch = WriteBatch::default();
         let mut it = WalIterator::new(self.dir.clone(), epoch_id);
-        let res = it.iterate_batch(|data, _| {
+        it.iterate_batch(|data, _| {
             WalIterator::iterate_peer_batch(data, |region_batch| {
                 batch.merge_peer(region_batch);
             });
-        });
-        if let Err(Error::Corruption {
-            msg,
-            epoch_id,
-            offset,
-            data,
-            ..
-        }) = res
-        {
-            if let Some(wal_sync_dir) = self.wal_sync_dir.as_ref() {
-                let mut sync_it = WalIterator::new(wal_sync_dir.clone(), epoch_id);
-                match sync_it.read_speicified_batch(self.wal_sync_dir.as_deref().unwrap(), offset) {
-                    Ok(batch) => {
-                        info!("read_speicified_batch of sync wal";
-                            "batch" => log_wrappers::hex_encode_upper(batch.chunk()),
-                        );
-                    }
-                    Err(e) => {
-                        error!("read_speicified_batch of sync wal error"; "error" => ?e);
-                    }
-                }
-            }
-            panic!(
-                "compact: Corruption: {}, epoch_id {}, offet {}, corrupted_data {}",
-                msg,
-                epoch_id,
-                offset,
-                log_wrappers::hex_encode_upper(data)
-            );
-        }
-
+        })?;
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);
         let mut generated_files = 0;
@@ -738,7 +705,7 @@ impl RlogHeader {
     pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
         if buf.len() < Self::len() {
             return Err(Error::Corruption {
-                msg: "rlog header mismatch".to_owned(),
+                msg: format!("rlog header mismatch: len {}", buf.len()),
                 epoch_id: 0,
                 offset: 0,
                 data: buf.to_vec(),
@@ -747,7 +714,10 @@ impl RlogHeader {
         let magic_number = buf.get_u64_le();
         if magic_number != RLOG_MAGIC_NUMBER {
             return Err(Error::Corruption {
-                msg: "rlog magic number mismatch".to_owned(),
+                msg: format!(
+                    "rlog magic number mismatch: magic_number {:x}",
+                    magic_number
+                ),
                 epoch_id: 0,
                 offset: 0,
                 data: buf.to_vec(),
@@ -756,7 +726,7 @@ impl RlogHeader {
         let version = buf.get_u64_le();
         if version != RlogVersion::V1 as u64 {
             return Err(Error::Corruption {
-                msg: "rlog version mismatch".to_owned(),
+                msg: format!("rlog version mismatch: version {}", version),
                 epoch_id: 0,
                 offset: 0,
                 data: buf.to_vec(),
@@ -927,7 +897,6 @@ mod tests {
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let mut worker = Worker::new(
             tmp_path.to_path_buf(),
-            None,
             rx,
             tx,
             manifest,
@@ -1041,7 +1010,6 @@ mod tests {
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let mut worker = Worker::new(
             tmp_path.to_path_buf(),
-            None,
             rx,
             tx,
             manifest,

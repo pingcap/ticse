@@ -167,7 +167,7 @@ impl Version {
             1 => Ok(Version::V1),
             2 => Ok(Version::V2),
             _ => Err(Error::Corruption {
-                msg: format!("WAL version {:x} mismatch", version),
+                msg: format!("WAL version mismatch: version {:x}", version),
                 epoch_id: 0,
                 offset: 0,
                 data: vec![],
@@ -203,7 +203,7 @@ impl WalHeader {
     pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
         if buf.len() < Self::len() {
             return Err(Error::Corruption {
-                msg: "WAL header mismatch".to_owned(),
+                msg: format!("WAL header mismatch: len {}", buf.len()),
                 epoch_id: 0,
                 offset: 0,
                 data: buf.to_vec(),
@@ -212,7 +212,7 @@ impl WalHeader {
         let magic_number = buf.get_u64_le();
         if magic_number != WAL_MAGIC_NUMBER {
             return Err(Error::Corruption {
-                msg: "WAL magic number mismatch".to_owned(),
+                msg: format!("WAL magic number mismatch: magic_number {:x}", magic_number),
                 epoch_id: 0,
                 offset: 0,
                 data: buf.to_vec(),
@@ -233,7 +233,10 @@ pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
                 Ok(header) => {
                     if header.epoch_id != epoch_id {
                         return Err(Error::Corruption {
-                            msg: "WAL epoch id mismatch".to_owned(),
+                            msg: format!(
+                                "WAL epoch id mismatch: header.epoch_id {} != epoch_id {}",
+                                header.epoch_id, epoch_id
+                            ),
                             epoch_id,
                             offset: 0,
                             data: buf.to_vec(),
@@ -320,6 +323,8 @@ impl WalWriter {
 
         let filename = wal_file_name(&self.dir, epoch_id);
         let file = if self.is_async {
+            // Must not use Direct I/O for async writer, as readers is not using Direct I/O
+            // and will get incomplete data.
             let flag = libc::O_DSYNC;
             OpenOptions::new()
                 .read(true)

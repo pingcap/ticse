@@ -177,7 +177,7 @@ impl RfEngineCore {
         let dfs_worker_healthy = Arc::new(AtomicBool::new(true));
         let mut en = Self {
             dir: dir.to_owned(),
-            wal_sync_dir: wal_sync_dir.clone(),
+            wal_sync_dir,
             peers: Default::default(),
             dependants: Default::default(),
             writer: Mutex::new(writer),
@@ -229,7 +229,6 @@ impl RfEngineCore {
 
             let mut worker = Worker::new(
                 dir.to_owned(),
-                wal_sync_dir,
                 rx,
                 tx,
                 manifest,

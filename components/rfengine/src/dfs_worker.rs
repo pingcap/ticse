@@ -502,7 +502,7 @@ impl ChunkHeader {
     pub fn decode(mut buf: &[u8]) -> Result<Self> {
         if buf.len() < Self::len() {
             return Err(Error::Corruption {
-                msg: "chunk header mismatch".to_owned(),
+                msg: format!("chunk header mismatch: len {}", buf.len()),
                 epoch_id: 0,
                 offset: 0,
                 data: buf.to_vec(),
@@ -512,7 +512,7 @@ impl ChunkHeader {
         let version = ChunkVersion::from(buf.get_u32_le());
         if version != ChunkVersion::V1 {
             return Err(Error::Corruption {
-                msg: "chunk version mismatch".to_owned(),
+                msg: format!("chunk version mismatch: version {:?}", version),
                 epoch_id: 0,
                 offset: 0,
                 data: buf.to_vec(),
