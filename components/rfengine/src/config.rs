@@ -35,11 +35,13 @@ pub struct Config {
     /// Default: "64MB"
     pub wal_chunk_target_file_size: ReadableSize,
 
-    /// Open RfEngine in full restoration. Only set to true in `cse-ctl restore
-    /// tikv`.
+    /// Open RfEngine in cli mode used by tools. Skip serde for this field to
+    /// avoid misconfiguration. If cli_mode is set, the sync WAL writer will
+    /// avoid sync to improve performance.
     ///
     /// Default: false
-    pub full_restoration: bool,
+    #[serde(skip)]
+    pub cli_mode: bool,
 }
 
 impl Default for Config {
@@ -51,7 +53,7 @@ impl Default for Config {
             wal_sync_dir: "".to_owned(),
             lightweight_backup: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
-            full_restoration: false,
+            cli_mode: false,
         }
     }
 }

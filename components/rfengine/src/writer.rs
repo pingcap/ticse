@@ -27,7 +27,7 @@ pub(crate) const INITIAL_BUF_SIZE: usize = 8 * 1024 * 1024;
 pub enum WriterType {
     Sync,
     Async,
-    Restore, // Used for full restore.
+    CliMode, // Used for cli tools like full restoration.
 }
 
 /// `DmaBuffer` is a buffer used for direct I/O that follows the alignment
@@ -342,9 +342,10 @@ impl WalWriter {
                     .custom_flags(libc::O_DSYNC)
                     .open(filename)?
             }
-            WriterType::Restore => {
-                // For full restoration, avoid using `O_DSYNC` to improve I/O performance.
-                // Data in the buffer will be flushed automatically when file is dropped.
+            WriterType::CliMode => {
+                // For cli tools like full restoration, avoid using `O_DSYNC` to improve I/O
+                // performance. Data in the buffer will be flushed automatically
+                // when file is dropped.
                 OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -484,7 +485,7 @@ impl WalWriter {
         // epoch 2 wal, so we need to make sure epoch 2 is compacted.
         current_size > self.wal_size
             && compacted_epoch + 4 > self.epoch_id
-            && self.writer_type == WriterType::Sync
+            && self.writer_type != WriterType::Async
     }
 
     pub(crate) fn rotate(&mut self) -> Result<()> {
