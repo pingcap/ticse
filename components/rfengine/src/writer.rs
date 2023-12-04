@@ -3,7 +3,7 @@
 use std::{
     alloc::{self, Layout},
     cmp,
-    fs::File,
+    fs::{File, OpenOptions},
     io::Read,
     os::unix::prelude::FileExt,
     path::{Path, PathBuf},
@@ -22,6 +22,13 @@ use crate::{write_batch::PeerBatch, *};
 
 pub const BATCH_HEADER_SIZE: usize = 4 /* epoch_id */ + 4 /* checksum */ + 4 /* batch_len */;
 pub(crate) const INITIAL_BUF_SIZE: usize = 8 * 1024 * 1024;
+
+#[derive(PartialEq)]
+pub enum WriterType {
+    Sync,
+    Async,
+    Restore, // Used for full restore.
+}
 
 /// `DmaBuffer` is a buffer used for direct I/O that follows the alignment
 /// restrictions on the length and address of user-space buffers.
@@ -259,7 +266,7 @@ pub(crate) struct WalWriter {
     // file_off is always aligned.
     pub(crate) file_off: u64,
     pub(crate) compacted_epoch: Arc<AtomicU32>,
-    pub(crate) is_async: bool,
+    pub(crate) writer_type: WriterType,
 }
 
 impl WalWriter {
@@ -268,7 +275,7 @@ impl WalWriter {
         wal_size: usize,
         compression_threshold: usize,
         compacted_epoch: Arc<AtomicU32>,
-        is_async: bool,
+        writer_type: WriterType,
     ) -> Self {
         let version = if compression_threshold == 0 {
             Version::V1
@@ -293,14 +300,23 @@ impl WalWriter {
             compression_threshold,
             file_off: 0,
             compacted_epoch,
-            is_async,
+            writer_type,
         }
     }
 
     pub(crate) fn open_file(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
         self.epoch_id = epoch_id;
         self.file_off = file_off;
-        let file = open_direct_file(&wal_file_name(&self.dir, epoch_id), true)?;
+        let file_name = wal_file_name(&self.dir, epoch_id);
+        let file = if self.writer_type == WriterType::Sync {
+            open_direct_file(&file_name, true)?
+        } else {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(file_name)?
+        };
         self.fd = Some(file);
         if file_off == 0 {
             self.current_version = self.version;
@@ -430,7 +446,9 @@ impl WalWriter {
         let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
         // If the current epoch id is 5, the rotated epoch id is 6, it would overwrite
         // epoch 2 wal, so we need to make sure epoch 2 is compacted.
-        current_size > self.wal_size && compacted_epoch + 4 > self.epoch_id && !self.is_async
+        current_size > self.wal_size
+            && compacted_epoch + 4 > self.epoch_id
+            && self.writer_type == WriterType::Sync
     }
 
     pub(crate) fn rotate(&mut self) -> Result<()> {
