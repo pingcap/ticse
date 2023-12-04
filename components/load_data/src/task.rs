@@ -42,7 +42,7 @@ use tikv_util::{
 
 use crate::{
     checkpoint::check_point_storage::{
-        LoadDataCheckPointCtx, LocalFileCheckPointStorage, LocalFileInfo,
+        LoadDataCheckPointCtx, LoadDataWorkerState, LocalFileCheckPointStorage, LocalFileInfo,
     },
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
@@ -80,7 +80,6 @@ pub struct LoadTaskWorker {
     cached_file_ids: Vec<u64>,
     file_tx: Sender<UnhandledReader>,
     file_rx: Receiver<UnhandledReader>,
-    load_data_state: Arc<Mutex<LoadDataWorkerState>>,
     check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
 }
 
@@ -192,62 +191,6 @@ pub struct TaskContext {
     pub inner_key_off: Option<usize>,
     pub key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, PartialOrd, Eq, Ord)]
-pub enum LoadDataWorkerState {
-    InitTask = 0,
-    AddingChunks = 20,
-    BuildingSst = 60,
-    IngestingSst = 90,
-    IngestedSst = 100,
-}
-
-impl LoadDataWorkerState {
-    pub fn transition(&mut self, new_state: LoadDataWorkerState) -> bool {
-        if !self.check_state(new_state) {
-            return false;
-        }
-        *self = new_state;
-        true
-    }
-
-    pub fn check_state(&self, new_state: LoadDataWorkerState) -> bool {
-        if *self == new_state {
-            return true;
-        }
-
-        match self {
-            LoadDataWorkerState::InitTask => {
-                if new_state == LoadDataWorkerState::AddingChunks
-                    || new_state == LoadDataWorkerState::BuildingSst
-                {
-                    return true;
-                }
-            }
-            LoadDataWorkerState::AddingChunks => {
-                if new_state == LoadDataWorkerState::BuildingSst {
-                    return true;
-                }
-            }
-            LoadDataWorkerState::BuildingSst => {
-                if new_state == LoadDataWorkerState::IngestingSst {
-                    return true;
-                }
-            }
-            LoadDataWorkerState::IngestingSst => {
-                if new_state == LoadDataWorkerState::IngestedSst {
-                    return true;
-                }
-            }
-            LoadDataWorkerState::IngestedSst => {
-                if new_state == LoadDataWorkerState::IngestedSst {
-                    return true;
-                }
-            }
-        }
-        false
-    }
 }
 
 #[derive(Clone)]
@@ -405,9 +348,8 @@ impl LoadTaskWorker {
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
 
         // Init checkpoint info.
-        let state = Arc::new(Mutex::new(check_point_msg.get_state()));
         let mut check_point_store =
-            LocalFileCheckPointStorage::new(check_point_msg.clone(), Arc::clone(&state)).unwrap();
+            LocalFileCheckPointStorage::new(check_point_msg.clone()).unwrap();
         if !check_point_msg.get_is_recover() {
             check_point_store.flush_check_point_msg().unwrap();
             check_point_store.print_log();
@@ -430,7 +372,6 @@ impl LoadTaskWorker {
             cached_file_ids: vec![],
             file_tx,
             file_rx,
-            load_data_state: Arc::clone(&state),
             check_point_store: Arc::clone(&check_point_store_arc),
         }
     }
@@ -790,12 +731,6 @@ impl LoadTaskWorker {
         }
     }
 
-    fn get_state(&self) -> LoadDataWorkerState {
-        let load_data_state_mutex = Arc::clone(&self.load_data_state);
-        let load_data_state_guard = load_data_state_mutex.lock().unwrap();
-        *load_data_state_guard
-    }
-
     // Recover readers from checkpoint.
     fn recover_readers(&mut self, check_point_ctx: LoadDataCheckPointCtx) {
         let paths = check_point_ctx.get_local_file_infos();
@@ -819,14 +754,14 @@ impl LoadTaskWorker {
 
         let mut sst_metas = vec![];
 
-        if self.get_state() < LoadDataWorkerState::BuildingSst {
+        if check_point_store_guard.get_state() < LoadDataWorkerState::BuildingSst {
             self.update_check_point(
                 &mut check_point_store_guard,
                 LoadDataWorkerState::BuildingSst,
             )?;
         }
 
-        if self.get_state() == LoadDataWorkerState::BuildingSst {
+        if check_point_store_guard.get_state() == LoadDataWorkerState::BuildingSst {
             // Begin to build sst.
             self.build_sst(
                 &mut check_point_store_guard,
@@ -840,7 +775,7 @@ impl LoadTaskWorker {
         }
 
         // Begin ingest sst.
-        if self.get_state() == LoadDataWorkerState::IngestingSst {
+        if check_point_store_guard.get_state() == LoadDataWorkerState::IngestingSst {
             let sst_metas = check_point_store_guard.get_sst_meta();
             let res = self.ingest(
                 sst_metas,

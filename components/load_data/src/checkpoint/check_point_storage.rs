@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 
 use bytes::Bytes;
@@ -14,7 +14,7 @@ use tikv_util::{error, info};
 
 use crate::{
     kv::{DuplicateEntry, SstMeta},
-    task::{LoadDataWorkerState, TaskContext},
+    task::TaskContext,
     Error,
 };
 
@@ -23,6 +23,62 @@ pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
 pub const CHECKPOINT_FILE_DIR: &str = "load_data_checkpoint";
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, PartialOrd, Eq, Ord)]
+pub enum LoadDataWorkerState {
+    InitTask = 0,
+    AddingChunks = 20,
+    BuildingSst = 60,
+    IngestingSst = 90,
+    IngestedSst = 100,
+}
+
+impl LoadDataWorkerState {
+    pub fn transition(&mut self, new_state: LoadDataWorkerState) -> bool {
+        if !self.check_state(new_state) {
+            return false;
+        }
+        *self = new_state;
+        true
+    }
+
+    pub fn check_state(&self, new_state: LoadDataWorkerState) -> bool {
+        if *self == new_state {
+            return true;
+        }
+
+        match self {
+            LoadDataWorkerState::InitTask => {
+                if new_state == LoadDataWorkerState::AddingChunks
+                    || new_state == LoadDataWorkerState::BuildingSst
+                {
+                    return true;
+                }
+            }
+            LoadDataWorkerState::AddingChunks => {
+                if new_state == LoadDataWorkerState::BuildingSst {
+                    return true;
+                }
+            }
+            LoadDataWorkerState::BuildingSst => {
+                if new_state == LoadDataWorkerState::IngestingSst {
+                    return true;
+                }
+            }
+            LoadDataWorkerState::IngestingSst => {
+                if new_state == LoadDataWorkerState::IngestedSst {
+                    return true;
+                }
+            }
+            LoadDataWorkerState::IngestedSst => {
+                if new_state == LoadDataWorkerState::IngestedSst {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -129,7 +185,6 @@ impl LoadDataCheckPointCtx {
 pub struct LocalFileCheckPointStorage {
     data_path: PathBuf,
     file_name: String,
-    pub check_point_state: Arc<Mutex<LoadDataWorkerState>>,
     pub check_point_msg: LoadDataCheckPointCtx,
 }
 
@@ -145,10 +200,7 @@ impl LocalFileCheckPointStorage {
     pub fn get_file_name_by_taskid(task_id: String) -> String {
         CHECKPOINT_WORKER_PREFIX.to_string() + &task_id
     }
-    pub fn new(
-        check_point_msg: LoadDataCheckPointCtx,
-        state: Arc<Mutex<LoadDataWorkerState>>,
-    ) -> Result<Self> {
+    pub fn new(check_point_msg: LoadDataCheckPointCtx) -> Result<Self> {
         let data_path = LocalFileCheckPointStorage::get_check_point_file_dir();
         let file_name =
             LocalFileCheckPointStorage::get_file_name_by_taskid(check_point_msg.clone().task_id);
@@ -159,7 +211,6 @@ impl LocalFileCheckPointStorage {
         Ok(Self {
             data_path,
             file_name,
-            check_point_state: state,
             check_point_msg,
         })
     }
@@ -249,18 +300,17 @@ impl LocalFileCheckPointStorage {
     }
 
     fn transition(&mut self, new_state: LoadDataWorkerState) -> bool {
-        let a = Arc::clone(&self.check_point_state);
-        let mut b = a.lock().unwrap();
-        let is_succ = b.transition(new_state);
+        let old_state=self.check_point_msg.state;
+        let is_succ = self.check_point_msg.state.transition(new_state);
         if !is_succ {
             error!(
                 "{} [check point] transition try check state failed, from {:?} to {:?}",
-                self.check_point_msg.task_id, b, new_state
+                self.check_point_msg.task_id, old_state, new_state
             );
         } else {
             info!(
                 "{} [check point] transition try check state succeed, from {:?} to {:?}",
-                self.check_point_msg.task_id, b, new_state
+                self.check_point_msg.task_id, old_state, new_state
             );
         }
         is_succ
@@ -339,6 +389,10 @@ impl LocalFileCheckPointStorage {
 
     pub fn get_local_file_infos(&self) -> Vec<LocalFileInfo> {
         self.check_point_msg.local_file_infos.clone()
+    }
+
+    pub fn get_state(&self) -> LoadDataWorkerState {
+        self.check_point_msg.get_state()
     }
 
     pub fn remove_local_file_info(&mut self, path: PathBuf) -> Result<()> {
@@ -432,7 +486,6 @@ mod tests {
     fn test_local_file_store() {
         let expect_task_id = "task_id_001".to_string();
         let expect_state = LoadDataWorkerState::AddingChunks;
-        let state = Arc::new(Mutex::new(LoadDataWorkerState::InitTask));
         let task_ctx = TaskContext {
             task_id: expect_task_id.clone(),
             start_ts: 1_u64,
@@ -443,7 +496,7 @@ mod tests {
         };
         let check_point = LoadDataCheckPointCtx::new(task_ctx);
 
-        let mut store = LocalFileCheckPointStorage::new(check_point, state).unwrap();
+        let mut store = LocalFileCheckPointStorage::new(check_point).unwrap();
         store
             .flush_check_point_msg_with_state(expect_state)
             .unwrap();

@@ -303,7 +303,7 @@ fn main() {
     let server = start_serve!(ctx.clone(), acceptor);
 
     // try recover task from checkpoint.
-    load_manager.init_task_by_check_point_files();
+    load_manager.try_recover_task_by_check_point();
 
     if config.register {
         let remote_compact_url = security_mgr

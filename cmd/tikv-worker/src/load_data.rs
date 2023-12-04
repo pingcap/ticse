@@ -13,12 +13,13 @@ use kvengine::{
 use load_data::{
     checkpoint::{
         check_point_storage,
-        check_point_storage::{LoadDataCheckPointCtx, LocalFileCheckPointStorage},
+        check_point_storage::{
+            LoadDataCheckPointCtx, LoadDataWorkerState::BuildingSst, LocalFileCheckPointStorage,
+        },
     },
     task::{
-        FlushResult, LoadDataConfig, LoadDataContext, LoadDataWorkerState::BuildingSst,
-        LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, LoadTaskWorker, PutChunkResult,
-        TaskContext,
+        FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
+        LoadTaskStates, LoadTaskWorker, PutChunkResult, TaskContext,
     },
 };
 use pd_client::PdClient;
@@ -282,7 +283,7 @@ impl LoadDataManager {
         }
     }
 
-    pub fn init_task_by_check_point_files(&self) {
+    pub fn try_recover_task_by_check_point(&self) {
         let check_point_dir = LocalFileCheckPointStorage::get_check_point_file_dir();
         if !LocalFileCheckPointStorage::is_path_exists(check_point_dir.clone()) {
             return;
