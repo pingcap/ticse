@@ -560,12 +560,11 @@ impl LoadTaskWorker {
                     + FLUSH_FILE_CONCURRENCY
             {
                 self.recv_reader(1);
-            } else {
-                self.try_recv_reader();
             }
             self.in_mem_size = 0;
             self.flush_mem_time = Instant::now();
         }
+        self.try_recv_reader();
         Ok(())
     }
 
