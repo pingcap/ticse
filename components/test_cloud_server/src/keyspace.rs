@@ -490,9 +490,13 @@ impl ClusterKeyspaceClient {
     }
 
     pub async fn drop_table(&mut self, keyspace_id: u32, table_id: i64) -> Result<()> {
-        // Block writes to the keyspace.
         let lock = self.keyspace_manager.get_keyspace_lock(keyspace_id);
-        let guard = lock.mutex_lock().await;
+        // The mutex lock should be hold during the whole process.
+        // Otherwise a backup may contain extra destroy range requests than ref store.
+        // Note that the blocking here make it different with behavior of production
+        // environment. But currently it's not worthy to address it (by add timestamp to
+        // destroy range requests ?).
+        let _guard = lock.mutex_lock().await;
 
         // Set unavailable to block writes to this table.
         // Place in block to avoid dead lock. `keyspace` & `table` hold the lock of
@@ -515,9 +519,6 @@ impl ClusterKeyspaceClient {
                 return Ok(());
             }
         }
-
-        // Downgrade to allow writes to others tables.
-        let _guard = guard.downgrade();
 
         let start_key = make_key(keyspace_id, table_id, &[]);
         let end_key = make_key(keyspace_id, table_id + 1, &[]);
