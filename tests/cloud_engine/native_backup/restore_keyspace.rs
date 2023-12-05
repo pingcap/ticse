@@ -793,6 +793,14 @@ fn test_restore_keyspace_with_resolve_locks() {
 
     // Major compact to move data to L3, and trigger
     // `kvengine::Engine::load_unloaded_tables`.
+    // Need to flush memtable, as major compaction will not compact memtable.
+    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1154.
+    let flushed = cluster.wait_for_all_memtables_flushed(Duration::from_secs(10));
+    assert!(
+        flushed,
+        "wait_for_all_memtables_flushed timeout: {:?}",
+        cluster.get_shards_memtable_not_empty()
+    );
     request_major_compaction(&runtime, &pd_client, KEYSPACE_ID);
     wait_for_write_cf_l3_files(
         &runtime,
