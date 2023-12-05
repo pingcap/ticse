@@ -68,6 +68,7 @@ pub struct LoadTaskWorker {
     task_dir: PathBuf,
     kv_pairs: Vec<KvPair>,
     in_mem_size: usize,
+    flush_mem_time: Instant,
     file_idx: usize,
     readers: Vec<KvPairsReader>,
     reader_errs: Vec<Error>,
@@ -325,6 +326,7 @@ impl LoadTaskWorker {
             task_dir,
             kv_pairs: vec![],
             in_mem_size: 0,
+            flush_mem_time: Instant::now(),
             file_idx: 0,
             readers: vec![],
             reader_errs: vec![],
@@ -546,6 +548,11 @@ impl LoadTaskWorker {
 
         if self.in_mem_size > self.ctx.max_in_mem_size {
             self.flush_mem_buf();
+            let duration = self.flush_mem_time.saturating_elapsed();
+            info!(
+                "{} receive chunks on in_mem_size {} takes {:?}",
+                self.task_ctx.task_id, self.in_mem_size, duration
+            );
             if self.file_idx
                 > self.readers.len()
                     + self.reader_errs.len()
@@ -553,10 +560,59 @@ impl LoadTaskWorker {
                     + FLUSH_FILE_CONCURRENCY
             {
                 self.recv_reader(1);
+            } else {
+                self.try_recv_reader();
             }
             self.in_mem_size = 0;
+            self.flush_mem_time = Instant::now();
         }
         Ok(())
+    }
+
+    fn try_recv_reader(&mut self) {
+        loop {
+            match self.file_rx.try_recv() {
+                Ok(reader) => {
+                    self.unhandled_readers.push(reader);
+                }
+                Err(_) => {
+                    break;
+                }
+            }
+        }
+        self.unhandled_readers
+            .sort_by(|a, b| a.file_idx.cmp(&b.file_idx));
+
+        let handled_file_idx = self.readers.len() + self.reader_errs.len();
+        let mut need_handled = self.unhandled_readers.len();
+        for (idx, unhandled_reader) in self.unhandled_readers.iter().enumerate() {
+            assert!(unhandled_reader.file_idx >= handled_file_idx + idx);
+            if unhandled_reader.file_idx > handled_file_idx + idx {
+                need_handled = idx;
+                break;
+            }
+        }
+
+        if need_handled == 0 {
+            return;
+        }
+        let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
+        for mut unhandled_reader in self.unhandled_readers.drain(0..need_handled) {
+            match unhandled_reader.reader {
+                Ok(reader) => {
+                    self.readers.push(reader);
+                    handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
+                }
+                Err(err) => {
+                    self.reader_errs.push(err);
+                }
+            }
+        }
+        for (writer_id, chunk_id) in handled_chunk_ids {
+            self.scheduler.update_flushed_chunk(writer_id, chunk_id);
+        }
+
+        info!("{} handle {} readers", self.task_ctx.task_id, need_handled);
     }
 
     fn recv_reader(&mut self, mut recv_count: usize) {
@@ -640,7 +696,15 @@ impl LoadTaskWorker {
         self.file_idx += 1;
         self.scheduler.set_flushed_files(self.file_idx);
         std::thread::spawn(move || {
+            let start_time = Instant::now();
+            let task_id = task_ctx.task_id.clone();
             let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
+            info!(
+                "{} flush to local file {} takes {:?}",
+                task_id,
+                file_idx,
+                start_time.saturating_elapsed()
+            );
             tx.send(UnhandledReader {
                 reader: res,
                 handled_chunk_ids,
@@ -1333,7 +1397,16 @@ fn flush_to_local_file(
     path: PathBuf,
     in_mem_size: usize,
 ) -> Result<KvPairsReader> {
+    let start_time = Instant::now();
     kv_pairs.sort_by(|a, b| a.key.cmp(&b.key));
+    info!(
+        "{} sort, kv_pairs len {}, takes {:?}",
+        task_ctx.task_id,
+        kv_pairs.len(),
+        start_time.saturating_elapsed()
+    );
+
+    let start_time = Instant::now();
     let file = fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -1370,6 +1443,11 @@ fn flush_to_local_file(
     writer.flush()?;
     let file = fs::File::open(path)?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
+    info!(
+        "{} write to local file, takes {:?}",
+        task_ctx.task_id,
+        start_time.saturating_elapsed()
+    );
     Ok(KvPairsReader::new(
         task_ctx.start_ts,
         task_ctx.commit_ts,
