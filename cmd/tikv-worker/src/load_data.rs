@@ -283,7 +283,7 @@ impl LoadDataManager {
 
     pub fn try_recover_tasks_by_check_point(&self) {
         let check_point_dir = LocalFileCheckPointStorage::get_check_point_file_dir();
-        if !LocalFileCheckPointStorage::is_path_exists(check_point_dir.clone()) {
+        if !check_point_dir.is_dir() {
             return;
         }
 

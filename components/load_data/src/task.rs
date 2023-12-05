@@ -183,7 +183,7 @@ pub struct LoadDataContext {
     pub master_key: MasterKey,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct TaskContext {
     pub task_id: String,
     pub start_ts: u64,
@@ -1277,7 +1277,7 @@ impl LoadTaskWorker {
     }
 
     fn init_task_dir(&mut self) {
-        if !LocalFileCheckPointStorage::is_path_exists(self.task_dir.clone()) {
+        if !self.task_dir.is_dir() {
             if let Err(err) = fs::create_dir(&self.task_dir) {
                 self.scheduler.cancel(format!("{:?}", err))
             }

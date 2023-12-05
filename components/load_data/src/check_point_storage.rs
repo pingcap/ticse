@@ -204,7 +204,7 @@ impl LocalFileCheckPointStorage {
         let data_path = LocalFileCheckPointStorage::get_check_point_file_dir();
         let file_name =
             LocalFileCheckPointStorage::get_file_name_by_taskid(check_point_ctx.clone().task_id);
-        if !LocalFileCheckPointStorage::is_path_exists(data_path.clone()) {
+        if !data_path.is_dir() {
             LocalFileCheckPointStorage::init_data_dir(data_path.clone())?;
         }
 
@@ -233,9 +233,7 @@ impl LocalFileCheckPointStorage {
         // Get mutex lock.
         let _lock = FILE_LOCK.lock();
 
-        if !LocalFileCheckPointStorage::is_path_exists(
-            LocalFileCheckPointStorage::get_check_point_file_dir(),
-        ) {
+        if !Path::new(CHECKPOINT_FILE_DIR).to_path_buf().is_dir() {
             LocalFileCheckPointStorage::init_data_dir(self.data_path.clone())?;
         }
 
@@ -254,49 +252,11 @@ impl LocalFileCheckPointStorage {
     }
 
     fn get_file_path(&self) -> PathBuf {
-        LocalFileCheckPointStorage::get_load_data_file_path(
-            self.data_path.clone(),
-            self.file_name.clone(),
-        )
-    }
-
-    pub fn get_load_data_file_path(data_path: PathBuf, file_name: String) -> PathBuf {
-        data_path.join(file_name)
+        self.data_path.join(self.file_name.clone())
     }
 
     pub fn read_file(path: PathBuf) -> String {
         fs::read_to_string(path).unwrap()
-    }
-
-    pub fn is_path_exists(path: PathBuf) -> bool {
-        if let Ok(metadata) = fs::metadata(path.clone()) {
-            if metadata.is_dir() {
-                return true;
-            } else {
-                info!(
-                    "[check point store] data_path is a dir, but it need to be a file. path:{:?}",
-                    path
-                );
-                return false;
-            }
-        }
-        info!("[check point store] file is not exist.{:?}", path);
-        false
-    }
-
-    pub fn is_file_exists(data_path: PathBuf, file_name: String) -> bool {
-        if let Ok(metadata) = fs::metadata(LocalFileCheckPointStorage::get_load_data_file_path(
-            data_path, file_name,
-        )) {
-            if metadata.is_file() {
-                return true;
-            } else {
-                info!("[check point store] data_path is a dir, but it need to be a file.");
-                return false;
-            }
-        }
-        info!("[check point store] file is not exist.");
-        false
     }
 
     fn transition(&mut self, new_state: LoadDataWorkerState) -> bool {
@@ -440,8 +400,8 @@ impl LocalFileCheckPointStorage {
     }
 
     pub fn load_check_point_ctx(&self) -> LoadDataCheckPointCtx {
-        // When restart tikv worker, it need read check point msg from storage.
-        if !LocalFileCheckPointStorage::is_path_exists(self.data_path.clone()) {
+        // When restart tikv worker, it need read check point ctx from storage.
+        if !self.data_path.is_dir() {
             info!(
                 "{} [check point store] loaded file not exists {},",
                 self.check_point_ctx.task_id,
@@ -451,14 +411,7 @@ impl LocalFileCheckPointStorage {
                     .into_string()
                     .unwrap()
             );
-            let task_ctx = TaskContext {
-                task_id: "".to_string(),
-                start_ts: 0,
-                commit_ts: 0,
-                inner_key_off: None,
-                key_prefix: vec![],
-                encryption_key: None,
-            };
+            let task_ctx = TaskContext::default();
 
             let check_point = LoadDataCheckPointCtx::new(task_ctx);
             info!(
