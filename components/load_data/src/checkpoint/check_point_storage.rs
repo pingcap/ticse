@@ -430,7 +430,7 @@ impl LocalFileCheckPointStorage {
     pub fn print_log(&self) {
         let cp = self.check_point_ctx.clone();
         let duplicated_entries_size = cp.duplicated_entries.len();
-        info!(
+        debug!(
             "{} [check point store] check point context:{:?},duplicated_entries_size:{},sst_metas.len():{},",
             self.check_point_ctx.task_id,
             cp,
