@@ -23,7 +23,7 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::info;
+use tikv_util::debug;
 
 use crate::{
     common::{get_body, get_param, make_response},
@@ -264,12 +264,12 @@ impl LoadDataManager {
         }
     }
 
-    fn init_task_by_check_point_file(&self, path: PathBuf) {
+    fn recover_task_by_check_point_file(&self, path: PathBuf) {
         let file_data = LocalFileCheckPointStorage::read_file(path);
         let mut check_point_ctx =
             LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
         check_point_ctx.set_is_recover(true);
-        info!(
+        debug!(
             "[check point] try recover task from checkpoint, file exists {}",
             file_data
         );
@@ -283,7 +283,7 @@ impl LoadDataManager {
         }
     }
 
-    pub fn try_recover_task_by_check_point(&self) {
+    pub fn try_recover_tasks_by_check_point(&self) {
         let check_point_dir = LocalFileCheckPointStorage::get_check_point_file_dir();
         if !LocalFileCheckPointStorage::is_path_exists(check_point_dir.clone()) {
             return;
@@ -296,7 +296,7 @@ impl LoadDataManager {
 
             if str_file_name.starts_with(check_point_storage::CHECKPOINT_WORKER_PREFIX) {
                 let path = file.path();
-                self.init_task_by_check_point_file(path.clone());
+                self.recover_task_by_check_point_file(path.clone());
             }
         }
     }
