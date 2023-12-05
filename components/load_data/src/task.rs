@@ -41,7 +41,7 @@ use tikv_util::{
 };
 
 use crate::{
-    checkpoint::check_point_storage::{
+    check_point_storage::{
         LoadDataCheckPointCtx, LoadDataWorkerState, LocalFileCheckPointStorage, LocalFileInfo,
     },
     error::{Error, Result},

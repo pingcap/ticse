@@ -11,11 +11,9 @@ use kvengine::{
     table::sstable::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
 };
 use load_data::{
-    checkpoint::{
-        check_point_storage,
-        check_point_storage::{
-            LoadDataCheckPointCtx, LoadDataWorkerState::BuildingSst, LocalFileCheckPointStorage,
-        },
+    check_point_storage,
+    check_point_storage::{
+        LoadDataCheckPointCtx, LoadDataWorkerState::BuildingSst, LocalFileCheckPointStorage,
     },
     task::{
         FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,

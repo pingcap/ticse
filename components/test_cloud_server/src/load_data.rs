@@ -5,7 +5,7 @@ use std::{collections::HashMap, mem, time::Duration};
 use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
 use load_data::{
-    checkpoint::check_point_storage::LoadDataCheckPointCtx,
+    check_point_storage::LoadDataCheckPointCtx,
     task::{
         LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker,
         TaskContext,
