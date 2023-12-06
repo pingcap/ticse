@@ -186,7 +186,7 @@ mod tests {
             vec![],
             103,
             new_key(10).as_bytes().to_vec(),
-            new_key(18).as_bytes().to_vec(),
+            new_key(19).as_bytes().to_vec(),
         );
         let txn_file_id = TxnFileId::new(102, 1);
         let txn_file = TxnFile::new(txn_file_id, txn_file_data, txn_ctx);

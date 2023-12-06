@@ -35,6 +35,7 @@ use crate::{
         sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},
         InnerKey, TableExt,
     },
+    txn_file_manager::TxnFileManager,
     *,
 };
 
@@ -108,6 +109,7 @@ impl Engine {
         let allow_fallback_local = opts.allow_fallback_local;
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
+        let txn_file_mgr = TxnFileManager::new(opts.local_dir.join("txn"), fs.clone());
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: DashMap::new(),
@@ -136,6 +138,7 @@ impl Engine {
             shutting_down: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
             master_key,
+            txn_file_mgr,
         };
         let en = Engine {
             core: Arc::new(core),
@@ -281,6 +284,7 @@ pub struct EngineCore {
     pub(crate) shutting_down: AtomicBool,
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
     pub(crate) master_key: MasterKey,
+    pub(crate) txn_file_mgr: TxnFileManager,
 }
 
 impl Drop for EngineCore {

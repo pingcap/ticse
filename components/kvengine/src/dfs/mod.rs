@@ -6,7 +6,7 @@ mod s3;
 
 use std::{
     fmt::Debug,
-    io,
+    fs, io,
     io::{BufReader, Read, Write},
     ops::Deref,
     path::{Path, PathBuf},
@@ -29,6 +29,8 @@ use thiserror::Error;
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
+use crate::table::txn_file::TxnFileId;
+
 // DFS represents a distributed file system.
 #[async_trait]
 pub trait Dfs: Sync + Send {
@@ -50,6 +52,12 @@ pub trait Dfs: Sync + Send {
     /// Remove the file from DFS permanently.
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> Result<()>;
 
+    async fn read_txn_file(&self, id: TxnFileId) -> Result<Bytes>;
+
+    async fn create_txn_file(&self, id: TxnFileId, data: Bytes) -> Result<()>;
+
+    async fn remove_txn_file(&self, id: TxnFileId);
+
     /// get_runtime gets the tokio runtime for the DFS.
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
 
@@ -61,6 +69,7 @@ const REMOVE_DELAY: Duration = Duration::from_secs(90);
 
 pub struct InMemFs {
     files: dashmap::DashMap<u64, Bytes>,
+    txn_files: dashmap::DashMap<TxnFileId, Bytes>,
     pending_remove: dashmap::DashMap<u64, Instant>,
     runtime: tokio::runtime::Runtime,
     delay: Arc<Mutex<Duration>>,
@@ -76,6 +85,7 @@ impl InMemFs {
     pub fn new() -> Self {
         Self {
             files: Default::default(),
+            txn_files: Default::default(),
             pending_remove: Default::default(),
             runtime: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -129,6 +139,22 @@ impl Dfs for InMemFs {
     async fn permanently_remove(&self, file_id: u64, _opts: Options) -> Result<()> {
         self.files.remove(&file_id);
         Ok(())
+    }
+
+    async fn read_txn_file(&self, id: TxnFileId) -> Result<Bytes> {
+        if let Some(file) = self.txn_files.get(&id).as_deref() {
+            return Ok(file.clone());
+        }
+        Err(Error::TxnNotExists(id))
+    }
+
+    async fn create_txn_file(&self, id: TxnFileId, data: Bytes) -> Result<()> {
+        self.txn_files.insert(id, data);
+        Ok(())
+    }
+
+    async fn remove_txn_file(&self, id: TxnFileId) {
+        self.txn_files.remove(&id);
     }
 
     fn get_runtime(&self) -> &Runtime {
@@ -194,6 +220,18 @@ impl Dfs for CacheFs {
         panic!("Do not call");
     }
 
+    async fn read_txn_file(&self, id: TxnFileId) -> Result<Bytes> {
+        self.s3_fs.read_txn_file(id).await
+    }
+
+    async fn create_txn_file(&self, _id: TxnFileId, _data: Bytes) -> Result<()> {
+        panic!("Do not call");
+    }
+
+    async fn remove_txn_file(&self, _id: TxnFileId) {
+        panic!("Do not call");
+    }
+
     fn get_runtime(&self) -> &Runtime {
         self.s3_fs.get_runtime()
     }
@@ -229,6 +267,13 @@ impl LocalFs {
     }
     pub fn new_tmp_filename(&self, file_id: u64, tmp_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.{}.tmp", file_id, tmp_id))
+    }
+    pub fn local_txn_file_path(&self, id: TxnFileId) -> PathBuf {
+        self.dir.join("txn").join(id.to_string())
+    }
+
+    pub fn local_tmp_txn_file_path(&self, id: TxnFileId) -> PathBuf {
+        self.dir.join("txn").join(format!("{}.tmp", id))
     }
 }
 
@@ -312,6 +357,25 @@ impl Dfs for LocalFs {
         Ok(())
     }
 
+    async fn read_txn_file(&self, id: TxnFileId) -> Result<Bytes> {
+        let local_txn_file_name = self.local_txn_file_path(id);
+        let data = fs::read(local_txn_file_name)?;
+        Ok(data.into())
+    }
+
+    async fn create_txn_file(&self, id: TxnFileId, data: Bytes) -> Result<()> {
+        let local_tmp_txn_file_name = self.local_tmp_txn_file_path(id);
+        fs::write(&local_tmp_txn_file_name, data)?;
+        fs::rename(&local_tmp_txn_file_name, self.local_txn_file_path(id))?;
+        Ok(())
+    }
+
+    async fn remove_txn_file(&self, id: TxnFileId) {
+        if let Err(err) = fs::remove_file(self.local_tmp_txn_file_path(id)) {
+            error!("failed to remove local txn file {} {:?}", id, err);
+        }
+    }
+
     fn get_runtime(&self) -> &Runtime {
         &self.runtime
     }
@@ -340,6 +404,8 @@ pub enum Error {
     Io(String),
     #[error("File {0} not exists")]
     NotExists(u64),
+    #[error("Txn File {0} not exists")]
+    TxnNotExists(TxnFileId),
     #[error("S3 error {0}")]
     S3(String),
     #[error("Other error {0}")]

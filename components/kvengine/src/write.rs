@@ -1,12 +1,18 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, collections::HashMap};
+use std::{cmp, collections::HashMap, iter::Iterator};
 
 use bytes::{Buf, BytesMut};
+use kvenginepb::{TxnFileRef, TxnFileRefs};
+use protobuf::Message;
 use slog_global::info;
 
 use crate::{
-    table::{self, memtable, InnerKey},
+    table::{
+        self, memtable,
+        txn_file::{TxnCtx, TxnFile, TxnFileId},
+        InnerKey,
+    },
     *,
 };
 
@@ -70,6 +76,10 @@ impl WriteBatch {
 
     pub fn set_property(&mut self, key: &str, val: &[u8]) {
         self.properties.insert(key.to_string(), BytesMut::from(val));
+    }
+
+    pub fn get_property(&self, key: &str) -> Option<&BytesMut> {
+        self.properties.get(key)
     }
 
     pub fn set_sequence(&mut self, seq: u64) {
@@ -224,6 +234,13 @@ impl Engine {
                     need_refresh_shard_states = true;
                     shard.properties.set(k.as_str(), v.chunk());
                 }
+                TXN_FILE_REF => {
+                    let need_switch = self.write_txn_file_ref(&shard, v.chunk());
+                    if need_switch {
+                        wb.set_switch_mem_table();
+                    }
+                    need_refresh_shard_states = true;
+                }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
@@ -243,6 +260,118 @@ impl Engine {
         }
     }
 
+    fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) -> bool {
+        let mut wb_txn_file_refs = TxnFileRefs::new();
+        wb_txn_file_refs.merge_from_bytes(v).unwrap();
+        Self::merge_txn_file_refs(shard, &wb_txn_file_refs);
+        let mut wb_commit_txn_files = vec![];
+        let mut wb_lock_txn_files = vec![];
+        for txn_file_ref in wb_txn_file_refs.get_txn_file_refs() {
+            let is_commit =
+                txn_file_ref.lock_val_prefix.is_empty() && !txn_file_ref.user_meta.is_empty();
+            for &chunk_id in &txn_file_ref.chunk_ids {
+                let txn_file_id = TxnFileId::new(txn_file_ref.start_ts, chunk_id);
+                self.txn_file_mgr.prepare(txn_file_id).unwrap();
+                let data = self.txn_file_mgr.get(txn_file_id).unwrap();
+                let txn_ctx = TxnCtx::new(
+                    txn_file_ref.user_meta.clone(),
+                    txn_file_ref.lock_val_prefix.clone(),
+                    txn_file_ref.version,
+                    shard.inner_start().to_vec(),
+                    shard.inner_end().to_vec(),
+                );
+                let txn_file = TxnFile::new(txn_file_id, data, txn_ctx);
+                if is_commit {
+                    wb_commit_txn_files.push(txn_file);
+                } else {
+                    wb_lock_txn_files.push(txn_file);
+                }
+            }
+        }
+        let old_data = shard.get_data();
+        // commit txn files will be added to the writable mem-table.
+        let mut mem_tbls = old_data.mem_tbls.clone();
+        let need_switch = !wb_commit_txn_files.is_empty();
+        if !wb_commit_txn_files.is_empty() {
+            mem_tbls[0] = old_data
+                .get_writable_mem_table()
+                .add_write_cf_txn_files(wb_commit_txn_files);
+        }
+        // lock txn files will be merged into ShardData.
+        let mut lock_txn_files = old_data.lock_txn_files.clone();
+        Self::merge_lock_txn_files(&mut lock_txn_files, &wb_lock_txn_files);
+        let data = ShardData::new(
+            old_data.range.clone(),
+            mem_tbls,
+            old_data.l0_tbls.clone(),
+            old_data.blob_tbl_map.clone(),
+            old_data.cfs.clone(),
+            old_data.unloaded_tbls.clone(),
+            lock_txn_files,
+        );
+        shard.set_data(data);
+        need_switch
+    }
+
+    fn merge_txn_file_refs(shard: &Shard, wb_refs: &TxnFileRefs) {
+        let mut shard_txn_file_refs = TxnFileRefs::new();
+        if let Some(shard_txn_file_refs_data) = shard.get_property(TXN_FILE_REF) {
+            shard_txn_file_refs
+                .merge_from_bytes(shard_txn_file_refs_data.chunk())
+                .unwrap();
+        }
+        let shard_refs = shard_txn_file_refs.mut_txn_file_refs();
+        let find_txn_file = |shard_refs: &[TxnFileRef], wb_ref: &TxnFileRef| -> usize {
+            for (idx, shard_ref) in shard_refs.iter().enumerate() {
+                if shard_ref.start_ts == wb_ref.start_ts {
+                    assert_eq!(shard_ref.start, wb_ref.start);
+                    assert_eq!(shard_ref.end, wb_ref.end);
+                    return idx;
+                }
+            }
+            shard_refs.len()
+        };
+        for wb_ref in wb_refs.get_txn_file_refs() {
+            // If the write batch txn file ref is found in shard, it must be transaction
+            // lock update or commit, we need to replace the old ref in the
+            // shard. If not found, it must be new transaction lock, we need to
+            // add it to the shard.
+            let idx = find_txn_file(shard_refs.as_slice(), wb_ref);
+            if idx < shard_refs.len() {
+                shard_refs[idx] = wb_ref.clone();
+            } else {
+                shard_refs.push(wb_ref.clone());
+            }
+        }
+        shard
+            .properties
+            .set(TXN_FILE_REF, &shard_txn_file_refs.write_to_bytes().unwrap());
+    }
+
+    fn merge_lock_txn_files(
+        shard_lock_txn_files: &mut Vec<TxnFile>,
+        wb_lock_txn_files: &[TxnFile],
+    ) {
+        let find_txn_file = |shard_files: &[TxnFile], wb_file: &TxnFile| -> usize {
+            for (idx, shard_file) in shard_files.iter().enumerate() {
+                if shard_file.id() == wb_file.id() {
+                    assert_eq!(shard_file.start(), wb_file.start());
+                    assert_eq!(shard_file.end(), wb_file.end());
+                    return idx;
+                }
+            }
+            shard_files.len()
+        };
+        for wb_txn_file in wb_lock_txn_files {
+            let idx = find_txn_file(shard_lock_txn_files.as_slice(), wb_txn_file);
+            if idx < shard_lock_txn_files.len() {
+                shard_lock_txn_files[idx] = wb_txn_file.clone();
+            } else {
+                shard_lock_txn_files.push(wb_txn_file.clone());
+            }
+        }
+    }
+
     fn update_write_batch_version(&self, wb: &mut WriteBatch, version: u64) {
         for cf in 0..NUM_CFS {
             if !CF_MANAGED[cf] {
@@ -250,6 +379,14 @@ impl Engine {
                     e.version = version;
                 });
             };
+        }
+        if let Some(txn_file_refs_bin) = wb.get_property(TXN_FILE_REF) {
+            let mut txn_file_refs = TxnFileRefs::new();
+            txn_file_refs.merge_from_bytes(txn_file_refs_bin).unwrap();
+            for txn_file_ref in txn_file_refs.mut_txn_file_refs().iter_mut() {
+                txn_file_ref.version = version;
+            }
+            wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
         }
     }
 

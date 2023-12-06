@@ -42,6 +42,7 @@ extern crate tikv_alloc;
 mod metrics;
 #[cfg(test)]
 mod tests;
+mod txn_file_manager;
 
 pub use apply::*;
 pub use compaction::*;

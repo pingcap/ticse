@@ -115,6 +115,8 @@ pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
+pub const TXN_FILE_REF: &str = "_txn_file_ref";
+
 /// To indicate whether the property should be flush in mem-table flush process.
 ///
 /// Most properties are applied to `Shard.properties` first. Then flush to

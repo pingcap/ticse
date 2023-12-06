@@ -120,13 +120,8 @@ impl Engine {
                     new_cfs[cf].set_level(new_level);
                 }
             }
-            let mut new_txn_files = vec![];
-            for txn_file in &old_data.lock_txn_files {
-                if new_shard.overlap_table(txn_file.smallest(), txn_file.biggest()) {
-                    new_txn_files
-                        .push(txn_file.new_split(new_shard.inner_start(), new_shard.inner_end()));
-                }
-            }
+            // Shards with txn files are not allowed to split.
+            assert!(old_data.lock_txn_files.is_empty());
             let new_data = ShardData::new(
                 new_shard.range.clone(),
                 new_mem_tbls,
@@ -134,7 +129,7 @@ impl Engine {
                 Arc::new(new_blob_tbl_map),
                 new_cfs,
                 old_data.unloaded_tbls.clone(),
-                new_txn_files,
+                vec![],
             );
             new_shard.set_data(new_data);
         }

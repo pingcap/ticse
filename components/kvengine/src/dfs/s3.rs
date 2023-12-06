@@ -29,7 +29,10 @@ use rusoto_s3::{
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
-use crate::dfs::{self, metrics::*, Dfs, Error, Options};
+use crate::{
+    dfs::{self, metrics::*, Dfs, Error, Options},
+    table::txn_file::TxnFileId,
+};
 
 const MAX_RETRY_COUNT: u32 = 9;
 const RETRY_SLEEP_MS: u64 = 500;
@@ -184,6 +187,10 @@ impl S3FsCore {
     pub fn file_key(&self, file_id: u64) -> String {
         let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
         format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
+    }
+
+    pub fn txn_file_key(&self, id: TxnFileId) -> String {
+        format!("{}/txn/{}", self.prefix, id)
     }
 
     pub fn get_prefix(&self) -> String {
@@ -916,6 +923,59 @@ impl Dfs for S3Fs {
 
         self.delete_object(self.file_key(file_id), file_id.to_string())
             .await
+    }
+
+    async fn read_txn_file(&self, id: TxnFileId) -> dfs::Result<Bytes> {
+        self.get_object(
+            self.txn_file_key(id),
+            id.to_string(),
+            GetObjectOptions::default(),
+        )
+        .await
+    }
+
+    async fn create_txn_file(&self, id: TxnFileId, data: Bytes) -> dfs::Result<()> {
+        self.put_object(self.txn_file_key(id), data, id.to_string())
+            .await
+    }
+
+    async fn remove_txn_file(&self, id: TxnFileId) {
+        // Only AWS supports storage class.
+        let target_storage_class = if self.is_on_aws() {
+            Some(STORAGE_CLASS_STANDARD_IA)
+        } else {
+            None
+        };
+        let mut retry_cnt = 0;
+        let key = self.txn_file_key(id);
+        loop {
+            let mut req = self.new_request("PUT", &key);
+            req.add_header("x-amz-copy-source", &format!("{}/{}", self.bucket, key));
+            req.add_header("x-amz-metadata-directive", "REPLACE");
+            req.add_header("x-amz-tagging", "deleted=true");
+            req.add_header("x-amz-tagging-directive", "REPLACE");
+            if let Some(target_storage_class) = target_storage_class {
+                req.add_header("x-amz-storage-class", target_storage_class);
+            }
+            if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
+                if retry_cnt < MAX_RETRY_COUNT {
+                    retry_cnt += 1;
+                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                    warn!(
+                        "retry remove file {}, retry count {}, retry after {}ms, err {:?}",
+                        id, retry_cnt, retry_sleep, err,
+                    );
+                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                    continue;
+                } else {
+                    error!(
+                        "failed to remove file {}, reach max retry count {}, err {:?}",
+                        id, MAX_RETRY_COUNT, err,
+                    );
+                }
+            }
+            break;
+        }
     }
 
     fn get_runtime(&self) -> &Runtime {

@@ -18,8 +18,9 @@ use fail::fail_point;
 use kvengine::{
     mvcc, util::PropertiesHelper, ChangeSet, Engine, SnapAccess, UserMeta, ENCRYPTION_KEY,
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE, TRIM_OVER_BOUND,
-    TRIM_OVER_BOUND_ENABLE,
+    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
 };
+use kvenginepb::TxnFileRefs;
 use kvproto::{
     metapb,
     metapb::{PeerRole, Region},
@@ -30,7 +31,7 @@ use kvproto::{
 };
 use pd_client::{new_bucket_write_stats, BucketStat};
 use prometheus::local::LocalHistogram;
-use protobuf::RepeatedField;
+use protobuf::{Message, RepeatedField};
 use raft::{
     eraftpb::{ConfChange, ConfChangeType, ConfChangeV2, EntryType},
     StateRole,
@@ -586,6 +587,22 @@ impl Applier {
                 if !shard.get_manual_major_compaction() {
                     wb.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE);
                 }
+            }
+            TYPE_TXN_FILE_REF => {
+                let txn_file_ref = cl.get_txn_file_ref().unwrap();
+                if txn_file_ref.lock_val_prefix.is_empty() {
+                    // Always switch mem-table for commit txn file.
+                    wb.set_switch_mem_table();
+                }
+                let mut txn_file_refs = TxnFileRefs::new();
+                if let Some(old_property) = wb.get_property(TXN_FILE_REF) {
+                    // In case other transactions has wrote txn files on the same write batch.
+                    txn_file_refs
+                        .merge_from_bytes(old_property.chunk())
+                        .unwrap();
+                }
+                txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
+                wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
             }
             _ => panic!("unknown custom log type"),
         }

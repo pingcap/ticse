@@ -5084,6 +5084,630 @@ impl ::protobuf::reflect::ProtobufValue for TableChange {
     }
 }
 
+#[derive(PartialEq,Clone,Default)]
+pub struct TxnFileRefs {
+    // message fields
+    pub txn_file_refs: ::protobuf::RepeatedField<TxnFileRef>,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a TxnFileRefs {
+    fn default() -> &'a TxnFileRefs {
+        <TxnFileRefs as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl TxnFileRefs {
+    pub fn new() -> TxnFileRefs {
+        ::std::default::Default::default()
+    }
+
+    // repeated .enginepb.TxnFileRef txn_file_refs = 1;
+
+
+    pub fn get_txn_file_refs(&self) -> &[TxnFileRef] {
+        &self.txn_file_refs
+    }
+    pub fn clear_txn_file_refs(&mut self) {
+        self.txn_file_refs.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_txn_file_refs(&mut self, v: ::protobuf::RepeatedField<TxnFileRef>) {
+        self.txn_file_refs = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_txn_file_refs(&mut self) -> &mut ::protobuf::RepeatedField<TxnFileRef> {
+        &mut self.txn_file_refs
+    }
+
+    // Take field
+    pub fn take_txn_file_refs(&mut self) -> ::protobuf::RepeatedField<TxnFileRef> {
+        ::std::mem::replace(&mut self.txn_file_refs, ::protobuf::RepeatedField::new())
+    }
+}
+
+impl ::protobuf::Message for TxnFileRefs {
+    fn is_initialized(&self) -> bool {
+        for v in &self.txn_file_refs {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.txn_file_refs)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        for value in &self.txn_file_refs {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        for v in &self.txn_file_refs {
+            os.write_tag(1, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> TxnFileRefs {
+        TxnFileRefs::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TxnFileRef>>(
+                    "txn_file_refs",
+                    |m: &TxnFileRefs| { &m.txn_file_refs },
+                    |m: &mut TxnFileRefs| { &mut m.txn_file_refs },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<TxnFileRefs>(
+                    "TxnFileRefs",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static TxnFileRefs {
+        static mut instance: ::protobuf::lazy::Lazy<TxnFileRefs> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const TxnFileRefs,
+        };
+        unsafe {
+            instance.get(TxnFileRefs::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for TxnFileRefs {
+    fn clear(&mut self) {
+        self.txn_file_refs.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for TxnFileRefs {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.txn_file_refs, "txn_file_refs", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for TxnFileRefs {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = String::new();
+        ::protobuf::PbPrint::fmt(&self.txn_file_refs, "txn_file_refs", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for TxnFileRefs {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+pub struct TxnFileRef {
+    // message fields
+    pub start_ts: u64,
+    pub chunk_ids: ::std::vec::Vec<u32>,
+    pub version: u64,
+    pub user_meta: ::std::vec::Vec<u8>,
+    pub lock_val_prefix: ::std::vec::Vec<u8>,
+    pub start: ::std::vec::Vec<u8>,
+    pub end: ::std::vec::Vec<u8>,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a TxnFileRef {
+    fn default() -> &'a TxnFileRef {
+        <TxnFileRef as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl TxnFileRef {
+    pub fn new() -> TxnFileRef {
+        ::std::default::Default::default()
+    }
+
+    // uint64 start_ts = 1;
+
+
+    pub fn get_start_ts(&self) -> u64 {
+        self.start_ts
+    }
+    pub fn clear_start_ts(&mut self) {
+        self.start_ts = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_start_ts(&mut self, v: u64) {
+        self.start_ts = v;
+    }
+
+    // repeated uint32 chunk_ids = 2;
+
+
+    pub fn get_chunk_ids(&self) -> &[u32] {
+        &self.chunk_ids
+    }
+    pub fn clear_chunk_ids(&mut self) {
+        self.chunk_ids.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_chunk_ids(&mut self, v: ::std::vec::Vec<u32>) {
+        self.chunk_ids = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_chunk_ids(&mut self) -> &mut ::std::vec::Vec<u32> {
+        &mut self.chunk_ids
+    }
+
+    // Take field
+    pub fn take_chunk_ids(&mut self) -> ::std::vec::Vec<u32> {
+        ::std::mem::replace(&mut self.chunk_ids, ::std::vec::Vec::new())
+    }
+
+    // uint64 version = 3;
+
+
+    pub fn get_version(&self) -> u64 {
+        self.version
+    }
+    pub fn clear_version(&mut self) {
+        self.version = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_version(&mut self, v: u64) {
+        self.version = v;
+    }
+
+    // bytes user_meta = 4;
+
+
+    pub fn get_user_meta(&self) -> &[u8] {
+        &self.user_meta
+    }
+    pub fn clear_user_meta(&mut self) {
+        self.user_meta.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_user_meta(&mut self, v: ::std::vec::Vec<u8>) {
+        self.user_meta = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_user_meta(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.user_meta
+    }
+
+    // Take field
+    pub fn take_user_meta(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.user_meta, ::std::vec::Vec::new())
+    }
+
+    // bytes lock_val_prefix = 5;
+
+
+    pub fn get_lock_val_prefix(&self) -> &[u8] {
+        &self.lock_val_prefix
+    }
+    pub fn clear_lock_val_prefix(&mut self) {
+        self.lock_val_prefix.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_lock_val_prefix(&mut self, v: ::std::vec::Vec<u8>) {
+        self.lock_val_prefix = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_lock_val_prefix(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.lock_val_prefix
+    }
+
+    // Take field
+    pub fn take_lock_val_prefix(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.lock_val_prefix, ::std::vec::Vec::new())
+    }
+
+    // bytes start = 6;
+
+
+    pub fn get_start(&self) -> &[u8] {
+        &self.start
+    }
+    pub fn clear_start(&mut self) {
+        self.start.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_start(&mut self, v: ::std::vec::Vec<u8>) {
+        self.start = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_start(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.start
+    }
+
+    // Take field
+    pub fn take_start(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.start, ::std::vec::Vec::new())
+    }
+
+    // bytes end = 7;
+
+
+    pub fn get_end(&self) -> &[u8] {
+        &self.end
+    }
+    pub fn clear_end(&mut self) {
+        self.end.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_end(&mut self, v: ::std::vec::Vec<u8>) {
+        self.end = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_end(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.end
+    }
+
+    // Take field
+    pub fn take_end(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.end, ::std::vec::Vec::new())
+    }
+}
+
+impl ::protobuf::Message for TxnFileRef {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.start_ts = tmp;
+                },
+                2 => {
+                    ::protobuf::rt::read_repeated_uint32_into(wire_type, is, &mut self.chunk_ids)?;
+                },
+                3 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.version = tmp;
+                },
+                4 => {
+                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.user_meta)?;
+                },
+                5 => {
+                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.lock_val_prefix)?;
+                },
+                6 => {
+                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.start)?;
+                },
+                7 => {
+                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.end)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.start_ts != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.start_ts, ::protobuf::wire_format::WireTypeVarint);
+        }
+        for value in &self.chunk_ids {
+            my_size += ::protobuf::rt::value_size(2, *value, ::protobuf::wire_format::WireTypeVarint);
+        };
+        if self.version != 0 {
+            my_size += ::protobuf::rt::value_size(3, self.version, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if !self.user_meta.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(4, &self.user_meta);
+        }
+        if !self.lock_val_prefix.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(5, &self.lock_val_prefix);
+        }
+        if !self.start.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(6, &self.start);
+        }
+        if !self.end.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(7, &self.end);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.start_ts != 0 {
+            os.write_uint64(1, self.start_ts)?;
+        }
+        for v in &self.chunk_ids {
+            os.write_uint32(2, *v)?;
+        };
+        if self.version != 0 {
+            os.write_uint64(3, self.version)?;
+        }
+        if !self.user_meta.is_empty() {
+            os.write_bytes(4, &self.user_meta)?;
+        }
+        if !self.lock_val_prefix.is_empty() {
+            os.write_bytes(5, &self.lock_val_prefix)?;
+        }
+        if !self.start.is_empty() {
+            os.write_bytes(6, &self.start)?;
+        }
+        if !self.end.is_empty() {
+            os.write_bytes(7, &self.end)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> TxnFileRef {
+        TxnFileRef::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "start_ts",
+                    |m: &TxnFileRef| { &m.start_ts },
+                    |m: &mut TxnFileRef| { &mut m.start_ts },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "chunk_ids",
+                    |m: &TxnFileRef| { &m.chunk_ids },
+                    |m: &mut TxnFileRef| { &mut m.chunk_ids },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "version",
+                    |m: &TxnFileRef| { &m.version },
+                    |m: &mut TxnFileRef| { &mut m.version },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "user_meta",
+                    |m: &TxnFileRef| { &m.user_meta },
+                    |m: &mut TxnFileRef| { &mut m.user_meta },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "lock_val_prefix",
+                    |m: &TxnFileRef| { &m.lock_val_prefix },
+                    |m: &mut TxnFileRef| { &mut m.lock_val_prefix },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "start",
+                    |m: &TxnFileRef| { &m.start },
+                    |m: &mut TxnFileRef| { &mut m.start },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "end",
+                    |m: &TxnFileRef| { &m.end },
+                    |m: &mut TxnFileRef| { &mut m.end },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<TxnFileRef>(
+                    "TxnFileRef",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static TxnFileRef {
+        static mut instance: ::protobuf::lazy::Lazy<TxnFileRef> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const TxnFileRef,
+        };
+        unsafe {
+            instance.get(TxnFileRef::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for TxnFileRef {
+    fn clear(&mut self) {
+        self.start_ts = 0;
+        self.chunk_ids.clear();
+        self.version = 0;
+        self.user_meta.clear();
+        self.lock_val_prefix.clear();
+        self.start.clear();
+        self.end.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for TxnFileRef {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.start_ts, "start_ts", buf);
+        ::protobuf::PbPrint::fmt(&self.chunk_ids, "chunk_ids", buf);
+        ::protobuf::PbPrint::fmt(&self.version, "version", buf);
+        ::protobuf::PbPrint::fmt(&self.user_meta, "user_meta", buf);
+        ::protobuf::PbPrint::fmt(&self.lock_val_prefix, "lock_val_prefix", buf);
+        ::protobuf::PbPrint::fmt(&self.start, "start", buf);
+        ::protobuf::PbPrint::fmt(&self.end, "end", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for TxnFileRef {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = String::new();
+        ::protobuf::PbPrint::fmt(&self.start_ts, "start_ts", &mut s);
+        ::protobuf::PbPrint::fmt(&self.chunk_ids, "chunk_ids", &mut s);
+        ::protobuf::PbPrint::fmt(&self.version, "version", &mut s);
+        ::protobuf::PbPrint::fmt(&self.user_meta, "user_meta", &mut s);
+        ::protobuf::PbPrint::fmt(&self.lock_val_prefix, "lock_val_prefix", &mut s);
+        ::protobuf::PbPrint::fmt(&self.start, "start", &mut s);
+        ::protobuf::PbPrint::fmt(&self.end, "end", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for TxnFileRef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
 static file_descriptor_proto_data: &'static [u8] = b"\
     \n\x0fchangeset.proto\x12\x08enginepb\"\xba\x05\n\tChangeSet\x12\x11\n\
     \x07shardID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08shardVer\x18\x02\x20\
@@ -5144,7 +5768,13 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"m\n\x0bTableChange\
     \x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\x15.enginepb.TableDeleteB\
     \0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreate\
-    B\0:\0B\0b\x06proto3\
+    B\0:\0\">\n\x0bTxnFileRefs\x12-\n\rtxn_file_refs\x18\x01\x20\x03(\x0b2\
+    \x14.enginepb.TxnFileRefB\0:\0\"\x9a\x01\n\nTxnFileRef\x12\x12\n\x08star\
+    t_ts\x18\x01\x20\x01(\x04B\0\x12\x13\n\tchunk_ids\x18\x02\x20\x03(\rB\0\
+    \x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x13\n\tuser_meta\x18\
+    \x04\x20\x01(\x0cB\0\x12\x19\n\x0flock_val_prefix\x18\x05\x20\x01(\x0cB\
+    \0\x12\x0f\n\x05start\x18\x06\x20\x01(\x0cB\0\x12\r\n\x03end\x18\x07\x20\
+    \x01(\x0cB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

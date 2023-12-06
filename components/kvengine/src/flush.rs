@@ -10,6 +10,8 @@ use bytes::BytesMut;
 use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvenginepb as pb;
+use kvenginepb::TxnFileRefs;
+use protobuf::Message;
 use slog_global::info;
 use tikv_util::{
     mpsc,
@@ -139,7 +141,12 @@ impl Engine {
             let mut filtered_props = kvenginepb::Properties::default();
             debug_assert_eq!(props.get_keys().len(), props.get_values().len());
             for (key, val) in props.keys.into_iter().zip(props.values.into_iter()) {
-                if is_property_need_flush(&key) {
+                if key == TXN_FILE_REF {
+                    filtered_props.mut_keys().push(key);
+                    filtered_props
+                        .mut_values()
+                        .push(clear_committed_txn_files(val));
+                } else if is_property_need_flush(&key) {
                     filtered_props.mut_keys().push(key);
                     filtered_props.mut_values().push(val);
                 }
@@ -563,6 +570,18 @@ pub(crate) fn change_set_table_version(cs: &kvenginepb::ChangeSet) -> u64 {
         return initial_flush.base_version + initial_flush.data_sequence;
     }
     unreachable!("unexpected change set {:?}", cs);
+}
+
+pub(crate) fn clear_committed_txn_files(v: Vec<u8>) -> Vec<u8> {
+    let mut txn_file_refs = TxnFileRefs::new();
+    txn_file_refs.merge_from_bytes(&v).unwrap();
+    let mut new_txn_file_refs = TxnFileRefs::new();
+    for txn_file_refs in txn_file_refs.txn_file_refs.into_vec() {
+        if txn_file_refs.lock_val_prefix.is_empty() && !txn_file_refs.user_meta.is_empty() {
+            new_txn_file_refs.txn_file_refs.push(txn_file_refs);
+        }
+    }
+    new_txn_file_refs.write_to_bytes().unwrap()
 }
 
 pub(crate) struct FlushResult {

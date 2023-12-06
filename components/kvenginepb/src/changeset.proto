@@ -128,3 +128,17 @@ message TableChange {
   // Tables that created by destroy range / truncate ts.
   repeated TableCreate tableCreates = 2;
 }
+
+message TxnFileRefs {
+  repeated TxnFileRef txn_file_refs = 1;
+}
+
+message TxnFileRef {
+  uint64 start_ts = 1;
+  repeated uint32 chunk_ids = 2;
+  uint64 version = 3;
+  bytes user_meta = 4;
+  bytes lock_val_prefix = 5;
+  bytes start = 6;
+  bytes end = 7;
+}
