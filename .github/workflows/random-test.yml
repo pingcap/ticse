@@ -41,7 +41,6 @@ jobs:
         uses: arduino/setup-protoc@v1
         with:
           version: '3.14.0'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Run random tests
         env:
           CARGO_INCREMENTAL: "0"
