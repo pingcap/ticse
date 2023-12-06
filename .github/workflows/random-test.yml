@@ -24,7 +24,11 @@ jobs:
     steps:
       - uses: actions/checkout@v3
       - name: Setup cmake
-        uses: threeal/cmake-action@v1.3.0
+        uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~3.16.0"
+          useLocalCache: true
+          useCloudCache: false
       - name: Configure git for private modules
         env:
           TOKEN: ${{ secrets.GIT_ACTION_BOT }}
