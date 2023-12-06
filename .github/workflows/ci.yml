@@ -20,10 +20,14 @@ jobs:
       RUST_BACKTRACE: "1"
       LOG_LEVEL: INFO
       EXTRA_CARGO_ARGS: --no-run
-    steps: # Note: local cmake & protoc are used.
+    steps:
       - uses: actions/checkout@v3
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+      - name: Check cmake & protoc # use local to work around github rate limit
+        run: |
+          cmake --version
+          protoc --version
       - name: Configure git for private modules
         env:
           TOKEN: ${{ secrets.GIT_ACTION_BOT }}
