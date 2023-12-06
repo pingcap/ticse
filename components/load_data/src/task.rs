@@ -721,7 +721,7 @@ impl LoadTaskWorker {
     }
 
     fn build(&mut self, compression_type: u8) -> Result<()> {
-        info!("start build.");
+        info!("{} start build.", self.task_ctx.task_id);
 
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
@@ -752,7 +752,9 @@ impl LoadTaskWorker {
 
         // Begin ingest sst.
         if check_point_store_guard.get_state() == LoadDataWorkerState::IngestingSst {
-            let sst_metas = check_point_store_guard.get_sst_meta();
+            if check_point_store_guard.check_point_ctx.get_is_recover() {
+                sst_metas = check_point_store_guard.get_sst_meta();
+            }
             let res = self.ingest(
                 sst_metas,
                 check_point_store_guard

@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
-    fs::File,
+    fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -237,17 +237,12 @@ impl LocalFileCheckPointStorage {
             LocalFileCheckPointStorage::init_data_dir(self.data_path.clone())?;
         }
 
-        // Create temp file.
-        let temp_file_name = format!("{}.tmp", self.file_name.clone());
-        let temp_file_path = self.data_path.join(temp_file_name);
-
-        let mut temp_file = File::create(temp_file_path.clone())?;
-        // write data to temp file.
-        temp_file.write_all(content)?;
-        // Close temp file.
-        drop(temp_file);
-        // Rename temp file to data dir.
-        fs::rename(temp_file_path.as_path(), self.get_file_path())?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .create(true)
+            .open(self.get_file_path())?;
+        file.write_all(content)?;
         Ok(())
     }
 
