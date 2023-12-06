@@ -20,16 +20,10 @@ jobs:
       RUST_BACKTRACE: "1"
       LOG_LEVEL: INFO
       EXTRA_CARGO_ARGS: --no-run
-    steps:
+    steps: # Note: local cmake & protoc are used.
       - uses: actions/checkout@v3
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      - name: Setup cmake
-        uses: lukka/get-cmake@latest
-        with:
-          cmakeVersion: "~3.16.0"
-          useLocalCache: true
-          useCloudCache: false
       - name: Configure git for private modules
         env:
           TOKEN: ${{ secrets.GIT_ACTION_BOT }}
@@ -38,10 +32,6 @@ jobs:
         uses: actions-rs/toolchain@v1
         with:
           profile: minimal
-      - name: Install Protoc
-        uses: arduino/setup-protoc@v1
-        with:
-          version: '3.14.0'
       - name: Run tests
         env:
           CARGO_INCREMENTAL: "0"
