@@ -559,51 +559,6 @@ impl ServerCluster {
         )
     }
 
-    pub fn get_shards_memtable_not_empty(&self) -> Vec<ShardStats> {
-        self.servers
-            .values()
-            .flat_map(|server| {
-                server
-                    .get_kv_engine()
-                    .get_all_shard_stats()
-                    .into_iter()
-                    .filter(|shard| !shard.mem_table_is_empty())
-            })
-            .collect()
-    }
-
-    /// NOTE: Used only when there is no writes.
-    /// Will trigger flush if necessary.
-    #[must_use]
-    pub fn wait_for_all_memtables_flushed(&self, timeout: Duration) -> bool {
-        try_wait(
-            || {
-                let mut shards = self
-                    .get_shards_memtable_not_empty()
-                    .into_iter()
-                    .map(|x| x.id)
-                    .collect::<Vec<_>>();
-                if shards.is_empty() {
-                    return true;
-                }
-                shards.sort_unstable();
-                shards.dedup();
-
-                for &shard_id in &shards {
-                    if let Err(err) = self.flush_memtable(shard_id) {
-                        error!("flush_memtable failed"; "shard_id" => shard_id, "err" => ?err);
-                    }
-                }
-
-                sleep(Duration::from_millis(500));
-                shards
-                    .iter()
-                    .all(|&shard_id| self.wait_for_memtable_flushed(shard_id, timeout / 5))
-            },
-            timeout.as_secs() as usize,
-        )
-    }
-
     /// Wait for destroy range finished.
     ///
     /// Trigger switch mem-tables if necessary.
