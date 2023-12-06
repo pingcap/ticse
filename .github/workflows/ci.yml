@@ -25,10 +25,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Setup cmake
-        uses: jwlawson/actions-setup-cmake@v1.14
-        with:
-          cmake-version: '3.16.x'
-          github-api-token: ${{ secrets.GITHUB_TOKEN }}
+        uses: threeal/cmake-action@v1.3.0
       - name: Configure git for private modules
         env:
           TOKEN: ${{ secrets.GIT_ACTION_BOT }}
