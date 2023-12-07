@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::BinaryHeap,
     fmt, mem, ops,
     ops::{Deref, DerefMut, Range},
     sync::{Arc, Mutex, MutexGuard},
@@ -18,6 +19,7 @@ use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
 };
+use tikv_client::TimestampExt;
 use tikv_util::info;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -45,6 +47,7 @@ pub struct KeyspaceManagerCore {
     ref_stores: KeyspaceRefStores,
     backups: Mutex<Vec<KeyspaceBackup>>,
     random: Mutex<RandomHelper>,
+    pending_destroy_range: Mutex<BinaryHeap<DestroyRangeTask>>,
 }
 
 impl KeyspaceManagerCore {
@@ -152,18 +155,23 @@ impl KeyspaceManagerCore {
             .restore_keyspace(tag, ref_store, target_keyspace);
     }
 
-    pub fn destroy_range(&self, keyspace_id: u32, start: &[u8], end: &[u8]) {
-        assert!(tidb_query_common::util::is_prefix_next(start, end));
+    pub fn drop_table(&self, keyspace_id: u32, table_id: i64, ts: u64) {
+        let start = make_key(keyspace_id, table_id, &[]);
+        let end = make_key(keyspace_id, table_id + 1, &[]);
+        debug_assert!(tidb_query_common::util::is_prefix_next(&start, &end));
+
         self.keyspaces
             .get_mut(&keyspace_id)
             .unwrap()
             .del_prefixes
-            .merge_prefix_in_place(start);
-        self.ref_stores.destroy_range(keyspace_id, start, end);
+            .merge_prefix_in_place(&start);
+        self.ref_stores.destroy_range(keyspace_id, &start, &end);
+        self.schedule_destroy_range(ts, keyspace_id, table_id);
 
         info!(
-            "KeyspaceManager.destroy_range, keyspace {}, start {}, end {}, del_prefixes {:?}",
+            "KeyspaceManager.drop_table, keyspace {}, table {}, start {}, end {}, del_prefixes {:?}",
             keyspace_id,
+            table_id,
             log_wrappers::hex_encode_upper(start),
             log_wrappers::hex_encode_upper(end),
             self.keyspaces.get(&keyspace_id).unwrap().del_prefixes
@@ -175,6 +183,34 @@ impl KeyspaceManagerCore {
         let keyspace = self.keyspaces.get(&keyspace_id).unwrap();
         let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
         keyspace.del_prefixes.get_complementary_ranges(&start, &end)
+    }
+
+    /// Schedule destroy range to be run after GC safepoint has gone by `ts`.
+    ///
+    /// To ensure that backup of the "drop table" action do not contain the
+    /// "destroy range" process which is "unsafe" and is not recoverable.
+    fn schedule_destroy_range(&self, ts: u64, keyspace_id: u32, table_id: i64) {
+        self.pending_destroy_range
+            .lock()
+            .unwrap()
+            .push(DestroyRangeTask {
+                ts,
+                keyspace_id,
+                table_id,
+            });
+    }
+
+    pub fn pick_destroy_range_tasks(&self, gc_safepoint: u64) -> Vec<DestroyRangeTask> {
+        let mut tasks = vec![];
+        let pending_destroy_range = self.pending_destroy_range.lock().unwrap();
+        while let Some(task) = pending_destroy_range.peek() {
+            if task.ts > gc_safepoint {
+                break;
+            }
+            let task = tasks.pop().unwrap();
+            tasks.push(task);
+        }
+        tasks
     }
 }
 
@@ -360,6 +396,25 @@ impl RandomHelper {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DestroyRangeTask {
+    pub ts: u64,
+    pub keyspace_id: u32,
+    pub table_id: i64,
+}
+
+impl std::cmp::Ord for DestroyRangeTask {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.ts.cmp(&other.ts).reverse()
+    }
+}
+
+impl std::cmp::PartialOrd for DestroyRangeTask {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 pub struct ClusterKeyspaceClient {
     pub inner: ClusterTxnClient,
     keyspace_manager: KeyspaceManager,
@@ -520,13 +575,8 @@ impl ClusterKeyspaceClient {
             }
         }
 
-        let start_key = make_key(keyspace_id, table_id, &[]);
-        let end_key = make_key(keyspace_id, table_id + 1, &[]);
-        self.inner
-            .kv_unsafe_destroy_range(&start_key, &end_key, Duration::from_secs(30))
-            .await?;
-        self.keyspace_manager
-            .destroy_range(keyspace_id, &start_key, &end_key);
+        let ts = self.inner.current_timestamp().await.unwrap().version();
+        self.keyspace_manager.drop_table(keyspace_id, table_id, ts);
         Ok(())
     }
 }

@@ -136,7 +136,7 @@ fn test_random_all() {
         spawn_gc_worker(
             runtime.block_on(cluster.new_txn_client()),
             pd_client.clone(),
-            keyspace_manager,
+            keyspace_manager.clone(),
             TIMEOUT,
         ),
     ];
@@ -173,6 +173,15 @@ fn test_random_all() {
         }
     });
 
+    info!("run all pending destroy range tasks");
+    let txn_client = runtime.block_on(cluster.new_txn_client());
+    runtime
+        .block_on(pick_and_run_pending_destroy_range(
+            u64::MAX,
+            &keyspace_manager,
+            &txn_client,
+        ))
+        .unwrap();
     // Read requests can still get data before destroy range is done by compaction.
     // So must wait for destroy range to finish before verifying.
     info!("wait destroy range");
