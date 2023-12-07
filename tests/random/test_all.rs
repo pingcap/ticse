@@ -175,13 +175,17 @@ fn test_random_all() {
 
     info!("run all pending destroy range");
     let txn_client = runtime.block_on(cluster.new_txn_client());
-    runtime
-        .block_on(pick_and_run_pending_destroy_range(
-            u64::MAX,
-            &keyspace_manager,
-            &txn_client,
-        ))
-        .unwrap();
+    let all_keyspaces = keyspace_manager.get_all_keyspaces();
+    for keyspace_id in all_keyspaces {
+        runtime
+            .block_on(pick_and_run_pending_destroy_range(
+                keyspace_id,
+                u64::MAX,
+                &keyspace_manager,
+                &txn_client,
+            ))
+            .unwrap();
+    }
     // Read requests can still get data before destroy range is done by compaction.
     // So must wait for destroy range to finish before verifying.
     info!("wait destroy range");

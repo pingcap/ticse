@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::BinaryHeap,
     fmt, mem, ops,
     ops::{Deref, DerefMut, Range},
     sync::{Arc, Mutex, MutexGuard},
@@ -47,7 +46,6 @@ pub struct KeyspaceManagerCore {
     ref_stores: KeyspaceRefStores,
     backups: Mutex<Vec<KeyspaceBackup>>,
     random: Mutex<RandomHelper>,
-    pending_destroy_range: Mutex<BinaryHeap<DestroyRangeTask>>,
 }
 
 impl KeyspaceManagerCore {
@@ -90,6 +88,10 @@ impl KeyspaceManagerCore {
 
     pub fn max_keyspace_id(&self) -> Option<u32> {
         self.keyspaces.iter().map(|item| *item.key()).max()
+    }
+
+    pub fn get_all_keyspaces(&self) -> Vec<u32> {
+        self.keyspaces.iter().map(|item| *item.key()).collect()
     }
 
     pub fn ref_stores(&self) -> &KeyspaceRefStores {
@@ -187,34 +189,31 @@ impl KeyspaceManagerCore {
 
     /// Schedule destroy range to run after GC safepoint has gone by `ts`.
     ///
-    /// To ensure that the backup which contains the data before "drop table"
-    /// action, do not contain the "destroy range" process. As the "destroy
+    /// To ensure that, the backup which contains the data before "drop table"
+    /// action, does not contain the "destroy range" process. As the "destroy
     /// range" is "unsafe" and not recoverable.
     ///
     /// Note: also depends on the GC safe point is advanced only after the
     /// backup is finished (see "service safe point").
     fn schedule_destroy_range(&self, ts: u64, keyspace_id: u32, table_id: i64) {
-        self.pending_destroy_range
-            .lock()
+        self.keyspaces
+            .get_mut(&keyspace_id)
             .unwrap()
-            .push(DestroyRangeTask {
-                ts,
-                keyspace_id,
-                table_id,
-            });
+            .pending_destroy_range
+            .push(DestroyRangeTask { ts, table_id });
     }
 
-    pub fn pick_destroy_range_tasks(&self, gc_safepoint: u64) -> Vec<DestroyRangeTask> {
-        let mut tasks = vec![];
-        let mut pending = self.pending_destroy_range.lock().unwrap();
-        while let Some(task) = pending.peek() {
-            if task.ts > gc_safepoint {
-                break;
-            }
-            let task = pending.pop().unwrap();
-            tasks.push(task);
-        }
-        tasks
+    pub fn pick_destroy_range_tasks(
+        &self,
+        keyspace_id: u32,
+        gc_safepoint: u64,
+    ) -> Vec<DestroyRangeTask> {
+        self.keyspaces
+            .get_mut(&keyspace_id)
+            .unwrap()
+            .pending_destroy_range
+            .drain_filter(|task| task.ts < gc_safepoint)
+            .collect()
     }
 }
 
@@ -249,6 +248,10 @@ pub struct KeyspaceMetaCore {
     /// As the operation of destroy range is async, in some scene the data
     /// within the range to be destroyed is not determined.
     del_prefixes: kvengine::DeletePrefixes,
+
+    /// Used to make pending destroy range tasks be able to be backup and
+    /// restored.
+    pending_destroy_range: Vec<DestroyRangeTask>,
 }
 
 impl fmt::Debug for KeyspaceMetaCore {
@@ -280,6 +283,7 @@ impl KeyspaceMeta {
                 inner_key_off,
                 tables,
                 del_prefixes: kvengine::DeletePrefixes::new_with_inner_key_off(inner_key_off),
+                pending_destroy_range: Default::default(),
             },
             inner_lock: Default::default(),
             extra_lock: Default::default(),
@@ -304,6 +308,8 @@ impl KeyspaceMeta {
         table_id
     }
 
+    /// Use with caution, as the returned value will keep a read lock on
+    /// `tables`.
     pub fn get_table(&self, table_id: i64) -> Option<Ref<'_, i64, TableMeta>> {
         self.tables.get(&table_id)
     }
@@ -400,24 +406,10 @@ impl RandomHelper {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub struct DestroyRangeTask {
     pub ts: u64,
-    pub keyspace_id: u32,
     pub table_id: i64,
-}
-
-impl std::cmp::Ord for DestroyRangeTask {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Reverse ordering as `pending_destroy_range` is a max-heap.
-        other.ts.cmp(&self.ts)
-    }
-}
-
-impl std::cmp::PartialOrd for DestroyRangeTask {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 pub struct ClusterKeyspaceClient {
