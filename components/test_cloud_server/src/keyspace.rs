@@ -206,12 +206,12 @@ impl KeyspaceManagerCore {
 
     pub fn pick_destroy_range_tasks(&self, gc_safepoint: u64) -> Vec<DestroyRangeTask> {
         let mut tasks = vec![];
-        let pending_destroy_range = self.pending_destroy_range.lock().unwrap();
-        while let Some(task) = pending_destroy_range.peek() {
+        let mut pending = self.pending_destroy_range.lock().unwrap();
+        while let Some(task) = pending.peek() {
             if task.ts > gc_safepoint {
                 break;
             }
-            let task = tasks.pop().unwrap();
+            let task = pending.pop().unwrap();
             tasks.push(task);
         }
         tasks
