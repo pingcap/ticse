@@ -80,6 +80,9 @@ jobs:
       - name: set-additional-tags
         if: ${{ inputs.update_daily_run_image || github.ref == 'refs/heads/cloud-engine' }}
         run: |
+          # Remove the local manifest entry if it exists
+          docker manifest rm hub.pingcap.net/keyspace/tikv-cse:v6.6.0 || true
+          
           docker manifest create hub.pingcap.net/keyspace/tikv-cse:v6.6.0 \
           --amend hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-amd64 \
           --amend hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-arm64
