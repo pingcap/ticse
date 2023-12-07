@@ -185,10 +185,14 @@ impl KeyspaceManagerCore {
         keyspace.del_prefixes.get_complementary_ranges(&start, &end)
     }
 
-    /// Schedule destroy range to be run after GC safepoint has gone by `ts`.
+    /// Schedule destroy range to run after GC safepoint has gone by `ts`.
     ///
-    /// To ensure that backup of the "drop table" action do not contain the
-    /// "destroy range" process which is "unsafe" and is not recoverable.
+    /// To ensure that the backup which contains the data before "drop table"
+    /// action, do not contain the "destroy range" process. As the "destroy
+    /// range" is "unsafe" and not recoverable.
+    ///
+    /// Note: also depends on the GC safe point is advanced only after the
+    /// backup is finished (see "service safe point").
     fn schedule_destroy_range(&self, ts: u64, keyspace_id: u32, table_id: i64) {
         self.pending_destroy_range
             .lock()
@@ -405,7 +409,8 @@ pub struct DestroyRangeTask {
 
 impl std::cmp::Ord for DestroyRangeTask {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.ts.cmp(&other.ts).reverse()
+        // Reverse ordering as `pending_destroy_range` is a max-heap.
+        other.ts.cmp(&self.ts)
     }
 }
 
@@ -546,11 +551,6 @@ impl ClusterKeyspaceClient {
 
     pub async fn drop_table(&mut self, keyspace_id: u32, table_id: i64) -> Result<()> {
         let lock = self.keyspace_manager.get_keyspace_lock(keyspace_id);
-        // The mutex lock should be hold during the whole process.
-        // Otherwise a backup may contain extra destroy range requests than ref store.
-        // Note that the blocking here make it different with behavior of production
-        // environment. But currently it's not worthy to address it (by add timestamp to
-        // destroy range requests ?).
         let _guard = lock.mutex_lock().await;
 
         // Set unavailable to block writes to this table.

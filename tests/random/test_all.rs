@@ -173,7 +173,7 @@ fn test_random_all() {
         }
     });
 
-    info!("run all pending destroy range tasks");
+    info!("run all pending destroy range");
     let txn_client = runtime.block_on(cluster.new_txn_client());
     runtime
         .block_on(pick_and_run_pending_destroy_range(

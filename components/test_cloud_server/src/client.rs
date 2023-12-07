@@ -1550,13 +1550,13 @@ impl ClusterTxnClient {
             assert!(ref_cnt > db_cnt, "ref_cnt: {}, db_cnt: {}", ref_cnt, db_cnt);
             let mut diff_cnt = 0;
             for (key, ref_val) in ref_store.iter() {
+                if ref_val.is_none() {
+                    continue;
+                }
                 if let Some(range) = range {
                     if key.as_slice() < range.0 || key.as_slice() >= range.1 {
                         continue;
                     }
-                }
-                if ref_val.is_none() {
-                    continue;
                 }
 
                 let res = kv_pairs.binary_search_by(|kv| {

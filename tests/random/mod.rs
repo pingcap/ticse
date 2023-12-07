@@ -25,7 +25,7 @@ use rand::{prelude::SliceRandom, Rng, RngCore};
 use security::SecurityConfig;
 use test_cloud_server::{
     client::{ClusterClient, ClusterTxnClient},
-    keyspace::{make_key, ClusterKeyspaceClient, KeyspaceManager},
+    keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
     try_wait, ServerCluster,
 };
@@ -321,34 +321,17 @@ pub(crate) fn spawn_gc_worker(
                     warn!("gc_worker: update safepoint failed"; "safepoint" => safepoint.version());
                 }
 
-                pick_and_run_pending_destroy_range(new_safepoint, &keyspace_manager, &client)
-                    .await
-                    .unwrap();
+                test_drop_table::pick_and_run_pending_destroy_range(
+                    new_safepoint,
+                    &keyspace_manager,
+                    &client,
+                )
+                .await
+                .unwrap();
             }
         }
         info!("gc_worker thread exit");
     })
-}
-
-pub(crate) async fn pick_and_run_pending_destroy_range(
-    gc_safepoint: u64,
-    keyspace_manager: &KeyspaceManager,
-    client: &ClusterTxnClient,
-) -> Result<()> {
-    let tasks = keyspace_manager.pick_destroy_range_tasks(gc_safepoint);
-    for task in tasks {
-        let start_key = make_key(task.keyspace_id, task.table_id, &[]);
-        let end_key = make_key(task.keyspace_id, task.table_id + 1, &[]);
-        info!("gc_worker: kv_unsafe_destroy_range";
-            "start_key" => log_wrappers::hex_encode_upper(&start_key),
-            "end_key" => log_wrappers::hex_encode_upper(&end_key),
-            "task" => ?task,
-            "gc_safepoint" => gc_safepoint);
-        client
-            .kv_unsafe_destroy_range(&start_key, &end_key, Duration::from_secs(30))
-            .await?;
-    }
-    Ok(())
 }
 
 pub(crate) fn check_gc() {
