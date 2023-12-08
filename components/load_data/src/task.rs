@@ -618,7 +618,6 @@ impl LoadTaskWorker {
                     + self.unhandled_readers.len()
                     + FLUSH_FILE_CONCURRENCY
             {
-
                 self.recv_reader(1, &mut check_point_store_guard)?;
             }
             self.in_mem_size = 0;
