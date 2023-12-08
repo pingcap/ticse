@@ -88,12 +88,14 @@ RUN cp -R ./proto/include/* ${BASE}/include
 
 ### DEBUG ###
 RUN yum install bind-utils -y
+
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
+
 RUN cat /etc/resolv.conf
 RUN nslookup github.com
 RUN nslookup github.com - 10.2.100.3
 RUN nslookup github.com - 198.18.254.30
 ### DEBUG ###
-
 
 # Build binaries now
 RUN source /opt/rh/devtoolset-8/enable && make release
