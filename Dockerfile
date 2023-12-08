@@ -87,7 +87,7 @@ RUN cp -R ./proto/include/* ${BASE}/include
 
 
 ### DEBUG ###
-RUN yum install bind-utils -y
+RUN yum install bind-utils git -y
 
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
