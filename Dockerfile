@@ -85,6 +85,16 @@ ENV BASE=/usr/local
 RUN cp ./proto/bin/protoc ${BASE}/bin
 RUN cp -R ./proto/include/* ${BASE}/include
 
+
+### DEBUG ###
+RUN yum install bind-utils -y
+RUN cat /etc/resolv.conf
+RUN nslookup github.com
+RUN nslookup github.com - 10.2.100.3
+RUN nslookup github.com - 198.18.254.30
+### DEBUG ###
+
+
 # Build binaries now
 RUN source /opt/rh/devtoolset-8/enable && make release
 
