@@ -597,7 +597,7 @@ impl LoadTaskWorker {
     }
 
     fn try_recv_reader(&mut self) {
-        while let Ok(reader) = self.file_rx.try_recv() { 
+        while let Ok(reader) = self.file_rx.try_recv() {
             self.unhandled_readers.push(reader);
         }
         self.handle_readers();
