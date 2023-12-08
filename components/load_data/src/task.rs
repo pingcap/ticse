@@ -295,9 +295,10 @@ impl LoadTaskScheduler {
         let flushed_chunk_id = writers.flushed_chunk_ids.entry(writer_id).or_insert(0);
         assert!(*flushed_chunk_id <= chunk_id);
         *flushed_chunk_id = chunk_id;
+        let states = self.states.lock().unwrap();
         debug!(
-            "[check point] update flushed chunk by writer_id:{},chunk_id:{}",
-            writer_id, chunk_id
+            "{} update flushed chunk by writer_id:{},chunk_id:{}",
+            states.task_id, writer_id, chunk_id
         )
     }
 
@@ -332,8 +333,8 @@ impl LoadTaskWorker {
             writers.handled_chunk_ids = check_point_ctx.get_flushed_chunk_ids();
             file_idx = check_point_ctx.get_flushed_file_idx() + 1;
             info!(
-                "[check point] recover: writers.flushed_chunk_ids:{:?},writers.handled_chunk_ids:{:?},file_idx:{}",
-                writers.flushed_chunk_ids, writers.handled_chunk_ids, file_idx
+                "{} [check point] recover: writers.flushed_chunk_ids:{:?},writers.handled_chunk_ids:{:?},file_idx:{}",
+                task_ctx.task_id, writers.flushed_chunk_ids, writers.handled_chunk_ids, file_idx
             );
         }
 
@@ -661,7 +662,10 @@ impl LoadTaskWorker {
                     handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
                 }
                 Err(err) => {
-                    self.reader_errs.push(err);
+                    let err_str = err.to_string();
+                    self.reader_errs
+                        .push(Error::HandleReaderError(err_str.clone()));
+                    return Err(Error::HandleReaderError(err_str));
                 }
             }
             if max_file_idx < unhandled_reader.file_idx {
@@ -762,7 +766,7 @@ impl LoadTaskWorker {
                     .get_duplicated_entries(),
                 &mut check_point_store_guard,
             );
-            info!("ingested end.");
+            info!("{} ingest end.", self.task_ctx.task_id);
             return res;
         }
         Ok(())
@@ -784,7 +788,11 @@ impl LoadTaskWorker {
         self.file_idx += 1;
         self.scheduler.set_flushed_files(self.file_idx);
         std::thread::spawn(move || {
-            info!("start flush,file_path:{:?}", file_path.as_path());
+            debug!(
+                "{} start flush,file_path:{:?}",
+                task_ctx.task_id,
+                file_path.as_path()
+            );
             let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size);
             let res = tx.send(UnhandledReader {
                 reader: res,
@@ -1292,7 +1300,7 @@ impl LoadTaskWorker {
             let check_point_store_guard = check_point_store_mutex.lock().unwrap();
             if check_point_store_guard.check_point_ctx.get_is_recover() {
                 let check_point_ctx = check_point_store_guard.load_check_point_ctx();
-                info!("[check point ] recover readers");
+                info!("{} [check point ] recover readers", self.task_ctx.task_id);
                 self.recover_readers(check_point_ctx.clone());
                 if let Err(err) = self.set_encryption_key(check_point_ctx.get_first_key()) {
                     self.scheduler.cancel(format!("{:?}", err))
