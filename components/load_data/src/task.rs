@@ -608,6 +608,8 @@ impl LoadTaskWorker {
             self.in_mem_size += 2 + key_len as usize + 4 + val_len as usize;
         }
 
+        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+        let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
         if self.in_mem_size > self.ctx.max_in_mem_size {
             self.flush_mem_buf();
             if self.file_idx
@@ -616,26 +618,19 @@ impl LoadTaskWorker {
                     + self.unhandled_readers.len()
                     + FLUSH_FILE_CONCURRENCY
             {
-                let check_point_store_mutex = Arc::clone(&self.check_point_store);
-                let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
+
                 self.recv_reader(1, &mut check_point_store_guard)?;
             }
             self.in_mem_size = 0;
         }
+        self.try_recv_reader(&mut check_point_store_guard);
         Ok(())
     }
 
-    fn recv_reader(
+    fn handle_readers(
         &mut self,
-        mut recv_count: usize,
         check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
     ) -> Result<()> {
-        while recv_count != 0 {
-            let reader = self.file_rx.recv().unwrap();
-            self.unhandled_readers.push(reader);
-            debug!("unhandled_readers is pushed,recv_count:{}", recv_count);
-            recv_count -= 1;
-        }
         self.unhandled_readers
             .sort_by(|a, b| a.file_idx.cmp(&b.file_idx));
 
@@ -688,6 +683,22 @@ impl LoadTaskWorker {
 
         info!("{} handle {} readers", self.task_ctx.task_id, need_handled);
         Ok(())
+    }
+
+    fn try_recv_reader(&mut self,check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>) {
+        while let Ok(reader) = self.file_rx.try_recv() {
+            self.unhandled_readers.push(reader);
+        }
+        self.handle_readers(check_point_store_guard);
+    }
+
+    fn recv_reader(&mut self, mut recv_count: usize,check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,) {
+        while recv_count != 0 {
+            let reader = self.file_rx.recv().unwrap();
+            self.unhandled_readers.push(reader);
+            recv_count -= 1;
+        }
+        self.handle_readers(check_point_store_guard);
     }
 
     fn alloc_file_id(&mut self) -> Result<u64> {
