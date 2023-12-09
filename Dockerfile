@@ -100,6 +100,7 @@ RUN nslookup github.com - 198.18.254.30
 
 # Build binaries now
 RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
     --mount=type=cache,target=/tikv/target,sharing=locked \
     source /opt/rh/devtoolset-8/enable && make release \
     && cp /tikv/target/release/tikv-server /tikv-server \
