@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.3
 # This Docker image contains a minimal build environment for TiKV
 #
 # It contains all the tools necessary to reproduce official production builds of TiKV
@@ -50,6 +51,16 @@ RUN ln -s /usr/bin/cmake3 /usr/bin/cmake
 ENV LIBRARY_PATH /usr/local/lib:$LIBRARY_PATH
 ENV LD_LIBRARY_PATH /usr/local/lib:$LD_LIBRARY_PATH
 
+# Download proto zip
+RUN ARCH=$(arch | sed s/aarch64/aarch_64/) && \
+  curl -OL https://github.com/protocolbuffers/protobuf/releases/download/v3.14.0/protoc-3.14.0-linux-${ARCH}.zip && \
+  unzip -o protoc-3.14.0-linux-${ARCH}.zip -d ./proto 
+RUN chmod 755 -R ./proto/bin
+ENV BASE=/usr/local
+# Copy into path
+RUN cp ./proto/bin/protoc ${BASE}/bin
+RUN cp -R ./proto/include/* ${BASE}/include
+
 # Install Rustup
 RUN curl https://sh.rustup.rs -sSf | sh -s -- --no-modify-path --default-toolchain none -y
 ENV PATH /root/.cargo/bin/:$PATH
@@ -75,16 +86,6 @@ COPY cmd/ ./cmd/
 COPY components/ ./components/
 COPY src/ ./src/
 
-# Download proto zip
-RUN ARCH=$(arch | sed s/aarch64/aarch_64/) && \
-  curl -OL https://github.com/protocolbuffers/protobuf/releases/download/v3.14.0/protoc-3.14.0-linux-${ARCH}.zip && \
-  unzip -o protoc-3.14.0-linux-${ARCH}.zip -d ./proto 
-RUN chmod 755 -R ./proto/bin
-ENV BASE=/usr/local
-# Copy into path
-RUN cp ./proto/bin/protoc ${BASE}/bin
-RUN cp -R ./proto/include/* ${BASE}/include
-
 
 ### DEBUG ###
 RUN yum install bind-utils git -y
@@ -98,7 +99,9 @@ RUN nslookup github.com - 198.18.254.30
 ### DEBUG ###
 
 # Build binaries now
-RUN source /opt/rh/devtoolset-8/enable && make release
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/tikv/target,sharing=locked \
+    source /opt/rh/devtoolset-8/enable && make release
 
 # Export to a clean image
 FROM amazonlinux:2022.0.20220504.1
