@@ -101,13 +101,16 @@ RUN nslookup github.com - 198.18.254.30
 # Build binaries now
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/tikv/target,sharing=locked \
-    source /opt/rh/devtoolset-8/enable && make release
+    source /opt/rh/devtoolset-8/enable && make release \
+    && cp /tikv/target/release/tikv-server /tikv-server \
+    && cp /tikv/target/release/cse-ctl /cse-ctl \
+    && cp /tikv/target/release/tikv-worker /tikv-worker
 
 # Export to a clean image
 FROM amazonlinux:2022.0.20220504.1
-COPY --from=builder /tikv/target/release/tikv-server /tikv-server
-COPY --from=builder /tikv/target/release/cse-ctl /cse-ctl
-COPY --from=builder /tikv/target/release/tikv-worker /tikv-worker
+COPY --from=builder /tikv-server /tikv-server
+COPY --from=builder /cse-ctl /cse-ctl
+COPY --from=builder /tikv-worker /tikv-worker
 
 EXPOSE 20160 20180
 
