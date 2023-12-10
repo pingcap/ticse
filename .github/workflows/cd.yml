@@ -24,6 +24,7 @@ jobs:
         with:
           platforms: "linux/arm64"
           push: true
+          # To disable the unnecessary git pull
           context: .
           tags: |
             xexplorersun/tikv:cse-${{ github.sha }}-arm64
@@ -32,6 +33,7 @@ jobs:
         with:
           platforms: "linux/arm64"
           push: true
+          # To disable the unnecessary git pull
           context: .
           tags: |
             hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-arm64
@@ -49,6 +51,7 @@ jobs:
         with:
           platforms: "linux/amd64"
           push: true
+          # To disable the unnecessary git pull
           context: .
           tags: |
             xexplorersun/tikv:cse-${{ github.sha }}-amd64
@@ -57,6 +60,7 @@ jobs:
         with:
           platforms: "linux/amd64"
           push: true
+          # To disable the unnecessary git pull
           context: .
           tags: |
             hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}-amd64
