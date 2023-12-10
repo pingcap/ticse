@@ -86,19 +86,8 @@ COPY cmd/ ./cmd/
 COPY components/ ./components/
 COPY src/ ./src/
 
-
-### DEBUG ###
-RUN yum install bind-utils git -y
-
-ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
-
-RUN cat /etc/resolv.conf
-RUN nslookup github.com
-RUN nslookup github.com - 10.2.100.3
-RUN nslookup github.com - 198.18.254.30
-### DEBUG ###
-
 # Build binaries now
+# Use --mount=type=cache for the dependencies. Ref: https://github.com/moby/buildkit/blob/v0.10/frontend/dockerfile/docs/syntax.md#run---mounttypecache
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
     --mount=type=cache,target=/tikv/target,sharing=locked \
