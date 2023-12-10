@@ -949,8 +949,8 @@ impl LoadTaskWorker {
             );
         }
         info!("{} finish build", self.task_ctx.task_id);
-        check_point_store_guard.update_sst_meta(sst_metas.clone())?;
-        check_point_store_guard.update_duplicated_entries(merge_iter.duplicated_entries)?;
+        check_point_store_guard
+            .update_build_result(sst_metas.clone(), merge_iter.duplicated_entries)?;
         Ok(())
     }
 
@@ -1319,11 +1319,11 @@ impl LoadTaskWorker {
             let check_point_store_guard = check_point_store_mutex.lock().unwrap();
             if check_point_store_guard.check_point_ctx.get_is_recover() {
                 let check_point_ctx = check_point_store_guard.load_check_point_ctx();
-                info!("{} [check point ] recover readers", self.task_ctx.task_id);
-                self.recover_readers(check_point_ctx.clone());
+                info!("{} [check point] recover readers", self.task_ctx.task_id);
                 if let Err(err) = self.set_encryption_key(check_point_ctx.get_first_key()) {
                     self.scheduler.cancel(format!("{:?}", err))
                 }
+                self.recover_readers(check_point_ctx);
             }
         }
     }

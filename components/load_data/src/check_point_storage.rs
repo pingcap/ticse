@@ -1,3 +1,5 @@
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+
 use std::{
     collections::HashMap,
     fs,
@@ -145,6 +147,10 @@ impl LoadDataCheckPointCtx {
         self.state
     }
 
+    pub fn set_is_recover(&self) -> LoadDataWorkerState {
+        self.state
+    }
+
     pub fn get_sst_metas(&self) -> Vec<SstMeta> {
         self.sst_metas.clone()
     }
@@ -165,7 +171,7 @@ impl LoadDataCheckPointCtx {
         self.is_recover
     }
 
-    pub fn set_is_recover(&mut self, is_recover: bool) {
+    pub fn is_recover(&mut self, is_recover: bool) {
         self.is_recover = is_recover;
     }
 
@@ -321,16 +327,12 @@ impl LocalFileCheckPointStorage {
         Ok(())
     }
 
-    pub fn update_sst_meta(&mut self, sst_metas: Vec<SstMeta>) -> Result<()> {
-        self.check_point_ctx.sst_metas = sst_metas;
-        self.flush_check_point_ctx()?;
-        Ok(())
-    }
-
-    pub fn update_duplicated_entries(
+    pub fn update_build_result(
         &mut self,
+        sst_metas: Vec<SstMeta>,
         duplicated_entries: Vec<DuplicateEntry>,
     ) -> Result<()> {
+        self.check_point_ctx.sst_metas = sst_metas;
         self.check_point_ctx.duplicated_entries = duplicated_entries;
         self.flush_check_point_ctx()?;
         Ok(())
@@ -482,17 +484,16 @@ mod tests {
         };
 
         let sst_metas = vec![sst_meta.clone()];
-        store.update_sst_meta(sst_metas).unwrap();
-        let loaddata_checkpoint_msg = store.load_check_point_ctx();
-        assert_eq!(sst_meta, loaddata_checkpoint_msg.sst_metas[0]);
 
         // update_duplicated_entries
         let key = "test_key".to_string();
         let values = vec!["value1".to_string(), "value2".to_string()];
         let entry = DuplicateEntry { key, values };
         let entries = vec![entry.clone()];
-        store.update_duplicated_entries(entries).unwrap();
+
+        store.update_build_result(sst_metas, entries).unwrap();
         let loaddata_checkpoint_msg = store.load_check_point_ctx();
+        assert_eq!(sst_meta, loaddata_checkpoint_msg.sst_metas[0]);
         assert_eq!(entry, loaddata_checkpoint_msg.duplicated_entries[0]);
 
         // update_first_key
