@@ -480,7 +480,7 @@ impl LoadTaskWorker {
         self.scheduler.clone()
     }
 
-    pub fn set_encryption_key(&mut self, first_key: Bytes) -> Result<()> {
+    pub fn set_inner_key_off_and_encrytion_key(&mut self, first_key: Bytes) -> Result<()> {
         if self.task_ctx.inner_key_off.is_none() {
             let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
                 self.ctx.pd.clone(),
@@ -574,7 +574,7 @@ impl LoadTaskWorker {
         if self.task_ctx.inner_key_off.is_none() {
             let key_len = (&chunk_data[0..]).get_u16_le();
             let first_key = chunk_data.slice(2..2 + key_len as usize);
-            self.set_encryption_key(first_key.clone())?;
+            self.set_inner_key_off_and_encrytion_key(first_key.clone())?;
             let check_point_store_mutex = Arc::clone(&self.check_point_store);
             let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
             check_point_store_guard.update_first_key(first_key)?;
@@ -1282,46 +1282,20 @@ impl LoadTaskWorker {
         self.task_dir.join(format!("kv_pairs_{}", file_idx))
     }
 
-    fn remove_unsync_local_files(&self) -> Result<()> {
-        let paths = fs::read_dir(self.task_dir.clone()).unwrap().flatten();
-        for dir_entry in paths {
-            let file_name = dir_entry.file_name();
-            if let Ok(str_file_name) = file_name.into_string() {
-                let file_idx = self.get_idx_from_file_name(str_file_name.clone());
-                let check_point_store_mutex = Arc::clone(&self.check_point_store);
-                let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
-                if file_idx > self.file_idx {
-                    fs::remove_file(dir_entry.path())?;
-                    check_point_store_guard.remove_local_file_info(dir_entry.path())?;
-                }
-                check_point_store_guard.print_log();
-            }
-        }
-
-        Ok(())
-    }
-
-    fn get_idx_from_file_name(&self, file_name: String) -> usize {
-        let split_result: Vec<&str> = file_name.split('_').collect();
-        split_result[2].parse::<usize>().unwrap()
-    }
-
     fn init_task_dir(&mut self) {
         if !self.task_dir.is_dir() {
             if let Err(err) = fs::create_dir(&self.task_dir) {
                 self.scheduler.cancel(format!("{:?}", err))
             }
         } else {
-            if let Err(err) = self.remove_unsync_local_files() {
-                self.scheduler.cancel(format!("{:?}", err))
-            }
-
             let check_point_store_mutex = Arc::clone(&self.check_point_store);
             let check_point_store_guard = check_point_store_mutex.lock().unwrap();
             if check_point_store_guard.check_point_ctx.get_is_recover() {
                 let check_point_ctx = check_point_store_guard.load_check_point_ctx();
                 info!("{} [check point] recover readers", self.task_ctx.task_id);
-                if let Err(err) = self.set_encryption_key(check_point_ctx.get_first_key()) {
+                if let Err(err) =
+                    self.set_inner_key_off_and_encrytion_key(check_point_ctx.get_first_key())
+                {
                     self.scheduler.cancel(format!("{:?}", err))
                 }
                 self.recover_readers(check_point_ctx);
@@ -1581,6 +1555,7 @@ fn flush_to_local_file(
 
     let file = fs::OpenOptions::new()
         .create(true)
+        .truncate(true)
         .write(true)
         .read(true)
         .open(path.as_path())?;
@@ -1722,30 +1697,5 @@ mod tests {
             let res = verify_regions_boundary(&make_key(start), &make_key(end), regions);
             assert_eq!(res.is_ok(), expect_is_ok, "case {}: {:?}", idx, res);
         }
-    }
-
-    #[test]
-    fn test_load_data_worker_state() {
-        let mut state = LoadDataWorkerState::InitTask;
-        let is_succ = state.transition(LoadDataWorkerState::InitTask);
-        assert_eq!(true, is_succ);
-
-        let is_succ = state.transition(LoadDataWorkerState::AddingChunks);
-        assert_eq!(true, is_succ);
-
-        let is_succ = state.transition(LoadDataWorkerState::BuildingSst);
-        assert_eq!(true, is_succ);
-
-        let is_succ = state.transition(LoadDataWorkerState::IngestingSst);
-        assert_eq!(true, is_succ);
-
-        let is_succ = state.transition(LoadDataWorkerState::IngestedSst);
-        assert_eq!(true, is_succ);
-
-        let is_succ = state.transition(LoadDataWorkerState::IngestedSst);
-        assert_eq!(true, is_succ);
-
-        let is_succ = state.transition(LoadDataWorkerState::IngestingSst);
-        assert_eq!(false, is_succ);
     }
 }

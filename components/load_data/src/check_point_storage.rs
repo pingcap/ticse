@@ -355,6 +355,7 @@ impl LocalFileCheckPointStorage {
         new_state: LoadDataWorkerState,
     ) -> Result<()> {
         let is_succ = self.transition(new_state);
+
         if !is_succ {
             return Err(Error::CheckError("transition state err".to_string()));
         }
@@ -450,37 +451,7 @@ mod tests {
             expect_state, loaddata_checkpoint_msg.state
         );
 
-        let compression_type = 1;
-
-        // update_build_msg
-        store.update_build_msg(compression_type).unwrap();
-        let loaddata_checkpoint_msg = store.load_check_point_ctx();
-        assert_eq!(compression_type, loaddata_checkpoint_msg.compression);
-
-        // update_sst_meta
-        let smallest = vec![1, 2, 3];
-        let biggest = vec![4, 5, 6];
-
-        let sst_meta = SstMeta {
-            id: 1,
-            smallest,
-            biggest,
-            size: 3,
-            keys: 3,
-        };
-
-        let sst_metas = vec![sst_meta.clone()];
-
-        // update_duplicated_entries
-        let key = "test_key".to_string();
-        let values = vec!["value1".to_string(), "value2".to_string()];
-        let entry = DuplicateEntry { key, values };
-        let entries = vec![entry.clone()];
-
-        store.update_build_result(sst_metas, entries).unwrap();
-        let loaddata_checkpoint_msg = store.load_check_point_ctx();
-        assert_eq!(sst_meta, loaddata_checkpoint_msg.sst_metas[0]);
-        assert_eq!(entry, loaddata_checkpoint_msg.duplicated_entries[0]);
+        // Add chunks
 
         // update_first_key
         let expect_first_key = Bytes::from_static(b"test_first_key");
@@ -521,7 +492,6 @@ mod tests {
             .update_flushed_info(handled_chunk_ids, max_file_idx, local_file_infos.clone())
             .unwrap();
         let loaddata_checkpoint_msg = store.load_check_point_ctx();
-
         assert_eq!(max_file_idx, loaddata_checkpoint_msg.flushed_file_idx);
 
         let get_local_file_infos = loaddata_checkpoint_msg.local_file_infos;
@@ -534,5 +504,63 @@ mod tests {
                 get_local_file_infos[i].kv_count
             );
         }
+
+        // build sst
+        let compression_type = 1;
+
+        // update_build_msg
+        store.update_build_msg(compression_type).unwrap();
+        let loaddata_checkpoint_msg = store.load_check_point_ctx();
+        assert_eq!(compression_type, loaddata_checkpoint_msg.compression);
+
+        // update_sst_meta
+        let smallest = vec![1, 2, 3];
+        let biggest = vec![4, 5, 6];
+
+        let sst_meta = SstMeta {
+            id: 1,
+            smallest,
+            biggest,
+            size: 3,
+            keys: 3,
+        };
+
+        let sst_metas = vec![sst_meta.clone()];
+
+        // update_duplicated_entries
+        let key = "test_key".to_string();
+        let values = vec!["value1".to_string(), "value2".to_string()];
+        let entry = DuplicateEntry { key, values };
+        let entries = vec![entry.clone()];
+
+        store.update_build_result(sst_metas, entries).unwrap();
+        let loaddata_checkpoint_msg = store.load_check_point_ctx();
+        assert_eq!(sst_meta, loaddata_checkpoint_msg.sst_metas[0]);
+        assert_eq!(entry, loaddata_checkpoint_msg.duplicated_entries[0]);
+    }
+
+    #[test]
+    fn test_load_data_worker_state() {
+        let mut state = LoadDataWorkerState::InitTask;
+        let is_succ = state.transition(LoadDataWorkerState::InitTask);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::AddingChunks);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::BuildingSst);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::IngestingSst);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::IngestedSst);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::IngestedSst);
+        assert_eq!(true, is_succ);
+
+        let is_succ = state.transition(LoadDataWorkerState::IngestingSst);
+        assert_eq!(false, is_succ);
     }
 }
