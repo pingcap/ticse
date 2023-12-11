@@ -338,18 +338,6 @@ impl LocalFileCheckPointStorage {
         self.check_point_ctx.get_state()
     }
 
-    pub fn remove_local_file_info(&mut self, path: PathBuf) -> Result<()> {
-        self.check_point_ctx
-            .local_file_infos
-            .retain(|item| item.path != path);
-        info!(
-            "{} [check point store] remove local file info {:?}",
-            self.check_point_ctx.task_id, path
-        );
-        self.flush_check_point_ctx_with_state(LoadDataWorkerState::AddingChunks)?;
-        Ok(())
-    }
-
     pub fn flush_check_point_ctx_with_state(
         &mut self,
         new_state: LoadDataWorkerState,
