@@ -52,10 +52,11 @@ pub struct TimestampOracle {
     /// channel sender, is used to send back the timestamp result.
     request_tx: mpsc::Sender<TimestampRequest>,
     close_rx: watch::Receiver<()>,
+    legacy: bool,
 }
 
 macro_rules! define_new_tso {
-    ($name:ident, $client:ty, $run_tso:expr) => {
+    ($name:ident, $client:ty, $run_tso:expr, $legacy:literal) => {
         pub(crate) fn $name(
             cluster_id: u64,
             client: &$client,
@@ -82,14 +83,15 @@ macro_rules! define_new_tso {
             Ok(TimestampOracle {
                 request_tx,
                 close_rx,
+                legacy: $legacy,
             })
         }
     };
 }
 
 impl TimestampOracle {
-    define_new_tso!(new, TsoClient, run_tso);
-    define_new_tso!(new_legacy, PdClient, run_tso_legacy);
+    define_new_tso!(new, TsoClient, run_tso, false);
+    define_new_tso!(new_legacy, PdClient, run_tso_legacy, true);
 
     pub(crate) fn get_timestamp(
         &self,
@@ -107,6 +109,10 @@ impl TimestampOracle {
                 .map_err(|_| -> Error { box_err!("TimestampRequest channel is closed") })?;
             response.await.map_err(|_| Error::ChannelDrop {})
         }
+    }
+
+    pub(crate) fn legacy_mode(&self) -> bool {
+        self.legacy
     }
 
     pub(crate) fn closed(&self) -> impl Future<Output = ()> {

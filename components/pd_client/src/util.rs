@@ -153,7 +153,7 @@ impl Stream for HeartbeatReceiver {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone)]
 pub(crate) enum RunMode {
     Unknown,
     PdMode,
@@ -636,7 +636,7 @@ impl Client {
                         .await?;
                     fail_point!("pd_client_reconnect", |_| Ok(()));
 
-                    // Update new client and call_option in tso service discovery
+                    // Update new client and call_option in tso service discovery.
                     tso_service_discovery
                         .update_client(pd_client.clone(), target_info.call_option());
 

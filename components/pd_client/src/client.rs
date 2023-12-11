@@ -168,10 +168,13 @@ impl RpcClient {
                     let retry_interval = cfg.retry_interval.0;
                     let tso_check = async move {
                         while let Some(cli) = client.upgrade() {
+                            // If tso is running in legacy mode, force reconnect to PD. Otherwise,
+                            // reconnect to PD only if members changed and reconnect tso only.
+                            let force = cli.inner.rl().tso.legacy_mode();
                             let closed_fut = cli.inner.rl().tso.closed();
                             closed_fut.await;
-                            info!("TSO stream is closed, reconnect to PD");
-                            while let Err(e) = cli.reconnect(true).await {
+                            info!("TSO stream is closed, reconnect to PD"; "force"=>force);
+                            while let Err(e) = cli.reconnect(force).await {
                                 warn!("failed to update PD client"; "error"=> ?e);
                                 let _ = GLOBAL_TIMER_HANDLE
                                     .delay(std::time::Instant::now() + retry_interval)
