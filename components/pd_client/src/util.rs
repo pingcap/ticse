@@ -244,6 +244,11 @@ impl TsoServiceDiscovery {
         Ok(self.addrs[idx].clone())
     }
 
+    pub(crate) fn update_client(&mut self, pd_client: PdClientStub, call_option: CallOption) {
+        self.pd_client = pd_client;
+        self.call_option = call_option;
+    }
+
     pub(crate) async fn update_member(&mut self, connector: &PdConnector) -> Result<bool> {
         let mut tso_server = self.get_tso_server()?;
 
@@ -631,6 +636,10 @@ impl Client {
                         .await?;
                     fail_point!("pd_client_reconnect", |_| Ok(()));
 
+                    // Update new client and call_option in tso service discovery
+                    tso_service_discovery
+                        .update_client(pd_client.clone(), target_info.call_option());
+
                     self.update_client(pd_client, target_info, members, tso);
                 }
             }
@@ -853,13 +862,8 @@ impl PdConnector {
         call_option: CallOption,
     ) {
         // Create tso service discovery
-        let tso_service_discovery = TsoServiceDiscovery::new(
-            cluster_id,
-            0,
-            vec![],
-            pd_client.clone(),
-            call_option.clone(),
-        );
+        let tso_service_discovery =
+            TsoServiceDiscovery::new(cluster_id, 0, vec![], pd_client.clone(), call_option);
 
         self.tso_service_discovery
             .lock()
