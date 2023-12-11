@@ -889,7 +889,7 @@ impl LoadTaskWorker {
             return Ok(());
         }
 
-        info!("{} start build", self.task_ctx.task_id);
+        info!("{} start build sst.", self.task_ctx.task_id);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
