@@ -1210,6 +1210,7 @@ name = "cloud_encryption"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "derive_more",
  "hmac",
  "openssl",
  "rand 0.8.5",
@@ -4117,6 +4118,8 @@ dependencies = [
  "bytes",
  "chrono",
  "cloud_server",
+ "concurrency_manager",
+ "dashmap 4.0.2",
  "engine_traits",
  "etcd-client",
  "file_system",
@@ -4156,6 +4159,7 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
+ "txn_types",
  "url",
 ]
 
@@ -7256,6 +7260,7 @@ dependencies = [
  "test_raftstore",
  "test_util",
  "thiserror",
+ "tidb_query_common",
  "tikv",
  "tikv-client",
  "tikv_util",
@@ -7508,6 +7513,7 @@ dependencies = [
  "tidb_query_executors",
  "tidb_query_expr",
  "tikv",
+ "tikv-client",
  "tikv_kv",
  "tikv_util",
  "time",
@@ -7857,8 +7863,8 @@ dependencies = [
 
 [[package]]
 name = "tikv-client"
-version = "0.2.0"
-source = "git+https://github.com/tikv/client-rust.git?rev=b12f95e3b2723ed677f10694021545837d746aed#b12f95e3b2723ed677f10694021545837d746aed"
+version = "0.3.0"
+source = "git+https://github.com/tikv/client-rust.git?rev=bd14485ca796a4026fb404b9b56c61a83c13284a#bd14485ca796a4026fb404b9b56c61a83c13284a"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -8194,9 +8200,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.23.0"
+version = "1.24.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eab6d665857cc6ca78d6e80303a02cea7a7851e85dfbd77cbdc09bd129f1ef46"
+checksum = "597a12a59981d9e3c38d216785b0c37399f6e415e8d0712047620f189371b0bb"
 dependencies = [
  "autocfg",
  "bytes",

@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ops::Deref,
     sync::{Arc, Mutex, RwLock},
     thread,
@@ -14,9 +14,9 @@ use http::{Method, StatusCode};
 use hyper::{Body, Response};
 use kvengine::dfs::S3Fs;
 use native_br::{
-    backup,
     backup::IncrementalBackupFile,
     backup_worker::BackupWorker,
+    common::get_all_incremental_backups,
     restore_keyspace::{
         restore_keyspace_with_cfg, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
     },
@@ -28,7 +28,7 @@ use tikv_util::{config::ReadableDuration, debug, error, info, time::Instant, Han
 use tokio::runtime::Runtime;
 
 use crate::{
-    common::{get_u64_param, make_json_response, make_response},
+    common::{get_param, make_json_response, make_response},
     error::Error,
     metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
     Config,
@@ -44,7 +44,6 @@ const BACKUP_NAME_FORMAT: &str = "%Y%m%d%H%M%S";
 const INSTANT_BACKUP_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const BACKUPS_API_PATH: &str = "/api/v1/backups";
 pub(crate) const RESTORE_KEYSPACE_API_PATH: &str = "/api/v1/restore_keyspace/";
-pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
 
 /// Backup and restore keyspace API:
 ///
@@ -60,9 +59,6 @@ pub(crate) const WHITELIST_API_PATH: &str = "/api/v1/native_br/whitelist/";
 ///   * GET    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * DELETE /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s
 ///   * GET    /api/v1/restore_keyspace/?cluster_id=%d
-/// 3. whitelist
-///   * GET    /api/v1/native_br/whitelist/?cluster_id=%d
-///   * GET    /api/v1/native_br/whitelist/<keyspace>?cluster_id=%d
 
 pub(crate) async fn handle_backup(
     manager: Arc<NativeBrManager>,
@@ -70,7 +66,7 @@ pub(crate) async fn handle_backup(
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-    match get_u64_param(&query_pairs, "cluster_id") {
+    match get_param::<u64>(&query_pairs, "cluster_id") {
         Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
         _ => {
             return Ok(make_response(
@@ -160,7 +156,7 @@ async fn get_backup_from_query(
 ) -> Result<RestoreSource> {
     match restore_type {
         RestoreType::Normal => {
-            let backup_id = match get_u64_param(query_pairs, "backup_id") {
+            let backup_id = match get_param::<u64>(query_pairs, "backup_id") {
                 Some(id) => id,
                 None => {
                     return Err(Error::CheckError("Backup ID is invalid".to_string()));
@@ -210,7 +206,7 @@ pub(crate) async fn handle_restore_keyspace(
     let query = req.uri().query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
-    match get_u64_param(&query_pairs, "cluster_id") {
+    match get_param::<u64>(&query_pairs, "cluster_id") {
         Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
         _ => {
             return Ok(make_response(
@@ -251,17 +247,6 @@ pub(crate) async fn handle_restore_keyspace(
 
     let source_keyspace = source_keyspace.unwrap().to_string();
     let target_keyspace = target_keyspace.unwrap().to_string();
-    if !manager.is_keyspace_allowed(&source_keyspace)
-        || !manager.is_keyspace_allowed(&target_keyspace)
-    {
-        return Ok(make_response(
-            StatusCode::FORBIDDEN,
-            format!(
-                "Keyspace source {} or target {} is not in whitelist",
-                source_keyspace, target_keyspace
-            ),
-        ));
-    }
 
     let keyspace_tag = format!("{}->{}", source_keyspace, target_keyspace);
 
@@ -439,52 +424,6 @@ fn handle_error(err: Error) -> hyper::Result<Response<Body>> {
     }
 }
 
-pub(crate) async fn handle_native_br_whitelist(
-    manager: Arc<NativeBrManager>,
-    req: hyper::Request<hyper::Body>,
-) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let query = req.uri().query().unwrap_or("");
-    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-
-    match get_u64_param(&query_pairs, "cluster_id") {
-        Some(cluster_id) if cluster_id == manager.get_cluster_id().unwrap() => {}
-        _ => {
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "Cluster ID mismatch",
-            ));
-        }
-    }
-
-    let keyspace = req
-        .uri()
-        .path()
-        .strip_prefix(WHITELIST_API_PATH)
-        .unwrap()
-        .to_string();
-    match *req.method() {
-        Method::GET => {
-            if keyspace.is_empty() {
-                // Get all whitelist, for debug use only.
-                Ok(make_json_response(
-                    StatusCode::OK,
-                    &manager.config.read().unwrap().native_br.whitelist,
-                ))
-            } else {
-                let resp = WhitelistResponse {
-                    is_allowed: manager.is_keyspace_allowed(&keyspace),
-                    keyspace,
-                };
-                Ok(make_json_response(StatusCode::OK, &resp))
-            }
-        }
-        _ => Ok(make_response(
-            StatusCode::BAD_REQUEST,
-            "Invalid whitelist method",
-        )),
-    }
-}
-
 #[derive(Clone, Debug)]
 enum RestoreSource {
     ExistFile(
@@ -586,13 +525,6 @@ impl RestoreState {
     }
 }
 
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct WhitelistResponse {
-    keyspace: String,
-    is_allowed: bool,
-}
-
 #[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
 enum RestoreType {
     #[default]
@@ -646,6 +578,7 @@ impl RestoreProgressReporter {
             RestoreStep::RemoveTiFlashReplicas => (30, "remove tiflash replicas"),
             RestoreStep::LoadBackupMeta => (35, "load backup meta"),
             RestoreStep::ExtractBackupShards => (40, "extract backup shards"),
+            RestoreStep::ResolveLocks => (48, "resolve locks"),
             RestoreStep::FlushShards => (50, "flush shards"),
             RestoreStep::TruncateTs => (52, "truncate ts"),
             RestoreStep::SplitRegions => (55, "split regions"),
@@ -896,25 +829,10 @@ impl Drop for BrContext {
     }
 }
 
-#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-pub struct WhiteList {
-    enable: bool,
-    list: HashSet<String>,
-}
-
-impl WhiteList {
-    pub(crate) fn is_allowed(&self, keyspace: &String) -> bool {
-        !self.enable || self.list.contains(keyspace)
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct NativeBrConfig {
-    whitelist: WhiteList,
     // The time-to-live when restore task has been in final state.
     restore_task_ttl: ReadableDuration,
     // Enable lightweight instant backup during restore.
@@ -924,7 +842,6 @@ pub struct NativeBrConfig {
 impl Default for NativeBrConfig {
     fn default() -> Self {
         Self {
-            whitelist: WhiteList::default(),
             restore_task_ttl: ReadableDuration::minutes(60),
             enable_lightweight_backup: false,
         }
@@ -981,7 +898,7 @@ impl NativeBrManager {
         start_backup_time: &DateTime<Utc>,
         max_count: usize,
     ) -> Result<(Vec<IncrementalBackupFile>, bool)> {
-        let (backups, has_more) = backup::get_all_incremental_backups(
+        let (backups, has_more) = get_all_incremental_backups(
             &self.context.s3fs,
             &start_backup_time.date_naive(),
             Some(&start_backup_time.time()),
@@ -1103,15 +1020,6 @@ impl NativeBrManager {
                 info!("{}({}) expired and removed", keyspace_name, restore_id);
             }
         }
-    }
-
-    fn is_keyspace_allowed(&self, keyspace: &String) -> bool {
-        self.config
-            .read()
-            .unwrap()
-            .native_br
-            .whitelist
-            .is_allowed(keyspace)
     }
 
     async fn get_next_backup_after_ts(
