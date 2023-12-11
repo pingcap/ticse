@@ -195,10 +195,6 @@ impl LocalFileCheckPointStorage {
         return Path::new(CHECKPOINT_FILE_DIR).to_path_buf();
     }
 
-    pub fn get_file_name() -> String {
-        CHECKPOINT_WORKER_PREFIX.to_string()
-    }
-
     pub fn get_file_name_by_taskid(task_id: String) -> String {
         CHECKPOINT_WORKER_PREFIX.to_string() + &task_id
     }
@@ -279,7 +275,7 @@ impl LocalFileCheckPointStorage {
 
     pub fn update_build_msg(&mut self, compression_type: u8) -> Result<()> {
         self.check_point_ctx.compression = compression_type;
-        self.flush_check_point_ctx()?;
+        self.flush_check_point_ctx_with_state(LoadDataWorkerState::BuildingSst)?;
         Ok(())
     }
 
@@ -330,12 +326,6 @@ impl LocalFileCheckPointStorage {
     ) -> Result<()> {
         self.check_point_ctx.sst_metas = sst_metas;
         self.check_point_ctx.duplicated_entries = duplicated_entries;
-        self.flush_check_point_ctx()?;
-        Ok(())
-    }
-
-    pub fn update_is_recover(&mut self, is_recover: bool) -> Result<()> {
-        self.check_point_ctx.is_recover = is_recover;
         self.flush_check_point_ctx()?;
         Ok(())
     }
@@ -498,9 +488,9 @@ mod tests {
         let loaddata_checkpoint_msg = store.load_check_point_ctx();
         assert_eq!(expect_first_key, loaddata_checkpoint_msg.first_key);
 
-        // update_is_recover
         let expect_is_recover = true;
-        store.update_is_recover(expect_is_recover).unwrap();
+        store.check_point_ctx.set_is_recover(true);
+        store.flush_check_point_ctx().unwrap();
         let loaddata_checkpoint_msg = store.load_check_point_ctx();
         assert_eq!(expect_is_recover, loaddata_checkpoint_msg.is_recover);
 

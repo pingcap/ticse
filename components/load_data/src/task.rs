@@ -87,8 +87,8 @@ pub struct UnhandledReader {
     pub reader: Result<KvPairsReader>,
     pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     pub file_idx: usize, // used to keep readers in order as kv pairs are flush asynchronously.
-    pub path: PathBuf,
-    pub kv_count: usize,
+    pub path: PathBuf,   // It is recorded in checkpoint, and used to recover the reader.
+    pub kv_count: usize, // It is recorded in checkpoint, and used to recover the reader.
 }
 
 pub enum LoadTaskMsg {
@@ -674,6 +674,10 @@ impl LoadTaskWorker {
             self.scheduler.update_flushed_chunk(writer_id, chunk_id);
         }
 
+        // Due to flush is async,
+        // we need to update handled_chunk_ids and max_file_idx in handle_readers,
+        // to make sure the value of handled_chunk_ids and max_file_idx are always
+        // increasing.
         check_point_store_guard.update_flushed_info(
             handled_chunk_ids,
             max_file_idx,
@@ -738,7 +742,7 @@ impl LoadTaskWorker {
     fn recover_readers(&mut self, check_point_ctx: LoadDataCheckPointCtx) {
         let paths = check_point_ctx.get_local_file_infos();
         for local_file_info in paths.iter() {
-            let reader = reload_reader_meta(local_file_info, self.task_ctx.clone());
+            let reader = reload_reader(local_file_info, self.task_ctx.clone());
             self.readers.push(reader);
         }
     }
@@ -749,8 +753,6 @@ impl LoadTaskWorker {
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
 
-        check_point_store_guard.update_build_msg(compression_type)?;
-
         // to be compatible with old remote backend, we need to flush all kv pairs
         // before build. TODO: remove it after all remote backend upgraded.
         self.flush(&mut check_point_store_guard)?;
@@ -758,8 +760,7 @@ impl LoadTaskWorker {
         let mut sst_metas = vec![];
 
         if check_point_store_guard.get_state() < LoadDataWorkerState::BuildingSst {
-            check_point_store_guard
-                .flush_check_point_ctx_with_state(LoadDataWorkerState::BuildingSst)?;
+            check_point_store_guard.update_build_msg(compression_type)?;
         }
 
         if check_point_store_guard.get_state() == LoadDataWorkerState::BuildingSst {
@@ -1622,7 +1623,7 @@ fn flush_to_local_file(
     ))
 }
 
-fn reload_reader_meta(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPairsReader {
+fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPairsReader {
     let file = fs::File::open(local_file_info.clone().path).unwrap();
 
     let (method, key) = if let Some(key) = &task_ctx.encryption_key {
