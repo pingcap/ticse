@@ -266,7 +266,7 @@ impl LoadDataManager {
         let file_data = LocalFileCheckPointStorage::read_file(path);
         let mut check_point_ctx =
             LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
-        check_point_ctx.is_recover(true);
+        check_point_ctx.set_is_recover(true);
         debug!(
             "[check point] try recover task from checkpoint, file exists {}",
             file_data

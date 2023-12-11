@@ -171,7 +171,7 @@ impl LoadDataCheckPointCtx {
         self.is_recover
     }
 
-    pub fn is_recover(&mut self, is_recover: bool) {
+    pub fn set_is_recover(&mut self, is_recover: bool) {
         self.is_recover = is_recover;
     }
 
