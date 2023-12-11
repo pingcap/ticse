@@ -99,8 +99,8 @@ impl RawClient {
         };
         let connector = ctx.connector.lock().await;
         for i in 0..retries {
-            match connector.validate_endpoints(&ctx.cfg).await {
-                Ok(((stub, target_info, members), _)) => {
+            match connector.validate_endpoints(&ctx.cfg, false).await {
+                Ok((stub, target_info, members, _)) => {
                     return Ok(RawClient {
                         stub,
                         target_info,
@@ -130,8 +130,14 @@ impl RawClient {
         let direct_connected = self.target_info.direct_connected();
         slow_log!(start.saturating_elapsed(), "try reconnect pd");
         let connector = ctx.connector.lock().await;
-        let (stub, target_info, members) = match connector
-            .reconnect_pd(members, direct_connected, force, ctx.cfg.enable_forwarding)
+        let (stub, target_info, members, _) = match connector
+            .reconnect_pd(
+                members,
+                direct_connected,
+                force,
+                ctx.cfg.enable_forwarding,
+                false,
+            )
             .await
         {
             Err(e) => {

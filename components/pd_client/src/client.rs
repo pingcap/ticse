@@ -103,9 +103,16 @@ impl RpcClient {
         );
         let pd_connector = PdConnector::new(env.clone(), security_mgr.clone());
         for i in 0..retries {
-            match pd_connector.validate_endpoints(cfg).await {
-                Ok(((client, target, members), tso)) => {
+            match pd_connector.validate_endpoints(cfg, false).await {
+                Ok((client, target, members, _)) => {
                     let cluster_id = members.get_header().get_cluster_id();
+                    // Create tso service discovery.
+                    pd_connector
+                        .init_tso_service_discovery(cluster_id, &client, target.call_option())
+                        .await;
+                    let tso = pd_connector
+                        .build_tso(cluster_id, &client, target.call_option(), true)
+                        .await?;
                     let rpc_client = RpcClient {
                         cluster_id,
                         pd_client: Arc::new(Client::new(
