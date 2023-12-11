@@ -147,10 +147,6 @@ impl LoadDataCheckPointCtx {
         self.state
     }
 
-    pub fn set_is_recover(&self) -> LoadDataWorkerState {
-        self.state
-    }
-
     pub fn get_sst_metas(&self) -> Vec<SstMeta> {
         self.sst_metas.clone()
     }
