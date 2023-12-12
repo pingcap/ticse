@@ -318,8 +318,8 @@ impl TsoServiceDiscovery {
                 "pd_client: update primary tso server, old: {:?}, new: {:?}",
                 self.primary_addr, primary_addr
             );
-            self.primary_addr = primary_addr;
             self.primary_tso_client = Some(connector.connect_tso(&self.primary_addr).await?);
+            self.primary_addr = primary_addr;
             return Ok(true);
         }
 
