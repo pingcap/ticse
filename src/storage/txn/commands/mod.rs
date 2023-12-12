@@ -516,6 +516,18 @@ pub(crate) fn find_mvcc_infos_by_key<S: Snapshot>(
                         .unwrap_or_default();
 
                 writes.push((commit_ts, write));
+
+                if writes_size > 50 * 1024 * 1024 {
+                    error!(
+                        "find_mvcc_infos_by_key: writes out of memory, writes_size:{}, writes_len:{}, first_commit_ts:{}, last_commit_ts:{}",
+                        writes_size,
+                        writes.len(),
+                        writes.first().unwrap().0,
+                        writes.last().unwrap().0,
+                    );
+                    break;
+                }
+
                 if commit_ts.is_zero() {
                     break;
                 }
@@ -523,17 +535,6 @@ pub(crate) fn find_mvcc_infos_by_key<S: Snapshot>(
             }
             None => break,
         };
-
-        if writes_size > 50 * 1024 * 1024 {
-            error!(
-                "find_mvcc_infos_by_key: writes out of memory, writes_size:{}, writes_len:{}, first_commit_ts:{}, last_commit_ts:{}",
-                writes_size,
-                writes.len(),
-                writes.first().unwrap().0,
-                writes.last().unwrap().0,
-            );
-            break;
-        }
     }
     if let Some(reader) = reader.cloud_reader.as_mut() {
         writes.extend(reader.get_extras(key));
