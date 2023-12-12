@@ -1440,7 +1440,7 @@ impl BackupCluster {
             kv_engine.flush_shard_for_restore(&engine_shard);
         }
 
-        self.check_flushed(Duration::from_secs(30))?;
+        self.check_flushed(Duration::from_secs(600))?;
 
         // Take back from meta_applier.
         let mut shards = self.meta_applier.as_ref().unwrap().take_shards().unwrap();
