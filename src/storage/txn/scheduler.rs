@@ -1049,6 +1049,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         if self.check_task_deadline_exceeded(&task) {
             return;
         }
+        if let Some(snap_access) = snapshot.get_kvengine_snap() {
+            tikv_util::set_current_region(snap_access.get_id());
+        }
 
         let resource_tag = self.inner.resource_tag_factory.new_tag(task.cmd.ctx());
         async {
