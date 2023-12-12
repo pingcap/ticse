@@ -111,7 +111,7 @@ impl RpcClient {
                         .init_tso_service_discovery(cluster_id, &client, target.call_option())
                         .await;
                     let tso = pd_connector
-                        .build_tso(cluster_id, &client, target.call_option(), true)
+                        .build_tso(&client, target.call_option(), true)
                         .await?;
                     let rpc_client = RpcClient {
                         cluster_id,

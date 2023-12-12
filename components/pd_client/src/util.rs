@@ -344,7 +344,7 @@ impl TsoServiceDiscovery {
         header.set_keyspace_id(keyspace_id);
         header.set_keyspace_group_id(0);
         req.set_keyspace_id(keyspace_id);
-        let mut resp = tso_client.find_group_by_keyspace_id_opt(&req, self.call_option.clone())?;
+        let mut resp = tso_client.find_group_by_keyspace_id_opt(&req, CallOption::default())?;
 
         if resp.get_header().has_error() {
             return Err(box_err!(
@@ -600,58 +600,59 @@ impl Client {
     }
 
     async fn on_reconnect_pd(&self, tuple: Option<StubTuple>, start: Instant) -> Result<()> {
-        let mut guard = self.pd_connector.tso_service_discovery.lock().await;
-        if let Some(tso_service_discovery) = guard.as_mut() {
-            let cluster_id = tso_service_discovery.get_cluster_id();
-            match tuple {
-                None => {
-                    // pd api server no need to reconnect, but we still need to check if tso
-                    // changed.
+        match tuple {
+            None => {
+                // pd api server no need to reconnect, but we still need to check if tso
+                // changed.
+                PD_RECONNECT_COUNTER_VEC
+                    .with_label_values(&["no-need"])
+                    .inc();
+
+                let call_option = call_option_inner(&self.inner.rl());
+                let pd_client = self.inner.rl().client_stub.clone();
+                if let Some(tso) = self
+                    .pd_connector
+                    .build_tso_if_update(&pd_client, call_option)
+                    .await?
+                {
                     PD_RECONNECT_COUNTER_VEC
-                        .with_label_values(&["no-need"])
+                        .with_label_values(&["tso-update"])
                         .inc();
-
-                    let call_option = call_option_inner(&self.inner.rl());
-                    if let Some(tso) = self
-                        .pd_connector
-                        .build_tso_if_update(cluster_id, call_option)
-                        .await?
-                    {
-                        PD_RECONNECT_COUNTER_VEC
-                            .with_label_values(&["tso-update"])
-                            .inc();
-                        self.update_client_tso(tso);
-                    }
-
-                    return Ok(());
+                    self.update_client_tso(tso);
                 }
-                Some((pd_client, target_info, members, _)) => {
-                    // pd api server reconnected, we also need update client tso.
-                    PD_RECONNECT_COUNTER_VEC
-                        .with_label_values(&["success"])
-                        .inc();
-                    let tso = self
-                        .pd_connector
-                        .build_tso(cluster_id, &pd_client, target_info.call_option(), false)
-                        .await?;
-                    fail_point!("pd_client_reconnect", |_| Ok(()));
 
-                    // Update new client and call_option in tso service discovery.
-                    tso_service_discovery
-                        .update_client(pd_client.clone(), target_info.call_option());
-
-                    self.update_client(pd_client, target_info, members, tso);
-                }
+                return Ok(());
             }
-            info!("trying to update PD client done"; "spend" => ?start.saturating_elapsed());
-        } else {
-            return Err(box_err!("tso service discovery not initialized"));
+            Some((pd_client, target_info, members, _)) => {
+                // pd api server reconnected, we also need update client tso.
+                PD_RECONNECT_COUNTER_VEC
+                    .with_label_values(&["success"])
+                    .inc();
+                let tso = self
+                    .pd_connector
+                    .build_tso(&pd_client, target_info.call_option(), false)
+                    .await?;
+                fail_point!("pd_client_reconnect", |_| Ok(()));
+
+                // Update new client and call_option in tso service discovery.
+                self.pd_connector
+                    .tso_service_discovery
+                    .lock()
+                    .await
+                    .as_mut()
+                    .unwrap()
+                    .update_client(pd_client.clone(), target_info.call_option());
+
+                self.update_client(pd_client, target_info, members, tso);
+            }
         }
+        info!("trying to update PD client done"; "spend" => ?start.saturating_elapsed());
+
         Ok(())
     }
 }
 
-/// The context of sending requets.
+/// The context of sending request.
 pub struct Request<Req, F> {
     remain_reconnect_count: usize,
     request_sent: usize,
@@ -871,9 +872,16 @@ impl PdConnector {
             .replace(tso_service_discovery);
     }
 
+    // `build_tso` used to build tso client according to the tso service discovery
+    // result.
+    //
+    // Set `init` to `true`` when run build_tso the first time after
+    // validate_endpoints. It will also set the discovery service run mode.
+    // If the run mode is `PdMode`, use legacy tso directly without trying to
+    // discover tso. Otherwise try to discover tso first, fallback to legacy mode if
+    // error occurs during tso discovering.
     pub async fn build_tso(
         &self,
-        cluster_id: u64,
         pd_client: &PdClientStub,
         call_option: CallOption,
         init: bool, // init run mode
@@ -882,6 +890,7 @@ impl PdConnector {
 
         match guard.as_mut() {
             Some(tso_service_discovery) => {
+                let cluster_id = tso_service_discovery.get_cluster_id();
                 if init {
                     let tso = if let Err(err) = tso_service_discovery.update_member(self).await {
                         warn!("pd_client: tso service not found, use legacy tso"; "err" => ?err);
@@ -890,7 +899,8 @@ impl PdConnector {
                     } else {
                         let tso_client = tso_service_discovery.get_tso_client(self).await?;
                         tso_service_discovery.set_run_mode(RunMode::TsoMode);
-                        TimestampOracle::new(cluster_id, &tso_client, call_option).unwrap()
+                        TimestampOracle::new(cluster_id, &tso_client, CallOption::default())
+                            .unwrap()
                     };
                     Ok(tso)
                 } else {
@@ -904,12 +914,13 @@ impl PdConnector {
                             // If run mode is `TsoMode`, try to discover tso first, fallback to
                             // legacy mode if error occurs.
                             if let Err(err) = tso_service_discovery.update_member(self).await {
-                                warn!("pd_client: tso service not found, use legacy tso"; "err" => ?err);
+                                warn!("pd_client: tso service discover failed, use legacy tso"; "err" => ?err);
                                 TimestampOracle::new_legacy(cluster_id, pd_client, call_option)
                                     .unwrap()
                             } else {
                                 let tso_client = tso_service_discovery.get_tso_client(self).await?;
-                                TimestampOracle::new(cluster_id, &tso_client, call_option).unwrap()
+                                TimestampOracle::new(cluster_id, &tso_client, CallOption::default())
+                                    .unwrap()
                             }
                         }
                         RunMode::Unknown => {
@@ -923,19 +934,37 @@ impl PdConnector {
         }
     }
 
+    // `build_tso_if_update` used to build tso client when run mode is `TsoMode` and
+    // tso server is changed.
+    //
+    // If update_member returns false, it means tso server is not changed. But if
+    // error occurs during tso discovering, fallback to legacy mode.
     pub async fn build_tso_if_update(
         &self,
-        cluster_id: u64,
+        pd_client: &PdClientStub,
         call_option: CallOption,
     ) -> Result<Option<TimestampOracle>> {
         let mut guard = self.tso_service_discovery.lock().await;
         let tso_service_discovery = guard.as_mut();
         if let Some(tso_service_discovery) = tso_service_discovery {
+            let cluster_id = tso_service_discovery.get_cluster_id();
             if tso_service_discovery.run_mode == RunMode::TsoMode {
-                if let Ok(true) = tso_service_discovery.update_member(self).await {
-                    let tso_client = tso_service_discovery.get_tso_client(self).await?;
-                    let tso = TimestampOracle::new(cluster_id, &tso_client, call_option).unwrap();
-                    return Ok(Some(tso));
+                match tso_service_discovery.update_member(self).await {
+                    Ok(true) => {
+                        let tso_client = tso_service_discovery.get_tso_client(self).await?;
+                        let tso =
+                            TimestampOracle::new(cluster_id, &tso_client, CallOption::default())
+                                .unwrap();
+                        return Ok(Some(tso));
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        warn!("pd_client: tso service discover failed, use legacy tso"; "err" => ?err);
+                        return Ok(Some(
+                            TimestampOracle::new_legacy(cluster_id, pd_client, call_option)
+                                .unwrap(),
+                        ));
+                    }
                 }
             }
         }
