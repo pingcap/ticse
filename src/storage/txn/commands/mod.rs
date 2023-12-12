@@ -501,12 +501,20 @@ pub(crate) fn find_mvcc_infos_by_key<S: Snapshot>(
     mut ts: TimeStamp,
 ) -> Result<LockWritesVals> {
     let mut writes = vec![];
+    let mut writes_size = 0;
     let mut values = vec![];
     let lock = reader.load_lock(key)?;
     loop {
         let opt = reader.seek_write(key, ts)?;
         match opt {
             Some((commit_ts, write)) => {
+                writes_size += (6 * 8 + 2) // commit_ts + size_of(write)
+                    + write
+                        .short_value
+                        .as_ref()
+                        .map(|x| x.len())
+                        .unwrap_or_default();
+
                 writes.push((commit_ts, write));
                 if commit_ts.is_zero() {
                     break;
@@ -515,12 +523,34 @@ pub(crate) fn find_mvcc_infos_by_key<S: Snapshot>(
             }
             None => break,
         };
+
+        if writes_size > 50 * 1024 * 1024 {
+            error!(
+                "find_mvcc_infos_by_key: writes out of memory, writes_size:{}, writes_len:{}",
+                writes_size,
+                writes.len()
+            );
+            break;
+        }
     }
     if let Some(reader) = reader.cloud_reader.as_mut() {
         writes.extend(reader.get_extras(key));
     }
+
+    let mut values_size = 0;
     for (ts, v) in reader.scan_values_in_default(key)? {
+        values_size += 8 + v.len();
+
         values.push((ts, v));
+
+        if values_size > 50 * 1024 * 1024 {
+            error!(
+                "find_mvcc_infos_by_key: values out of memory, values_size:{}, values_len:{}",
+                values_size,
+                values.len()
+            );
+            break;
+        }
     }
     Ok((lock, writes, values))
 }
