@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.3
 # This Docker image contains a minimal build environment for TiKV
 #
 # It contains all the tools necessary to reproduce official production builds of TiKV
@@ -86,13 +87,20 @@ RUN cp ./proto/bin/protoc ${BASE}/bin
 RUN cp -R ./proto/include/* ${BASE}/include
 
 # Build binaries now
-RUN source /opt/rh/devtoolset-8/enable && make release
+# Use --mount=type=cache for the dependencies. Ref: https://github.com/moby/buildkit/blob/v0.10/frontend/dockerfile/docs/syntax.md#run---mounttypecache
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,target=/tikv/target,sharing=locked \
+    source /opt/rh/devtoolset-8/enable && make release \
+    && cp /tikv/target/release/tikv-server /tikv-server \
+    && cp /tikv/target/release/cse-ctl /cse-ctl \
+    && cp /tikv/target/release/tikv-worker /tikv-worker
 
 # Export to a clean image
 FROM amazonlinux:2022.0.20220504.1
-COPY --from=builder /tikv/target/release/tikv-server /tikv-server
-COPY --from=builder /tikv/target/release/cse-ctl /cse-ctl
-COPY --from=builder /tikv/target/release/tikv-worker /tikv-worker
+COPY --from=builder /tikv-server /tikv-server
+COPY --from=builder /cse-ctl /cse-ctl
+COPY --from=builder /tikv-worker /tikv-worker
 
 EXPOSE 20160 20180
 
