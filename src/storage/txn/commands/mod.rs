@@ -539,23 +539,8 @@ pub(crate) fn find_mvcc_infos_by_key<S: Snapshot>(
     if let Some(reader) = reader.cloud_reader.as_mut() {
         writes.extend(reader.get_extras(key));
     }
-
-    let mut values_size = 0;
     for (ts, v) in reader.scan_values_in_default(key)? {
-        values_size += 8 + v.len();
-
         values.push((ts, v));
-
-        if values_size > 50 * 1024 * 1024 {
-            error!(
-                "find_mvcc_infos_by_key: values out of memory, values_size:{}, values_len:{}, first_ts:{}, last_ts:{}",
-                values_size,
-                values.len(),
-                values.first().unwrap().0,
-                values.last().unwrap().0,
-            );
-            break;
-        }
     }
     Ok((lock, writes, values))
 }
