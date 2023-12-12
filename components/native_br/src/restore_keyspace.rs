@@ -63,8 +63,8 @@ use crate::{
 const WORKING_PATH_PREFIX: &str = "keyspace-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
 
-const REQUEST_RESTORE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
-const RESTORE_KEYSPACE_MAX_RETRY: usize = 20;
+const REQUEST_RESTORE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const RESTORE_KEYSPACE_MAX_RETRY: usize = 30;
 
 const REPLICAS: usize = 3; // Number of replicas for each region.
 const QUORUM_REPLICAS: usize = REPLICAS / 2 + 1; // Number of replicas to form a quorum.
@@ -1440,7 +1440,7 @@ impl BackupCluster {
             kv_engine.flush_shard_for_restore(&engine_shard);
         }
 
-        self.check_flushed(Duration::from_secs(600))?;
+        self.check_flushed(Duration::from_secs(30 * 60))?;
 
         // Take back from meta_applier.
         let mut shards = self.meta_applier.as_ref().unwrap().take_shards().unwrap();
