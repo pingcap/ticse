@@ -526,9 +526,11 @@ pub(crate) fn find_mvcc_infos_by_key<S: Snapshot>(
 
         if writes_size > 50 * 1024 * 1024 {
             error!(
-                "find_mvcc_infos_by_key: writes out of memory, writes_size:{}, writes_len:{}",
+                "find_mvcc_infos_by_key: writes out of memory, writes_size:{}, writes_len:{}, first_commit_ts:{}, last_commit_ts:{}",
                 writes_size,
-                writes.len()
+                writes.len(),
+                writes.first().unwrap().0,
+                writes.last().unwrap().0,
             );
             break;
         }
@@ -545,9 +547,11 @@ pub(crate) fn find_mvcc_infos_by_key<S: Snapshot>(
 
         if values_size > 50 * 1024 * 1024 {
             error!(
-                "find_mvcc_infos_by_key: values out of memory, values_size:{}, values_len:{}",
+                "find_mvcc_infos_by_key: values out of memory, values_size:{}, values_len:{}, first_ts:{}, last_ts:{}",
                 values_size,
-                values.len()
+                values.len(),
+                values.first().unwrap().0,
+                values.last().unwrap().0,
             );
             break;
         }
