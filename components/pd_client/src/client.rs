@@ -108,10 +108,15 @@ impl RpcClient {
                     let cluster_id = members.get_header().get_cluster_id();
                     // Create tso service discovery.
                     pd_connector
-                        .init_tso_service_discovery(cluster_id, &client, target.call_option())
+                        .init_tso_service_discovery(
+                            cluster_id,
+                            &client,
+                            target.call_option(),
+                            cfg.force_legacy_tso,
+                        )
                         .await;
                     let tso = pd_connector
-                        .build_tso(&client, target.call_option(), true)
+                        .build_tso(&client, target.call_option())
                         .await?;
                     let rpc_client = RpcClient {
                         cluster_id,
@@ -168,8 +173,9 @@ impl RpcClient {
                     let retry_interval = cfg.retry_interval.0;
                     let tso_check = async move {
                         while let Some(cli) = client.upgrade() {
-                            // If tso is running in legacy mode, force reconnect to PD. Otherwise,
-                            // reconnect to PD only if members changed and reconnect tso only.
+                            // If tso is running in legacy mode, force reconnect to PD, keep the
+                            // behavior same as old logic. Otherwise, reconnect to PD only if
+                            // members changed then check tso leader if changed.
                             let force = cli.inner.rl().tso.legacy_mode();
                             let closed_fut = cli.inner.rl().tso.closed();
                             closed_fut.await;
