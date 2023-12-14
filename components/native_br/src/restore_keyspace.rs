@@ -840,7 +840,7 @@ impl BackupCluster {
         if !store_shards.is_empty() {
             let mut meta_iter =
                 MetaIterator::new(kv_engine.get_engine_id(), store_shards, raw_metas);
-            let metas = kv_engine.read_meta(&mut meta_iter)?;
+            let (metas, _) = kvengine::EngineCore::read_meta(&mut meta_iter)?;
             info!(
                 "Keyspace {} kv_engine load {} shards in restore keyspace",
                 self.keyspace_id,
@@ -1914,14 +1914,14 @@ impl MetaIterator {
 }
 
 impl kvengine::MetaIterator for MetaIterator {
-    fn iterate<F>(&mut self, mut f: F) -> kvengine::Result<Vec<u64>>
+    fn iterate<F>(&mut self, mut f: F) -> kvengine::Result<()>
     where
         F: FnMut(kvenginepb::ChangeSet),
     {
         for shard_id in &self.shards {
             f(self.raw_metas.get(shard_id).unwrap().to_owned());
         }
-        Ok(vec![])
+        Ok(())
     }
 
     fn engine_id(&self) -> u64 {

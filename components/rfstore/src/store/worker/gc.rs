@@ -10,7 +10,6 @@ use std::{
 };
 
 use collections::HashSet;
-use dashmap::DashSet;
 use kvengine::table::sstable;
 use kvproto::import_sstpb::SwitchMode;
 use sst_importer::SstImporter;
@@ -82,7 +81,7 @@ impl GcRunner {
     fn remove_kv_garbage_files(
         &self,
         kv_file_ids: &HashSet<u64>,
-        blacklist_file_ids: &DashSet<u64>,
+        blacklist_file_ids: &HashSet<u64>,
     ) -> kvengine::Result<()> {
         let store_id = self.kv.get_engine_id();
         let entries = fs::read_dir(&self.kv.opts.local_dir)?;

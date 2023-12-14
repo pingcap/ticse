@@ -123,10 +123,13 @@ pub trait RecoverHandler: Clone + Send {
 }
 
 pub trait MetaIterator {
-    fn iterate<F>(&mut self, f: F) -> Result<Vec<u64>>
+    fn iterate<F>(&mut self, f: F) -> Result<()>
     where
         F: FnMut(kvenginepb::ChangeSet);
 
+    fn take_files_in_blacklist(&mut self) -> Vec<u64> {
+        vec![]
+    }
     fn engine_id(&self) -> u64;
 }
 
