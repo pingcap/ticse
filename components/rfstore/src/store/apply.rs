@@ -329,7 +329,11 @@ impl Applier {
         commit_ts: u64,
         log_index: u64,
     ) {
-        let lock_val = self.get_lock_for_commit(kv, key, commit_ts, log_index);
+        let lock_val = wb.get_lock_cache(key).unwrap_or_else(|| {
+            let lock = self.get_lock_for_commit(kv, key, commit_ts, log_index);
+            wb.insert_lock_cache(key.to_vec(), lock.clone());
+            lock
+        });
         if lock_val.is_empty() {
             return;
         }

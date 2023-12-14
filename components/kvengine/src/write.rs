@@ -17,6 +17,7 @@ pub struct WriteBatch {
     sequence: u64,
     switch_mem_table: bool,
     inner_key_off: usize,
+    lock_cache: HashMap<Vec<u8>, Vec<u8>>,
 }
 
 impl WriteBatch {
@@ -33,6 +34,7 @@ impl WriteBatch {
             sequence: 1,
             switch_mem_table: false,
             inner_key_off,
+            lock_cache: HashMap::new(),
         }
     }
 
@@ -95,6 +97,9 @@ impl WriteBatch {
         self.sequence = 0;
         self.properties.clear();
         self.switch_mem_table = false;
+
+        self.lock_cache.clear();
+        self.lock_cache.shrink_to_fit();
     }
 
     pub fn get_cf_mut(&mut self, cf: usize) -> &mut memtable::WriteBatch {
@@ -103,6 +108,14 @@ impl WriteBatch {
 
     pub fn cf_len(&self, cf: usize) -> usize {
         self.cf_batches[cf].len()
+    }
+
+    pub fn insert_lock_cache(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.lock_cache.insert(key, value);
+    }
+
+    pub fn get_lock_cache(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.lock_cache.get(key).cloned()
     }
 }
 
