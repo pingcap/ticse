@@ -108,7 +108,7 @@ impl RpcClient {
                     let cluster_id = members.get_header().get_cluster_id();
                     // Create tso service discovery.
                     pd_connector
-                        .init_tso_service_discovery(
+                        .init_tso_discovery(
                             cluster_id,
                             &client,
                             target.call_option(),

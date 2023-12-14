@@ -480,7 +480,7 @@ impl Client {
 
     async fn force_legacy_tso(&self) -> bool {
         self.pd_connector
-            .tso_service_discovery
+            .tso_discovery
             .lock()
             .await
             .as_ref()
@@ -557,8 +557,7 @@ impl Client {
             let members = inner.members.clone();
             async move {
                 let direct_connected = self.inner.rl().target_info().direct_connected();
-                Ok(self
-                    .pd_connector
+                self.pd_connector
                     .reconnect_pd(
                         members,
                         direct_connected,
@@ -566,7 +565,7 @@ impl Client {
                         self.enable_forwarding,
                         false,
                     )
-                    .await)
+                    .await
             }
         };
 
@@ -592,13 +591,7 @@ impl Client {
                     .inc();
                 return Err(e);
             }
-            Ok(Err(e)) => {
-                PD_RECONNECT_COUNTER_VEC
-                    .with_label_values(&["failure"])
-                    .inc();
-                return Err(e);
-            }
-            Ok(Ok(tuple)) => {
+            Ok(tuple) => {
                 self.on_reconnect_pd(tuple, start).await?;
             }
         };
@@ -645,7 +638,7 @@ impl Client {
                 if !force_legacy_tso {
                     // Update new client and call_option in tso service discovery.
                     self.pd_connector
-                        .tso_service_discovery
+                        .tso_discovery
                         .lock()
                         .await
                         .as_mut()
@@ -801,7 +794,7 @@ pub type StubTuple = (
 #[derive(Clone)]
 pub struct PdConnector {
     pub(crate) env: Arc<Environment>,
-    tso_service_discovery: Arc<Mutex<Option<TsoServiceDiscovery>>>,
+    tso_discovery: Arc<Mutex<Option<TsoServiceDiscovery>>>,
     pub(crate) security_mgr: Arc<SecurityManager>,
 }
 
@@ -810,7 +803,7 @@ impl PdConnector {
         PdConnector {
             env,
             security_mgr,
-            tso_service_discovery: Arc::new(Mutex::new(None)),
+            tso_discovery: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -866,7 +859,7 @@ impl PdConnector {
         }
     }
 
-    pub async fn init_tso_service_discovery(
+    pub async fn init_tso_discovery(
         &self,
         cluster_id: u64,
         pd_client: &PdClientStub,
@@ -879,7 +872,7 @@ impl PdConnector {
             RunMode::TsoMode
         };
         // Create tso service discovery
-        let tso_service_discovery = TsoServiceDiscovery::new(
+        let tso_discovery = TsoServiceDiscovery::new(
             cluster_id,
             0,
             vec![],
@@ -888,10 +881,7 @@ impl PdConnector {
             run_mode,
         );
 
-        self.tso_service_discovery
-            .lock()
-            .await
-            .replace(tso_service_discovery);
+        self.tso_discovery.lock().await.replace(tso_discovery);
     }
 
     // `build_tso` used to build tso client according to the tso service discovery
@@ -907,13 +897,13 @@ impl PdConnector {
         pd_client: &PdClientStub,
         call_option: CallOption,
     ) -> Result<TimestampOracle> {
-        let mut guard = self.tso_service_discovery.lock().await;
+        let mut guard = self.tso_discovery.lock().await;
 
         match guard.as_mut() {
-            Some(tso_service_discovery) => {
-                let cluster_id = tso_service_discovery.get_cluster_id();
+            Some(tso_discovery) => {
+                let cluster_id = tso_discovery.get_cluster_id();
 
-                let tso = match tso_service_discovery.run_mode {
+                let tso = match tso_discovery.run_mode {
                     RunMode::PdMode => {
                         // If run mode is `PdMode`, use legacy mode directly without trying to
                         // discover tso.
@@ -922,11 +912,11 @@ impl PdConnector {
                     RunMode::TsoMode => {
                         // If run mode is `TsoMode`, try to discover tso first, fallback to
                         // legacy mode if error occurs.
-                        if let Err(err) = tso_service_discovery.update_member(self).await {
+                        if let Err(err) = tso_discovery.update_member(self).await {
                             warn!("pd_client: tso service discover failed, use legacy tso"; "err" => ?err);
                             TimestampOracle::new_legacy(cluster_id, pd_client, call_option).unwrap()
                         } else {
-                            let tso_client = tso_service_discovery.get_tso_client(self).await?;
+                            let tso_client = tso_discovery.get_tso_client(self).await?;
                             TimestampOracle::new(cluster_id, &tso_client, CallOption::default())
                                 .unwrap()
                         }
@@ -948,14 +938,14 @@ impl PdConnector {
         pd_client: &PdClientStub,
         call_option: CallOption,
     ) -> Result<Option<TimestampOracle>> {
-        let mut guard = self.tso_service_discovery.lock().await;
-        let tso_service_discovery = guard.as_mut();
-        if let Some(tso_service_discovery) = tso_service_discovery {
-            let cluster_id = tso_service_discovery.get_cluster_id();
-            if tso_service_discovery.run_mode == RunMode::TsoMode {
-                match tso_service_discovery.update_member(self).await {
+        let mut guard = self.tso_discovery.lock().await;
+        let tso_discovery = guard.as_mut();
+        if let Some(tso_discovery) = tso_discovery {
+            let cluster_id = tso_discovery.get_cluster_id();
+            if tso_discovery.run_mode == RunMode::TsoMode {
+                match tso_discovery.update_member(self).await {
                     Ok(true) => {
-                        let tso_client = tso_service_discovery.get_tso_client(self).await?;
+                        let tso_client = tso_discovery.get_tso_client(self).await?;
                         let tso =
                             TimestampOracle::new(cluster_id, &tso_client, CallOption::default())
                                 .unwrap();
