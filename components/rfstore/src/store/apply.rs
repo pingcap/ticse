@@ -565,19 +565,24 @@ impl Applier {
             self.last_property_term = ctx.exec_log_term;
         }
         let timer = Instant::now();
+        let tag = self.tag();
         match cl.get_type() {
             TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+                info!("{} =TRACE= prewrite", tag; "key" => log_wrappers::hex_encode_upper(k));
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
                 self.record_write_stat(k, v);
                 self.lock_cache.insert(k.to_vec(), v.to_vec());
             }),
             TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
+                info!("{} =TRACE= lock", tag; "key" => log_wrappers::hex_encode_upper(k));
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
             }),
             TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
+                info!("{} =TRACE= commit", tag; "key" => log_wrappers::hex_encode_upper(k), "commit_ts" => commit_ts);
                 self.commit_lock(engine, wb, k, commit_ts, log_index);
             }),
             TYPE_ONE_PC => cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+                info!("{} =TRACE= 1pc", tag; "key" => log_wrappers::hex_encode_upper(k), "start_ts" => start_ts, "commit_ts" => commit_ts);
                 self.record_write_stat(k, v);
                 let user_meta = mvcc::UserMeta::new(start_ts, commit_ts).to_array();
                 if is_extra {
@@ -591,10 +596,12 @@ impl Applier {
                 }
             }),
             TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
+                info!("{} =TRACE= rollback", tag; "key" => log_wrappers::hex_encode_upper(k), "start_ts" => start_ts, "del_lock" => del_lock);
                 self.rollback(wb, k, start_ts, del_lock);
             }),
             TYPE_PESSIMISTIC_ROLLBACK => {
                 cl.iterate_del_lock(|k| {
+                    info!("{} =TRACE= lock_rollback", tag; "key" => log_wrappers::hex_encode_upper(k));
                     wb.delete(mvcc::LOCK_CF, k, 0);
                 });
             }
@@ -605,8 +612,14 @@ impl Applier {
                 }
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                TYPE_COMMIT => self.commit_lock(engine, wb, k, ts, log_index),
-                TYPE_ROLLBACK => self.rollback(wb, k, ts, del_lock),
+                TYPE_COMMIT => {
+                    info!("{} =TRACE= resolve.commit", tag; "key" => log_wrappers::hex_encode_upper(k), "ts" => ts);
+                    self.commit_lock(engine, wb, k, ts, log_index)
+                },
+                TYPE_ROLLBACK => {
+                    info!("{} =TRACE= resolve.rollback", tag; "key" => log_wrappers::hex_encode_upper(k), "ts" => ts);
+                    self.rollback(wb, k, ts, del_lock)
+                },
                 _ => unreachable!("unexpected custom log type: {:?}", tp),
             }),
             TYPE_SWITCH_MEM_TABLE => {
