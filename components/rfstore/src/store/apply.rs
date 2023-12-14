@@ -407,6 +407,37 @@ impl Applier {
             snap = kv.get_snap_access(region_id).unwrap();
             self.snap = Some(snap.clone());
         }
+
+        {
+            let item = snap.get(mvcc::WRITE_CF, key, commit_ts);
+            let (old_start_ts, old_commit_ts) = if item.user_meta_len() == 0 {
+                (0, 0)
+            } else {
+                let um = UserMeta::from_slice(item.user_meta());
+                (um.start_ts, um.commit_ts)
+            };
+            if old_commit_ts == commit_ts {
+                warn!(
+                    "duplicated commit for key (by commit_ts) {:?}, {}, commit_ts:{}",
+                    log_wrappers::hex_encode_upper(key),
+                    snap.get_tag(),
+                    commit_ts
+                );
+                return vec![];
+            }
+            warn!(
+                "{} failed to get lock for key (by commit_ts) {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}, old_start_ts:{}, old_commit_ts:{}, commit_ts:{}",
+                snap.get_tag(),
+                log_wrappers::hex_encode_upper(key),
+                snap.get_write_sequence(),
+                snap.get_all_files(),
+                log_index,
+                old_start_ts,
+                old_commit_ts,
+                commit_ts,
+            );
+        }
+
         let item = snap.get(mvcc::WRITE_CF, key, u64::MAX);
         let old_commit_ts = if item.user_meta_len() == 0 {
             0
@@ -415,15 +446,22 @@ impl Applier {
         };
         if old_commit_ts != commit_ts {
             panic!(
-                "{} failed to get lock for key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}",
+                "{} failed to get lock for key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}, old_commit_ts:{}, commit_ts:{}",
                 snap.get_tag(),
-                key,
+                log_wrappers::hex_encode_upper(key),
                 snap.get_write_sequence(),
                 snap.get_all_files(),
                 log_index,
+                old_commit_ts,
+                commit_ts,
             );
         }
-        warn!("duplicated commit for key {:?}, {}", key, snap.get_tag());
+        warn!(
+            "duplicated commit for key {:?}, {}, commit_ts:{}",
+            log_wrappers::hex_encode_upper(key),
+            snap.get_tag(),
+            commit_ts
+        );
         vec![]
     }
 
