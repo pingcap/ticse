@@ -268,7 +268,7 @@ fn get_async_change_set(custom: &CustomRaftLog<'_>) -> Option<ChangeSet> {
 }
 
 impl kvengine::MetaIterator for RecoverHandler {
-    fn iterate<F>(&mut self, mut f: F) -> kvengine::Result<()>
+    fn iterate<F>(&mut self, mut f: F) -> kvengine::Result<Vec<u64>>
     where
         F: FnMut(ChangeSet),
     {
@@ -289,6 +289,7 @@ impl kvengine::MetaIterator for RecoverHandler {
             wb.set_state(peer_id, region_id, &region_state_key, &region_state_val);
             wb.truncate_raft_log(peer_id, region_id, TRUNCATE_ALL_INDEX);
         };
+        let mut files_in_blacklist = vec![];
         for (region_id, peer_id) in region_to_peers {
             if let Some(val) = self.rf_engine.get_state(peer_id, KV_ENGINE_META_KEY) {
                 let mut cs = kvenginepb::ChangeSet::new();
@@ -362,6 +363,16 @@ impl kvengine::MetaIterator for RecoverHandler {
                         snap.get_outer_end(),
                     ) {
                         warn!("region {} blocked by black list", cs.shard_id);
+                        // Collect all file ids for blacklisted region.
+                        snap.get_l0_creates().iter().for_each(|f| {
+                            files_in_blacklist.push(f.get_id());
+                        });
+                        snap.get_table_creates().iter().for_each(|f| {
+                            files_in_blacklist.push(f.get_id());
+                        });
+                        snap.get_blob_creates().iter().for_each(|f| {
+                            files_in_blacklist.push(f.get_id());
+                        });
                         continue;
                     }
                 }
@@ -371,7 +382,7 @@ impl kvengine::MetaIterator for RecoverHandler {
         if !wb.is_empty() {
             self.rf_engine.write(wb).unwrap();
         }
-        Ok(())
+        Ok(files_in_blacklist)
     }
 
     fn engine_id(&self) -> u64 {

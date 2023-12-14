@@ -1174,14 +1174,14 @@ struct EngineTesterCore {
 }
 
 impl MetaIterator for EngineTester {
-    fn iterate<F>(&mut self, mut f: F) -> Result<()>
+    fn iterate<F>(&mut self, mut f: F) -> Result<Vec<u64>>
     where
         F: FnMut(kvenginepb::ChangeSet),
     {
         for meta in &self.metas {
             f(meta.value().to_change_set())
         }
-        Ok(())
+        Ok(vec![])
     }
 
     fn engine_id(&self) -> u64 {

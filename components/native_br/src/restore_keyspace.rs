@@ -1914,14 +1914,14 @@ impl MetaIterator {
 }
 
 impl kvengine::MetaIterator for MetaIterator {
-    fn iterate<F>(&mut self, mut f: F) -> kvengine::Result<()>
+    fn iterate<F>(&mut self, mut f: F) -> kvengine::Result<Vec<u64>>
     where
         F: FnMut(kvenginepb::ChangeSet),
     {
         for shard_id in &self.shards {
             f(self.raw_metas.get(shard_id).unwrap().to_owned());
         }
-        Ok(())
+        Ok(vec![])
     }
 
     fn engine_id(&self) -> u64 {

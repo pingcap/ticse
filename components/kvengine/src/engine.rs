@@ -18,7 +18,7 @@ use std::{
 
 use bytes::{BufMut, Bytes};
 use cloud_encryption::MasterKey;
-use dashmap::{mapref::entry::Entry, DashMap};
+use dashmap::{mapref::entry::Entry, DashMap, DashSet};
 use file_system::IoRateLimiter;
 use fslock;
 use moka::sync::SegmentedCache;
@@ -133,6 +133,7 @@ impl Engine {
             free_tx,
             loaded: AtomicBool::new(false),
             file_locks,
+            files_in_blacklist: Arc::new(DashSet::new()),
             shutting_down: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
             master_key,
@@ -281,6 +282,7 @@ pub struct EngineCore {
     pub(crate) shutting_down: AtomicBool,
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
     pub(crate) master_key: MasterKey,
+    pub(crate) files_in_blacklist: Arc<DashSet<u64>>,
 }
 
 impl Drop for EngineCore {
@@ -302,10 +304,20 @@ impl EngineCore {
     pub fn read_meta(&self, meta_iter: &mut impl MetaIterator) -> Result<HashMap<u64, ShardMeta>> {
         let mut metas = HashMap::new();
         let engine_id = meta_iter.engine_id();
-        meta_iter.iterate(|cs| {
+        let files_in_blacklist = meta_iter.iterate(|cs| {
             let meta = ShardMeta::new(engine_id, &cs);
             metas.insert(meta.id, meta);
         })?;
+        let blacklist_file_count = files_in_blacklist.len();
+        if blacklist_file_count > 0 {
+            warn!(
+                "total {} sst files blocked by black list",
+                blacklist_file_count
+            );
+        }
+        files_in_blacklist.into_iter().for_each(|id| {
+            self.files_in_blacklist.insert(id);
+        });
         Ok(metas)
     }
 
@@ -433,6 +445,10 @@ impl EngineCore {
             return true;
         }
         false
+    }
+
+    pub fn get_files_in_blacklist(&self) -> Arc<DashSet<u64>> {
+        self.files_in_blacklist.clone()
     }
 
     pub fn size(&self) -> u64 {
