@@ -1079,6 +1079,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
             fail_point!("scheduler_process");
             if task.cmd.readonly() {
+                if let Some(snap_access) = snapshot.get_kvengine_snap() {
+                    tikv_util::set_current_region(snap_access.get_id());
+                }
                 self.process_read(snapshot, task, &mut statistics);
             } else {
                 self.process_write(snapshot, task, &mut statistics).await;
@@ -1167,6 +1170,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             let begin_instant = Instant::now();
             let res = unsafe {
                 with_perf_context::<E, _, _>(tag, || {
+                    if let Some(snap_access) = snapshot.get_kvengine_snap() {
+                        tikv_util::set_current_region(snap_access.get_id());
+                    }
                     task.cmd
                         .process_write(snapshot, context)
                         .map_err(StorageError::from)
