@@ -180,7 +180,6 @@ fn main() {
         }
         None => Config::default(),
     };
-    info!("config02 is {:?}", &config);
 
     override_from_args(&mut config, &matches);
     let log_level =
@@ -192,10 +191,8 @@ fn main() {
     } else if log_level != DEFAULT_LOG_LEVEL {
         init_logger(io::stdout(), log_level);
     }
-    info!("config03 is {:?}", &config);
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();
-    info!("config04 is {:?}", &config);
     // If zstd_compression_level is not set, set it to default value
     if config.dfs.zstd_compression_level.is_empty() {
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.to_string();
