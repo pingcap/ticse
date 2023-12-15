@@ -451,33 +451,32 @@ impl Applier {
         {
             let mut extra_iter = snap.new_iterator(mvcc::EXTRA_CF, false, false, None, true);
             extra_iter.seek(key);
-            if extra_iter.valid()
-                && extra_iter.key().starts_with(key)
-                && extra_iter.key().len() == key.len() + 8 /* size of start_ts */
-                && !extra_iter.user_meta().is_empty()
-            {
-                let um = UserMeta::from_slice(extra_iter.user_meta());
-                if um.commit_ts == commit_ts {
-                    warn!(
-                        "duplicated commit for key (in extra) {}, {}, start_ts:{}, commit_ts:{}",
-                        log_wrappers::hex_encode_upper(key),
-                        snap.get_tag(),
-                        um.start_ts,
-                        commit_ts
-                    );
-                    return vec![];
+            while extra_iter.valid() && extra_iter.key().starts_with(key) {
+                if extra_iter.key().len() == key.len() + 8 /* size of start_ts */
+                    && !extra_iter.user_meta().is_empty()
+                {
+                    let um = UserMeta::from_slice(extra_iter.user_meta());
+                    if um.commit_ts == commit_ts {
+                        warn!(
+                            "duplicated commit for key (in extra) {}, {}, start_ts:{}, commit_ts:{}",
+                            log_wrappers::hex_encode_upper(key),
+                            snap.get_tag(),
+                            um.start_ts,
+                            commit_ts
+                        );
+                        return vec![];
+                    }
                 }
-                warn!(
-                    "{} failed to get lock for key (in extra) {}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}, start_ts:{}, commit_ts:{}",
-                    snap.get_tag(),
-                    log_wrappers::hex_encode_upper(key),
-                    snap.get_write_sequence(),
-                    snap.get_all_files(),
-                    log_index,
-                    um.start_ts,
-                    um.commit_ts,
-                );
+                extra_iter.next();
             }
+            warn!(
+                "{} failed to get lock for key (in extra) {}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}",
+                snap.get_tag(),
+                log_wrappers::hex_encode_upper(key),
+                snap.get_write_sequence(),
+                snap.get_all_files(),
+                log_index,
+            );
         }
 
         let item = snap.get(mvcc::WRITE_CF, key, u64::MAX);
