@@ -277,7 +277,6 @@ fn main() {
             worker_scaler.run().await;
         });
     }
-
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
