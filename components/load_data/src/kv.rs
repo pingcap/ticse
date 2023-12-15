@@ -4,11 +4,15 @@ use std::{
     fs::File,
     io::{BufReader, Read},
 };
+use std::collections::HashMap;
+use std::io::{Seek, SeekFrom};
+use std::path::PathBuf;
 
 use bytes::Bytes;
 use encryption::DecrypterReader;
 use kvengine::{table::Value, UserMeta};
 use serde_derive::{Deserialize, Serialize};
+use crate::check_point_storage::ReaderOffset;
 
 use crate::error::Error;
 
@@ -32,6 +36,7 @@ pub struct KvPairsReader {
     count: usize,
     idx: usize,
     buf_reader: BufReader<DecrypterReader<File>>,
+    file_path: PathBuf,
 }
 
 impl KvPairsReader {
@@ -47,6 +52,24 @@ impl KvPairsReader {
             count,
             idx: 0,
             buf_reader,
+            file_path: Default::default(),
+        }
+    }
+
+    pub fn new_reader_by_idx(start_ts: u64, commit_ts: u64, count: usize, reader: DecrypterReader<File>,idx:usize,offset:u64,file_path:PathBuf) -> Self {
+        let mut buf_reader = BufReader::with_capacity(64 * 1024, reader);
+        let um = UserMeta::new(start_ts, commit_ts);
+        let val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
+        let val_base_len = val_buf.len();
+        buf_reader.seek(SeekFrom::Start(offset)).unwrap();
+        Self {
+            key_buf: vec![],
+            val_buf,
+            val_base_len,
+            count,
+            idx: idx,
+            buf_reader,
+            file_path,
         }
     }
 
@@ -66,6 +89,7 @@ impl KvPairsReader {
         let mut key_len_buf = [0u8; 2];
         self.buf_reader.read_exact(&mut key_len_buf[..]).unwrap();
         let key_len = u16::from_le_bytes(key_len_buf);
+        println!("[test-yjy]key_len:{}",key_len);
         self.key_buf.resize(key_len as usize, 0);
         self.buf_reader.read_exact(&mut self.key_buf[..]).unwrap();
         let mut val_len_buf = [0u8; 4];
@@ -75,6 +99,18 @@ impl KvPairsReader {
         self.buf_reader
             .read_exact(&mut self.val_buf[self.val_base_len..])
             .unwrap();
+    }
+
+    pub fn get_idx(&self) -> usize {
+        return self.idx;
+    }
+
+    pub fn get_offset(&mut self) -> u64 {
+        return self.buf_reader.stream_position().unwrap();
+    }
+
+    pub fn get_file_path(&self)->PathBuf{
+        self.file_path.clone()
     }
 }
 
@@ -184,6 +220,17 @@ impl MergeIterator {
         }
     }
 
+    pub fn get_readers_offset(&mut self) -> HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */>{
+        let mut reader_offset_map:HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */>=HashMap::new();
+        for mut reader in self.heap.iter_mut(){
+
+            let reader_offset= ReaderOffset{ idx: reader.get_idx(), position: reader.get_offset() };
+            reader_offset_map.insert(reader.file_path.clone(),reader_offset);
+        }
+        return reader_offset_map;
+
+    }
+
     pub fn next_maybe_dup(&mut self) -> crate::Result<bool> {
         let heap_len = self.heap.len();
         if heap_len == 0 {
@@ -233,4 +280,121 @@ impl MergeIterator {
         self.prev_val.extend_from_slice(val);
         Ok(false)
     }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::format;
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use bytes::{Buf, BufMut};
+    use kvproto::encryptionpb::EncryptionMethod;
+    use encryption::{EncrypterWriter, Iv};
+    use super::*;
+
+    #[test]
+    fn test_read_kv_pair_by_idx(){
+
+        let path=PathBuf::from("test.txt");
+        let (method, key) =(EncryptionMethod::Plaintext, "".as_bytes());
+        let iv=Iv::Empty;
+        let kv_count=100;
+        let expectIdx=20;
+
+        // Write file.
+        write_file(path.clone(),method,key,iv,kv_count);
+        // read file and get idx.
+        let file = fs::File::open(path.clone()).unwrap();
+        let file_reader = DecrypterReader::new(file, method, key, iv).unwrap();
+        let mut kv_reader =KvPairsReader::new(
+            1_u64,
+            1_u64,
+            kv_count,
+            file_reader,
+        );
+
+        // Read part of file.
+        let reader=&mut Box::new(kv_reader);
+
+        for i in 0..expectIdx{
+            reader.next();
+            let k1=reader.key();
+            let idx=reader.get_idx();
+            let offset = reader.get_offset();
+        }
+
+        // Get reader offset.
+        let idx=reader.get_idx();
+        let offset = reader.get_offset();
+
+        // Get expect key.
+        reader.next();
+        let expect_key=reader.key();
+
+
+        // read file by idx.
+        let file2 = fs::File::open(path.clone()).unwrap();
+        let file_reader2 = DecrypterReader::new(file2, method, key, iv).unwrap();
+        let kv_reader2=KvPairsReader::new_reader_by_idx(
+            1_u64,
+            1_u64,
+            kv_count,
+            file_reader2,
+            idx,
+            offset,
+            path
+        );
+
+        let reader2=&mut Box::new(kv_reader2);
+
+        // Get key by reader which is open by offset.
+        reader2.next();
+        let offset_reader_key=reader2.key();
+
+        assert_eq!(expect_key,offset_reader_key);
+    }
+
+    fn write_file(path:PathBuf,method:EncryptionMethod,key:&[u8],iv:Iv,kv_count:usize){
+
+        // Creat and open file.
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(path.as_path()).unwrap();
+
+        // Make kv pairs.
+        let mut buf: Vec<u8> = Vec::with_capacity(256*1024);
+        let mut kv_pairs=vec![];
+
+        for i in 0..kv_count{
+            let key_str=format!("key_{}",i);
+            let key_bytes = Bytes::copy_from_slice(key_str.as_bytes());
+            let val_str=format!("val_{}",i);
+            let val_bytes = Bytes::copy_from_slice(val_str.as_bytes());
+            kv_pairs.push(KvPair::new(key_bytes, val_bytes));
+        }
+
+        // Write kv pairs to the file.
+        let mut writer = EncrypterWriter::new(file, method, key, iv).unwrap();
+        for pair in &kv_pairs {
+            buf.put_u16_le(pair.key.len() as u16);
+            buf.extend_from_slice(pair.key.chunk());
+            buf.put_u32_le(pair.val.len() as u32);
+            buf.extend_from_slice(pair.val.chunk());
+            if buf.len() >= 128 * 1024 {
+                writer.write_all(&buf).unwrap();
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            writer.write_all(&buf).unwrap();
+        }
+        writer.flush().unwrap();
+
+    }
+
 }

@@ -47,6 +47,7 @@ use crate::{
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
 };
+use crate::check_point_storage::{ReaderOffset, SstBuildiingInfo};
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
@@ -906,12 +907,13 @@ impl LoadTaskWorker {
             if batch.is_empty() {
                 break;
             }
-            let file_id = self.alloc_file_id();
-            if let Err(err) = file_id {
+            let file_id_res = self.alloc_file_id();
+            if let Err(err) = file_id_res {
                 errs.push(err);
                 break;
             }
-            self.spawn_build_file(file_id.unwrap(), batch, tx.clone(), compression_type);
+            let file_id=file_id_res.unwrap();
+            self.spawn_build_file(file_id, batch, tx.clone(), compression_type);
             sent_count += 1;
             if sent_count > CREATE_FILE_CONCURRENCY {
                 recv_count += 1;
@@ -922,6 +924,12 @@ impl LoadTaskWorker {
                     }
                     Ok(sst_meta) => {
                         sst_metas.push(sst_meta);
+                        let readers_offset=merge_iter.get_readers_offset();
+                        let sst_build_info=SstBuildiingInfo{
+                            file_id: file_id,
+                            reader_offset_map: readers_offset
+                        };
+                        check_point_store_guard.update_sst_building_info(sst_build_info)?;
                         self.scheduler.add_created_files_count();
                     }
                 }
