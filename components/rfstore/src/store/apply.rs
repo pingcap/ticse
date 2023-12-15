@@ -28,6 +28,7 @@ use kvproto::{
         ChangePeerRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, RaftResponseHeader,
     },
 };
+use log_wrappers::Value;
 use pd_client::{new_bucket_write_stats, BucketStat};
 use prometheus::local::LocalHistogram;
 use protobuf::RepeatedField;
@@ -378,6 +379,7 @@ impl Applier {
         if let Some((_, v)) = self.lock_cache.remove_entry(key) {
             return v;
         }
+
         let region_id = self.region.get_id();
         if self.snap.is_none() {
             self.snap = Some(kv.get_snap_access(region_id).unwrap());
@@ -387,6 +389,7 @@ impl Applier {
         if item.value_len() > 0 {
             return item.get_value().to_vec();
         }
+
         // Maybe snap is stale, try to get snap access again.
         snap = kv.get_snap_access(region_id).unwrap();
         self.snap = Some(snap.clone());
@@ -394,14 +397,17 @@ impl Applier {
         if item.value_len() > 0 {
             return item.get_value().to_vec();
         }
+
+        // Check duplicated commit in WRITE_CF.
         // TODO: investigate why there is duplicated commit.
+        let tag = snap.get_tag();
         if snap.has_unloaded_tables() {
             // Currently only WRITE_CF data would be unloaded.
             // TODO: save which data is unloaded for more general.
             kv.load_unloaded_tables(snap.get_id(), snap.get_version(), false).unwrap_or_else(|err| {
                 panic!(
                     "{} failed to load unloaded tables, snap_write_sequence: {}, snap_files: {:?}, log_index:{}, err:{:?}",
-                    snap.get_tag(),
+                    tag,
                     snap.get_write_sequence(),
                     snap.get_all_files(),
                     log_index,
@@ -411,24 +417,52 @@ impl Applier {
             snap = kv.get_snap_access(region_id).unwrap();
             self.snap = Some(snap.clone());
         }
-        let item = snap.get(mvcc::WRITE_CF, key, u64::MAX);
-        let old_commit_ts = if item.user_meta_len() == 0 {
-            0
+        let item = snap.get(mvcc::WRITE_CF, key, commit_ts);
+        let (old_start_ts, old_commit_ts) = if item.user_meta_len() == 0 {
+            (0, 0)
         } else {
-            UserMeta::from_slice(item.user_meta()).commit_ts
+            let um = UserMeta::from_slice(item.user_meta());
+            (um.start_ts, um.commit_ts)
         };
-        if old_commit_ts != commit_ts {
-            panic!(
-                "{} failed to get lock for key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}",
-                snap.get_tag(),
-                key,
-                snap.get_write_sequence(),
-                snap.get_all_files(),
-                log_index,
-            );
+        if old_commit_ts == commit_ts {
+            warn!("{} duplicated commit for key", tag; "key" => Value::key(key), "start_ts" => old_start_ts, "commit_ts" => commit_ts, "log_index" => log_index);
+            return vec![];
         }
-        warn!("duplicated commit for key {:?}, {}", key, snap.get_tag());
-        vec![]
+
+        // Check duplicated commit in EXTRA_CF.
+        {
+            // Note: must scan for all records with prefix as `key`.
+            // Records in EXTRA_CF are not reversely ordered by `start_ts`.
+            let mut extra_iter = snap.new_iterator(mvcc::EXTRA_CF, false, false, None, true);
+            extra_iter.seek(key);
+            while extra_iter.valid() && extra_iter.key().starts_with(key) {
+                if extra_iter.key().len() == key.len() + 8 /* size of start_ts */
+                    && !extra_iter.user_meta().is_empty()
+                {
+                    let um = UserMeta::from_slice(extra_iter.user_meta());
+                    if um.commit_ts == commit_ts {
+                        warn!(
+                            "{} duplicated commit for key (in extra)", tag;
+                            "key" => Value::key(key),
+                            "start_ts" => um.start_ts,
+                            "commit_ts" => commit_ts,
+                            "log_index" => log_index,
+                        );
+                        return vec![];
+                    }
+                }
+                extra_iter.next();
+            }
+        }
+
+        panic!(
+            "{} failed to get lock for key {}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}",
+            tag,
+            Value::key(key),
+            snap.get_write_sequence(),
+            snap.get_all_files(),
+            log_index,
+        );
     }
 
     pub(crate) fn rollback(
