@@ -31,7 +31,6 @@ pub struct LockResolver {
     en: kvengine::Engine,
     shards: Arc<Vec<RawRegion>>,
     shard_meta_getter: RegionMetaGetter,
-    truncate_ts: u64,
     batch_size: usize,
     txn_status: TxnStatus,
     // `cm` is actually not used but meet the requirement of `MvccTxn`.
@@ -48,7 +47,6 @@ impl LockResolver {
     pub fn new(
         tag: &str,
         en: kvengine::Engine,
-        truncate_ts: u64,
         batch_size: usize,
         shard_meta_getter: RegionMetaGetter,
     ) -> Self {
@@ -65,7 +63,6 @@ impl LockResolver {
             en,
             shards,
             shard_meta_getter,
-            truncate_ts,
             batch_size,
             txn_status,
             cm: concurrency_manager::ConcurrencyManager::new(1.into()),
@@ -125,14 +122,10 @@ impl LockResolver {
         let mut start = Key::from_raw(&shard.outer_start);
         let end = Key::from_raw(&shard.outer_end);
         loop {
-            // We don't resolve locks with timestamp > max_ts, as they will be
-            // truncated even if they are committed.
-            let (kv_pairs, is_remain) = reader.scan_locks(
-                Some(&start),
-                Some(&end),
-                |lock| lock.ts.into_inner() <= self.truncate_ts,
-                self.batch_size,
-            )?;
+            // Resolve all locks, because LOCK_CF can't be truncated during truncate_ts. And
+            // the lock value in LOCK_CF is invalid for the new keyspace.
+            let (kv_pairs, is_remain) =
+                reader.scan_locks(Some(&start), Some(&end), |_| true, self.batch_size)?;
             info!("{} scan_locks", self.tag; "shard_id" => shard_id, "locks" => ?kv_pairs);
             if is_remain {
                 let mut raw_last = kv_pairs

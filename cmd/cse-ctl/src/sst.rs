@@ -9,7 +9,9 @@ use kvengine::{
         blobtable::blobtable::BlobTable,
         sstable::{InMemFile, L0Table, SsTable},
     },
+    Iterator,
 };
+use txn_types::Lock;
 
 const BLOB_LEVEL_FLAG: u32 = 255;
 
@@ -24,6 +26,9 @@ pub struct ShowSstArgs {
     /// The level of the SST file. 255 for BLOB.
     #[clap(long)]
     pub level: u32,
+    /// Dump the lock value.
+    #[clap(long)]
+    pub dump_lock: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -78,7 +83,8 @@ pub fn execute_show_sst(args: ShowSstArgs) {
         for cf in 0..kvengine::NUM_CFS {
             println!("  [CF {}]", cf);
             if let Some(tbl) = l0.get_cf(cf) {
-                print_sstable(tbl, 4);
+                let dump_lock = args.dump_lock && cf == kvengine::LOCK_CF;
+                print_sstable(tbl, 4, dump_lock);
             } else {
                 println!("    None");
             }
@@ -103,11 +109,11 @@ pub fn execute_show_sst(args: ShowSstArgs) {
     } else {
         let ln = SsTable::new(file, None, false, None).unwrap();
         println!("[SST {}, level {}]", ln.id(), args.level);
-        print_sstable(&ln, 2);
+        print_sstable(&ln, 2, args.dump_lock);
     }
 }
 
-fn print_sstable(tbl: &SsTable, indent: usize) {
+fn print_sstable(tbl: &SsTable, indent: usize, dump_lock: bool) {
     let indent = " ".repeat(indent);
     println!("{}size: {}", indent, tbl.size());
     println!("{}index_size: {}", indent, tbl.index_size());
@@ -133,4 +139,27 @@ fn print_sstable(tbl: &SsTable, indent: usize) {
 
     let idx = tbl.load_index();
     println!("{}num_blocks: {}", indent, idx.num_blocks());
+
+    // Dump lock key and parse lock.
+    if dump_lock {
+        let mut iter = tbl.new_iterator(false, false);
+        while iter.valid() {
+            if iter.key().is_empty() {
+                iter.next();
+                continue;
+            }
+
+            let val = iter.value();
+            if !val.is_value_empty() {
+                println!(
+                    "{} key {}",
+                    indent,
+                    log_wrappers::hex_encode_upper(iter.key().deref())
+                );
+                let lock = Lock::parse(val.get_value());
+                println!("{} lock {:?}", indent, lock);
+            }
+            iter.next();
+        }
+    }
 }
