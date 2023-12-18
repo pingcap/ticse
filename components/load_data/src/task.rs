@@ -52,7 +52,7 @@ const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
-const DEFAULT_IS_ENABLE_CHECK_POINT: bool = false;
+const DEFAULT_ENABLE_CHECK_POINT: bool = false;
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const FLUSH_FILE_CONCURRENCY: usize = 4;
@@ -161,7 +161,7 @@ pub struct LoadDataConfig {
     pub sst_file_size: usize,
     pub region_size: usize,
     pub coarse_split_size: usize,
-    pub is_enable_check_point: bool,
+    pub enable_check_point: bool,
 }
 
 impl Default for LoadDataConfig {
@@ -171,7 +171,7 @@ impl Default for LoadDataConfig {
             sst_file_size: DEFAULT_SST_FILE_SIZE,
             region_size: DEFAULT_REGION_SIZE,
             coarse_split_size: DEFAULT_COARSE_SPLIT_SIZE,
-            is_enable_check_point: DEFAULT_IS_ENABLE_CHECK_POINT,
+            enable_check_point: DEFAULT_ENABLE_CHECK_POINT,
         }
     }
 }
@@ -1291,7 +1291,7 @@ impl LoadTaskWorker {
                 self.scheduler.cancel(format!("{:?}", err))
             }
         } else {
-            if !self.config.is_enable_check_point {
+            if !self.config.enable_check_point {
                 return;
             }
 

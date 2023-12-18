@@ -243,10 +243,10 @@ impl LoadDataManager {
         master_key: MasterKey,
         worker_scaler: Option<WorkerScaler>,
         worker_scaler_conf: WorkerScalerConfig,
-        is_enable_check_point: bool,
+        enable_check_point: bool,
     ) -> Self {
         let mut config = LoadDataConfig::default();
-        config.is_enable_check_point = is_enable_check_point;
+        config.enable_check_point = enable_check_point;
         let context = LoadDataContext {
             pd,
             dir,
@@ -284,7 +284,7 @@ impl LoadDataManager {
     }
 
     pub fn try_recover_tasks_by_check_point(&self) {
-        if !self.config.is_enable_check_point {
+        if !self.config.enable_check_point {
             return;
         }
 

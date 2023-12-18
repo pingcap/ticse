@@ -156,8 +156,8 @@ fn main() {
                 .help("run worker-scaler"),
         )
         .arg(
-            Arg::with_name("is-enable-load-data-check-point")
-                .long("is-enable-load-data-check-point")
+            Arg::with_name("enable-load-data-check-point")
+                .long("enable-load-data-check-point")
                 .takes_value(true)
                 .value_name("Bool")
                 .help("enable load data check point"),
@@ -594,7 +594,7 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
         config.worker_scaler.run = run_worker_scaler == "true";
     }
 
-    if let Some(is_enable_check_point) = matches.value_of("is-enable-load-data-check-point") {
-        config.is_enable_load_data_check_point = is_enable_check_point == "true";
+    if let Some(enable_check_point) = matches.value_of("enable-load-data-check-point") {
+        config.is_enable_load_data_check_point = enable_check_point == "true";
     }
 }
