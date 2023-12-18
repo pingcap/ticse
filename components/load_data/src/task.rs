@@ -1304,6 +1304,20 @@ impl LoadTaskWorker {
     }
 
     fn remove_local_files(&self) {
+        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+        let check_point_store_guard = check_point_store_mutex.lock().unwrap();
+        if let Err(err) = check_point_store_guard.clean_dir() {
+            error!(
+                "failed to remove task check point data {}, {:?}",
+                self.task_ctx.task_id, err
+            );
+        } else {
+            info!(
+                "removed check point data for task {}",
+                self.task_ctx.task_id
+            );
+        }
+
         if let Err(err) = fs::remove_dir_all(&self.task_dir) {
             error!("failed to remove task {}, {:?}", self.task_ctx.task_id, err);
         } else {
