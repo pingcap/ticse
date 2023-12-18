@@ -31,7 +31,7 @@ use kvproto::{
 use pd_client::PdClient;
 use protobuf::ProtobufEnum;
 use rfstore::store::RegionIdVer;
-use test_pd_client::TestPdClient;
+use test_pd_client::{PdClientForTest, TestPdClient};
 use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
     proto::kvrpcpb::Mutation as KvMutation, CheckLevel, IntoOwnedRange, TransactionOptions,
@@ -111,7 +111,7 @@ impl DerefMut for RefStore {
 }
 
 pub struct ClusterClient {
-    pub pd_client: Arc<TestPdClient>,
+    pub pd_client: Arc<dyn PdClientForTest>,
     pub channels: HashMap<u64, Channel>,
     /// region_raw_end_key -> region_id
     pub(crate) region_ranges: BTreeMap<Vec<u8>, RegionIdVer>,
@@ -1461,7 +1461,7 @@ pub struct ClusterTxnClient {
     pub inner: TxnClient,
 
     // Used to get extra info for debug.
-    pd_client: Arc<TestPdClient>,
+    pd_client: Arc<dyn PdClientForTest>,
     cluster_client: ClusterClient,
 }
 
@@ -1476,7 +1476,7 @@ impl Deref for ClusterTxnClient {
 impl ClusterTxnClient {
     pub fn new(
         inner: TxnClient,
-        pd_client: Arc<TestPdClient>,
+        pd_client: Arc<dyn PdClientForTest>,
         cluster_client: ClusterClient,
     ) -> Self {
         Self {

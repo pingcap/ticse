@@ -25,7 +25,7 @@ use rfstore::{
 };
 use security::SecurityManager;
 use tempfile::TempDir;
-use test_pd_client::TestPdClient;
+use test_pd_client::{PdClientForTest, TestPdClient};
 use test_raftstore::find_peer;
 use tikv::{config::TikvConfig, import::SstImporter};
 use tikv_util::{
@@ -52,7 +52,7 @@ pub struct ServerCluster {
     servers: HashMap<u16 /* node_id */, TikvServer>,
     tmp_dir: TempDir,
     env: Arc<Environment>,
-    pd_client: Arc<TestPdClient>,
+    pd_client: Arc<dyn PdClientForTest>,
     pd_server: Option<test_pd::Server<test_pd_client::Service>>,
     security_mgr: Arc<SecurityManager>,
     dfs: Option<Arc<dyn Dfs>>,
@@ -141,7 +141,7 @@ impl ServerCluster {
             config,
             self.security_mgr.clone(),
             self.env.clone(),
-            self.pd_client.clone(),
+            self.pd_client.clone() as Arc<dyn PdClient>,
             dfs.clone(),
         );
         server.run();
@@ -162,7 +162,7 @@ impl ServerCluster {
         self.servers.get(&node_id).unwrap().get_store_id()
     }
 
-    pub fn get_pd_client(&self) -> Arc<TestPdClient> {
+    pub fn get_pd_client(&self) -> Arc<dyn PdClientForTest> {
         self.pd_client.clone()
     }
 
@@ -777,7 +777,7 @@ impl ClusterDataStats {
             .map(|stats| stats.shard_stats.values().next().unwrap())
     }
 
-    pub fn check_region_version_match(&self, pd_client: &TestPdClient) -> Result<(), String> {
+    pub fn check_region_version_match(&self, pd_client: &dyn PdClientForTest) -> Result<(), String> {
         let regions = pd_client.get_all_regions();
         for region in regions {
             let region_id = region.get_id();

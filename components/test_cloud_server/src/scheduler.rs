@@ -12,13 +12,13 @@ use futures::executor::block_on;
 use kvproto::metapb::{Peer, PeerRole, Region};
 use pd_client::PdClient;
 use rand::Rng;
-use test_pd_client::TestPdClient;
+use test_pd_client::{PdClientForTest, TestPdClient};
 use tikv_util::{time::Instant, warn};
 
 use crate::{must_wait, try_wait};
 
 pub struct Scheduler {
-    pub(crate) pd: Arc<TestPdClient>,
+    pub(crate) pd: Arc<dyn PdClientForTest>,
     pub(crate) store_ids: Vec<u64>,
     pub(crate) lock: Arc<DashMap<u64, Arc<Mutex<()>>>>,
 }
