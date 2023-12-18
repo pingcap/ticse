@@ -40,7 +40,8 @@ use rfstore::{
     store,
     store::{
         rlog, Callback as StoreCallback, CustomBuilder, ReadIndexContext, ReadResponse,
-        RegionSnapshot, WriteResponse,
+        RegionSnapshot, WriteResponse, TYPE_COMMIT, TYPE_ONE_PC, TYPE_PESSIMISTIC_LOCK,
+        TYPE_PESSIMISTIC_ROLLBACK, TYPE_PREWRITE, TYPE_RESOLVE_LOCK, TYPE_ROLLBACK,
     },
     Error as RaftServerError, LocalReadRouter, RaftStoreRouter, ServerRaftStoreRouter,
 };
@@ -359,6 +360,70 @@ impl Engine for RaftKv {
         }
 
         let req = modifies_to_requests(ctx, &mut batch);
+
+        let tag = kvengine::ShardTag {
+            engine_id: ctx.get_peer().get_store_id(),
+            id_ver: kvengine::IdVer::new(ctx.get_region_id(), ctx.get_region_epoch().get_version()),
+        };
+        let cl = rlog::CustomRaftLog::new_from_data(req.get_data());
+        let mut first_key = true;
+        match cl.get_type() {
+            TYPE_PREWRITE => cl.iterate_lock(|k, _v| {
+                if first_key {
+                    info!("{} =SCH.TRACE= prewrite", tag; "key" => log_wrappers::hex_encode_upper(k));
+                    first_key = false;
+                }
+            }),
+            TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, _v| {
+                if first_key {
+                    info!("{} =SCH.TRACE= lock", tag; "key" => log_wrappers::hex_encode_upper(k));
+                    first_key = false;
+                }
+            }),
+            TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
+                if first_key {
+                    info!("{} =SCH.TRACE= commit", tag; "key" => log_wrappers::hex_encode_upper(k), "commit_ts" => commit_ts);
+                    first_key = false;
+                }
+            }),
+            TYPE_ONE_PC => cl.iterate_one_pc(|k, _v, _is_extra, _del_lock, start_ts, commit_ts| {
+                if first_key {
+                    info!("{} =SCH.TRACE= 1pc", tag; "key" => log_wrappers::hex_encode_upper(k), "start_ts" => start_ts, "commit_ts" => commit_ts);
+                    first_key = false;
+                }
+            }),
+            TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
+                if first_key {
+                    info!("{} =SCH.TRACE= rollback", tag; "key" => log_wrappers::hex_encode_upper(k), "start_ts" => start_ts, "del_lock" => del_lock);
+                    first_key = false;
+                }
+            }),
+            TYPE_PESSIMISTIC_ROLLBACK => {
+                cl.iterate_del_lock(|k| {
+                    if first_key {
+                        info!("{} =SCH.TRACE= lock_rollback", tag; "key" => log_wrappers::hex_encode_upper(k));
+                        first_key = false;
+                    }
+                });
+            }
+            TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
+                TYPE_COMMIT => {
+                    if first_key {
+                        info!("{} =SCH.TRACE= resolve.commit", tag; "key" => log_wrappers::hex_encode_upper(k), "ts" => ts, "del_lock" => del_lock);
+                        first_key = false;
+                    }
+                },
+                TYPE_ROLLBACK => {
+                    if first_key {
+                        info!("{} =SCH.TRACE= resolve.rollback", tag; "key" => log_wrappers::hex_encode_upper(k), "ts" => ts, "del_lock" => del_lock);
+                        first_key = false;
+                    }
+                },
+                _ => unreachable!("unexpected custom log type: {:?}", tp),
+            }),
+            _ => {}
+        }
+
         let txn_extra = batch.extra;
         let mut header = self.new_request_header(ctx);
         if txn_extra.one_pc {
@@ -406,7 +471,9 @@ impl Engine for RaftKv {
             self.router.send_command(cmd, cb);
         }
         rx.inspect(move |ev| {
-            let WriteEvent::Finished(res) = ev else { return };
+            let WriteEvent::Finished(res) = ev else {
+                return;
+            };
             match res {
                 Ok(()) => {
                     ASYNC_REQUESTS_COUNTER_VEC.write.success.inc();
