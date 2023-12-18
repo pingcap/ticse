@@ -4,10 +4,12 @@
 use std::{
     collections::{hash_map::DefaultHasher, VecDeque},
     hash::{Hash, Hasher},
+    sync::Arc,
     usize,
 };
 
 use crossbeam::utils::CachePadded;
+use kvengine::table::txn_file::HashIndex;
 use parking_lot::{Mutex, MutexGuard};
 
 const WAITING_LIST_SHRINK_SIZE: usize = 8;
@@ -24,7 +26,7 @@ const WAITING_LIST_MAX_CAPACITY: usize = 16;
 /// B in all the overlapping latches. This is an invariant ensured by the
 /// `gen_lock`, `acquire` and `release`.
 #[derive(Clone)]
-struct Latch {
+pub struct Latch {
     // store hash value of the key and command ID which requires this key.
     pub waiting: VecDeque<Option<(u64, u64)>>,
 }
@@ -80,7 +82,7 @@ impl Latch {
     }
 
     /// Pushes the cid to the front of the queue. Be careful when using it.
-    fn push_preemptive(&mut self, key_hash: u64, cid: u64) {
+    pub(crate) fn push_preemptive(&mut self, key_hash: u64, cid: u64) {
         self.waiting.push_front(Some((key_hash, cid)));
     }
 
@@ -111,6 +113,17 @@ pub struct Lock {
 
     /// The number of latches that the command has acquired.
     pub owned_count: usize,
+
+    pub region_id: u64,
+
+    pub start_ts: u64,
+
+    pub checked_txn_cid: u64,
+
+    /// If txn_file_hashes is some, then required_hashes would be empty.
+    pub txn_file_hashes: Option<Arc<Vec<HashIndex>>>,
+
+    pub initialized: bool,
 }
 
 impl Lock {
@@ -127,7 +140,17 @@ impl Lock {
         Lock {
             required_hashes,
             owned_count: 0,
+            txn_file_hashes: None,
+            region_id: 0,
+            start_ts: 0,
+            checked_txn_cid: 0,
+            initialized: false,
         }
+    }
+
+    pub fn set_region_id_start_ts(&mut self, region_id: u64, start_ts: u64) {
+        self.region_id = region_id;
+        self.start_ts = start_ts;
     }
 
     pub fn hash<K: Hash>(key: &K) -> u64 {

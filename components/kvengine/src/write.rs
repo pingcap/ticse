@@ -324,8 +324,7 @@ impl Engine {
         let find_txn_file = |shard_refs: &[TxnFileRef], wb_ref: &TxnFileRef| -> usize {
             for (idx, shard_ref) in shard_refs.iter().enumerate() {
                 if shard_ref.start_ts == wb_ref.start_ts {
-                    assert_eq!(shard_ref.start, wb_ref.start);
-                    assert_eq!(shard_ref.end, wb_ref.end);
+                    assert_eq!(shard_ref.shard_ver, wb_ref.shard_ver);
                     return idx;
                 }
             }

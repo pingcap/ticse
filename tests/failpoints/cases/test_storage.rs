@@ -413,6 +413,7 @@ fn test_pipelined_pessimistic_lock() {
                 None,
                 false,
                 AssertionLevel::Off,
+                vec![],
                 Context::default(),
             ),
             expect_ok_callback(tx.clone(), 0),
@@ -764,6 +765,7 @@ fn test_async_commit_prewrite_with_stale_max_ts_impl<F: KvFormat>() {
                     Some(vec![b"xk2".to_vec()]),
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     ctx.clone(),
                 ),
                 Box::new(move |res: storage::Result<_>| {
@@ -846,6 +848,7 @@ fn test_async_apply_prewrite_impl<E: Engine, F: KvFormat>(
                     false,
                     false,
                     false,
+                    vec![],
                     ctx.clone(),
                 ),
                 Box::new(move |r| tx.send(r).unwrap()),
@@ -903,6 +906,7 @@ fn test_async_apply_prewrite_impl<E: Engine, F: KvFormat>(
                     secondaries,
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     ctx.clone(),
                 ),
                 Box::new(move |r| tx.send(r).unwrap()),
@@ -1185,6 +1189,7 @@ fn test_async_apply_prewrite_1pc_impl<E: Engine, F: KvFormat>(
                     false,
                     false,
                     false,
+                    vec![],
                     ctx.clone(),
                 ),
                 Box::new(move |r| tx.send(r).unwrap()),
@@ -1237,6 +1242,7 @@ fn test_async_apply_prewrite_1pc_impl<E: Engine, F: KvFormat>(
                     None,
                     true,
                     AssertionLevel::Off,
+                    vec![],
                     ctx.clone(),
                 ),
                 Box::new(move |r| tx.send(r).unwrap()),
@@ -1412,7 +1418,7 @@ fn test_before_async_write_deadline() {
     fail::cfg("cleanup", "sleep(500)").unwrap();
     storage
         .sched_txn_command(
-            commands::Rollback::new(vec![Key::from_raw(b"k")], 10.into(), ctx),
+            commands::Rollback::new(vec![Key::from_raw(b"k")], 10.into(), false, ctx),
             Box::new(move |res: storage::Result<_>| {
                 tx.send(res).unwrap();
             }),
@@ -1444,7 +1450,7 @@ fn test_before_propose_deadline() {
     fail::cfg("pause_on_peer_collect_message", "sleep(500)").unwrap();
     storage
         .sched_txn_command(
-            commands::Rollback::new(vec![Key::from_raw(b"k")], 10.into(), ctx),
+            commands::Rollback::new(vec![Key::from_raw(b"k")], 10.into(), false, ctx),
             Box::new(move |res: storage::Result<_>| {
                 tx.send(res).unwrap();
             }),

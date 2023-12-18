@@ -10,6 +10,7 @@ pub mod scheduler;
 mod actions;
 mod cloud_store;
 mod latch;
+mod region_latch;
 mod store;
 
 use std::{error::Error as StdError, io::Error as IoError};
@@ -85,6 +86,7 @@ pub enum ProcessResult {
         previous_value: Option<Value>,
         succeed: bool,
     },
+    TxnFileResult,
 }
 
 impl ProcessResult {

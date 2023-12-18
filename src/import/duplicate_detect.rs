@@ -245,6 +245,7 @@ mod tests {
         let cmd = commands::Rollback::new(
             data.into_iter().map(|key| Key::from_raw(&key)).collect(),
             start_ts.into(),
+            false,
             Context::default(),
         );
         let (tx, rx) = channel();

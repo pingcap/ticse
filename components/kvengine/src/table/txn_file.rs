@@ -98,10 +98,17 @@ impl TxnFile {
         if key < self.index.smallest() || key > self.index.biggest() {
             return Value::new();
         }
-        let mut iter = TxnFileIterator::new(self.clone(), false);
-        iter.seek(key);
-        if iter.valid() && iter.key() == key {
-            return encode_val_to_outer_val_owner(iter.value(), outer_val_owner);
+        let key_hash = farmhash::fingerprint64(key.as_ref());
+        if let Some(key_addr) = self.hash_index.get_entry(key_hash) {
+            let mut iter = TxnFileIterator::new(self.clone(), false);
+            iter.locate_key(key_addr);
+            if iter.key() != key {
+                // There may be hash conflict.
+                iter.seek(key);
+            }
+            if iter.valid() && iter.key() == key {
+                return encode_val_to_outer_val_owner(iter.value(), outer_val_owner);
+            }
         }
         Value::new()
     }
@@ -120,6 +127,7 @@ pub struct TxnFileInner {
     keys: Bytes,
     vals: Bytes,
     index: TxnFileIndex,
+    hash_index: HashIndex,
     properties: Bytes,
     txn_ctx: TxnCtx,
 }
@@ -177,26 +185,36 @@ impl TxnFileIndex {
 
 impl TxnFileInner {
     pub fn new(id: TxnFileId, data: Bytes, mut txn_ctx: TxnCtx) -> Self {
-        let mut footer = TxnFileFooter::default();
-        let footer_off = data.len() - TXN_FILE_FOOTER_SIZE;
-        let footer_buf = &data[footer_off..];
-        footer.unmarshal(footer_buf);
-        assert_eq!(footer.magic, BATCH_FILE_MAGIC);
-        assert_eq!(footer.format_version, BATCH_FILE_FORMAT);
+        let footer = Self::load_footer(&data);
         let keys = data.slice(..footer.values_offset as usize);
         let vals = data.slice(footer.values_offset as usize..footer.index_offset as usize);
-        let idx_data = data.slice(footer.index_offset as usize..footer.properties_offset as usize);
-        let properties = data.slice(footer.properties_offset as usize..footer_off);
+        let idx_data = data.slice(footer.index_offset as usize..footer.hash_index_offset as usize);
+        let hash_idx_data =
+            data.slice(footer.hash_index_offset as usize..footer.properties_offset as usize);
+        let properties =
+            data.slice(footer.properties_offset as usize..data.len() - TXN_FILE_FOOTER_SIZE);
         let index = TxnFileIndex::new(idx_data);
+        let hash_index = HashIndex::new(hash_idx_data);
         txn_ctx.update_start_end(&index);
         Self {
             id,
             keys,
             vals,
             index,
+            hash_index,
             properties,
             txn_ctx,
         }
+    }
+
+    fn load_footer(data: &[u8]) -> TxnFileFooter {
+        let mut footer = TxnFileFooter::default();
+        let footer_off = data.len() - TXN_FILE_FOOTER_SIZE;
+        let footer_buf = &data[footer_off..];
+        footer.unmarshal(footer_buf);
+        assert_eq!(footer.magic, BATCH_FILE_MAGIC);
+        assert_eq!(footer.format_version, BATCH_FILE_FORMAT);
+        footer
     }
 
     pub fn id(&self) -> TxnFileId {
@@ -307,6 +325,13 @@ impl TxnFileIterator {
             self.val_buf.truncate(USER_META_SIZE);
             self.val_buf.extend_from_slice(val);
         }
+    }
+
+    fn locate_key(&mut self, key_addr: KeyAddr) {
+        self.block_pos = key_addr.block_idx as usize;
+        self.load_block();
+        self.block_iter.set_idx(key_addr.key_idx as i32);
+        self.sync_val();
     }
 }
 
@@ -503,6 +528,7 @@ pub struct TxnFileBuilder {
     target_block_entries: usize,
     properties: Vec<u8>,
     biggest_key: Vec<u8>,
+    hash_idx_builder: HashIndexBuilder,
 }
 
 impl TxnFileBuilder {
@@ -513,6 +539,11 @@ impl TxnFileBuilder {
     }
 
     pub fn add_entry(&mut self, key: &[u8], val: &[u8]) {
+        let key_hash = farmhash::fingerprint64(key);
+        let block_idx = self.block_offsets.len() as u16;
+        let key_idx = self.block.tmp_keys.length() as u16;
+        self.hash_idx_builder
+            .add_key_hash(key_hash, KeyAddr::new(block_idx, key_idx));
         self.block.tmp_keys.append(key);
         self.block.tmp_vals.append(val);
         if self.block.tmp_keys.length() == self.target_block_entries {
@@ -583,31 +614,35 @@ impl TxnFileBuilder {
             self.finish_block();
         }
         self.build_index();
-        data_buf.reserve(self.size());
+        let (bucket_buf, entry_buf) = self.hash_idx_builder.build();
+        let hash_index_len = bucket_buf.len() + entry_buf.len();
+        let size = self.key_buf.len()
+            + self.val_buf.len()
+            + self.idx_buf.len()
+            + hash_index_len
+            + self.properties.len()
+            + TXN_FILE_FOOTER_SIZE;
+        data_buf.reserve(size);
         data_buf.extend_from_slice(&self.key_buf);
         data_buf.extend_from_slice(&self.val_buf);
         data_buf.extend_from_slice(&self.idx_buf);
+        data_buf.extend_from_slice(&bucket_buf);
+        data_buf.extend_from_slice(&entry_buf);
         data_buf.extend_from_slice(&self.properties);
         let values_offset = self.key_buf.len() as u32;
         let index_offset = values_offset + self.val_buf.len() as u32;
-        let properties_offset = index_offset + self.idx_buf.len() as u32;
+        let hash_index_offset = index_offset + self.idx_buf.len() as u32;
+        let properties_offset = hash_index_offset + hash_index_len as u32;
         let footer = TxnFileFooter {
             values_offset,
             index_offset,
+            hash_index_offset,
             properties_offset,
             reserved: 0,
             format_version: BATCH_FILE_FORMAT,
             magic: BATCH_FILE_MAGIC,
         };
         data_buf.extend_from_slice(footer.marshal());
-    }
-
-    fn size(&self) -> usize {
-        self.key_buf.len()
-            + self.val_buf.len()
-            + self.idx_buf.len()
-            + self.properties.len()
-            + TXN_FILE_FOOTER_SIZE
     }
 }
 
@@ -641,6 +676,7 @@ pub const TXN_FILE_FOOTER_SIZE: usize = std::mem::size_of::<TxnFileFooter>();
 struct TxnFileFooter {
     values_offset: u32,
     index_offset: u32,
+    hash_index_offset: u32,
     properties_offset: u32,
     reserved: u16,
     format_version: u16,
@@ -656,6 +692,100 @@ impl TxnFileFooter {
     pub fn unmarshal(&mut self, data: &[u8]) {
         let footer_ptr = data.as_ptr() as *const TxnFileFooter;
         *self = unsafe { *footer_ptr };
+    }
+}
+
+pub struct HashIndex {
+    data: Bytes,
+    num_buckets: usize,
+    entries_base_off: usize,
+}
+
+impl HashIndex {
+    pub fn new(data: Bytes) -> Self {
+        let num_buckets = data.chunk().get_u32_le() as usize;
+        let entries_base_off = 4 + num_buckets * 4 + 4;
+        Self {
+            data,
+            num_buckets,
+            entries_base_off,
+        }
+    }
+
+    pub fn from_txn_file_data(txn_file_data: Bytes) -> Self {
+        let footer = TxnFileInner::load_footer(&txn_file_data);
+        let data = txn_file_data
+            .slice(footer.hash_index_offset as usize..footer.properties_offset as usize);
+        Self::new(data)
+    }
+
+    pub fn get_entry(&self, key_hash: u64) -> Option<KeyAddr> {
+        let bucket_idx = (key_hash & (self.num_buckets as u64 - 1)) as usize;
+        let bucket_entry_start_off =
+            self.entries_base_off + (&self.data[4 + bucket_idx * 4..]).get_u32_le() as usize;
+        let bucket_entry_end_off =
+            self.entries_base_off + (&self.data[8 + bucket_idx * 4..]).get_u32_le() as usize;
+        let mut entry_buf = &self.data[bucket_entry_start_off..bucket_entry_end_off];
+        while !entry_buf.is_empty() {
+            let entry_key_hash = entry_buf.get_u64_le();
+            let block_idx = entry_buf.get_u16_le();
+            let key_idx = entry_buf.get_u16_le();
+            if entry_key_hash == key_hash {
+                return Some(KeyAddr { block_idx, key_idx });
+            }
+        }
+        None
+    }
+
+    pub fn exists(&self, key_hash: u64) -> bool {
+        self.get_entry(key_hash).is_some()
+    }
+}
+
+#[derive(Default)]
+pub struct HashIndexBuilder {
+    key_hashes: Vec<(u64, KeyAddr)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct KeyAddr {
+    pub block_idx: u16,
+    pub key_idx: u16,
+}
+
+impl KeyAddr {
+    pub fn new(block_idx: u16, key_idx: u16) -> Self {
+        Self { block_idx, key_idx }
+    }
+}
+
+impl HashIndexBuilder {
+    pub(crate) fn add_key_hash(&mut self, key_hash: u64, key_addr: KeyAddr) {
+        self.key_hashes.push((key_hash, key_addr))
+    }
+
+    pub(crate) fn build(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let num_buckets = (self.key_hashes.len().next_power_of_two() / 4).max(2);
+        let bucket_mask = (num_buckets - 1) as u64;
+        self.key_hashes.sort_by(|&(hash_a, _), &(hash_b, _)| {
+            (hash_a & bucket_mask).cmp(&(hash_b & bucket_mask))
+        });
+        let mut bucket_buf = Vec::with_capacity(4 + num_buckets * 4 + 4);
+        bucket_buf.put_u32_le(num_buckets as u32);
+        let mut entry_buf = Vec::with_capacity(self.key_hashes.len() * 12);
+        let mut current_bucket = usize::MAX;
+        for &(key_hash, key_addr) in &self.key_hashes {
+            let bucket_num = (key_hash & bucket_mask) as usize;
+            if bucket_num != current_bucket {
+                bucket_buf.put_u32_le(entry_buf.len() as u32);
+                current_bucket = bucket_num;
+            }
+            entry_buf.put_u64_le(key_hash);
+            entry_buf.put_u16_le(key_addr.block_idx);
+            entry_buf.put_u16_le(key_addr.key_idx);
+        }
+        bucket_buf.put_u32_le(entry_buf.len() as u32);
+        (bucket_buf, entry_buf)
     }
 }
 

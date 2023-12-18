@@ -182,6 +182,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                 min_commit_ts,
                 last_change_ts: lock.last_change_ts,
                 versions_to_last_change: lock.versions_to_last_change,
+                is_txn_file: lock.is_txn_file,
             };
             txn.put_pessimistic_lock(key, lock);
         } else {
@@ -357,6 +358,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         min_commit_ts,
         last_change_ts,
         versions_to_last_change,
+        is_txn_file: false,
     };
 
     // When lock_only_if_exists is false, always acquire pessimistic lock, otherwise

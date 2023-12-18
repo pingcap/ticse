@@ -754,6 +754,10 @@ impl EngineCore {
     pub fn get_master_key(&self) -> MasterKey {
         self.master_key.clone()
     }
+
+    pub fn get_txn_file_manager(&self) -> TxnFileManager {
+        self.txn_file_mgr.clone()
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default)]

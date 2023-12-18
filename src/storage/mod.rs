@@ -3431,6 +3431,7 @@ pub mod test_util {
             check_existence,
             false,
             false,
+            vec![],
             Context::default(),
         )
     }
@@ -3448,6 +3449,7 @@ pub mod test_util {
                     vec![key],
                     start_ts.into(),
                     for_update_ts.into(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 0),
@@ -7481,6 +7483,7 @@ mod tests {
                     99.into(),
                     TimeStamp::zero(),
                     resolve_keys,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -7507,6 +7510,7 @@ mod tests {
                     99.into(),
                     TimeStamp::zero(),
                     vec![Key::from_raw(b"a")],
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -7538,6 +7542,7 @@ mod tests {
                     101.into(),
                     102.into(),
                     resolve_keys,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 0),
@@ -7573,7 +7578,7 @@ mod tests {
         // No lock.
         storage
             .sched_txn_command(
-                commands::TxnHeartBeat::new(k.clone(), 10.into(), 100, Context::default()),
+                commands::TxnHeartBeat::new(k.clone(), 10.into(), 100, false, Context::default()),
                 expect_fail_callback(tx.clone(), 0, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
                         box mvcc::ErrorInner::TxnNotFound { .. },
@@ -7614,7 +7619,7 @@ mod tests {
         // remains 100.
         storage
             .sched_txn_command(
-                commands::TxnHeartBeat::new(k.clone(), 10.into(), 90, Context::default()),
+                commands::TxnHeartBeat::new(k.clone(), 10.into(), 90, false, Context::default()),
                 expect_value_callback(tx.clone(), 0, uncommitted(lock_with_ttl(100), false)),
             )
             .unwrap();
@@ -7624,7 +7629,7 @@ mod tests {
         // updated to 110.
         storage
             .sched_txn_command(
-                commands::TxnHeartBeat::new(k.clone(), 10.into(), 110, Context::default()),
+                commands::TxnHeartBeat::new(k.clone(), 10.into(), 110, false, Context::default()),
                 expect_value_callback(tx.clone(), 0, uncommitted(lock_with_ttl(110), false)),
             )
             .unwrap();
@@ -7633,7 +7638,7 @@ mod tests {
         // Lock not match. Nothing happens except throwing an error.
         storage
             .sched_txn_command(
-                commands::TxnHeartBeat::new(k, 11.into(), 150, Context::default()),
+                commands::TxnHeartBeat::new(k, 11.into(), 150, false, Context::default()),
                 expect_fail_callback(tx, 0, |e| match e {
                     Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
                         box mvcc::ErrorInner::TxnNotFound { .. },
@@ -7672,6 +7677,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_fail_callback(tx.clone(), 0, |e| match e {
@@ -7696,6 +7702,7 @@ mod tests {
                     ts(9, 1),
                     ts(9, 1),
                     true,
+                    false,
                     false,
                     false,
                     Context::default(),
@@ -7755,6 +7762,7 @@ mod tests {
                     true,
                     false,
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_value_callback(
@@ -7800,6 +7808,7 @@ mod tests {
                     true,
                     false,
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_value_callback(tx.clone(), 0, committed(ts(20, 0))),
@@ -7829,6 +7838,7 @@ mod tests {
                     ts(126, 0),
                     ts(127, 0),
                     true,
+                    false,
                     false,
                     false,
                     Context::default(),
@@ -8116,6 +8126,7 @@ mod tests {
                     None,
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -8568,6 +8579,7 @@ mod tests {
                     commands::Rollback::new(
                         vec![Key::from_raw(&key(5))],
                         30.into(),
+                        false,
                         Context::default(),
                     ),
                     expect_ok_callback(tx.clone(), 0),
@@ -8855,6 +8867,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    vec![],
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 0),
@@ -8947,6 +8960,7 @@ mod tests {
                             false,
                             false,
                             false,
+                            vec![],
                             Context::default(),
                         ),
                         expect_fail_callback(tx.clone(), 6, move |e| match e {
@@ -9065,7 +9079,7 @@ mod tests {
             let h = lock_blocked(&keys, 45, ts.into_inner(), 0);
             storage
                 .sched_txn_command(
-                    commands::Rollback::new(keys.clone(), ts, Context::default()),
+                    commands::Rollback::new(keys.clone(), ts, false, Context::default()),
                     expect_ok_callback(tx.clone(), 0),
                 )
                 .unwrap();
@@ -9083,6 +9097,7 @@ mod tests {
                     keys.clone(),
                     50.into(),
                     50.into(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -9109,6 +9124,7 @@ mod tests {
                         start_ts,
                         commit_ts,
                         keys.clone(),
+                        false,
                         Context::default(),
                     ),
                     expect_ok_callback(tx.clone(), 0),
@@ -9172,6 +9188,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    false,
                     Context::default(),
                 ),
                 expect_value_callback(
@@ -9205,6 +9222,7 @@ mod tests {
                     start_ts,
                     TimeStamp::compose(110, 0),
                     TimeStamp::compose(201, 0),
+                    false,
                     false,
                     false,
                     false,
@@ -9482,6 +9500,7 @@ mod tests {
                     Some(vec![b"e".to_vec()]),
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 ),
                 Box::new(move |res| {
@@ -9532,6 +9551,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    vec![],
                     Default::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -9555,6 +9575,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    vec![],
                     Default::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -9580,6 +9601,7 @@ mod tests {
                     None,
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Default::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -9597,6 +9619,7 @@ mod tests {
                     ((1 << 18) + 8).into(),
                     ((1 << 18) + 8).into(),
                     true,
+                    false,
                     false,
                     false,
                     Default::default(),
@@ -9630,6 +9653,7 @@ mod tests {
                     Some(vec![k2.to_vec()]),
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Default::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -9785,6 +9809,7 @@ mod tests {
                 false,
                 false,
                 false,
+                vec![],
                 Context::default(),
             ),
             pipelined_pessimistic_lock: true,
@@ -9811,6 +9836,7 @@ mod tests {
                 false,
                 false,
                 false,
+                vec![],
                 Context::default(),
             ),
             pipelined_pessimistic_lock: false,
@@ -10419,6 +10445,7 @@ mod tests {
                         min_commit_ts: 11.into(),
                         last_change_ts: TimeStamp::zero(),
                         versions_to_last_change: 1,
+                        is_txn_file: false,
                     },
                     false
                 )
@@ -10466,6 +10493,7 @@ mod tests {
                     None,
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 ),
                 Box::new(move |res| {
@@ -10524,6 +10552,7 @@ mod tests {
                     None,
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 ),
                 Box::new(move |res| {

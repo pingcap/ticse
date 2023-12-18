@@ -29,6 +29,7 @@ command! {
             keys: Vec<Key>,
             /// The transaction timestamp.
             start_ts: TimeStamp,
+            is_txn_file: bool,
         }
 }
 

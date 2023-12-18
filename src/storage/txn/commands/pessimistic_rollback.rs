@@ -32,6 +32,7 @@ command! {
             /// The transaction timestamp.
             start_ts: TimeStamp,
             for_update_ts: TimeStamp,
+            is_txn_file: bool,
         }
 }
 
@@ -136,6 +137,7 @@ pub mod tests {
             start_ts,
             for_update_ts,
             deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
+            is_txn_file: false,
         };
         let lock_mgr = MockLockManager::new();
         let write_context = WriteContext {

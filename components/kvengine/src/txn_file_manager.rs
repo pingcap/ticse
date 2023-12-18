@@ -15,6 +15,7 @@ use tikv_util::HandyRwLock;
 
 use crate::{dfs::Dfs, table::txn_file::TxnFileId};
 
+#[derive(Clone)]
 pub struct TxnFileManager {
     core: Arc<TxnFileManagerCore>,
 }

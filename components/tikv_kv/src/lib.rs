@@ -42,6 +42,8 @@ use engine_traits::{
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use futures::{compat::Future01CompatExt, future::BoxFuture, prelude::*};
 use into_other::IntoOther;
+use kvengine::txn_file_manager::TxnFileManager;
+use kvenginepb::TxnFileRef;
 use kvproto::{
     errorpb::Error as ErrorHeader,
     kvrpcpb::{Context, DiskFullOpt, ExtraOp as TxnExtraOp, KeyRange},
@@ -221,6 +223,7 @@ pub struct WriteData {
     pub extra: TxnExtra,
     pub deadline: Option<Deadline>,
     pub disk_full_opt: DiskFullOpt,
+    pub txn_file: Option<TxnFileRef>,
 }
 
 impl WriteData {
@@ -230,6 +233,7 @@ impl WriteData {
             extra,
             deadline: None,
             disk_full_opt: DiskFullOpt::NotAllowedOnFull,
+            txn_file: None,
         }
     }
 
@@ -237,10 +241,19 @@ impl WriteData {
         Self::new(modifies, TxnExtra::default())
     }
 
+    pub fn from_txn_file(txn_file_ref: TxnFileRef) -> Self {
+        let mut wd = Self::default();
+        wd.txn_file = Some(txn_file_ref);
+        wd
+    }
+
     pub fn size(&self) -> usize {
         let mut total = 0;
         for m in &self.modifies {
             total += m.size();
+        }
+        if let Some(txn_file_ref) = &self.txn_file {
+            total += txn_file_ref.chunk_ids.len() * 64 * 1024 * 1024
         }
         total
     }
@@ -437,6 +450,10 @@ pub trait Engine: Send + Clone + 'static {
     /// the engine there is probably a notable difference in range, so
     /// engine may update its statistics.
     fn hint_change_in_range(&self, _start_key: Vec<u8>, _end_key: Vec<u8>) {}
+
+    fn get_txn_file_manager(&self) -> Option<TxnFileManager> {
+        None
+    }
 }
 
 /// A Snapshot is a consistent view of the underlying engine at a given point in
@@ -1284,6 +1301,7 @@ mod unit_tests {
                     min_commit_ts: 102.into(),
                     last_change_ts: 80.into(),
                     versions_to_last_change: 2,
+                    is_txn_file: false,
                 },
             ),
             Modify::DeleteRange(
@@ -1328,6 +1346,7 @@ mod unit_tests {
                         min_commit_ts: 102.into(),
                         last_change_ts: 80.into(),
                         versions_to_last_change: 2,
+                        is_txn_file: false,
                     }
                     .into_lock()
                     .to_bytes(),

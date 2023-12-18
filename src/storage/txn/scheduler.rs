@@ -40,6 +40,7 @@ use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
 use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{compat::Future01CompatExt, StreamExt};
+use kvengine::txn_file_manager::TxnFileManager;
 use kvproto::{
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
     pdpb::QueryKind,
@@ -77,11 +78,12 @@ use crate::{
         txn::{
             commands,
             commands::{
-                Command, RawExt, ReleasedLocks, ResponsePolicy, WriteContext, WriteResult,
-                WriteResultLockInfo,
+                txn_file::TxnFileCommand, Command, RawExt, ReleasedLocks, ResponsePolicy,
+                WriteContext, WriteResult, WriteResultLockInfo,
             },
             flow_controller::FlowController,
-            latch::{Latches, Lock},
+            latch::Lock,
+            region_latch::GlobalLatches,
             sched_pool::{tls_collect_query, tls_collect_scan_details, SchedPool},
             Error, ErrorInner, ProcessResult,
         },
@@ -247,7 +249,9 @@ struct SchedulerInner<L: LockManager> {
     id_alloc: CachePadded<AtomicU64>,
 
     // write concurrency control
-    latches: Latches,
+    latches: GlobalLatches,
+
+    txn_file_manager: Option<TxnFileManager>,
 
     sched_pending_write_threshold: usize,
 
@@ -445,7 +449,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let inner = Arc::new(SchedulerInner {
             task_slots,
             id_alloc: AtomicU64::new(0).into(),
-            latches: Latches::new(config.scheduler_concurrency),
+            latches: GlobalLatches::default(),
+            txn_file_manager: engine.get_txn_file_manager(),
             running_write_bytes: AtomicUsize::new(0).into(),
             sched_pending_write_threshold: config.scheduler_pending_write_threshold.0 as usize,
             worker_pool: SchedPool::new(
@@ -545,6 +550,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
             .get(priority_tag)
             .inc();
+
+        let cmd = TxnFileCommand::try_from(cmd, self.inner.txn_file_manager.as_ref().unwrap());
 
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
@@ -1845,6 +1852,7 @@ mod tests {
                 false,
                 false,
                 false,
+                vec![],
                 Context::default(),
             )
             .into(),
@@ -1862,12 +1870,18 @@ mod tests {
                 Context::default(),
             )
             .into(),
-            commands::Rollback::new(vec![Key::from_raw(b"k")], 10.into(), Context::default())
-                .into(),
+            commands::Rollback::new(
+                vec![Key::from_raw(b"k")],
+                10.into(),
+                false,
+                Context::default(),
+            )
+            .into(),
             commands::PessimisticRollback::new(
                 vec![Key::from_raw(b"k")],
                 10.into(),
                 20.into(),
+                false,
                 Context::default(),
             )
             .into(),
@@ -1894,11 +1908,18 @@ mod tests {
                 10.into(),
                 TimeStamp::zero(),
                 vec![Key::from_raw(b"k")],
+                false,
                 Context::default(),
             )
             .into(),
-            commands::TxnHeartBeat::new(Key::from_raw(b"k"), 10.into(), 100, Context::default())
-                .into(),
+            commands::TxnHeartBeat::new(
+                Key::from_raw(b"k"),
+                10.into(),
+                100,
+                false,
+                Context::default(),
+            )
+            .into(),
         ];
 
         let latches = Latches::new(1024);

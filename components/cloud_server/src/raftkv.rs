@@ -21,6 +21,7 @@ use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CfName, KvEngine, MvccProperties, CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{task::AtomicWaker, Future, Stream, StreamExt};
+use kvengine::txn_file_manager::TxnFileManager;
 use kvproto::{
     errorpb,
     kvrpcpb::{Context, IsolationLevel},
@@ -525,6 +526,10 @@ impl Engine for RaftKv {
             }
         }
     }
+
+    fn get_txn_file_manager(&self) -> Option<TxnFileManager> {
+        Some(self.kv_engine().as_ref().unwrap().get_txn_file_manager())
+    }
 }
 
 #[derive(Clone)]
@@ -650,6 +655,10 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
 pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomRequest {
     let builder = &mut rlog::CustomBuilder::new();
     let modifies = std::mem::take(&mut data.modifies);
+    if let Some(txn_file_ref) = data.txn_file.take() {
+        builder.set_txn_file(&txn_file_ref);
+        return builder.build();
+    }
     if data.extra.one_pc {
         build_one_pc(builder, modifies);
     } else {
@@ -1055,6 +1064,7 @@ mod tests {
                             None,
                             one_pc,
                             AssertionLevel::Off,
+                            vec![],
                             Context::default(),
                         ),
                         expect_ok_callback(tx.clone(), 1),
@@ -1081,6 +1091,7 @@ mod tests {
                         Default::default(),
                         false,
                         false,
+                        vec![],
                         Context::default(),
                     ),
                     expect_ok_callback(tx.clone(), 1),
@@ -1324,6 +1335,7 @@ mod tests {
                 commands::Rollback::new(
                     vec![Key::from_raw(b"k1"), Key::from_raw(b"k2")],
                     70.into(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 1),
@@ -1355,6 +1367,7 @@ mod tests {
                     vec![Key::from_raw(b"k1")],
                     80.into(),
                     80.into(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 1),
@@ -1381,6 +1394,7 @@ mod tests {
                     Key::from_raw(b"k1"),
                     90.into(),
                     10000,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 1),
@@ -1416,6 +1430,7 @@ mod tests {
                     Key::from_raw(b"k1"),
                     90.into(),
                     20000,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 1),
@@ -1449,6 +1464,7 @@ mod tests {
                             true,
                             true,
                             resolving_pessimistic_lock,
+                            false,
                             Context::default(),
                         ),
                         expect_ok_callback(tx.clone(), 1),

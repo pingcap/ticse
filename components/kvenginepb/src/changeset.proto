@@ -139,6 +139,5 @@ message TxnFileRef {
   uint64 version = 3;
   bytes user_meta = 4;
   bytes lock_val_prefix = 5;
-  bytes start = 6;
-  bytes end = 7;
+  uint64 shard_ver = 6;
 }

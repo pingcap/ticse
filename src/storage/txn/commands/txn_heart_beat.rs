@@ -34,6 +34,7 @@ command! {
             /// The new TTL that will be used to update the lock's TTL. If the lock's TTL is already
             /// greater than `advise_ttl`, nothing will happen.
             advise_ttl: u64,
+            is_txn_file: bool,
         }
 }
 
@@ -131,6 +132,7 @@ pub mod tests {
             start_ts,
             advise_ttl,
             deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
+            is_txn_file: false,
         };
         let result = command
             .process_write(
@@ -172,6 +174,7 @@ pub mod tests {
             start_ts,
             advise_ttl,
             deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
+            is_txn_file: false,
         };
         assert!(
             command

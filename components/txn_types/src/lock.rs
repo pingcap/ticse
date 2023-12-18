@@ -35,6 +35,7 @@ const ASYNC_COMMIT_PREFIX: u8 = b'a';
 const ROLLBACK_TS_PREFIX: u8 = b'r';
 const LAST_CHANGE_PREFIX: u8 = b'l';
 const TXN_SOURCE_PREFIX: u8 = b's';
+const IS_TXN_FILE_PREFIX: u8 = b'T';
 
 impl LockType {
     pub fn from_mutation(mutation: &Mutation) -> Option<LockType> {
@@ -77,6 +78,7 @@ pub struct Lock {
     pub for_update_ts: TimeStamp,
     pub txn_size: u64,
     pub min_commit_ts: TimeStamp,
+    pub is_txn_file: bool,
     pub use_async_commit: bool,
     // Only valid when `use_async_commit` is true, and the lock is primary. Do not set
     // `secondaries` for secondaries.
@@ -123,6 +125,7 @@ impl std::fmt::Debug for Lock {
             .field("for_update_ts", &self.for_update_ts)
             .field("txn_size", &self.txn_size)
             .field("min_commit_ts", &self.min_commit_ts)
+            .field("is_txn_file", &self.is_txn_file)
             .field("use_async_commit", &self.use_async_commit)
             .field("secondaries", &secondary_keys)
             .field("rollback_ts", &self.rollback_ts)
@@ -154,6 +157,7 @@ impl Lock {
             txn_size,
             min_commit_ts,
             use_async_commit: false,
+            is_txn_file: false,
             secondaries: Vec::default(),
             rollback_ts: Vec::default(),
             last_change_ts: TimeStamp::zero(),
@@ -239,6 +243,9 @@ impl Lock {
             b.push(TXN_SOURCE_PREFIX);
             b.encode_var_u64(self.txn_source).unwrap();
         }
+        if self.is_txn_file {
+            b.push(IS_TXN_FILE_PREFIX);
+        }
         b
     }
 
@@ -313,6 +320,7 @@ impl Lock {
         let mut last_change_ts = TimeStamp::zero();
         let mut versions_to_last_change = 0;
         let mut txn_source = 0;
+        let mut is_txn_file = false;
         while !b.is_empty() {
             match b.read_u8()? {
                 SHORT_VALUE_PREFIX => {
@@ -353,6 +361,9 @@ impl Lock {
                 TXN_SOURCE_PREFIX => {
                     txn_source = number::decode_var_u64(&mut b)?;
                 }
+                IS_TXN_FILE_PREFIX => {
+                    is_txn_file = true;
+                }
                 _ => {
                     // To support forward compatibility, all fields should be serialized in order
                     // and stop parsing if meets an unknown byte.
@@ -376,6 +387,7 @@ impl Lock {
             lock = lock.use_async_commit(secondaries);
         }
         lock.rollback_ts = rollback_ts;
+        lock.is_txn_file = is_txn_file;
         Ok(lock)
     }
 
@@ -397,6 +409,7 @@ impl Lock {
         info.set_use_async_commit(self.use_async_commit);
         info.set_min_commit_ts(self.min_commit_ts.into_inner());
         info.set_secondaries(self.secondaries.into());
+        info.set_is_txn_file(self.is_txn_file);
         // The client does not care about last_change_ts, versions_to_last_version and
         // txn_source.
         info
@@ -508,11 +521,12 @@ pub struct PessimisticLock {
 
     pub last_change_ts: TimeStamp,
     pub versions_to_last_change: u64,
+    pub is_txn_file: bool,
 }
 
 impl PessimisticLock {
     pub fn to_lock(&self) -> Lock {
-        Lock::new(
+        let mut lock = Lock::new(
             LockType::Pessimistic,
             self.primary.to_vec(),
             self.start_ts,
@@ -522,12 +536,14 @@ impl PessimisticLock {
             0,
             self.min_commit_ts,
         )
-        .set_last_change(self.last_change_ts, self.versions_to_last_change)
+        .set_last_change(self.last_change_ts, self.versions_to_last_change);
+        lock.is_txn_file = self.is_txn_file;
+        lock
     }
 
     // Same with `to_lock` but does not copy the primary key.
     pub fn into_lock(self) -> Lock {
-        Lock::new(
+        let mut lock = Lock::new(
             LockType::Pessimistic,
             Vec::from(self.primary),
             self.start_ts,
@@ -537,7 +553,9 @@ impl PessimisticLock {
             0,
             self.min_commit_ts,
         )
-        .set_last_change(self.last_change_ts, self.versions_to_last_change)
+        .set_last_change(self.last_change_ts, self.versions_to_last_change);
+        lock.is_txn_file = self.is_txn_file;
+        lock
     }
 
     pub fn memory_size(&self) -> usize {
@@ -1086,6 +1104,7 @@ mod tests {
             min_commit_ts: 20.into(),
             last_change_ts: 8.into(),
             versions_to_last_change: 2,
+            is_txn_file: false,
         };
         let expected_lock = Lock {
             lock_type: LockType::Pessimistic,
@@ -1102,6 +1121,7 @@ mod tests {
             last_change_ts: 8.into(),
             versions_to_last_change: 2,
             txn_source: 0,
+            is_txn_file: false,
         };
         assert_eq!(pessimistic_lock.to_lock(), expected_lock);
         assert_eq!(pessimistic_lock.into_lock(), expected_lock);
@@ -1117,6 +1137,7 @@ mod tests {
             min_commit_ts: 20.into(),
             last_change_ts: 8.into(),
             versions_to_last_change: 2,
+            is_txn_file: false,
         };
         assert_eq!(
             format!("{:?}", pessimistic_lock),
@@ -1145,6 +1166,7 @@ mod tests {
             min_commit_ts: 20.into(),
             last_change_ts: 8.into(),
             versions_to_last_change: 2,
+            is_txn_file: false,
         };
         // 7 bytes for primary key, 16 bytes for Box<[u8]>, and 6 8-byte integers.
         assert_eq!(lock.memory_size(), 7 + 16 + 6 * 8);

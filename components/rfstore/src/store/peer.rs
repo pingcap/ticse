@@ -2153,10 +2153,7 @@ impl<'a> PreprocessRef<'a> {
         // soon. Because native-br backed up raft-log that contains old
         // `CommitMergeRequest`, we need to wait for old `CommitMergeRequest` to
         // expire.
-        let mut source_meta_bytes = commit_merge.get_source_meta();
-        if source_meta_bytes.is_empty() {
-            source_meta_bytes = commit_merge.get_old_source_meta();
-        }
+        let source_meta_bytes = commit_merge.get_source_meta();
         source.merge_from_bytes(source_meta_bytes).unwrap();
         let source_meta = ShardMeta::new(self.peer.store_id, &source);
         new_meta.commit_merge(&source_meta, entry.index);

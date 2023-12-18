@@ -30,6 +30,7 @@ command! {
             commit_ts: TimeStamp,
             /// The keys to resolve.
             resolve_keys: Vec<Key>,
+            is_txn_file: bool,
         }
 }
 
