@@ -896,12 +896,17 @@ impl<'a> PeerMsgHandler<'a> {
         let is_read_index_request =
             request.len() == 1 && request[0].get_cmd_type() == CmdType::ReadIndex;
         let mut read_only = true;
-        for r in msg.get_requests() {
-            match r.get_cmd_type() {
-                CmdType::Get | CmdType::Snap | CmdType::ReadIndex => (),
-                _ => read_only = false,
+        if msg.has_custom_request() {
+            read_only = false;
+        } else {
+            for r in msg.get_requests() {
+                match r.get_cmd_type() {
+                    CmdType::Get | CmdType::Snap | CmdType::ReadIndex => (),
+                    _ => read_only = false,
+                }
             }
         }
+
         let allow_replica_read = read_only && msg.get_header().get_replica_read();
         let flags = WriteBatchFlags::from_bits_check(msg.get_header().get_flags());
         let allow_stale_read = read_only && flags.contains(WriteBatchFlags::STALE_READ);
