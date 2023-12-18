@@ -286,7 +286,7 @@ fn main() {
         master_key.clone(),
         worker_scaler_opt,
         config.worker_scaler.clone(),
-        config.is_enable_load_data_check_point,
+        config.enable_load_data_check_point,
     ));
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
@@ -477,7 +477,7 @@ pub struct Config {
     pub cop_cache_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
     pub worker_scaler: WorkerScalerConfig,
-    pub is_enable_load_data_check_point: bool,
+    pub enable_load_data_check_point: bool,
 }
 
 impl Default for Config {
@@ -499,7 +499,7 @@ impl Default for Config {
             cop_cache_size: ReadableSize::gb(1),
             cop_block_cache_size: ReadableSize::default(),
             worker_scaler: WorkerScalerConfig::default(),
-            is_enable_load_data_check_point: false,
+            enable_load_data_check_point: false,
         }
     }
 }
@@ -595,6 +595,6 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
     }
 
     if let Some(enable_check_point) = matches.value_of("enable-load-data-check-point") {
-        config.is_enable_load_data_check_point = enable_check_point == "true";
+        config.enable_load_data_check_point = enable_check_point == "true";
     }
 }
