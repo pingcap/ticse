@@ -199,12 +199,16 @@ pub struct LoadTaskScheduler {
     pub states: Arc<Mutex<LoadTaskStates>>,
     pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
+    pub check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
 }
 
 impl LoadTaskScheduler {
     pub fn cancel(&self, err: String) {
         warn!("canceled {}", err);
         let mut states = self.states.lock().unwrap();
+        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+        let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
+        check_point_store_guard.clean_dir();
         states.canceled = true;
         states.error = err;
     }
@@ -338,16 +342,6 @@ impl LoadTaskWorker {
             );
         }
 
-        states.task_id = task_ctx.task_id.clone();
-        let scheduler = LoadTaskScheduler {
-            sender,
-            states: Arc::new(Mutex::new(states)),
-            writers: Arc::new(Mutex::new(writers)),
-            thread_handle: None,
-        };
-        let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
-        let task_dir = context.dir.join(task_ctx.task_id.as_str());
-
         // Init checkpoint info.
         let mut check_point_store =
             LocalFileCheckPointStorage::new(check_point_ctx.clone()).unwrap();
@@ -356,6 +350,17 @@ impl LoadTaskWorker {
             check_point_store.print_log();
         }
         let check_point_store_arc = Arc::new(Mutex::new(check_point_store));
+
+        states.task_id = task_ctx.task_id.clone();
+        let scheduler = LoadTaskScheduler {
+            sender,
+            states: Arc::new(Mutex::new(states)),
+            writers: Arc::new(Mutex::new(writers)),
+            thread_handle: None,
+            check_point_store: Arc::clone(&check_point_store_arc),
+        };
+        let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
+        let task_dir = context.dir.join(task_ctx.task_id.as_str());
 
         Self {
             config,
@@ -474,6 +479,11 @@ impl LoadTaskWorker {
                 }
             }
         }
+    }
+
+    fn cancel_scheduler(&self, scheduler: LoadTaskScheduler, err: String) {
+        self.remove_check_point_data();
+        scheduler.cancel(err);
     }
 
     pub fn get_scheduler(&self) -> LoadTaskScheduler {
@@ -1303,7 +1313,7 @@ impl LoadTaskWorker {
         }
     }
 
-    fn remove_local_files(&self) {
+    fn remove_check_point_data(&self) {
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let check_point_store_guard = check_point_store_mutex.lock().unwrap();
         if let Err(err) = check_point_store_guard.clean_dir() {
@@ -1317,6 +1327,10 @@ impl LoadTaskWorker {
                 self.task_ctx.task_id
             );
         }
+    }
+
+    fn remove_local_files(&self) {
+        self.remove_check_point_data();
 
         if let Err(err) = fs::remove_dir_all(&self.task_dir) {
             error!("failed to remove task {}, {:?}", self.task_ctx.task_id, err);

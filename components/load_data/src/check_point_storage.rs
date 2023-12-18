@@ -245,7 +245,10 @@ impl LocalFileCheckPointStorage {
     }
 
     pub fn clean_dir(&self) -> Result<()> {
-        fs::remove_file(self.get_file_path())?;
+        let path = self.get_file_path();
+        info!("clean_dir path:{:?}", path);
+        fs::remove_file(path.clone())?;
+        info!("clean_dir path:{:?}", path.clone());
         Ok(())
     }
 
