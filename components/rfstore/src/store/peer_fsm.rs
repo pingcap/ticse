@@ -895,7 +895,7 @@ impl<'a> PeerMsgHandler<'a> {
         // ReadIndex can be processed on the replicas.
         let is_read_index_request =
             request.len() == 1 && request[0].get_cmd_type() == CmdType::ReadIndex;
-        let read_only = msg.get_requests().len() > 0
+        let read_only = !msg.get_requests().is_empty()
             && msg.get_requests().iter().all(|r| {
                 matches!(
                     r.get_cmd_type(),
