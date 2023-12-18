@@ -210,7 +210,7 @@ impl LoadTaskScheduler {
         warn!("canceled {}", err);
         let mut states = self.states.lock().unwrap();
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
-        let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
+        let check_point_store_guard = check_point_store_mutex.lock().unwrap();
         check_point_store_guard.clean_dir();
         states.canceled = true;
         states.error = err;
@@ -482,11 +482,6 @@ impl LoadTaskWorker {
                 }
             }
         }
-    }
-
-    fn cancel_scheduler(&self, scheduler: LoadTaskScheduler, err: String) {
-        self.remove_check_point_data();
-        scheduler.cancel(err);
     }
 
     pub fn get_scheduler(&self) -> LoadTaskScheduler {
@@ -1323,17 +1318,7 @@ impl LoadTaskWorker {
     fn remove_check_point_data(&self) {
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let check_point_store_guard = check_point_store_mutex.lock().unwrap();
-        if let Err(err) = check_point_store_guard.clean_dir() {
-            error!(
-                "failed to remove task check point data {}, {:?}",
-                self.task_ctx.task_id, err
-            );
-        } else {
-            info!(
-                "removed check point data for task {}",
-                self.task_ctx.task_id
-            );
-        }
+        check_point_store_guard.clean_dir();
     }
 
     fn remove_local_files(&self) {

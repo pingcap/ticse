@@ -244,12 +244,13 @@ impl LocalFileCheckPointStorage {
         Ok(())
     }
 
-    pub fn clean_dir(&self) -> Result<()> {
+    pub fn clean_dir(&self) {
         let path = self.get_file_path();
-        info!("clean_dir path:{:?}", path);
-        fs::remove_file(path.clone())?;
-        info!("clean_dir path:{:?}", path.clone());
-        Ok(())
+        if let Err(e) = fs::remove_file(path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                panic!("failed to delete check point file: {}", e);
+            }
+        }
     }
 
     fn get_file_path(&self) -> PathBuf {

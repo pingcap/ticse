@@ -21,7 +21,7 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::debug;
+use tikv_util::{debug, info};
 
 use crate::{
     common::{get_body, get_param, make_response},
@@ -429,6 +429,7 @@ impl LoadDataManager {
         let file_path = data_dir.join(LocalFileCheckPointStorage::get_file_name_by_taskid(
             task_id.to_string(),
         ));
+        info!("remove check point data :{:?}", file_path);
         fs::remove_file(file_path).unwrap();
     }
 }
