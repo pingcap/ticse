@@ -21,7 +21,7 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::{debug, info};
+use tikv_util::debug;
 
 use crate::{
     common::{get_body, get_param, make_response},
@@ -418,18 +418,8 @@ impl LoadDataManager {
 
     pub(crate) fn delete(&self, task_id: &str) {
         if let Some((_, scheduler)) = self.running_tasks.remove(task_id) {
-            self.remove_check_point_data(task_id);
             scheduler.cancel("deleted".to_string());
             scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
         }
-    }
-
-    fn remove_check_point_data(&self, task_id: &str) {
-        let data_dir = LocalFileCheckPointStorage::get_check_point_file_dir();
-        let file_path = data_dir.join(LocalFileCheckPointStorage::get_file_name_by_taskid(
-            task_id.to_string(),
-        ));
-        info!("remove check point data :{:?}", file_path);
-        fs::remove_file(file_path).unwrap();
     }
 }
