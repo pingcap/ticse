@@ -209,9 +209,10 @@ impl LoadTaskScheduler {
     pub fn cancel(&self, err: String) {
         warn!("canceled {}", err);
         let mut states = self.states.lock().unwrap();
-        let check_point_store_mutex = Arc::clone(&self.check_point_store);
-        let check_point_store_guard = check_point_store_mutex.lock().unwrap();
-        check_point_store_guard.clean_check_point_data();
+        self.check_point_store
+            .lock()
+            .unwrap()
+            .clean_check_point_data();
         states.canceled = true;
         states.error = err;
     }
@@ -1316,9 +1317,10 @@ impl LoadTaskWorker {
     }
 
     fn remove_check_point_data(&self) {
-        let check_point_store_mutex = Arc::clone(&self.check_point_store);
-        let check_point_store_guard = check_point_store_mutex.lock().unwrap();
-        check_point_store_guard.clean_check_point_data();
+        self.check_point_store
+            .lock()
+            .unwrap()
+            .clean_check_point_data();
     }
 
     fn remove_local_files(&self) {

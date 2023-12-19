@@ -249,7 +249,7 @@ impl LocalFileCheckPointStorage {
         info!("remove check point data :{:?}", file_path);
         if let Err(e) = fs::remove_file(file_path) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                panic!("failed to delete check point file: {}", e);
+                error!("failed to delete check point file: {}", e);
             }
         }
     }
