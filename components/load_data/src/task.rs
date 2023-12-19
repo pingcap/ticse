@@ -1316,15 +1316,11 @@ impl LoadTaskWorker {
         }
     }
 
-    fn remove_check_point_data(&self) {
+    fn remove_local_files(&self) {
         self.check_point_store
             .lock()
             .unwrap()
             .clean_check_point_data();
-    }
-
-    fn remove_local_files(&self) {
-        self.remove_check_point_data();
 
         if let Err(err) = fs::remove_dir_all(&self.task_dir) {
             error!("failed to remove task {}, {:?}", self.task_ctx.task_id, err);
