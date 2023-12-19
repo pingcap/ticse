@@ -6,18 +6,20 @@
 extern crate tikv_util;
 
 mod pd;
+mod real_pd;
+pub use real_pd::PdClientWrapper;
 mod service;
 
 use kvproto::{metapb, pdpb};
 
 pub use crate::{pd::*, service::*};
 
-/// Extension of `PdClient` for test purpose.
-pub trait PdClientForTest: pd_client::PdClient {
+/// Trait of `PdClient` with extensions for test purpose.
+pub trait TestPdClientTrait: pd_client::PdClient {
     fn get_regions_number(&self) -> usize;
 
     fn get_all_regions(&self) -> Vec<metapb::Region>;
-    
+
     fn transfer_leader(&self, region_id: u64, peer: metapb::Peer, peers: Vec<metapb::Peer>);
 
     fn region_leader_must_be(&self, region_id: u64, peer: metapb::Peer);
@@ -31,12 +33,7 @@ pub trait PdClientForTest: pd_client::PdClient {
         keys: Vec<Vec<u8>>,
     );
 
-    fn split_region(
-        &self,
-        region: metapb::Region,
-        policy: pdpb::CheckPolicy,
-        keys: Vec<Vec<u8>>,
-    );
+    fn split_region(&self, region: metapb::Region, policy: pdpb::CheckPolicy, keys: Vec<Vec<u8>>);
 
     fn merge_region(&self, from: u64, target: u64);
 

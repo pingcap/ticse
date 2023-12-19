@@ -2053,7 +2053,7 @@ impl PdClient for TestPdClient {
     }
 }
 
-impl PdClientForTest for TestPdClient {
+impl TestPdClientTrait for TestPdClient {
     fn get_regions_number(&self) -> usize {
         self.cluster.rl().get_regions_number()
     }
@@ -2146,56 +2146,6 @@ impl PdClientForTest for TestPdClient {
             policy: Arc::new(RwLock::new(SchedulePolicy::Repeat(5))),
         };
         self.schedule_operator(from, op);
-    }
-
-}
-
-impl PdClientForTest for pd_client::RpcClient {
-    fn get_regions_number(&self) -> usize {
-        unimplemented!()
-    }
-
-    fn get_all_regions(&self) -> Vec<metapb::Region> {
-        unimplemented!()
-    }
-
-    fn transfer_leader(&self, _region_id: u64, _peer: metapb::Peer, _peers: Vec<metapb::Peer>) {
-        unimplemented!()
-    }
-
-
-    fn region_leader_must_be(&self, _region_id: u64, _peer: metapb::Peer) {
-        unimplemented!()
-    }
-
-    fn must_remove_peer(&self, _region_id: u64, _peer: metapb::Peer) {
-        unimplemented!()
-    }
-
-    fn must_split_region(
-        &self,
-        _region: metapb::Region,
-        _policy: pdpb::CheckPolicy,
-        _keys: Vec<Vec<u8>>,
-    ) {
-        unimplemented!()
-    }
-
-    fn split_region(
-        &self,
-        _region: metapb::Region,
-        _policy: pdpb::CheckPolicy,
-        _keys: Vec<Vec<u8>>,
-    ) {
-        unimplemented!()
-    }
-
-    fn merge_region(&self, _from: u64, _target: u64) {
-        unimplemented!()
-    }
-
-    fn try_merge_region(&self, _from: u64, _target: u64) {
-        unimplemented!()
     }
 }
 
