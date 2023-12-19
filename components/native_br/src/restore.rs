@@ -443,6 +443,7 @@ async fn restore_pd_keyspace_meta(
     );
 }
 
+const DEFAULT_WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(512);
 pub const DEFAULT_TIMEOUT_WAIT_FLUSH: ReadableDuration = ReadableDuration::minutes(30);
 pub const DEFAULT_TIMEOUT_RESTORE_SNAPSHOT: ReadableDuration = ReadableDuration::minutes(5);
 pub const DEFAULT_RESTORE_MAX_RETRY: usize = 30;
@@ -472,7 +473,7 @@ impl Default for RestoreConfig {
             security: Default::default(),
             dfs: Default::default(),
             skip_resolve_lock: false,
-            wal_target_size: ReadableSize::mb(512),
+            wal_target_size: DEFAULT_WAL_TARGET_SIZE,
             new_store_id_delta: 0,
             timeout_wait_flush: DEFAULT_TIMEOUT_WAIT_FLUSH,
             timeout_restore_snapshot: DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
