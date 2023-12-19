@@ -225,8 +225,6 @@ impl EngineCore {
         if flush.has_l0_create() {
             let l0_id = flush.get_l0_create().get_id();
             let l0_tbl = cs.l0_tables.get(&l0_id).unwrap().clone();
-            let old_data = shard.get_data();
-            let mut new_mem_tbls = old_data.mem_tbls.clone();
             let last = new_mem_tbls.pop().unwrap();
             let last_version = last.get_version();
             if last_version != l0_tbl.version() {
