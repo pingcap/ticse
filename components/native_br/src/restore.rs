@@ -444,8 +444,8 @@ async fn restore_pd_keyspace_meta(
 }
 
 const DEFAULT_WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(512);
-pub const DEFAULT_TIMEOUT_WAIT_FLUSH: ReadableDuration = ReadableDuration::minutes(30);
-pub const DEFAULT_TIMEOUT_RESTORE_SNAPSHOT: ReadableDuration = ReadableDuration::minutes(5);
+pub const DEFAULT_TIMEOUT_WAIT_FLUSH: ReadableDuration = ReadableDuration::minutes(10);
+pub const DEFAULT_TIMEOUT_RESTORE_SNAPSHOT: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_RESTORE_MAX_RETRY: usize = 30;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
