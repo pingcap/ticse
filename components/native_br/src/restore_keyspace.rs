@@ -264,10 +264,7 @@ pub fn restore_keyspace(
         working_path,
         pd_client.clone(),
         s3fs.clone(),
-        BackupClusterConfig {
-            security: config.security.clone(),
-            timeout_wait_flush: config.timeout_wait_flush.0,
-        },
+        config.security.clone(),
         keyspace_id,
         target_keyspace_id,
         truncate_ts,
@@ -306,7 +303,7 @@ pub fn restore_keyspace(
     // Trigger initial flush & flush mem-table to S3
     // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
     reporter.report_step(RestoreStep::FlushShards);
-    let flush_cnt = cluster.flush_shards()?;
+    let flush_cnt = cluster.flush_shards(config.timeout_wait_flush.0)?;
     step!("Keyspace {keyspace_tag} flush {flush_cnt} shards");
 
     reporter.report_step(RestoreStep::TruncateTs);
@@ -617,17 +614,12 @@ struct AlignedRegion {
     backup_shards_id: Vec<u64>,
 }
 
-pub struct BackupClusterConfig {
-    pub security: SecurityConfig,
-    pub timeout_wait_flush: Duration,
-}
-
 pub struct BackupCluster {
     tag: String,
     path: PathBuf,
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<S3Fs>,
-    config: BackupClusterConfig,
+    security_conf: SecurityConfig,
     keyspace_id: u32,
     keyspace_start: Vec<u8>,
     keyspace_end: Vec<u8>,
@@ -673,7 +665,7 @@ impl BackupCluster {
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<S3Fs>,
-        config: BackupClusterConfig,
+        security_conf: SecurityConfig,
         keyspace_id: u32,
         target_keyspace_id: u32,
         truncate_ts: u64,
@@ -686,7 +678,7 @@ impl BackupCluster {
             path,
             pd_client,
             dfs,
-            config,
+            security_conf,
             keyspace_id,
             keyspace_start,
             keyspace_end,
@@ -901,7 +893,7 @@ impl BackupCluster {
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
         config.rocksdb.max_background_jobs = 2;
         config.rocksdb.max_sub_compactions = 1;
-        config.security = self.config.security.clone();
+        config.security = self.security_conf.clone();
 
         config.raft_engine.enable = false;
         config.rfengine.lightweight_backup = false;
@@ -1442,7 +1434,10 @@ impl BackupCluster {
         self.shards_need_flush.extend(shard_ids);
     }
 
-    pub fn flush_shards(&mut self) -> Result<usize /* number of flushed shards */> {
+    pub fn flush_shards(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<usize /* number of flushed shards */> {
         let kv_engine = self.kv_engine.as_ref().unwrap();
         // TODO: run in parallel.
         for &shard_id in &self.shards_need_flush {
@@ -1452,7 +1447,7 @@ impl BackupCluster {
             kv_engine.flush_shard_for_restore(&engine_shard);
         }
 
-        self.check_flushed(self.config.timeout_wait_flush)?;
+        self.check_flushed(timeout)?;
 
         // Take back from meta_applier.
         let mut shards = self.meta_applier.as_ref().unwrap().take_shards().unwrap();

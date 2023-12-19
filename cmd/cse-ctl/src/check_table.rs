@@ -21,9 +21,7 @@ use kvengine::{
 };
 use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
 use native_br::{
-    common::create_pd_client,
-    restore::{get_cluster_backup_meta, DEFAULT_TIMEOUT_WAIT_FLUSH},
-    restore_keyspace::{BackupCluster, BackupClusterConfig},
+    common::create_pd_client, restore::get_cluster_backup_meta, restore_keyspace::BackupCluster,
 };
 use protobuf::Message;
 use schema::schema::{DbInfo, STATE_PUBLIC};
@@ -38,7 +36,6 @@ use tidb_query_datatype::codec::{
 };
 use tikv_util::{
     codec::number::{decode_i64, decode_u64},
-    config::ReadableDuration,
     error, info,
 };
 use txn_types::KvPair;
@@ -63,7 +60,7 @@ pub struct CheckTableArgs {
     pub timestamp: u64,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CheckTableConfig {
@@ -76,24 +73,6 @@ pub struct CheckTableConfig {
     pub skip_keyspace_ids: Vec<u32>,
     pub timestamp: u64,
     pub all: bool,
-    pub timeout_wait_flush: ReadableDuration,
-}
-
-impl Default for CheckTableConfig {
-    fn default() -> Self {
-        Self {
-            pd: pd_client::Config::default(),
-            security: SecurityConfig::default(),
-            dfs: DFSConfig::default(),
-            data_dir: ".".to_string(),
-            backup_name: "".to_string(),
-            keyspace_ids: vec![],
-            skip_keyspace_ids: vec![],
-            timestamp: 0,
-            all: false,
-            timeout_wait_flush: DEFAULT_TIMEOUT_WAIT_FLUSH,
-        }
-    }
 }
 
 impl CheckTableConfig {
@@ -168,10 +147,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         PathBuf::from(&config.data_dir),
         pd_client,
         s3fs.clone(),
-        BackupClusterConfig {
-            security: config.security.clone(),
-            timeout_wait_flush: config.timeout_wait_flush.0,
-        },
+        config.security.clone(),
         keyspace_id,
         keyspace_id,
         cluster_backup.backup_ts,

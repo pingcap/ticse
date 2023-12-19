@@ -17,14 +17,13 @@ use pd_client::PdClient;
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
-use tikv_util::{config::ReadableDuration, error, info, mpsc::Receiver, time::Instant, warn};
+use tikv_util::{error, info, mpsc::Receiver, time::Instant, warn};
 
 use crate::{
     backup::{backup_file_full_path, IncrementalBackupFile},
     common::{create_pd_client, INCREMENTAL_BACKUP_FOLDER_FORMAT},
     error::{Error, Result},
-    restore::DEFAULT_TIMEOUT_WAIT_FLUSH,
-    restore_keyspace::{BackupCluster, BackupClusterConfig},
+    restore_keyspace::BackupCluster,
 };
 
 pub const DEFAULT_MAX_ARCHIVE_FILE_SIZE: u64 = 1024 * 1024 * 1024;
@@ -129,7 +128,7 @@ pub fn archive_with_cfg(config: ArchiveConfig) {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ArchiveConfig {
@@ -141,11 +140,10 @@ pub struct ArchiveConfig {
     pub start_archive_duration: Duration,
     pub expiration_date: String,
     pub dry_run: bool,
-    pub timeout_wait_flush: ReadableDuration,
 }
 
-impl Default for ArchiveConfig {
-    fn default() -> Self {
+impl ArchiveConfig {
+    pub fn default() -> Self {
         let expiration_date_naive = chrono::Utc::now().date_naive() - chrono::Days::new(1);
         let expiration_date = archive_format_date(&expiration_date_naive);
         Self {
@@ -157,12 +155,9 @@ impl Default for ArchiveConfig {
             start_archive_duration: Duration::from_secs(0),
             expiration_date,
             dry_run: true,
-            timeout_wait_flush: DEFAULT_TIMEOUT_WAIT_FLUSH,
         }
     }
-}
 
-impl ArchiveConfig {
     pub fn check_data_dir(&mut self) {
         if self.data_dir.is_empty() {
             let data_dir = tempdir::TempDir::new(ARCHIVE_PATH_PREFIX).unwrap();
@@ -271,7 +266,7 @@ fn archive_backup_files(
         file_name,
         cluster_backup,
         path,
-        config.clone(),
+        config.security.clone(),
         keyspace_ids,
     )?;
     if let Some(old_archive_backup) = old {
@@ -331,7 +326,7 @@ fn get_cluster_backup_files(
     backup_name: String,
     cluster_backup: ClusterBackupMeta,
     path: PathBuf,
-    config: ArchiveConfig,
+    security_conf: SecurityConfig,
     keyspace_ids: Option<Vec<u32>>,
 ) -> Result<HashSet<u64>> {
     if cluster_backup.cluster_id != cluster_id {
@@ -368,10 +363,7 @@ fn get_cluster_backup_files(
         path,
         pd_client.clone(),
         s3fs,
-        BackupClusterConfig {
-            security: config.security.clone(),
-            timeout_wait_flush: config.timeout_wait_flush.0,
-        },
+        security_conf,
         keyspace_id,
         keyspace_id,
         cluster_backup.backup_ts,

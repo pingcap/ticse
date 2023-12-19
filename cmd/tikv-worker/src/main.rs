@@ -16,13 +16,7 @@ use std::{
     time::Duration,
 };
 
-use ::native_br::{
-    backup::BackupConfig,
-    restore::{
-        RestoreConfig, DEFAULT_RESTORE_MAX_RETRY, DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
-        DEFAULT_TIMEOUT_WAIT_FLUSH,
-    },
-};
+use ::native_br::{backup::BackupConfig, restore, restore::RestoreConfig};
 use clap::{App, Arg, ArgMatches};
 use grpcio::EnvBuilder;
 use kvengine::{
@@ -485,6 +479,7 @@ pub struct Config {
     pub worker_scaler: WorkerScalerConfig,
     pub enable_load_data_check_point: bool,
 
+    // For restore keyspace:
     pub restore_timeout_wait_flush: ReadableDuration,
     pub restore_timeout_restore_snapshot: ReadableDuration,
     pub restore_max_retry: usize,
@@ -510,9 +505,9 @@ impl Default for Config {
             cop_block_cache_size: ReadableSize::default(),
             worker_scaler: WorkerScalerConfig::default(),
             enable_load_data_check_point: false,
-            restore_timeout_wait_flush: DEFAULT_TIMEOUT_WAIT_FLUSH,
-            restore_timeout_restore_snapshot: DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
-            restore_max_retry: DEFAULT_RESTORE_MAX_RETRY,
+            restore_timeout_wait_flush: restore::DEFAULT_TIMEOUT_WAIT_FLUSH,
+            restore_timeout_restore_snapshot: restore::DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
+            restore_max_retry: restore::DEFAULT_RESTORE_MAX_RETRY,
         }
     }
 }
