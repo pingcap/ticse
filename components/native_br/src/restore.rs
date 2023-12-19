@@ -459,7 +459,9 @@ pub struct RestoreConfig {
     pub wal_target_size: ReadableSize,
     pub new_store_id_delta: u64,
 
+    /// The timeout for waiting the flush of mem-tables.
     pub timeout_wait_flush: ReadableDuration,
+    /// The timeout for the requests of restoring snapshots to TiKV servers.
     pub timeout_restore_snapshot: ReadableDuration,
     /// The maximum number of retries for the process from split regions to
     /// restore snapshots.
