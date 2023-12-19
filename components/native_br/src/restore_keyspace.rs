@@ -63,9 +63,6 @@ use crate::{
 const WORKING_PATH_PREFIX: &str = "keyspace-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
 
-const REQUEST_RESTORE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
-const RESTORE_KEYSPACE_MAX_RETRY: usize = 20;
-
 const REPLICAS: usize = 3; // Number of replicas for each region.
 const QUORUM_REPLICAS: usize = REPLICAS / 2 + 1; // Number of replicas to form a quorum.
 
@@ -168,7 +165,7 @@ pub fn restore_keyspace_with_cfg(
         backup_name,
         working_path,
         s3fs,
-        config.security,
+        config,
         pd_client,
         runtime,
         truncate_ts,
@@ -182,7 +179,7 @@ pub fn restore_keyspace(
     backup_name: &str,
     working_path: Option<&str>,
     s3fs: Arc<S3Fs>,
-    security_conf: SecurityConfig,
+    config: RestoreConfig,
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
@@ -245,6 +242,13 @@ pub fn restore_keyspace(
         cluster_backup.safe_ts,
         truncate_ts,
     );
+    info!("{} restore config", keyspace_tag;
+        "skip_resolve_lock" => config.skip_resolve_lock,
+        "wal_target_size" => ?config.wal_target_size,
+        "new_store_id_delta" => config.new_store_id_delta,
+        "timeout_wait_flush" => ?config.timeout_wait_flush,
+        "timeout_restore_snapshot" => ?config.timeout_restore_snapshot,
+        "max_retry" => config.max_retry);
     debug!(
         "Keyspace {} get cluster backup meta: {:?}",
         keyspace_tag, cluster_backup
@@ -260,7 +264,10 @@ pub fn restore_keyspace(
         working_path,
         pd_client.clone(),
         s3fs.clone(),
-        security_conf,
+        BackupClusterConfig {
+            security: config.security.clone(),
+            timeout_wait_flush: config.timeout_wait_flush.0,
+        },
         keyspace_id,
         target_keyspace_id,
         truncate_ts,
@@ -326,7 +333,7 @@ pub fn restore_keyspace(
     let mut last_error = None;
     let mut restore_bytes = 0;
     loop {
-        if retry > RESTORE_KEYSPACE_MAX_RETRY {
+        if retry > config.max_retry {
             return Err(RetryLimitExceeded(Box::new(last_error.unwrap())));
         }
         retry += 1;
@@ -416,7 +423,7 @@ pub fn restore_keyspace(
             pd_client.clone(),
             snapshots,
             &mut success_ranges,
-            REQUEST_RESTORE_SNAPSHOT_TIMEOUT,
+            config.timeout_restore_snapshot.0,
         )?;
         restore_bytes += ret.restore_bytes;
         step!(
@@ -610,12 +617,17 @@ struct AlignedRegion {
     backup_shards_id: Vec<u64>,
 }
 
+pub struct BackupClusterConfig {
+    pub security: SecurityConfig,
+    pub timeout_wait_flush: Duration,
+}
+
 pub struct BackupCluster {
     tag: String,
     path: PathBuf,
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<S3Fs>,
-    security_conf: SecurityConfig,
+    config: BackupClusterConfig,
     keyspace_id: u32,
     keyspace_start: Vec<u8>,
     keyspace_end: Vec<u8>,
@@ -661,7 +673,7 @@ impl BackupCluster {
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<S3Fs>,
-        security_conf: SecurityConfig,
+        config: BackupClusterConfig,
         keyspace_id: u32,
         target_keyspace_id: u32,
         truncate_ts: u64,
@@ -674,7 +686,7 @@ impl BackupCluster {
             path,
             pd_client,
             dfs,
-            security_conf,
+            config,
             keyspace_id,
             keyspace_start,
             keyspace_end,
@@ -889,7 +901,7 @@ impl BackupCluster {
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
         config.rocksdb.max_background_jobs = 2;
         config.rocksdb.max_sub_compactions = 1;
-        config.security = self.security_conf.clone();
+        config.security = self.config.security.clone();
 
         config.raft_engine.enable = false;
         config.rfengine.lightweight_backup = false;
@@ -1440,7 +1452,7 @@ impl BackupCluster {
             kv_engine.flush_shard_for_restore(&engine_shard);
         }
 
-        self.check_flushed(Duration::from_secs(30))?;
+        self.check_flushed(self.config.timeout_wait_flush)?;
 
         // Take back from meta_applier.
         let mut shards = self.meta_applier.as_ref().unwrap().take_shards().unwrap();

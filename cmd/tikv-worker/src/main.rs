@@ -16,7 +16,13 @@ use std::{
     time::Duration,
 };
 
-use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
+use ::native_br::{
+    backup::BackupConfig,
+    restore::{
+        RestoreConfig, DEFAULT_RESTORE_MAX_RETRY, DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
+        DEFAULT_TIMEOUT_WAIT_FLUSH,
+    },
+};
 use clap::{App, Arg, ArgMatches};
 use grpcio::EnvBuilder;
 use kvengine::{
@@ -478,6 +484,10 @@ pub struct Config {
     pub cop_block_cache_size: ReadableSize,
     pub worker_scaler: WorkerScalerConfig,
     pub enable_load_data_check_point: bool,
+
+    pub restore_timeout_wait_flush: ReadableDuration,
+    pub restore_timeout_restore_snapshot: ReadableDuration,
+    pub restore_max_retry: usize,
 }
 
 impl Default for Config {
@@ -500,6 +510,9 @@ impl Default for Config {
             cop_block_cache_size: ReadableSize::default(),
             worker_scaler: WorkerScalerConfig::default(),
             enable_load_data_check_point: false,
+            restore_timeout_wait_flush: DEFAULT_TIMEOUT_WAIT_FLUSH,
+            restore_timeout_restore_snapshot: DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
+            restore_max_retry: DEFAULT_RESTORE_MAX_RETRY,
         }
     }
 }
@@ -523,6 +536,9 @@ impl Config {
             // for now. TODO: Change it to false when Async Commit is enabled, and impl resolve
             // locks in restore_keyspace.
             skip_resolve_lock: true,
+            timeout_wait_flush: self.restore_timeout_wait_flush,
+            timeout_restore_snapshot: self.restore_timeout_restore_snapshot,
+            max_retry: self.restore_max_retry,
             ..Default::default()
         }
     }
