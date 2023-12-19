@@ -52,6 +52,7 @@ const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
+const DEFAULT_ENABLE_CHECK_POINT: bool = false;
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const FLUSH_FILE_CONCURRENCY: usize = 4;
@@ -154,12 +155,13 @@ pub struct LoadTaskStates {
     pub duplicated_entries: Vec<DuplicateEntry>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct LoadDataConfig {
     pub block_size: usize,
     pub sst_file_size: usize,
     pub region_size: usize,
     pub coarse_split_size: usize,
+    pub enable_check_point: bool,
 }
 
 impl Default for LoadDataConfig {
@@ -169,6 +171,7 @@ impl Default for LoadDataConfig {
             sst_file_size: DEFAULT_SST_FILE_SIZE,
             region_size: DEFAULT_REGION_SIZE,
             coarse_split_size: DEFAULT_COARSE_SPLIT_SIZE,
+            enable_check_point: DEFAULT_ENABLE_CHECK_POINT,
         }
     }
 }
@@ -199,12 +202,17 @@ pub struct LoadTaskScheduler {
     pub states: Arc<Mutex<LoadTaskStates>>,
     pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
+    pub check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
 }
 
 impl LoadTaskScheduler {
     pub fn cancel(&self, err: String) {
         warn!("canceled {}", err);
         let mut states = self.states.lock().unwrap();
+        self.check_point_store
+            .lock()
+            .unwrap()
+            .clean_check_point_data();
         states.canceled = true;
         states.error = err;
     }
@@ -338,16 +346,6 @@ impl LoadTaskWorker {
             );
         }
 
-        states.task_id = task_ctx.task_id.clone();
-        let scheduler = LoadTaskScheduler {
-            sender,
-            states: Arc::new(Mutex::new(states)),
-            writers: Arc::new(Mutex::new(writers)),
-            thread_handle: None,
-        };
-        let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
-        let task_dir = context.dir.join(task_ctx.task_id.as_str());
-
         // Init checkpoint info.
         let mut check_point_store =
             LocalFileCheckPointStorage::new(check_point_ctx.clone()).unwrap();
@@ -356,6 +354,17 @@ impl LoadTaskWorker {
             check_point_store.print_log();
         }
         let check_point_store_arc = Arc::new(Mutex::new(check_point_store));
+
+        states.task_id = task_ctx.task_id.clone();
+        let scheduler = LoadTaskScheduler {
+            sender,
+            states: Arc::new(Mutex::new(states)),
+            writers: Arc::new(Mutex::new(writers)),
+            thread_handle: None,
+            check_point_store: Arc::clone(&check_point_store_arc),
+        };
+        let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
+        let task_dir = context.dir.join(task_ctx.task_id.as_str());
 
         Self {
             config,
@@ -1288,6 +1297,10 @@ impl LoadTaskWorker {
                 self.scheduler.cancel(format!("{:?}", err))
             }
         } else {
+            if !self.config.enable_check_point {
+                return;
+            }
+
             let check_point_store_mutex = Arc::clone(&self.check_point_store);
             let check_point_store_guard = check_point_store_mutex.lock().unwrap();
             if check_point_store_guard.check_point_ctx.get_is_recover() {
@@ -1304,6 +1317,11 @@ impl LoadTaskWorker {
     }
 
     fn remove_local_files(&self) {
+        self.check_point_store
+            .lock()
+            .unwrap()
+            .clean_check_point_data();
+
         if let Err(err) = fs::remove_dir_all(&self.task_dir) {
             error!("failed to remove task {}, {:?}", self.task_ctx.task_id, err);
         } else {
