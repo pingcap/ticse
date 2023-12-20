@@ -1294,6 +1294,18 @@ impl TestPdClient {
         }
     }
 
+    pub fn region_leader_must_be(&self, region_id: u64, peer: metapb::Peer) {
+        for _ in 0..500 {
+            sleep_ms(10);
+            if let Some(p) = self.cluster.rl().leaders.get(&region_id) {
+                if *p == peer {
+                    return;
+                }
+            }
+        }
+        panic!("region {} must have leader: {:?}", region_id, peer);
+    }
+
     // check whether region is split by split_key or not.
     pub fn check_split(&self, region: &metapb::Region, split_key: &[u8]) -> bool {
         // E.g, 1 [a, c) -> 1 [a, b) + 2 [b, c)
@@ -2053,7 +2065,7 @@ impl PdClient for TestPdClient {
     }
 }
 
-impl TestPdClientTrait for TestPdClient {
+impl PdClientExt for TestPdClient {
     fn get_regions_number(&self) -> usize {
         self.cluster.rl().get_regions_number()
     }
@@ -2147,6 +2159,51 @@ impl TestPdClientTrait for TestPdClient {
         };
         self.schedule_operator(from, op);
     }
+
+    // fn set_gc_safe_point(&self, safe_point: u64) -> Result<u64 /* new
+    // gc_safe_point */> {     self.cluster.wl().set_gc_safe_point(safe_point)
+    // }
+
+    // fn disable_default_operator(&self) {
+    //     self.cluster.wl().enable_peer_count_check = false;
+    // }
+    //
+    // fn enable_default_operator(&self) {
+    //     self.cluster.wl().enable_peer_count_check = true;
+    // }
+    //
+    // fn try_transfer_leader(&self, region_id: u64, peer: metapb::Peer) {
+    //     let op = Operator::TransferLeader {
+    //         peer,
+    //         peers: vec![],
+    //         policy: SchedulePolicy::Repeat(5),
+    //     };
+    //     self.schedule_operator(region_id, op);
+    // }
+    //
+    // fn add_peer(&self, region_id: u64, peer: metapb::Peer) {
+    //     let op = Operator::AddPeer {
+    //         peer: Either::Left(peer),
+    //         policy: SchedulePolicy::TillSuccess,
+    //     };
+    //     self.schedule_operator(region_id, op);
+    // }
+    //
+    // fn remove_peer(&self, region_id: u64, peer: metapb::Peer) {
+    //     let op = Operator::RemovePeer {
+    //         peer,
+    //         policy: SchedulePolicy::TillSuccess,
+    //     };
+    //     self.schedule_operator(region_id, op);
+    // }
+    //
+    // fn try_remove_peer(&self, region_id: u64, peer: metapb::Peer) {
+    //     let op = Operator::RemovePeer {
+    //         peer,
+    //         policy: SchedulePolicy::Repeat(5),
+    //     };
+    //     self.schedule_operator(region_id, op);
+    // }
 }
 
 #[cfg(test)]
