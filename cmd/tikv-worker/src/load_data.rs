@@ -1,11 +1,15 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, sync::Mutex};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 
 use bytes::Bytes;
+use dashmap::DashMap;
 use cloud_encryption::MasterKey;
 use http::{header, Method, Response, StatusCode};
 use hyper::Body;
+use file_system::File;
 use kvengine::{
     dfs,
     table::sstable::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
@@ -29,6 +33,10 @@ use crate::{
 };
 
 pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
+
+lazy_static::lazy_static! {
+    static ref MAP_FILE_LOCK: Mutex<()> = Mutex::new(());
+}
 
 /// Remote load data worker API:
 ///
@@ -163,10 +171,12 @@ pub(crate) async fn handle_load_data(
                         Ok(worker_pod) => {
                             let worker_addr = worker_scaler.get_worker_addr(&worker_pod).unwrap();
                             let resp = Response::builder()
-                                .header("Location", worker_addr)
+                                .header("Location", worker_addr.clone())
                                 .status(StatusCode::FOUND)
                                 .body(Body::empty())
                                 .unwrap();
+                            manager.update_task_worker_addr(task_id.to_string(),worker_addr.clone());
+                            // todo(ystaticy) store.
                             return Ok(resp);
                         }
                         Err(err) => {
@@ -226,11 +236,12 @@ pub(crate) async fn handle_load_data(
 }
 
 pub(crate) struct LoadDataManager {
-    running_tasks: Arc<dashmap::DashMap<String, LoadTaskScheduler>>,
+    running_tasks: Arc<DashMap<String, LoadTaskScheduler>>,
     config: LoadDataConfig,
     ctx: LoadDataContext,
     worker_scaler: Option<WorkerScaler>,
     worker_scaler_conf: WorkerScalerConfig,
+    task_worker_addr_map: Arc<DashMap<String,String>>,
 }
 
 impl LoadDataManager {
@@ -244,6 +255,7 @@ impl LoadDataManager {
         worker_scaler: Option<WorkerScaler>,
         worker_scaler_conf: WorkerScalerConfig,
         enable_check_point: bool,
+        task_worker_addr_map:Arc<DashMap<String,String>>
     ) -> Self {
         let mut config = LoadDataConfig::default();
         config.enable_check_point = enable_check_point;
@@ -255,13 +267,17 @@ impl LoadDataManager {
             max_in_mem_size,
             master_key,
         };
-        Self {
-            running_tasks: Arc::new(dashmap::DashMap::default()),
+
+        let mut manager = LoadDataManager {
+            running_tasks: Arc::new(DashMap::default()),
             config,
             ctx: context,
             worker_scaler,
             worker_scaler_conf,
-        }
+            task_worker_addr_map,
+        };
+        manager.reload_task_worker_addr();
+        return manager;
     }
 
     fn recover_task_by_check_point_file(&self, path: PathBuf) {
@@ -421,5 +437,44 @@ impl LoadDataManager {
             scheduler.cancel("deleted".to_string());
             scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
         }
+    }
+
+    pub fn update_task_worker_addr(&self,task_id:String,worker_addr:String){
+        self.task_worker_addr_map.insert(task_id.to_string(),worker_addr.clone());
+
+        // Get mutex lock.
+        let _lock = MAP_FILE_LOCK.lock();
+
+        let file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .create(true)
+            .open("TASK_WORKER_ADDR_MAP").unwrap();
+        let mut writer = BufWriter::new(file);
+
+        for item in self.task_worker_addr_map.iter() {
+            let (key, value) = item.pair();
+            writer.write_all(key.as_bytes()).unwrap();
+            writer.write_all("\t".as_bytes()).unwrap();
+            writer.write_all(value.as_bytes()).unwrap();
+            writer.write_all("\n".as_bytes()).unwrap();
+        }
+
+        writer.flush().unwrap();
+    }
+
+    pub fn reload_task_worker_addr(&mut self) {
+        let file = File::open("TASK_WORKER_ADDR_MAP").unwrap();
+        let reader = BufReader::new(file);
+        let map = DashMap::new();
+
+        for line in reader.lines() {
+            let line = line.unwrap();
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() == 2 {
+                map.insert(parts[0].to_string(), parts[1].to_string());
+            }
+        }
+        self.task_worker_addr_map=Arc::new(map);
     }
 }

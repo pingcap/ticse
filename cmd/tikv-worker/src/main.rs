@@ -18,6 +18,7 @@ use std::{
 
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use clap::{App, Arg, ArgMatches};
+use dashmap::DashMap;
 use grpcio::EnvBuilder;
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
@@ -277,6 +278,7 @@ fn main() {
             worker_scaler.run().await;
         });
     }
+    let map = Arc::new(DashMap::new());
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
@@ -287,6 +289,7 @@ fn main() {
         worker_scaler_opt,
         config.worker_scaler.clone(),
         config.enable_load_data_check_point,
+        map
     ));
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),

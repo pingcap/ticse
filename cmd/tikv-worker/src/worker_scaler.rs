@@ -577,6 +577,7 @@ impl WorkerScaler {
 
     pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
         let pods_map = self.pods_map.lock().await;
+        info!("[test-yjy]pods_map:{:?}",pods_map);
         let worker_pod = pods_map.get(task_id);
 
         if let Some(worker_pod) = worker_pod {
