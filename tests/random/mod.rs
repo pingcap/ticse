@@ -4,6 +4,7 @@ mod test_all;
 mod test_drop_table;
 mod test_load_data;
 mod test_native_br;
+mod test_tidb;
 
 use std::{
     str::FromStr,
@@ -527,6 +528,7 @@ pub fn spawn_create_keyspace(
                 DEFAULT_INNER_KEY_OFFSET,
                 initial_table_count,
                 None,
+                0.0,
             );
 
             KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);

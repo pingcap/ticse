@@ -317,6 +317,7 @@ fn prepare_cluster(
         DEFAULT_INNER_KEY_OFFSET,
         INITIAL_TABLE_COUNT,
         Some(&mut rng),
+        0.0,
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
     TABLE_COUNTER.store(
@@ -339,7 +340,8 @@ fn prepare_cluster(
     cluster
 }
 
-async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref store */ {
+async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref store */
+{
     // Verify data.
     let mut handles = vec![];
     for keyspace_id in cluster.keyspace_manager().ref_stores().all_keyspace_ids() {

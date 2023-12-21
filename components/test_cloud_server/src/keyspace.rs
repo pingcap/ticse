@@ -17,6 +17,7 @@ use kvproto::kvrpcpb::{Mutation, Op};
 use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
+    Rng,
 };
 use tikv_client::TimestampExt;
 use tikv_util::info;
@@ -55,12 +56,21 @@ impl KeyspaceManagerCore {
         inner_key_off: usize,
         table_count: usize,
         need_shuffle: Option<&mut ThreadRng>,
+        for_tidb_ratio: f64,
     ) {
+        let mut rng = rand::thread_rng();
+
         for &keyspace_id in keyspace_ids {
+            let (for_tidb, table_count) = if rng.gen_bool(for_tidb_ratio) {
+                (true, 0)
+            } else {
+                (false, table_count)
+            };
+
             match self.keyspaces.entry(keyspace_id) {
                 Entry::Occupied(_) => panic!("duplicated keyspace {}", keyspace_id),
                 Entry::Vacant(entry) => {
-                    entry.insert(KeyspaceMeta::new(inner_key_off, table_count));
+                    entry.insert(KeyspaceMeta::new(inner_key_off, for_tidb, table_count));
                 }
             }
         }
@@ -241,6 +251,13 @@ impl ops::DerefMut for KeyspaceMeta {
 #[derive(Clone)]
 pub struct KeyspaceMetaCore {
     inner_key_off: usize,
+
+    /// Indicates whether the keyspace is created for TiDB workload.
+    ///
+    /// We don't verify data for TiDB workload with ref store, but by checking
+    /// feature of workload tools (e.g. go-tpc).
+    for_tidb: bool,
+
     tables: DashMap<i64 /* table_id */, TableMeta>,
 
     /// Used to verify data considering the delete prefixes state of shard.
@@ -258,6 +275,7 @@ impl fmt::Debug for KeyspaceMetaCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeyspaceMetaCore")
             .field("inner_key_off", &self.inner_key_off)
+            .field("for_tidb", &self.for_tidb)
             .field(
                 "tables",
                 &self
@@ -272,7 +290,7 @@ impl fmt::Debug for KeyspaceMetaCore {
 }
 
 impl KeyspaceMeta {
-    pub fn new(inner_key_off: usize, table_count: usize) -> Self {
+    pub fn new(inner_key_off: usize, for_tidb: bool, table_count: usize) -> Self {
         let tables = DashMap::default();
         for _ in 0..table_count {
             let table = TableMeta::new(true);
@@ -281,6 +299,7 @@ impl KeyspaceMeta {
         Self {
             core: KeyspaceMetaCore {
                 inner_key_off,
+                for_tidb,
                 tables,
                 del_prefixes: kvengine::DeletePrefixes::new_with_inner_key_off(inner_key_off),
                 pending_destroy_range: Default::default(),
