@@ -47,7 +47,7 @@ pub struct KeyspaceManagerCore {
     ref_stores: KeyspaceRefStores,
     backups: Mutex<Vec<KeyspaceBackup>>,
     random: Mutex<RandomHelper>,
-    lock: Mutex<()>, // global lock for `create_keyspaces`
+    lock: Mutex<()>, // global lock for exclusive operation, such as `create_keyspaces`
 }
 
 impl KeyspaceManagerCore {
@@ -659,23 +659,13 @@ impl KeyspaceRefStores {
 
         // convert the keyspace prefix in ref store to the target keyspace.
         let mut new_ref_store = RefStore::default();
+        let mut tombstone_cnt = 0;
         ref_store
             .iter()
             .filter(|(k, v)| {
                 let is_txn_key = ApiV2::parse_key_mode(k) == api_version::KeyMode::Txn;
-                if !is_txn_key {
-                    info!(
-                        "{} ref store skip non-txn key {}",
-                        tag,
-                        log_wrappers::hex_encode_upper(k)
-                    );
-                }
                 if v.is_none() {
-                    info!(
-                        "{} ref store skip tombstone key {}",
-                        tag,
-                        log_wrappers::hex_encode_upper(k)
-                    );
+                    tombstone_cnt += 1;
                 }
                 is_txn_key && v.is_some()
             })
@@ -685,9 +675,10 @@ impl KeyspaceRefStores {
                 new_ref_store.put_kv([target_prefix, inner_key].concat(), v.clone().unwrap());
             });
         info!(
-            "{} ref store is restored, origin {} entries, restored {} entries",
+            "{} ref store is restored, origin {} entries, tombstone {} entries, restored {} entries",
             tag,
             ref_store.len(),
+            tombstone_cnt,
             new_ref_store.len()
         );
         let target_ref_store = self.get_keyspace_ref_store(target_keyspace_id);

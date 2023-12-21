@@ -544,8 +544,6 @@ fn create_empty_keyspace(pd_client: Arc<TestPdClient>, keyspace_manager: Keyspac
     let new_keyspace = max_keyspace + 1;
 
     must_split_region_for_keyspace(&pd_client, new_keyspace);
-    // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
-    // Note that the new keyspace will has less chance to be written.
     keyspace_manager.create_keyspaces(&[new_keyspace], DEFAULT_INNER_KEY_OFFSET, 0, None);
     new_keyspace
 }
