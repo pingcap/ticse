@@ -15,10 +15,11 @@ use futures::StreamExt;
 use http::Uri;
 use k8s_openapi::{
     api::{
-        apps::v1::StatefulSet,
-        core::v1::{EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec},
+        apps::v1::StatefulSet, core::v1::{Service, ServiceSpec, ServicePort},
+        core::v1::{EnvVar, PersistentVolumeClaim, Pod},
     },
-    apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
+    apimachinery::pkg::util::intstr::IntOrString,
+    apimachinery::pkg::apis::meta::v1::ObjectMeta,
     serde_json,
 };
 use kube::{
@@ -367,12 +368,7 @@ impl WorkerScaler {
                     let svc_name = new_worker_svc_name(task_id);
                     self.create_sts(sts_name.clone(), num_cores, storage_size_gb)
                         .await?;
-                    self.create_svc(
-                        svc_name.clone(),
-                        sts_name.clone(),
-                        self.config.worker_port as i32,
-                    )
-                    .await?;
+                    self.create_svc(svc_name.clone(), sts_name.clone(), self.config.worker_port as i32).await?;
                     info!("created sts {:?}", sts_name);
                     worker_pod = WorkerPod::default();
                     worker_pod.name = new_worker_pod_name(task_id);
@@ -381,8 +377,7 @@ impl WorkerScaler {
                 }
             }
         }
-        self.wait_worker_pod_ready(task_id, Duration::from_secs(60 * 5))
-            .await?;
+        self.wait_worker_pod_ready(task_id, Duration::from_secs(60 * 5)).await?;
         Ok(worker_pod)
     }
 
@@ -473,7 +468,11 @@ impl WorkerScaler {
         Ok(())
     }
 
-    async fn wait_worker_pod_ready(&self, task_id: &str, timeout: Duration) -> kube::Result<()> {
+    async fn wait_worker_pod_ready(
+        &self,
+        task_id: &str,
+        timeout: Duration,
+    ) -> kube::Result<()> {
         let start = Instant::now();
         let pod_name = new_worker_pod_name(task_id);
         loop {
@@ -509,6 +508,7 @@ impl WorkerScaler {
             warn!("delete sts {} err {:?}", svc_name, err);
         }
     }
+
 
     async fn delete_pvc(&self, task_id: &str) {
         let pvc_name = new_worker_pvc_name(&self.pvc_template_name, task_id);
@@ -562,13 +562,14 @@ impl WorkerScaler {
     async fn maybe_clean_up(&self, task_id: &str) {
         let mut pods_map = self.pods_map.lock().await;
         let worker_pod_opt = pods_map.get_mut(task_id);
-        if worker_pod_opt.is_none() {
+        if worker_pod_opt.is_none(){
             return;
         }
         let worker_pod = worker_pod_opt.unwrap();
         let tasks = self.get_pod_task_states_with_retry(worker_pod).await;
         let now_timestamp = chrono::Utc::now().timestamp();
         worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
+        /*
         if worker_pod.canceled {
             info!("clean up task {}", task_id);
             self.delete_sts(task_id).await;
@@ -576,6 +577,7 @@ impl WorkerScaler {
             self.delete_pvc(task_id).await;
             pods_map.remove(task_id);
         }
+        */
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
@@ -584,7 +586,9 @@ impl WorkerScaler {
         self.security_mgr
             .build_uri(format!(
                 "{}.{}.svc.cluster.local:{}/load_data",
-                svc_name, &self.config.namespace, self.config.worker_port,
+                svc_name,
+                &self.config.namespace,
+                self.config.worker_port,
             ))
             .ok()
             .map(|uri| uri.to_string())
@@ -604,34 +608,24 @@ impl WorkerScaler {
         format!("{}?cluster_id={}", worker_addr, self.cluster_id)
     }
 
-    pub(crate) async fn create_svc(
-        &self,
-        name: String,
-        service: String,
-        port: i32,
-    ) -> kube::Result<()> {
+    pub(crate) async fn create_svc(&self, name: String, service: String, port: i32) -> kube::Result<()> {
         let svc = Service {
             metadata: ObjectMeta {
                 name: Some(name.clone()),
                 ..Default::default()
             },
             spec: Some(ServiceSpec {
-                selector: Some(
-                    [
-                        (K8S_LABEL_NAME.to_string(), self.config.name.to_string()),
-                        (K8S_LABEL_SERVICE.to_string(), service.to_string()),
-                    ]
-                    .iter()
-                    .cloned()
-                    .collect(),
-                ),
-                ports: Some(vec![ServicePort {
-                    name: Some(format!("{}-port", name)),
-                    port,
-                    protocol: Some(NETWORK_PROTOCOL.to_string()),
-                    target_port: Some(IntOrString::Int(port)),
-                    ..Default::default()
-                }]),
+                selector: Some([(K8S_LABEL_NAME.to_string(), self.config.name.to_string()), 
+                            (K8S_LABEL_SERVICE.to_string(), service.to_string())].iter().cloned().collect()),
+                ports: Some(vec![
+                    ServicePort {
+                        name: Some(format!("{}-port", name)),
+                        port,
+                        protocol: Some(NETWORK_PROTOCOL.to_string()),
+                        target_port: Some(IntOrString::Int(port)),
+                        ..Default::default()
+                    }
+                ]),
                 ..Default::default()
             }),
             ..Default::default()
