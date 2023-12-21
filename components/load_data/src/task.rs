@@ -1,22 +1,19 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::HashMap,
-    fs,
-    io::Write,
-    mem,
-    ops::Deref,
-    path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
-};
+use std::{collections::HashMap, fs, io::Write, mem, ops::Deref, path::PathBuf, sync::{Arc, Mutex, MutexGuard}, thread, time::Duration};
+use std::fs::OpenOptions;
+use std::io::{BufReader, BufWriter};
+use std::path::Path;
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
+use dashmap::DashMap;
+use futures::executor::block_on;
 use cloud_encryption::{EncryptionKey, MasterKey};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
-use http::Request;
-use hyper::Body;
+use http::{Request, Uri};
+use hyper::{Body, Client};
+use hyper::body::HttpBody;
 use kvengine::{
     dfs,
     dfs::Options,
@@ -64,6 +61,15 @@ const RETRY_SLEEP_DURATION: Duration = Duration::from_millis(100);
 const MAX_RETRY_TIMES: usize = 10;
 const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
+pub const TASK_WORKER_ADDR_MAP_FILE:  &str = "TASK_WORKER_ADDR_MAP";
+
+lazy_static::lazy_static! {
+    pub static ref MAP_FILE_LOCK: Mutex<()> = Mutex::new(());
+}
+
+
 
 pub struct LoadTaskWorker {
     config: LoadDataConfig,
@@ -203,18 +209,122 @@ pub struct LoadTaskScheduler {
     pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
     pub check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
+    pub task_worker_addr_map: Arc<DashMap<String,String>>,
+    pub context: LoadDataContext,
+
 }
+
+pub fn remove_task_worker_addr(task_worker_addr_map:Arc<DashMap<String,String>>,task_id:String){
+    // Get mutex lock.
+    let _lock = MAP_FILE_LOCK.lock();
+
+    task_worker_addr_map.remove(task_id.as_str());
+
+    let file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .create(true)
+        .open(TASK_WORKER_ADDR_MAP_FILE).unwrap();
+    let mut writer = BufWriter::new(file);
+
+    for item in task_worker_addr_map.iter() {
+        let (key, value) = item.pair();
+        writer.write_all(key.as_bytes()).unwrap();
+        writer.write_all("\t".as_bytes()).unwrap();
+        writer.write_all(value.as_bytes()).unwrap();
+        writer.write_all("\n".as_bytes()).unwrap();
+    }
+
+    writer.flush().unwrap();
+}
+
+pub async fn request_tikv_api(){
+    info!("[test-yjy] request_tikv_api01-01");
+    info!("[test-yjy] http get01-01");
+    let client = Client::new();
+    let uri = Uri::builder()
+        .scheme("http")
+        .authority("127.0.0.1:29000")
+        .path_and_query("/load_data?cluster_id=7315081218814192101")
+        .build().unwrap();
+    info!("[test-yjy] request_tikv_api03:{}",uri.to_string());
+
+    let mut response = client.get(uri).await.unwrap();
+
+    info!("[test-yjy] request_tikv_api04");
+    if response.status().is_success() {
+        info!("[test-yjy] request_tikv_api05");
+        // 处理响应体
+        while let Some(chunk) = response.body_mut().data().await {
+            info!("[test-yjy] request_tikv_api06");
+            let chunk = chunk.unwrap();
+            // 这里可以将响应体按照需求进行处理
+            info!("asdfadf{}", std::str::from_utf8(&chunk).unwrap());
+        }
+    } else {
+        // 处理错误
+        info!("请求返回错误：{:?}", response.status());
+    }
+    info!("[test-yjy] request_tikv_api07");
+
+
+}
+
+
 
 impl LoadTaskScheduler {
     pub fn cancel(&self, err: String) {
         warn!("canceled {}", err);
         let mut states = self.states.lock().unwrap();
-        self.check_point_store
+
+        let check_point_store_guard=self.check_point_store
             .lock()
-            .unwrap()
-            .clean_check_point_data();
+            .unwrap();
+
+        check_point_store_guard.clean_check_point_data();
+        //block_on(self.request_tikv_api()).unwrap();
+
+        let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
+        if is_load_data_worker {
+            info!("[test-yjy] tikv worker");
+            // remove from tikv api map.
+            self.context.runtime.spawn(async move {
+                request_tikv_api().await;
+            });
+
+        }else{
+            info!("[test-yjy] tikv api");
+            let task_id=check_point_store_guard.get_task_id();
+            //self.task_worker_addr_map.remove(task_id.as_str());
+            remove_task_worker_addr(self.task_worker_addr_map.clone(),task_id);
+        }
+
         states.canceled = true;
         states.error = err;
+    }
+
+    pub fn remove_task_worker_addr(task_worker_addr_map:Arc<DashMap<String,String>>,task_id:String){
+        // Get mutex lock.
+        let _lock = MAP_FILE_LOCK.lock();
+
+        task_worker_addr_map.remove(task_id.as_str());
+
+        let file = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .create(true)
+            .open(TASK_WORKER_ADDR_MAP_FILE).unwrap();
+        let mut writer = BufWriter::new(file);
+
+        for item in task_worker_addr_map.iter() {
+            let (key, value) = item.pair();
+            writer.write_all(key.as_bytes()).unwrap();
+            writer.write_all("\t".as_bytes()).unwrap();
+            writer.write_all(value.as_bytes()).unwrap();
+            writer.write_all("\n".as_bytes()).unwrap();
+        }
+
+        writer.flush().unwrap();
     }
 
     pub fn check_task_thread_finished(&self) {
@@ -329,6 +439,7 @@ impl LoadTaskWorker {
         context: LoadDataContext,
         task_ctx: TaskContext,
         check_point_ctx: LoadDataCheckPointCtx,
+        task_worker_addr_map: Arc<DashMap<String, String>>,
     ) -> Self {
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let mut states = LoadTaskStates::default();
@@ -348,7 +459,7 @@ impl LoadTaskWorker {
 
         // Init checkpoint info.
         let mut check_point_store =
-            LocalFileCheckPointStorage::new(check_point_ctx.clone()).unwrap();
+            LocalFileCheckPointStorage::new(check_point_ctx.clone(),context.clone().dir).unwrap();
         if !check_point_ctx.get_is_recover() {
             check_point_store.flush_check_point_ctx().unwrap();
             check_point_store.print_log();
@@ -362,13 +473,15 @@ impl LoadTaskWorker {
             writers: Arc::new(Mutex::new(writers)),
             thread_handle: None,
             check_point_store: Arc::clone(&check_point_store_arc),
+            task_worker_addr_map,
+            context:context.clone(),
         };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
 
         Self {
             config,
-            ctx: context,
+            ctx: context.clone(),
             task_ctx,
             task_dir,
             kv_pairs: vec![],

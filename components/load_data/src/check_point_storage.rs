@@ -198,11 +198,12 @@ impl LocalFileCheckPointStorage {
     pub fn get_file_name_by_taskid(task_id: String) -> String {
         CHECKPOINT_WORKER_PREFIX.to_string() + &task_id
     }
-    pub fn new(check_point_ctx: LoadDataCheckPointCtx) -> Result<Self> {
-        let data_path = LocalFileCheckPointStorage::get_check_point_file_dir();
+    pub fn new(check_point_ctx: LoadDataCheckPointCtx,parent_dir:PathBuf) -> Result<Self> {
+        let data_path = parent_dir.join(LocalFileCheckPointStorage::get_check_point_file_dir());
+        info!("[test-yjy]data_path:{:?}",data_path.clone());
         let file_name =
             LocalFileCheckPointStorage::get_file_name_by_taskid(check_point_ctx.clone().task_id);
-        if !data_path.is_dir() {
+        if !data_path.clone().is_dir() {
             LocalFileCheckPointStorage::init_data_dir(data_path.clone())?;
         }
 
@@ -252,6 +253,10 @@ impl LocalFileCheckPointStorage {
                 error!("failed to delete check point file: {}", e);
             }
         }
+    }
+
+    pub fn get_task_id(&self) ->String {
+        self.check_point_ctx.clone().task_id
     }
 
     fn get_file_path(&self) -> PathBuf {

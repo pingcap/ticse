@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use ::load_data::task::LOAD_DATA_WORKER_ENV;
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use clap::{App, Arg, ArgMatches};
 use dashmap::DashMap;
@@ -40,7 +41,7 @@ use crate::{
     load_data::{LoadDataManager, MAX_IN_MEM_SIZE},
     metrics::CPU_CORES_QUOTA_GAUGE,
     native_br::{NativeBrConfig, NativeBrManager},
-    worker_scaler::{WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV},
+    worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
@@ -289,7 +290,7 @@ fn main() {
         worker_scaler_opt,
         config.worker_scaler.clone(),
         config.enable_load_data_check_point,
-        map
+        map,
     ));
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),

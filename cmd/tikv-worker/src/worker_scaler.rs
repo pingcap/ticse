@@ -24,7 +24,7 @@ use kube::{
     api::{Api, AttachParams, AttachedProcess, ListParams, PostParams, ResourceExt},
     Client as KubeClient,
 };
-use load_data::task::LoadTaskStates;
+use load_data::task::{LoadTaskStates, LOAD_DATA_WORKER_ENV};
 use security::SecurityManager;
 use serde_json::json;
 use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
@@ -45,8 +45,6 @@ const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
 
 const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
-
-pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -577,7 +575,6 @@ impl WorkerScaler {
 
     pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
         let pods_map = self.pods_map.lock().await;
-        info!("[test-yjy]pods_map:{:?}",pods_map);
         let worker_pod = pods_map.get(task_id);
 
         if let Some(worker_pod) = worker_pod {
