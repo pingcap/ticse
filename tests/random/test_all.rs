@@ -31,6 +31,7 @@ const INITIAL_TABLE_COUNT: usize = 3;
 const NODES_COUNT: usize = 4;
 const RESTORE_CONCURRENCY: usize = 2;
 const LOAD_DATA_CONCURRENCY: usize = 2;
+
 // `INSTANT_BACKUP_INTERVAL` is more than 1 second as the incremental backup
 // file name has a precision of 1 second.
 const INSTANT_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
