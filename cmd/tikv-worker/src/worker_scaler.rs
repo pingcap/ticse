@@ -392,8 +392,7 @@ impl WorkerScaler {
             "name": sts_name.clone(),
             "namespace": self.config.namespace.clone(),
             "labels": {
-                K8S_LABEL_NAME: self.config.name.clone(),
-                K8S_LABEL_SERVICE: sts_name.clone(),
+                K8S_LABEL_NAME: self.config.name.clone()
             },
         }))
         .unwrap();
@@ -409,7 +408,8 @@ impl WorkerScaler {
         let pod_metadata = pod_template.metadata.as_mut().unwrap();
         pod_metadata.labels = Some(
             serde_json::from_value(json!({
-                K8S_LABEL_NAME: self.config.name.clone()
+                K8S_LABEL_NAME: self.config.name.clone(),
+                K8S_LABEL_SERVICE: sts_name.clone(),
             }))
             .unwrap(),
         );
@@ -565,11 +565,20 @@ impl WorkerScaler {
         if worker_pod_opt.is_none(){
             return;
         }
+        let pod_name = new_worker_pod_name(task_id);
+        let pod = self.pod_api.get(&pod_name).await;
+        if let Err(err) = pod {
+            warn!("get pod {} err {:?}", pod_name, err);
+            return;
+        }
+        let pod = pod.unwrap();
+        if pod.status.is_none() || pod.status.unwrap().phase.unwrap() == "Running" {
+            return;
+        }
         let worker_pod = worker_pod_opt.unwrap();
         let tasks = self.get_pod_task_states_with_retry(worker_pod).await;
         let now_timestamp = chrono::Utc::now().timestamp();
         worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
-        /*
         if worker_pod.canceled {
             info!("clean up task {}", task_id);
             self.delete_sts(task_id).await;
@@ -577,11 +586,9 @@ impl WorkerScaler {
             self.delete_pvc(task_id).await;
             pods_map.remove(task_id);
         }
-        */
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
-        // tikv-api-service.tidb-serverless.svc.cluster.local:19500
         let svc_name = worker_pod.svc_name.as_str();
         self.security_mgr
             .build_uri(format!(
