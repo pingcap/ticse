@@ -572,7 +572,7 @@ impl WorkerScaler {
             return;
         }
         let pod = pod.unwrap();
-        if pod.status.is_none() || pod.status.unwrap().phase.unwrap() == "Running" {
+        if pod.status.is_none() || pod.status.unwrap().phase.unwrap() != "Running" {
             return;
         }
         let worker_pod = worker_pod_opt.unwrap();
