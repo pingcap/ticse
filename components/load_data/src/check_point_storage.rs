@@ -198,8 +198,8 @@ impl LocalFileCheckPointStorage {
     pub fn get_file_name_by_taskid(task_id: String) -> String {
         CHECKPOINT_WORKER_PREFIX.to_string() + &task_id
     }
-    pub fn new(check_point_ctx: LoadDataCheckPointCtx) -> Result<Self> {
-        let data_path = LocalFileCheckPointStorage::get_check_point_file_dir();
+    pub fn new(check_point_ctx: LoadDataCheckPointCtx, parent_dir: PathBuf) -> Result<Self> {
+        let data_path = parent_dir.join(LocalFileCheckPointStorage::get_check_point_file_dir());
         let file_name =
             LocalFileCheckPointStorage::get_file_name_by_taskid(check_point_ctx.clone().task_id);
         if !data_path.is_dir() {
@@ -231,7 +231,7 @@ impl LocalFileCheckPointStorage {
         // Get mutex lock.
         let _lock = FILE_LOCK.lock();
 
-        if !Path::new(CHECKPOINT_FILE_DIR).to_path_buf().is_dir() {
+        if !self.data_path.to_path_buf().is_dir() {
             LocalFileCheckPointStorage::init_data_dir(self.data_path.clone())?;
         }
 
@@ -431,7 +431,7 @@ mod tests {
         };
         let check_point = LoadDataCheckPointCtx::new(task_ctx);
 
-        let mut store = LocalFileCheckPointStorage::new(check_point).unwrap();
+        let mut store = LocalFileCheckPointStorage::new(check_point, PathBuf::new()).unwrap();
         store
             .flush_check_point_ctx_with_state(expect_state)
             .unwrap();

@@ -288,7 +288,10 @@ impl LoadDataManager {
             return;
         }
 
-        let check_point_dir = LocalFileCheckPointStorage::get_check_point_file_dir();
+        let check_point_dir = self
+            .ctx
+            .dir
+            .join(LocalFileCheckPointStorage::get_check_point_file_dir());
         if !check_point_dir.is_dir() {
             return;
         }
