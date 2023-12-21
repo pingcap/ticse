@@ -348,34 +348,43 @@ impl WorkerScaler {
         data_size_gb: usize,
     ) -> kube::Result<WorkerPod> {
         {
-            let pods_map = self.pods_map.lock().await;
+            let mut pods_map = self.pods_map.lock().await;
             if pods_map.len() >= self.config.worker_count_limit {
                 return Err(kube::Error::Service(box_err!(
                     "worker count limit {} reached",
                     self.config.worker_count_limit
                 )));
             }
-            if !pods_map.contains_key(task_id) {
-                // create new sts
-                let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
-                let storage_size_gb = max(data_size_gb * 2, WORKER_MIN_STORAGE_GB);
-                let sts_name = new_worker_sts_name(task_id);
-                let svc_name = new_worker_svc_name(task_id);
-                self.create_sts(sts_name.clone(), num_cores, storage_size_gb)
+
+            match pods_map.entry(task_id.to_string()) {
+                Entry::Occupied(_) => {
+                    // don't return directly because the pod may be not ready.
+                }
+                Entry::Vacant(e) => {
+                    let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
+                    let storage_size_gb = max(data_size_gb * 2, WORKER_MIN_STORAGE_GB);
+                    let sts_name = new_worker_sts_name(task_id);
+                    self.create_sts(sts_name.clone(), num_cores, storage_size_gb)
+                        .await?;
+                    self.create_svc(
+                        svc_name.clone(),
+                        sts_name.clone(),
+                        self.config.worker_port as i32,
+                    )
                     .await?;
-                self.create_svc(
-                    svc_name.clone(),
-                    sts_name.clone(),
-                    self.config.worker_port as i32,
-                )
-                .await?;
-                info!("created sts {:?}", sts_name);
+                    info!("created sts {:?}", sts_name);
+                    let mut worker_pod = WorkerPod::default();
+                    worker_pod.name = new_worker_pod_name(task_id);
+                    e.insert(worker_pod);
+                }
             }
         }
-        self.wait_worker_pod_ready(task_id, Duration::from_secs(60 * 5))
+
+        let worker_pod = self
+            .wait_worker_pod_ready(task_id, Duration::from_secs(60 * 5))
             .await?;
-        let pods_map = self.pods_map.lock().await;
-        let worker_pod = pods_map.get(task_id).unwrap().clone();
+        let mut pods_map = self.pods_map.lock().await;
+        pods_map.insert(task_id.to_string(), worker_pod.clone());
         Ok(worker_pod)
     }
 
@@ -466,7 +475,11 @@ impl WorkerScaler {
         Ok(())
     }
 
-    async fn wait_worker_pod_ready(&self, task_id: &str, timeout: Duration) -> kube::Result<()> {
+    async fn wait_worker_pod_ready(
+        &self,
+        task_id: &str,
+        timeout: Duration,
+    ) -> kube::Result<WorkerPod> {
         let start = Instant::now();
         let pod_name = new_worker_pod_name(task_id);
         loop {
@@ -484,11 +497,7 @@ impl WorkerScaler {
             }
             let status = pod.status.as_ref().unwrap();
             if status.phase == Some("Running".into()) {
-                let mut pods_map = self.pods_map.lock().await;
-                if let Entry::Vacant(entry) = pods_map.entry(task_id.to_string()) {
-                    entry.insert(WorkerPod::new(task_id, &pod));
-                }
-                return Ok(());
+                return Ok(WorkerPod::new(task_id, &pod));
             }
         }
     }
@@ -638,6 +647,8 @@ impl WorkerScaler {
                     target_port: Some(IntOrString::Int(port)),
                     ..Default::default()
                 }]),
+                // create a headless svc
+                publish_not_ready_addresses: Some(true),
                 ..Default::default()
             }),
             ..Default::default()
