@@ -632,6 +632,8 @@ impl WorkerScaler {
                 ..Default::default()
             },
             spec: Some(ServiceSpec {
+                // create a headless svc
+                cluster_ip: None,
                 selector: Some(
                     [
                         (K8S_LABEL_NAME.to_string(), self.config.name.to_string()),
@@ -648,8 +650,6 @@ impl WorkerScaler {
                     target_port: Some(IntOrString::Int(port)),
                     ..Default::default()
                 }]),
-                // create a headless svc
-                publish_not_ready_addresses: Some(true),
                 ..Default::default()
             }),
             ..Default::default()
