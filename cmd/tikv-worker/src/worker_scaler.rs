@@ -485,7 +485,7 @@ impl WorkerScaler {
             let status = pod.status.as_ref().unwrap();
             if status.phase == Some("Running".into()) {
                 let mut pods_map = self.pods_map.lock().await;
-                if let Entry::Occupied(mut entry) = pods_map.entry(task_id.to_string()) {
+                if let Entry::Vacant(mut entry) = pods_map.entry(task_id.to_string()) {
                     entry.insert(WorkerPod::new(task_id, &pod));
                 }
                 return Ok(());
