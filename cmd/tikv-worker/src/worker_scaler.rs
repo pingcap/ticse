@@ -364,6 +364,7 @@ impl WorkerScaler {
                     let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
                     let storage_size_gb = max(data_size_gb * 2, WORKER_MIN_STORAGE_GB);
                     let sts_name = new_worker_sts_name(task_id);
+                    let svc_name = new_worker_svc_name(task_id);
                     self.create_sts(sts_name.clone(), num_cores, storage_size_gb)
                         .await?;
                     self.create_svc(
@@ -372,7 +373,7 @@ impl WorkerScaler {
                         self.config.worker_port as i32,
                     )
                     .await?;
-                    info!("created sts {:?}", sts_name);
+                    info!("created sts {:?} with svc {:?}", sts_name, svc_name);
                     let mut worker_pod = WorkerPod::default();
                     worker_pod.name = new_worker_pod_name(task_id);
                     e.insert(worker_pod);
