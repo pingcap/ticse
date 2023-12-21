@@ -1633,7 +1633,7 @@ impl DeletePrefixes {
         })
     }
 
-    pub(crate) fn inner_delete_ranges(&self) -> impl Iterator<Item = (InnerKey<'_>, InnerKey<'_>)> {
+    pub fn inner_delete_ranges(&self) -> impl Iterator<Item = (InnerKey<'_>, InnerKey<'_>)> {
         let inner_key_off = self.inner_key_off;
         self.prefixes
             .iter()

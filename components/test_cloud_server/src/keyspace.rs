@@ -7,12 +7,13 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::{api_v2, ApiV2, KvFormat};
 use bytes::{BufMut, BytesMut};
 use dashmap::{
     mapref::{entry::Entry, one::Ref},
     DashMap,
 };
+use kvengine::DeletePrefixes;
 use kvproto::kvrpcpb::{Mutation, Op};
 use rand::{
     distributions::Distribution,
@@ -46,6 +47,7 @@ pub struct KeyspaceManagerCore {
     ref_stores: KeyspaceRefStores,
     backups: Mutex<Vec<KeyspaceBackup>>,
     random: Mutex<RandomHelper>,
+    lock: Mutex<()>, // global lock for `create_keyspaces`
 }
 
 impl KeyspaceManagerCore {
@@ -86,6 +88,10 @@ impl KeyspaceManagerCore {
         self.random.lock().unwrap().zipf_choose(rng)
     }
 
+    pub fn lock(&self) -> MutexGuard<'_, ()> {
+        self.lock.lock().unwrap()
+    }
+
     pub fn max_keyspace_id(&self) -> Option<u32> {
         self.keyspaces.iter().map(|item| *item.key()).max()
     }
@@ -104,9 +110,22 @@ impl KeyspaceManagerCore {
         self.keyspaces.get(&keyspace_id)
     }
 
-    fn set_keyspace_meta(&self, keyspace_id: u32, meta: KeyspaceMetaCore) {
+    fn set_keyspace_meta(&self, keyspace_id: u32, mut meta: KeyspaceMetaCore) {
         let mut keyspace = self.keyspaces.get_mut(&keyspace_id).unwrap();
         assert_eq!(keyspace.inner_key_off, meta.inner_key_off);
+
+        if keyspace.inner_key_off > 0 && !meta.del_prefixes.is_empty() {
+            // Rewrite the del_prefixes with new keyspace prefix.
+            let del_prefixes = meta.del_prefixes.clone();
+            let mut new_del_prefixes = DeletePrefixes::new_with_inner_key_off(meta.inner_key_off);
+            del_prefixes.inner_delete_ranges().for_each(|(prefix, _)| {
+                let del_prefix =
+                    [ApiV2::get_txn_keyspace_prefix(keyspace_id), prefix.to_vec()].concat();
+                new_del_prefixes.merge_prefix_in_place(&del_prefix);
+            });
+
+            let _ = mem::replace(&mut meta.del_prefixes, new_del_prefixes);
+        }
 
         info!(
             "KeyspaceManager.set_keyspace_meta, keyspace_id {}, old {:?}, new {:?}",
@@ -637,9 +656,43 @@ impl KeyspaceRefStores {
         if ref_store.is_empty() {
             info!("{} ref store is empty in backup", tag);
         }
+
+        // convert the keyspace prefix in ref store to the target keyspace.
+        let mut new_ref_store = RefStore::default();
+        ref_store
+            .iter()
+            .filter(|(k, v)| {
+                let is_txn_key = ApiV2::parse_key_mode(k) == api_version::KeyMode::Txn;
+                if !is_txn_key {
+                    info!(
+                        "{} ref store skip non-txn key {}",
+                        tag,
+                        log_wrappers::hex_encode_upper(k)
+                    );
+                }
+                if v.is_none() {
+                    info!(
+                        "{} ref store skip tombstone key {}",
+                        tag,
+                        log_wrappers::hex_encode_upper(k)
+                    );
+                }
+                is_txn_key && v.is_some()
+            })
+            .for_each(|(k, v)| {
+                let inner_key = k[api_v2::KEYSPACE_PREFIX_LEN..].to_vec();
+                let target_prefix = ApiV2::get_txn_keyspace_prefix(target_keyspace_id);
+                new_ref_store.put_kv([target_prefix, inner_key].concat(), v.clone().unwrap());
+            });
+        info!(
+            "{} ref store is restored, origin {} entries, restored {} entries",
+            tag,
+            ref_store.len(),
+            new_ref_store.len()
+        );
         let target_ref_store = self.get_keyspace_ref_store(target_keyspace_id);
         let mut target_ref_store = target_ref_store.lock().unwrap();
-        *target_ref_store = ref_store;
+        *target_ref_store = new_ref_store;
     }
 
     pub fn keyspace_put_kv(&self, keyspace_id: u32, mutations: Vec<Mutation>) {

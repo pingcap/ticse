@@ -1494,9 +1494,19 @@ impl ClusterTxnClient {
     ) -> Result<usize> {
         let start_time = Instant::now();
         let mut ref_cnt = 0;
+        info!(
+            "verify_data_by_scan: got {} ref_store entries",
+            ref_store.len()
+        );
         for (k, v) in ref_store.iter() {
             if let Some(range) = range {
                 if k.as_slice() < range.0 || k.as_slice() >= range.1 {
+                    info!(
+                        "verify_data_by_scan: skip key {:?} range [{:?}, {:?}]",
+                        log_wrappers::hex_encode_upper(k),
+                        log_wrappers::hex_encode_upper(range.0),
+                        log_wrappers::hex_encode_upper(range.1)
+                    );
                     continue;
                 }
             }
@@ -1511,6 +1521,11 @@ impl ClusterTxnClient {
             .unwrap()
             .collect::<Vec<_>>();
 
+        info!(
+            "verify_data_by_scan: got {} entries, ref store {} entries",
+            kv_pairs.len(),
+            ref_cnt
+        );
         let mut db_cnt = 0;
         for kv in &kv_pairs {
             db_cnt += 1;

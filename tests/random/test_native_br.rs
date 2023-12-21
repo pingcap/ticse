@@ -21,10 +21,11 @@ use test_cloud_server::{
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     try_wait_result,
 };
+use test_pd_client::TestPdClient;
 use tikv_util::{info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
-use crate::{BACKUP_COUNTER, RESTORE_COUNTER};
+use crate::{create_empty_keyspace, BACKUP_COUNTER, RESTORE_COUNTER};
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
@@ -160,7 +161,7 @@ pub(crate) fn check_br() {
 }
 
 pub(crate) fn spawn_restore_keyspace(
-    pd_client: Arc<dyn PdClient>,
+    pd_client: Arc<TestPdClient>,
     mut client: ClusterKeyspaceClient,
     config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
@@ -188,8 +189,18 @@ pub(crate) fn spawn_restore_keyspace(
             };
 
             let source_keyspace = backup.keyspace_id;
-            // TODO: test data branching.
-            let target_keyspace = source_keyspace;
+            let branching = rng.gen_bool(0.5);
+            let target_keyspace = if branching {
+                let new_keyspace =
+                    create_empty_keyspace(pd_client.clone(), keyspace_manager.clone());
+                info!(
+                    "branching restore {}->{}, create new keyspace",
+                    source_keyspace, new_keyspace
+                );
+                new_keyspace
+            } else {
+                source_keyspace
+            };
             let backup_name = backup.backup_name().to_string();
             let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
@@ -198,16 +209,20 @@ pub(crate) fn spawn_restore_keyspace(
                 let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                 let _guard = runtime.block_on(lock.mutex_lock());
 
-                // The process of destroying ranges is not determined. So skip verifying the
-                // destroying ranges.
-                runtime
-                    .block_on(client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace))
-                    .unwrap_or_else(|err| {
-                        panic!(
-                            "{} verify_keyspace_with_ref_store (before restore): {:?}",
-                            tag, err
-                        )
-                    });
+                // If this is a branching restoration, target keyspace is empty, so we do not
+                // need to verify it.
+                if !branching {
+                    // The process of destroying ranges is not determined. So skip verifying the
+                    // destroying ranges.
+                    runtime
+                        .block_on(client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace))
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "{} verify_keyspace_with_ref_store (before restore): {:?}",
+                                tag, err
+                            )
+                        });
+                }
 
                 // We always perform PiTR here. Snapshot restore will block write workload
                 // during the whole backup process, which is not efficient.

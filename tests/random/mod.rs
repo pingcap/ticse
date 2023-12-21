@@ -516,6 +516,8 @@ pub fn spawn_create_keyspace(
         while start_time.saturating_elapsed() < timeout {
             sleep(Duration::from_secs(rng.gen_range(0..5)));
 
+            let _guard = keyspace_manager.lock();
+
             let max_keyspace = keyspace_manager.max_keyspace_id().unwrap();
             let new_keyspace = rng.gen_range(max_keyspace + 1..=max_keyspace + 3);
 
@@ -534,6 +536,18 @@ pub fn spawn_create_keyspace(
         }
         info!("create keyspace thread exit");
     })
+}
+
+fn create_empty_keyspace(pd_client: Arc<TestPdClient>, keyspace_manager: KeyspaceManager) -> u32 {
+    let _guard = keyspace_manager.lock();
+    let max_keyspace = keyspace_manager.max_keyspace_id().unwrap();
+    let new_keyspace = max_keyspace + 1;
+
+    must_split_region_for_keyspace(&pd_client, new_keyspace);
+    // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
+    // Note that the new keyspace will has less chance to be written.
+    keyspace_manager.create_keyspaces(&[new_keyspace], DEFAULT_INNER_KEY_OFFSET, 0, None);
+    new_keyspace
 }
 
 fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32) {
