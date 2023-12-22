@@ -1,13 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::HashMap,
-    fs,
-    fs::OpenOptions,
-    io::Write,
-    path::{Path, PathBuf},
-    sync::Mutex,
-};
+use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, path::PathBuf, sync::Mutex};
 
 use bytes::Bytes;
 use serde_derive::{Deserialize, Serialize};
@@ -191,15 +184,11 @@ pub struct LocalFileCheckPointStorage {
 }
 
 impl LocalFileCheckPointStorage {
-    pub fn get_check_point_file_dir() -> PathBuf {
-        return Path::new(CHECKPOINT_FILE_DIR).to_path_buf();
-    }
-
     pub fn get_file_name_by_taskid(task_id: String) -> String {
         CHECKPOINT_WORKER_PREFIX.to_string() + &task_id
     }
     pub fn new(check_point_ctx: LoadDataCheckPointCtx, parent_dir: PathBuf) -> Result<Self> {
-        let data_path = parent_dir.join(LocalFileCheckPointStorage::get_check_point_file_dir());
+        let data_path = parent_dir;
         let file_name =
             LocalFileCheckPointStorage::get_file_name_by_taskid(check_point_ctx.clone().task_id);
         if !data_path.is_dir() {
