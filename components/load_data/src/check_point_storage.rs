@@ -210,12 +210,17 @@ impl LocalFileCheckPointStorage {
         // Get mutex lock.
         let _lock = FILE_LOCK.lock();
 
+        let tmp_file_path=self.file_name.clone()+".tmp";
+        let tmp_file=self.data_path.join(tmp_file_path);
+
         let mut file = OpenOptions::new()
             .write(true)
             .truncate(true)
             .create(true)
-            .open(self.get_file_path())?;
+            .open(tmp_file)?;
         file.write_all(content)?;
+
+        fs::rename(&tmp_file, self.get_file_path())?;
         Ok(())
     }
 
