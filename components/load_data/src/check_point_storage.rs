@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, path::PathBuf, sync::Mutex, thread};
-use std::time::Duration;
+use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, path::PathBuf, sync::Mutex};
 
 use bytes::Bytes;
 use serde_derive::{Deserialize, Serialize};
@@ -191,6 +190,10 @@ impl LocalFileCheckPointStorage {
         let file_name =
             LocalFileCheckPointStorage::get_file_name_by_taskid(check_point_ctx.clone().task_id);
 
+        if !data_path.is_dir() {
+            fs::create_dir_all(data_path.clone())?;
+        }
+
         Ok(Self {
             data_path,
             file_name,
@@ -211,19 +214,17 @@ impl LocalFileCheckPointStorage {
         // Get mutex lock.
         let _lock = FILE_LOCK.lock();
 
-        let tmp_file_path=self.file_name.clone()+".tmp";
-        let tmp_file=self.data_path.join(tmp_file_path);
+        let tmp_file_path = self.file_name.clone() + ".tmp";
+        let tmp_file = self.data_path.join(tmp_file_path);
 
         let mut file = OpenOptions::new()
             .write(true)
             .truncate(true)
             .create(true)
-            .open(tmp_file)?;
+            .open(tmp_file.clone())?;
         file.write_all(content)?;
 
-        thread::sleep(Duration::from_secs(10));
-
-        fs::rename(&tmp_file, self.get_file_path())?;
+        fs::rename(tmp_file, self.get_file_path())?;
         Ok(())
     }
 
