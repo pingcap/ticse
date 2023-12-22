@@ -197,11 +197,6 @@ impl LocalFileCheckPointStorage {
         })
     }
 
-    fn init_data_dir(data_path: PathBuf) -> Result<()> {
-        fs::create_dir_all(data_path)?;
-        Ok(())
-    }
-
     fn check_point_ctx_to_binary(&self) -> Vec<u8> {
         let res = serde_json::to_string(&self.check_point_ctx.clone()).unwrap();
         res.as_bytes().to_owned()
@@ -214,10 +209,6 @@ impl LocalFileCheckPointStorage {
     fn write_atomic_file(&mut self, content: &[u8]) -> Result<()> {
         // Get mutex lock.
         let _lock = FILE_LOCK.lock();
-
-        if !self.data_path.to_path_buf().is_dir() {
-            LocalFileCheckPointStorage::init_data_dir(self.data_path.clone())?;
-        }
 
         let mut file = OpenOptions::new()
             .write(true)
