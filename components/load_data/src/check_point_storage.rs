@@ -217,7 +217,7 @@ impl LocalFileCheckPointStorage {
             .write(true)
             .truncate(true)
             .create(true)
-            .open(tmp_file.clone())?;
+            .open(&tmp_file)?;
         file.write_all(content)?;
 
         fs::rename(tmp_file, self.get_file_path())?;
