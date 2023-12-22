@@ -362,27 +362,6 @@ impl LocalFileCheckPointStorage {
     }
 
     pub fn load_check_point_ctx(&self) -> LoadDataCheckPointCtx {
-        // When restart tikv worker, it need read check point ctx from storage.
-        if !self.data_path.is_dir() {
-            info!(
-                "{} [check point store] loaded file not exists {},",
-                self.check_point_ctx.task_id,
-                self.data_path
-                    .clone()
-                    .into_os_string()
-                    .into_string()
-                    .unwrap()
-            );
-            let task_ctx = TaskContext::default();
-
-            let check_point = LoadDataCheckPointCtx::new(task_ctx);
-            info!(
-                "{} [check point store] loaded check point:{:?},",
-                self.check_point_ctx.task_id, check_point
-            );
-            return check_point;
-        }
-
         let file_data = LocalFileCheckPointStorage::read_file(self.get_file_path());
         let check_point = LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
         info!(

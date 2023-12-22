@@ -288,9 +288,11 @@ impl LoadDataManager {
             return;
         }
 
-        let check_point_dir = self.ctx.dir.clone();
-        if !check_point_dir.is_dir() {
-            return;
+        let mut check_point_dir = self.ctx.dir.clone();
+
+        if check_point_dir.clone().into_os_string() == "" {
+            // Use current dir.
+            check_point_dir = PathBuf::from(".");
         }
 
         let files = fs::read_dir(check_point_dir).unwrap();
