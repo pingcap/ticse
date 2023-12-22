@@ -173,11 +173,14 @@ impl KeyspaceManagerCore {
 
     pub fn restore_keyspace(&self, tag: &str, backup: KeyspaceBackup, target_keyspace: u32) {
         let KeyspaceBackup {
-            ref_store, meta, ..
+            ref_store,
+            meta,
+            keyspace_id,
+            ..
         } = backup;
         self.set_keyspace_meta(target_keyspace, meta);
         self.ref_stores
-            .restore_keyspace(tag, ref_store, target_keyspace);
+            .restore_keyspace(tag, ref_store, keyspace_id, target_keyspace);
     }
 
     pub fn drop_table(&self, keyspace_id: u32, table_id: i64, ts: u64) {
@@ -654,13 +657,21 @@ impl KeyspaceRefStores {
             .clone()
     }
 
-    pub fn restore_keyspace(&self, tag: &str, mut ref_store: RefStore, target_keyspace_id: u32) {
+    pub fn restore_keyspace(
+        &self,
+        tag: &str,
+        mut ref_store: RefStore,
+        keyspace_id: u32,
+        target_keyspace_id: u32,
+    ) {
         if ref_store.is_empty() {
             info!("{} ref store is empty in backup", tag);
         }
 
-        // convert the keyspace prefix in ref store to the target keyspace.
-        ref_store.rewrite_keyspace_prefix(target_keyspace_id);
+        if keyspace_id != target_keyspace_id {
+            // Convert the keyspace prefix in ref store to the target keyspace.
+            ref_store.rewrite_keyspace_prefix(target_keyspace_id);
+        }
 
         let target_ref_store = self.get_keyspace_ref_store(target_keyspace_id);
         let mut target_ref_store = target_ref_store.lock().unwrap();
