@@ -278,7 +278,7 @@ fn main() {
         });
     }
 
-    if !config.data_dir.clone().is_empty() {
+    if !config.data_dir.is_empty() {
         fs::create_dir_all(config.data_dir.clone()).unwrap();
     }
 
