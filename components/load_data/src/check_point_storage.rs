@@ -411,10 +411,14 @@ mod tests {
         };
         let check_point = LoadDataCheckPointCtx::new(task_ctx);
 
-        let mut store = LocalFileCheckPointStorage::new(check_point, PathBuf::new()).unwrap();
+        let data_dir = "tikv_worker_dir";
+        fs::create_dir_all(data_dir).unwrap();
+        let mut store =
+            LocalFileCheckPointStorage::new(check_point, PathBuf::from(data_dir)).unwrap();
         store
             .flush_check_point_ctx_with_state(expect_state)
             .unwrap();
+
         let loaddata_checkpoint_msg = store.load_check_point_ctx();
         let res_task_id = loaddata_checkpoint_msg.task_id;
 
@@ -515,6 +519,8 @@ mod tests {
         let loaddata_checkpoint_msg = store.load_check_point_ctx();
         assert_eq!(sst_meta, loaddata_checkpoint_msg.sst_metas[0]);
         assert_eq!(entry, loaddata_checkpoint_msg.duplicated_entries[0]);
+
+        fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[test]
