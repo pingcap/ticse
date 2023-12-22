@@ -25,7 +25,7 @@ use test_pd_client::TestPdClient;
 use tikv_util::{info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
-use crate::{create_empty_keyspace, BACKUP_COUNTER, RESTORE_COUNTER};
+use crate::{create_new_keyspace, BACKUP_COUNTER, RESTORE_COUNTER};
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
@@ -190,24 +190,31 @@ pub(crate) fn spawn_restore_keyspace(
 
             let source_keyspace = backup.keyspace_id;
             let branching = rng.gen_bool(0.5);
-            let target_keyspace = if branching {
-                let new_keyspace =
-                    create_empty_keyspace(pd_client.clone(), keyspace_manager.clone());
+            let (target_keyspace, manager_write_lock, target_lock_helper) = if branching {
+                let manager_lock = runtime.block_on(keyspace_manager.write());
+                let (new_keyspace, locker_helper) =
+                    create_new_keyspace(&pd_client, &keyspace_manager, 0, &mut rng, true);
                 info!(
                     "branching restore {}->{}, create new keyspace",
                     source_keyspace, new_keyspace
                 );
-                new_keyspace
+                (new_keyspace, Some(manager_lock), locker_helper)
             } else {
-                source_keyspace
+                (source_keyspace, None, None)
             };
             let backup_name = backup.backup_name().to_string();
             let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
             // TODO: test without blocking write workloads.
             {
-                let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
+                let lock = target_lock_helper
+                    .unwrap_or_else(|| keyspace_manager.get_keyspace_lock(target_keyspace));
                 let _guard = runtime.block_on(lock.mutex_lock());
+
+                // Already locked the keyspace, we can release the manager write lock.
+                if manager_write_lock.is_some() {
+                    drop(manager_write_lock);
+                }
 
                 // If this is a branching restoration, target keyspace is empty, so we do not
                 // need to verify it.

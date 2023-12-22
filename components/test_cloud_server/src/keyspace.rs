@@ -7,13 +7,12 @@ use std::{
     time::Duration,
 };
 
-use api_version::{api_v2, ApiV2, KvFormat};
+use api_version::ApiV2;
 use bytes::{BufMut, BytesMut};
 use dashmap::{
     mapref::{entry::Entry, one::Ref},
     DashMap,
 };
-use kvengine::DeletePrefixes;
 use kvproto::kvrpcpb::{Mutation, Op};
 use rand::{
     distributions::Distribution,
@@ -47,7 +46,8 @@ pub struct KeyspaceManagerCore {
     ref_stores: KeyspaceRefStores,
     backups: Mutex<Vec<KeyspaceBackup>>,
     random: Mutex<RandomHelper>,
-    lock: Mutex<()>, // global lock for exclusive operation, such as `create_keyspaces`
+    rwlock: RwLock<()>, /* global RwLock for exclusive operation, such as
+                         * `create_keyspaces` and read/write `keyspaces`. */
 }
 
 impl KeyspaceManagerCore {
@@ -57,7 +57,9 @@ impl KeyspaceManagerCore {
         inner_key_off: usize,
         table_count: usize,
         need_shuffle: Option<&mut ThreadRng>,
-    ) {
+        with_locked: bool,
+    ) -> Option<Vec<KeyspaceLockHelper>> {
+        let mut lock_helpers = vec![];
         for &keyspace_id in keyspace_ids {
             match self.keyspaces.entry(keyspace_id) {
                 Entry::Occupied(_) => panic!("duplicated keyspace {}", keyspace_id),
@@ -65,12 +67,19 @@ impl KeyspaceManagerCore {
                     entry.insert(KeyspaceMeta::new(inner_key_off, table_count));
                 }
             }
+            let lock_helper = self.get_keyspace_lock(keyspace_id);
+            lock_helpers.push(lock_helper);
         }
 
         self.random
             .lock()
             .unwrap()
             .add_keyspaces(keyspace_ids, need_shuffle);
+        if with_locked {
+            Some(lock_helpers)
+        } else {
+            None
+        }
     }
 
     pub fn get_uniform_random_keyspace(&self, rng: &mut ThreadRng) -> u32 {
@@ -88,8 +97,12 @@ impl KeyspaceManagerCore {
         self.random.lock().unwrap().zipf_choose(rng)
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, ()> {
-        self.lock.lock().unwrap()
+    pub async fn read(&self) -> RwLockReadGuard<'_, ()> {
+        self.rwlock.read().await
+    }
+
+    pub async fn write(&self) -> RwLockWriteGuard<'_, ()> {
+        self.rwlock.write().await
     }
 
     pub fn max_keyspace_id(&self) -> Option<u32> {
@@ -114,18 +127,9 @@ impl KeyspaceManagerCore {
         let mut keyspace = self.keyspaces.get_mut(&keyspace_id).unwrap();
         assert_eq!(keyspace.inner_key_off, meta.inner_key_off);
 
-        if keyspace.inner_key_off > 0 && !meta.del_prefixes.is_empty() {
-            // Rewrite the del_prefixes with new keyspace prefix.
-            let del_prefixes = meta.del_prefixes.clone();
-            let mut new_del_prefixes = DeletePrefixes::new_with_inner_key_off(meta.inner_key_off);
-            del_prefixes.inner_delete_ranges().for_each(|(prefix, _)| {
-                let del_prefix =
-                    [ApiV2::get_txn_keyspace_prefix(keyspace_id), prefix.to_vec()].concat();
-                new_del_prefixes.merge_prefix_in_place(&del_prefix);
-            });
-
-            let _ = mem::replace(&mut meta.del_prefixes, new_del_prefixes);
-        }
+        // Rewrite the del_prefixes with new keyspace prefix.
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        meta.del_prefixes.rewrite_range_prefix(&keyspace_prefix);
 
         info!(
             "KeyspaceManager.set_keyspace_meta, keyspace_id {}, old {:?}, new {:?}",
@@ -233,6 +237,11 @@ impl KeyspaceManagerCore {
             .pending_destroy_range
             .drain_filter(|task| task.ts < gc_safepoint)
             .collect()
+    }
+
+    pub fn get_keyspace_lock(&self, keyspace_id: u32) -> KeyspaceLockHelper {
+        let (inner, extra) = self.keyspaces.get(&keyspace_id).unwrap().get_locks();
+        KeyspaceLockHelper { inner, extra }
     }
 }
 
@@ -372,13 +381,6 @@ impl KeyspaceLockHelper {
 
     pub fn extra_lock(&self) -> MutexGuard<'_, ()> {
         self.extra.lock().unwrap()
-    }
-}
-
-impl KeyspaceManager {
-    pub fn get_keyspace_lock(&self, keyspace_id: u32) -> KeyspaceLockHelper {
-        let (inner, extra) = self.keyspaces.get(&keyspace_id).unwrap().get_locks();
-        KeyspaceLockHelper { inner, extra }
     }
 }
 
@@ -652,38 +654,17 @@ impl KeyspaceRefStores {
             .clone()
     }
 
-    pub fn restore_keyspace(&self, tag: &str, ref_store: RefStore, target_keyspace_id: u32) {
+    pub fn restore_keyspace(&self, tag: &str, mut ref_store: RefStore, target_keyspace_id: u32) {
         if ref_store.is_empty() {
             info!("{} ref store is empty in backup", tag);
         }
 
         // convert the keyspace prefix in ref store to the target keyspace.
-        let mut new_ref_store = RefStore::default();
-        let mut tombstone_cnt = 0;
-        ref_store
-            .iter()
-            .filter(|(k, v)| {
-                let is_txn_key = ApiV2::parse_key_mode(k) == api_version::KeyMode::Txn;
-                if v.is_none() {
-                    tombstone_cnt += 1;
-                }
-                is_txn_key && v.is_some()
-            })
-            .for_each(|(k, v)| {
-                let inner_key = k[api_v2::KEYSPACE_PREFIX_LEN..].to_vec();
-                let target_prefix = ApiV2::get_txn_keyspace_prefix(target_keyspace_id);
-                new_ref_store.put_kv([target_prefix, inner_key].concat(), v.clone().unwrap());
-            });
-        info!(
-            "{} ref store is restored, origin {} entries, tombstone {} entries, restored {} entries",
-            tag,
-            ref_store.len(),
-            tombstone_cnt,
-            new_ref_store.len()
-        );
+        ref_store.rewrite_keyspace_prefix(target_keyspace_id);
+
         let target_ref_store = self.get_keyspace_ref_store(target_keyspace_id);
         let mut target_ref_store = target_ref_store.lock().unwrap();
-        *target_ref_store = new_ref_store;
+        *target_ref_store = ref_store;
     }
 
     pub fn keyspace_put_kv(&self, keyspace_id: u32, mutations: Vec<Mutation>) {

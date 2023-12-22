@@ -47,6 +47,7 @@ fn test_random_all() {
         .build()
         .unwrap();
     let _guard = runtime.enter();
+    let runtime = Arc::new(runtime);
 
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
@@ -100,6 +101,7 @@ fn test_random_all() {
             keyspace_manager.clone(),
             INITIAL_TABLE_COUNT,
             TIMEOUT,
+            runtime.clone(),
         ),
         spawn_major_compact(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
     ];
@@ -316,6 +318,7 @@ fn prepare_cluster(
         DEFAULT_INNER_KEY_OFFSET,
         INITIAL_TABLE_COUNT,
         Some(&mut rng),
+        false,
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
     TABLE_COUNTER.store(

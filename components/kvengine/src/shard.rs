@@ -1681,6 +1681,27 @@ impl DeletePrefixes {
         }
         ranges
     }
+
+    pub fn rewrite_range_prefix(&mut self, prefix: &[u8]) {
+        if prefix.len() != self.inner_key_off {
+            panic!(
+                "prefix len {} != inner_key_off {}",
+                prefix.len(),
+                self.inner_key_off
+            );
+        }
+        // If the prefixes is empty or the prefixes no need to update, return.
+        if self.prefixes.is_empty() || self.prefixes.first().unwrap().starts_with(prefix) {
+            return;
+        }
+        let offset = self.inner_key_off;
+        self.prefixes.iter_mut().for_each(|p| {
+            p.splice(0..offset, prefix.to_vec());
+        });
+        self.prefixes_nexts.iter_mut().for_each(|p| {
+            p.splice(0..offset, prefix.to_vec());
+        });
+    }
 }
 
 pub fn merge_del_prefixes_if_needed(

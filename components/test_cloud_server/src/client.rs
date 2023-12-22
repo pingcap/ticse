@@ -14,7 +14,10 @@ use std::{
     time::Duration,
 };
 
-use api_version::api_v2::TXN_KEY_PREFIX;
+use api_version::{
+    api_v2::{self, TXN_KEY_PREFIX},
+    ApiV2, KvFormat,
+};
 use futures::executor::block_on;
 use grpcio::Channel;
 use kvengine::ShardTag;
@@ -93,6 +96,20 @@ impl RefStore {
                 *v = None;
             }
         }
+    }
+
+    pub fn rewrite_keyspace_prefix(&mut self, target_keyspace_id: u32) {
+        let inner = self
+            .0
+            .iter()
+            .filter(|(k, _)| ApiV2::parse_key_mode(k) == api_version::KeyMode::Txn)
+            .map(|(k, v)| {
+                let inner_key = k[api_v2::KEYSPACE_PREFIX_LEN..].to_vec();
+                let target_prefix = ApiV2::get_txn_keyspace_prefix(target_keyspace_id);
+                ([target_prefix, inner_key].concat(), v.clone())
+            })
+            .collect::<HashMap<_, _>>();
+        self.0 = inner;
     }
 }
 

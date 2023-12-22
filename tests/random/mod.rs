@@ -21,11 +21,11 @@ use http::{Request, StatusCode, Uri};
 use hyper::Body;
 use kvproto::{metapb::Store, pdpb::CheckPolicy};
 use pd_client::PdClient;
-use rand::{prelude::SliceRandom, Rng, RngCore};
+use rand::{prelude::SliceRandom, rngs::ThreadRng, Rng, RngCore};
 use security::SecurityConfig;
 use test_cloud_server::{
     client::{ClusterClient, ClusterTxnClient},
-    keyspace::{ClusterKeyspaceClient, KeyspaceManager},
+    keyspace::{ClusterKeyspaceClient, KeyspaceLockHelper, KeyspaceManager},
     scheduler::Scheduler,
     try_wait, ServerCluster,
 };
@@ -468,6 +468,8 @@ pub(crate) fn spawn_keyspace_write(
             };
 
             {
+                // Avoid write to keyspace during creating.
+                let _manager_guard = client.keyspace_manager().read();
                 let lock = client.keyspace_manager().get_keyspace_lock(keyspace_id);
                 let guard = lock.try_shared_lock();
                 if guard.is_none() {
@@ -509,43 +511,48 @@ pub fn spawn_create_keyspace(
     keyspace_manager: KeyspaceManager,
     initial_table_count: usize,
     timeout: Duration,
+    runtime: Arc<tokio::runtime::Runtime>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut rng = rand::thread_rng();
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
             sleep(Duration::from_secs(rng.gen_range(0..5)));
+            let _guard = runtime.block_on(keyspace_manager.write());
 
-            let _guard = keyspace_manager.lock();
-
-            let max_keyspace = keyspace_manager.max_keyspace_id().unwrap();
-            let new_keyspace = rng.gen_range(max_keyspace + 1..=max_keyspace + 3);
-
-            must_split_region_for_keyspace(&pd_client, new_keyspace);
-            // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
-            // Note that the new keyspace will has less chance to be written.
-            keyspace_manager.create_keyspaces(
-                &[new_keyspace],
-                DEFAULT_INNER_KEY_OFFSET,
+            let _ = create_new_keyspace(
+                &pd_client,
+                &keyspace_manager,
                 initial_table_count,
-                None,
+                &mut rng,
+                false,
             );
-
-            KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            TABLE_COUNTER.fetch_add(initial_table_count, Ordering::Relaxed);
         }
         info!("create keyspace thread exit");
     })
 }
 
-fn create_empty_keyspace(pd_client: Arc<TestPdClient>, keyspace_manager: KeyspaceManager) -> u32 {
-    let _guard = keyspace_manager.lock();
+fn create_new_keyspace(
+    pd_client: &Arc<TestPdClient>,
+    keyspace_manager: &KeyspaceManager,
+    initial_table_count: usize,
+    rng: &mut ThreadRng,
+    with_locked: bool,
+) -> (u32, Option<KeyspaceLockHelper>) {
     let max_keyspace = keyspace_manager.max_keyspace_id().unwrap();
-    let new_keyspace = max_keyspace + 1;
+    let new_keyspace = rng.gen_range(max_keyspace + 1..=max_keyspace + 3);
+    must_split_region_for_keyspace(pd_client, new_keyspace);
+    let lock_helpers = keyspace_manager.create_keyspaces(
+        &[new_keyspace],
+        DEFAULT_INNER_KEY_OFFSET,
+        initial_table_count,
+        None,
+        with_locked,
+    );
+    KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    TABLE_COUNTER.fetch_add(initial_table_count, Ordering::Relaxed);
 
-    must_split_region_for_keyspace(&pd_client, new_keyspace);
-    keyspace_manager.create_keyspaces(&[new_keyspace], DEFAULT_INNER_KEY_OFFSET, 0, None);
-    new_keyspace
+    (new_keyspace, lock_helpers.map(|mut l| l.swap_remove(0)))
 }
 
 fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32) {
