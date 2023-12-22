@@ -7,11 +7,18 @@ use bytes::Buf;
 use collections::HashSet;
 use kvengine::{Engine, Shard, ShardMeta};
 use kvenginepb::ChangeSet;
-use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb};
+use kvproto::{
+    metapb,
+    raft_cmdpb::{CustomRequest, RaftCmdRequest},
+    raft_serverpb::{self, RegionLocalState},
+};
 use protobuf::Message;
 use raft_proto::eraftpb;
 use raftstore::store::metrics::BLACKLIST_REGION_GAUGE;
-use rfengine::{raft_state_key, region_state_key, WriteBatch, KV_ENGINE_META_KEY, STORE_IDENT_KEY};
+use rfengine::{
+    load_store_ident, raft_state_key, region_state_key, RfEngine, WriteBatch, KV_ENGINE_META_KEY,
+    TRUNCATE_ALL_INDEX,
+};
 use slog_global::info;
 use tikv_util::warn;
 
@@ -27,6 +34,7 @@ pub struct RecoverHandler {
     region_peer_map: Arc<HashMap<u64, u64>>,
     black_list: Option<BlackList>,
     contained_region_ids: Option<HashSet<u64>>,
+    files_in_blacklist: Vec<u64>,
 }
 
 pub const BLACK_LIST_FILE: &str = "black_list_file";
@@ -92,6 +100,7 @@ impl RecoverHandler {
             region_peer_map,
             black_list: None,
             contained_region_ids: None,
+            files_in_blacklist: vec![],
         }
     }
 
@@ -161,14 +170,6 @@ impl RecoverHandler {
         }
         Ok(())
     }
-}
-
-fn load_store_ident(rf_engine: &rfengine::RfEngine) -> Option<raft_serverpb::StoreIdent> {
-    let val = rf_engine.get_state(0, STORE_IDENT_KEY);
-    val.as_ref()?;
-    let mut ident = raft_serverpb::StoreIdent::new();
-    ident.merge_from_bytes(val.unwrap().chunk()).unwrap();
-    Some(ident)
 }
 
 impl kvengine::RecoverHandler for RecoverHandler {
@@ -275,27 +276,83 @@ impl kvengine::MetaIterator for RecoverHandler {
     {
         let mut wb = WriteBatch::new();
         let region_to_peers = self.rf_engine.get_region_peer_map();
-        for (_, peer_id) in region_to_peers {
+        let destroy_peer = |rf: &RfEngine,
+                            mut region_local_state: RegionLocalState,
+                            wb: &mut WriteBatch,
+                            region_id,
+                            peer_id,
+                            shard_ver| {
+            rf.iterate_peer_states(peer_id, false, |k, _| {
+                wb.set_state(peer_id, region_id, k, &[]);
+            });
+            region_local_state.state = raft_serverpb::PeerState::Tombstone;
+            let region_state_val = region_local_state.write_to_bytes().unwrap();
+            let region_state_key = region_state_key(shard_ver);
+            wb.set_state(peer_id, region_id, &region_state_key, &region_state_val);
+            wb.truncate_raft_log(peer_id, region_id, TRUNCATE_ALL_INDEX);
+        };
+        for (region_id, peer_id) in region_to_peers {
             if let Some(val) = self.rf_engine.get_state(peer_id, KV_ENGINE_META_KEY) {
                 let mut cs = kvenginepb::ChangeSet::new();
                 if let Err(e) = cs.merge_from_bytes(&val) {
                     return Err(kvengine::Error::ErrOpen(e.to_string()));
                 }
+                assert_eq!(region_id, cs.shard_id);
+
+                let store_id = self.engine_id();
+                let region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver)
+                    .unwrap_or_else(|| {
+                        tikv_util::set_current_region(region_id);
+                        panic!(
+                            "{}:{}:{} failed to get region state, state key {:?}",
+                            store_id,
+                            region_id,
+                            cs.shard_ver,
+                            region_state_key(cs.shard_ver),
+                        );
+                    });
+
+                // Check if the store exists in the region peers. The peer may be already
+                // removed in region local state, but not destroyed yet. It's safe to destroy
+                // it.
+                if !region_local_state
+                    .get_region()
+                    .get_peers()
+                    .iter()
+                    .any(|p| p.get_store_id() == store_id)
+                {
+                    warn!(
+                        "store {} not found in region peers {:?}, set it to tombstone",
+                        store_id,
+                        region_local_state.get_region()
+                    );
+                    destroy_peer(
+                        &self.rf_engine,
+                        region_local_state,
+                        &mut wb,
+                        region_id,
+                        peer_id,
+                        cs.shard_ver,
+                    );
+                    info!("destroy stale region {}", region_id);
+                    continue;
+                }
                 if let Some(contained_region_ids) = self.contained_region_ids.as_mut() {
-                    if !contained_region_ids.contains(&cs.shard_id) {
-                        warn!("region {} removed by pd", cs.shard_id);
-                        let region_id = cs.shard_id;
+                    if !contained_region_ids.contains(&region_id) {
+                        warn!("region {} removed by pd", region_id);
                         self.rf_engine.iterate_peer_states(peer_id, false, |k, _| {
                             wb.set_state(peer_id, region_id, k, &[]);
                         });
-                        let mut region_local_state =
-                            load_region_state(&self.rf_engine, peer_id, cs.shard_ver).unwrap();
-                        region_local_state.state = raft_serverpb::PeerState::Tombstone;
-                        let region_state_val = region_local_state.write_to_bytes().unwrap();
-                        let region_state_key = region_state_key(cs.shard_ver);
-                        wb.set_state(peer_id, region_id, &region_state_key, &region_state_val);
-                        wb.truncate_raft_log(peer_id, region_id, u64::MAX);
-                        info!("destroy removed region {:?}", region_local_state);
+
+                        destroy_peer(
+                            &self.rf_engine,
+                            region_local_state,
+                            &mut wb,
+                            region_id,
+                            peer_id,
+                            cs.shard_ver,
+                        );
+                        info!("destroy removed region {}", region_id);
                         continue;
                     }
                 }
@@ -307,6 +364,16 @@ impl kvengine::MetaIterator for RecoverHandler {
                         snap.get_outer_end(),
                     ) {
                         warn!("region {} blocked by black list", cs.shard_id);
+                        // Collect all file ids for blacklisted region.
+                        snap.get_l0_creates().iter().for_each(|f| {
+                            self.files_in_blacklist.push(f.get_id());
+                        });
+                        snap.get_table_creates().iter().for_each(|f| {
+                            self.files_in_blacklist.push(f.get_id());
+                        });
+                        snap.get_blob_creates().iter().for_each(|f| {
+                            self.files_in_blacklist.push(f.get_id());
+                        });
                         continue;
                     }
                 }
@@ -319,7 +386,32 @@ impl kvengine::MetaIterator for RecoverHandler {
         Ok(())
     }
 
+    fn take_files_in_blacklist(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.files_in_blacklist)
+    }
+
     fn engine_id(&self) -> u64 {
         self.store_id
     }
+}
+
+pub fn apply_custom_log_in_recover(
+    engine: &Engine,
+    store_id: u64,
+    shard: &Arc<Shard>,
+    region_meta: metapb::Region,
+    custom_req: CustomRequest,
+) -> crate::errors::Result<()> {
+    let custom = CustomRaftLog::new_from_data(custom_req.get_data());
+    let applied_index = shard.get_write_sequence();
+    let mut ctx = ApplyContext::new(engine.clone(), None);
+    let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
+    let apply_state = RaftApplyState::new(applied_index, applied_index_term);
+
+    let snap = shard.new_snap_access();
+    let mut applier = Applier::new_for_recover(store_id, region_meta, snap, apply_state);
+    ctx.exec_log_index = applied_index + 1;
+    ctx.exec_log_term = applied_index_term;
+    let _ = applier.exec_custom_log(&mut ctx, &custom)?;
+    Ok(())
 }

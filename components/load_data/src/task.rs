@@ -1,13 +1,13 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs,
     io::Write,
     mem,
     ops::Deref,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -41,6 +41,9 @@ use tikv_util::{
 };
 
 use crate::{
+    check_point_storage::{
+        LoadDataCheckPointCtx, LoadDataWorkerState, LocalFileCheckPointStorage, LocalFileInfo,
+    },
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
 };
@@ -49,9 +52,10 @@ const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
+const DEFAULT_ENABLE_CHECK_POINT: bool = false;
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
-const FLUSH_FILE_CONCURRENCY: usize = 8;
+const FLUSH_FILE_CONCURRENCY: usize = 4;
 const CREATE_FILE_CONCURRENCY: usize = 32;
 const INGEST_CONCURRENCY: usize = 4;
 
@@ -73,26 +77,68 @@ pub struct LoadTaskWorker {
     reader_errs: Vec<Error>,
     scheduler: LoadTaskScheduler,
     receiver: Receiver<LoadTaskMsg>,
-    handled_chunks: HashSet<u64>,
+    unhandled_readers: Vec<UnhandledReader>,
     cached_file_ids: Vec<u64>,
-    file_tx: Sender<Result<KvPairsReader>>,
-    file_rx: Receiver<Result<KvPairsReader>>,
+    file_tx: Sender<UnhandledReader>,
+    file_rx: Receiver<UnhandledReader>,
+    check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
+}
+
+pub struct UnhandledReader {
+    pub reader: Result<KvPairsReader>,
+    pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+    pub file_idx: usize, // used to keep readers in order as kv pairs are flush asynchronously.
+    pub path: PathBuf,   // It is recorded in checkpoint, and used to recover the reader.
+    pub kv_count: usize, // It is recorded in checkpoint, and used to recover the reader.
 }
 
 pub enum LoadTaskMsg {
     AddChunk {
+        writer_id: u64,
         chunk_id: u64,
         chunk_data: Bytes,
+        cb: Box<dyn FnOnce(PutChunkResult) + Send>,
     },
     Build {
-        chunk_ids: Vec<u64>,
         compression_type: u8,
+    },
+    Flush {
+        cb: Box<dyn FnOnce(FlushResult) + Send>,
     },
     Cleanup,
     QueryUnhandledChunks {
-        chunk_ids: Vec<u64>,
-        cb: Box<dyn FnOnce(Vec<u64>) + Send>,
+        chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+        cb: Box<dyn FnOnce(HashMap<u64, u64>) + Send>,
     },
+}
+
+#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct WritersStates {
+    pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+    pub flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct PutChunkResult {
+    pub handled_chunk_id: u64,
+    pub flushed_chunk_id: u64,
+    pub canceled: bool,
+    pub finished: bool,
+    pub error: String,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct FlushResult {
+    pub flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+    pub canceled: bool,
+    pub finished: bool,
+    pub error: String,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone)]
@@ -109,12 +155,13 @@ pub struct LoadTaskStates {
     pub duplicated_entries: Vec<DuplicateEntry>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct LoadDataConfig {
     pub block_size: usize,
     pub sst_file_size: usize,
     pub region_size: usize,
     pub coarse_split_size: usize,
+    pub enable_check_point: bool,
 }
 
 impl Default for LoadDataConfig {
@@ -124,6 +171,7 @@ impl Default for LoadDataConfig {
             sst_file_size: DEFAULT_SST_FILE_SIZE,
             region_size: DEFAULT_REGION_SIZE,
             coarse_split_size: DEFAULT_COARSE_SPLIT_SIZE,
+            enable_check_point: DEFAULT_ENABLE_CHECK_POINT,
         }
     }
 }
@@ -138,7 +186,7 @@ pub struct LoadDataContext {
     pub master_key: MasterKey,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct TaskContext {
     pub task_id: String,
     pub start_ts: u64,
@@ -152,15 +200,34 @@ pub struct TaskContext {
 pub struct LoadTaskScheduler {
     pub sender: Sender<LoadTaskMsg>,
     pub states: Arc<Mutex<LoadTaskStates>>,
+    pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
+    pub check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
 }
 
 impl LoadTaskScheduler {
     pub fn cancel(&self, err: String) {
         warn!("canceled {}", err);
         let mut states = self.states.lock().unwrap();
+        self.check_point_store
+            .lock()
+            .unwrap()
+            .clean_check_point_data();
         states.canceled = true;
         states.error = err;
+    }
+
+    pub fn check_task_thread_finished(&self) {
+        let thread_finished = self
+            .thread_handle
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_finished();
+        if thread_finished {
+            self.cancel("task thread finished unexpectedly".to_string());
+        }
     }
 
     pub fn is_canceled(&self) -> bool {
@@ -204,11 +271,50 @@ impl LoadTaskScheduler {
         states.flushed_files = flushed_files;
     }
 
+    pub(crate) fn get_handled_chunks(&self) -> HashMap<u64, u64> {
+        let writers = self.writers.lock().unwrap();
+        writers.handled_chunk_ids.clone()
+    }
+
+    pub(crate) fn get_flushed_chunks(&self) -> HashMap<u64, u64> {
+        let writers = self.writers.lock().unwrap();
+        writers.flushed_chunk_ids.clone()
+    }
+
+    pub fn get_handled_chunk(&self, writer_id: &u64) -> u64 {
+        let writers = self.writers.lock().unwrap();
+        *writers.handled_chunk_ids.get(writer_id).unwrap_or(&0)
+    }
+
+    pub fn get_flushed_chunk(&self, writer_id: &u64) -> u64 {
+        let writers = self.writers.lock().unwrap();
+        *writers.flushed_chunk_ids.get(writer_id).unwrap_or(&0)
+    }
+
+    pub(crate) fn update_handled_chunk(&self, writer_id: u64, chunk_id: u64) {
+        let mut writers = self.writers.lock().unwrap();
+        let handled_chunk_id = writers.handled_chunk_ids.entry(writer_id).or_insert(0);
+        assert!(*handled_chunk_id == chunk_id - 1);
+        *handled_chunk_id = chunk_id;
+    }
+
+    pub(crate) fn update_flushed_chunk(&self, writer_id: u64, chunk_id: u64) {
+        let mut writers = self.writers.lock().unwrap();
+        let flushed_chunk_id = writers.flushed_chunk_ids.entry(writer_id).or_insert(0);
+        assert!(*flushed_chunk_id <= chunk_id);
+        *flushed_chunk_id = chunk_id;
+        let states = self.states.lock().unwrap();
+        debug!(
+            "{} update flushed chunk by writer_id:{},chunk_id:{}",
+            states.task_id, writer_id, chunk_id
+        )
+    }
+
     pub fn set_thread_handle(&mut self, thread_handle: std::thread::JoinHandle<()>) {
         self.thread_handle = Some(Arc::new(Mutex::new(thread_handle)))
     }
 
-    pub async fn query_unhandled_chunks(&self, chunk_ids: Vec<u64>) -> Vec<u64> {
+    pub async fn query_unhandled_chunks(&self, chunk_ids: HashMap<u64, u64>) -> HashMap<u64, u64> {
         let (cb, fut) = tikv_util::future::paired_future_callback();
         self.sender
             .send(LoadTaskMsg::QueryUnhandledChunks { chunk_ids, cb })
@@ -218,17 +324,48 @@ impl LoadTaskScheduler {
 }
 
 impl LoadTaskWorker {
-    pub fn new(config: LoadDataConfig, context: LoadDataContext, task_ctx: TaskContext) -> Self {
+    pub fn new(
+        config: LoadDataConfig,
+        context: LoadDataContext,
+        task_ctx: TaskContext,
+        check_point_ctx: LoadDataCheckPointCtx,
+    ) -> Self {
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let mut states = LoadTaskStates::default();
+        let mut writers = WritersStates::default();
+        let mut file_idx = 0;
+        if check_point_ctx.get_is_recover()
+            && check_point_ctx.get_state() > LoadDataWorkerState::InitTask
+        {
+            writers.flushed_chunk_ids = check_point_ctx.get_flushed_chunk_ids();
+            writers.handled_chunk_ids = check_point_ctx.get_flushed_chunk_ids();
+            file_idx = check_point_ctx.get_flushed_file_idx() + 1;
+            info!(
+                "{} [check point] recover: writers.flushed_chunk_ids:{:?},writers.handled_chunk_ids:{:?},file_idx:{}",
+                task_ctx.task_id, writers.flushed_chunk_ids, writers.handled_chunk_ids, file_idx
+            );
+        }
+
+        // Init checkpoint info.
+        let mut check_point_store =
+            LocalFileCheckPointStorage::new(check_point_ctx.clone()).unwrap();
+        if !check_point_ctx.get_is_recover() {
+            check_point_store.flush_check_point_ctx().unwrap();
+            check_point_store.print_log();
+        }
+        let check_point_store_arc = Arc::new(Mutex::new(check_point_store));
+
         states.task_id = task_ctx.task_id.clone();
         let scheduler = LoadTaskScheduler {
             sender,
             states: Arc::new(Mutex::new(states)),
+            writers: Arc::new(Mutex::new(writers)),
             thread_handle: None,
+            check_point_store: Arc::clone(&check_point_store_arc),
         };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
+
         Self {
             config,
             ctx: context,
@@ -236,15 +373,16 @@ impl LoadTaskWorker {
             task_dir,
             kv_pairs: vec![],
             in_mem_size: 0,
-            file_idx: 0,
+            file_idx,
             readers: vec![],
             reader_errs: vec![],
             scheduler,
             receiver,
-            handled_chunks: Default::default(),
+            unhandled_readers: vec![],
             cached_file_ids: vec![],
             file_tx,
             file_rx,
+            check_point_store: Arc::clone(&check_point_store_arc),
         }
     }
 
@@ -253,10 +391,12 @@ impl LoadTaskWorker {
         while let Ok(msg) = self.receiver.recv() {
             match msg {
                 LoadTaskMsg::AddChunk {
+                    writer_id,
                     chunk_id,
                     chunk_data,
+                    cb,
                 } => {
-                    let res = self.handle_add_chunk(chunk_id, chunk_data);
+                    let res = self.handle_add_chunk(writer_id, chunk_id, chunk_data, cb);
                     if res.is_err() || !self.reader_errs.is_empty() {
                         let err_msg = if let Err(e) = res {
                             e.to_string()
@@ -264,16 +404,28 @@ impl LoadTaskWorker {
                             self.reader_errs.first().unwrap().to_string()
                         };
                         self.scheduler.cancel(err_msg);
-                        let remained = self.file_idx - self.reader_errs.len() - self.readers.len();
-                        for _ in 0..remained {
-                            self.recv_reader();
+                        if self.file_idx > self.reader_errs.len() + self.readers.len() {
+                            let recv_count = self.file_idx
+                                - self.reader_errs.len()
+                                - self.readers.len()
+                                - self.unhandled_readers.len();
+                            let check_point_store_mutex = Arc::clone(&self.check_point_store);
+                            let mut check_point_store_guard =
+                                check_point_store_mutex.lock().unwrap();
+                            let recv_res =
+                                self.recv_reader(recv_count, &mut check_point_store_guard);
+                            if recv_res.is_err() || !self.reader_errs.is_empty() {
+                                let err_msg = if let Err(recv_err) = recv_res {
+                                    recv_err.to_string()
+                                } else {
+                                    self.reader_errs.first().unwrap().to_string()
+                                };
+                                self.scheduler.cancel(err_msg);
+                            }
                         }
                     }
                 }
-                LoadTaskMsg::Build {
-                    chunk_ids,
-                    compression_type,
-                } => {
+                LoadTaskMsg::Build { compression_type } => {
                     if self.scheduler.is_canceled() {
                         warn!("task {} is canceled, do not build", self.task_ctx.task_id);
                         continue;
@@ -282,10 +434,38 @@ impl LoadTaskWorker {
                         warn!("task {} is finished, skip build", self.task_ctx.task_id);
                         continue;
                     }
-                    if let Err(err) = self.build(chunk_ids, compression_type) {
+                    if let Err(err) = self.build(compression_type) {
                         error!("build failed {:?}", err);
                         self.scheduler.cancel(err.to_string());
                     }
+                    continue;
+                }
+                LoadTaskMsg::Flush { cb } => {
+                    let mut flush_res = FlushResult::default();
+                    if self.scheduler.is_canceled() {
+                        warn!("task {} is canceled, do not build", self.task_ctx.task_id);
+                        flush_res.canceled = true;
+                        flush_res.error = self.scheduler.error_msg();
+                        cb(flush_res);
+                        continue;
+                    }
+                    if self.scheduler.is_finished() {
+                        warn!("task {} is finished, skip flush", self.task_ctx.task_id);
+                        flush_res.finished = true;
+                        flush_res.error = self.scheduler.error_msg();
+                        flush_res.flushed_chunk_ids = self.scheduler.get_flushed_chunks();
+                        cb(flush_res);
+                        continue;
+                    }
+                    let check_point_store_mutex = Arc::clone(&self.check_point_store);
+                    let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
+                    if let Err(err) = self.flush(&mut check_point_store_guard) {
+                        error!("flush failed {:?}", err);
+                        self.scheduler.cancel(err.to_string());
+                    }
+                    flush_res.error = self.scheduler.error_msg();
+                    flush_res.flushed_chunk_ids = self.scheduler.get_flushed_chunks();
+                    cb(flush_res);
                     continue;
                 }
                 LoadTaskMsg::Cleanup => {
@@ -293,8 +473,13 @@ impl LoadTaskWorker {
                     return;
                 }
                 LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
-                    chunk_ids.drain_filter(|x| self.handled_chunks.contains(x));
-                    cb(chunk_ids);
+                    let mut res: HashMap<u64, u64> = HashMap::new();
+                    for (writer_id, chunk_id) in chunk_ids.drain() {
+                        if self.scheduler.get_flushed_chunk(&writer_id) < chunk_id {
+                            res.insert(writer_id, chunk_id);
+                        }
+                    }
+                    cb(res);
                 }
             }
         }
@@ -304,34 +489,8 @@ impl LoadTaskWorker {
         self.scheduler.clone()
     }
 
-    pub(crate) fn handle_add_chunk(&mut self, chunk_id: u64, chunk_data: Bytes) -> Result<()> {
-        info!("handle add chunk {}, len {}", chunk_id, chunk_data.len());
-        if self.handled_chunks.contains(&chunk_id) {
-            warn!(
-                "{} skip duplicated chunk {}",
-                self.task_ctx.task_id, chunk_id
-            );
-            return Ok(());
-        }
-        if self.scheduler.is_canceled() {
-            warn!(
-                "task {} is canceled, skip add chunk {}",
-                self.task_ctx.task_id, chunk_id
-            );
-            return Ok(());
-        }
-        if self.scheduler.is_finished() {
-            warn!(
-                "task {} is finished, skip add chunk {}",
-                self.task_ctx.task_id, chunk_id
-            );
-            return Ok(());
-        }
-        self.handled_chunks.insert(chunk_id);
-
+    pub fn set_inner_key_off_and_encrytion_key(&mut self, first_key: Bytes) -> Result<()> {
         if self.task_ctx.inner_key_off.is_none() {
-            let key_len = (&chunk_data[0..]).get_u16_le();
-            let first_key = chunk_data.slice(2..2 + key_len as usize);
             let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
                 self.ctx.pd.clone(),
                 first_key.chunk(),
@@ -347,6 +506,87 @@ impl LoadTaskWorker {
                         .decrypt_encryption_key(&exported_key)
                         .unwrap()
                 });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handle_add_chunk(
+        &mut self,
+        writer_id: u64,
+        chunk_id: u64,
+        chunk_data: Bytes,
+        cb: Box<dyn FnOnce(PutChunkResult) + Send>,
+    ) -> Result<()> {
+        info!(
+            "{} handle add chunk {} with len {} for writer {}",
+            self.task_ctx.task_id,
+            chunk_id,
+            chunk_data.len(),
+            writer_id
+        );
+        let handled_chunk_id = self.scheduler.get_handled_chunk(&writer_id);
+        let flushed_chunk_id = self.scheduler.get_flushed_chunk(&writer_id);
+        let mut put_chunk_res = PutChunkResult {
+            handled_chunk_id,
+            flushed_chunk_id,
+            canceled: self.scheduler.is_canceled(),
+            finished: self.scheduler.is_finished(),
+            error: self.scheduler.error_msg(),
+        };
+        if self.scheduler.is_canceled() {
+            warn!(
+                "{} is canceled, skip add chunk {}",
+                self.task_ctx.task_id, chunk_id
+            );
+            cb(put_chunk_res);
+            return Ok(());
+        }
+        if self.scheduler.is_finished() {
+            warn!(
+                "{} is finished, skip add chunk {}",
+                self.task_ctx.task_id, chunk_id
+            );
+            cb(put_chunk_res);
+            return Ok(());
+        }
+
+        if chunk_data.is_empty() {
+            warn!(
+                "{} skip add chunk, chunk {} is empty for writer {}",
+                self.task_ctx.task_id, chunk_id, writer_id
+            );
+            cb(put_chunk_res);
+            return Ok(());
+        }
+        if handled_chunk_id != chunk_id - 1 {
+            warn!(
+                "{} skip chunk {} for writer {}, expect chunk {}",
+                self.task_ctx.task_id,
+                chunk_id,
+                writer_id,
+                handled_chunk_id + 1
+            );
+            put_chunk_res.error = format!(
+                "skip chunk {} for writer {}, expect chunk {}",
+                chunk_id,
+                writer_id,
+                handled_chunk_id + 1
+            );
+            cb(put_chunk_res);
+            return Ok(());
+        }
+        self.scheduler.update_handled_chunk(writer_id, chunk_id);
+        put_chunk_res.handled_chunk_id = chunk_id;
+        // call `cb` early to avoid waiting for flush
+        cb(put_chunk_res);
+
+        if self.task_ctx.inner_key_off.is_none() {
+            let key_len = (&chunk_data[0..]).get_u16_le();
+            let first_key = chunk_data.slice(2..2 + key_len as usize);
+            self.set_inner_key_off_and_encrytion_key(first_key.clone())?;
+            let check_point_store_mutex = Arc::clone(&self.check_point_store);
+            let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
+            check_point_store_guard.update_first_key(first_key)?;
         }
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let mut offset = 0;
@@ -376,40 +616,110 @@ impl LoadTaskWorker {
             self.kv_pairs.push(KvPair::new(inner_key, val));
             self.in_mem_size += 2 + key_len as usize + 4 + val_len as usize;
         }
+
+        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+        let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
         if self.in_mem_size > self.ctx.max_in_mem_size {
-            info!(
-                "{} flush to local file on in_mem_size {}",
-                self.task_ctx.task_id, self.in_mem_size
-            );
-            let kv_pairs = mem::take(&mut self.kv_pairs);
-            let tx = self.file_tx.clone();
-            let task_ctx = self.task_ctx.clone();
-            let file_path = self.file_path(self.file_idx);
-            let in_mem_size = self.in_mem_size;
-            self.file_idx += 1;
-            self.scheduler.set_flushed_files(self.file_idx);
-            std::thread::spawn(move || {
-                let res = flush_to_local_file(kv_pairs, task_ctx, file_path, in_mem_size);
-                tx.send(res).unwrap();
-            });
-            if self.file_idx > self.readers.len() + self.reader_errs.len() + FLUSH_FILE_CONCURRENCY
+            self.flush_mem_buf();
+            if self.file_idx
+                > self.readers.len()
+                    + self.reader_errs.len()
+                    + self.unhandled_readers.len()
+                    + FLUSH_FILE_CONCURRENCY
             {
-                self.recv_reader();
+                self.recv_reader(1, &mut check_point_store_guard)?;
             }
             self.in_mem_size = 0;
         }
+        self.try_recv_reader(&mut check_point_store_guard)?;
         Ok(())
     }
 
-    fn recv_reader(&mut self) {
-        match self.file_rx.recv().unwrap() {
-            Err(err) => {
-                self.reader_errs.push(err);
-            }
-            Ok(reader) => {
-                self.readers.push(reader);
+    fn handle_readers(
+        &mut self,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
+    ) -> Result<()> {
+        self.unhandled_readers
+            .sort_by(|a, b| a.file_idx.cmp(&b.file_idx));
+
+        let handled_file_idx = self.readers.len() + self.reader_errs.len();
+        let mut need_handled = self.unhandled_readers.len();
+        for (idx, unhandled_reader) in self.unhandled_readers.iter().enumerate() {
+            assert!(unhandled_reader.file_idx >= handled_file_idx + idx);
+            if unhandled_reader.file_idx > handled_file_idx + idx {
+                need_handled = idx;
+                break;
             }
         }
+        debug!("received need handle {} readers", need_handled);
+        if need_handled == 0 {
+            return Ok(());
+        }
+        let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
+        let mut max_file_idx = 0;
+        let mut local_file_infos = vec![];
+        for mut unhandled_reader in self.unhandled_readers.drain(0..need_handled) {
+            match unhandled_reader.reader {
+                Ok(reader) => {
+                    self.readers.push(reader);
+                    handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
+                }
+                Err(err) => {
+                    let err_str = err.to_string();
+                    self.reader_errs
+                        .push(Error::HandleReaderError(err_str.clone()));
+                    return Err(Error::HandleReaderError(err_str));
+                }
+            }
+            if max_file_idx < unhandled_reader.file_idx {
+                max_file_idx = unhandled_reader.file_idx;
+            }
+            local_file_infos.push(LocalFileInfo {
+                path: unhandled_reader.path,
+                kv_count: unhandled_reader.kv_count,
+            })
+        }
+        for (writer_id, chunk_id) in handled_chunk_ids.clone() {
+            self.scheduler.update_flushed_chunk(writer_id, chunk_id);
+        }
+
+        // Due to flush is async,
+        // we need to update handled_chunk_ids and max_file_idx in handle_readers,
+        // to make sure the value of handled_chunk_ids and max_file_idx are always
+        // increasing.
+        check_point_store_guard.update_flushed_info(
+            handled_chunk_ids,
+            max_file_idx,
+            local_file_infos,
+        )?;
+
+        info!("{} handle {} readers", self.task_ctx.task_id, need_handled);
+        Ok(())
+    }
+
+    fn try_recv_reader(
+        &mut self,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
+    ) -> Result<()> {
+        while let Ok(reader) = self.file_rx.try_recv() {
+            self.unhandled_readers.push(reader);
+        }
+        self.handle_readers(check_point_store_guard)?;
+        Ok(())
+    }
+
+    fn recv_reader(
+        &mut self,
+        mut recv_count: usize,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
+    ) -> Result<()> {
+        while recv_count != 0 {
+            let reader = self.file_rx.recv().unwrap();
+            self.unhandled_readers.push(reader);
+            recv_count -= 1;
+        }
+        self.handle_readers(check_point_store_guard)?;
+        Ok(())
     }
 
     fn alloc_file_id(&mut self) -> Result<u64> {
@@ -437,45 +747,165 @@ impl LoadTaskWorker {
         }
     }
 
-    fn build(&mut self, chunk_ids: Vec<u64>, compression_type: u8) -> Result<()> {
-        for id in chunk_ids {
-            if !self.handled_chunks.contains(&id) {
-                return Err(Error::CheckError(format!(
-                    "{} chunk {} is not handled",
-                    self.task_ctx.task_id, id
-                )));
-            }
+    // Recover readers from checkpoint.
+    fn recover_readers(&mut self, check_point_ctx: LoadDataCheckPointCtx) {
+        let paths = check_point_ctx.get_local_file_infos();
+        for local_file_info in paths.iter() {
+            let reader = reload_reader(local_file_info, self.task_ctx.clone());
+            self.readers.push(reader);
         }
-        while self.readers.len() + self.reader_errs.len() < self.file_idx {
-            self.recv_reader();
+    }
+
+    fn build(&mut self, compression_type: u8) -> Result<()> {
+        info!("{} start build.", self.task_ctx.task_id);
+
+        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+        let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
+
+        // to be compatible with old remote backend, we need to flush all kv pairs
+        // before build. TODO: remove it after all remote backend upgraded.
+        self.flush(&mut check_point_store_guard)?;
+
+        let mut sst_metas = vec![];
+
+        if check_point_store_guard.get_state() < LoadDataWorkerState::BuildingSst {
+            check_point_store_guard.update_build_msg(compression_type)?;
+        }
+
+        if check_point_store_guard.get_state() == LoadDataWorkerState::BuildingSst {
+            // Begin to build sst.
+            self.build_sst(
+                &mut check_point_store_guard,
+                &mut sst_metas,
+                compression_type,
+            )?;
+            check_point_store_guard
+                .flush_check_point_ctx_with_state(LoadDataWorkerState::IngestingSst)?;
+        }
+
+        // Begin ingest sst.
+        if check_point_store_guard.get_state() == LoadDataWorkerState::IngestingSst {
+            if check_point_store_guard.check_point_ctx.get_is_recover() {
+                sst_metas = check_point_store_guard.get_sst_meta();
+            }
+            let res = self.ingest(
+                sst_metas,
+                check_point_store_guard
+                    .check_point_ctx
+                    .get_duplicated_entries(),
+                &mut check_point_store_guard,
+            );
+            info!("{} ingest end.", self.task_ctx.task_id);
+            return res;
+        }
+        Ok(())
+    }
+
+    fn flush_mem_buf(&mut self) {
+        info!(
+            "{} flush to local file on in_mem_size {}",
+            self.task_ctx.task_id, self.in_mem_size
+        );
+        let kv_pairs = mem::take(&mut self.kv_pairs);
+        let kv_count = kv_pairs.len();
+        let tx = self.file_tx.clone();
+        let task_ctx = self.task_ctx.clone();
+        let file_path = self.file_path(self.file_idx);
+        let in_mem_size = self.in_mem_size;
+        let handled_chunk_ids = self.scheduler.get_handled_chunks();
+        let file_idx = self.file_idx;
+        self.file_idx += 1;
+        self.scheduler.set_flushed_files(self.file_idx);
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let task_id = task_ctx.task_id.clone();
+            let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size);
+            info!(
+                "{} flush to local file {} takes {:?}",
+                task_id,
+                file_idx,
+                start.saturating_elapsed()
+            );
+            tx.send(UnhandledReader {
+                reader: res,
+                handled_chunk_ids,
+                file_idx,
+                path: file_path.clone(),
+                kv_count,
+            })
+            .unwrap();
+        });
+    }
+
+    fn flush(
+        &mut self,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
+    ) -> Result<()> {
+        if !self.reader_errs.is_empty() {
+            return Err(self.reader_errs.pop().unwrap());
+        }
+
+        if !self.kv_pairs.is_empty() {
+            self.flush_mem_buf();
+        }
+        if self.readers.len() + self.reader_errs.len() < self.file_idx {
+            let recv_count = self.file_idx
+                - self.readers.len()
+                - self.reader_errs.len()
+                - self.unhandled_readers.len();
+            info!(
+                "{} still needs to receive {} readers, file_idx:{},self.readers.len():{},self.reader_errs.len():{},self.unhandled_readers.len():{}",
+                self.task_ctx.task_id,
+                recv_count,
+                self.file_idx,
+                self.readers.len(),
+                self.reader_errs.len(),
+                self.unhandled_readers.len()
+            );
+            self.recv_reader(recv_count, check_point_store_guard)?;
         }
         if !self.reader_errs.is_empty() {
             return Err(self.reader_errs.pop().unwrap());
         }
-        if !self.kv_pairs.is_empty() {
-            let kv_pairs = mem::take(&mut self.kv_pairs);
-            let reader = flush_to_local_file(
-                kv_pairs,
-                self.task_ctx.clone(),
-                self.file_path(self.file_idx),
-                self.in_mem_size,
-            )?;
-            self.readers.push(reader);
-            self.file_idx += 1;
+
+        self.in_mem_size = 0;
+        Ok(())
+    }
+
+    fn build_sst(
+        &mut self,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
+        sst_metas: &mut Vec<SstMeta>,
+        compression_type: u8,
+    ) -> Result<()> {
+        if !self.kv_pairs.is_empty() || self.readers.len() < self.file_idx {
+            debug!(
+                "{} has {} not yet flushed kv pairs, {} unhandled files",
+                self.task_ctx.task_id,
+                self.kv_pairs.len(),
+                self.file_idx - self.readers.len()
+            );
+            return Err(Error::CheckError(format!(
+                "{} has {} not yet flushed kv pairs, {} unhandled files",
+                self.task_ctx.task_id,
+                self.kv_pairs.len(),
+                self.file_idx - self.readers.len()
+            )));
         }
+
         if self.readers.is_empty() {
             info!("{} build empty data", self.task_ctx.task_id);
             self.scheduler.set_finished(vec![]);
             return Ok(());
         }
 
-        info!("{} start build", self.task_ctx.task_id);
+        info!("{} start build sst.", self.task_ctx.task_id);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
         let readers = mem::take(&mut self.readers);
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
-        let mut sst_metas = vec![];
+
         let mut errs = vec![];
         while merge_iter.valid() {
             let batch = self.read_batch(&mut merge_iter)?;
@@ -529,7 +959,9 @@ impl LoadTaskWorker {
             );
         }
         info!("{} finish build", self.task_ctx.task_id);
-        self.ingest(sst_metas, mem::take(&mut merge_iter.duplicated_entries))
+        check_point_store_guard
+            .update_build_result(sst_metas.clone(), merge_iter.duplicated_entries)?;
+        Ok(())
     }
 
     fn spawn_build_file(
@@ -585,9 +1017,14 @@ impl LoadTaskWorker {
                 .dfs
                 .create(file_id, data, opts)
                 .await
-                .map(|_| sst_meta)
+                .map(|_| sst_meta.clone())
                 .map_err(|e| Error::from(e));
             sender.send(res).unwrap();
+            debug!(
+                "{} finish dfs create sst file {:?}",
+                task_id,
+                sst_meta.clone()
+            );
         });
     }
 
@@ -679,6 +1116,7 @@ impl LoadTaskWorker {
         &mut self,
         mut sst_metas: Vec<SstMeta>,
         dup_entries: Vec<DuplicateEntry>,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
     ) -> Result<()> {
         if sst_metas.is_empty() {
             return Ok(());
@@ -715,6 +1153,8 @@ impl LoadTaskWorker {
         }
         self.scheduler.set_finished(dup_entries);
         info!("{} finished ingest", self.task_ctx.task_id);
+        check_point_store_guard
+            .flush_check_point_ctx_with_state(LoadDataWorkerState::IngestedSst)?;
         Ok(())
     }
 
@@ -851,13 +1291,37 @@ impl LoadTaskWorker {
         self.task_dir.join(format!("kv_pairs_{}", file_idx))
     }
 
-    fn init_task_dir(&self) {
-        if let Err(err) = fs::create_dir(&self.task_dir) {
-            self.scheduler.cancel(format!("{:?}", err))
+    fn init_task_dir(&mut self) {
+        if !self.task_dir.is_dir() {
+            if let Err(err) = fs::create_dir(&self.task_dir) {
+                self.scheduler.cancel(format!("{:?}", err))
+            }
+        } else {
+            if !self.config.enable_check_point {
+                return;
+            }
+
+            let check_point_store_mutex = Arc::clone(&self.check_point_store);
+            let check_point_store_guard = check_point_store_mutex.lock().unwrap();
+            if check_point_store_guard.check_point_ctx.get_is_recover() {
+                let check_point_ctx = check_point_store_guard.load_check_point_ctx();
+                info!("{} [check point] recover readers", self.task_ctx.task_id);
+                if let Err(err) =
+                    self.set_inner_key_off_and_encrytion_key(check_point_ctx.get_first_key())
+                {
+                    self.scheduler.cancel(format!("{:?}", err))
+                }
+                self.recover_readers(check_point_ctx);
+            }
         }
     }
 
     fn remove_local_files(&self) {
+        self.check_point_store
+            .lock()
+            .unwrap()
+            .clean_check_point_data();
+
         if let Err(err) = fs::remove_dir_all(&self.task_dir) {
             error!("failed to remove task {}, {:?}", self.task_ctx.task_id, err);
         } else {
@@ -1106,8 +1570,10 @@ fn flush_to_local_file(
     in_mem_size: usize,
 ) -> Result<KvPairsReader> {
     kv_pairs.sort_by(|a, b| a.key.cmp(&b.key));
+
     let file = fs::OpenOptions::new()
         .create(true)
+        .truncate(true)
         .write(true)
         .read(true)
         .open(path.as_path())?;
@@ -1148,6 +1614,33 @@ fn flush_to_local_file(
         kv_pairs.len(),
         reader,
     ))
+}
+
+fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPairsReader {
+    let file = fs::File::open(local_file_info.clone().path).unwrap();
+
+    let (method, key) = if let Some(key) = &task_ctx.encryption_key {
+        (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
+    } else {
+        (EncryptionMethod::Plaintext, "".as_bytes())
+    };
+
+    let iv = if task_ctx.encryption_key.is_some() {
+        let mut iv_buf = Vec::with_capacity(16);
+        iv_buf.put_u64(task_ctx.start_ts);
+        iv_buf.put_u64(task_ctx.commit_ts);
+        Iv::from_slice(&iv_buf).unwrap()
+    } else {
+        Iv::Empty
+    };
+
+    let reader = DecrypterReader::new(file, method, key, iv).unwrap();
+    KvPairsReader::new(
+        task_ctx.clone().start_ts,
+        task_ctx.clone().commit_ts,
+        local_file_info.kv_count,
+        reader,
+    )
 }
 
 fn verify_regions_boundary(

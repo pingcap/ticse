@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    thread::sleep,
+    thread::{self, sleep},
     time::Duration,
 };
 
@@ -49,6 +49,8 @@ use crate::{
     txnlock::lock_resolver::{LockResolver, ResolveLocksOptions},
 };
 
+const MAX_WAIT_LOCK_DURATION: Duration = Duration::from_millis(500);
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Other error {0}")]
@@ -82,6 +84,14 @@ impl RefStore {
     pub fn ingest(&mut self, other: RefStore) {
         for (k, v) in other.0 {
             self.0.insert(k, v);
+        }
+    }
+
+    pub fn destroy_range(&mut self, start: &[u8], end: &[u8]) {
+        for (k, v) in self.0.iter_mut() {
+            if k.as_slice() >= start && k.as_slice() < end {
+                *v = None;
+            }
         }
     }
 }
@@ -212,6 +222,42 @@ impl RawRegion {
     }
 }
 
+pub enum CommitAction {
+    /// Sync commit all keys.
+    SyncCommit,
+    /// Sync commit the primary key, then async commit the secondary keys.
+    /// When `delay == Duration::MAX`, the secondary keys will not be committed.
+    AsyncCommitSecondaryKeys(Duration /* delay */),
+    /// No key is committed. The transaction should be rolled back.
+    NoCommit,
+}
+
+impl Clone for ClusterClient {
+    fn clone(&self) -> Self {
+        // Do not copy region cache to reduce memory usage.
+        let make_clone = || -> Self {
+            Self {
+                pd_client: self.pd_client.clone(),
+                channels: self.channels.clone(),
+                region_ranges: Default::default(),
+                regions: Default::default(),
+                ref_store: self.ref_store.clone(),
+                max_ts: Default::default(),
+                lock_resolver: None,
+                api_version: self.api_version,
+            }
+        };
+        let mut cloned = make_clone();
+        let lock_resolver = if self.lock_resolver.is_some() {
+            Some(LockResolver::new(make_clone()))
+        } else {
+            None
+        };
+        cloned.lock_resolver = lock_resolver.map(|x| Box::new(x));
+        cloned
+    }
+}
+
 impl ClusterClient {
     pub fn get_ts(&self) -> TimeStamp {
         block_on(self.pd_client.get_tso()).unwrap()
@@ -229,6 +275,19 @@ impl ClusterClient {
     where
         F: Fn(usize) -> Vec<u8>,
     {
+        self.try_del_kv(rng, gen_key, CommitAction::SyncCommit)
+            .unwrap();
+    }
+
+    pub fn try_del_kv<F>(
+        &mut self,
+        rng: Range<usize>,
+        gen_key: F,
+        commit_action: CommitAction,
+    ) -> Result<()>
+    where
+        F: Fn(usize) -> Vec<u8>,
+    {
         let start_key = gen_key(rng.start);
         let start_ts = self.get_ts();
 
@@ -242,9 +301,17 @@ impl ClusterClient {
         let keys = mutations.iter().map(|m| m.get_key().to_vec()).collect();
         self.kv_prewrite(mutations.clone(), start_key, start_ts);
         let commit_ts = self.get_ts();
-        self.kv_commit(keys, start_ts, commit_ts);
+
+        match commit_action {
+            CommitAction::NoCommit => {
+                return Ok(());
+            }
+            commit_action => self.kv_commit_ext(keys, start_ts, commit_ts, commit_action),
+        }
+
         self.del_kv_in_ref_store(mutations);
         self.set_max_ts(commit_ts.into_inner());
+        Ok(())
     }
 
     fn del_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
@@ -276,10 +343,17 @@ impl ClusterClient {
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
     {
-        self.try_put_kv(rng, gen_key, gen_val).unwrap();
+        self.try_put_kv(rng, gen_key, gen_val, CommitAction::SyncCommit)
+            .unwrap();
     }
 
-    pub fn try_put_kv<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G) -> Result<()>
+    pub fn try_put_kv<F, G>(
+        &mut self,
+        rng: Range<usize>,
+        gen_key: F,
+        gen_val: G,
+        commit_action: CommitAction,
+    ) -> Result<()>
     where
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
@@ -299,7 +373,14 @@ impl ClusterClient {
         let put_time = Instant::now();
         self.kv_prewrite(mutations.clone(), start_key, start_ts);
         let commit_ts = self.get_ts();
-        self.kv_commit(keys, start_ts, commit_ts);
+
+        match commit_action {
+            CommitAction::NoCommit => {
+                return Ok(());
+            }
+            commit_action => self.kv_commit_ext(keys, start_ts, commit_ts, commit_action),
+        }
+
         let first = mutations.first().unwrap();
         self.verify_key_value(
             first.get_key(),
@@ -424,6 +505,35 @@ impl ClusterClient {
         let groups = self.group_keys_by_region(keys);
         for (id_ver, group_keys) in groups {
             self.kv_commit_single_region(id_ver, group_keys, start_ts, commit_ts);
+        }
+    }
+
+    /// Primary key is the first item of `keys`.
+    pub fn kv_commit_ext(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+        start_ts: TimeStamp,
+        commit_ts: TimeStamp,
+        commit_action: CommitAction,
+    ) {
+        match commit_action {
+            CommitAction::SyncCommit => {
+                self.kv_commit(keys, start_ts, commit_ts);
+            }
+            CommitAction::AsyncCommitSecondaryKeys(delay) => {
+                let pk = keys[0].clone();
+                self.kv_commit(vec![pk], start_ts, commit_ts);
+
+                if delay < Duration::MAX {
+                    let secondary_keys = keys[1..].to_vec();
+                    let mut client = self.clone();
+                    thread::spawn(move || {
+                        thread::sleep(delay);
+                        client.kv_commit(secondary_keys, start_ts, commit_ts);
+                    });
+                }
+            }
+            CommitAction::NoCommit => {}
         }
     }
 
@@ -769,6 +879,15 @@ impl ClusterClient {
             sleep(Duration::from_millis(100));
             return true;
         }
+        if region_err
+            .get_message()
+            .contains("peer has not applied to current term")
+        {
+            // Occurs when split region.
+            // See `rfstore::peer::Peer::propose_normal`.
+            sleep(Duration::from_millis(100));
+            return true;
+        }
         false
     }
 
@@ -822,7 +941,8 @@ impl ClusterClient {
                 start_ts,
                 res.until_expire_ms()
             );
-            sleep(Duration::from_millis(res.until_expire_ms()));
+            // Sleep no more than MAX_WAIT_LOCK_DURATION to speed up tests.
+            sleep(Duration::from_millis(res.until_expire_ms()).min(MAX_WAIT_LOCK_DURATION));
         } else {
             info!(
                 "{} txn {} resolve_locks: all locks are resolved",
@@ -1302,8 +1422,8 @@ impl ClusterClient {
                 "{} val not equal for key {}, db: {:?}, ref store {:?}",
                 Self::tag_from_ctx(&ctx),
                 log_wrappers::hex_encode_upper(key),
-                val.map(|v| (v.len(), log_wrappers::hex_encode_upper(v))),
-                expect_val.map(|v| (v.len(), log_wrappers::hex_encode_upper(v)))
+                val.map(|v| (v.len(), tikv_util::escape(v))),
+                expect_val.map(|v| (v.len(), tikv_util::escape(v)))
             ));
         }
         Ok(())
@@ -1338,7 +1458,7 @@ type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
 
 /// ClusterTxnClient provides transaction operations.
 pub struct ClusterTxnClient {
-    inner: TxnClient,
+    pub inner: TxnClient,
 
     // Used to get extra info for debug.
     pd_client: Arc<TestPdClient>,
@@ -1388,37 +1508,75 @@ impl ClusterTxnClient {
         let kv_pairs = self
             .kv_scan(range, limit, Duration::from_secs(60))
             .await
-            .unwrap();
+            .unwrap()
+            .collect::<Vec<_>>();
 
         let mut db_cnt = 0;
-        for kv in kv_pairs {
+        for kv in &kv_pairs {
             db_cnt += 1;
             let key: &[u8] = kv.key().into();
             let ref_val = ref_store.get(key);
+
+            // Not found in ref store.
             if ref_val.is_none() || ref_val.as_ref().unwrap().is_none() {
                 let err: Error = box_err!(
-                    "verify_data_by_scan: not found in ref store, db: {} -> {}",
+                    "verify_data_by_scan: not found in ref store, db: {} -> {}, ref_val {:?}",
                     log_wrappers::hex_encode_upper(key),
-                    log_wrappers::hex_encode_upper(kv.value())
+                    tikv_util::escape(kv.value()),
+                    ref_val
                 );
                 self.log_verify_error(key, None, &err);
                 return Err(err);
             }
+
+            // Value not match.
             let ref_val = ref_val.as_ref().unwrap().as_ref().unwrap();
             if ref_val != kv.value() {
                 let err: Error = box_err!(
                     "verify_data_by_scan: value not match for key {}, db: {}(len:{}), ref store: {}(len:{})",
                     log_wrappers::hex_encode_upper(key),
-                    log_wrappers::hex_encode_upper(kv.value()),
+                    tikv_util::escape(kv.value()),
                     kv.value().len(),
-                    log_wrappers::hex_encode_upper(ref_val),
+                    tikv_util::escape(ref_val),
                     ref_val.len()
                 );
-                self.log_verify_error(key, Some(kv.value()), &err);
+                self.log_verify_error(key, Some(ref_val), &err);
                 return Err(err);
             }
         }
+
+        // Not found in db.
         if ref_cnt != db_cnt {
+            assert!(ref_cnt > db_cnt, "ref_cnt: {}, db_cnt: {}", ref_cnt, db_cnt);
+            let mut diff_cnt = 0;
+            for (key, ref_val) in ref_store.iter() {
+                if ref_val.is_none() {
+                    continue;
+                }
+                if let Some(range) = range {
+                    if key.as_slice() < range.0 || key.as_slice() >= range.1 {
+                        continue;
+                    }
+                }
+
+                let res = kv_pairs.binary_search_by(|kv| {
+                    let k: &[u8] = kv.key().into();
+                    k.cmp(key)
+                });
+                if res.is_err() {
+                    let err: Error = box_err!(
+                        "verify_data_by_scan: not found in db, ref store: {} -> {:?}",
+                        log_wrappers::hex_encode_upper(key),
+                        tikv_util::escape(ref_val.as_ref().unwrap())
+                    );
+                    self.log_verify_error(key, ref_val.as_ref().map(|x| x.as_slice()), &err);
+
+                    diff_cnt += 1;
+                    if diff_cnt >= ref_cnt - db_cnt {
+                        break;
+                    }
+                }
+            }
             return Err(box_err!(
                 "verify_data_by_scan: entries count not match, db: {}, ref store: {}",
                 db_cnt,
@@ -1446,7 +1604,7 @@ impl ClusterTxnClient {
         } else {
             (MIN_TXN_KEY, MAX_TXN_KEY)
         };
-        let tag = self.tag_from_key(scan_range.0);
+        let tag = self.tag_from_key("kv_scan", scan_range.0);
 
         let mut snapshot = self
             .inner
@@ -1499,7 +1657,7 @@ impl ClusterTxnClient {
 
     pub async fn kv_mutate(&self, muts: Vec<Mutation>, timeout: Duration) -> Result<()> {
         assert!(!muts.is_empty());
-        let tag = self.tag_from_key(muts[0].get_key());
+        let tag = self.tag_from_key("kv_mutate", muts[0].get_key());
         let muts: Vec<KvMutation> = muts
             .into_iter()
             .map(|m| KvMutation {
@@ -1526,6 +1684,43 @@ impl ClusterTxnClient {
             {
                 Ok(_) => return Ok(()),
                 Err(err) if Self::is_kv_error_retryable(&tag, &err) => {
+                    self.log_kv_error(&tag, &err);
+                    last_error = Some(err);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                Err(err) => {
+                    self.log_kv_error(&tag, &err);
+                    return Err(err.into());
+                }
+            }
+        }
+        Err(last_error.unwrap().into())
+    }
+
+    pub async fn kv_unsafe_destroy_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        let tag = self.tag_from_key("kv_unsafe_destroy_range", start);
+        let is_error_retryable = |err: &tikv_client::Error| {
+            // Will get `MultipleKeyErrors` when region version not match.
+            matches!(err, tikv_client::Error::MultipleKeyErrors(_))
+                || Self::is_kv_error_retryable(&tag, err)
+        };
+
+        let start_time = Instant::now();
+        let mut last_error: Option<tikv_client::Error> = None;
+        while start_time.saturating_elapsed() < timeout {
+            match self
+                .inner
+                .unsafe_destroy_range((start, end).into_owned())
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(err) if is_error_retryable(&err) => {
                     self.log_kv_error(&tag, &err);
                     last_error = Some(err);
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1611,10 +1806,11 @@ impl ClusterTxnClient {
         error!("verify_key_value error: {:?}", res.unwrap_err());
     }
 
-    fn tag_from_key(&self, key: &[u8]) -> String {
+    fn tag_from_key(&self, interface: &str, key: &[u8]) -> String {
         let region = self.pd_client.get_region(&encode_bytes(key)).unwrap();
         format!(
-            "{}:{}",
+            "[{}] {}:{}",
+            interface,
             region.get_id(),
             region.get_region_epoch().get_version()
         )

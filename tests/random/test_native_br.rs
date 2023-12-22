@@ -6,20 +6,19 @@ use std::{
     time::Duration,
 };
 
-use kvengine::dfs::{DFSConfig, S3Fs};
+use kvengine::dfs::S3Fs;
 use native_br::{
     backup_worker,
     error::Error,
-    restore::get_cluster_backup_meta,
+    restore::{get_cluster_backup_meta, RestoreConfig},
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
 };
 use pd_client::PdClient;
 use rand::Rng;
-use security::SecurityConfig;
 use test_cloud_server::{
     client::ClusterClient,
-    keyspace::{ClusterKeyspaceClient, KeyspaceBackup, KeyspaceManager},
+    keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     try_wait_result,
 };
 use tikv_util::{info, time::Instant, warn};
@@ -30,14 +29,14 @@ use crate::{BACKUP_COUNTER, RESTORE_COUNTER};
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
-    dfs_config: DFSConfig,
-    security_config: SecurityConfig,
+    config: RestoreConfig,
     keyspace: u32,
     target_keyspace: u32,
     backup_name: &str,
     truncate_ts: Option<u64>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
 ) -> native_br::Result<restore_keyspace::RestoredKeyspace> {
+    let dfs_config = config.dfs.clone();
     let s3fs = Arc::new(S3Fs::new(
         dfs_config.prefix,
         dfs_config.s3_endpoint,
@@ -52,7 +51,7 @@ pub(crate) fn do_restore_keyspace(
         backup_name,
         None,
         s3fs,
-        security_config,
+        config,
         pd_client,
         runtime,
         truncate_ts,
@@ -85,7 +84,7 @@ pub(crate) fn spawn_backup(
             let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
             let guard = lock.mutex_lock().await;
             let backup_ts = client.get_ts().into_inner();
-            let ref_store = keyspace_manager.ref_stores().dump(keyspace_id);
+            let mut keyspace_backup = keyspace_manager.backup_keyspace(keyspace_id, backup_ts);
             // Downgrade to shared lock, to enable write workloads on the keyspace, but
             // block restore workload.
             // As in scene of restoration, `truncate_ts` cannot truncate the extra restored
@@ -110,12 +109,9 @@ pub(crate) fn spawn_backup(
                     panic!("backup failed: {:?}", err);
                 }
             };
-            keyspace_manager.add_backup(KeyspaceBackup {
-                backup_name: backup_file.name().to_string(),
-                backup_ts,
-                keyspace_id,
-                ref_store,
-            });
+
+            keyspace_backup.backup_name = Some(backup_file.name().to_string());
+            keyspace_manager.add_backup(keyspace_backup);
             drop(shared_guard);
 
             info!(
@@ -126,7 +122,11 @@ pub(crate) fn spawn_backup(
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
             let backup_elapsed = last_backup_time.saturating_elapsed();
-            tokio::time::sleep(interval.saturating_sub(backup_elapsed)).await;
+            // No less than 1 second to avoid generating the same backup name.
+            let sleep_time = interval
+                .saturating_sub(backup_elapsed)
+                .max(Duration::from_millis(1100));
+            tokio::time::sleep(sleep_time).await;
             last_backup_time = Instant::now();
         }
         info!("backup thread exit");
@@ -162,8 +162,7 @@ pub(crate) fn check_br() {
 pub(crate) fn spawn_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
     mut client: ClusterKeyspaceClient,
-    dfs_config: DFSConfig,
-    security_config: SecurityConfig,
+    config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
     timeout: Duration,
 ) -> JoinHandle<()> {
@@ -191,18 +190,18 @@ pub(crate) fn spawn_restore_keyspace(
             let source_keyspace = backup.keyspace_id;
             // TODO: test data branching.
             let target_keyspace = source_keyspace;
-            let tag = format!(
-                "{}->{}[{}]",
-                source_keyspace, target_keyspace, backup.backup_name
-            );
+            let backup_name = backup.backup_name().to_string();
+            let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
             // TODO: test without blocking write workloads.
             {
                 let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                 let _guard = runtime.block_on(lock.mutex_lock());
 
+                // The process of destroying ranges is not determined. So skip verifying the
+                // destroying ranges.
                 runtime
-                    .block_on(client.verify_keyspace_with_ref_store(target_keyspace))
+                    .block_on(client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace))
                     .unwrap_or_else(|err| {
                         panic!(
                             "{} verify_keyspace_with_ref_store (before restore): {:?}",
@@ -214,12 +213,10 @@ pub(crate) fn spawn_restore_keyspace(
                 // during the whole backup process, which is not efficient.
                 // And actually there are only trivial differences between PiTR and snapshot
                 // restore.
-                let backup_name = backup.backup_name.clone();
                 match do_restore_keyspace(
                     pd_client.clone(),
                     &runtime,
-                    dfs_config.clone(),
-                    security_config.clone(),
+                    config.clone(),
                     source_keyspace,
                     target_keyspace,
                     &backup_name,
@@ -234,17 +231,16 @@ pub(crate) fn spawn_restore_keyspace(
                     }
                     Err(err) => panic!("{} restore failed: {:?}", tag, err),
                 }
-                keyspace_manager
-                    .ref_stores()
-                    .restore_keyspace(&tag, backup, target_keyspace);
+                keyspace_manager.restore_keyspace(&tag, backup, target_keyspace);
 
                 // To find data corruption early, and generate read workload as well.
                 // The retry should not be necessary.
                 // TODO: Remove the retry after verification issue is addressed.
                 let (verify_res, _) = try_wait_result(
                     || {
-                        let verify_res = runtime
-                            .block_on(client.verify_keyspace_with_ref_store(target_keyspace));
+                        let verify_res = runtime.block_on(
+                            client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace),
+                        );
                         if verify_res.is_err() {
                             warn!(
                                 "{} verify_keyspace_with_ref_store failed (after restore): {:?}",
@@ -256,6 +252,7 @@ pub(crate) fn spawn_restore_keyspace(
                     10,
                 );
                 if verify_res.is_err() {
+                    let dfs_config = config.dfs.clone();
                     let s3fs = S3Fs::new(
                         dfs_config.prefix,
                         dfs_config.s3_endpoint,

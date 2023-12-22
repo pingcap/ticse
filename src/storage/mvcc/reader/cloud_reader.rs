@@ -41,6 +41,8 @@ impl CloudReader {
         None
     }
 
+    /// Note: This method is also used by resolving locks during restoring
+    /// keyspace.
     pub fn get_txn_commit_record(
         &mut self,
         key: &Key,
@@ -297,6 +299,7 @@ impl CloudReader {
                 };
                 writes.push((ts.into(), Write::new(write_type, um.start_ts.into(), None)));
             }
+            extra_iter.next();
         }
         writes
     }

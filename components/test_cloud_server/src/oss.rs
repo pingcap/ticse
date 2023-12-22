@@ -24,8 +24,9 @@ use hyper::{
     service::{make_service_fn, service_fn},
     Body, HeaderMap, Method, Request, Response, Server, StatusCode,
 };
-use kvengine::dfs::{ListObjects, Tagging, STORAGE_CLASS_DEFAULT};
+use kvengine::dfs::{CommonPrefix, DFSConfig, ListObjects, Tagging, STORAGE_CLASS_DEFAULT};
 use rand::Rng;
+use tempfile::TempDir;
 use tikv_util::{debug, error, info, time::Instant};
 use tokio::{
     fs,
@@ -401,12 +402,14 @@ impl ObjectStorageService {
             .get("max-keys")
             .map(|x| x.parse::<usize>().unwrap())
             .unwrap_or(1000);
+        let delimiter = params.get("delimiter");
 
         let path = ctx.lock().unwrap().store_path.to_owned();
         let bucket_path = Self::make_file_path(&path, req.uri().path());
         let list_path = bucket_path.join(prefix);
         let list_pattern = list_path.to_str().unwrap().to_owned() + "*";
 
+        let mut common_prefixes = vec![];
         let mut files = vec![];
         let mut add_file = |file: PathBuf| {
             files.push(file);
@@ -414,7 +417,29 @@ impl ObjectStorageService {
         glob(&list_pattern) // use `glob` to support prefix when it's not a directory.
             .unwrap_or_else(|e| panic!("invalid pattern {}, {:?}", list_pattern, e))
             .filter_map(|x| x.ok())
-            .for_each(|x| visit_path(x, &mut add_file));
+            .for_each(|x| {
+                if delimiter.is_some() {
+                    if x.is_dir() {
+                        let prefix = x
+                            .strip_prefix(&bucket_path)
+                            .unwrap()
+                            .to_str()
+                            .map(|x| {
+                                if x.ends_with('/') {
+                                    x.to_string()
+                                } else {
+                                    format!("{}/", x)
+                                }
+                            })
+                            .unwrap();
+                        common_prefixes.push(CommonPrefix { prefix });
+                    } else {
+                        add_file(x);
+                    }
+                } else {
+                    visit_path(x, &mut add_file);
+                }
+            });
         files.sort_unstable();
         let start = if let Some(start_after) = start_after {
             let start_after = bucket_path.join(start_after);
@@ -451,6 +476,7 @@ impl ObjectStorageService {
             })
             .collect::<Vec<_>>();
         let list_objects = ListObjects {
+            common_prefixes,
             contents,
             is_truncated: end < files.len(),
         };
@@ -583,6 +609,27 @@ fn visit_path(path: PathBuf, cb: &mut dyn FnMut(PathBuf)) {
     } else {
         cb(path);
     }
+}
+
+pub fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
+    let base_dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+
+    let oss_dir = base_dir.path().join("oss");
+    let mut oss = ObjectStorageService::new(oss_dir);
+    oss.start_server();
+
+    let dfs_config = DFSConfig {
+        prefix: prefix.to_string(),
+        s3_endpoint: format!("http://127.0.0.1:{}", oss.port()),
+        s3_key_id: "admin".to_string(),
+        s3_secret_key: "admin".to_string(),
+        s3_bucket: prefix.to_string(),
+        s3_region: "local".to_string(),
+        zstd_compression_level: "3".to_string(),
+        ..Default::default()
+    };
+
+    (base_dir, oss, dfs_config)
 }
 
 #[cfg(test)]
@@ -927,6 +974,19 @@ mod tests {
                 for i in 10..20 {
                     assert_eq!(objects[i - 10].key, keys_b[i]);
                 }
+            }
+
+            {
+                // list all with delimiter
+                let folders = s3fs.list_folders("", None).await.unwrap();
+                assert_eq!(folders.len(), 1);
+                assert_eq!(folders[0], format!("{}/B/", s3fs.get_prefix()));
+            }
+
+            {
+                // list with prefix and delimiter
+                let folders = s3fs.list_folders("B/", None).await.unwrap();
+                assert_eq!(folders.len(), 0);
             }
         });
 

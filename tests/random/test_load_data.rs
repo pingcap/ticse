@@ -20,7 +20,7 @@ use test_cloud_server::{
 use tikv_util::{info, time::Instant};
 use tokio::runtime::Runtime;
 
-use crate::{i_to_key, i_to_val, LOAD_DATA_COUNTER, TABLE_COUNTER};
+use crate::{generate_random_string, i_to_key, LOAD_DATA_COUNTER, TABLE_COUNTER};
 
 const MAX_IN_MEM_SIZE: usize = 10 * 1024; // 10KiB
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
@@ -66,7 +66,7 @@ pub(crate) fn spawn_load_data(
                 .new_table(false);
             TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
-            do_load_data(
+            let success = do_load_data(
                 keyspace_id,
                 table_id,
                 pd_client.clone(),
@@ -78,6 +78,10 @@ pub(crate) fn spawn_load_data(
                 master_key.clone(),
                 load_data_config.clone(),
             );
+            if !success {
+                // table is removed by restore.
+                continue;
+            }
 
             LOAD_DATA_COUNTER.fetch_add(1, Ordering::Relaxed);
             let elapsed = last_time.saturating_elapsed();
@@ -99,7 +103,7 @@ fn do_load_data(
     rng: &mut ThreadRng,
     master_key: MasterKey,
     config: LoadDataConfig,
-) {
+) -> bool /* success */ {
     let temp_dir = tempfile::Builder::new()
         .prefix("load_data_")
         .tempdir()
@@ -118,6 +122,20 @@ fn do_load_data(
     // will never succeed) due to the conflict.
     // See `ShardMeta::check_overlap_for_load_data`.
     let extra_guard = lock.extra_lock();
+
+    if keyspace_manager
+        .get_keyspace_meta(keyspace_id)
+        .unwrap()
+        .get_table(table_id)
+        .is_none()
+    {
+        // Should be caused by keyspace restore.
+        info!(
+            "do_load_data: skip load data, keyspace {} table {} not exists (removed by restore)",
+            keyspace_id, table_id
+        );
+        return false;
+    }
 
     // Init task.
     let start_ts = block_on(pd_client.get_tso()).unwrap().into_inner();
@@ -139,13 +157,15 @@ fn do_load_data(
     // Put chunks.
     let data_count = rng.gen_range(1..=10) * 1000_usize; // generate at most about 2.5MB (10000 x 256) data, 160 (2.5MB / 16KB) SST files.
     let data_batch_size = rng.gen_range(1..=10) * 10_usize;
+    let writer_count = rng.gen_range(1..=5);
     let generate_key = move |i: usize| -> Vec<u8> { make_key(keyspace_id, table_id, &i_to_key(i)) };
-    let (chunk_ids, ref_store) = put_chunks(
+    let ref_store = put_chunks(
         &scheduler,
+        writer_count,
         data_count,
         data_batch_size,
         generate_key,
-        i_to_val,
+        generate_random_string(format!("ingest-{}-", commit_ts)),
         LOAD_DATA_TIMEOUT,
         |_| 0,
     );
@@ -155,7 +175,7 @@ fn do_load_data(
     );
 
     // Build.
-    build(&scheduler, chunk_ids, COMPRESSION_TYPE, LOAD_DATA_TIMEOUT).unwrap();
+    build(&scheduler, COMPRESSION_TYPE, LOAD_DATA_TIMEOUT).unwrap();
     info!(
         "load_data: build finished, keyspace {}, table {}",
         keyspace_id, table_id
@@ -189,6 +209,7 @@ fn do_load_data(
 
     // Cleanup.
     cleanup(&scheduler, worker_handle);
+    true
 }
 
 pub(crate) fn check_load_data() {

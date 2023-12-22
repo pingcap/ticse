@@ -50,6 +50,7 @@ fn main() {
     init_logger(io::stdout(), DEFAULT_LOG_LEVEL);
     tikv_util::metrics::monitor_process()
         .unwrap_or_else(|e| panic!("failed to start process monitor: {}", e));
+    tikv_util::set_panic_hook(false, "/tmp");
     CPU_CORES_QUOTA_GAUGE.set(SysQuota::cpu_cores_quota());
     let matches = App::new("tikv-worker")
         .about("tikv remote worker")
@@ -154,12 +155,20 @@ fn main() {
                 .value_name("Bool")
                 .help("run worker-scaler"),
         )
+        .arg(
+            Arg::with_name("enable-load-data-check-point")
+                .long("enable-load-data-check-point")
+                .takes_value(true)
+                .value_name("Bool")
+                .help("enable load data check point"),
+        )
         .get_matches();
 
     let mut config_file_path = None;
     let mut config: Config = match matches.value_of_os("config") {
         Some(config_path) => {
             let path = PathBuf::from(config_path);
+            info!("config path:{:?}", config_path);
             config_file_path = Some(path.clone());
             let result = std::fs::read(path);
             if result.is_err() {
@@ -184,7 +193,6 @@ fn main() {
     }
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();
-
     // If zstd_compression_level is not set, set it to default value
     if config.dfs.zstd_compression_level.is_empty() {
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.to_string();
@@ -278,6 +286,7 @@ fn main() {
         master_key.clone(),
         worker_scaler_opt,
         config.worker_scaler.clone(),
+        config.enable_load_data_check_point,
     ));
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
@@ -293,7 +302,7 @@ fn main() {
         s3fs: s3fs.clone(),
         cache_fs,
         pd: pd.clone(),
-        load_manager,
+        load_manager: load_manager.clone(),
         br_manager,
         master_key,
         quota_limiter: Arc::new(QuotaLimiter::default()),
@@ -301,6 +310,9 @@ fn main() {
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
+
+    // try recover task from checkpoint.
+    load_manager.try_recover_tasks_by_check_point();
 
     if config.register {
         let remote_compact_url = security_mgr
@@ -465,6 +477,7 @@ pub struct Config {
     pub cop_cache_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
     pub worker_scaler: WorkerScalerConfig,
+    pub enable_load_data_check_point: bool,
 }
 
 impl Default for Config {
@@ -486,6 +499,7 @@ impl Default for Config {
             cop_cache_size: ReadableSize::gb(1),
             cop_block_cache_size: ReadableSize::default(),
             worker_scaler: WorkerScalerConfig::default(),
+            enable_load_data_check_point: false,
         }
     }
 }
@@ -509,6 +523,10 @@ impl Config {
             // for now. TODO: Change it to false when Async Commit is enabled, and impl resolve
             // locks in restore_keyspace.
             skip_resolve_lock: true,
+            timeout_wait_flush: self.native_br.restore_timeout_wait_flush,
+            timeout_restore_snapshot: self.native_br.restore_timeout_restore_snapshot,
+            max_retry: self.native_br.restore_max_retry,
+            ..Default::default()
         }
     }
 }
@@ -577,5 +595,9 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
 
     if let Some(run_worker_scaler) = matches.value_of("run-worker-scaler") {
         config.worker_scaler.run = run_worker_scaler == "true";
+    }
+
+    if let Some(enable_check_point) = matches.value_of("enable-load-data-check-point") {
+        config.enable_load_data_check_point = enable_check_point == "true";
     }
 }

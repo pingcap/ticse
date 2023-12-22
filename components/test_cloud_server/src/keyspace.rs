@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    mem,
+    fmt, mem, ops,
     ops::{Deref, DerefMut, Range},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -18,6 +18,7 @@ use rand::{
     distributions::Distribution,
     prelude::{IteratorRandom, SliceRandom, ThreadRng},
 };
+use tikv_client::TimestampExt;
 use tikv_util::info;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -89,12 +90,30 @@ impl KeyspaceManagerCore {
         self.keyspaces.iter().map(|item| *item.key()).max()
     }
 
+    pub fn get_all_keyspaces(&self) -> Vec<u32> {
+        self.keyspaces.iter().map(|item| *item.key()).collect()
+    }
+
     pub fn ref_stores(&self) -> &KeyspaceRefStores {
         &self.ref_stores
     }
 
+    // Note: use with caution.
+    // The returned value will keep a read lock on `self.keyspaces`.
     pub fn get_keyspace_meta(&self, keyspace_id: u32) -> Option<Ref<'_, u32, KeyspaceMeta>> {
         self.keyspaces.get(&keyspace_id)
+    }
+
+    fn set_keyspace_meta(&self, keyspace_id: u32, meta: KeyspaceMetaCore) {
+        let mut keyspace = self.keyspaces.get_mut(&keyspace_id).unwrap();
+        assert_eq!(keyspace.inner_key_off, meta.inner_key_off);
+
+        info!(
+            "KeyspaceManager.set_keyspace_meta, keyspace_id {}, old {:?}, new {:?}",
+            keyspace_id, keyspace.core, meta
+        );
+
+        keyspace.core = meta;
     }
 
     pub fn get_random_available_table(
@@ -102,7 +121,8 @@ impl KeyspaceManagerCore {
         keyspace_id: u32,
         rng: &mut ThreadRng,
     ) -> Option<i64 /* table_id */> {
-        self.get_keyspace_meta(keyspace_id)
+        self.keyspaces
+            .get(&keyspace_id)
             .unwrap()
             .get_random_available_table(rng)
     }
@@ -115,14 +135,140 @@ impl KeyspaceManagerCore {
         let backups = self.backups.lock().unwrap();
         backups.iter().choose(rng).cloned()
     }
+
+    pub fn backup_keyspace(&self, keyspace_id: u32, backup_ts: u64) -> KeyspaceBackup {
+        let ref_store = self.ref_stores.dump(keyspace_id);
+        let meta = self.keyspaces.get(&keyspace_id).unwrap().core.clone();
+        KeyspaceBackup {
+            backup_name: None,
+            backup_ts,
+            keyspace_id,
+            ref_store,
+            meta,
+        }
+    }
+
+    pub fn restore_keyspace(&self, tag: &str, backup: KeyspaceBackup, target_keyspace: u32) {
+        let KeyspaceBackup {
+            ref_store, meta, ..
+        } = backup;
+        self.set_keyspace_meta(target_keyspace, meta);
+        self.ref_stores
+            .restore_keyspace(tag, ref_store, target_keyspace);
+    }
+
+    pub fn drop_table(&self, keyspace_id: u32, table_id: i64, ts: u64) {
+        let start = make_key(keyspace_id, table_id, &[]);
+        let end = make_key(keyspace_id, table_id + 1, &[]);
+        debug_assert!(tidb_query_common::util::is_prefix_next(&start, &end));
+
+        self.keyspaces
+            .get_mut(&keyspace_id)
+            .unwrap()
+            .del_prefixes
+            .merge_prefix_in_place(&start);
+        self.ref_stores.destroy_range(keyspace_id, &start, &end);
+        self.schedule_destroy_range(ts, keyspace_id, table_id);
+
+        info!(
+            "KeyspaceManager.drop_table, keyspace {}, table {}, start {}, end {}, del_prefixes {:?}",
+            keyspace_id,
+            table_id,
+            log_wrappers::hex_encode_upper(start),
+            log_wrappers::hex_encode_upper(end),
+            self.keyspaces.get(&keyspace_id).unwrap().del_prefixes
+        );
+    }
+
+    /// Get complementary ranges from destroyed ranges.
+    pub fn get_complementary_ranges(&self, keyspace_id: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let keyspace = self.keyspaces.get(&keyspace_id).unwrap();
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        keyspace.del_prefixes.get_complementary_ranges(&start, &end)
+    }
+
+    /// Schedule destroy range to run after GC safepoint has gone by `ts`.
+    ///
+    /// To ensure that, the backup which contains the data before "drop table"
+    /// action, does not contain the "destroy range" process. As the "destroy
+    /// range" is "unsafe" and not recoverable.
+    ///
+    /// Note: also depends on the GC safe point is advanced only after the
+    /// backup is finished (see "service safe point").
+    fn schedule_destroy_range(&self, ts: u64, keyspace_id: u32, table_id: i64) {
+        self.keyspaces
+            .get_mut(&keyspace_id)
+            .unwrap()
+            .pending_destroy_range
+            .push(DestroyRangeTask { ts, table_id });
+    }
+
+    pub fn pick_destroy_range_tasks(
+        &self,
+        keyspace_id: u32,
+        gc_safepoint: u64,
+    ) -> Vec<DestroyRangeTask> {
+        self.keyspaces
+            .get_mut(&keyspace_id)
+            .unwrap()
+            .pending_destroy_range
+            .drain_filter(|task| task.ts < gc_safepoint)
+            .collect()
+    }
 }
 
-#[derive(Default)]
 pub struct KeyspaceMeta {
-    _inner_key_off: usize,
+    core: KeyspaceMetaCore,
     inner_lock: Arc<RwLock<()>>,
     extra_lock: Arc<Mutex<()>>,
+}
+
+impl ops::Deref for KeyspaceMeta {
+    type Target = KeyspaceMetaCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl ops::DerefMut for KeyspaceMeta {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
+}
+
+/// Used for keyspace meta backup & restore without locks.
+#[derive(Clone)]
+pub struct KeyspaceMetaCore {
+    inner_key_off: usize,
     tables: DashMap<i64 /* table_id */, TableMeta>,
+
+    /// Used to verify data considering the delete prefixes state of shard.
+    ///
+    /// As the operation of destroy range is async, in some scene the data
+    /// within the range to be destroyed is not determined.
+    del_prefixes: kvengine::DeletePrefixes,
+
+    /// Used to make pending destroy range tasks be able to be backup and
+    /// restored.
+    pending_destroy_range: Vec<DestroyRangeTask>,
+}
+
+impl fmt::Debug for KeyspaceMetaCore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyspaceMetaCore")
+            .field("inner_key_off", &self.inner_key_off)
+            .field(
+                "tables",
+                &self
+                    .tables
+                    .iter()
+                    .map(|x| (*x.key(), x.value().is_available()))
+                    .collect::<Vec<_>>(),
+            )
+            .field("del_prefixes", &self.del_prefixes)
+            .finish()
+    }
 }
 
 impl KeyspaceMeta {
@@ -133,10 +279,14 @@ impl KeyspaceMeta {
             tables.insert(table.id(), table);
         }
         Self {
-            _inner_key_off: inner_key_off,
+            core: KeyspaceMetaCore {
+                inner_key_off,
+                tables,
+                del_prefixes: kvengine::DeletePrefixes::new_with_inner_key_off(inner_key_off),
+                pending_destroy_range: Default::default(),
+            },
             inner_lock: Default::default(),
             extra_lock: Default::default(),
-            tables,
         }
     }
 
@@ -158,6 +308,8 @@ impl KeyspaceMeta {
         table_id
     }
 
+    /// Use with caution, as the returned value will keep a read lock on
+    /// `tables`.
     pub fn get_table(&self, table_id: i64) -> Option<Ref<'_, i64, TableMeta>> {
         self.tables.get(&table_id)
     }
@@ -254,6 +406,12 @@ impl RandomHelper {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct DestroyRangeTask {
+    pub ts: u64,
+    pub table_id: i64,
+}
+
 pub struct ClusterKeyspaceClient {
     pub inner: ClusterTxnClient,
     keyspace_manager: KeyspaceManager,
@@ -340,7 +498,7 @@ impl ClusterKeyspaceClient {
         Ok(())
     }
 
-    pub async fn verify_keyspace_with_ref_store(&mut self, keyspace_id: u32) -> Result<usize> {
+    pub async fn verify_keyspace(&mut self, keyspace_id: u32) -> Result<usize> {
         let ref_store = self
             .keyspace_manager
             .ref_stores()
@@ -351,12 +509,67 @@ impl ClusterKeyspaceClient {
             .await
     }
 
+    pub async fn verify_keyspace_and_skip_destroyed_ranges(
+        &mut self,
+        keyspace_id: u32,
+    ) -> Result<usize> {
+        let ref_store = self
+            .keyspace_manager
+            .ref_stores()
+            .get_keyspace_ref_store(keyspace_id);
+        let ref_store = ref_store.lock().unwrap().clone();
+
+        let ranges = self.keyspace_manager.get_complementary_ranges(keyspace_id);
+        info!(
+            "verify_keyspace_and_skip_destroyed_ranges, complementary_ranges: {:?}",
+            ranges
+        );
+        let mut cnt = 0;
+        for range in ranges {
+            cnt += self
+                .verify_data_by_scan(&ref_store, Some((&range.0, &range.1)))
+                .await?;
+        }
+        Ok(cnt)
+    }
+
     pub async fn verify_all_keyspaces(&mut self) -> Result<usize> {
         let mut cnt = 0;
         for keyspace_id in self.keyspace_manager.ref_stores().all_keyspace_ids() {
-            cnt += self.verify_keyspace_with_ref_store(keyspace_id).await?;
+            cnt += self.verify_keyspace(keyspace_id).await?;
         }
         Ok(cnt)
+    }
+
+    pub async fn drop_table(&mut self, keyspace_id: u32, table_id: i64) -> Result<()> {
+        let lock = self.keyspace_manager.get_keyspace_lock(keyspace_id);
+        let _guard = lock.mutex_lock().await;
+
+        // Set unavailable to block writes to this table.
+        // Place in block to avoid dead lock. `keyspace` & `table` hold the lock of
+        // `DashMap`.
+        {
+            let keyspace = self
+                .keyspace_manager
+                .get_keyspace_meta(keyspace_id)
+                .unwrap();
+            let table = keyspace.get_table(table_id);
+            if table.is_none() {
+                // Should cause by restore.
+                info!("table not exists, skip drop table"; "keyspace" => keyspace_id, "table" => table_id);
+                return Ok(());
+            }
+            let previous_available = table.unwrap().set_available(false);
+            if !previous_available {
+                // Should be newly created and loading data.
+                info!("table unavailable, skip drop table"; "keyspace" => keyspace_id, "table" => table_id);
+                return Ok(());
+            }
+        }
+
+        let ts = self.inner.current_timestamp().await.unwrap().version();
+        self.keyspace_manager.drop_table(keyspace_id, table_id, ts);
+        Ok(())
     }
 }
 
@@ -374,17 +587,26 @@ pub fn make_key(keyspace_id: u32, table_id: i64, user_key: &[u8]) -> Vec<u8> {
     buf.extend_from_slice(&ApiV2::get_txn_keyspace_prefix(keyspace_id));
     buf.put_slice(TABLE_PREFIX);
     buf.put_i64(table_id);
-    buf.put_slice(RECORD_PREFIX_SEP);
-    buf.put_slice(user_key);
+    if !user_key.is_empty() {
+        buf.put_slice(RECORD_PREFIX_SEP);
+        buf.put_slice(user_key);
+    }
     buf.freeze().to_vec()
 }
 
 #[derive(Clone)]
 pub struct KeyspaceBackup {
-    pub backup_name: String,
+    pub backup_name: Option<String>,
     pub backup_ts: u64,
     pub keyspace_id: u32,
     pub ref_store: RefStore,
+    pub meta: KeyspaceMetaCore,
+}
+
+impl KeyspaceBackup {
+    pub fn backup_name(&self) -> &str {
+        self.backup_name.as_ref().unwrap()
+    }
 }
 
 #[derive(Default)]
@@ -411,22 +633,13 @@ impl KeyspaceRefStores {
             .clone()
     }
 
-    pub fn restore_keyspace(&self, tag: &str, backup: KeyspaceBackup, target_keyspace_id: u32) {
+    pub fn restore_keyspace(&self, tag: &str, ref_store: RefStore, target_keyspace_id: u32) {
+        if ref_store.is_empty() {
+            info!("{} ref store is empty in backup", tag);
+        }
         let target_ref_store = self.get_keyspace_ref_store(target_keyspace_id);
         let mut target_ref_store = target_ref_store.lock().unwrap();
-        if !backup.ref_store.is_empty() {
-            *target_ref_store = backup.ref_store;
-        } else {
-            // Empty ref store actually verify nothing. So set None to all entries.
-            // TODO: use kv_scan for data verification.
-            info!(
-                "{} ref store is empty in backup {}, set target_ref_store to all none",
-                tag, backup.backup_name
-            );
-            for v in target_ref_store.values_mut() {
-                *v = None;
-            }
-        }
+        *target_ref_store = ref_store;
     }
 
     pub fn keyspace_put_kv(&self, keyspace_id: u32, mutations: Vec<Mutation>) {
@@ -453,5 +666,10 @@ impl KeyspaceRefStores {
         let target_ref_store = self.get_keyspace_ref_store(keyspace_id);
         let mut target_ref_store = target_ref_store.lock().unwrap();
         target_ref_store.ingest(ref_store);
+    }
+
+    pub fn destroy_range(&self, keyspace_id: u32, start: &[u8], end: &[u8]) {
+        let ref_store = self.get_keyspace_ref_store(keyspace_id);
+        ref_store.lock().unwrap().destroy_range(start, end);
     }
 }
