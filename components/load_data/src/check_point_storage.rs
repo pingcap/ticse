@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, path::PathBuf, sync::Mutex};
+use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, path::PathBuf, sync::Mutex, thread};
+use std::time::Duration;
 
 use bytes::Bytes;
 use serde_derive::{Deserialize, Serialize};
@@ -219,6 +220,8 @@ impl LocalFileCheckPointStorage {
             .create(true)
             .open(tmp_file)?;
         file.write_all(content)?;
+
+        thread::sleep(Duration::from_secs(10));
 
         fs::rename(&tmp_file, self.get_file_path())?;
         Ok(())
