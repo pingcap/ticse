@@ -186,13 +186,9 @@ impl LocalFileCheckPointStorage {
     pub fn get_file_name_by_taskid(task_id: String) -> String {
         CHECKPOINT_WORKER_PREFIX.to_string() + &task_id
     }
-    pub fn new(check_point_ctx: LoadDataCheckPointCtx, parent_dir: PathBuf) -> Result<Self> {
-        let data_path = parent_dir;
+    pub fn new(check_point_ctx: LoadDataCheckPointCtx, data_path: PathBuf) -> Result<Self> {
         let file_name =
             LocalFileCheckPointStorage::get_file_name_by_taskid(check_point_ctx.clone().task_id);
-        if !data_path.is_dir() {
-            LocalFileCheckPointStorage::init_data_dir(data_path.clone())?;
-        }
 
         Ok(Self {
             data_path,
