@@ -397,7 +397,6 @@ mod tests {
         store
             .flush_check_point_ctx_with_state(expect_state)
             .unwrap();
-
         let loaddata_checkpoint_msg = store.load_check_point_ctx();
         let res_task_id = loaddata_checkpoint_msg.task_id;
 

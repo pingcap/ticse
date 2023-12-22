@@ -290,7 +290,7 @@ impl LoadDataManager {
 
         let mut check_point_dir = self.ctx.dir.clone();
 
-        if check_point_dir.clone().into_os_string() == "" {
+        if check_point_dir.as_os_str().is_empty() {
             // Use current dir.
             check_point_dir = PathBuf::from(".");
         }
