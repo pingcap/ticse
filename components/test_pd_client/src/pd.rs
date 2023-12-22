@@ -1465,10 +1465,6 @@ impl TestPdClient {
         self.cluster.wl().set_unsafe_recovery_plan(store_id, plan)
     }
 
-    pub fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {
-        self.cluster.rl().buckets.get(&region_id).cloned()
-    }
-
     fn must_get_region_by_id(&self, region_id: u64) -> PdFuture<metapb::Region> {
         self.check_bootstrap().unwrap();
         let region = self
@@ -2062,6 +2058,15 @@ impl PdClient for TestPdClient {
 
         let guard = self.keyspace_encryption.read().unwrap();
         Ok(guard.get(&keyspace_id).cloned().unwrap_or_default())
+    }
+
+    fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {
+        self.cluster.rl().buckets.get(&region_id).cloned()
+    }
+
+    fn get_buckets_async(&self, region_id: u64) -> PdFuture<Option<BucketStat>> {
+        let buckets = self.get_buckets(region_id);
+        Box::pin(async move { Ok(buckets) })
     }
 }
 

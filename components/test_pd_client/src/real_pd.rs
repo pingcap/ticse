@@ -77,6 +77,7 @@ impl PdClientExt for pd_client::RpcClient {
     fn try_merge_region(&self, _from: u64, _target: u64) {
         unimplemented!()
     }
+
     // fn set_gc_safe_point(&self, _safe_point: u64) -> pd_client::Result<u64> {
     //     unimplemented!()
     // }
