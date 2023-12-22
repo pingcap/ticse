@@ -190,10 +190,6 @@ impl LocalFileCheckPointStorage {
         let file_name =
             LocalFileCheckPointStorage::get_file_name_by_taskid(check_point_ctx.clone().task_id);
 
-        if !data_path.is_dir() {
-            fs::create_dir_all(data_path.clone())?;
-        }
-
         Ok(Self {
             data_path,
             file_name,
