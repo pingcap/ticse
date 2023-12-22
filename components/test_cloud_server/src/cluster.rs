@@ -831,7 +831,11 @@ impl ClusterDataStats {
         Ok(())
     }
 
-    pub fn check_buckets(&self, pd_client: &TestPdClient, bucket_size: u64) -> Result<(), String> {
+    pub fn check_buckets(
+        &self,
+        pd_client: &dyn PdClientExt,
+        bucket_size: u64,
+    ) -> Result<(), String> {
         let regions = pd_client.get_all_regions();
         for region in regions {
             let region_id = region.get_id();

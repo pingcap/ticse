@@ -380,7 +380,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     );
     cluster.wait_region_version_match();
     data_stats
-        .check_buckets(&cluster.get_pd_client(), REGION_BUCKET_SIZE.0)
+        .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0)
         .unwrap();
 
     check_br();
