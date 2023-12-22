@@ -5,11 +5,13 @@ use std::sync::Arc;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
 use kvproto::{metapb, pdpb};
-use pd_client::{pd_control::PdControl, Config};
+use pd_client::{pd_control::PdControl, Config, PdClient};
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use url::Url;
 
 use crate::{PdClientExt, TestPdClient};
+
+const SCAN_REGION_BATCH_SIZE: usize = 256;
 
 impl PdClientExt for pd_client::RpcClient {
     fn get_regions_number(&self) -> usize {
@@ -18,7 +20,27 @@ impl PdClientExt for pd_client::RpcClient {
     }
 
     fn get_all_regions(&self) -> Vec<metapb::Region> {
-        unimplemented!()
+        let mut start = vec![];
+        let mut regions = vec![];
+        loop {
+            let pd_regions =
+                block_on(self.scan_regions(start.clone(), vec![], SCAN_REGION_BATCH_SIZE)).unwrap();
+            let len = pd_regions.len();
+            regions.extend(pd_regions.into_iter().map(|mut r| r.take_region()));
+            if len < SCAN_REGION_BATCH_SIZE {
+                break;
+            }
+            let end_key = regions.last().unwrap().get_end_key();
+            if end_key.is_empty() {
+                break;
+            }
+            start = end_key.to_vec();
+            start.push(0);
+        }
+
+        // TODO: remove this verification.
+        assert_eq!(regions.len(), self.get_regions_number());
+        regions
     }
 
     fn transfer_leader(&self, _region_id: u64, _peer: metapb::Peer, _peers: Vec<metapb::Peer>) {
