@@ -190,25 +190,23 @@ pub(crate) fn spawn_restore_keyspace(
 
             let source_keyspace = backup.keyspace_id;
             let branching = rng.gen_bool(0.5);
-            let (target_keyspace, manager_write_lock, target_lock_helper) = if branching {
+            let (target_keyspace, manager_write_lock) = if branching {
                 let manager_lock = runtime.block_on(keyspace_manager.write());
-                let (new_keyspace, locker_helper) =
-                    create_new_keyspace(&pd_client, &keyspace_manager, 0, &mut rng, true);
+                let new_keyspace = create_new_keyspace(&pd_client, &keyspace_manager, 0, &mut rng);
                 info!(
                     "branching restore {}->{}, create new keyspace",
                     source_keyspace, new_keyspace
                 );
-                (new_keyspace, Some(manager_lock), locker_helper)
+                (new_keyspace, Some(manager_lock))
             } else {
-                (source_keyspace, None, None)
+                (source_keyspace, None)
             };
             let backup_name = backup.backup_name().to_string();
             let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
             // TODO: test without blocking write workloads.
             {
-                let lock = target_lock_helper
-                    .unwrap_or_else(|| keyspace_manager.get_keyspace_lock(target_keyspace));
+                let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                 let _guard = runtime.block_on(lock.mutex_lock());
 
                 // Already locked the keyspace, we can release the manager write lock.

@@ -57,9 +57,7 @@ impl KeyspaceManagerCore {
         inner_key_off: usize,
         table_count: usize,
         need_shuffle: Option<&mut ThreadRng>,
-        with_locked: bool,
-    ) -> Option<Vec<KeyspaceLockHelper>> {
-        let mut lock_helpers = vec![];
+    ) {
         for &keyspace_id in keyspace_ids {
             match self.keyspaces.entry(keyspace_id) {
                 Entry::Occupied(_) => panic!("duplicated keyspace {}", keyspace_id),
@@ -67,19 +65,12 @@ impl KeyspaceManagerCore {
                     entry.insert(KeyspaceMeta::new(inner_key_off, table_count));
                 }
             }
-            let lock_helper = self.get_keyspace_lock(keyspace_id);
-            lock_helpers.push(lock_helper);
         }
 
         self.random
             .lock()
             .unwrap()
             .add_keyspaces(keyspace_ids, need_shuffle);
-        if with_locked {
-            Some(lock_helpers)
-        } else {
-            None
-        }
     }
 
     pub fn get_uniform_random_keyspace(&self, rng: &mut ThreadRng) -> u32 {

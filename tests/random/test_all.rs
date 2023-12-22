@@ -318,7 +318,6 @@ fn prepare_cluster(
         DEFAULT_INNER_KEY_OFFSET,
         INITIAL_TABLE_COUNT,
         Some(&mut rng),
-        false,
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
     TABLE_COUNTER.store(
