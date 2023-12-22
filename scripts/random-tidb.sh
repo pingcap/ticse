@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+export RUST_BACKTRACE=1
+
 mkdir -p random_logs
 
 for i in {1..1}

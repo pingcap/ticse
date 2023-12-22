@@ -20,7 +20,7 @@ use tikv_util::{
 
 use crate::*;
 
-const INITIAL_KEYSPACE_COUNT: usize = 10;
+const INITIAL_KEYSPACE_COUNT: usize = 3;
 // const INITIAL_TABLE_COUNT: usize = 3;
 const NODES_COUNT: usize = 4;
 const PD_COUNT: usize = 1;
@@ -44,7 +44,7 @@ fn test_random_with_tidb() {
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster();
+    let tc = prepare_tidb_cluster(&security_conf);
     let mut cluster = prepare_cluster(
         &dfs_config,
         &security_conf,
@@ -64,6 +64,9 @@ fn test_random_with_tidb() {
 
     for idx in 1..INITIAL_KEYSPACE_COUNT as u16 {
         tc.start_tidb(idx);
+    }
+    for idx in 1..INITIAL_KEYSPACE_COUNT as u16 {
+        block_on(tc.must_tidb_healthy(idx, Duration::from_secs(30)));
     }
 
     // Main loop.
@@ -129,22 +132,22 @@ fn test_random_with_tidb() {
     );
 }
 
-fn prepare_tidb_cluster() -> TidbCluster {
+fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
     let pd_bin = std::env::var(PD_BIN_ENV_KEY).expect("env PD_BIN is not set");
     let tidb_bin = std::env::var(TIDB_BIN_ENV_KEY).expect("env TIDB_BIN is not set");
-
-    // Prepare.
-    let (_temp_dir, _oss, _dfs_config) = prepare_dfs("oss_");
-    let _security_conf = new_security_config();
 
     let tc = TidbCluster::new(
         PathBuf::from(pd_bin),
         PathBuf::from(tidb_bin),
         INITIAL_KEYSPACE_COUNT as u16,
+        security_config,
     );
     for idx in 0..PD_COUNT as u16 {
-        tc.start_pd(idx);
+        tc.start_pd(idx, PD_COUNT as u16);
     }
+
+    // Start tikv-server after PD is healthy. Otherwise tikv-server will panic.
+    block_on(tc.must_pd_healthy(Duration::from_secs(30)));
 
     tc
 }

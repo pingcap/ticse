@@ -19,8 +19,10 @@ const PD_REGIONS_STORE_PATH: &str = "pd/api/v1/regions/store";
 const PD_KEYSPACE_PATH: &str = "pd/api/v2/keyspaces";
 const PD_PLACEMENT_RULE_GROUP_PATH: &str = "pd/api/v1/config/placement-rule";
 const PD_PLACEMENT_RULE_PATH: &str = "pd/api/v1/config/rule";
-const TIFLASH_GROUP: &str = "tiflash";
 const PD_STATS_REGION: &str = "pd/api/v1/stats/region";
+const PD_HEALTH_PATH: &str = "health";
+
+const TIFLASH_GROUP: &str = "tiflash";
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
@@ -170,6 +172,21 @@ impl PdControl {
             Err(err) => Err(box_err!("get_regions_number error: {:?}", err)),
         }
     }
+
+    // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/health.go
+    pub async fn health(&self) -> Result<bool> {
+        match self
+            .request_pd_restful(PD_HEALTH_PATH.to_string(), Method::GET, None)
+            .await
+        {
+            Ok(resp) => {
+                let health: Health = serde_json::from_slice(&resp)?;
+                debug!("health: {:?}", health);
+                Ok(health.health == "true")
+            }
+            Err(err) => Err(box_err!("health error: {:?}", err)),
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
@@ -219,4 +236,11 @@ pub struct PdConfigFromApi {
 #[serde(rename_all = "kebab-case")]
 pub struct RegionStats {
     pub count: i32,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct Health {
+    pub health: String,
 }

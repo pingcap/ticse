@@ -720,6 +720,24 @@ where
     false
 }
 
+pub async fn try_wait_result_async<F, E>(mut f: F, timeout: Duration) -> std::result::Result<(), E>
+where
+    F: FnMut() -> futures::future::BoxFuture<'static, std::result::Result<(), E>>,
+{
+    let begin = Instant::now_coarse();
+    let mut last_err: Option<E> = None;
+    while begin.saturating_elapsed() < timeout {
+        match f().await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    Err(last_err.unwrap())
+}
+
 /// A extended version of `try_wait` which can save and return an extra value
 /// from `f`.
 pub fn try_wait_result<F, T, E>(mut f: F, seconds: usize) -> (std::result::Result<(), E>, T)
