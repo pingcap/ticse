@@ -21,7 +21,7 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::debug;
+use tikv_util::{debug, info};
 
 use crate::{
     common::{get_body, get_param, make_response},
@@ -136,6 +136,7 @@ pub(crate) async fn handle_load_data(
             } else if manager.has_task(&task_id) {
                 Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
             } else {
+                info!("[test-yjy] http post 03");
                 let start_ts = get_param::<u64>(&query_pairs, "start_ts").unwrap_or_default();
                 let commit_ts = get_param::<u64>(&query_pairs, "commit_ts").unwrap_or_default();
                 let data_size = get_param::<u64>(&query_pairs, "data_size").unwrap_or_default();
@@ -148,6 +149,21 @@ pub(crate) async fn handle_load_data(
                         ),
                     ));
                 }
+
+                if manager.worker_scaler.is_some() {
+                    let worker_scaler = manager.worker_scaler.as_ref().unwrap();
+                    let worker_pod_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
+                    if let Some(addr) = worker_pod_addr {
+                        info!("[test-yjy] return worker addr");
+                        let resp = Response::builder()
+                            .header("Location", addr)
+                            .status(StatusCode::FOUND)
+                            .body(Body::empty())
+                            .unwrap();
+                        return Ok(resp);
+                    }
+                }
+
                 let spawn_load_data_worker = manager.worker_scaler.is_some()
                     && (data_size > manager.worker_scaler_conf.spawn_data_size.0
                         || (manager.running_tasks.len()
@@ -177,6 +193,18 @@ pub(crate) async fn handle_load_data(
                         }
                     }
                 }
+
+                // let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
+                // if !is_load_data_worker {
+                //     info!("[test-yjy] return worker addr 29001");
+                //     let resp = Response::builder()
+                //         .header("Location", "http://127.0.0.1:29001")
+                //         .status(StatusCode::FOUND)
+                //         .body(Body::empty())
+                //         .unwrap();
+                //     return Ok(resp);
+                // }
+
                 let task_ctx = TaskContext {
                     task_id,
                     start_ts,
@@ -213,6 +241,7 @@ pub(crate) async fn handle_load_data(
                 .unwrap())
         }
         Method::DELETE => {
+            info!("[test-yjy] http delete");
             if !manager.has_task(&task_id) {
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             } else {
