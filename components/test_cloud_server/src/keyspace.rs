@@ -231,11 +231,6 @@ impl KeyspaceManagerCore {
             .drain_filter(|task| task.ts < gc_safepoint)
             .collect()
     }
-
-    pub fn get_keyspace_lock(&self, keyspace_id: u32) -> KeyspaceLockHelper {
-        let (inner, extra) = self.keyspaces.get(&keyspace_id).unwrap().get_locks();
-        KeyspaceLockHelper { inner, extra }
-    }
 }
 
 pub struct KeyspaceMeta {
@@ -374,6 +369,13 @@ impl KeyspaceLockHelper {
 
     pub fn extra_lock(&self) -> MutexGuard<'_, ()> {
         self.extra.lock().unwrap()
+    }
+}
+
+impl KeyspaceManager {
+    pub fn get_keyspace_lock(&self, keyspace_id: u32) -> KeyspaceLockHelper {
+        let (inner, extra) = self.keyspaces.get(&keyspace_id).unwrap().get_locks();
+        KeyspaceLockHelper { inner, extra }
     }
 }
 
