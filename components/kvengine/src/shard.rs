@@ -1683,13 +1683,7 @@ impl DeletePrefixes {
     }
 
     pub fn rewrite_range_prefix(&mut self, prefix: &[u8]) {
-        assert_eq!(
-            prefix.len(),
-            self.inner_key_off,
-            "prefix len {} != inner_key_off {}",
-            prefix.len(),
-            self.inner_key_off
-        );
+        assert_eq!(prefix.len(), self.inner_key_off, "unexpected prefix.len()");
 
         // If the prefixes is empty or the prefixes no need to update, return.
         if self.prefixes.is_empty() || self.prefixes.first().unwrap().starts_with(prefix) {

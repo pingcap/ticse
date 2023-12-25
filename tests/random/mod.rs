@@ -532,6 +532,7 @@ fn create_new_keyspace(
     let delta = rng.gen_range(1..=3);
     let new_keyspace = keyspace_manager.new_keyspace_id(delta);
     must_split_region_for_keyspace(pd_client, new_keyspace);
+    // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
     keyspace_manager.create_keyspaces(
         &[new_keyspace],
         DEFAULT_INNER_KEY_OFFSET,

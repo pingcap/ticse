@@ -88,9 +88,11 @@ impl KeyspaceManagerCore {
     }
 
     pub fn new_keyspace_id(&self, delta: u32) -> u32 {
+        assert!(delta > 0);
         self.max_keyspace_id
             .fetch_add(delta, std::sync::atomic::Ordering::AcqRel)
             + delta
+            - 1
     }
 
     pub fn max_keyspace_id(&self) -> Option<u32> {

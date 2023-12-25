@@ -208,20 +208,16 @@ pub(crate) fn spawn_restore_keyspace(
                 let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                 let _guard = runtime.block_on(lock.mutex_lock());
 
-                // If this is a branching restoration, target keyspace is empty, so we do not
-                // need to verify it.
-                if !branching {
-                    // The process of destroying ranges is not determined. So skip verifying the
-                    // destroying ranges.
-                    runtime
-                        .block_on(client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace))
-                        .unwrap_or_else(|err| {
-                            panic!(
-                                "{} verify_keyspace_with_ref_store (before restore): {:?}",
-                                tag, err
-                            )
-                        });
-                }
+                // The process of destroying ranges is not determined. So skip verifying the
+                // destroying ranges.
+                runtime
+                    .block_on(client.verify_keyspace_and_skip_destroyed_ranges(target_keyspace))
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{} verify_keyspace_with_ref_store (before restore): {:?}",
+                            tag, err
+                        )
+                    });
 
                 // We always perform PiTR here. Snapshot restore will block write workload
                 // during the whole backup process, which is not efficient.

@@ -100,13 +100,13 @@ impl RefStore {
 
     pub fn rewrite_keyspace_prefix(&mut self, target_keyspace_id: u32) {
         let old_ref_store = std::mem::take(&mut self.0);
+        let target_prefix = ApiV2::get_txn_keyspace_prefix(target_keyspace_id);
         let inner = old_ref_store
             .into_iter()
-            .map(|(k, v)| {
+            .map(|(mut k, v)| {
                 assert_eq!(ApiV2::parse_key_mode(&k), api_version::KeyMode::Txn);
-                let inner_key = k[api_v2::KEYSPACE_PREFIX_LEN..].to_vec();
-                let target_prefix = ApiV2::get_txn_keyspace_prefix(target_keyspace_id);
-                ([target_prefix, inner_key].concat(), v)
+                k[0..api_v2::KEYSPACE_PREFIX_LEN].copy_from_slice(&target_prefix);
+                (k, v)
             })
             .collect::<HashMap<_, _>>();
         self.0 = inner;
