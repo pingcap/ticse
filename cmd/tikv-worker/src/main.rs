@@ -9,12 +9,7 @@ mod remote_cop;
 mod server;
 mod worker_scaler;
 
-use std::{
-    io,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{fs, io, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use ::load_data::task::LOAD_DATA_WORKER_ENV;
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
@@ -278,6 +273,10 @@ fn main() {
         thread_pool.spawn(async move {
             worker_scaler.run().await;
         });
+    }
+
+    if !config.data_dir.is_empty() {
+        fs::create_dir_all(&config.data_dir).unwrap();
     }
     let map = Arc::new(DashMap::new());
     let load_manager = Arc::new(LoadDataManager::new(

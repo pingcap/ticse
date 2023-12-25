@@ -198,9 +198,9 @@ impl LocalFileCheckPointStorage {
     pub fn get_file_name_by_taskid(task_id: String) -> String {
         CHECKPOINT_WORKER_PREFIX.to_string() + &task_id
     }
-    pub fn new(check_point_ctx: LoadDataCheckPointCtx,parent_dir:PathBuf) -> Result<Self> {
+    pub fn new(check_point_ctx: LoadDataCheckPointCtx, parent_dir: PathBuf) -> Result<Self> {
         let data_path = parent_dir.join(LocalFileCheckPointStorage::get_check_point_file_dir());
-        info!("[test-yjy]data_path:{:?}",data_path.clone());
+        info!("[test-yjy]data_path:{:?}", data_path.clone());
         let file_name =
             LocalFileCheckPointStorage::get_file_name_by_taskid(check_point_ctx.clone().task_id);
         if !data_path.clone().is_dir() {
@@ -255,7 +255,7 @@ impl LocalFileCheckPointStorage {
         }
     }
 
-    pub fn get_task_id(&self) ->String {
+    pub fn get_task_id(&self) -> String {
         self.check_point_ctx.clone().task_id
     }
 
@@ -387,27 +387,6 @@ impl LocalFileCheckPointStorage {
     }
 
     pub fn load_check_point_ctx(&self) -> LoadDataCheckPointCtx {
-        // When restart tikv worker, it need read check point ctx from storage.
-        if !self.data_path.is_dir() {
-            info!(
-                "{} [check point store] loaded file not exists {},",
-                self.check_point_ctx.task_id,
-                self.data_path
-                    .clone()
-                    .into_os_string()
-                    .into_string()
-                    .unwrap()
-            );
-            let task_ctx = TaskContext::default();
-
-            let check_point = LoadDataCheckPointCtx::new(task_ctx);
-            info!(
-                "{} [check point store] loaded check point:{:?},",
-                self.check_point_ctx.task_id, check_point
-            );
-            return check_point;
-        }
-
         let file_data = LocalFileCheckPointStorage::read_file(self.get_file_path());
         let check_point = LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
         info!(
@@ -436,7 +415,10 @@ mod tests {
         };
         let check_point = LoadDataCheckPointCtx::new(task_ctx);
 
-        let mut store = LocalFileCheckPointStorage::new(check_point).unwrap();
+        let data_dir = "tikv_worker_dir";
+        fs::create_dir_all(data_dir).unwrap();
+        let mut store =
+            LocalFileCheckPointStorage::new(check_point, PathBuf::from(data_dir)).unwrap();
         store
             .flush_check_point_ctx_with_state(expect_state)
             .unwrap();

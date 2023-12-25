@@ -10,6 +10,7 @@ publish = false
 api_version = { path = "../api_version" }
 bytes = "1.1"
 cloud_encryption = { workspace = true }
+dashmap = "4.0"
 encryption = { workspace = true }
 futures = "0.3"
 hex = "0.4"
@@ -37,4 +38,3 @@ tidb_query_datatype = { path = "../tidb_query_datatype" }
 tikv-client = { workspace = true }
 tikv_util = { path = "../tikv_util" }
 tokio = { version = "1.12", features = ["full"] }
-dashmap = "4.0"

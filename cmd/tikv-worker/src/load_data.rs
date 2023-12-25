@@ -6,15 +6,15 @@ use std::{
     fs::OpenOptions,
     io::{BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
 use file_system::File;
-use http::{header, Method, Response, StatusCode, Uri};
-use hyper::{body::HttpBody, Body, Client};
+use http::{header, Method, Response, StatusCode};
+use hyper::Body;
 use kvengine::{
     dfs,
     table::sstable::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
@@ -25,8 +25,8 @@ use load_data::{
         LoadDataCheckPointCtx, LoadDataWorkerState::BuildingSst, LocalFileCheckPointStorage,
     },
     task::{
-        FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
-        LoadTaskStates, LoadTaskWorker, PutChunkResult, TaskContext, LOAD_DATA_WORKER_ENV,
+        remove_task_worker_addr, FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg,
+        LoadTaskScheduler, LoadTaskStates, LoadTaskWorker, PutChunkResult, TaskContext,
         MAP_FILE_LOCK, TASK_WORKER_ADDR_MAP_FILE,
     },
 };
@@ -88,37 +88,6 @@ pub(crate) async fn handle_load_data(
         .unwrap_or_default();
     if task_id.is_empty() {
         if *req.method() == Method::GET {
-            info!("[test-yjy] http get01");
-
-            let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
-            if is_load_data_worker {
-                info!("[test-yjy] http get01-01");
-                let client = Client::new();
-                let uri = Uri::builder()
-                    .scheme("http")
-                    .authority("127.0.0.1:29000")
-                    .path_and_query("/load_data?cluster_id=7314969252192705039")
-                    .build()
-                    .unwrap();
-                info!("[test-yjy] request_tikv_api03:{}", uri.to_string());
-                let mut response = client.get(uri).await.unwrap();
-                info!("[test-yjy] request_tikv_api04");
-                if response.status().is_success() {
-                    info!("[test-yjy] request_tikv_api05");
-                    // 处理响应体
-                    while let Some(chunk) = response.body_mut().data().await {
-                        info!("[test-yjy] request_tikv_api06");
-                        let chunk = chunk.unwrap();
-                        // 这里可以将响应体按照需求进行处理
-                        info!("asdfadf{}", std::str::from_utf8(&chunk).unwrap());
-                    }
-                } else {
-                    // 处理错误
-                    info!("请求返回错误：{:?}", response.status());
-                }
-                info!("[test-yjy] request_tikv_api07");
-            }
-
             let tasks = manager.list_tasks();
             let json = serde_json::to_string(&tasks).unwrap();
             return Ok(Response::builder()
@@ -130,7 +99,13 @@ pub(crate) async fn handle_load_data(
     }
     match *req.method() {
         Method::GET => {
-            info!("[test-yjy] http get02");
+
+            // Remove task worker addr from map.
+            if query_pairs.get("remove").map(|x| x.as_ref()) == Some("true") {
+                remove_task_worker_addr(Arc::clone(&manager.task_worker_addr_map), task_id.clone());
+                return Ok(make_response(StatusCode::OK, ""));
+            }
+
             if let Some(states) = manager.get_task_states(&task_id) {
                 let json = serde_json::to_string(&states).unwrap();
                 return Ok(Response::builder()
@@ -360,9 +335,11 @@ impl LoadDataManager {
             return;
         }
 
-        let check_point_dir = LocalFileCheckPointStorage::get_check_point_file_dir();
-        if !check_point_dir.is_dir() {
-            return;
+        let mut check_point_dir = self.ctx.dir.clone();
+
+        if check_point_dir.as_os_str().is_empty() {
+            // Use current dir.
+            check_point_dir = PathBuf::from(".");
         }
 
         let files = fs::read_dir(check_point_dir).unwrap();
