@@ -1,6 +1,14 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fs, ops, path::PathBuf, process, process::Command, sync::Arc, time::Duration};
+use std::{
+    fs, ops,
+    path::{Path, PathBuf},
+    process::{
+        Command, {self},
+    },
+    sync::Arc,
+    time::Duration,
+};
 
 use bstr::ByteSlice;
 use bytes::Bytes;
@@ -25,107 +33,58 @@ const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
-#[derive(Clone)]
-pub struct TidbCluster {
-    inner: Arc<TidbClusterCore>,
-}
-
-impl ops::Deref for TidbCluster {
-    type Target = TidbClusterCore;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl TidbCluster {
-    pub fn new(
-        pd_bin: PathBuf,
-        tidb_bin: PathBuf,
-        pre_alloc_keyspaces: u16,
-        security_conf: &SecurityConfig,
-    ) -> Self {
-        // Check binaries by running --version.
-        for (name, bin) in vec![("pd-server", &pd_bin), ("tidb-server", &tidb_bin)] {
-            let mut cmd = Command::new(bin);
-            cmd.arg("-V");
-            let output = cmd.output().unwrap();
-            assert!(
-                output.status.success(),
-                "{} --version failed: status {:?}, stdout {}, stderr {}",
-                name,
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
-            info!("{}", name; "version" => String::from_utf8_lossy(&output.stdout).as_ref());
-        }
-
-        let security_mgr = Arc::new(SecurityManager::new(security_conf).unwrap());
-
-        let base_path = tempfile::Builder::new().prefix("tc_").tempdir().unwrap();
-        let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
-            .map(|s| s.parse().unwrap())
-            .unwrap_or(PD_PORT_DEFAULT);
-        let tidb_port_base = std::env::var(TIDB_PORT_ENV_KEY)
-            .map(|s| s.parse().unwrap())
-            .unwrap_or(TIDB_PORT_DEFAULT);
-        let tidb_status_port_base = std::env::var(TIDB_STATUS_PORT_ENV_KEY)
-            .map(|s| s.parse().unwrap())
-            .unwrap_or(TIDB_STATUS_PORT_DEFAULT);
-        let inner = TidbClusterCore {
-            security_mgr,
-            pd_bin,
-            tidb_bin,
-            data_path: base_path,
-            pd_port_base,
-            pd_procs: DashMap::new(),
-            pre_alloc_keyspaces,
-            tidb_port_base,
-            tidb_status_port_base,
-            tidb_procs: DashMap::new(),
-        };
-
-        Self {
-            inner: Arc::new(inner),
-        }
-    }
-}
-
-pub struct TidbClusterCore {
-    security_mgr: Arc<SecurityManager>,
-
-    pd_bin: PathBuf,
-    tidb_bin: PathBuf,
-    data_path: TempDir,
-
-    pd_port_base: u16,
-    pd_procs: DashMap<u16 /* idx */, process::Child>,
+pub struct PdServers {
+    bin_path: PathBuf,
+    data_path: PathBuf,
+    port_base: u16,
     pre_alloc_keyspaces: u16,
 
-    tidb_port_base: u16,
-    tidb_status_port_base: u16,
-    tidb_procs: DashMap<u16 /* idx */, process::Child>,
+    security_mgr: Arc<SecurityManager>,
+
+    children: DashMap<u16 /* idx */, process::Child>,
 }
 
-impl TidbClusterCore {
-    pub fn start_pd(&self, idx: u16, total_cnt: u16) {
-        let data_dir = self.data_path.path().join(format!("pd-{idx}"));
-        let log_file = self.data_path.path().join(format!("pd-{idx}.log"));
-        let (client_port, peer_port) = self.pd_port(idx);
+impl PdServers {
+    pub fn new(
+        bin_path: PathBuf,
+        data_path: PathBuf,
+        port_base: u16,
+        pre_alloc_keyspaces: u16,
+        security_mgr: Arc<SecurityManager>,
+    ) -> Self {
+        Self {
+            bin_path,
+            data_path,
+            port_base,
+            pre_alloc_keyspaces,
+            security_mgr,
+            children: DashMap::new(),
+        }
+    }
+
+    pub fn start(&self, total_cnt: u16) {
+        for idx in 0..total_cnt {
+            self.start_single(idx, total_cnt);
+        }
+    }
+
+    fn start_single(&self, idx: u16, total_cnt: u16) {
+        let data_dir = self.data_path.join(format!("pd-{idx}"));
+        let log_file = self.data_path.join(format!("pd-{idx}.log"));
+        let (client_port, peer_port) = self.port(idx);
         let initial_cluster = (0..total_cnt)
             .map(|i| {
-                let (_, peer_port) = self.pd_port(i);
+                let (_, peer_port) = self.port(i);
                 format!("pd-{}=http://127.0.0.1:{}", i, peer_port)
             })
             .collect::<Vec<_>>()
             .join(",");
 
-        let config_file = self.data_path.path().join(format!("pd-{idx}.toml"));
+        let config_file = self.data_path.join(format!("pd-{idx}.toml"));
         let config = PdConfig {
             keyspace: PdConfigKeyspace {
                 pre_alloc: (1..=self.pre_alloc_keyspaces)
-                    .map(|i| Self::keyspace_name(i))
+                    .map(|i| keyspace_name(i))
                     .collect(),
             },
             ..Default::default()
@@ -133,7 +92,7 @@ impl TidbClusterCore {
         let toml = toml::to_string(&config).unwrap();
         fs::write(&config_file, toml).unwrap();
 
-        let mut cmd = Command::new(&self.pd_bin);
+        let mut cmd = Command::new(&self.bin_path);
         cmd.arg(format!("--name=pd-{}", idx))
             .arg(format!("--data-dir={}", data_dir.display()))
             .arg(format!("--log-file={}", log_file.display()))
@@ -141,23 +100,29 @@ impl TidbClusterCore {
             .arg(format!("--peer-urls=http://127.0.0.1:{}", peer_port))
             .arg(format!("--initial-cluster={}", initial_cluster))
             .arg(format!("--config={}", config_file.display()));
+        info!("start pd-server"; "cmd" => ?cmd);
         let child = cmd.spawn().unwrap();
-        let old = self.pd_procs.insert(idx, child);
-        assert!(old.is_none(), "pd-{} already started", idx);
+        let old = self.children.insert(idx, child);
+        assert!(old.is_none(), "pd-{} already started (but dead ?)", idx);
     }
 
-    pub fn pd_endpoints(&self) -> Vec<String> {
-        self.pd_procs
+    pub fn port(&self, idx: u16) -> (u16 /* client_port */, u16 /* peer_port */) {
+        let client_port = self.port_base + idx * 10;
+        (client_port, client_port + 1)
+    }
+
+    pub fn endpoints(&self) -> Vec<String> {
+        self.children
             .iter()
             .map(|kv| {
                 let idx = *kv.key();
-                let (client_port, _) = self.pd_port(idx);
+                let (client_port, _) = self.port(idx);
                 format!("127.0.0.1:{client_port}")
             })
             .collect()
     }
 
-    pub async fn must_pd_healthy(&self, timeout: Duration) {
+    pub async fn must_healthy(&self, timeout: Duration) {
         let pd_ctl = Arc::new(self.get_pd_control());
         try_wait_result_async(
             || {
@@ -179,7 +144,7 @@ impl TidbClusterCore {
         .await
         .unwrap_or_else(|e| panic!("wait PD healthy timeout: {:?}", e));
 
-        let pd_client = Arc::new(self.get_pd_client_async().await);
+        let pd_client = Arc::new(self.get_client_async().await);
         try_wait_result_async(
             || {
                 let pd_client = pd_client.clone();
@@ -205,19 +170,19 @@ impl TidbClusterCore {
     }
 
     pub fn get_pd_control(&self) -> PdControl {
-        let endpoints = self.pd_endpoints();
+        let endpoints = self.endpoints();
         assert!(!endpoints.is_empty(), "no pd endpoints, start_pd() first");
         let cfg = pd_client::Config::new(endpoints);
         let mgr = self.security_mgr.clone();
         PdControl::new(cfg, mgr).unwrap()
     }
 
-    pub fn get_pd_client(&self) -> pd_client::RpcClient {
-        block_on(self.get_pd_client_async())
+    pub fn get_client(&self) -> pd_client::RpcClient {
+        block_on(self.get_client_async())
     }
 
-    pub async fn get_pd_client_async(&self) -> pd_client::RpcClient {
-        let endpoints = self.pd_endpoints();
+    pub async fn get_client_async(&self) -> pd_client::RpcClient {
+        let endpoints = self.endpoints();
         let env = Arc::new(EnvBuilder::new().cq_count(1).build());
         let mgr = self.security_mgr.clone();
         let cfg = pd_client::Config::new(endpoints);
@@ -227,48 +192,77 @@ impl TidbClusterCore {
             .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e))
     }
 
-    fn pd_port(&self, idx: u16) -> (u16 /* client_port */, u16 /* peer_port */) {
-        let client_port = self.pd_port_base + idx * 10;
-        (client_port, client_port + 1)
-    }
-
-    pub fn stop_pd(&self, idx: u16) {
-        let (_, mut child) = self.pd_procs.remove(&idx).unwrap();
+    pub fn stop(&self, idx: u16) {
+        let (_, mut child) = self.children.remove(&idx).unwrap();
         // TODO: graceful kill
         child.kill().unwrap_or_else(|err| {
             panic!("pd-{} has exited unexpectedly: {}", idx, err);
         });
     }
 
-    pub fn stop_all_pd(&self) {
-        let pd_procs = self.pd_procs.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
-        for idx in pd_procs {
-            self.stop_pd(idx);
+    pub fn stop_all(&self) {
+        let children = self.children.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
+        for idx in children {
+            self.stop(idx);
+        }
+    }
+}
+
+pub struct TidbServers {
+    bin_path: PathBuf,
+    data_path: PathBuf,
+    port_base: u16,
+    status_port_base: u16,
+
+    security_mgr: Arc<SecurityManager>,
+
+    children: DashMap<u16 /* idx */, process::Child>,
+}
+
+impl TidbServers {
+    pub fn new(
+        bin_path: PathBuf,
+        data_path: PathBuf,
+        port_base: u16,
+        status_port_base: u16,
+        security_mgr: Arc<SecurityManager>,
+    ) -> Self {
+        Self {
+            bin_path,
+            data_path,
+            port_base,
+            status_port_base,
+            security_mgr,
+            children: DashMap::new(),
         }
     }
 
-    fn keyspace_name(idx: u16) -> String {
-        format!("ks{idx}")
+    pub fn root(&self, idx: u16) -> String {
+        format!("{}.root", keyspace_name(idx))
     }
 
-    fn tidb_port(&self, idx: u16) -> (u16 /* port */, u16 /* status_port */) {
-        (self.tidb_port_base + idx, self.tidb_status_port_base + idx)
+    pub fn port(&self, idx: u16) -> (u16 /* port */, u16 /* status_port */) {
+        (self.port_base + idx, self.status_port_base + idx)
     }
 
-    pub fn start_tidb(&self, idx: u16) {
-        let pd_endpoints = self.pd_endpoints().join(",");
-        let log_file = self.data_path.path().join(format!("tidb-{idx}.log"));
-        let slow_log_file = self.data_path.path().join(format!("tidb-slow-{idx}.log"));
-        let (port, status_port) = self.tidb_port(idx);
+    pub fn host(&self, _idx: u16) -> String {
+        "127.0.0.1".to_string()
+    }
 
-        let config_file = self.data_path.path().join(format!("tidb-{idx}.toml"));
+    pub fn start(&self, idx: u16, pd_endpoints: &[String]) {
+        let pd_endpoints = pd_endpoints.join(",");
+        let log_file = self.data_path.join(format!("tidb-{idx}.log"));
+        let slow_log_file = self.data_path.join(format!("tidb-slow-{idx}.log"));
+        let (port, status_port) = self.port(idx);
+
+        let config_file = self.data_path.join(format!("tidb-{idx}.toml"));
         let config = TidbConfig {
-            keyspace_name: Self::keyspace_name(idx),
+            keyspace_name: keyspace_name(idx),
         };
         let toml = toml::to_string(&config).unwrap();
         fs::write(&config_file, toml).unwrap();
 
-        let mut cmd = Command::new(&self.tidb_bin);
+        let mut cmd = Command::new(&self.bin_path);
         cmd.arg("-L=info")
             .arg("--store=tikv")
             .arg("--host=127.0.0.1")
@@ -278,18 +272,19 @@ impl TidbClusterCore {
             .arg(format!("--log-file={}", log_file.display()))
             .arg(format!("--log-slow-query={}", slow_log_file.display()))
             .arg(format!("--config={}", config_file.display()));
+        info!("start tidb-server"; "cmd" => ?cmd);
         let child = cmd.spawn().unwrap();
-        let old = self.tidb_procs.insert(idx, child);
+        let old = self.children.insert(idx, child);
         assert!(old.is_none(), "tidb-{} already started", idx);
     }
 
     pub fn get_tidb_control(&self, idx: u16) -> TidbControl {
-        let (_, status_port) = self.tidb_port(idx);
+        let (_, status_port) = self.port(idx);
         let endpoint = format!("127.0.0.1:{status_port}");
         TidbControl::new(endpoint, self.security_mgr.clone())
     }
 
-    pub async fn must_tidb_healthy(&self, idx: u16, timeout: Duration) {
+    pub async fn must_healthy(&self, idx: u16, timeout: Duration) {
         let tidb_ctl = self.get_tidb_control(idx);
         try_wait_result_async(
             || {
@@ -312,21 +307,106 @@ impl TidbClusterCore {
         info!("TiDB-{idx} is ready");
     }
 
-    pub fn stop_tidb(&self, idx: u16) {
-        let (_, mut child) = self.tidb_procs.remove(&idx).unwrap();
+    pub fn stop(&self, idx: u16) {
+        let (_, mut child) = self.children.remove(&idx).unwrap();
         child.kill().unwrap_or_else(|err| {
             panic!("tidb-{} has exited unexpectedly: {}", idx, err);
         })
     }
 
-    pub fn stop_all_tidb(&self) {
-        let tidb_procs = self
-            .tidb_procs
-            .iter()
-            .map(|kv| *kv.key())
-            .collect::<Vec<_>>();
-        for idx in tidb_procs {
-            self.stop_tidb(idx);
+    pub fn stop_all(&self) {
+        let children = self.children.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
+        for idx in children {
+            self.stop(idx);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TidbCluster {
+    inner: Arc<TidbClusterCore>,
+}
+
+impl ops::Deref for TidbCluster {
+    type Target = TidbClusterCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl TidbCluster {
+    pub fn new(
+        pd_bin: PathBuf,
+        tidb_bin: PathBuf,
+        pre_alloc_keyspaces: u16,
+        security_conf: &SecurityConfig,
+    ) -> Self {
+        check_binary("pd_server", &pd_bin);
+        check_binary("tidb-server", &tidb_bin);
+
+        let security_mgr = Arc::new(SecurityManager::new(security_conf).unwrap());
+
+        let base_path = tempfile::Builder::new().prefix("tc_").tempdir().unwrap();
+        let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
+            .map(|s| s.parse().unwrap())
+            .unwrap_or(PD_PORT_DEFAULT);
+        let tidb_port_base = std::env::var(TIDB_PORT_ENV_KEY)
+            .map(|s| s.parse().unwrap())
+            .unwrap_or(TIDB_PORT_DEFAULT);
+        let tidb_status_port_base = std::env::var(TIDB_STATUS_PORT_ENV_KEY)
+            .map(|s| s.parse().unwrap())
+            .unwrap_or(TIDB_STATUS_PORT_DEFAULT);
+
+        let pd = PdServers::new(
+            pd_bin,
+            base_path.path().to_owned(),
+            pd_port_base,
+            pre_alloc_keyspaces,
+            security_mgr.clone(),
+        );
+        let tidb = TidbServers::new(
+            tidb_bin,
+            base_path.path().to_owned(),
+            tidb_port_base,
+            tidb_status_port_base,
+            security_mgr.clone(),
+        );
+
+        let inner = TidbClusterCore {
+            _data_path: base_path,
+            pd,
+            tidb,
+        };
+
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+}
+
+pub struct TidbClusterCore {
+    _data_path: TempDir,
+
+    pub pd: PdServers,
+    pub tidb: TidbServers,
+}
+
+impl TidbClusterCore {
+    pub async fn start_pd(&self, pd_count: u16, timeout: Duration) {
+        self.pd.start(pd_count);
+        // tikv-servers should be started after PD is healthy. Otherwise it will panic.
+        self.pd.must_healthy(timeout).await;
+    }
+
+    pub async fn start_tidb(&self, tidb_count: u16, timeout: Duration) {
+        let pd_endpoints = self.pd.endpoints();
+        // Start from 1 as keyspace 0 is reserved.
+        for idx in 1..tidb_count as u16 {
+            self.tidb.start(idx, &pd_endpoints);
+        }
+        for idx in 1..tidb_count as u16 {
+            self.tidb.must_healthy(idx, timeout).await;
         }
     }
 }
@@ -434,4 +514,26 @@ impl TidbControl {
             }
         }
     }
+}
+
+fn keyspace_name(idx: u16) -> String {
+    format!("ks{idx}")
+}
+
+// Check binaries by running --version.
+fn check_binary(name: &str, bin_path: &Path) {
+    let mut cmd = Command::new(bin_path);
+    cmd.arg("-V");
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{} --version failed: {:?}",
+        name,
+        output
+    );
+    info!(
+        "{} version {}",
+        name,
+        String::from_utf8_lossy(&output.stdout).as_ref()
+    );
 }

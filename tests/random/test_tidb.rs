@@ -50,7 +50,7 @@ fn test_random_with_tidb() {
         &security_conf,
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
-        Some(tc.pd_endpoints()),
+        Some(tc.pd.endpoints()),
     );
     let pd_client = cluster.get_pd_client_ext();
     // let keyspace_manager = cluster.keyspace_manager().clone();
@@ -62,12 +62,7 @@ fn test_random_with_tidb() {
     //     TIMEOUT,
     // )];
 
-    for idx in 1..INITIAL_KEYSPACE_COUNT as u16 {
-        tc.start_tidb(idx);
-    }
-    for idx in 1..INITIAL_KEYSPACE_COUNT as u16 {
-        block_on(tc.must_tidb_healthy(idx, Duration::from_secs(30)));
-    }
+    block_on(tc.start_tidb(INITIAL_KEYSPACE_COUNT as u16, Duration::from_secs(30)));
 
     // Main loop.
     let start_time = Instant::now();
@@ -93,7 +88,7 @@ fn test_random_with_tidb() {
 
     // Stop cluster.
     info!("stopping cluster");
-    tc.stop_all_tidb();
+    tc.tidb.stop_all();
     cluster.stop();
 
     // Statistics.
@@ -130,7 +125,7 @@ fn test_random_with_tidb() {
         total_gc_resolved_locks,
     );
 
-    tc.stop_all_pd();
+    tc.pd.stop_all();
 }
 
 fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
@@ -143,13 +138,7 @@ fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
         INITIAL_KEYSPACE_COUNT as u16,
         security_config,
     );
-    for idx in 0..PD_COUNT as u16 {
-        tc.start_pd(idx, PD_COUNT as u16);
-    }
-
-    // Start tikv-server after PD is healthy. Otherwise tikv-server will panic.
-    block_on(tc.must_pd_healthy(Duration::from_secs(30)));
-
+    block_on(tc.start_pd(PD_COUNT as u16, Duration::from_secs(30)));
     tc
 }
 
