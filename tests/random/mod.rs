@@ -468,8 +468,6 @@ pub(crate) fn spawn_keyspace_write(
             };
 
             {
-                // Avoid write to keyspace during creating.
-                let _manager_guard = client.keyspace_manager().read();
                 let lock = client.keyspace_manager().get_keyspace_lock(keyspace_id);
                 let guard = lock.try_shared_lock();
                 if guard.is_none() {
@@ -511,14 +509,12 @@ pub fn spawn_create_keyspace(
     keyspace_manager: KeyspaceManager,
     initial_table_count: usize,
     timeout: Duration,
-    runtime: Arc<tokio::runtime::Runtime>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut rng = rand::thread_rng();
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
             sleep(Duration::from_secs(rng.gen_range(0..5)));
-            let _guard = runtime.block_on(keyspace_manager.write());
 
             let _ =
                 create_new_keyspace(&pd_client, &keyspace_manager, initial_table_count, &mut rng);
@@ -533,8 +529,8 @@ fn create_new_keyspace(
     initial_table_count: usize,
     rng: &mut ThreadRng,
 ) -> u32 {
-    let max_keyspace = keyspace_manager.max_keyspace_id().unwrap();
-    let new_keyspace = rng.gen_range(max_keyspace + 1..=max_keyspace + 3);
+    let delta = rng.gen_range(1..=3);
+    let new_keyspace = keyspace_manager.new_keyspace_id(delta);
     must_split_region_for_keyspace(pd_client, new_keyspace);
     keyspace_manager.create_keyspaces(
         &[new_keyspace],

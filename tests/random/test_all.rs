@@ -47,7 +47,6 @@ fn test_random_all() {
         .build()
         .unwrap();
     let _guard = runtime.enter();
-    let runtime = Arc::new(runtime);
 
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
@@ -101,7 +100,6 @@ fn test_random_all() {
             keyspace_manager.clone(),
             INITIAL_TABLE_COUNT,
             TIMEOUT,
-            runtime.clone(),
         ),
         spawn_major_compact(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
     ];
@@ -285,8 +283,15 @@ fn prepare_cluster(
     let mut keys = vec![];
     let mut keyspaces: Vec<u32> = vec![];
     let mut data_keys = vec![];
-    for keyspace_id in 0..initial_keyspace_count {
-        let keyspace_id = keyspace_id as u32;
+    for idx in 0..initial_keyspace_count {
+        // New keyspace must allocated by keyspace manager to avoid conflicts.
+        let keyspace_id = if idx == 0 {
+            // The first keyspace return 0.
+            0
+        } else {
+            // Starting to allocate from 1 by keyspace manager.
+            cluster.keyspace_manager().new_keyspace_id(1)
+        };
         keyspaces.push(keyspace_id);
         keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id));
         let i_to_key = generate_keyspace_key(keyspace_id);

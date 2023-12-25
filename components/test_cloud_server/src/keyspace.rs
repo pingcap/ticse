@@ -3,7 +3,7 @@
 use std::{
     fmt, mem, ops,
     ops::{Deref, DerefMut, Range},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{atomic::AtomicU32, Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -46,14 +46,13 @@ pub struct KeyspaceManagerCore {
     ref_stores: KeyspaceRefStores,
     backups: Mutex<Vec<KeyspaceBackup>>,
     random: Mutex<RandomHelper>,
-    rwlock: RwLock<()>, /* global RwLock for exclusive operation, such as
-                         * `create_keyspaces` and read/write `keyspaces`. */
+    max_keyspace_id: AtomicU32,
 }
 
 impl KeyspaceManagerCore {
     pub fn create_keyspaces(
         &self,
-        keyspace_ids: &[u32],
+        keyspace_ids: &[u32], // keyspace_ids must be allocated by new_keyspace_id().
         inner_key_off: usize,
         table_count: usize,
         need_shuffle: Option<&mut ThreadRng>,
@@ -88,12 +87,10 @@ impl KeyspaceManagerCore {
         self.random.lock().unwrap().zipf_choose(rng)
     }
 
-    pub async fn read(&self) -> RwLockReadGuard<'_, ()> {
-        self.rwlock.read().await
-    }
-
-    pub async fn write(&self) -> RwLockWriteGuard<'_, ()> {
-        self.rwlock.write().await
+    pub fn new_keyspace_id(&self, delta: u32) -> u32 {
+        self.max_keyspace_id
+            .fetch_add(delta, std::sync::atomic::Ordering::AcqRel)
+            + delta
     }
 
     pub fn max_keyspace_id(&self) -> Option<u32> {
