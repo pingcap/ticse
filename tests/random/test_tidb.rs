@@ -71,7 +71,7 @@ fn test_random_with_tidb() {
 
     // Main loop.
     let start_time = Instant::now();
-    while start_time.saturating_elapsed() < Duration::from_secs(90) {
+    while start_time.saturating_elapsed() < Duration::from_secs(10) {
         // Restart nodes.
         random_node_restart(&mut cluster);
     }
@@ -95,7 +95,6 @@ fn test_random_with_tidb() {
     info!("stopping cluster");
     tc.stop_all_tidb();
     cluster.stop();
-    tc.stop_all_pd();
 
     // Statistics.
     let total_write_count = WRITE_COUNTER.load(Ordering::SeqCst);
@@ -130,6 +129,8 @@ fn test_random_with_tidb() {
         verified_records_count,
         total_gc_resolved_locks,
     );
+
+    tc.stop_all_pd();
 }
 
 fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {

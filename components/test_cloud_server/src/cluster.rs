@@ -853,12 +853,17 @@ impl ClusterDataStats {
                     }
                 }
                 let expected_bucket_count = (shard_size + bucket_size - 1) / bucket_size;
-                let actual_bucket_count = buckets.meta.sizes.len() as u64;
+                let actual_bucket_count = buckets.count() as u64;
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
                     return Err(format!(
-                        "region {} buckets {:?}, shard size {}, expected {}, actual {}",
-                        region_id, buckets, shard_size, expected_bucket_count, actual_bucket_count
+                        "region {} buckets {:?}, shard size {}, expected {}, actual {}, region {:?}",
+                        region_id,
+                        buckets,
+                        shard_size,
+                        expected_bucket_count,
+                        actual_bucket_count,
+                        region,
                     ));
                 };
             } else {
