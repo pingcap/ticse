@@ -1399,13 +1399,12 @@ impl PdClient for RpcClient {
                     let mut region = resp.take_region();
                     let mut buckets = resp.take_buckets();
                     let stats = buckets.take_stats();
-                    let sizes = vec![0; stats.get_read_bytes().len()]; // no sizes in PD, use all 0s.
                     let meta = BucketMeta {
                         region_id: buckets.get_region_id(),
                         version: buckets.get_version(),
                         region_epoch: region.take_region_epoch(),
                         keys: buckets.take_keys().into(),
-                        sizes,
+                        sizes: vec![], // Note: no `sizes` in PD.
                     };
                     let bucket_stat = BucketStat {
                         meta: Arc::new(meta),
