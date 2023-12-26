@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, collections::HashMap};
+use std::{collections::HashMap, sync::Arc};
 
 use bstr::ByteSlice;
 use bytes::Bytes;
@@ -139,9 +139,12 @@ impl PdControl {
     }
 
     pub async fn create_keyspace(&self, params: CreateKeyspaceParams) -> Result<KeyspaceMeta> {
-        let query = format!("{PD_KEYSPACE_PATH}");
+        let query = PD_KEYSPACE_PATH.to_string();
         let body_data = serde_json::to_vec(&params)?;
-        match self.request_pd_restful(query, Method::POST, Some(body_data)).await {
+        match self
+            .request_pd_restful(query, Method::POST, Some(body_data))
+            .await
+        {
             Ok(resp) => {
                 let keyspace = serde_json::from_slice(&resp)?;
                 info!("create_keyspace: {:?}", keyspace);
@@ -263,8 +266,8 @@ pub struct Health {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CreateKeyspaceParams {
-	pub name: String,
-	pub config: HashMap<String, String>,
+    pub name: String,
+    pub config: HashMap<String, String>,
 }
 
 impl CreateKeyspaceParams {
@@ -278,10 +281,7 @@ impl CreateKeyspaceParams {
     pub fn with_encryption(&mut self, enabled: bool) -> &mut Self {
         self.config.insert(
             KEYSPACE_CONFIG_ENCRYPTION_KEY.to_string(),
-            serde_json::to_string(&KeyspaceConfigEncryption {
-                enabled,
-            })
-            .unwrap(),
+            serde_json::to_string(&KeyspaceConfigEncryption { enabled }).unwrap(),
         );
         self
     }

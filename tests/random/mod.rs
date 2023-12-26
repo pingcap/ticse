@@ -28,7 +28,8 @@ use test_cloud_server::{
     client::{ClusterClient, ClusterTxnClient},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
-    try_wait, ServerCluster, tidb::TidbCluster,
+    tidb::TidbCluster,
+    try_wait, ServerCluster,
 };
 use test_pd_client::{PdClientExt, TestPdClient};
 use tikv::config::TikvConfig;

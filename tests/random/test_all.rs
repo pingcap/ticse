@@ -15,7 +15,7 @@ use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::Rng;
 use security::SecurityConfig;
-use test_cloud_server::{oss::prepare_dfs, try_wait_result, ServerCluster, tidb::TidbCluster};
+use test_cloud_server::{oss::prepare_dfs, tidb::TidbCluster, try_wait_result, ServerCluster};
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -313,7 +313,10 @@ fn prepare_cluster(
         .collect();
     pd_client.must_split_region(region0, CheckPolicy::Usekey, encoded_keys);
     cluster.wait_pd_region_min_count(keys.len() + 1);
-    let keyspace_names = keyspaces.iter().map(|&keyspace_id| TidbCluster::keyspace_name(keyspace_id as u16)).collect();
+    let keyspace_names = keyspaces
+        .iter()
+        .map(|&keyspace_id| TidbCluster::keyspace_name(keyspace_id as u16))
+        .collect();
     cluster.keyspace_manager().create_keyspaces(
         &keyspaces,
         keyspace_names,

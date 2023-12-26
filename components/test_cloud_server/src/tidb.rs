@@ -245,8 +245,13 @@ impl TidbServers {
         (self.port_base + idx, self.status_port_base + idx)
     }
 
-    pub fn host(&self, _idx: u16) -> String {
-        "127.0.0.1".to_string()
+    pub fn conn_params(&self, idx: u16) -> ConnParams {
+        ConnParams {
+            host: "127.0.0.1".to_string(),
+            port: self.port(idx).0,
+            user: self.root(idx),
+            password: "".to_string(),
+        }
     }
 
     pub fn start(&self, idx: u16, pd_endpoints: &[String]) {
@@ -419,6 +424,23 @@ impl TidbClusterCore {
     }
 }
 
+pub struct ConnParams {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+}
+
+impl ConnParams {
+    pub fn conn_string(&self, db: &str) -> String {
+        // mysql://user:password@host:port/db
+        format!(
+            "mysql://{}:{}@{}:{}/{db}",
+            self.user, self.password, self.host, self.port
+        )
+    }
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct PdConfig {
@@ -525,7 +547,8 @@ impl TidbControl {
 }
 
 /// On real PD, keyspaces are indexed by name other than id.
-/// So we need the conversion between keyspace id & name, as well as to be compatible with mock PD.
+/// So we need the conversion between keyspace id & name, as well as to be
+/// compatible with mock PD.
 const KEYSPACE_NAME_PREFIX: &str = "ks";
 
 fn keyspace_name_by_idx(idx: u16) -> String {
