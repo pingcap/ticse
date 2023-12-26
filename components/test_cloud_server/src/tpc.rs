@@ -16,10 +16,7 @@ pub struct Tpc {
 
 impl Tpc {
     pub fn new(tag: String, path: PathBuf) -> Self {
-        let arguments = HashMap::from([(
-            "ignore-error".to_owned(),
-            "2013,1213,1105,1205,8022,8028,9004,9007,1062".to_owned(),
-        )]);
+        let arguments = HashMap::new();
         Self {
             tag,
             path,
@@ -30,11 +27,6 @@ impl Tpc {
 
     fn set_arg(&mut self, key: impl Into<String>, val: impl Into<String>) -> &mut Self {
         self.arguments.insert(key.into(), val.into());
-        self
-    }
-
-    fn remove_arg(&mut self, key: &str) -> &mut Self {
-        self.arguments.remove(key);
         self
     }
 
@@ -62,6 +54,10 @@ impl Tpc {
         self.set_arg("warehouses", warehouse.to_string())
     }
 
+    pub fn max_procs(&mut self, max_procs: usize) -> &mut Self {
+        self.set_arg("max-procs", max_procs.to_string())
+    }
+
     pub fn tpcc(&mut self) -> &mut Self {
         self.workload = "tpcc".to_owned();
         self
@@ -74,7 +70,7 @@ impl Tpc {
 
     pub fn prepare(&self, threads: usize) -> Result<()> {
         let mut cmd = Command::new(&self.path);
-        cmd.arg(format!("{}", self.workload))
+        cmd.arg(&self.workload)
             .arg("prepare")
             .arg(format!("--threads={threads}"));
         for (k, v) in &self.arguments {
@@ -84,14 +80,23 @@ impl Tpc {
         self.execute("prepare", cmd)
     }
 
-    pub fn run(&self, threads: usize, wait: bool, duration: Duration) -> Result<()> {
+    pub fn run(
+        &self,
+        threads: usize,
+        wait: bool,
+        ignore_error: bool,
+        duration: Duration,
+    ) -> Result<()> {
         let mut cmd = Command::new(&self.path);
-        cmd.arg(format!("{}", self.workload))
+        cmd.arg(&self.workload)
             .arg("run")
             .arg(format!("--threads={threads}"))
             .arg(format!("--time={}s", duration.as_secs()));
         if wait {
             cmd.arg("--wait");
+        }
+        if ignore_error {
+            cmd.arg("--ignore-error");
         }
         for (k, v) in &self.arguments {
             cmd.arg(format!("--{}={}", k, v));
@@ -102,7 +107,7 @@ impl Tpc {
 
     pub fn check(&self) -> Result<()> {
         let mut cmd = Command::new(&self.path);
-        cmd.arg(format!("{}", self.workload)).arg("check");
+        cmd.arg(&self.workload).arg("check");
         for (k, v) in &self.arguments {
             cmd.arg(format!("--{}={}", k, v));
         }
@@ -112,7 +117,7 @@ impl Tpc {
 
     pub fn cleanup(&self) -> Result<()> {
         let mut cmd = Command::new(&self.path);
-        cmd.arg(format!("{}", self.workload)).arg("cleanup");
+        cmd.arg(&self.workload).arg("cleanup");
         for (k, v) in &self.arguments {
             cmd.arg(format!("--{}={}", k, v));
         }
@@ -123,7 +128,7 @@ impl Tpc {
     fn execute(&self, cmd_name: &str, mut cmd: Command) -> Result<()> {
         info!("{} tpc {}", self.tag, cmd_name; "cmd" => ?cmd);
         let output = cmd.output().unwrap();
-        if output.status.success() {
+        if output.status.success() && output.stderr.is_empty() {
             info!("{} tpc {} success", self.tag, cmd_name; "output" => ?output);
             Ok(())
         } else {
