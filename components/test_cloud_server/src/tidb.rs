@@ -84,7 +84,7 @@ impl PdServers {
         let config = PdConfig {
             keyspace: PdConfigKeyspace {
                 pre_alloc: (1..=self.pre_alloc_keyspaces)
-                    .map(|i| keyspace_name(i))
+                    .map(|i| keyspace_name_by_idx(i))
                     .collect(),
             },
             ..Default::default()
@@ -129,7 +129,7 @@ impl PdServers {
                 let pd_ctl = pd_ctl.clone();
                 Box::pin(async move {
                     match pd_ctl.health().await {
-                        Ok(health) if health => return Ok(()),
+                        Ok(health) if health => Ok(()),
                         Ok(_) => Err("PD unhealthy".to_string()),
                         Err(e) => {
                             let err = Err(format!("check PD healthy failed: {:?}", e));
@@ -238,7 +238,7 @@ impl TidbServers {
     }
 
     pub fn root(&self, idx: u16) -> String {
-        format!("{}.root", keyspace_name(idx))
+        format!("{}.root", keyspace_name_by_idx(idx))
     }
 
     pub fn port(&self, idx: u16) -> (u16 /* port */, u16 /* status_port */) {
@@ -257,7 +257,7 @@ impl TidbServers {
 
         let config_file = self.data_path.join(format!("tidb-{idx}.toml"));
         let config = TidbConfig {
-            keyspace_name: keyspace_name(idx),
+            keyspace_name: keyspace_name_by_idx(idx),
         };
         let toml = toml::to_string(&config).unwrap();
         fs::write(&config_file, toml).unwrap();
@@ -291,7 +291,7 @@ impl TidbServers {
                 let tidb_ctl = tidb_ctl.clone();
                 Box::pin(async move {
                     match tidb_ctl.health().await {
-                        Ok(_) => return Ok(()),
+                        Ok(_) => Ok(()),
                         Err(e) => {
                             let err = Err(format!("check TiDB healthy failed: {:?}", e));
                             info!("{:?}", err);
@@ -370,7 +370,7 @@ impl TidbCluster {
             base_path.path().to_owned(),
             tidb_port_base,
             tidb_status_port_base,
-            security_mgr.clone(),
+            security_mgr,
         );
 
         let inner = TidbClusterCore {
@@ -382,6 +382,14 @@ impl TidbCluster {
         Self {
             inner: Arc::new(inner),
         }
+    }
+
+    pub fn keyspace_name(idx: u16) -> String {
+        keyspace_name_by_idx(idx)
+    }
+
+    pub fn get_idx_by_keyspace_name(name: &str) -> u16 {
+        get_idx_from_keyspace_name(name)
     }
 }
 
@@ -402,10 +410,10 @@ impl TidbClusterCore {
     pub async fn start_tidb(&self, tidb_count: u16, timeout: Duration) {
         let pd_endpoints = self.pd.endpoints();
         // Start from 1 as keyspace 0 is reserved.
-        for idx in 1..tidb_count as u16 {
+        for idx in 1..tidb_count {
             self.tidb.start(idx, &pd_endpoints);
         }
-        for idx in 1..tidb_count as u16 {
+        for idx in 1..tidb_count {
             self.tidb.must_healthy(idx, timeout).await;
         }
     }
@@ -510,14 +518,23 @@ impl TidbControl {
             Err(e) => {
                 let err = Err(box_err!("check TiDB healthy failed: {:?}", e));
                 debug!("{:?}", err);
-                return err;
+                err
             }
         }
     }
 }
 
-fn keyspace_name(idx: u16) -> String {
-    format!("ks{idx}")
+/// On real PD, keyspaces are indexed by name other than id.
+/// So we need the conversion between keyspace id & name, as well as to be compatible with mock PD.
+const KEYSPACE_NAME_PREFIX: &str = "ks";
+
+fn keyspace_name_by_idx(idx: u16) -> String {
+    format!("{KEYSPACE_NAME_PREFIX}{idx}")
+}
+
+fn get_idx_from_keyspace_name(name: &str) -> u16 {
+    assert_eq!(&name[..KEYSPACE_NAME_PREFIX.len()], KEYSPACE_NAME_PREFIX);
+    name[KEYSPACE_NAME_PREFIX.len()..].parse().unwrap()
 }
 
 // Check binaries by running --version.

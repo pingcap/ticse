@@ -15,7 +15,7 @@ use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::Rng;
 use security::SecurityConfig;
-use test_cloud_server::{oss::prepare_dfs, try_wait_result, ServerCluster};
+use test_cloud_server::{oss::prepare_dfs, try_wait_result, ServerCluster, tidb::TidbCluster};
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -284,8 +284,9 @@ fn prepare_cluster(
     let mut keys = vec![];
     let mut keyspaces: Vec<u32> = vec![];
     let mut data_keys = vec![];
-    for keyspace_id in 0..initial_keyspace_count {
-        let keyspace_id = keyspace_id as u32;
+    for _ in 0..initial_keyspace_count {
+        // New keyspace must allocated by keyspace manager to avoid conflicts.
+        let keyspace_id = cluster.keyspace_manager().new_keyspace_id(1);
         keyspaces.push(keyspace_id);
         keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id));
         let i_to_key = generate_keyspace_key(keyspace_id);
@@ -312,12 +313,13 @@ fn prepare_cluster(
         .collect();
     pd_client.must_split_region(region0, CheckPolicy::Usekey, encoded_keys);
     cluster.wait_pd_region_min_count(keys.len() + 1);
+    let keyspace_names = keyspaces.iter().map(|&keyspace_id| TidbCluster::keyspace_name(keyspace_id as u16)).collect();
     cluster.keyspace_manager().create_keyspaces(
         &keyspaces,
+        keyspace_names,
         DEFAULT_INNER_KEY_OFFSET,
         INITIAL_TABLE_COUNT,
         Some(&mut rng),
-        0.0,
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
     TABLE_COUNTER.store(
@@ -340,8 +342,7 @@ fn prepare_cluster(
     cluster
 }
 
-async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref store */
-{
+async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref store */ {
     // Verify data.
     let mut handles = vec![];
     for keyspace_id in cluster.keyspace_manager().ref_stores().all_keyspace_ids() {
