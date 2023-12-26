@@ -50,7 +50,7 @@ fn test_random_with_tidb() {
         &security_conf,
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
-        Some(tc.pd.endpoints()),
+        Some(&tc),
     );
     let pd_client = cluster.get_pd_client_ext();
     // let keyspace_manager = cluster.keyspace_manager().clone();
@@ -148,9 +148,9 @@ fn prepare_cluster(
     security_conf: &SecurityConfig,
     nodes_count: usize,
     initial_keyspace_count: usize,
-    external_pd_addrs: Option<Vec<String>>,
+    tc: Option<&TidbCluster>,
 ) -> ServerCluster {
-    // let mut rng = rand::thread_rng();
+    let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let dfs_config = Arc::new(dfs_config.clone());
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
@@ -174,34 +174,44 @@ fn prepare_cluster(
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
     };
 
-    let (pd_wrapper, _with_tidb) = match external_pd_addrs {
-        Some(pd_addrs) => (PdWrapper::new_real(pd_addrs), true),
-        None => (PdWrapper::new_test(1), false),
+    let pd_wrapper = match tc {
+        Some(tc) => PdWrapper::new_real(tc.pd.endpoints()),
+        None => PdWrapper::new_test(1),
     };
     let cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
     cluster.wait_region_replicated(&[], 3);
     // let pd_client = cluster.get_pd_client_ext();
+        
+    let mut keyspaces: Vec<u32> = vec![];
+    let mut keyspace_names: Vec<String> = vec![];
+    match tc {
+        Some(tc) => {
+            let pd_control = tc.pd.get_pd_control();
 
-    // let mut keyspaces: Vec<u32> = vec![];
-    // for keyspace_id in 0..initial_keyspace_count {
-    //     let keyspace_id = keyspace_id as u32;
-    //     keyspaces.push(keyspace_id);
-    // }
-    // keyspaces are created by config of PD.
+            // Initial keyspaces have been created by `pre_alloc_keyspaces` of PD.
+            // Note: starts from 1.
+            for idx in 1..initial_keyspace_count {
+                let keyspace_name = TidbCluster::keyspace_name(idx as u16);
+                let keyspace = block_on(pd_control.get_keyspace_by_name(&keyspace_name)).unwrap();
+                keyspaces.push(keyspace.id);
+                keyspace_names.push(keyspace_name);
+            }
+        }
+        None => {
+            todo!();
+        }
+    }
+
     // TODO: create by API to be uniform with test PD.
     // TODO: enable encryption.
-    // cluster.keyspace_manager().create_keyspaces(
-    //     &keyspaces,
-    //     DEFAULT_INNER_KEY_OFFSET,
-    //     INITIAL_TABLE_COUNT,
-    //     Some(&mut rng),
-    //     1.0,
-    // );
+    cluster.keyspace_manager().create_keyspaces(
+        &keyspaces,
+        keyspace_names,
+        DEFAULT_INNER_KEY_OFFSET,
+        0,
+        Some(&mut rng),
+    );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
-    // TABLE_COUNTER.store(
-    //     initial_keyspace_count * INITIAL_TABLE_COUNT,
-    //     Ordering::Relaxed,
-    // );
 
     // TODO: scatter regions.
     // TODO: restart cluster with inner key offset enabled

@@ -868,8 +868,8 @@ impl ClusterDataStats {
                 };
             } else {
                 return Err(format!(
-                    "region {} no buckets, shard size {}",
-                    region_id, shard_size
+                    "region {} no buckets, shard size {}, region {:?}",
+                    region_id, shard_size, region,
                 ));
             }
         }

@@ -28,7 +28,7 @@ use test_cloud_server::{
     client::{ClusterClient, ClusterTxnClient},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
-    try_wait, ServerCluster,
+    try_wait, ServerCluster, tidb::TidbCluster,
 };
 use test_pd_client::{PdClientExt, TestPdClient};
 use tikv::config::TikvConfig;
@@ -536,6 +536,7 @@ fn create_new_keyspace(
     // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
     keyspace_manager.create_keyspaces(
         &[new_keyspace],
+        vec![TidbCluster::keyspace_name(new_keyspace as u16)],
         DEFAULT_INNER_KEY_OFFSET,
         initial_table_count,
         None,
