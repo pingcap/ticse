@@ -100,7 +100,7 @@ pub(crate) async fn handle_load_data(
                 let worker_scaler = manager.worker_scaler.as_ref().unwrap();
                 let worker_pod_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
                 if let Some(addr) = worker_pod_addr {
-                    info!("Get worker addr:{}", addr);
+                    info!("Get worker addr from cache:{}", addr);
                     let resp = Response::builder()
                         .header("Location", addr)
                         .status(StatusCode::FOUND)
@@ -154,7 +154,7 @@ pub(crate) async fn handle_load_data(
                     let worker_scaler = manager.worker_scaler.as_ref().unwrap();
                     let worker_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
                     if let Some(addr) = worker_addr {
-                        info!("Get worker addr:{}", addr);
+                        info!("Get worker addr from cache:{}", addr);
                         let resp = Response::builder()
                             .header("Location", addr)
                             .status(StatusCode::FOUND)
