@@ -207,7 +207,7 @@ impl WorkerPod {
                 self.canceled = true;
             }
         } else {
-            if self.updated_at==0{
+            if self.updated_at == 0 {
                 return;
             }
 
