@@ -1,15 +1,18 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    path::PathBuf,
-    sync::{atomic::Ordering, Arc},
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
 
 use kvengine::dfs::DFSConfig;
 use rand::Rng;
 use security::SecurityConfig;
-use test_cloud_server::{oss::prepare_dfs, tidb::TidbCluster, try_wait_result, ServerCluster};
+use test_cloud_server::{
+    oss::prepare_dfs, tidb::TidbCluster, tpc::Tpc, try_wait_result, ServerCluster,
+};
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
@@ -20,15 +23,22 @@ use tikv_util::{
 
 use crate::*;
 
-const INITIAL_KEYSPACE_COUNT: usize = 3;
+const INITIAL_KEYSPACE_COUNT: usize = 4;
 // const INITIAL_TABLE_COUNT: usize = 3;
 const NODES_COUNT: usize = 4;
 const PD_COUNT: usize = 1;
+
+const TPCC_CONCURRENCY: usize = 4;
 
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
 const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
+const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
+
+const TPCC_WAREHOUSES: usize = 16;
+const TPCC_THREADS: usize = 4;
+const TPCC_RUN_DURATION: Duration = Duration::from_secs(10);
 
 #[test]
 fn test_random_with_tidb() {
@@ -53,29 +63,39 @@ fn test_random_with_tidb() {
         Some(tc.pd.endpoints()),
     );
     let pd_client = cluster.get_pd_client_ext();
-    // let keyspace_manager = cluster.keyspace_manager().clone();
+    let keyspace_manager = cluster.keyspace_manager().clone();
 
-    // let mut handles = vec![spawn_create_keyspace(
-    //     cluster.get_pd_client_ext(),
-    //     keyspace_manager.clone(),
-    //     INITIAL_TABLE_COUNT,
-    //     TIMEOUT,
-    // )];
+    let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+    check_tpc_binary(&tpc_bin);
 
     block_on(tc.start_tidb(INITIAL_KEYSPACE_COUNT as u16, Duration::from_secs(30)));
 
+    let mut handles = vec![];
+
+    let tpcc_prepare_marks = TpccPrepareMarks::default();
+    for _ in 0..TPCC_CONCURRENCY {
+        handles.push(spawn_tpcc(
+            tc.clone(),
+            &tpc_bin,
+            keyspace_manager.clone(),
+            TPCC_RUN_DURATION,
+            TIMEOUT,
+            tpcc_prepare_marks.clone(),
+        ));
+    }
+
     // Main loop.
     let start_time = Instant::now();
-    while start_time.saturating_elapsed() < Duration::from_secs(10) {
+    while start_time.saturating_elapsed() < TIMEOUT {
         // Restart nodes.
         random_node_restart(&mut cluster);
     }
 
     // Finish.
     info!("test finished, stopping all workers");
-    // for handle in handles {
-    //     handle.join().unwrap();
-    // }
+    for handle in handles {
+        handle.join().unwrap();
+    }
     // runtime.block_on(async move {
     //     for handle in async_handles {
     //         handle.await.unwrap();
@@ -233,4 +253,78 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
         .unwrap();
 
     0
+}
+
+// To indicate that TPCC data of the keyspace has been prepared.
+#[derive(Default, Clone)]
+struct TpccPrepareMarks(Arc<Mutex<HashSet<u32>>>);
+
+impl TpccPrepareMarks {
+    pub fn set_prepared(&self, keyspace_id: u32) {
+        let mut marks = self.0.lock().unwrap();
+        marks.insert(keyspace_id);
+    }
+
+    pub fn is_prepared(&self, keyspace_id: u32) -> bool {
+        let marks = self.0.lock().unwrap();
+        marks.contains(&keyspace_id)
+    }
+}
+
+fn spawn_tpcc(
+    tc: TidbCluster,
+    tpc_bin: &str,
+    keyspace_manager: KeyspaceManager,
+    run_duration: Duration,
+    timeout: Duration,
+    prepare_marks: TpccPrepareMarks,
+) -> std::thread::JoinHandle<()> {
+    let tpc_bin = PathBuf::from_str(tpc_bin).unwrap();
+    std::thread::spawn(move || {
+        let mut rng = rand::thread_rng();
+        let start_time = Instant::now();
+        while start_time.saturating_elapsed() < timeout {
+            let keyspace_id = keyspace_manager.get_zipf_random_keyspace(&mut rng);
+            {
+                let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
+                let guard = lock.try_shared_lock();
+                if guard.is_none() {
+                    continue;
+                }
+                let _guard = guard.unwrap();
+
+                let tag = format!("tpcc-{}", keyspace_id);
+                let tidb_idx = keyspace_id as u16;
+                let mut tpc = Tpc::new(tag, PathBuf::from(tpc_bin.clone()));
+                tpc.host(tc.tidb.host(tidb_idx))
+                    .port(tc.tidb.port(tidb_idx).0)
+                    .user(tc.tidb.root(tidb_idx))
+                    .password("")
+                    .db("test")
+                    .warehouses(TPCC_WAREHOUSES);
+
+                if !prepare_marks.is_prepared(keyspace_id) {
+                    tpc.prepare(TPCC_THREADS).unwrap();
+                    prepare_marks.set_prepared(keyspace_id);
+                    tpc.check().unwrap();
+                }
+
+                tpc.run(TPCC_THREADS, false, run_duration).unwrap();
+                tpc.check().unwrap();
+            }
+        }
+    })
+}
+
+fn check_tpc_binary(tpc_bin: &str) {
+    let mut cmd = std::process::Command::new(tpc_bin);
+    cmd.arg("version");
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "tpc binary check failed: {:?}",
+        output
+    );
+
+    info!("tpc binary check passed"; "output" => ?output);
 }
