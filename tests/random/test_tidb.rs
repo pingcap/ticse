@@ -127,9 +127,10 @@ fn test_random_with_tidb() {
     let total_load_data_count = LOAD_DATA_COUNTER.load(Ordering::SeqCst);
     let total_manual_major_compact = MANUAL_MAJOR_COMPACT_COUNTER.load(Ordering::SeqCst);
     let total_gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
+    let total_tpcc_txns = TPCC_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, verified_records {}, gc {}",
+        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, verified_records {}, gc {}, tpcc {}",
         total_write_count,
         total_keyspace_count,
         total_table_count,
@@ -145,6 +146,7 @@ fn test_random_with_tidb() {
         total_manual_major_compact,
         verified_records_count,
         total_gc_resolved_locks,
+        total_tpcc_txns,
     );
 
     tc.pd.stop_all();
@@ -279,6 +281,8 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
         .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0)
         .unwrap();
 
+    check_tpc();
+
     0
 }
 
@@ -353,9 +357,11 @@ fn spawn_tpcc(
                     tpc.check().await.unwrap();
                 }
 
-                tpc.run(TPCC_THREADS, false, true, run_duration)
+                let txns = tpc
+                    .run(TPCC_THREADS, false, true, run_duration)
                     .await
                     .unwrap();
+                TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);
                 tpc.check().await.unwrap();
             }
         }
@@ -373,4 +379,9 @@ fn check_tpc_binary(tpc_bin: &str) {
     );
 
     info!("tpc binary check passed"; "output" => ?output);
+}
+
+fn check_tpc() {
+    let tpc_txns = TPCC_COUNTER.load(Ordering::Relaxed);
+    assert!(tpc_txns >= 100);
 }

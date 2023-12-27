@@ -7534,6 +7534,7 @@ dependencies = [
  "hyper",
  "kvengine",
  "kvproto",
+ "lazy_static",
  "load_data",
  "log_wrappers",
  "pd_client",
