@@ -511,8 +511,9 @@ impl Applier {
         // the shard inner_key_offset. e.g. region a ['x001', 'x003') split to region b
         // ['x001', 'x002') and region a ['x002', 'x003'). Region a's inner_key_offset
         // will change from 0 to 4 if inner key enabled.
-        let inner_key_off = shard.inner_key_off;
-        let wb = ctx.wb.get_engine_wb(self.region.get_id(), inner_key_off);
+        let wb = ctx
+            .wb
+            .get_engine_wb(self.region.get_id(), shard.inner_key_off);
         let engine = &ctx.engine;
         let log_index = ctx.exec_log_index;
         wb.set_sequence(log_index);
