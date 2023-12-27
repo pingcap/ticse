@@ -1371,6 +1371,9 @@ impl PdClient for RpcClient {
         Ok(KeyspaceEncryptionConfig::default())
     }
 
+    /// Get buckets stat by region_id.
+    ///
+    /// Note: `BucketStat.meta.sizes` is empty.
     fn get_buckets_async(&self, region_id: u64) -> PdFuture<Option<BucketStat>> {
         let timer = Instant::now();
 
@@ -1424,6 +1427,9 @@ impl PdClient for RpcClient {
             .execute()
     }
 
+    /// Get buckets stat by region_id.
+    ///
+    /// Note: BucketStat.meta.sizes is empty.
     fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {
         block_on(self.get_buckets_async(region_id)).unwrap()
     }

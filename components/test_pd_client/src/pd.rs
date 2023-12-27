@@ -2164,51 +2164,6 @@ impl PdClientExt for TestPdClient {
         };
         self.schedule_operator(from, op);
     }
-
-    // fn set_gc_safe_point(&self, safe_point: u64) -> Result<u64 /* new
-    // gc_safe_point */> {     self.cluster.wl().set_gc_safe_point(safe_point)
-    // }
-
-    // fn disable_default_operator(&self) {
-    //     self.cluster.wl().enable_peer_count_check = false;
-    // }
-    //
-    // fn enable_default_operator(&self) {
-    //     self.cluster.wl().enable_peer_count_check = true;
-    // }
-    //
-    // fn try_transfer_leader(&self, region_id: u64, peer: metapb::Peer) {
-    //     let op = Operator::TransferLeader {
-    //         peer,
-    //         peers: vec![],
-    //         policy: SchedulePolicy::Repeat(5),
-    //     };
-    //     self.schedule_operator(region_id, op);
-    // }
-    //
-    // fn add_peer(&self, region_id: u64, peer: metapb::Peer) {
-    //     let op = Operator::AddPeer {
-    //         peer: Either::Left(peer),
-    //         policy: SchedulePolicy::TillSuccess,
-    //     };
-    //     self.schedule_operator(region_id, op);
-    // }
-    //
-    // fn remove_peer(&self, region_id: u64, peer: metapb::Peer) {
-    //     let op = Operator::RemovePeer {
-    //         peer,
-    //         policy: SchedulePolicy::TillSuccess,
-    //     };
-    //     self.schedule_operator(region_id, op);
-    // }
-    //
-    // fn try_remove_peer(&self, region_id: u64, peer: metapb::Peer) {
-    //     let op = Operator::RemovePeer {
-    //         peer,
-    //         policy: SchedulePolicy::Repeat(5),
-    //     };
-    //     self.schedule_operator(region_id, op);
-    // }
 }
 
 #[cfg(test)]

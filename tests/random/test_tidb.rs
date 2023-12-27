@@ -24,7 +24,6 @@ use tikv_util::{
 use crate::*;
 
 const INITIAL_KEYSPACE_COUNT: usize = 4;
-// const INITIAL_TABLE_COUNT: usize = 3;
 const NODES_COUNT: usize = 4;
 const PD_COUNT: usize = 1;
 
@@ -33,9 +32,16 @@ const TPCC_CONCURRENCY: usize = 2;
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::mb(16); // 64kb
 
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
-const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
-const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
+const PD_PORT_ENV_KEY: &str = "PD_PORT";
+const PD_PORT_DEFAULT: u16 = 2379;
 
+const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
+const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
+const TIDB_PORT_DEFAULT: u16 = 4000;
+const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
+const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
+
+const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
 const TPCC_WAREHOUSES: usize = 1;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4;
@@ -92,9 +98,6 @@ fn test_random_with_tidb() {
 
     // Finish.
     info!("test finished, stopping all workers");
-    // for handle in handles {
-    //     handle.join().unwrap();
-    // }
     runtime.block_on(async move {
         for handle in async_handles {
             handle.await.unwrap();
@@ -149,11 +152,24 @@ fn test_random_with_tidb() {
 
 fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
     let pd_bin = std::env::var(PD_BIN_ENV_KEY).expect("env PD_BIN is not set");
+    let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(PD_PORT_DEFAULT);
+
     let tidb_bin = std::env::var(TIDB_BIN_ENV_KEY).expect("env TIDB_BIN is not set");
+    let tidb_port_base = std::env::var(TIDB_PORT_ENV_KEY)
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(TIDB_PORT_DEFAULT);
+    let tidb_status_port_base = std::env::var(TIDB_STATUS_PORT_ENV_KEY)
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(TIDB_STATUS_PORT_DEFAULT);
 
     let tc = TidbCluster::new(
         PathBuf::from(pd_bin),
+        pd_port_base,
         PathBuf::from(tidb_bin),
+        tidb_port_base,
+        tidb_status_port_base,
         INITIAL_KEYSPACE_COUNT as u16,
         security_config,
     );

@@ -254,7 +254,12 @@ impl ops::DerefMut for KeyspaceMeta {
 /// Used for keyspace meta backup & restore without locks.
 #[derive(Clone)]
 pub struct KeyspaceMetaCore {
+    /// Used to locate TiDB in `tidb::TidbCluster`.
+    ///
+    /// As keyspace id is allocated by PD (in real PD servers), it may not be
+    /// equal to TiDB index in `tidb::TidbCluster`.
     name: String,
+
     inner_key_off: usize,
     tables: DashMap<i64 /* table_id */, TableMeta>,
 
