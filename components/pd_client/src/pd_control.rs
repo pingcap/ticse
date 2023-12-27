@@ -259,7 +259,7 @@ pub struct RegionStats {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Health {
-    pub health: String,
+    pub health: String, // Note: not a boolean.
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]

@@ -24,15 +24,9 @@ use tikv_util::{box_err, debug, info};
 
 use crate::try_wait_result_async;
 
-const PD_PORT_ENV_KEY: &str = "PD_PORT";
-const PD_PORT_DEFAULT: u16 = 2379;
-const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
-const TIDB_PORT_DEFAULT: u16 = 4000;
-const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
-const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
-
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
+/// Starts/stops pd-servers and provides interfaces such as PD endpoints.
 pub struct PdServers {
     bin_path: PathBuf,
     data_path: PathBuf,
@@ -62,21 +56,17 @@ impl PdServers {
         }
     }
 
-    pub fn start(&self, total_cnt: u16) {
-        for idx in 0..total_cnt {
-            self.start_single(idx, total_cnt);
+    pub fn start(&self, count: u16) {
+        for idx in 0..count {
+            self.start_single(idx, count);
         }
     }
 
-    fn start_single(&self, idx: u16, total_cnt: u16) {
+    fn start_single(&self, idx: u16, total_count: u16) {
         let data_dir = self.data_path.join(format!("pd-{idx}"));
         let log_file = self.data_path.join(format!("pd-{idx}.log"));
-        let (client_port, peer_port) = self.port(idx);
-        let initial_cluster = (0..total_cnt)
-            .map(|i| {
-                let (_, peer_port) = self.port(i);
-                format!("pd-{}=http://127.0.0.1:{}", i, peer_port)
-            })
+        let initial_cluster = (0..total_count)
+            .map(|i| format!("pd-{}=http://127.0.0.1:{}", i, self.peer_port(i)))
             .collect::<Vec<_>>()
             .join(",");
 
@@ -96,8 +86,14 @@ impl PdServers {
         cmd.arg(format!("--name=pd-{}", idx))
             .arg(format!("--data-dir={}", data_dir.display()))
             .arg(format!("--log-file={}", log_file.display()))
-            .arg(format!("--client-urls=http://127.0.0.1:{}", client_port))
-            .arg(format!("--peer-urls=http://127.0.0.1:{}", peer_port))
+            .arg(format!(
+                "--client-urls=http://127.0.0.1:{}",
+                self.client_port(idx)
+            ))
+            .arg(format!(
+                "--peer-urls=http://127.0.0.1:{}",
+                self.peer_port(idx)
+            ))
             .arg(format!("--initial-cluster={}", initial_cluster))
             .arg(format!("--config={}", config_file.display()));
         info!("start pd-server"; "cmd" => ?cmd);
@@ -106,9 +102,12 @@ impl PdServers {
         assert!(old.is_none(), "pd-{} already started (but dead ?)", idx);
     }
 
-    pub fn port(&self, idx: u16) -> (u16 /* client_port */, u16 /* peer_port */) {
-        let client_port = self.port_base + idx * 10;
-        (client_port, client_port + 1)
+    pub fn client_port(&self, idx: u16) -> u16 {
+        self.port_base + idx * 10
+    }
+
+    pub fn peer_port(&self, idx: u16) -> u16 {
+        self.client_port(idx) + 1
     }
 
     pub fn endpoints(&self) -> Vec<String> {
@@ -116,8 +115,7 @@ impl PdServers {
             .iter()
             .map(|kv| {
                 let idx = *kv.key();
-                let (client_port, _) = self.port(idx);
-                format!("127.0.0.1:{client_port}")
+                format!("127.0.0.1:{}", self.client_port(idx))
             })
             .collect()
     }
@@ -171,7 +169,10 @@ impl PdServers {
 
     pub fn get_pd_control(&self) -> PdControl {
         let endpoints = self.endpoints();
-        assert!(!endpoints.is_empty(), "no pd endpoints, start_pd() first");
+        assert!(
+            !endpoints.is_empty(),
+            "no PD endpoints, invoke start() first"
+        );
         let cfg = pd_client::Config::new(endpoints);
         let mgr = self.security_mgr.clone();
         PdControl::new(cfg, mgr).unwrap()
@@ -194,7 +195,7 @@ impl PdServers {
 
     pub fn stop(&self, idx: u16) {
         let (_, mut child) = self.children.remove(&idx).unwrap();
-        // TODO: graceful kill
+        // TODO: gracefully stop by SIGINT
         child.kill().unwrap_or_else(|err| {
             panic!("pd-{} has exited unexpectedly: {}", idx, err);
         });
@@ -208,6 +209,8 @@ impl PdServers {
     }
 }
 
+/// Starts/stops tidb-servers and provides interfaces such as host, port,
+/// username, and password.
 pub struct TidbServers {
     bin_path: PathBuf,
     data_path: PathBuf,
@@ -241,14 +244,18 @@ impl TidbServers {
         format!("{}.root", keyspace_name_by_idx(idx))
     }
 
-    pub fn port(&self, idx: u16) -> (u16 /* port */, u16 /* status_port */) {
-        (self.port_base + idx, self.status_port_base + idx)
+    pub fn port(&self, idx: u16) -> u16 {
+        self.port_base + idx
+    }
+
+    pub fn status_port(&self, idx: u16) -> u16 {
+        self.status_port_base + idx
     }
 
     pub fn conn_params(&self, idx: u16) -> ConnParams {
         ConnParams {
             host: "127.0.0.1".to_string(),
-            port: self.port(idx).0,
+            port: self.port(idx),
             user: self.root(idx),
             password: "".to_string(),
         }
@@ -258,7 +265,6 @@ impl TidbServers {
         let pd_endpoints = pd_endpoints.join(",");
         let log_file = self.data_path.join(format!("tidb-{idx}.log"));
         let slow_log_file = self.data_path.join(format!("tidb-slow-{idx}.log"));
-        let (port, status_port) = self.port(idx);
 
         let config_file = self.data_path.join(format!("tidb-{idx}.toml"));
         let config = TidbConfig {
@@ -272,8 +278,8 @@ impl TidbServers {
             .arg("--store=tikv")
             .arg("--host=127.0.0.1")
             .arg(format!("--path={}", pd_endpoints))
-            .arg(format!("-P={}", port))
-            .arg(format!("--status={}", status_port))
+            .arg(format!("-P={}", self.port(idx)))
+            .arg(format!("--status={}", self.status_port(idx)))
             .arg(format!("--log-file={}", log_file.display()))
             .arg(format!("--log-slow-query={}", slow_log_file.display()))
             .arg(format!("--config={}", config_file.display()));
@@ -284,8 +290,7 @@ impl TidbServers {
     }
 
     pub fn get_tidb_control(&self, idx: u16) -> TidbControl {
-        let (_, status_port) = self.port(idx);
-        let endpoint = format!("127.0.0.1:{status_port}");
+        let endpoint = format!("127.0.0.1:{}", self.status_port(idx));
         TidbControl::new(endpoint, self.security_mgr.clone())
     }
 
@@ -314,6 +319,7 @@ impl TidbServers {
 
     pub fn stop(&self, idx: u16) {
         let (_, mut child) = self.children.remove(&idx).unwrap();
+        // TODO: gracefully kill by SIGINT
         child.kill().unwrap_or_else(|err| {
             panic!("tidb-{} has exited unexpectedly: {}", idx, err);
         })
@@ -343,7 +349,10 @@ impl ops::Deref for TidbCluster {
 impl TidbCluster {
     pub fn new(
         pd_bin: PathBuf,
+        pd_port_base: u16,
         tidb_bin: PathBuf,
+        tidb_port_base: u16,
+        tidb_status_port_base: u16,
         pre_alloc_keyspaces: u16,
         security_conf: &SecurityConfig,
     ) -> Self {
@@ -351,17 +360,7 @@ impl TidbCluster {
         check_binary("tidb-server", &tidb_bin);
 
         let security_mgr = Arc::new(SecurityManager::new(security_conf).unwrap());
-
         let base_path = tempfile::Builder::new().prefix("tc_").tempdir().unwrap();
-        let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
-            .map(|s| s.parse().unwrap())
-            .unwrap_or(PD_PORT_DEFAULT);
-        let tidb_port_base = std::env::var(TIDB_PORT_ENV_KEY)
-            .map(|s| s.parse().unwrap())
-            .unwrap_or(TIDB_PORT_DEFAULT);
-        let tidb_status_port_base = std::env::var(TIDB_STATUS_PORT_ENV_KEY)
-            .map(|s| s.parse().unwrap())
-            .unwrap_or(TIDB_STATUS_PORT_DEFAULT);
 
         let pd = PdServers::new(
             pd_bin,
@@ -406,19 +405,19 @@ pub struct TidbClusterCore {
 }
 
 impl TidbClusterCore {
-    pub async fn start_pd(&self, pd_count: u16, timeout: Duration) {
-        self.pd.start(pd_count);
+    pub async fn start_pd(&self, count: u16, timeout: Duration) {
+        self.pd.start(count);
         // tikv-servers should be started after PD is healthy. Otherwise it will panic.
         self.pd.must_healthy(timeout).await;
     }
 
-    pub async fn start_tidb(&self, tidb_count: u16, timeout: Duration) {
+    pub async fn start_tidb(&self, count: u16, timeout: Duration) {
         let pd_endpoints = self.pd.endpoints();
         // Start from 1 as keyspace 0 is reserved.
-        for idx in 1..tidb_count {
+        for idx in 1..count {
             self.tidb.start(idx, &pd_endpoints);
         }
-        for idx in 1..tidb_count {
+        for idx in 1..count {
             self.tidb.must_healthy(idx, timeout).await;
         }
     }
@@ -547,8 +546,8 @@ impl TidbControl {
 }
 
 /// On real PD, keyspaces are indexed by name other than id.
-/// So we need the conversion between keyspace id & name, as well as to be
-/// compatible with mock PD.
+/// So we need the conversion between keyspace id & name, to locate TiDB in
+/// TidbCluster.
 const KEYSPACE_NAME_PREFIX: &str = "ks";
 
 fn keyspace_name_by_idx(idx: u16) -> String {
@@ -560,7 +559,7 @@ fn get_idx_from_keyspace_name(name: &str) -> u16 {
     name[KEYSPACE_NAME_PREFIX.len()..].parse().unwrap()
 }
 
-// Check binaries by running --version.
+/// Check binaries by running with "-V".
 fn check_binary(name: &str, bin_path: &Path) {
     let mut cmd = Command::new(bin_path);
     cmd.arg("-V");
