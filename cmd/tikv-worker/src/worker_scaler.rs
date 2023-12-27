@@ -154,6 +154,9 @@ impl WorkerPod {
         now_timestamp: i64,
         expire_seconds: i64,
     ) {
+        if self.started_at == 0 {
+            return;
+        }
         if self.started_at > 0 {
             let start_duration_secs = now_timestamp - self.started_at;
             if start_duration_secs < expire_seconds {
@@ -207,10 +210,6 @@ impl WorkerPod {
                 self.canceled = true;
             }
         } else {
-            if self.updated_at == 0 {
-                return;
-            }
-
             let updated_duration = now_timestamp - self.updated_at;
             if updated_duration > expire_seconds {
                 // The client didn't finish the task and no progress for a long time.
