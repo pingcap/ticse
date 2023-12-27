@@ -472,7 +472,7 @@ impl SnapAccessCore {
             } else {
                 tbl.get(inner_key.deref(), version)
             };
-            path.mem_table += 1;
+            path.mem_table = path.mem_table.saturating_add(1);
             if v.is_valid() {
                 out_val_owner.resize(v.encoded_size(), 0);
                 v.encode(out_val_owner.as_mut_slice());
@@ -492,7 +492,7 @@ impl SnapAccessCore {
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
             let v = lh.get(inner_key, version, key_hash, out_val_owner);
-            path.ln += 1;
+            path.ln = path.ln.saturating_add(1);
             if v.is_valid() {
                 return v;
             }

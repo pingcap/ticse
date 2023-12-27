@@ -30,7 +30,7 @@ const PD_COUNT: usize = 1;
 
 const TPCC_CONCURRENCY: usize = 2;
 
-const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
+const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::mb(16); // 64kb
 
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
 const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
@@ -174,18 +174,19 @@ fn prepare_cluster(
     let dfs_config = Arc::new(dfs_config.clone());
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         conf.dfs = (*dfs_config).clone();
-        conf.coprocessor.region_split_size = ReadableSize::kb(192);
+        conf.coprocessor.region_split_size = ReadableSize::mb(48); // 192kb
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
-        conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
-        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
-        conf.rfengine.target_file_size = ReadableSize::mb(8);
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(16); // 16kb
+        conf.rocksdb.writecf.block_size = ReadableSize::kb(8); // 4kb
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize::mb(2); // 16kb
+        conf.rfengine.target_file_size = ReadableSize::mb(64); // 8mb
         conf.rfengine.batch_compression_threshold =
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
-        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
+        conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(16); // 512kb
         // TODO: test for both enable and disable inner_key_offset
         conf.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
@@ -316,7 +317,8 @@ fn spawn_tpcc(
                 let params = tc.tidb.conn_params(tidb_idx);
 
                 let mut tpc = Tpc::new(tag, tpc_bin.clone());
-                tpc.host(&params.host)
+                tpc.tpcc()
+                    .host(&params.host)
                     .port(params.port)
                     .user(&params.user)
                     .password(&params.password)
@@ -330,13 +332,15 @@ fn spawn_tpcc(
                     let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
                     sqlx::query(&sql).execute(&pool).await.unwrap();
 
-                    tpc.prepare(TPCC_THREADS).unwrap();
+                    tpc.prepare(TPCC_THREADS).await.unwrap();
                     prepare_marks.set_prepared(keyspace_id);
-                    tpc.check().unwrap();
+                    tpc.check().await.unwrap();
                 }
 
-                tpc.run(TPCC_THREADS, false, true, run_duration).unwrap();
-                tpc.check().unwrap();
+                tpc.run(TPCC_THREADS, false, true, run_duration)
+                    .await
+                    .unwrap();
+                tpc.check().await.unwrap();
             }
         }
     })

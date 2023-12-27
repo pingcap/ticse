@@ -1,8 +1,9 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, path::PathBuf, process::Command, time::Duration};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use tikv_util::{box_err, info};
+use tokio::process::Command;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -16,11 +17,10 @@ pub struct Tpc {
 
 impl Tpc {
     pub fn new(tag: String, path: PathBuf) -> Self {
-        let arguments = HashMap::new();
         Self {
             tag,
             path,
-            arguments,
+            arguments: HashMap::new(),
             workload: "tpcc".to_owned(),
         }
     }
@@ -68,7 +68,7 @@ impl Tpc {
         self
     }
 
-    pub fn prepare(&self, threads: usize) -> Result<()> {
+    pub async fn prepare(&self, threads: usize) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload)
             .arg("prepare")
@@ -77,10 +77,10 @@ impl Tpc {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("prepare", cmd)
+        self.execute("prepare", cmd).await
     }
 
-    pub fn run(
+    pub async fn run(
         &self,
         threads: usize,
         wait: bool,
@@ -102,33 +102,40 @@ impl Tpc {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("run", cmd)
+        self.execute("run", cmd).await
     }
 
-    pub fn check(&self) -> Result<()> {
+    pub async fn check(&self) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("check");
         for (k, v) in &self.arguments {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("check", cmd)
+        self.execute("check", cmd).await
     }
 
-    pub fn cleanup(&self) -> Result<()> {
+    pub async fn cleanup(&self) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("cleanup");
         for (k, v) in &self.arguments {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("cleanup", cmd)
+        self.execute("cleanup", cmd).await
     }
 
-    fn execute(&self, cmd_name: &str, mut cmd: Command) -> Result<()> {
+    async fn execute(&self, cmd_name: &str, mut cmd: Command) -> Result<()> {
         info!("{} tpc {}", self.tag, cmd_name; "cmd" => ?cmd);
-        let output = cmd.output().unwrap();
-        if output.status.success() && output.stderr.is_empty() {
+        let output = cmd.output().await.unwrap();
+
+        // Filter the warning "maxprocs: Leaving GOMAXPROCS=xx: CPU quota undefined".
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut stderr = stderr
+            .split('\n')
+            .filter(|x| !x.is_empty() && !x.contains("maxprocs"));
+
+        if output.status.success() && stderr.next().is_none() {
             info!("{} tpc {} success", self.tag, cmd_name; "output" => ?output);
             Ok(())
         } else {
