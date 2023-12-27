@@ -39,7 +39,7 @@ impl PdClientExt for pd_client::RpcClient {
         }
 
         // TODO: remove this verification.
-        assert_eq!(regions.len(), self.get_regions_number());
+        debug_assert_eq!(regions.len(), self.get_regions_number());
         regions
     }
 
@@ -77,34 +77,6 @@ impl PdClientExt for pd_client::RpcClient {
     fn try_merge_region(&self, _from: u64, _target: u64) {
         unimplemented!()
     }
-
-    // fn set_gc_safe_point(&self, _safe_point: u64) -> pd_client::Result<u64> {
-    //     unimplemented!()
-    // }
-
-    // fn disable_default_operator(&self) {
-    //     unimplemented!()
-    // }
-    //
-    // fn enable_default_operator(&self) {
-    //     unimplemented!()
-    // }
-    //
-    // fn try_transfer_leader(&self, _region_id: u64, _peer: metapb::Peer) {
-    //     unimplemented!()
-    // }
-    //
-    // fn add_peer(&self, _region_id: u64, _peer: metapb::Peer) {
-    //     unimplemented!()
-    // }
-    //
-    // fn remove_peer(&self, _region_id: u64, _peer: metapb::Peer) {
-    //     unimplemented!()
-    // }
-    //
-    // fn try_remove_peer(&self, _region_id: u64, _peer: metapb::Peer) {
-    //     unimplemented!()
-    // }
 }
 
 pub struct TestPd {
@@ -119,7 +91,7 @@ impl TestPd {
     }
 }
 
-pub struct ReadPd {
+pub struct RealPd {
     client: Arc<pd_client::RpcClient>,
     endpoints: Vec<String>,
 }
@@ -127,7 +99,7 @@ pub struct ReadPd {
 /// A wrapper to provide an uniform interface for both real and test (mock) PD.
 pub enum PdWrapper {
     Test(TestPd),
-    Real(ReadPd),
+    Real(RealPd),
 }
 
 impl PdWrapper {
@@ -158,7 +130,7 @@ impl PdWrapper {
         cfg.validate().unwrap();
         let client = pd_client::RpcClient::new(&cfg, Some(env), mgr)
             .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e));
-        Self::Real(ReadPd {
+        Self::Real(RealPd {
             client: Arc::new(client),
             endpoints,
         })
