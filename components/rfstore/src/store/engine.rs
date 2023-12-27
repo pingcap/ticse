@@ -64,7 +64,11 @@ impl KvWriteBatch {
         inner_key_off: usize,
     ) -> &mut kvengine::WriteBatch {
         match self.batches.entry(region_id) {
-            Entry::Occupied(o) => o.into_mut(),
+            Entry::Occupied(o) => {
+                let wb = o.into_mut();
+                wb.reset_inner_key_off(inner_key_off);
+                wb
+            }
             Entry::Vacant(v) => v.insert(kvengine::WriteBatch::new(region_id, inner_key_off)),
         }
     }
