@@ -20,11 +20,15 @@ pub use crate::{pd::*, service::*};
 /// PD.
 pub trait PdClientExt: pd_client::PdClient {
     fn get_regions_number(&self) -> usize;
+
     fn get_all_regions(&self) -> Vec<metapb::Region>;
 
     fn transfer_leader(&self, region_id: u64, peer: metapb::Peer, peers: Vec<metapb::Peer>);
+
     fn region_leader_must_be(&self, region_id: u64, peer: metapb::Peer);
+
     fn must_remove_peer(&self, region_id: u64, peer: metapb::Peer);
+
     fn must_split_region(
         &self,
         region: metapb::Region,
@@ -37,13 +41,4 @@ pub trait PdClientExt: pd_client::PdClient {
     fn merge_region(&self, from: u64, target: u64);
 
     fn try_merge_region(&self, from: u64, target: u64);
-
-    // fn disable_default_operator(&self);
-    //
-    // fn enable_default_operator(&self);
-    //
-    // fn try_transfer_leader(&self, region_id: u64, peer: metapb::Peer);
-    // fn add_peer(&self, region_id: u64, peer: metapb::Peer);
-    // fn remove_peer(&self, region_id: u64, peer: metapb::Peer);
-    // fn try_remove_peer(&self, region_id: u64, peer: metapb::Peer);
 }

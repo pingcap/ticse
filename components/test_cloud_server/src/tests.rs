@@ -282,15 +282,15 @@ fn test_txn_client() {
 // Start pd-server to run this test:
 //   bin/pd-server --client-urls http://127.0.0.1:4379 --peer-urls http://127.0.0.1:4380 --config pd-cse.toml
 // Note the pd-server must be cleared before test, otherwise cluster will fail
-// to put store.
+// when put store.
 #[test]
-fn test_external_pd() {
+fn test_on_real_pd() {
     test_util::init_log_for_test();
 
     let pd_addrs = match std::env::var("PD_ADDRS") {
         Ok(s) => s.split(',').map(|s| s.to_owned()).collect(),
         Err(_) => {
-            info!("PD_ADDRS not set, skip test_external_pd");
+            info!("PD_ADDRS not set, skip test_on_real_pd");
             return;
         }
     };
