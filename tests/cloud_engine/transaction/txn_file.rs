@@ -1,9 +1,11 @@
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+
 use std::sync::Arc;
 
 use bytes::Bytes;
 use kvengine::{
     dfs::Dfs,
-    table::txn_file::{TxnFileBuilder, TxnFileId},
+    table::txn_file::{TxnChunkBuilder, TxnChunkId},
 };
 use kvproto::kvrpcpb::{
     BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest, PessimisticLockRequest,
@@ -173,19 +175,19 @@ fn test_txn_file() {
 
 fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u32> {
     let mut chunk_ids = vec![];
-    let mut txn_file_builder = TxnFileBuilder::new(10);
+    let mut txn_chunk_builder = TxnChunkBuilder::new(10);
     for i in start..end {
         let key = i_to_key(i);
         let val = i_to_val(i);
-        txn_file_builder.add_entry(&key, &val);
+        txn_chunk_builder.add_entry(&key, &val);
         if (i + 1) % 100 == 0 {
             let mut data_buf = vec![];
-            txn_file_builder.finish(&mut data_buf);
-            txn_file_builder = TxnFileBuilder::new(10);
+            txn_chunk_builder.finish(&mut data_buf);
+            txn_chunk_builder = TxnChunkBuilder::new(10);
             let chunk_id = ((i + 1) / 100) as u32;
-            let txn_file_id = TxnFileId::new(start_ts, chunk_id);
+            let txn_chunk_id = TxnChunkId::new(start_ts, chunk_id);
             dfs.get_runtime()
-                .block_on(dfs.create_txn_file(txn_file_id, Bytes::from(data_buf)))
+                .block_on(dfs.create_txn_chunk(txn_chunk_id, Bytes::from(data_buf)))
                 .unwrap();
             chunk_ids.push(chunk_id);
         }

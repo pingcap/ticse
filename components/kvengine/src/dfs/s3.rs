@@ -31,7 +31,7 @@ use tokio::runtime::Runtime;
 
 use crate::{
     dfs::{self, metrics::*, Dfs, Error, Options},
-    table::txn_file::TxnFileId,
+    table::txn_file::TxnChunkId,
 };
 
 const MAX_RETRY_COUNT: u32 = 9;
@@ -191,7 +191,7 @@ impl S3FsCore {
         format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
     }
 
-    pub fn txn_file_key(&self, id: TxnFileId) -> String {
+    pub fn txn_chunk_key(&self, id: TxnChunkId) -> String {
         format!("{}/txn/{}", self.prefix, id)
     }
 
@@ -990,21 +990,21 @@ impl Dfs for S3Fs {
             .await
     }
 
-    async fn read_txn_file(&self, id: TxnFileId) -> dfs::Result<Bytes> {
+    async fn read_txn_chunk(&self, id: TxnChunkId) -> dfs::Result<Bytes> {
         self.get_object(
-            self.txn_file_key(id),
+            self.txn_chunk_key(id),
             id.to_string(),
             GetObjectOptions::default(),
         )
         .await
     }
 
-    async fn create_txn_file(&self, id: TxnFileId, data: Bytes) -> dfs::Result<()> {
-        self.put_object(self.txn_file_key(id), data, id.to_string())
+    async fn create_txn_chunk(&self, id: TxnChunkId, data: Bytes) -> dfs::Result<()> {
+        self.put_object(self.txn_chunk_key(id), data, id.to_string())
             .await
     }
 
-    async fn remove_txn_file(&self, id: TxnFileId) {
+    async fn remove_txn_chunk(&self, id: TxnChunkId) {
         // Only AWS supports storage class.
         let target_storage_class = if self.is_on_aws() {
             Some(STORAGE_CLASS_STANDARD_IA)
@@ -1012,7 +1012,7 @@ impl Dfs for S3Fs {
             None
         };
         let mut retry_cnt = 0;
-        let key = self.txn_file_key(id);
+        let key = self.txn_chunk_key(id);
         loop {
             let mut req = self.new_request("PUT", &key);
             req.add_header("x-amz-copy-source", &format!("{}/{}", self.bucket, key));

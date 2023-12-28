@@ -608,8 +608,9 @@ impl Applier {
                         .get_shard(self.region_id())
                         .unwrap()
                         .new_snap_access();
-                    if let Some(lock_prefix) = snap.get_txn_file_lock_prefix(start_ts) {
-                        let lock = txn_types::Lock::parse(&lock_prefix).unwrap();
+                    if let Some(lock_txn_file) = snap.get_lock_txn_file(start_ts) {
+                        let lock =
+                            txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix()).unwrap();
                         let primary_key = lock.primary.as_slice();
                         if snap.get_start_key() <= primary_key && primary_key < snap.get_end_key() {
                             let rollback_key = encode_extra_txn_status_key(primary_key, start_ts);
@@ -619,12 +620,6 @@ impl Applier {
                     }
                 }
                 let mut txn_file_refs = TxnFileRefs::new();
-                if let Some(old_property) = wb.get_property(TXN_FILE_REF) {
-                    // In case other transactions has wrote txn files on the same write batch.
-                    txn_file_refs
-                        .merge_from_bytes(old_property.chunk())
-                        .unwrap();
-                }
                 txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
                 wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
             }

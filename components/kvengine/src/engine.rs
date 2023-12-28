@@ -36,7 +36,7 @@ use crate::{
         sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},
         InnerKey, TableExt,
     },
-    txn_file_manager::TxnFileManager,
+    txn_chunk_manager::TxnChunkManager,
     *,
 };
 
@@ -110,7 +110,7 @@ impl Engine {
         let allow_fallback_local = opts.allow_fallback_local;
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
-        let txn_file_mgr = TxnFileManager::new(opts.local_dir.join("txn"), fs.clone());
+        let txn_chunk_mgr = TxnChunkManager::new(opts.local_dir.join("txn"), fs.clone());
         let (metas, files_in_blacklist) = EngineCore::read_meta(meta_iter)?;
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
@@ -141,7 +141,7 @@ impl Engine {
             shutting_down: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
             master_key,
-            txn_file_mgr,
+            txn_chunk_mgr,
         };
         let en = Engine {
             core: Arc::new(core),
@@ -287,7 +287,7 @@ pub struct EngineCore {
     pub(crate) shutting_down: AtomicBool,
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
     pub(crate) master_key: MasterKey,
-    pub(crate) txn_file_mgr: TxnFileManager,
+    pub(crate) txn_chunk_mgr: TxnChunkManager,
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
 }
 
@@ -774,8 +774,8 @@ impl EngineCore {
         self.master_key.clone()
     }
 
-    pub fn get_txn_file_manager(&self) -> TxnFileManager {
-        self.txn_file_mgr.clone()
+    pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {
+        self.txn_chunk_mgr.clone()
     }
 }
 

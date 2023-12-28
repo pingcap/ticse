@@ -10,7 +10,7 @@ use slog_global::info;
 use crate::{
     table::{
         self, memtable,
-        txn_file::{TxnCtx, TxnFile, TxnFileId},
+        txn_file::{TxnChunkId, TxnCtx, TxnFile, TxnFileId},
         InnerKey,
     },
     *,
@@ -261,60 +261,46 @@ impl Engine {
     }
 
     fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) -> bool {
-        let mut wb_txn_file_refs = TxnFileRefs::new();
-        wb_txn_file_refs.merge_from_bytes(v).unwrap();
-        Self::merge_txn_file_refs(shard, &wb_txn_file_refs);
+        let mut txn_file_refs = TxnFileRefs::new();
+        txn_file_refs.merge_from_bytes(v).unwrap();
+        let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
         let old_data = shard.get_data();
         let mut lock_txn_files = old_data.lock_txn_files.clone();
-        let mut wb_commit_txn_files = vec![];
-        let mut wb_rollback_txn_files = vec![];
-        let mut wb_lock_txn_files = vec![];
-        for txn_file_ref in wb_txn_file_refs.get_txn_file_refs() {
-            assert_eq!(txn_file_ref.shard_ver, shard.ver);
-            let mut is_commit = false;
-            let mut is_rollback = false;
-            if !txn_file_ref.user_meta.is_empty() {
-                let user_meta = UserMeta::from_slice(&txn_file_ref.user_meta);
-                is_commit = user_meta.commit_ts > user_meta.start_ts;
-                is_rollback = !is_commit;
-            }
-            let txn_ctx = TxnCtx::new(
-                txn_file_ref.user_meta.clone().into(),
-                txn_file_ref.lock_val_prefix.clone().into(),
-                txn_file_ref.version,
-                txn_file_ref.shard_ver,
-            );
-            for &chunk_id in &txn_file_ref.chunk_ids {
-                let txn_file_id = TxnFileId::new(txn_file_ref.start_ts, chunk_id);
-                self.txn_file_mgr.prepare(txn_file_id).unwrap();
-                let data = self.txn_file_mgr.get(txn_file_id).unwrap();
-                let txn_file = TxnFile::new(txn_file_id, data, txn_ctx.clone());
-                if is_commit {
-                    wb_commit_txn_files.push(txn_file);
-                } else if is_rollback {
-                    wb_rollback_txn_files.push(txn_file);
-                } else {
-                    wb_lock_txn_files.push(txn_file);
-                }
-            }
+
+        let mut chunks = vec![];
+        for &chunk_id in &txn_file_ref.chunk_ids {
+            let txn_chunk_id = TxnChunkId::new(txn_file_ref.start_ts, chunk_id);
+            self.txn_chunk_mgr.prepare(txn_chunk_id).unwrap();
+            let data = self.txn_chunk_mgr.get(txn_chunk_id).unwrap();
+            chunks.push((chunk_id, data));
         }
+        let txn_ctx = TxnCtx::new(
+            txn_file_ref.user_meta.clone().into(),
+            txn_file_ref.lock_val_prefix.clone().into(),
+            txn_file_ref.version,
+            txn_file_ref.shard_ver,
+        );
+        let mut is_commit = false;
+        let mut is_rollback = false;
+        if !txn_file_ref.user_meta.is_empty() {
+            let user_meta = UserMeta::from_slice(&txn_file_ref.user_meta);
+            is_commit = user_meta.commit_ts > user_meta.start_ts;
+            is_rollback = !is_commit;
+        }
+        let txn_file_id = TxnFileId::new(shard.id, shard.ver, txn_file_ref.start_ts);
+        let txn_file = TxnFile::new(txn_file_id, chunks, txn_ctx);
+
+        Self::merge_txn_file_ref(shard, txn_file_ref);
 
         // lock txn files will be merged into ShardData.
-
-        Self::merge_lock_txn_files(
-            &mut lock_txn_files,
-            &wb_lock_txn_files,
-            &wb_commit_txn_files,
-            &wb_rollback_txn_files,
-        );
+        Self::merge_lock_txn_files(&mut lock_txn_files, &txn_file, is_commit || is_rollback);
 
         // commit txn files will be added to the writable mem-table.
         let mut mem_tbls = old_data.mem_tbls.clone();
-        let need_switch = !wb_commit_txn_files.is_empty();
-        if !wb_commit_txn_files.is_empty() {
+        if is_commit {
             mem_tbls[0] = old_data
                 .get_writable_mem_table()
-                .add_write_cf_txn_files(wb_commit_txn_files);
+                .add_write_cf_txn_files(txn_file);
         }
         let data = ShardData::new(
             old_data.range.clone(),
@@ -326,10 +312,10 @@ impl Engine {
             lock_txn_files,
         );
         shard.set_data(data);
-        need_switch
+        is_commit
     }
 
-    fn merge_txn_file_refs(shard: &Shard, wb_refs: &TxnFileRefs) {
+    fn merge_txn_file_ref(shard: &Shard, wb_ref: TxnFileRef) {
         let mut shard_txn_file_refs = TxnFileRefs::new();
         if let Some(shard_txn_file_refs_data) = shard.get_property(TXN_FILE_REF) {
             shard_txn_file_refs
@@ -337,26 +323,13 @@ impl Engine {
                 .unwrap();
         }
         let mut shard_refs = shard_txn_file_refs.take_txn_file_refs().into_vec();
-        let find_txn_file = |shard_refs: &[TxnFileRef], wb_ref: &TxnFileRef| -> usize {
-            for (idx, shard_ref) in shard_refs.iter().enumerate() {
-                if shard_ref.start_ts == wb_ref.start_ts {
-                    assert_eq!(shard_ref.shard_ver, wb_ref.shard_ver);
-                    return idx;
-                }
-            }
-            shard_refs.len()
-        };
-        for wb_ref in wb_refs.get_txn_file_refs() {
-            // If the write batch txn file ref is found in shard, it must be transaction
-            // lock update or commit, we need to replace the old ref in the
-            // shard. If not found, it must be new transaction lock, we need to
-            // add it to the shard.
-            let idx = find_txn_file(shard_refs.as_slice(), wb_ref);
-            if idx < shard_refs.len() {
-                shard_refs[idx] = wb_ref.clone();
-            } else {
-                shard_refs.push(wb_ref.clone());
-            }
+        if let Some(idx) = shard_refs
+            .iter()
+            .position(|x| x.start_ts == wb_ref.start_ts)
+        {
+            shard_refs[idx] = wb_ref;
+        } else {
+            shard_refs.push(wb_ref);
         }
         shard
             .properties
@@ -365,30 +338,21 @@ impl Engine {
 
     fn merge_lock_txn_files(
         shard_lock_txn_files: &mut Vec<TxnFile>,
-        wb_lock_txn_files: &[TxnFile],
-        wb_commit_txn_files: &[TxnFile],
-        wb_rollback_txn_files: &[TxnFile],
+        txn_file: &TxnFile,
+        is_commit_or_rollback: bool,
     ) {
-        let find_txn_file = |shard_files: &[TxnFile], wb_file: &TxnFile| -> usize {
-            for (idx, shard_file) in shard_files.iter().enumerate() {
-                if shard_file.id() == wb_file.id() {
-                    return idx;
-                }
-            }
-            shard_files.len()
-        };
-        for wb_txn_file in wb_lock_txn_files {
-            let idx = find_txn_file(shard_lock_txn_files.as_slice(), wb_txn_file);
-            if idx < shard_lock_txn_files.len() {
-                shard_lock_txn_files[idx] = wb_txn_file.clone();
+        if let Some(idx) = shard_lock_txn_files
+            .iter()
+            .position(|x| x.start_ts() == txn_file.start_ts())
+        {
+            if is_commit_or_rollback {
+                shard_lock_txn_files.remove(idx);
             } else {
-                shard_lock_txn_files.push(wb_txn_file.clone());
+                shard_lock_txn_files[idx] = txn_file.clone()
             }
+        } else {
+            shard_lock_txn_files.push(txn_file.clone());
         }
-        shard_lock_txn_files.retain(|txn_file| {
-            find_txn_file(wb_commit_txn_files, txn_file) == wb_commit_txn_files.len()
-                && find_txn_file(wb_rollback_txn_files, txn_file) == wb_rollback_txn_files.len()
-        })
     }
 
     fn update_write_batch_version(&self, wb: &mut WriteBatch, version: u64) {

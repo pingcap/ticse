@@ -2,6 +2,7 @@
 
 use std::{
     fmt::{Display, Formatter},
+    iter::Iterator as StdIterator,
     ops::Deref,
     sync::Arc,
 };
@@ -24,19 +25,36 @@ const U32_SIZE: usize = std::mem::size_of::<u32>();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct TxnFileId {
+    pub shard_id: u64,
+    pub shard_ver: u64,
+    pub start_ts: u64,
+}
+
+impl TxnFileId {
+    pub fn new(shard_id: u64, shard_ver: u64, start_ts: u64) -> Self {
+        Self {
+            shard_id,
+            shard_ver,
+            start_ts,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct TxnChunkId {
     pub start_ts: u64,
     pub chunk_id: u32,
 }
 
-impl Display for TxnFileId {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:016x}_{:08x}.txn", self.start_ts, self.chunk_id)
+impl TxnChunkId {
+    pub fn new(start_ts: u64, chunk_id: u32) -> Self {
+        Self { start_ts, chunk_id }
     }
 }
 
-impl TxnFileId {
-    pub fn new(start_ts: u64, chunk_id: u32) -> Self {
-        Self { start_ts, chunk_id }
+impl Display for TxnChunkId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}_{:08x}.txn", self.start_ts, self.chunk_id)
     }
 }
 
@@ -69,49 +87,39 @@ pub struct TxnFile {
 }
 
 impl TxnFile {
-    pub fn new(id: TxnFileId, data: Bytes, txn_ctx: TxnCtx) -> Self {
+    pub fn new(id: TxnFileId, chunks_data: Vec<(u32, Bytes)>, txn_ctx: TxnCtx) -> Self {
+        let mut chunks = Vec::with_capacity(chunks_data.len());
+        for (chunk_id, chunk_data) in chunks_data {
+            let txn_file_chunk_id = TxnChunkId::new(id.start_ts, chunk_id);
+            let chunk = TxnChunk::new(txn_file_chunk_id, chunk_data, txn_ctx.clone());
+            chunks.push(chunk);
+        }
         Self {
-            inner: Arc::new(TxnFileInner::new(id, data, txn_ctx)),
+            inner: Arc::new(TxnFileInner::new(id, chunks, txn_ctx)),
         }
     }
 
     pub fn get_value(&self, key: InnerKey<'_>, outer_val_owner: &mut Vec<u8>) -> Value {
-        if key < self.index.smallest() || key > self.index.biggest() {
-            return Value::new();
-        }
-        let key_hash = farmhash::fingerprint64(key.as_ref());
-        if let Some(key_addr) = self.hash_index.get_entry(key_hash) {
-            let mut iter = TxnFileIterator::new(self.clone(), false);
-            iter.locate_key(key_addr);
-            if iter.key() != key {
-                // There may be hash conflict.
-                iter.seek(key);
-            }
-            if iter.valid() && iter.key() == key {
-                return encode_val_to_outer_val_owner(iter.value(), outer_val_owner);
+        for chunk in &self.chunks {
+            let val = chunk.get_value(key, outer_val_owner);
+            if val.is_valid() {
+                return val;
             }
         }
         Value::new()
     }
 
     pub fn key_hash_exists(&self, key_hash: u64) -> bool {
-        self.hash_index.exists(key_hash)
+        for chunk in &self.chunks {
+            if chunk.hash_index.exists(key_hash) {
+                return true;
+            }
+        }
+        false
     }
 
-    pub(crate) fn smallest(&self) -> InnerKey<'_> {
-        self.index.smallest()
-    }
-
-    pub(crate) fn biggest(&self) -> InnerKey<'_> {
-        self.index.biggest()
-    }
-
-    pub(crate) fn get_lock_val_prefix(&self) -> Bytes {
-        self.txn_ctx.lock_val_prefix.clone()
-    }
-
-    pub(crate) fn start_ts(&self) -> u64 {
-        self.id.start_ts
+    pub fn get_lock_val_prefix(&self) -> &[u8] {
+        self.txn_ctx.lock_val_prefix.chunk()
     }
 }
 
@@ -125,23 +133,114 @@ impl Deref for TxnFile {
 
 pub struct TxnFileInner {
     id: TxnFileId,
+    txn_ctx: TxnCtx,
+    chunks: Vec<TxnChunk>,
+    size: usize,
+}
+
+impl TxnFileInner {
+    fn new(id: TxnFileId, chunks: Vec<TxnChunk>, txn_ctx: TxnCtx) -> Self {
+        let size = chunks.iter().map(|chunk| chunk.size()).sum();
+        Self {
+            id,
+            chunks,
+            txn_ctx,
+            size,
+        }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.txn_ctx.version
+    }
+
+    pub fn shard_ver(&self) -> u64 {
+        self.txn_ctx.shard_ver
+    }
+
+    pub(crate) fn smallest(&self) -> InnerKey<'_> {
+        self.chunks[0].index.smallest()
+    }
+
+    pub(crate) fn biggest(&self) -> InnerKey<'_> {
+        self.chunks.last().unwrap().index.biggest()
+    }
+
+    pub(crate) fn start_ts(&self) -> u64 {
+        self.id.start_ts
+    }
+
+    pub(crate) fn id(&self) -> TxnFileId {
+        self.id
+    }
+
+    pub fn chunk_ids(&self) -> Vec<u32> {
+        self.chunks.iter().map(|chunk| chunk.id.chunk_id).collect()
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+
+#[derive(Clone)]
+pub struct TxnChunk {
+    inner: Arc<TxnChunkInner>,
+}
+
+impl TxnChunk {
+    pub fn new(id: TxnChunkId, data: Bytes, txn_ctx: TxnCtx) -> Self {
+        Self {
+            inner: Arc::new(TxnChunkInner::new(id, data, txn_ctx)),
+        }
+    }
+
+    pub fn get_value(&self, key: InnerKey<'_>, outer_val_owner: &mut Vec<u8>) -> Value {
+        if key < self.index.smallest() || key > self.index.biggest() {
+            return Value::new();
+        }
+        let key_hash = farmhash::fingerprint64(key.as_ref());
+        if let Some(key_addr) = self.hash_index.get_entry(key_hash) {
+            let mut iter = TxnChunkIterator::new(self.clone(), false);
+            iter.locate_key(key_addr);
+            if iter.key() != key {
+                // There may be hash conflict.
+                iter.seek(key);
+            }
+            if iter.valid() && iter.key() == key {
+                return encode_val_to_outer_val_owner(iter.value(), outer_val_owner);
+            }
+        }
+        Value::new()
+    }
+}
+
+impl Deref for TxnChunk {
+    type Target = TxnChunkInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+pub struct TxnChunkInner {
+    id: TxnChunkId,
     keys: Bytes,
     vals: Bytes,
-    index: TxnFileIndex,
-    hash_index: HashIndex,
+    index: TxnChunkIndex,
+    hash_index: TxnChunkHashIndex,
     properties: Bytes,
     txn_ctx: TxnCtx,
 }
 
 #[derive(Clone)]
-struct TxnFileIndex {
+struct TxnChunkIndex {
     block_offs: Bytes,
     key_offs: Bytes,
     keys: Bytes,
     num_blocks: usize,
 }
 
-impl TxnFileIndex {
+impl TxnChunkIndex {
     fn new(mut idx_data: Bytes) -> Self {
         let num_blocks = idx_data.get_u32_le() as usize;
         let block_offs = idx_data.slice(..(num_blocks + 1) * U32_SIZE);
@@ -184,8 +283,8 @@ impl TxnFileIndex {
     }
 }
 
-impl TxnFileInner {
-    pub fn new(id: TxnFileId, data: Bytes, txn_ctx: TxnCtx) -> Self {
+impl TxnChunkInner {
+    pub fn new(id: TxnChunkId, data: Bytes, txn_ctx: TxnCtx) -> Self {
         let footer = Self::load_footer(&data);
         let keys = data.slice(..footer.values_offset as usize);
         let vals = data.slice(footer.values_offset as usize..footer.index_offset as usize);
@@ -193,9 +292,9 @@ impl TxnFileInner {
         let hash_idx_data =
             data.slice(footer.hash_index_offset as usize..footer.properties_offset as usize);
         let properties =
-            data.slice(footer.properties_offset as usize..data.len() - TXN_FILE_FOOTER_SIZE);
-        let index = TxnFileIndex::new(idx_data);
-        let hash_index = HashIndex::new(hash_idx_data);
+            data.slice(footer.properties_offset as usize..data.len() - TXN_FILE_CHUNK_FOOTER_SIZE);
+        let index = TxnChunkIndex::new(idx_data);
+        let hash_index = TxnChunkHashIndex::new(hash_idx_data);
         Self {
             id,
             keys,
@@ -207,9 +306,9 @@ impl TxnFileInner {
         }
     }
 
-    fn load_footer(data: &[u8]) -> TxnFileFooter {
-        let mut footer = TxnFileFooter::default();
-        let footer_off = data.len() - TXN_FILE_FOOTER_SIZE;
+    fn load_footer(data: &[u8]) -> TxnChunkFooter {
+        let mut footer = TxnChunkFooter::default();
+        let footer_off = data.len() - TXN_FILE_CHUNK_FOOTER_SIZE;
         let footer_buf = &data[footer_off..];
         footer.unmarshal(footer_buf);
         assert_eq!(footer.magic, BATCH_FILE_MAGIC);
@@ -217,20 +316,12 @@ impl TxnFileInner {
         footer
     }
 
-    pub fn id(&self) -> TxnFileId {
+    pub fn id(&self) -> TxnChunkId {
         self.id
     }
 
     pub fn properties(&self) -> &[u8] {
         &self.properties
-    }
-
-    pub fn version(&self) -> u64 {
-        self.txn_ctx.version
-    }
-
-    pub fn shard_ver(&self) -> u64 {
-        self.txn_ctx.shard_ver
     }
 
     pub fn size(&self) -> usize {
@@ -240,24 +331,121 @@ impl TxnFileInner {
 
 pub struct TxnFileIterator {
     file: TxnFile,
-    block_iter: TxnFileBlockIterator,
+    reverse: bool,
+    chunk_iter: Option<TxnChunkIterator>,
+    chunk_idx: usize,
+}
+
+impl TxnFileIterator {
+    pub fn new(file: TxnFile, reverse: bool) -> Self {
+        Self {
+            file,
+            reverse,
+            chunk_iter: None,
+            chunk_idx: 0,
+        }
+    }
+}
+
+impl Iterator for TxnFileIterator {
+    fn next(&mut self) {
+        if !self.valid() {
+            return;
+        }
+        let chunk_iter = self.chunk_iter.as_mut().unwrap();
+        chunk_iter.next();
+        if !chunk_iter.valid() {
+            if self.reverse {
+                if self.chunk_idx == 0 {
+                    self.chunk_iter = None;
+                    return;
+                }
+                self.chunk_idx -= 1;
+            } else {
+                if self.chunk_idx == self.file.chunks.len() - 1 {
+                    self.chunk_iter = None;
+                    return;
+                }
+                self.chunk_idx += 1;
+            }
+            let mut new_chunk_iter =
+                TxnChunkIterator::new(self.file.chunks[self.chunk_idx].clone(), self.reverse);
+            new_chunk_iter.rewind();
+            self.chunk_iter = Some(new_chunk_iter);
+        }
+    }
+
+    fn next_version(&mut self) -> bool {
+        false
+    }
+
+    fn rewind(&mut self) {
+        let chunk = if self.reverse {
+            self.chunk_idx = self.file.chunks.len() - 1;
+            self.file.chunks.last().unwrap().clone()
+        } else {
+            self.chunk_idx = 0;
+            self.file.chunks.first().unwrap().clone()
+        };
+        let mut chunk_iter = TxnChunkIterator::new(chunk, self.reverse);
+        chunk_iter.rewind();
+        self.chunk_iter = Some(chunk_iter);
+    }
+
+    fn seek(&mut self, key: InnerKey<'_>) {
+        for (i, chunk) in self.file.chunks.iter().enumerate() {
+            if key <= chunk.index.biggest() {
+                self.chunk_idx = i;
+                let mut chunk_iter = TxnChunkIterator::new(chunk.clone(), self.reverse);
+                chunk_iter.seek(key);
+                self.chunk_iter = Some(chunk_iter);
+                return;
+            }
+        }
+        // key is greater than last chunk biggest.
+        if self.reverse {
+            self.rewind()
+        } else {
+            self.chunk_iter = None;
+        }
+    }
+
+    fn key(&self) -> InnerKey<'_> {
+        self.chunk_iter.as_ref().unwrap().key()
+    }
+
+    fn value(&self) -> Value {
+        self.chunk_iter.as_ref().unwrap().value()
+    }
+
+    fn valid(&self) -> bool {
+        self.chunk_iter
+            .as_ref()
+            .map(|it| it.valid())
+            .unwrap_or_default()
+    }
+}
+
+struct TxnChunkIterator {
+    chunk: TxnChunk,
+    block_iter: TxnChunkBlockIterator,
     num_blocks: usize,
     block_pos: usize,
     reverse: bool,
     val_buf: Vec<u8>,
 }
 
-impl TxnFileIterator {
-    pub fn new(file: TxnFile, reverse: bool) -> Self {
-        let num_blocks = file.index.num_blocks;
-        let val_buf = if file.txn_ctx.is_lock() {
-            file.txn_ctx.lock_val_prefix.to_vec()
+impl TxnChunkIterator {
+    fn new(chunk: TxnChunk, reverse: bool) -> Self {
+        let num_blocks = chunk.index.num_blocks;
+        let val_buf = if chunk.txn_ctx.is_lock() {
+            chunk.txn_ctx.lock_val_prefix.to_vec()
         } else {
-            file.txn_ctx.user_meta.to_vec()
+            chunk.txn_ctx.user_meta.to_vec()
         };
         Self {
-            file,
-            block_iter: TxnFileBlockIterator::default(),
+            chunk,
+            block_iter: TxnChunkBlockIterator::default(),
             num_blocks,
             block_pos: 0,
             reverse,
@@ -265,20 +453,16 @@ impl TxnFileIterator {
         }
     }
 
-    pub fn outer_key(&self) -> &[u8] {
-        &self.block_iter.key_buf
-    }
-
     fn seek_inner(&mut self, key: &[u8]) {
-        self.block_pos = self.file.index.seek_block(key).saturating_sub(1);
+        self.block_pos = self.chunk.index.seek_block(key).saturating_sub(1);
         self.load_block();
         self.block_iter.seek(key);
     }
 
     fn load_block(&mut self) {
-        let block_start_off = self.file.index.get_block_off(self.block_pos);
-        let block_end_off = self.file.index.get_block_off(self.block_pos + 1);
-        let block = self.file.keys.slice(block_start_off..block_end_off);
+        let block_start_off = self.chunk.index.get_block_off(self.block_pos);
+        let block_end_off = self.chunk.index.get_block_off(self.block_pos + 1);
+        let block = self.chunk.keys.slice(block_start_off..block_end_off);
         self.block_iter.set_block(block);
     }
 
@@ -310,10 +494,10 @@ impl TxnFileIterator {
         if !self.valid() {
             return;
         }
-        let val = self.block_iter.get_val(&self.file.vals);
-        if self.file.txn_ctx.is_lock() {
+        let val = self.block_iter.get_val(&self.chunk.vals);
+        if self.chunk.txn_ctx.is_lock() {
             self.val_buf
-                .truncate(self.file.txn_ctx.lock_val_prefix.len());
+                .truncate(self.chunk.txn_ctx.lock_val_prefix.len());
             self.val_buf.push(txn_types::SHORT_VALUE_PREFIX);
             self.val_buf.encode_var_u64(val.len() as u64).unwrap();
             self.val_buf.extend_from_slice(val);
@@ -331,7 +515,7 @@ impl TxnFileIterator {
     }
 }
 
-impl Iterator for TxnFileIterator {
+impl Iterator for TxnChunkIterator {
     fn next(&mut self) {
         if self.reverse {
             self.prev_inner();
@@ -360,20 +544,20 @@ impl Iterator for TxnFileIterator {
 
     fn seek(&mut self, key: InnerKey<'_>) {
         if self.reverse {
-            if self.file.index.biggest() < key {
+            if self.chunk.index.biggest() < key {
                 self.rewind();
                 return;
             }
-            if key < self.file.index.smallest() {
+            if key < self.chunk.index.smallest() {
                 self.block_iter.eof = true;
                 return;
             }
         } else {
-            if key < self.file.index.smallest() {
+            if key < self.chunk.index.smallest() {
                 self.rewind();
                 return;
             }
-            if self.file.index.biggest() < key {
+            if self.chunk.index.biggest() < key {
                 self.block_iter.eof = true;
                 return;
             }
@@ -392,8 +576,8 @@ impl Iterator for TxnFileIterator {
     fn value(&self) -> Value {
         Value::new_with_meta_version(
             0,
-            self.file.txn_ctx.version,
-            self.file.txn_ctx.user_meta.len() as u8,
+            self.chunk.txn_ctx.version,
+            self.chunk.txn_ctx.user_meta.len() as u8,
             &self.val_buf,
         )
     }
@@ -404,7 +588,7 @@ impl Iterator for TxnFileIterator {
 }
 
 #[derive(Default)]
-struct TxnFileBlockIterator {
+struct TxnChunkBlockIterator {
     num_keys: usize,
     key_buf: Vec<u8>,
     common_prefix_len: usize,
@@ -415,7 +599,7 @@ struct TxnFileBlockIterator {
     eof: bool,
 }
 
-impl TxnFileBlockIterator {
+impl TxnChunkBlockIterator {
     fn set_block(&mut self, mut block: Bytes) {
         self.num_keys = block.get_u32_le() as usize;
         let common_prefix_len = block.get_u16_le() as usize;
@@ -497,10 +681,10 @@ impl TxnFileBlockIterator {
 }
 
 #[derive(Default)]
-pub struct TxnFileBuilder {
+pub struct TxnChunkBuilder {
     key_buf: Vec<u8>,
     val_buf: Vec<u8>,
-    block: BatchBlockBuffer,
+    block: TxnChunkBlockBuffer,
     block_keys: EntrySlice,
     block_offsets: Vec<u32>,
     idx_buf: Vec<u8>,
@@ -510,7 +694,7 @@ pub struct TxnFileBuilder {
     hash_idx_builder: HashIndexBuilder,
 }
 
-impl TxnFileBuilder {
+impl TxnChunkBuilder {
     pub fn new(target_block_entries: usize) -> Self {
         let mut builder = Self::default();
         builder.target_block_entries = target_block_entries;
@@ -600,7 +784,7 @@ impl TxnFileBuilder {
             + self.idx_buf.len()
             + hash_index_len
             + self.properties.len()
-            + TXN_FILE_FOOTER_SIZE;
+            + TXN_FILE_CHUNK_FOOTER_SIZE;
         data_buf.reserve(size);
         data_buf.extend_from_slice(&self.key_buf);
         data_buf.extend_from_slice(&self.val_buf);
@@ -612,7 +796,7 @@ impl TxnFileBuilder {
         let index_offset = values_offset + self.val_buf.len() as u32;
         let hash_index_offset = index_offset + self.idx_buf.len() as u32;
         let properties_offset = hash_index_offset + hash_index_len as u32;
-        let footer = TxnFileFooter {
+        let footer = TxnChunkFooter {
             values_offset,
             index_offset,
             hash_index_offset,
@@ -626,12 +810,12 @@ impl TxnFileBuilder {
 }
 
 #[derive(Default)]
-struct BatchBlockBuffer {
+struct TxnChunkBlockBuffer {
     tmp_keys: EntrySlice,
     tmp_vals: EntrySlice,
 }
 
-impl BatchBlockBuffer {
+impl TxnChunkBlockBuffer {
     fn length(&self) -> usize {
         self.tmp_keys.length()
     }
@@ -648,11 +832,11 @@ impl BatchBlockBuffer {
     }
 }
 
-pub const TXN_FILE_FOOTER_SIZE: usize = std::mem::size_of::<TxnFileFooter>();
+pub const TXN_FILE_CHUNK_FOOTER_SIZE: usize = std::mem::size_of::<TxnChunkFooter>();
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
-struct TxnFileFooter {
+struct TxnChunkFooter {
     values_offset: u32,
     index_offset: u32,
     hash_index_offset: u32,
@@ -662,25 +846,25 @@ struct TxnFileFooter {
     magic: u32,
 }
 
-impl TxnFileFooter {
+impl TxnChunkFooter {
     pub fn marshal(&self) -> &[u8] {
-        let footer_ptr = self as *const TxnFileFooter as *const u8;
-        unsafe { std::slice::from_raw_parts(footer_ptr, TXN_FILE_FOOTER_SIZE) }
+        let footer_ptr = self as *const TxnChunkFooter as *const u8;
+        unsafe { std::slice::from_raw_parts(footer_ptr, TXN_FILE_CHUNK_FOOTER_SIZE) }
     }
 
     pub fn unmarshal(&mut self, data: &[u8]) {
-        let footer_ptr = data.as_ptr() as *const TxnFileFooter;
+        let footer_ptr = data.as_ptr() as *const TxnChunkFooter;
         *self = unsafe { *footer_ptr };
     }
 }
 
-pub(crate) struct HashIndex {
+pub(crate) struct TxnChunkHashIndex {
     data: Bytes,
     num_buckets: usize,
     entries_base_off: usize,
 }
 
-impl HashIndex {
+impl TxnChunkHashIndex {
     pub(crate) fn new(data: Bytes) -> Self {
         let num_buckets = data.chunk().get_u32_le() as usize;
         let entries_base_off = 4 + num_buckets * 4 + 4;
@@ -765,12 +949,10 @@ impl HashIndexBuilder {
 mod tests {
     use std::ops::Deref;
 
-    use bytes::Bytes;
-
     use crate::{
         table::{
             sstable::{get_test_key, get_test_value},
-            txn_file::{TxnCtx, TxnFile, TxnFileBuilder, TxnFileId, TxnFileIterator},
+            txn_file::{TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, TxnFileIterator},
             InnerKey,
         },
         Iterator, UserMeta,
@@ -778,29 +960,39 @@ mod tests {
 
     #[test]
     fn test_batch_file() {
-        let mut batch_builder = TxnFileBuilder::new(10);
+        let mut batch_builder = TxnChunkBuilder::new(10);
         for i in 0..100 {
             let key = get_test_key("batch", i);
             let val = get_test_value(i);
             batch_builder.add_entry(key.as_bytes(), val.as_bytes());
         }
-        let mut data = vec![];
-        batch_builder.finish(&mut data);
+        let mut chunk_1 = vec![];
+        batch_builder.finish(&mut chunk_1);
+
+        let mut batch_builder = TxnChunkBuilder::new(10);
+        for i in 100..200 {
+            let key = get_test_key("batch", i);
+            let val = get_test_value(i);
+            batch_builder.add_entry(key.as_bytes(), val.as_bytes());
+        }
+        let mut chunk_2 = vec![];
+        batch_builder.finish(&mut chunk_2);
+
         let txn_ctx = TxnCtx {
             user_meta: UserMeta::new(3, 5).to_array().to_vec().into(),
             lock_val_prefix: Default::default(),
             version: 1,
             shard_ver: 1,
         };
-        let id = TxnFileId::new(1, 1);
-        let batch_file = TxnFile::new(id, Bytes::from(data), txn_ctx);
+        let id = TxnFileId::new(1, 1, 1);
+        let batch_file = TxnFile::new(id, vec![(1, chunk_1.into()), (2, chunk_2.into())], txn_ctx);
         assert_eq!(
-            batch_file.index.smallest().deref(),
+            batch_file.smallest().deref(),
             get_test_key("batch", 0).as_bytes()
         );
         assert_eq!(
-            batch_file.index.biggest().deref(),
-            get_test_key("batch", 99).as_bytes()
+            batch_file.biggest().deref(),
+            get_test_key("batch", 199).as_bytes()
         );
         let mut iter = TxnFileIterator::new(batch_file.clone(), false);
         iter.rewind();
@@ -813,8 +1005,8 @@ mod tests {
             iter.next();
             i += 1;
         }
-        assert_eq!(i, 100);
-        for i in 0..100 {
+        assert_eq!(i, 200);
+        for i in 0..200 {
             let key = get_test_key("batch", i);
             iter.seek(InnerKey::from_inner_buf(key.as_bytes()));
             assert!(iter.valid());
@@ -830,7 +1022,7 @@ mod tests {
 
         iter = TxnFileIterator::new(batch_file, true);
         iter.rewind();
-        i = 99;
+        i = 199;
         while iter.valid() {
             let key = iter.key();
             let val = iter.value();
@@ -840,7 +1032,7 @@ mod tests {
             i = i.saturating_sub(1);
         }
         assert_eq!(i, 0);
-        for i in 0..100 {
+        for i in 0..200 {
             let key = get_test_key("batch", i);
             iter.seek(InnerKey::from_inner_buf(key.as_bytes()));
             assert!(iter.valid());
@@ -851,7 +1043,7 @@ mod tests {
 
         iter.seek(InnerKey::from_inner_buf(b"c"));
         assert!(iter.valid());
-        assert_eq!(get_test_key("batch", 99).as_bytes(), iter.key().deref());
-        assert_eq!(get_test_value(99).as_bytes(), iter.value().get_value());
+        assert_eq!(get_test_key("batch", 199).as_bytes(), iter.key().deref());
+        assert_eq!(get_test_value(199).as_bytes(), iter.value().get_value());
     }
 }

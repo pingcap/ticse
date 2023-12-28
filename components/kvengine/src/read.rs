@@ -938,7 +938,7 @@ impl SnapAccessCore {
     }
 
     pub fn get_txn_file_conflict_write(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, UserMeta)> {
-        let mut write_iter = self.new_delta_write_iterator(txn_file.id().start_ts);
+        let mut write_iter = self.new_delta_write_iterator(txn_file.start_ts());
         self.seek_txn_file(&mut write_iter, txn_file);
         let txn_file_in_bound = txn_file.biggest() < self.data.inner_end();
         let mut outer_val_buf = vec![];
@@ -952,7 +952,7 @@ impl SnapAccessCore {
             {
                 let write_iter_val = write_iter.value();
                 let um = UserMeta::from_slice(write_iter_val.user_meta());
-                if um.commit_ts > txn_file.id().start_ts {
+                if um.commit_ts > txn_file.start_ts() {
                     // Return outer key.
                     let mut key = self.data.prefix().to_vec();
                     key.extend_from_slice(write_iter.key().as_ref());
@@ -964,23 +964,13 @@ impl SnapAccessCore {
         None
     }
 
-    pub fn get_txn_file_lock_prefix(&self, start_ts: u64) -> Option<Bytes> {
+    pub fn get_lock_txn_file(&self, start_ts: u64) -> Option<TxnFile> {
         for txn_file in &self.data.lock_txn_files {
             if txn_file.start_ts() == start_ts {
-                return Some(txn_file.get_lock_val_prefix());
+                return Some(txn_file.clone());
             }
         }
         None
-    }
-
-    pub fn get_txn_file_chunk_ids(&self, start_ts: u64) -> Vec<u32> {
-        let mut chunk_ids = vec![];
-        for txn_file in &self.data.lock_txn_files {
-            if txn_file.id().start_ts == start_ts {
-                chunk_ids.push(txn_file.id().chunk_id);
-            }
-        }
-        chunk_ids
     }
 }
 

@@ -1,10 +1,8 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
-
 use bytes::Bytes;
 use kvengine::{
-    table::txn_file::{TxnCtx, TxnFile, TxnFileId},
+    table::txn_file::{TxnChunkId, TxnCtx, TxnFile, TxnFileId},
     SnapAccess, UserMeta, LOCK_CF,
 };
 use kvenginepb::TxnFileRef;
@@ -29,18 +27,14 @@ pub struct TxnFileCommand {
     pub txn_file_ref: TxnFileRef,
     modified: bool,
     pub lock_prefix: Option<txn_types::Lock>,
-    pub txn_files: Arc<Vec<TxnFile>>,
+    pub txn_file: TxnFile,
     pub inner_cmd: Box<Command>,
 }
 
 impl TxnFileCommand {
     ///   Return a  `TypedCommand`  that encapsulates the result of executing
     /// this command.
-    pub fn new(
-        inner_cmd: Command,
-        txn_file_ref: TxnFileRef,
-        txn_files: Arc<Vec<TxnFile>>,
-    ) -> Command {
+    pub fn new(inner_cmd: Command, txn_file_ref: TxnFileRef, txn_file: TxnFile) -> Command {
         let lock_prefix = if txn_file_ref.lock_val_prefix.is_empty() {
             None
         } else {
@@ -55,7 +49,7 @@ impl TxnFileCommand {
             modified: false,
             txn_file_ref,
             lock_prefix,
-            txn_files,
+            txn_file,
         })
     }
 
@@ -208,20 +202,22 @@ impl TxnFileCommand {
 
     pub fn try_from(cmd: Command, engine: &kvengine::Engine) -> Command {
         if let Some(txn_file_ref) = Self::try_build_txn_file_ref(&cmd, engine) {
-            let txn_file_manager = engine.get_txn_file_manager();
-            let mut txn_files = vec![];
+            let txn_file_manager = engine.get_txn_chunk_manager();
+            let mut txn_chunks = vec![];
             let start_ts = txn_file_ref.start_ts;
             let user_meta = Bytes::copy_from_slice(&txn_file_ref.user_meta);
             let lock_val_prefix = Bytes::copy_from_slice(&txn_file_ref.lock_val_prefix);
             let txn_ctx = TxnCtx::new(user_meta, lock_val_prefix, 0, txn_file_ref.shard_ver);
             for &chunk_id in &txn_file_ref.chunk_ids {
-                let txn_file_id = TxnFileId::new(start_ts, chunk_id);
-                txn_file_manager.prepare(txn_file_id).unwrap();
-                let bytes = txn_file_manager.get(txn_file_id).unwrap();
-                let txn_file = TxnFile::new(txn_file_id, bytes, txn_ctx.clone());
-                txn_files.push(txn_file);
+                let txn_chunk_id = TxnChunkId::new(start_ts, chunk_id);
+                txn_file_manager.prepare(txn_chunk_id).unwrap();
+                let bytes = txn_file_manager.get(txn_chunk_id).unwrap();
+                txn_chunks.push((chunk_id, bytes));
             }
-            return Self::new(cmd, txn_file_ref, Arc::new(txn_files));
+            let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
+            let txn_file =
+                kvengine::table::txn_file::TxnFile::new(txn_file_id, txn_chunks, txn_ctx);
+            return Self::new(cmd, txn_file_ref, txn_file);
         }
         cmd
     }
@@ -237,23 +233,21 @@ impl TxnFileCommand {
         if snap.is_none() {
             return vec![];
         }
-        snap.unwrap().get_txn_file_chunk_ids(start_ts)
+        snap.unwrap()
+            .get_lock_txn_file(start_ts)
+            .map_or(vec![], |x| x.chunk_ids())
     }
 
     fn get_conflict_lock(&self, snap_access: &SnapAccess) -> Option<(Vec<u8>, txn_types::Lock)> {
-        for txn_file in self.txn_files.iter() {
-            if let Some((key, conflict_lock)) = snap_access.get_txn_file_conflict_lock(txn_file) {
-                return Some((key, conflict_lock));
-            }
+        if let Some((key, conflict_lock)) = snap_access.get_txn_file_conflict_lock(&self.txn_file) {
+            return Some((key, conflict_lock));
         }
         None
     }
 
     fn get_conflict_write(&self, snap_access: &SnapAccess) -> Option<(Vec<u8>, UserMeta)> {
-        for txn_file in self.txn_files.iter() {
-            if let Some((key, um)) = snap_access.get_txn_file_conflict_write(txn_file) {
-                return Some((key, um));
-            }
+        if let Some((key, um)) = snap_access.get_txn_file_conflict_write(&self.txn_file) {
+            return Some((key, um));
         }
         None
     }
@@ -378,7 +372,7 @@ impl TxnFileCommand {
         snap_access: &SnapAccess,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         if snap_access
-            .get_txn_file_lock_prefix(self.txn_file_ref.start_ts)
+            .get_lock_txn_file(self.txn_file_ref.start_ts)
             .is_none()
         {
             return Err(ErrorInner::TxnLockNotFound {
@@ -543,7 +537,7 @@ impl CommandExt for TxnFileCommand {
     }
 
     fn write_bytes(&self) -> usize {
-        self.txn_files.len() * 64 * 1024 * 1024
+        self.txn_file.size() * 64 * 1024 * 1024
     }
 
     fn gen_lock(&self) -> Lock {
@@ -553,7 +547,7 @@ impl CommandExt for TxnFileCommand {
             region_id: self.inner_cmd.ctx().region_id,
             start_ts: self.txn_file_ref.start_ts,
             checked_txn_cid: 0,
-            txn_files: Some(self.txn_files.clone()),
+            txn_file: Some(self.txn_file.clone()),
             initialized: false,
         }
     }

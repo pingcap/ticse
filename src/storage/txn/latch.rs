@@ -4,7 +4,6 @@
 use std::{
     collections::{hash_map::DefaultHasher, VecDeque},
     hash::{Hash, Hasher},
-    sync::Arc,
     usize,
 };
 
@@ -121,7 +120,7 @@ pub struct Lock {
     pub checked_txn_cid: u64,
 
     /// If txn_file_hashes is some, then required_hashes would be empty.
-    pub txn_files: Option<Arc<Vec<TxnFile>>>,
+    pub txn_file: Option<TxnFile>,
 
     pub initialized: bool,
 }
@@ -140,7 +139,7 @@ impl Lock {
         Lock {
             required_hashes,
             owned_count: 0,
-            txn_files: None,
+            txn_file: None,
             region_id: 0,
             start_ts: 0,
             checked_txn_cid: 0,
@@ -172,7 +171,7 @@ impl Lock {
     }
 
     pub fn is_write_lock(&self) -> bool {
-        !self.required_hashes.is_empty() || self.txn_files.is_some()
+        !self.required_hashes.is_empty() || self.txn_file.is_some()
     }
 }
 

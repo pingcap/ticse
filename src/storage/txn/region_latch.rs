@@ -25,7 +25,7 @@ impl GlobalLatches {
                 .or_insert(Arc::new(Mutex::new(RegionTxnLatch::default())))
                 .clone();
             let mut guard = region_latch.lock();
-            if lock.txn_files.is_some() {
+            if lock.txn_file.is_some() {
                 return guard.acquire_txn_lock(lock, who);
             }
             if guard.conflict_with_txn_latch(lock, who) {
@@ -73,7 +73,7 @@ impl GlobalLatches {
             .or_insert(Arc::new(Mutex::new(RegionTxnLatch::default())))
             .clone();
         let mut guard = region_latch.lock();
-        if lock.txn_files.is_some() {
+        if lock.txn_file.is_some() {
             return guard.release_txn_lock(lock, who);
         }
         let mut wakeup_list = vec![];
@@ -118,7 +118,7 @@ struct RegionTxnLatch {
 
 struct TxnFileLatch {
     start_ts: u64,
-    txn_files: Arc<Vec<TxnFile>>,
+    txn_file: TxnFile,
     waiting_tasks: VecDeque<u64>,
 }
 
@@ -137,7 +137,7 @@ impl RegionTxnLatch {
         }
         let txn_file_latch = TxnFileLatch {
             start_ts: lock.start_ts,
-            txn_files: lock.txn_files.clone().unwrap(),
+            txn_file: lock.txn_file.clone().unwrap(),
             waiting_tasks: vec![who].into(),
         };
         self.txn_file_latch = Some(txn_file_latch);
@@ -147,12 +147,10 @@ impl RegionTxnLatch {
     fn conflict_with_txn_latch(&mut self, lock: &mut Lock, who: u64) -> bool {
         if let Some(txn_file_latch) = self.txn_file_latch.as_mut() {
             for key_hash in &lock.required_hashes {
-                for txn_file in txn_file_latch.txn_files.iter() {
-                    if txn_file.key_hash_exists(*key_hash) {
-                        // If the lock conflict with the txn latch, it waits for the txn file.
-                        txn_file_latch.waiting_tasks.push_back(who);
-                        return true;
-                    }
+                if txn_file_latch.txn_file.key_hash_exists(*key_hash) {
+                    // If the lock conflict with the txn latch, it waits for the txn file.
+                    txn_file_latch.waiting_tasks.push_back(who);
+                    return true;
                 }
             }
         }

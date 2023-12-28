@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{iter::Iterator as StdIterator, ops::Deref};
+use std::ops::Deref;
 
 use crate::{
     table::{
@@ -20,38 +20,32 @@ use crate::{
 #[derive(Clone)]
 pub struct SkipListExt {
     skl: SkipList,
-    txn_file_size: usize,
-    txn_files: Vec<TxnFile>,
+    txn_file: Option<TxnFile>,
 }
 
 impl SkipListExt {
     pub fn new(skl: SkipList) -> Self {
         Self {
             skl,
-            txn_file_size: 0,
-            txn_files: vec![],
+            txn_file: None,
         }
     }
 
-    pub fn add_txn_files(&self, txn_files: Vec<TxnFile>) -> Self {
-        for txn_file in &txn_files {
-            info!(
-                "add txn_file id: {:?}, smallest: {:?}, biggest: {:?}",
-                txn_file.id(),
-                txn_file.smallest(),
-                txn_file.biggest()
-            );
-        }
-        let txn_file_size = txn_files.iter().map(|x| x.size()).sum();
+    pub fn add_txn_file(&self, txn_file: TxnFile) -> Self {
+        info!(
+            "add txn_file id: {:?}, smallest: {:?}, biggest: {:?}",
+            txn_file.id(),
+            txn_file.smallest(),
+            txn_file.biggest()
+        );
         Self {
             skl: self.skl.clone(),
-            txn_file_size,
-            txn_files,
+            txn_file: Some(txn_file),
         }
     }
 
     pub fn size(&self) -> usize {
-        self.skl.size() as usize + self.txn_file_size
+        self.skl.size() as usize + self.txn_file.as_ref().map_or(0, |x| x.size())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -63,14 +57,15 @@ impl SkipListExt {
     }
 
     pub fn new_iterator(&self, reverse: bool) -> Box<dyn Iterator> {
-        let mut iters: Vec<Box<dyn Iterator>> = vec![];
-        for txn_file in &self.txn_files {
-            let iter = TxnFileIterator::new(txn_file.clone(), reverse);
-            iters.push(Box::new(iter));
+        let skl_iter = Box::new(self.skl.new_iterator(reverse));
+        if self.txn_file.is_none() {
+            return skl_iter;
         }
-
-        iters.push(Box::new(self.skl.new_iterator(reverse)));
-        new_merge_iterator(iters, reverse)
+        let txn_file_iter = Box::new(TxnFileIterator::new(
+            self.txn_file.clone().unwrap(),
+            reverse,
+        ));
+        new_merge_iterator(vec![txn_file_iter, skl_iter], reverse)
     }
 
     pub fn get_with_hint(
@@ -80,7 +75,7 @@ impl SkipListExt {
         h: &mut Hint,
         outer_owner: &mut Vec<u8>,
     ) -> Value {
-        for txn_file in &self.txn_files {
+        if let Some(txn_file) = self.txn_file.as_ref() {
             let val = txn_file.get_value(key, outer_owner);
             if val.is_valid() {
                 return val;
@@ -94,7 +89,7 @@ impl SkipListExt {
     }
 
     pub fn get(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
-        for txn_file in &self.txn_files {
+        if let Some(txn_file) = self.txn_file.as_ref() {
             let val = txn_file.get_value(key, outer_owner);
             if val.is_valid() {
                 return val;
@@ -108,7 +103,7 @@ impl SkipListExt {
     }
 
     pub fn get_newer(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
-        for txn_file in &self.txn_files {
+        if let Some(txn_file) = self.txn_file.as_ref() {
             let val = txn_file.get_value(key, outer_owner);
             if val.is_valid() && val.version > version {
                 return val;
@@ -123,7 +118,7 @@ impl SkipListExt {
 
     pub fn data_max_ts(&self) -> u64 {
         let mut max_ts = self.skl.data_max_ts();
-        for txn_file in &self.txn_files {
+        if let Some(txn_file) = self.txn_file.as_ref() {
             max_ts = std::cmp::max(max_ts, txn_file.version())
         }
         max_ts
@@ -139,7 +134,7 @@ mod tests {
     use crate::{
         table::{
             memtable::{skl_ext::SkipListExt, SkipList, WriteBatch},
-            txn_file::{TxnCtx, TxnFile, TxnFileBuilder, TxnFileId},
+            txn_file::{TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId},
             InnerKey,
         },
         UserMeta, WRITE_CF,
@@ -169,8 +164,8 @@ mod tests {
         skl.put_batch(&mut wb, None, WRITE_CF);
     }
 
-    fn build_txn_file_data(keys: Vec<i32>) -> Bytes {
-        let mut batch_builder = TxnFileBuilder::new(10);
+    fn build_txn_file_chunk_data(keys: Vec<i32>) -> Bytes {
+        let mut batch_builder = TxnChunkBuilder::new(10);
         for i in keys {
             let key = new_key(i);
             let val = new_val(i);
@@ -187,12 +182,12 @@ mod tests {
         write_skl_write_cf(&skl, vec![5, 10, 15], 100, 101);
         // write CF skip list data will always written before txn file data, because
         // mem-table will instantly switch after apply TxnFile commit.
-        let txn_file_data = build_txn_file_data(vec![10, 12, 18]);
+        let txn_file_chunk_data = build_txn_file_chunk_data(vec![10, 12, 18]);
         let user_meta = UserMeta::new(102, 103).to_array().to_vec();
         let txn_ctx = TxnCtx::new(user_meta.into(), Bytes::new(), 103, 1);
-        let txn_file_id = TxnFileId::new(102, 1);
-        let txn_file = TxnFile::new(txn_file_id, txn_file_data, txn_ctx);
-        let skl_ext = SkipListExt::new(skl).add_txn_files(vec![txn_file]);
+        let txn_file_id = TxnFileId::new(1, 1, 102);
+        let txn_file = TxnFile::new(txn_file_id, vec![(1, txn_file_chunk_data)], txn_ctx);
+        let skl_ext = SkipListExt::new(skl).add_txn_file(txn_file);
 
         // test find key in skl.
         let key = new_key(5);

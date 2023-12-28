@@ -13,21 +13,20 @@ use dashmap::DashMap;
 use regex::Regex;
 use tikv_util::HandyRwLock;
 
-use crate::{dfs::Dfs, table::txn_file::TxnFileId};
+use crate::{dfs::Dfs, table::txn_file::TxnChunkId};
 
 #[derive(Clone)]
-pub struct TxnFileManager {
-    core: Arc<TxnFileManagerCore>,
+pub struct TxnChunkManager {
+    core: Arc<TxnChunkManagerCore>,
 }
 
-impl TxnFileManager {
+impl TxnChunkManager {
     pub fn new(local_path: PathBuf, dfs: Arc<dyn Dfs>) -> Self {
         let manager = Self {
-            core: Arc::new(TxnFileManagerCore {
+            core: Arc::new(TxnChunkManagerCore {
                 local_path,
                 dfs,
-                files: DashMap::new(),
-                txn_file_chunks: DashMap::new(),
+                txn_chunks: DashMap::new(),
             }),
         };
         manager.init().unwrap();
@@ -35,19 +34,18 @@ impl TxnFileManager {
     }
 }
 
-impl Deref for TxnFileManager {
-    type Target = TxnFileManagerCore;
+impl Deref for TxnChunkManager {
+    type Target = TxnChunkManagerCore;
 
     fn deref(&self) -> &Self::Target {
         &self.core
     }
 }
 
-pub struct TxnFileManagerCore {
+pub struct TxnChunkManagerCore {
     local_path: PathBuf,
     dfs: Arc<dyn Dfs>,
-    files: DashMap<TxnFileId, Arc<TxnFileEntry>>,
-    txn_file_chunks: DashMap<RegionTxnChunksKey, Vec<u32>>,
+    txn_chunks: DashMap<TxnChunkId, Arc<TxnChunkEntry>>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -67,19 +65,19 @@ impl RegionTxnChunksKey {
     }
 }
 
-struct TxnFileEntry {
-    file_data: RwLock<Option<Bytes>>,
+struct TxnChunkEntry {
+    chunk_data: RwLock<Option<Bytes>>,
 }
 
-impl Default for TxnFileEntry {
+impl Default for TxnChunkEntry {
     fn default() -> Self {
         Self {
-            file_data: RwLock::new(None),
+            chunk_data: RwLock::new(None),
         }
     }
 }
 
-impl TxnFileManagerCore {
+impl TxnChunkManagerCore {
     fn init(&self) -> io::Result<()> {
         if !self.local_path.exists() {
             fs::create_dir_all(&self.local_path)?;
@@ -88,10 +86,10 @@ impl TxnFileManagerCore {
             let read_dir = fs::read_dir(&self.local_path)?;
             for entry in read_dir.flatten() {
                 let file_name = entry.file_name();
-                if let Some(txn_file_id) = parse_txn_file_id(file_name.to_str().unwrap()) {
+                if let Some(txn_file_id) = parse_txn_chunk_id(file_name.to_str().unwrap()) {
                     let data = fs::read(entry.path())?;
-                    let files_entry = self.files.entry(txn_file_id).or_default().clone();
-                    let mut guard = files_entry.file_data.wl();
+                    let files_entry = self.txn_chunks.entry(txn_file_id).or_default().clone();
+                    let mut guard = files_entry.chunk_data.wl();
                     *guard = Some(data.into())
                 }
             }
@@ -99,22 +97,22 @@ impl TxnFileManagerCore {
         Ok(())
     }
 
-    pub fn prepare(&self, txn_file_id: TxnFileId) -> Result<(), String> {
-        let entry = self.files.entry(txn_file_id).or_default().clone();
-        let mut guard = entry.file_data.write().unwrap();
+    pub fn prepare(&self, txn_chunk_id: TxnChunkId) -> Result<(), String> {
+        let entry = self.txn_chunks.entry(txn_chunk_id).or_default().clone();
+        let mut guard = entry.chunk_data.write().unwrap();
         if guard.is_some() {
             return Ok(());
         }
-        let local_file = self.local_file_path(txn_file_id);
+        let local_file = self.local_file_path(txn_chunk_id);
         if !local_file.exists() {
-            let file_name = txn_file_id.to_string();
+            let file_name = txn_chunk_id.to_string();
             let runtime = self.dfs.get_runtime();
             let file_data = runtime
-                .block_on(self.dfs.read_txn_file(txn_file_id))
+                .block_on(self.dfs.read_txn_chunk(txn_chunk_id))
                 .map_err(|e| e.to_string())?;
             let txn_file_tmp_path = self.local_path.join(format!("{}.tmp", file_name));
             fs::write(&txn_file_tmp_path, file_data.chunk()).unwrap();
-            fs::rename(&txn_file_tmp_path, self.local_file_path(txn_file_id)).unwrap();
+            fs::rename(&txn_file_tmp_path, self.local_file_path(txn_chunk_id)).unwrap();
             *guard = Some(file_data);
         } else {
             let file_data = fs::read(local_file).unwrap();
@@ -123,40 +121,29 @@ impl TxnFileManagerCore {
         Ok(())
     }
 
-    pub fn get(&self, txn_file_id: TxnFileId) -> Option<Bytes> {
-        let entry = self.files.get(&txn_file_id).unwrap().clone();
-        let guard = entry.file_data.rl();
+    pub fn get(&self, txn_chunk_id: TxnChunkId) -> Option<Bytes> {
+        let entry = self.txn_chunks.get(&txn_chunk_id).unwrap().clone();
+        let guard = entry.chunk_data.rl();
         guard.clone()
     }
 
-    pub fn set_region_txn_chunks(&self, key: RegionTxnChunksKey, chunk_ids: Vec<u32>) {
-        self.txn_file_chunks.insert(key, chunk_ids);
-    }
-
-    pub fn get_region_txn_chunks(&self, key: RegionTxnChunksKey) -> Vec<u32> {
-        if let Some(chunk_ids) = self.txn_file_chunks.get(&key) {
-            return chunk_ids.value().clone();
-        }
-        panic!("chunk_ids not found")
-    }
-
     #[allow(unused)]
-    pub fn remove(&self, txn_file_id: TxnFileId) -> bool {
-        let _ = fs::remove_file(self.local_file_path(txn_file_id));
-        self.files.remove(&txn_file_id).is_some()
+    pub fn remove(&self, txn_chunk_id: TxnChunkId) -> bool {
+        let _ = fs::remove_file(self.local_file_path(txn_chunk_id));
+        self.txn_chunks.remove(&txn_chunk_id).is_some()
     }
 
-    fn local_file_path(&self, txn_file_id: TxnFileId) -> PathBuf {
-        self.local_path.join(txn_file_id.to_string())
+    fn local_file_path(&self, txn_chunk_id: TxnChunkId) -> PathBuf {
+        self.local_path.join(txn_chunk_id.to_string())
     }
 }
 
-pub fn parse_txn_file_id(txn_file_name: &str) -> Option<TxnFileId> {
+pub fn parse_txn_chunk_id(txn_chunk_name: &str) -> Option<TxnChunkId> {
     lazy_static::lazy_static! {
         static ref RE: Regex = Regex::new(r"([0-9a-fA-F]{16})_([0-9a-fA-F]{8})\.txn$").unwrap();
     }
-    let caps = RE.captures(txn_file_name)?;
+    let caps = RE.captures(txn_chunk_name)?;
     let start_ts = u64::from_str_radix(&caps[1], 16).unwrap();
     let chunk_id = u32::from_str_radix(&caps[2], 16).unwrap();
-    Some(TxnFileId::new(start_ts, chunk_id))
+    Some(TxnChunkId::new(start_ts, chunk_id))
 }
