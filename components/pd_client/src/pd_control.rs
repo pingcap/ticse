@@ -23,6 +23,7 @@ const PD_STATS_REGION: &str = "pd/api/v1/stats/region";
 const PD_HEALTH_PATH: &str = "health";
 
 const TIFLASH_GROUP: &str = "tiflash";
+const PD_STATS_REGION: &str = "pd/api/v1/stats/region";
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
