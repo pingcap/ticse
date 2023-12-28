@@ -40,7 +40,6 @@ use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
 use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{compat::Future01CompatExt, StreamExt};
-use kvengine::txn_file_manager::TxnFileManager;
 use kvproto::{
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
     pdpb::QueryKind,
@@ -251,7 +250,7 @@ struct SchedulerInner<L: LockManager> {
     // write concurrency control
     latches: GlobalLatches,
 
-    txn_file_manager: Option<TxnFileManager>,
+    engine: Option<kvengine::Engine>,
 
     sched_pending_write_threshold: usize,
 
@@ -450,7 +449,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             task_slots,
             id_alloc: AtomicU64::new(0).into(),
             latches: GlobalLatches::default(),
-            txn_file_manager: engine.get_txn_file_manager(),
+            engine: engine.get_kvengine(),
             running_write_bytes: AtomicUsize::new(0).into(),
             sched_pending_write_threshold: config.scheduler_pending_write_threshold.0 as usize,
             worker_pool: SchedPool::new(
@@ -551,7 +550,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .get(priority_tag)
             .inc();
 
-        let cmd = TxnFileCommand::try_from(cmd, self.inner.txn_file_manager.as_ref().unwrap());
+        let cmd = TxnFileCommand::try_from(cmd, self.inner.engine.as_ref().unwrap());
 
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
@@ -1296,7 +1295,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 .store_lock_changes(cid, woken_up_resumable_entries);
         }
 
-        if to_be_write.modifies.is_empty() {
+        if to_be_write.modifies.is_empty() && to_be_write.txn_file.is_none() {
             scheduler.on_write_finished(cid, pr, Ok(()), lock_guards, false, false, tag);
             return;
         }
@@ -1878,6 +1877,7 @@ mod tests {
                 vec![Key::from_raw(b"k")],
                 10.into(),
                 20.into(),
+                false,
                 Context::default(),
             )
             .into(),

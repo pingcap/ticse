@@ -14,6 +14,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
 use moka::sync::SegmentedCache;
 use protobuf::Message;
+use txn_types::Lock;
 
 use crate::{
     table::{
@@ -21,7 +22,7 @@ use crate::{
         memtable::{CfTable, Hint, WriteBatch},
         sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
         table,
-        txn_file::TxnFileIterator,
+        txn_file::{TxnFile, TxnFileIterator},
         InnerKey, TableExt,
     },
     *,
@@ -569,6 +570,34 @@ impl SnapAccessCore {
         table::new_merge_iterator(iters, reversed)
     }
 
+    pub fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
+        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+        for mem_tbl in &self.data.mem_tbls {
+            if mem_tbl.data_max_ts() > since_ts {
+                iters.push(mem_tbl.get_cf(WRITE_CF).new_iterator(false));
+            }
+        }
+        for l0 in &self.data.l0_tbls {
+            if let Some(tbl) = &l0.get_cf(WRITE_CF) {
+                if tbl.max_ts > since_ts {
+                    iters.push(tbl.new_iterator(false, true));
+                }
+            }
+        }
+        let scf = self.data.get_cf(WRITE_CF);
+        for lh in scf.levels.as_slice() {
+            if lh.tables.len() == 0 || lh.max_ts < since_ts {
+                continue;
+            }
+            if lh.tables.len() == 1 {
+                iters.push(lh.tables[0].new_iterator(false, true));
+                continue;
+            }
+            iters.push(Box::new(ConcatIterator::new(lh.clone(), false, true)));
+        }
+        table::new_merge_iterator(iters, false)
+    }
+
     pub fn get_write_sequence(&self) -> u64 {
         self.write_sequence
     }
@@ -856,6 +885,102 @@ impl SnapAccessCore {
 
     pub fn get_keyspace_id(&self) -> u32 {
         self.data.keyspace_id
+    }
+
+    fn seek_txn_file(&self, iter: &mut Box<dyn table::Iterator>, txn_file: &TxnFile) {
+        if txn_file.smallest() < self.data.inner_start() {
+            iter.seek(self.data.inner_start());
+        } else {
+            iter.seek(txn_file.smallest());
+        }
+    }
+
+    fn is_txn_file_over_bound(
+        &self,
+        key: InnerKey<'_>,
+        txn_file: &TxnFile,
+        txn_file_in_bound: bool,
+    ) -> bool {
+        if txn_file_in_bound {
+            if key > txn_file.biggest() {
+                return true;
+            }
+        } else if key >= self.data.inner_end() {
+            return true;
+        }
+        false
+    }
+
+    pub fn get_txn_file_conflict_lock(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, Lock)> {
+        let mut lock_iter = self.new_table_iterator(LOCK_CF, false, true);
+        self.seek_txn_file(&mut lock_iter, txn_file);
+        let txn_file_in_bound = txn_file.biggest() < self.data.inner_end();
+        let mut outer_val_buf = vec![];
+        while lock_iter.valid() {
+            if self.is_txn_file_over_bound(lock_iter.key(), txn_file, txn_file_in_bound) {
+                return None;
+            }
+            let lock_iter_val = lock_iter.value();
+            if !lock_iter_val.is_deleted()
+                && txn_file
+                    .get_value(lock_iter.key(), &mut outer_val_buf)
+                    .is_valid()
+            {
+                let conflict_lock = Lock::parse(lock_iter_val.get_value()).unwrap();
+                // Return outer key.
+                let mut key = self.data.prefix().to_vec();
+                key.extend_from_slice(lock_iter.key().as_ref());
+                return Some((key, conflict_lock));
+            }
+            lock_iter.next();
+        }
+        None
+    }
+
+    pub fn get_txn_file_conflict_write(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, UserMeta)> {
+        let mut write_iter = self.new_delta_write_iterator(txn_file.id().start_ts);
+        self.seek_txn_file(&mut write_iter, txn_file);
+        let txn_file_in_bound = txn_file.biggest() < self.data.inner_end();
+        let mut outer_val_buf = vec![];
+        while write_iter.valid() {
+            if self.is_txn_file_over_bound(write_iter.key(), txn_file, txn_file_in_bound) {
+                return None;
+            }
+            if txn_file
+                .get_value(write_iter.key(), &mut outer_val_buf)
+                .is_valid()
+            {
+                let write_iter_val = write_iter.value();
+                let um = UserMeta::from_slice(write_iter_val.user_meta());
+                if um.commit_ts > txn_file.id().start_ts {
+                    // Return outer key.
+                    let mut key = self.data.prefix().to_vec();
+                    key.extend_from_slice(write_iter.key().as_ref());
+                    return Some((key, um));
+                }
+            }
+            write_iter.next();
+        }
+        None
+    }
+
+    pub fn get_txn_file_lock_prefix(&self, start_ts: u64) -> Option<Bytes> {
+        for txn_file in &self.data.lock_txn_files {
+            if txn_file.start_ts() == start_ts {
+                return Some(txn_file.get_lock_val_prefix());
+            }
+        }
+        None
+    }
+
+    pub fn get_txn_file_chunk_ids(&self, start_ts: u64) -> Vec<u32> {
+        let mut chunk_ids = vec![];
+        for txn_file in &self.data.lock_txn_files {
+            if txn_file.id().start_ts == start_ts {
+                chunk_ids.push(txn_file.id().chunk_id);
+            }
+        }
+        chunk_ids
     }
 }
 

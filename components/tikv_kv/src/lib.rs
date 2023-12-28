@@ -42,7 +42,6 @@ use engine_traits::{
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use futures::{compat::Future01CompatExt, future::BoxFuture, prelude::*};
 use into_other::IntoOther;
-use kvengine::txn_file_manager::TxnFileManager;
 use kvenginepb::TxnFileRef;
 use kvproto::{
     errorpb::Error as ErrorHeader,
@@ -239,12 +238,6 @@ impl WriteData {
 
     pub fn from_modifies(modifies: Vec<Modify>) -> Self {
         Self::new(modifies, TxnExtra::default())
-    }
-
-    pub fn from_txn_file(txn_file_ref: TxnFileRef) -> Self {
-        let mut wd = Self::default();
-        wd.txn_file = Some(txn_file_ref);
-        wd
     }
 
     pub fn size(&self) -> usize {
@@ -451,7 +444,7 @@ pub trait Engine: Send + Clone + 'static {
     /// engine may update its statistics.
     fn hint_change_in_range(&self, _start_key: Vec<u8>, _end_key: Vec<u8>) {}
 
-    fn get_txn_file_manager(&self) -> Option<TxnFileManager> {
+    fn get_kvengine(&self) -> Option<kvengine::Engine> {
         None
     }
 }

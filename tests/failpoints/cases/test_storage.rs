@@ -422,7 +422,13 @@ fn test_pipelined_pessimistic_lock() {
     rx.recv().unwrap();
     storage
         .sched_txn_command(
-            commands::Commit::new(vec![key.clone()], 10.into(), 20.into(), Context::default()),
+            commands::Commit::new(
+                vec![key.clone()],
+                10.into(),
+                20.into(),
+                false,
+                Context::default(),
+            ),
             expect_ok_callback(tx.clone(), 0),
         )
         .unwrap();
@@ -941,6 +947,7 @@ fn test_async_apply_prewrite_impl<E: Engine, F: KvFormat>(
                     vec![Key::from_raw(key)],
                     start_ts,
                     min_commit_ts,
+                    false,
                     ctx.clone(),
                 ),
                 Box::new(move |r| tx.send(r).unwrap()),
@@ -975,7 +982,13 @@ fn test_async_apply_prewrite_impl<E: Engine, F: KvFormat>(
         let (tx, rx) = channel();
         storage
             .sched_txn_command(
-                commands::Commit::new(vec![Key::from_raw(key)], start_ts, commit_ts, ctx.clone()),
+                commands::Commit::new(
+                    vec![Key::from_raw(key)],
+                    start_ts,
+                    commit_ts,
+                    false,
+                    ctx.clone(),
+                ),
                 Box::new(move |r| tx.send(r).unwrap()),
             )
             .unwrap();
@@ -1152,7 +1165,13 @@ fn test_async_apply_prewrite_fallback() {
     let (tx, rx) = channel();
     storage
         .sched_txn_command(
-            commands::Commit::new(vec![Key::from_raw(key)], 10.into(), res.min_commit_ts, ctx),
+            commands::Commit::new(
+                vec![Key::from_raw(key)],
+                10.into(),
+                res.min_commit_ts,
+                false,
+                ctx,
+            ),
             Box::new(move |r| tx.send(r).unwrap()),
         )
         .unwrap();

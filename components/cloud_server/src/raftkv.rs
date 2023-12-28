@@ -21,7 +21,6 @@ use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CfName, KvEngine, MvccProperties, CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{task::AtomicWaker, Future, Stream, StreamExt};
-use kvengine::txn_file_manager::TxnFileManager;
 use kvproto::{
     errorpb,
     kvrpcpb::{Context, IsolationLevel},
@@ -334,7 +333,7 @@ impl Engine for RaftKv {
     ) -> Self::WriteRes {
         let mut res = (|| {
             fail_point!("raftkv_async_write");
-            if batch.modifies.is_empty() {
+            if batch.modifies.is_empty() && batch.txn_file.is_none() {
                 return Err(KvError::from(KvErrorInner::EmptyRequest));
             }
             Ok(())
@@ -527,8 +526,8 @@ impl Engine for RaftKv {
         }
     }
 
-    fn get_txn_file_manager(&self) -> Option<TxnFileManager> {
-        Some(self.kv_engine().as_ref().unwrap().get_txn_file_manager())
+    fn get_kvengine(&self) -> Option<kvengine::Engine> {
+        self.kv_engine()
     }
 }
 
@@ -1140,6 +1139,7 @@ mod tests {
                     vec![Key::from_raw(b"k1"), Key::from_raw(b"k2")],
                     10.into(),
                     20.into(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 1),

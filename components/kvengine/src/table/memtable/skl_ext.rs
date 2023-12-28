@@ -34,6 +34,14 @@ impl SkipListExt {
     }
 
     pub fn add_txn_files(&self, txn_files: Vec<TxnFile>) -> Self {
+        for txn_file in &txn_files {
+            info!(
+                "add txn_file id: {:?}, smallest: {:?}, biggest: {:?}",
+                txn_file.id(),
+                txn_file.smallest(),
+                txn_file.biggest()
+            );
+        }
         let txn_file_size = txn_files.iter().map(|x| x.size()).sum();
         Self {
             skl: self.skl.clone(),
@@ -181,13 +189,7 @@ mod tests {
         // mem-table will instantly switch after apply TxnFile commit.
         let txn_file_data = build_txn_file_data(vec![10, 12, 18]);
         let user_meta = UserMeta::new(102, 103).to_array().to_vec();
-        let txn_ctx = TxnCtx::new(
-            user_meta,
-            vec![],
-            103,
-            new_key(10).as_bytes().to_vec(),
-            new_key(19).as_bytes().to_vec(),
-        );
+        let txn_ctx = TxnCtx::new(user_meta.into(), Bytes::new(), 103, 1);
         let txn_file_id = TxnFileId::new(102, 1);
         let txn_file = TxnFile::new(txn_file_id, txn_file_data, txn_ctx);
         let skl_ext = SkipListExt::new(skl).add_txn_files(vec![txn_file]);

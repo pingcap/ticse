@@ -27,6 +27,7 @@ impl TxnFileManager {
                 local_path,
                 dfs,
                 files: DashMap::new(),
+                txn_file_chunks: DashMap::new(),
             }),
         };
         manager.init().unwrap();
@@ -46,6 +47,24 @@ pub struct TxnFileManagerCore {
     local_path: PathBuf,
     dfs: Arc<dyn Dfs>,
     files: DashMap<TxnFileId, Arc<TxnFileEntry>>,
+    txn_file_chunks: DashMap<RegionTxnChunksKey, Vec<u32>>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+pub struct RegionTxnChunksKey {
+    region_id: u64,
+    region_ver: u64,
+    start_ts: u64,
+}
+
+impl RegionTxnChunksKey {
+    pub fn new(region_id: u64, region_ver: u64, start_ts: u64) -> Self {
+        Self {
+            region_id,
+            region_ver,
+            start_ts,
+        }
+    }
 }
 
 struct TxnFileEntry {
@@ -108,6 +127,17 @@ impl TxnFileManagerCore {
         let entry = self.files.get(&txn_file_id).unwrap().clone();
         let guard = entry.file_data.rl();
         guard.clone()
+    }
+
+    pub fn set_region_txn_chunks(&self, key: RegionTxnChunksKey, chunk_ids: Vec<u32>) {
+        self.txn_file_chunks.insert(key, chunk_ids);
+    }
+
+    pub fn get_region_txn_chunks(&self, key: RegionTxnChunksKey) -> Vec<u32> {
+        if let Some(chunk_ids) = self.txn_file_chunks.get(&key) {
+            return chunk_ids.value().clone();
+        }
+        panic!("chunk_ids not found")
     }
 
     #[allow(unused)]

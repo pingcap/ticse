@@ -16,9 +16,9 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvengine::{
-    mvcc, util::PropertiesHelper, ChangeSet, Engine, SnapAccess, UserMeta, ENCRYPTION_KEY,
-    MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE, TRIM_OVER_BOUND,
-    TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
+    encode_extra_txn_status_key, mvcc, util::PropertiesHelper, ChangeSet, Engine, SnapAccess,
+    UserMeta, ENCRYPTION_KEY, EXTRA_CF, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE,
+    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
 };
 use kvenginepb::TxnFileRefs;
 use kvproto::{
@@ -590,9 +590,33 @@ impl Applier {
             }
             TYPE_TXN_FILE_REF => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
-                if txn_file_ref.lock_val_prefix.is_empty() {
+                info!("apply txn file ref {:?}", txn_file_ref);
+                let mut is_commit = false;
+                let mut is_rollback = false;
+                let start_ts = txn_file_ref.start_ts;
+                if !txn_file_ref.user_meta.is_empty() {
+                    let um = UserMeta::from_slice(&txn_file_ref.user_meta);
+                    is_rollback = um.is_rollback();
+                    is_commit = !is_rollback;
+                }
+                if is_commit {
                     // Always switch mem-table for commit txn file.
                     wb.set_switch_mem_table();
+                }
+                if is_rollback {
+                    let snap = engine
+                        .get_shard(self.region_id())
+                        .unwrap()
+                        .new_snap_access();
+                    if let Some(lock_prefix) = snap.get_txn_file_lock_prefix(start_ts) {
+                        let lock = txn_types::Lock::parse(&lock_prefix).unwrap();
+                        let primary_key = lock.primary.as_slice();
+                        if snap.get_start_key() <= primary_key && primary_key < snap.get_end_key() {
+                            let rollback_key = encode_extra_txn_status_key(primary_key, start_ts);
+                            let user_meta = UserMeta::new(start_ts, 0).to_array();
+                            wb.put(EXTRA_CF, rollback_key.chunk(), &[], 0, &user_meta, start_ts);
+                        }
+                    }
                 }
                 let mut txn_file_refs = TxnFileRefs::new();
                 if let Some(old_property) = wb.get_property(TXN_FILE_REF) {

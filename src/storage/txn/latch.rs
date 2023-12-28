@@ -9,7 +9,7 @@ use std::{
 };
 
 use crossbeam::utils::CachePadded;
-use kvengine::table::txn_file::HashIndex;
+use kvengine::table::txn_file::TxnFile;
 use parking_lot::{Mutex, MutexGuard};
 
 const WAITING_LIST_SHRINK_SIZE: usize = 8;
@@ -121,7 +121,7 @@ pub struct Lock {
     pub checked_txn_cid: u64,
 
     /// If txn_file_hashes is some, then required_hashes would be empty.
-    pub txn_file_hashes: Option<Arc<Vec<HashIndex>>>,
+    pub txn_files: Option<Arc<Vec<TxnFile>>>,
 
     pub initialized: bool,
 }
@@ -140,7 +140,7 @@ impl Lock {
         Lock {
             required_hashes,
             owned_count: 0,
-            txn_file_hashes: None,
+            txn_files: None,
             region_id: 0,
             start_ts: 0,
             checked_txn_cid: 0,
@@ -172,7 +172,7 @@ impl Lock {
     }
 
     pub fn is_write_lock(&self) -> bool {
-        !self.required_hashes.is_empty()
+        !self.required_hashes.is_empty() || self.txn_files.is_some()
     }
 }
 
