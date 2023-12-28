@@ -4,7 +4,7 @@ export RUST_BACKTRACE=1
 
 mkdir -p random_logs
 
-for i in {1..1}
+for i in {1..1000}
 do
     pkill -9 pd-server || true
     pkill -9 tidb-server || true
@@ -17,7 +17,7 @@ do
     if grep -q 'TEST SUCCEED' random_logs/random_tidb_"$i".log; then
         echo -n "$i "
         grep 'TEST SUCCEED' random_logs/random_tidb_"$i".log;
-       rm random_logs/random_tidb_"$i".log
+        rm random_logs/random_tidb_"$i".log
     fi
 
     rm -rf "$TMPDIR" || true
