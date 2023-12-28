@@ -173,7 +173,7 @@ impl ServerCluster {
 
     /// Get `TestPdClient`.
     ///
-    /// Will panic if the cluster is not created with `TestPdClient`.
+    /// Panic if the cluster is not created with `TestPdClient`.
     ///
     /// It would be better to name as `get_test_pd_client` but just keep the old
     /// name to avoid touch too many existed codes.

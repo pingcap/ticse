@@ -159,6 +159,7 @@ impl PdControl {
         }
     }
 
+    // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/stats.go
     pub async fn get_regions_number(&self) -> Result<i32> {
         let path = format!("{PD_STATS_REGION}?start_key=&end_key=&count=true");
         match self.request_pd_restful(path, Method::GET, None).await {
