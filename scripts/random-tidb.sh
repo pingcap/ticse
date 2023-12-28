@@ -20,5 +20,5 @@ do
        rm random_logs/random_tidb_"$i".log
     fi
 
-   rm -rf "$TMPDIR" || true
+    rm -rf "$TMPDIR" || true
 done

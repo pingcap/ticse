@@ -20,12 +20,12 @@ use tikv_util::{
 
 use crate::*;
 
-const INITIAL_KEYSPACE_COUNT: usize = 3;
-const NODES_COUNT: usize = 4;
-const PD_COUNT: usize = 1;
-
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
+const INITIAL_KEYSPACE_COUNT: usize = 4;
+const NODES_COUNT: usize = 4;
+
+const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
 const PD_PORT_ENV_KEY: &str = "PD_PORT";
 const PD_PORT_DEFAULT: u16 = 2379;

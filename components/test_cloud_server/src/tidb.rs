@@ -317,6 +317,13 @@ impl TidbServers {
         info!("TiDB-{idx} is ready");
     }
 
+    pub async fn must_all_health(&self, timeout: Duration) {
+        let all = self.get_all_indexes();
+        for idx in all {
+            self.must_healthy(idx, timeout).await;
+        }
+    }
+
     pub fn stop(&self, idx: u16) {
         let (_, mut child) = self.children.remove(&idx).unwrap();
         // TODO: gracefully kill by SIGINT
@@ -326,10 +333,14 @@ impl TidbServers {
     }
 
     pub fn stop_all(&self) {
-        let children = self.children.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
-        for idx in children {
+        let all = self.get_all_indexes();
+        for idx in all {
             self.stop(idx);
         }
+    }
+
+    fn get_all_indexes(&self) -> Vec<u16> {
+        self.children.iter().map(|kv| *kv.key()).collect::<Vec<_>>()
     }
 }
 
@@ -417,9 +428,7 @@ impl TidbClusterCore {
         for idx in 1..count {
             self.tidb.start(idx, &pd_endpoints);
         }
-        for idx in 1..count {
-            self.tidb.must_healthy(idx, timeout).await;
-        }
+        self.tidb.must_all_health(timeout).await;
     }
 }
 

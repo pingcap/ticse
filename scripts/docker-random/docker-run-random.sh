@@ -10,11 +10,11 @@ CONCURRENCY="${CONCURRENCY:-8}"
 CPU="${CPU:-4}"
 MEMORY="${MEMORY:-5g}"
 
-TESTNAME="all"
 TMP_PATH=""
+TESTNAME="all"
+TIDB_VERSION="v7.1.0"
 HELP=0
 
-TIDB_VERSION="v7.1.0"
 PWD=$(pwd)
 
 while [[ $# -gt 0 ]]; do
@@ -48,10 +48,10 @@ done
 if [ "$HELP" -eq 1 ]; then
 	echo "Usage: $0 [OPTIONS]"
 	echo "OPTIONS:"
-	echo "  --help                           Display this message"
-	echo "  --tmp-path     <temporary path>  Set the path for temporary data generated during testing"
-	echo "  --test         [all/with_tidb]   Set the name of test case to run"
-	echo "  --tidb-version [v6.6.0/v7.1.0]   Set the version of TiDB for \"with_tidb\" test"
+	echo "  --help                             Display this message"
+	echo "  --tmp-path     <temporary path>    Set the path for temporary data generated during testing"
+	echo "  --test         <all/with_tidb>     Set the name of test case to run"
+	echo "  --tidb-version <v6.6.0/v7.1.0/...> Set the version of TiDB for \"with_tidb\" test"
 	exit 0
 fi
 
