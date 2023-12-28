@@ -492,7 +492,7 @@ impl SnapAccessCore {
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
             let v = lh.get(inner_key, version, key_hash, out_val_owner);
-            path.ln = path.ln.saturating_add(1);
+            path.ln += 1;
             if v.is_valid() {
                 return v;
             }
