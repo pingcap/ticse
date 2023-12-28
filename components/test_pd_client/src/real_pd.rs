@@ -38,8 +38,13 @@ impl PdClientExt for pd_client::RpcClient {
             start.push(0);
         }
 
-        // TODO: remove this verification.
-        debug_assert_eq!(regions.len(), self.get_regions_number());
+        // TODO: remove this assertion. May not always be true as regions are changing.
+        assert_eq!(
+            regions.len(),
+            self.get_regions_number(),
+            "regions: {:?}",
+            regions
+        );
         regions
     }
 
@@ -79,6 +84,8 @@ impl PdClientExt for pd_client::RpcClient {
     }
 }
 
+/// Wrap for `TestPdClient` as well as the test PD server to provide RPC
+/// service.
 pub struct TestPd {
     client: Arc<TestPdClient>,
     _server: Option<test_pd::Server<crate::Service>>,
