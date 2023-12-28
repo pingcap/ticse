@@ -23,8 +23,6 @@ use tikv_util::{
 
 use crate::*;
 
-const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::mb(16); // 64kb
-
 const INITIAL_KEYSPACE_COUNT: usize = 4;
 const NODES_COUNT: usize = 4;
 
@@ -45,6 +43,8 @@ const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4;
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10);
 const TPCC_CONCURRENCY: usize = 2;
+
+const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 #[test]
 fn test_random_with_tidb() {
@@ -191,19 +191,18 @@ fn prepare_cluster(
     let dfs_config = Arc::new(dfs_config.clone());
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         conf.dfs = (*dfs_config).clone();
-        conf.coprocessor.region_split_size = ReadableSize::mb(48); // 192kb
+        conf.coprocessor.region_split_size = ReadableSize::kb(192);
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
-        conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(16); // 16kb
-        conf.rocksdb.writecf.block_size = ReadableSize::kb(8); // 4kb
-        conf.rocksdb.writecf.target_file_size_base = ReadableSize::mb(2); // 16kb
-        conf.rfengine.target_file_size = ReadableSize::mb(64); // 8mb
+        conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
+        conf.rfengine.target_file_size = ReadableSize::mb(8);
         conf.rfengine.batch_compression_threshold =
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
-        conf.rfengine.wal_chunk_target_file_size = ReadableSize::mb(16); // 512kb
+        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
         // TODO: test for both enable and disable inner_key_offset
         conf.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
