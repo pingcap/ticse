@@ -29,7 +29,7 @@ if [ "$HELP" -eq 1 ]; then
 	echo "Usage: $0 [OPTIONS]"
 	echo "OPTIONS:"
 	echo "  --help                 Display this message"
-	echo "  --test [all/with_tidb] Set the name of test case to stop"
+	echo "  --test <all/with_tidb> Set the name of test case to stop"
 	exit 0
 fi
 

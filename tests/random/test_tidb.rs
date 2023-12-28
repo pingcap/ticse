@@ -23,14 +23,12 @@ use tikv_util::{
 
 use crate::*;
 
-const INITIAL_KEYSPACE_COUNT: usize = 4;
-const NODES_COUNT: usize = 4;
-const PD_COUNT: usize = 1;
-
-const TPCC_CONCURRENCY: usize = 2;
-
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::mb(16); // 64kb
 
+const INITIAL_KEYSPACE_COUNT: usize = 4;
+const NODES_COUNT: usize = 4;
+
+const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
 const PD_PORT_ENV_KEY: &str = "PD_PORT";
 const PD_PORT_DEFAULT: u16 = 2379;
@@ -42,10 +40,11 @@ const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
 const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
 
 const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
-const TPCC_WAREHOUSES: usize = 1;
+const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4;
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10);
+const TPCC_CONCURRENCY: usize = 2;
 
 #[test]
 fn test_random_with_tidb() {
