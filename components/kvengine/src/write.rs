@@ -97,10 +97,6 @@ impl WriteBatch {
         self.switch_mem_table = false;
     }
 
-    pub fn reset_inner_key_off(&mut self, inner_key_off: usize) {
-        self.inner_key_off = inner_key_off;
-    }
-
     pub fn get_cf_mut(&mut self, cf: usize) -> &mut memtable::WriteBatch {
         &mut self.cf_batches[cf]
     }

@@ -261,6 +261,8 @@ pub(crate) struct Applier {
 
     buckets: Option<BucketStat>,
 
+    inner_key_offset: Option<usize>,
+
     encryption_key: Option<EncryptionKey>,
     decryption_buf: Vec<u8>,
 }
@@ -506,14 +508,17 @@ impl Applier {
         ctx: &mut ApplyContext,
         cl: &CustomRaftLog<'_>,
     ) -> Result<(RaftCmdResponse, ApplyResult)> {
-        let shard = ctx.engine.get_shard(self.region_id()).unwrap();
-        // `inner_key_off` of the region may be updated after split, so we need to get
-        // the shard inner_key_offset. e.g. region a ['x001', 'x003') split to region b
-        // ['x001', 'x002') and region a ['x002', 'x003'). Region a's inner_key_offset
-        // will change from 0 to 4 if inner key enabled.
+        if self.inner_key_offset.is_none() {
+            self.inner_key_offset = Some(
+                ctx.engine
+                    .get_shard(self.region.get_id())
+                    .unwrap()
+                    .inner_key_off,
+            );
+        }
         let wb = ctx
             .wb
-            .get_engine_wb(self.region.get_id(), shard.inner_key_off);
+            .get_engine_wb(self.region.get_id(), self.inner_key_offset.unwrap());
         let engine = &ctx.engine;
         let log_index = ctx.exec_log_index;
         wb.set_sequence(log_index);
@@ -577,6 +582,7 @@ impl Applier {
                 self.trigger_trim_over_bound(parameter, wb, engine, ctx.router.as_ref());
             }
             TYPE_TRIGGER_MAJOR_COMPACTION => {
+                let shard = engine.get_shard(self.region_id()).unwrap();
                 if !shard.get_manual_major_compaction() {
                     wb.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE);
                 }
@@ -661,6 +667,12 @@ impl Applier {
                 }
                 ExecResult::SplitRegion { regions } => {
                     self.region = regions.last().unwrap().clone();
+                    // `inner_key_off` of the applier may be updated after split, reset
+                    // to None after split done. E.g. region a ['x001', 'x003') split to region b
+                    // ['x001', 'x002') and region a ['x002', 'x003'). Region a's inner_key_offset
+                    // will change from 0 to 4 if inner key enabled.
+                    self.inner_key_offset = None;
+                    ctx.wb.remove_engine_wb(self.region_id());
                 }
                 ExecResult::DeleteRange { .. } => {}
                 ExecResult::UnsafeDestroy { .. } => {}
