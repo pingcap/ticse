@@ -8,7 +8,7 @@ use kvengine::{
     table::txn_file::{TxnChunkBuilder, TxnChunkId},
 };
 use kvproto::kvrpcpb::{
-    BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest, PessimisticLockRequest,
+    BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest,
     PrewriteRequest, ResolveLockRequest, TxnHeartBeatRequest,
 };
 use test_cloud_server::{
@@ -31,20 +31,19 @@ fn test_txn_file() {
     let ctx = client.new_rpc_ctx(region_id).unwrap();
     let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
 
-    // test rollback pessimistic lock.
+    // test rollback lock.
     let start_ts = client.get_ts().into_inner();
     let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
     let primary_lock = i_to_key(0);
 
-    let mut req = PessimisticLockRequest::new();
+    let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
     req.set_txn_file_chunks(chunk_ids.clone());
-    req.set_start_version(start_ts);
-    req.set_for_update_ts(start_ts);
-    req.set_min_commit_ts(start_ts + 1);
-    req.set_lock_ttl(3000);
     req.set_primary_lock(primary_lock.clone());
-    kv_client.kv_pessimistic_lock(&req).unwrap();
+    req.set_lock_ttl(6000);
+    req.set_start_version(start_ts);
+    req.set_min_commit_ts(start_ts + 1);
+    kv_client.kv_prewrite(&req).unwrap();
 
     let mut req = CheckTxnStatusRequest::new();
     req.set_context(ctx.clone());
@@ -61,11 +60,11 @@ fn test_txn_file() {
     req.set_context(ctx.clone());
     req.set_start_version(start_ts);
     req.set_primary_lock(primary_lock.clone());
-    req.set_advise_lock_ttl(5000);
+    req.set_advise_lock_ttl(10000);
     req.set_is_txn_file(true);
     let resp = kv_client.kv_txn_heart_beat(&req).unwrap();
     // verify that lock ttl is pushed.
-    assert_eq!(resp.lock_ttl, 5000);
+    assert_eq!(resp.lock_ttl, 10000);
 
     let mut req = BatchRollbackRequest::new();
     req.set_context(ctx.clone());
@@ -73,20 +72,10 @@ fn test_txn_file() {
     req.set_start_version(start_ts);
     kv_client.kv_batch_rollback(&req).unwrap();
 
-    // test rollback prewrite lock.
+    // test rollback lock.
     let start_ts = client.get_ts().into_inner();
     let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
     let primary_lock = i_to_key(0);
-
-    let mut req = PessimisticLockRequest::new();
-    req.set_context(ctx.clone());
-    req.set_txn_file_chunks(chunk_ids.clone());
-    req.set_start_version(start_ts);
-    req.set_for_update_ts(start_ts);
-    req.set_min_commit_ts(start_ts + 1);
-    req.set_lock_ttl(3000);
-    req.set_primary_lock(primary_lock.clone());
-    kv_client.kv_pessimistic_lock(&req).unwrap();
 
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
@@ -94,7 +83,6 @@ fn test_txn_file() {
     req.set_primary_lock(primary_lock.clone());
     req.set_lock_ttl(6000);
     req.set_start_version(start_ts);
-    req.set_for_update_ts(start_ts);
     req.set_min_commit_ts(start_ts + 1);
     kv_client.kv_prewrite(&req).unwrap();
 
@@ -109,15 +97,14 @@ fn test_txn_file() {
     let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
     let primary_lock = i_to_key(0);
 
-    let mut req = PessimisticLockRequest::new();
+    let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
     req.set_txn_file_chunks(chunk_ids.clone());
-    req.set_start_version(start_ts);
-    req.set_for_update_ts(start_ts);
-    req.set_min_commit_ts(start_ts + 1);
-    req.set_lock_ttl(3000);
     req.set_primary_lock(primary_lock.clone());
-    kv_client.kv_pessimistic_lock(&req).unwrap();
+    req.set_lock_ttl(6000);
+    req.set_start_version(start_ts);
+    req.set_min_commit_ts(start_ts + 1);
+    kv_client.kv_prewrite(&req).unwrap();
 
     let mut req = ResolveLockRequest::new();
     req.set_context(ctx.clone());
@@ -125,39 +112,17 @@ fn test_txn_file() {
     req.set_is_txn_file(true);
     kv_client.kv_resolve_lock(&req).unwrap();
 
-    let mut req = PrewriteRequest::new();
-    req.set_context(ctx.clone());
-    req.set_txn_file_chunks(chunk_ids.clone());
-    req.set_primary_lock(primary_lock.clone());
-    req.set_lock_ttl(6000);
-    req.set_start_version(start_ts);
-    req.set_for_update_ts(start_ts);
-    req.set_min_commit_ts(start_ts + 1);
-    let resp = kv_client.kv_prewrite(&req).unwrap();
-    assert!(!resp.get_errors().is_empty());
-
     // test success 2pc.
     let start_ts = client.get_ts().into_inner();
     let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
     let primary_lock = i_to_key(0);
 
-    let mut req = PessimisticLockRequest::new();
-    req.set_context(ctx.clone());
-    req.set_txn_file_chunks(chunk_ids.clone());
-    req.set_start_version(start_ts);
-    req.set_for_update_ts(start_ts);
-    req.set_min_commit_ts(start_ts + 1);
-    req.set_lock_ttl(3000);
-    req.set_primary_lock(primary_lock.clone());
-    kv_client.kv_pessimistic_lock(&req).unwrap();
-
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
     req.set_txn_file_chunks(chunk_ids.clone());
     req.set_primary_lock(primary_lock.clone());
     req.set_lock_ttl(6000);
     req.set_start_version(start_ts);
-    req.set_for_update_ts(start_ts);
     req.set_min_commit_ts(start_ts + 1);
     kv_client.kv_prewrite(&req).unwrap();
 

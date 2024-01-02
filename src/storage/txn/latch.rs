@@ -2,14 +2,14 @@
 
 // #[PerformanceCriticalPath]
 use std::{
-    collections::{hash_map::DefaultHasher, VecDeque},
-    hash::{Hash, Hasher},
+    collections::{VecDeque},
     usize,
 };
 
 use crossbeam::utils::CachePadded;
 use kvengine::table::txn_file::TxnFile;
 use parking_lot::{Mutex, MutexGuard};
+use txn_types::Key;
 
 const WAITING_LIST_SHRINK_SIZE: usize = 8;
 const WAITING_LIST_MAX_CAPACITY: usize = 16;
@@ -127,10 +127,9 @@ pub struct Lock {
 
 impl Lock {
     /// Creates a lock specifing all the required latches for a command.
-    pub fn new<'a, K, I>(keys: I) -> Lock
+    pub fn new<'a, I>(keys: I) -> Lock
     where
-        K: Hash + 'a,
-        I: IntoIterator<Item = &'a K>,
+        I: IntoIterator<Item = &'a Key>,
     {
         // prevent from deadlock, so we sort and deduplicate the index
         let mut required_hashes: Vec<u64> = keys.into_iter().map(|key| Self::hash(key)).collect();
@@ -152,10 +151,15 @@ impl Lock {
         self.start_ts = start_ts;
     }
 
-    pub fn hash<K: Hash>(key: &K) -> u64 {
-        let mut s = DefaultHasher::new();
-        key.hash(&mut s);
-        s.finish()
+    pub fn hash(key: &Key) -> u64 {
+        let raw_key = key.to_raw().unwrap();
+        if let Some(keyspace_prefix) = api_version::ApiV2::get_keyspace_prefix(&raw_key) {
+            // TODO: it's possible different keyspace update the same key and block each other,
+            // we can add the keyspace_id along with key_hash to avoid it.
+            farmhash::fingerprint64(&raw_key[keyspace_prefix.len()..])
+        } else {
+            farmhash::fingerprint64(&raw_key)
+        }
     }
 
     /// Returns true if all the required latches have be acquired, false
@@ -421,7 +425,7 @@ mod tests {
     }
 
     fn check_latch_holder(latches: &Latches, key: &[u8], expected_holder_cid: Option<u64>) {
-        let hash = Lock::hash(&key);
+        let hash = farmhash::fingerprint64(key);
         let actual_holder = latches.lock_latch(hash).get_first_req_by_hash(hash);
         assert_eq!(actual_holder, expected_holder_cid);
     }

@@ -928,19 +928,23 @@ impl HashIndexBuilder {
         });
         let mut bucket_buf = Vec::with_capacity(4 + num_buckets * 4 + 4);
         bucket_buf.put_u32_le(num_buckets as u32);
+        bucket_buf.put_u32_le(0u32);
         let mut entry_buf = Vec::with_capacity(self.key_hashes.len() * 12);
-        let mut current_bucket = usize::MAX;
+        let mut current_bucket = 0;
         for &(key_hash, key_addr) in &self.key_hashes {
             let bucket_num = (key_hash & bucket_mask) as usize;
-            if bucket_num != current_bucket {
+            while bucket_num > current_bucket {
                 bucket_buf.put_u32_le(entry_buf.len() as u32);
-                current_bucket = bucket_num;
+                current_bucket += 1;
             }
             entry_buf.put_u64_le(key_hash);
             entry_buf.put_u16_le(key_addr.block_idx);
             entry_buf.put_u16_le(key_addr.key_idx);
         }
-        bucket_buf.put_u32_le(entry_buf.len() as u32);
+        while current_bucket < num_buckets {
+            bucket_buf.put_u32_le(entry_buf.len() as u32);
+            current_bucket += 1;
+        }
         (bucket_buf, entry_buf)
     }
 }
@@ -994,6 +998,15 @@ mod tests {
             batch_file.biggest().deref(),
             get_test_key("batch", 199).as_bytes()
         );
+        for i in 0..200 {
+            let key = get_test_key("batch", i);
+            let inner_key = InnerKey::from_inner_buf(key.as_bytes());
+            let mut outer_buf = vec![];
+            let val = batch_file.get_value(inner_key, &mut outer_buf);
+            assert!(val.is_valid());
+            let test_val = get_test_value(i);
+            assert_eq!(val.get_value(), test_val.as_bytes());
+        }
         let mut iter = TxnFileIterator::new(batch_file.clone(), false);
         iter.rewind();
         let mut i = 0;

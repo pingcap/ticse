@@ -448,7 +448,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let inner = Arc::new(SchedulerInner {
             task_slots,
             id_alloc: AtomicU64::new(0).into(),
-            latches: GlobalLatches::default(),
+            latches: GlobalLatches::new(config.scheduler_concurrency),
             engine: engine.get_kvengine(),
             running_write_bytes: AtomicUsize::new(0).into(),
             sched_pending_write_threshold: config.scheduler_pending_write_threshold.0 as usize,
@@ -551,12 +551,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .inc();
 
         let cmd = TxnFileCommand::try_from(cmd, self.inner.engine.as_ref().unwrap());
-
+        let ts = cmd.ts().into_inner();
+        let region_id = cmd.ctx().get_region_id();
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
             self.inner
                 .new_task_context(Task::new(cid, tracker, cmd), callback, prepared_latches)
         });
+        tctx.lock.set_region_id_start_ts(region_id, ts);
 
         if self.inner.latches.acquire(&mut tctx.lock, cid) {
             fail_point!("txn_scheduler_acquire_success");

@@ -177,6 +177,7 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
                 secondary_keys,
                 req.get_try_one_pc(),
                 req.get_assertion_level(),
+                req.get_txn_file_chunks().into(),
                 req.take_context(),
             )
         } else {
@@ -199,7 +200,6 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
                 secondary_keys,
                 req.get_try_one_pc(),
                 req.get_assertion_level(),
-                req.get_txn_file_chunks().into(),
                 req.take_context(),
             )
         }
@@ -238,7 +238,6 @@ impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLock
             req.get_check_existence(),
             req.get_lock_only_if_exists(),
             allow_lock_with_conflict,
-            req.get_txn_file_chunks().into(),
             req.take_context(),
         )
     }
@@ -289,7 +288,6 @@ impl From<PessimisticRollbackRequest> for TypedCommand<Vec<StorageResult<()>>> {
             keys,
             req.get_start_version().into(),
             req.get_for_update_ts().into(),
-            req.get_is_txn_file(),
             req.take_context(),
         )
     }

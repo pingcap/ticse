@@ -17,6 +17,17 @@ pub struct GlobalLatches {
 }
 
 impl GlobalLatches {
+    pub fn new(size: usize) -> Self {
+        let size = usize::next_power_of_two(size);
+        let mut slots = Vec::with_capacity(size);
+        (0..size).for_each(|_| slots.push(Mutex::new(Latch::new()).into()));
+        Self {
+            slots,
+            size,
+            regions: DashMap::new(),
+        }
+    }
+
     pub fn acquire(&self, lock: &mut Lock, who: u64) -> bool {
         if !lock.initialized {
             let region_latch = self

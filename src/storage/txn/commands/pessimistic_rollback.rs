@@ -32,7 +32,6 @@ command! {
             /// The transaction timestamp.
             start_ts: TimeStamp,
             for_update_ts: TimeStamp,
-            is_txn_file: bool,
         }
 }
 

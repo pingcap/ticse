@@ -15,12 +15,12 @@ use crate::storage::{
     mvcc::{CloudReader, ErrorInner, TxnCommitRecord},
     txn::{
         commands::{
-            AcquirePessimisticLock, CommandExt, PrewritePessimistic, ReleasedLocks, ResponsePolicy,
-            WriteCommand, WriteContext, WriteResult,
+            CommandExt, Prewrite, ReleasedLocks, ResponsePolicy, WriteCommand, WriteContext,
+            WriteResult,
         },
         Command, Lock,
     },
-    types, PessimisticLockKeyResult, PessimisticLockResults, ProcessResult, TxnStatus,
+    types, ProcessResult, TxnStatus,
 };
 
 pub struct TxnFileCommand {
@@ -53,35 +53,14 @@ impl TxnFileCommand {
         })
     }
 
-    fn build_pessimistic_lock_txn_file_ref(req: &AcquirePessimisticLock) -> TxnFileRef {
+    fn build_prewrite_txn_file_ref(req: &Prewrite) -> TxnFileRef {
         let mut lock = txn_types::Lock::new(
             LockType::Put,
             req.primary.clone(),
             req.start_ts,
             req.lock_ttl,
             None,
-            req.for_update_ts,
-            0,
-            req.min_commit_ts,
-        );
-        lock.is_txn_file = true;
-        let lock_prefix = lock.to_bytes();
-        let mut txn_file_ref = TxnFileRef::new();
-        txn_file_ref.set_lock_val_prefix(lock_prefix);
-        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-        txn_file_ref.set_start_ts(req.start_ts.into_inner());
-        txn_file_ref.set_chunk_ids(req.txn_file_chunks.clone());
-        txn_file_ref
-    }
-
-    fn build_prewrite_txn_file_ref(req: &PrewritePessimistic) -> TxnFileRef {
-        let mut lock = txn_types::Lock::new(
-            LockType::Put,
-            req.primary.clone(),
-            req.start_ts,
-            req.lock_ttl,
-            None,
-            req.for_update_ts,
+            TimeStamp::zero(),
             req.txn_size,
             req.min_commit_ts,
         );
@@ -97,15 +76,11 @@ impl TxnFileCommand {
 
     fn try_build_txn_file_ref(cmd: &Command, engine: &kvengine::Engine) -> Option<TxnFileRef> {
         match cmd {
-            Command::AcquirePessimisticLock(req) => {
-                if !req.txn_file_chunks.is_empty() {
-                    return Some(Self::build_pessimistic_lock_txn_file_ref(req));
-                }
-            }
-            Command::PrewritePessimistic(req) => {
+            Command::Prewrite(req) => {
                 if !req.txn_file_chunks.is_empty() {
                     return Some(Self::build_prewrite_txn_file_ref(req));
                 }
+                assert!(!req.mutations.is_empty());
             }
             Command::Commit(req) => {
                 if req.is_txn_file {
@@ -181,8 +156,9 @@ impl TxnFileCommand {
                     return Some(txn_file_ref);
                 }
             }
+            Command::AcquirePessimisticLock(_) => {}
             Command::AcquirePessimisticLockResumed(_) => {}
-            Command::Prewrite(_) => {}
+            Command::PrewritePessimistic(_) => {}
             Command::PessimisticRollback(_) => {}
             Command::ResolveLock(_) => {}
             Command::Cleanup(_) => {}
@@ -215,8 +191,7 @@ impl TxnFileCommand {
                 txn_chunks.push((chunk_id, bytes));
             }
             let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
-            let txn_file =
-                kvengine::table::txn_file::TxnFile::new(txn_file_id, txn_chunks, txn_ctx);
+            let txn_file = TxnFile::new(txn_file_id, txn_chunks, txn_ctx);
             return Self::new(cmd, txn_file_ref, txn_file);
         }
         cmd
@@ -252,7 +227,7 @@ impl TxnFileCommand {
         None
     }
 
-    fn process_pessimistic_lock(
+    fn process_prewrite(
         &mut self,
         snap_access: &SnapAccess,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
@@ -261,68 +236,28 @@ impl TxnFileCommand {
             if conflict_lock.ts != lock_prefix.ts {
                 return Err(ErrorInner::KeyIsLocked(conflict_lock.into_lock_info(key)).into());
             }
-            if !conflict_lock.is_pessimistic_lock() {
-                return Err(ErrorInner::LockTypeNotMatch {
-                    start_ts: lock_prefix.ts,
-                    key,
-                    pessimistic: false,
-                }
-                .into());
-            }
             // already locked, do not modify.
         } else {
             self.modified = true;
         }
         if let Some((key, conflict_um)) = self.get_conflict_write(snap_access) {
-            let lock = self.lock_prefix.as_ref().unwrap();
             return Err(ErrorInner::WriteConflict {
                 start_ts: self.ts(),
                 conflict_start_ts: conflict_um.start_ts.into(),
                 conflict_commit_ts: conflict_um.commit_ts.into(),
                 key,
-                primary: lock.primary.clone(),
+                primary: lock_prefix.primary.clone(),
                 reason: Default::default(),
             }
             .into());
         }
-        let mut results = PessimisticLockResults::with_capacity(1);
-        results.push(PessimisticLockKeyResult::Empty);
-        Ok(ProcessResult::PessimisticLockRes { res: Ok(results) })
-    }
-
-    fn process_prewrite(
-        &mut self,
-        snap_access: &SnapAccess,
-    ) -> crate::storage::mvcc::Result<ProcessResult> {
-        if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
-            if conflict_lock.ts == self.ts() {
-                if conflict_lock.is_pessimistic_lock() {
-                    self.modified = true;
-                } else {
-                    // already prewrite, do not modify.
-                }
-                return Ok(ProcessResult::PrewriteResult {
-                    result: types::PrewriteResult {
-                        locks: vec![],
-                        min_commit_ts: Default::default(),
-                        one_pc_commit_ts: Default::default(),
-                    },
-                });
-            }
-            if !conflict_lock.is_pessimistic_lock() {
-                return Err(ErrorInner::LockTypeNotMatch {
-                    start_ts: self.ts(),
-                    key,
-                    pessimistic: true,
-                }
-                .into());
-            }
-        }
-        Err(ErrorInner::PessimisticLockNotFound {
-            start_ts: self.ts(),
-            key: vec![],
-        }
-        .into())
+        Ok(ProcessResult::PrewriteResult {
+            result: types::PrewriteResult {
+                locks: vec![],
+                min_commit_ts: Default::default(),
+                one_pc_commit_ts: Default::default(),
+            },
+        })
     }
 
     fn process_commit(
@@ -563,8 +498,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
         let snap = snapshot.get_kvengine_snap().unwrap();
         let modified = false;
         let pr = match &*self.inner_cmd {
-            Command::PrewritePessimistic(_) => self.process_prewrite(snap)?,
-            Command::AcquirePessimisticLock(_) => self.process_pessimistic_lock(snap)?,
+            Command::Prewrite(_) => self.process_prewrite(snap)?,
             Command::Commit(commit) => self.process_commit(snap, commit.commit_ts)?,
             Command::Rollback(_) => self.process_rollback(snap)?,
             Command::TxnHeartBeat(txn_heartbeat) => {

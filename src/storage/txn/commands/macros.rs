@@ -163,7 +163,7 @@ macro_rules! write_bytes {
 macro_rules! gen_lock {
     (empty) => {
         fn gen_lock(&self) -> crate::storage::txn::latch::Lock {
-            crate::storage::txn::latch::Lock::new::<(), _>(vec![])
+            crate::storage::txn::latch::Lock::new::<Vec<&Key>>(vec![])
         }
     };
     ($field:ident) => {

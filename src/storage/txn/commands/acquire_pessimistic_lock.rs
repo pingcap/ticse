@@ -50,7 +50,6 @@ command! {
             check_existence: bool,
             lock_only_if_exists: bool,
             allow_lock_with_conflict: bool,
-            txn_file_chunks: Vec<u32>,
         }
 }
 

@@ -3431,7 +3431,6 @@ pub mod test_util {
             check_existence,
             false,
             false,
-            vec![],
             Context::default(),
         )
     }
@@ -3449,7 +3448,6 @@ pub mod test_util {
                     vec![key],
                     start_ts.into(),
                     for_update_ts.into(),
-                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 0),
@@ -7098,6 +7096,7 @@ mod tests {
                     None,
                     false,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 ),
                 expect_ok_callback(tx, 0),

@@ -73,6 +73,7 @@ command! {
             /// Assertions is a mechanism to check the constraint on the previous version of data
             /// that must be satisfied as long as data is consistent.
             assertion_level: AssertionLevel,
+            txn_file_chunks: Vec<u32>,
         }
 }
 
@@ -122,6 +123,7 @@ impl Prewrite {
             None,
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         )
     }
@@ -145,6 +147,7 @@ impl Prewrite {
             None,
             true,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         )
     }
@@ -168,6 +171,7 @@ impl Prewrite {
             None,
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         )
     }
@@ -190,6 +194,7 @@ impl Prewrite {
             None,
             false,
             AssertionLevel::Off,
+            vec![],
             ctx,
         )
     }
@@ -283,7 +288,6 @@ command! {
             /// Assertions is a mechanism to check the constraint on the previous version of data
             /// that must be satisfied as long as data is consistent.
             assertion_level: AssertionLevel,
-            txn_file_chunks: Vec<u32>,
         }
 }
 
@@ -332,7 +336,6 @@ impl PrewritePessimistic {
             None,
             false,
             AssertionLevel::Off,
-            vec![],
             Context::default(),
         )
     }
@@ -357,7 +360,6 @@ impl PrewritePessimistic {
             None,
             true,
             AssertionLevel::Off,
-            vec![],
             Context::default(),
         )
     }
