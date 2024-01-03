@@ -106,19 +106,19 @@ pub struct LoadDataCheckPointCtx {
     flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     flushed_file_idx: usize,
 
-    sst_building_info:SstBuildiingInfo,
-
+    sst_building_info: SstBuildiingInfo,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug,Default)]
-pub struct SstBuildiingInfo{ // just store the last sst building info.
-    pub file_id: u64,
-    pub reader_offset_map:HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */>
-
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+pub struct SstBuildiingInfo {
+    // just store the last sst building info.
+    pub sst_file_id: u64,
+    pub reader_offset_map:
+        HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */>,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug,Default)]
-pub struct ReaderOffset{
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+pub struct ReaderOffset {
     pub idx: usize,
     pub position: u64,
 }
@@ -347,10 +347,14 @@ impl LocalFileCheckPointStorage {
         Ok(())
     }
 
-    pub fn update_sst_building_info(&mut self,sst_building_info:SstBuildiingInfo)->Result<()>{
-        self.check_point_ctx.sst_building_info=sst_building_info;
+    pub fn update_sst_building_info(&mut self, sst_building_info: SstBuildiingInfo) -> Result<()> {
+        self.check_point_ctx.sst_building_info = sst_building_info;
         self.flush_check_point_ctx()?;
         Ok(())
+    }
+
+    pub fn get_sst_building_info(&mut self) -> SstBuildiingInfo {
+        self.check_point_ctx.sst_building_info.clone()
     }
 
     pub fn get_local_file_infos(&self) -> Vec<LocalFileInfo> {

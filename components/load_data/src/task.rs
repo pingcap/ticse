@@ -43,11 +43,11 @@ use tikv_util::{
 use crate::{
     check_point_storage::{
         LoadDataCheckPointCtx, LoadDataWorkerState, LocalFileCheckPointStorage, LocalFileInfo,
+        ReaderOffset, SstBuildiingInfo,
     },
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
 };
-use crate::check_point_storage::{ReaderOffset, SstBuildiingInfo};
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
@@ -740,11 +740,66 @@ impl LoadTaskWorker {
     }
 
     // Recover readers from checkpoint.
-    fn recover_readers(&mut self, check_point_ctx: LoadDataCheckPointCtx) {
+    fn recover_readers(
+        &mut self,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
+        check_point_ctx: LoadDataCheckPointCtx,
+    ) {
         let paths = check_point_ctx.get_local_file_infos();
+        let sst_building_info = check_point_store_guard.get_sst_building_info();
+        let reader_offset_map = sst_building_info.reader_offset_map;
         for local_file_info in paths.iter() {
-            let reader = reload_reader(local_file_info, self.task_ctx.clone());
+            let path = local_file_info.path.clone();
+            let reader = self.reload_reader(
+                local_file_info,
+                self.task_ctx.clone(),
+                reader_offset_map.get(&path),
+            );
             self.readers.push(reader);
+        }
+    }
+
+    fn reload_reader(
+        &self,
+        local_file_info: &LocalFileInfo,
+        task_ctx: TaskContext,
+        reader_offset: Option<&ReaderOffset>,
+    ) -> KvPairsReader {
+        let file = fs::File::open(local_file_info.clone().path).unwrap();
+
+        let (method, key) = if let Some(key) = &task_ctx.encryption_key {
+            (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
+        } else {
+            (EncryptionMethod::Plaintext, "".as_bytes())
+        };
+
+        let iv = if task_ctx.encryption_key.is_some() {
+            let mut iv_buf = Vec::with_capacity(16);
+            iv_buf.put_u64(task_ctx.start_ts);
+            iv_buf.put_u64(task_ctx.commit_ts);
+            Iv::from_slice(&iv_buf).unwrap()
+        } else {
+            Iv::Empty
+        };
+
+        let reader = DecrypterReader::new(file, method, key, iv).unwrap();
+        if let Some(offset) = reader_offset {
+            KvPairsReader::new_reader_by_idx(
+                task_ctx.clone().start_ts,
+                task_ctx.clone().commit_ts,
+                local_file_info.kv_count,
+                reader,
+                offset.idx,
+                offset.position,
+                local_file_info.path.clone(),
+            )
+        } else {
+            KvPairsReader::new(
+                task_ctx.clone().start_ts,
+                task_ctx.clone().commit_ts,
+                local_file_info.kv_count,
+                reader,
+            )
         }
     }
 
@@ -899,6 +954,7 @@ impl LoadTaskWorker {
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
 
         let mut errs = vec![];
+
         while merge_iter.valid() {
             let batch = self.read_batch(&mut merge_iter)?;
             if self.scheduler.is_canceled() {
@@ -907,13 +963,13 @@ impl LoadTaskWorker {
             if batch.is_empty() {
                 break;
             }
-            let file_id_res = self.alloc_file_id();
-            if let Err(err) = file_id_res {
+            let sst_file_id_res = self.alloc_file_id();
+            if let Err(err) = sst_file_id_res {
                 errs.push(err);
                 break;
             }
-            let file_id=file_id_res.unwrap();
-            self.spawn_build_file(file_id, batch, tx.clone(), compression_type);
+            let sst_file_id = sst_file_id_res.unwrap();
+            self.spawn_build_file(sst_file_id, batch, tx.clone(), compression_type);
             sent_count += 1;
             if sent_count > CREATE_FILE_CONCURRENCY {
                 recv_count += 1;
@@ -924,10 +980,11 @@ impl LoadTaskWorker {
                     }
                     Ok(sst_meta) => {
                         sst_metas.push(sst_meta);
-                        let readers_offset=merge_iter.get_readers_offset();
-                        let sst_build_info=SstBuildiingInfo{
-                            file_id: file_id,
-                            reader_offset_map: readers_offset
+                        info!("[test-yjy]sst_metas push01");
+                        let readers_offset = merge_iter.get_readers_offset();
+                        let sst_build_info = SstBuildiingInfo {
+                            sst_file_id,
+                            reader_offset_map: readers_offset,
                         };
                         check_point_store_guard.update_sst_building_info(sst_build_info)?;
                         self.scheduler.add_created_files_count();
@@ -943,6 +1000,7 @@ impl LoadTaskWorker {
                 }
                 Ok(sst_meta) => {
                     sst_metas.push(sst_meta);
+                    info!("[test-yjy]sst_metas push02");
                     self.scheduler.add_created_files_count();
                 }
             }
@@ -1297,7 +1355,7 @@ impl LoadTaskWorker {
             }
         } else {
             let check_point_store_mutex = Arc::clone(&self.check_point_store);
-            let check_point_store_guard = check_point_store_mutex.lock().unwrap();
+            let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
             if check_point_store_guard.check_point_ctx.get_is_recover() {
                 let check_point_ctx = check_point_store_guard.load_check_point_ctx();
                 info!("{} [check point] recover readers", self.task_ctx.task_id);
@@ -1306,7 +1364,7 @@ impl LoadTaskWorker {
                 {
                     self.scheduler.cancel(format!("{:?}", err))
                 }
-                self.recover_readers(check_point_ctx);
+                self.recover_readers(&mut check_point_store_guard, check_point_ctx);
             }
         }
     }
@@ -1604,33 +1662,6 @@ fn flush_to_local_file(
         kv_pairs.len(),
         reader,
     ))
-}
-
-fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPairsReader {
-    let file = fs::File::open(local_file_info.clone().path).unwrap();
-
-    let (method, key) = if let Some(key) = &task_ctx.encryption_key {
-        (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
-    } else {
-        (EncryptionMethod::Plaintext, "".as_bytes())
-    };
-
-    let iv = if task_ctx.encryption_key.is_some() {
-        let mut iv_buf = Vec::with_capacity(16);
-        iv_buf.put_u64(task_ctx.start_ts);
-        iv_buf.put_u64(task_ctx.commit_ts);
-        Iv::from_slice(&iv_buf).unwrap()
-    } else {
-        Iv::Empty
-    };
-
-    let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    KvPairsReader::new(
-        task_ctx.clone().start_ts,
-        task_ctx.clone().commit_ts,
-        local_file_info.kv_count,
-        reader,
-    )
 }
 
 fn verify_regions_boundary(

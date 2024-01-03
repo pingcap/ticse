@@ -1,20 +1,18 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     fs::File,
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek, SeekFrom},
+    path::PathBuf,
 };
-use std::collections::HashMap;
-use std::io::{Seek, SeekFrom};
-use std::path::PathBuf;
 
 use bytes::Bytes;
 use encryption::DecrypterReader;
 use kvengine::{table::Value, UserMeta};
 use serde_derive::{Deserialize, Serialize};
-use crate::check_point_storage::ReaderOffset;
 
-use crate::error::Error;
+use crate::{check_point_storage::ReaderOffset, error::Error};
 
 const MAX_DUP_SIZE: usize = 64 * 1024 * 1024;
 
@@ -56,7 +54,15 @@ impl KvPairsReader {
         }
     }
 
-    pub fn new_reader_by_idx(start_ts: u64, commit_ts: u64, count: usize, reader: DecrypterReader<File>,idx:usize,offset:u64,file_path:PathBuf) -> Self {
+    pub fn new_reader_by_idx(
+        start_ts: u64,
+        commit_ts: u64,
+        count: usize,
+        reader: DecrypterReader<File>,
+        idx: usize,
+        offset: u64,
+        file_path: PathBuf,
+    ) -> Self {
         let mut buf_reader = BufReader::with_capacity(64 * 1024, reader);
         let um = UserMeta::new(start_ts, commit_ts);
         let val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
@@ -67,7 +73,7 @@ impl KvPairsReader {
             val_buf,
             val_base_len,
             count,
-            idx: idx,
+            idx,
             buf_reader,
             file_path,
         }
@@ -89,7 +95,7 @@ impl KvPairsReader {
         let mut key_len_buf = [0u8; 2];
         self.buf_reader.read_exact(&mut key_len_buf[..]).unwrap();
         let key_len = u16::from_le_bytes(key_len_buf);
-        println!("[test-yjy]key_len:{}",key_len);
+        println!("[test-yjy]key_len:{}", key_len);
         self.key_buf.resize(key_len as usize, 0);
         self.buf_reader.read_exact(&mut self.key_buf[..]).unwrap();
         let mut val_len_buf = [0u8; 4];
@@ -109,7 +115,7 @@ impl KvPairsReader {
         return self.buf_reader.stream_position().unwrap();
     }
 
-    pub fn get_file_path(&self)->PathBuf{
+    pub fn get_file_path(&self) -> PathBuf {
         self.file_path.clone()
     }
 }
@@ -220,15 +226,21 @@ impl MergeIterator {
         }
     }
 
-    pub fn get_readers_offset(&mut self) -> HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */>{
-        let mut reader_offset_map:HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */>=HashMap::new();
-        for mut reader in self.heap.iter_mut(){
-
-            let reader_offset= ReaderOffset{ idx: reader.get_idx(), position: reader.get_offset() };
-            reader_offset_map.insert(reader.file_path.clone(),reader_offset);
+    pub fn get_readers_offset(
+        &mut self,
+    ) -> HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */> {
+        let mut reader_offset_map: HashMap<
+            PathBuf,      // local_file_path
+            ReaderOffset, // reader_offset
+        > = HashMap::new();
+        for reader in self.heap.iter_mut() {
+            let reader_offset = ReaderOffset {
+                idx: reader.get_idx(),
+                position: reader.get_offset(),
+            };
+            reader_offset_map.insert(reader.file_path.clone(), reader_offset);
         }
         return reader_offset_map;
-
     }
 
     pub fn next_maybe_dup(&mut self) -> crate::Result<bool> {
@@ -282,98 +294,89 @@ impl MergeIterator {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
-    use std::fmt::format;
-    use std::fs;
-    use std::io::Write;
-    use std::path::PathBuf;
+    use std::{fmt::format, fs, io::Write, path::PathBuf};
+
     use bytes::{Buf, BufMut};
-    use kvproto::encryptionpb::EncryptionMethod;
     use encryption::{EncrypterWriter, Iv};
+    use kvproto::encryptionpb::EncryptionMethod;
+
     use super::*;
 
     #[test]
-    fn test_read_kv_pair_by_idx(){
-
-        let path=PathBuf::from("test.txt");
-        let (method, key) =(EncryptionMethod::Plaintext, "".as_bytes());
-        let iv=Iv::Empty;
-        let kv_count=100;
-        let expectIdx=20;
+    fn test_read_kv_pair_by_idx() {
+        let path = PathBuf::from("test.txt");
+        let (method, key) = (EncryptionMethod::Plaintext, "".as_bytes());
+        let iv = Iv::Empty;
+        let kv_count = 100;
+        let expectIdx = 20;
 
         // Write file.
-        write_file(path.clone(),method,key,iv,kv_count);
-        // read file and get idx.
+        write_file(path.clone(), method, key, iv, kv_count);
+        // Read file from beginning and get idx.
         let file = fs::File::open(path.clone()).unwrap();
         let file_reader = DecrypterReader::new(file, method, key, iv).unwrap();
-        let mut kv_reader =KvPairsReader::new(
-            1_u64,
-            1_u64,
-            kv_count,
-            file_reader,
-        );
+        let mut kv_reader = KvPairsReader::new(1_u64, 1_u64, kv_count, file_reader);
 
         // Read part of file.
-        let reader=&mut Box::new(kv_reader);
+        let reader = &mut Box::new(kv_reader);
 
-        for i in 0..expectIdx{
+        for i in 0..expectIdx {
             reader.next();
-            let k1=reader.key();
-            let idx=reader.get_idx();
+            let k1 = reader.key();
+            let idx = reader.get_idx();
             let offset = reader.get_offset();
         }
 
         // Get reader offset.
-        let idx=reader.get_idx();
+        let idx = reader.get_idx();
         let offset = reader.get_offset();
 
         // Get expect key.
         reader.next();
-        let expect_key=reader.key();
-
+        let expect_key = reader.key();
 
         // read file by idx.
         let file2 = fs::File::open(path.clone()).unwrap();
         let file_reader2 = DecrypterReader::new(file2, method, key, iv).unwrap();
-        let kv_reader2=KvPairsReader::new_reader_by_idx(
+        let kv_reader2 = KvPairsReader::new_reader_by_idx(
             1_u64,
             1_u64,
             kv_count,
             file_reader2,
             idx,
             offset,
-            path
+            path,
         );
 
-        let reader2=&mut Box::new(kv_reader2);
+        let reader2 = &mut Box::new(kv_reader2);
 
         // Get key by reader which is open by offset.
         reader2.next();
-        let offset_reader_key=reader2.key();
+        let offset_reader_key = reader2.key();
 
-        assert_eq!(expect_key,offset_reader_key);
+        assert_eq!(expect_key, offset_reader_key);
     }
 
-    fn write_file(path:PathBuf,method:EncryptionMethod,key:&[u8],iv:Iv,kv_count:usize){
-
+    fn write_file(path: PathBuf, method: EncryptionMethod, key: &[u8], iv: Iv, kv_count: usize) {
         // Creat and open file.
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
             .read(true)
-            .open(path.as_path()).unwrap();
+            .open(path.as_path())
+            .unwrap();
 
         // Make kv pairs.
-        let mut buf: Vec<u8> = Vec::with_capacity(256*1024);
-        let mut kv_pairs=vec![];
+        let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut kv_pairs = vec![];
 
-        for i in 0..kv_count{
-            let key_str=format!("key_{}",i);
+        for i in 0..kv_count {
+            let key_str = format!("key_{}", i);
             let key_bytes = Bytes::copy_from_slice(key_str.as_bytes());
-            let val_str=format!("val_{}",i);
+            let val_str = format!("val_{}", i);
             let val_bytes = Bytes::copy_from_slice(val_str.as_bytes());
             kv_pairs.push(KvPair::new(key_bytes, val_bytes));
         }
@@ -394,7 +397,5 @@ mod tests {
             writer.write_all(&buf).unwrap();
         }
         writer.flush().unwrap();
-
     }
-
 }
