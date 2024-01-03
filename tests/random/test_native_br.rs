@@ -6,38 +6,38 @@ use std::{
     time::Duration,
 };
 
-use kvengine::dfs::{DFSConfig, S3Fs};
+use kvengine::dfs::S3Fs;
 use native_br::{
     backup_worker,
     error::Error,
-    restore::get_cluster_backup_meta,
+    restore::{get_cluster_backup_meta, RestoreConfig},
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
 };
 use pd_client::PdClient;
 use rand::Rng;
-use security::SecurityConfig;
 use test_cloud_server::{
     client::ClusterClient,
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     try_wait_result,
 };
+use test_pd_client::TestPdClient;
 use tikv_util::{info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
-use crate::{BACKUP_COUNTER, RESTORE_COUNTER};
+use crate::{create_new_keyspace, BACKUP_COUNTER, RESTORE_COUNTER};
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
-    dfs_config: DFSConfig,
-    security_config: SecurityConfig,
+    config: RestoreConfig,
     keyspace: u32,
     target_keyspace: u32,
     backup_name: &str,
     truncate_ts: Option<u64>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
 ) -> native_br::Result<restore_keyspace::RestoredKeyspace> {
+    let dfs_config = config.dfs.clone();
     let s3fs = Arc::new(S3Fs::new(
         dfs_config.prefix,
         dfs_config.s3_endpoint,
@@ -52,7 +52,7 @@ pub(crate) fn do_restore_keyspace(
         backup_name,
         None,
         s3fs,
-        security_config,
+        config,
         pd_client,
         runtime,
         truncate_ts,
@@ -161,10 +161,9 @@ pub(crate) fn check_br() {
 }
 
 pub(crate) fn spawn_restore_keyspace(
-    pd_client: Arc<dyn PdClient>,
+    pd_client: Arc<TestPdClient>,
     mut client: ClusterKeyspaceClient,
-    dfs_config: DFSConfig,
-    security_config: SecurityConfig,
+    config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
     timeout: Duration,
 ) -> JoinHandle<()> {
@@ -190,8 +189,17 @@ pub(crate) fn spawn_restore_keyspace(
             };
 
             let source_keyspace = backup.keyspace_id;
-            // TODO: test data branching.
-            let target_keyspace = source_keyspace;
+            let branching = rng.gen_bool(0.5);
+            let target_keyspace = if branching {
+                let new_keyspace = create_new_keyspace(&pd_client, &keyspace_manager, 0, &mut rng);
+                info!(
+                    "branching restore {}->{}, create new keyspace",
+                    source_keyspace, new_keyspace
+                );
+                new_keyspace
+            } else {
+                source_keyspace
+            };
             let backup_name = backup.backup_name().to_string();
             let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
@@ -218,8 +226,7 @@ pub(crate) fn spawn_restore_keyspace(
                 match do_restore_keyspace(
                     pd_client.clone(),
                     &runtime,
-                    dfs_config.clone(),
-                    security_config.clone(),
+                    config.clone(),
                     source_keyspace,
                     target_keyspace,
                     &backup_name,
@@ -255,6 +262,7 @@ pub(crate) fn spawn_restore_keyspace(
                     10,
                 );
                 if verify_res.is_err() {
+                    let dfs_config = config.dfs.clone();
                     let s3fs = S3Fs::new(
                         dfs_config.prefix,
                         dfs_config.s3_endpoint,
