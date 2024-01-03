@@ -10,9 +10,7 @@ use std::{
 use kvengine::dfs::DFSConfig;
 use rand::Rng;
 use security::SecurityConfig;
-use test_cloud_server::{
-    oss::prepare_dfs, tidb::TidbCluster, tpc::Tpc, try_wait_result, ServerCluster,
-};
+use test_cloud_server::{oss::prepare_dfs, tidb::*, tpc::*, try_wait_result, ServerCluster};
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
@@ -22,6 +20,8 @@ use tikv_util::{
 };
 
 use crate::*;
+
+const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 const INITIAL_KEYSPACE_COUNT: usize = 2;
 const NODES_COUNT: usize = 4;
@@ -43,8 +43,6 @@ const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4;
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10);
 const TPCC_CONCURRENCY: usize = 2;
-
-const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 #[test]
 fn test_random_with_tidb() {
