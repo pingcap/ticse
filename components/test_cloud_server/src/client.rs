@@ -111,6 +111,14 @@ impl RefStore {
             .collect::<HashMap<_, _>>();
         self.0 = inner;
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|(_, v)| v.is_none())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Vec<u8>, &Option<Vec<u8>>)> {
+        self.0.iter()
+    }
 }
 
 impl Deref for RefStore {

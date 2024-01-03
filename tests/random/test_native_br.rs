@@ -7,6 +7,7 @@ use std::{
 };
 
 use kvengine::dfs::S3Fs;
+use log_wrappers::Value;
 use native_br::{
     backup_worker,
     error::Error,
@@ -16,6 +17,7 @@ use native_br::{
 };
 use pd_client::PdClient;
 use rand::Rng;
+use rfenginepb::ClusterBackupMeta;
 use test_cloud_server::{
     client::ClusterClient,
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
@@ -235,9 +237,18 @@ pub(crate) fn spawn_restore_keyspace(
                 ) {
                     Ok(_) => {}
                     Err(Error::BackupEmptyForKeyspace(_)) => {
-                        // Empty backup will happen on newly created keyspace. Retry.
-                        warn!("{} backup is empty, retry", tag);
-                        continue;
+                        if backup.ref_store.is_empty() {
+                            // Empty backup will happen on newly created keyspace. Retry.
+                            warn!("{} backup is empty, retry", tag);
+                            continue;
+                        } else {
+                            let backup_meta = get_backup_meta(config.dfs.clone(), backup_name);
+                            info!("{} backup_meta: {:?}", tag, backup_meta);
+                            for (k, v) in backup.ref_store.iter().take(10) {
+                                info!("{} ref_store sample", tag; "k" => Value::key(k), "v" => ?v.as_ref().map(|v|Value::value(v)));
+                            }
+                            panic!("{} backup is empty but ref_store is not", tag);
+                        }
                     }
                     Err(err) => panic!("{} restore failed: {:?}", tag, err),
                 }
@@ -262,16 +273,7 @@ pub(crate) fn spawn_restore_keyspace(
                     10,
                 );
                 if verify_res.is_err() {
-                    let dfs_config = config.dfs.clone();
-                    let s3fs = S3Fs::new(
-                        dfs_config.prefix,
-                        dfs_config.s3_endpoint,
-                        dfs_config.s3_key_id,
-                        dfs_config.s3_secret_key,
-                        dfs_config.s3_region,
-                        dfs_config.s3_bucket,
-                    );
-                    let backup_meta = get_cluster_backup_meta(&s3fs, backup_name);
+                    let backup_meta = get_backup_meta(config.dfs.clone(), backup_name);
                     info!("{} backup_meta: {:?}", tag, backup_meta);
                     panic!(
                         "{} verify_keyspace_with_ref_store (after restore): {:?}",
@@ -286,6 +288,18 @@ pub(crate) fn spawn_restore_keyspace(
         }
         info!("restore keyspace thread exit");
     })
+}
+
+fn get_backup_meta(dfs_config: kvengine::dfs::DFSConfig, backup_name: String) -> ClusterBackupMeta {
+    let s3fs = S3Fs::new(
+        dfs_config.prefix,
+        dfs_config.s3_endpoint,
+        dfs_config.s3_key_id,
+        dfs_config.s3_secret_key,
+        dfs_config.s3_region,
+        dfs_config.s3_bucket,
+    );
+    get_cluster_backup_meta(&s3fs, backup_name)
 }
 
 #[derive(Default)]
