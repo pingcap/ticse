@@ -335,7 +335,15 @@ impl ServerCluster {
             }
             std::thread::sleep(Duration::from_millis(1000));
         }
-        panic!("region is not replicated");
+
+        let region_info = self.pd_client.get_region_info(key).unwrap();
+        let all_regions = self.pd_client.get_all_regions();
+        let all_stores = self.pd_client.get_all_stores(false);
+        let stats = self.get_shard_stats(region_info.id);
+        panic!(
+            "region is not replicated, region {:?}, all_regions {:?}, all_stores {:?}, shard_stats {:?}",
+            region_info, all_regions, all_stores, stats
+        );
     }
 
     pub fn wait_pd_region_count(&self, count: usize) {

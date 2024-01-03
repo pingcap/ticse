@@ -16,6 +16,8 @@ do
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
         rm "$LOG"
+
+        rm -rf "$TMPDIR" || true
     else
         mv "$LOG" /random/error-logs/
     fi
@@ -27,5 +29,5 @@ do
 
     # TODO: optional keep data on error for debugging.
     # Note: When the container stops, the files from the last loop will not be automatically removed. However, they will be cleared during the next iterations.
-    rm -rf "$TMPDIR" || true
+#    rm -rf "$TMPDIR" || true
 done
