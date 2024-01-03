@@ -13,7 +13,8 @@ MEMORY="${MEMORY:-5g}"
 TMP_PATH=""
 TESTNAME="all"
 TIDB_VERSION="v7.1.0"
-BUILD_IMAGE_ARGS=""
+REBUILD_IMAGE=1
+
 HELP=0
 
 PWD=$(pwd)
@@ -35,8 +36,8 @@ while [[ $# -gt 0 ]]; do
 		shift
 		shift
 		;;
-	--rebuild-image)
-		BUILD_IMAGE_ARGS+=" --pull --no-cache"
+	--no-rebuild-image)
+		REBUILD_IMAGE=0
 		shift
 		;;
 	--help)
@@ -57,8 +58,13 @@ if [ "$HELP" -eq 1 ]; then
 	echo "  --tmp-path     <temporary path>    Set the path for temporary data generated during testing"
 	echo "  --test         <all/with_tidb>     Set the name of test case to run"
 	echo "  --tidb-version <v6.6.0/v7.1.0/...> Set the version of TiDB for \"with_tidb\" test"
-	echo "  --rebuild-image                    Rebuild the image. Used when dependent images are changed"
+	echo "  --no-rebuild-image                 Do NOT rebuild the testing Docker image"
 	exit 0
+fi
+
+BUILD_IMAGE_ARGS=""
+if [ "$REBUILD_IMAGE" -eq 1 ]; then
+	BUILD_IMAGE_ARGS+=" --pull --no-cache"
 fi
 
 IMAGE="ubuntu:20.04"
