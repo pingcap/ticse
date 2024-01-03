@@ -912,7 +912,12 @@ impl StatusServer {
             );
         }
 
-        rf.write(wb).unwrap();
+        // Write batch to raft engine only when it's not empty. Or it will cause the wal
+        // iteration interrupted.
+        if !wb.is_empty() {
+            rf.write(wb).unwrap();
+        }
+
         Ok(make_response(
             StatusCode::OK,
             format!("{} region(s) clear success\n", target_regions_len),
