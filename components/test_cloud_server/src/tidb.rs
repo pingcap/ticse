@@ -425,7 +425,7 @@ impl TidbClusterCore {
     pub async fn start_tidb(&self, count: u16, timeout: Duration) {
         let pd_endpoints = self.pd.endpoints();
         // Start from 1 as keyspace 0 is reserved.
-        for idx in 1..count {
+        for idx in 1..=count {
             self.tidb.start(idx, &pd_endpoints);
         }
         self.tidb.must_all_health(timeout).await;

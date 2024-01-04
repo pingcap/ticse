@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashSet,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
     time::Duration,
@@ -23,7 +22,9 @@ use crate::*;
 
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
-const INITIAL_KEYSPACE_COUNT: usize = 2;
+// Test on only one keyspace to simulate a heavy tenant. Scenes of multiple
+// keyspaces are covered by test_random_all.
+const INITIAL_KEYSPACE_COUNT: usize = 1;
 const NODES_COUNT: usize = 4;
 
 const PD_COUNT: usize = 1;
@@ -40,9 +41,9 @@ const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
 const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
-const TPCC_THREADS: usize = 4;
-const TPCC_RUN_DURATION: Duration = Duration::from_secs(10);
-const TPCC_CONCURRENCY: usize = 2;
+const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
+const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
+const TPCC_WORKLOAD_CONCURRENCY: usize = 2;
 
 #[test]
 fn test_random_with_tidb() {
@@ -72,15 +73,21 @@ fn test_random_with_tidb() {
     let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
     check_tpc_binary(&tpc_bin);
 
-    block_on(tc.start_tidb(INITIAL_KEYSPACE_COUNT as u16, Duration::from_secs(30)));
+    runtime.block_on(tc.start_tidb(INITIAL_KEYSPACE_COUNT as u16, Duration::from_secs(30)));
+    runtime.block_on(prepare_tpcc(
+        tc.clone(),
+        keyspace_manager.clone(),
+        &tpc_bin,
+        &keyspace_manager.get_all_keyspaces(),
+    ));
 
     let mut async_handles = vec![];
-    for tpc_idx in 0..TPCC_CONCURRENCY {
+    for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
         async_handles.push(spawn_tpcc(
             tc.clone(),
+            keyspace_manager.clone(),
             &tpc_bin,
             tpc_idx,
-            keyspace_manager.clone(),
             TPCC_RUN_DURATION,
             TIMEOUT,
         ));
@@ -222,8 +229,8 @@ fn prepare_cluster(
             let pd_control = tc.pd.get_pd_control();
 
             // Initial keyspaces have been created by `pre_alloc_keyspaces` of PD.
-            // Note: starts from 1.
-            for idx in 1..initial_keyspace_count {
+            // Note: keyspaces allocation starts from 1.
+            for idx in 1..=initial_keyspace_count {
                 let keyspace_name = TidbCluster::keyspace_name(idx as u16);
                 let keyspace = block_on(pd_control.get_keyspace_by_name(&keyspace_name)).unwrap();
                 keyspaces.push(keyspace.id);
@@ -284,32 +291,68 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
     0
 }
 
-// To indicate that TPCC data of the keyspace has been prepared.
-#[derive(Default, Clone)]
-struct TpccPrepareMarks(HashSet<u32>);
+async fn prepare_tpcc(
+    tc: TidbCluster,
+    keyspace_manager: KeyspaceManager,
+    tpc_bin: &str,
+    keyspace_ids: &[u32],
+) {
+    let mut handles = Vec::with_capacity(TPCC_WORKLOAD_CONCURRENCY);
+    for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
+        let tc = tc.clone();
+        let keyspace_manager = keyspace_manager.clone();
+        let tpc_bin = PathBuf::from_str(tpc_bin).unwrap();
+        let keyspace_ids = keyspace_ids.to_vec();
+        let task = async move {
+            let db = db_name_by_tpc_idx(tpc_idx);
 
-impl TpccPrepareMarks {
-    pub fn set_prepared(&mut self, keyspace_id: u32) {
-        self.0.insert(keyspace_id);
+            for keyspace_id in keyspace_ids {
+                let keyspace_name = keyspace_manager
+                    .get_keyspace_meta(keyspace_id)
+                    .unwrap()
+                    .name();
+                let tag = format!("tpcc-{}[{}]-{}", keyspace_id, keyspace_name, tpc_idx);
+                let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
+                let params = tc.tidb.conn_params(tidb_idx);
+
+                let mut tpc = Tpc::new(tag, tpc_bin.clone());
+                tpc.tpcc()
+                    .host(&params.host)
+                    .port(params.port)
+                    .user(&params.user)
+                    .password(&params.password)
+                    .db(&db)
+                    .warehouses(TPCC_WAREHOUSES)
+                    .max_procs(TPCC_MAX_PROCS);
+
+                let conn_string = params.conn_string("test");
+                let sql = format!("CREATE DATABASE IF NOT EXISTS `{}`", db);
+                let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
+                sqlx::query(&sql).execute(&pool).await.unwrap();
+
+                tpc.prepare(TPCC_THREADS).await.unwrap();
+                tpc.check().await.unwrap();
+            }
+        };
+        handles.push(tokio::spawn(task));
     }
 
-    pub fn is_prepared(&self, keyspace_id: u32) -> bool {
-        self.0.contains(&keyspace_id)
+    for handle in handles {
+        handle.await.unwrap();
     }
 }
 
 fn spawn_tpcc(
     tc: TidbCluster,
+    keyspace_manager: KeyspaceManager,
     tpc_bin: &str,
     tpc_idx: usize,
-    keyspace_manager: KeyspaceManager,
     run_duration: Duration,
     timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
     let tpc_bin = PathBuf::from_str(tpc_bin).unwrap();
     tokio::spawn(async move {
-        let db = format!("tpcc_{tpc_idx}");
-        let mut prepare_marks = TpccPrepareMarks::default();
+        let db = db_name_by_tpc_idx(tpc_idx);
 
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
@@ -326,6 +369,7 @@ fn spawn_tpcc(
                 let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
                 let guard = lock.try_shared_lock();
                 if guard.is_none() {
+                    tokio::task::yield_now().await;
                     continue;
                 }
                 let _guard = guard.unwrap();
@@ -344,17 +388,6 @@ fn spawn_tpcc(
                     .warehouses(TPCC_WAREHOUSES)
                     .max_procs(TPCC_MAX_PROCS);
 
-                if !prepare_marks.is_prepared(keyspace_id) {
-                    let conn_string = params.conn_string("test");
-                    let sql = format!("CREATE DATABASE IF NOT EXISTS `{}`", db);
-                    let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
-                    sqlx::query(&sql).execute(&pool).await.unwrap();
-
-                    tpc.prepare(TPCC_THREADS).await.unwrap();
-                    prepare_marks.set_prepared(keyspace_id);
-                    tpc.check().await.unwrap();
-                }
-
                 let txns = tpc
                     .run(TPCC_THREADS, false, true, run_duration)
                     .await
@@ -364,6 +397,10 @@ fn spawn_tpcc(
             }
         }
     })
+}
+
+fn db_name_by_tpc_idx(tpc_idx: usize) -> String {
+    format!("tpcc_{tpc_idx}")
 }
 
 fn check_tpc_binary(tpc_bin: &str) {
