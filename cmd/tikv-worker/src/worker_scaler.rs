@@ -19,7 +19,7 @@ use k8s_openapi::{
         core::v1::{EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec},
     },
     apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
-    serde_json,
+    serde_json, DeepMerge,
 };
 use kube::{
     api::{Api, AttachParams, AttachedProcess, ListParams, PostParams, ResourceExt},
@@ -44,8 +44,10 @@ const DEFAULT_NAMESPACE: &str = "tidb-serverless";
 const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
 const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
 
+const APP_LABEL: &str = "app";
 const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
 const K8S_LABEL_SERVICE: &str = "app.kubernetes.io/service";
+const K8S_LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
 
 const NETWORK_PROTOCOL: &str = "TCP";
@@ -419,7 +421,9 @@ impl WorkerScaler {
         let pod_metadata = pod_template.metadata.as_mut().unwrap();
         pod_metadata.labels = Some(
             serde_json::from_value(json!({
+                APP_LABEL: self.config.name.clone(),
                 K8S_LABEL_NAME: self.config.name.clone(),
+                K8S_LABEL_COMPONENT: self.config.name.clone(),
                 K8S_LABEL_SERVICE: sts_name.clone(),
             }))
             .unwrap(),
@@ -475,7 +479,11 @@ impl WorkerScaler {
             .unwrap(),
         );
         info!("create sts {:?}", sts_name);
-        self.sts_api.create(&PostParams::default(), &sts).await?;
+        let mut final_sts = self.sts_template.clone();
+        final_sts.merge_from(sts);
+        self.sts_api
+            .create(&PostParams::default(), &final_sts)
+            .await?;
         Ok(())
     }
 
