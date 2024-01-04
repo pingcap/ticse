@@ -20,23 +20,25 @@ use tikv_util::{
 
 use crate::*;
 
-const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
-
 // Test on only one keyspace to simulate a heavy tenant. Scenes of multiple
 // keyspaces are covered by test_random_all.
 const INITIAL_KEYSPACE_COUNT: usize = 1;
 const NODES_COUNT: usize = 4;
+const TEST_DURATION: Duration = Duration::from_secs(180); // Test for longer as TiDB bootstrap cost 30s+. 
+const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
 const PD_PORT_ENV_KEY: &str = "PD_PORT";
 const PD_PORT_DEFAULT: u16 = 2379;
+const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 
 const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
 const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
 const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
 const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
+const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
 
 const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
 const TPCC_WAREHOUSES: usize = 2;
@@ -44,6 +46,8 @@ const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
 const TPCC_WORKLOAD_CONCURRENCY: usize = 2;
+
+const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 fn test_random_with_tidb() {
@@ -73,7 +77,7 @@ fn test_random_with_tidb() {
     let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
     check_tpc_binary(&tpc_bin);
 
-    runtime.block_on(tc.start_tidb(INITIAL_KEYSPACE_COUNT as u16, Duration::from_secs(30)));
+    runtime.block_on(tc.start_tidb(INITIAL_KEYSPACE_COUNT as u16, TIDB_HEALTHY_TIMEOUT));
     runtime.block_on(prepare_tpcc(
         tc.clone(),
         keyspace_manager.clone(),
@@ -89,13 +93,13 @@ fn test_random_with_tidb() {
             &tpc_bin,
             tpc_idx,
             TPCC_RUN_DURATION,
-            TIMEOUT,
+            TEST_DURATION,
         ));
     }
 
     // Main loop.
     let start_time = Instant::now();
-    while start_time.saturating_elapsed() < TIMEOUT {
+    while start_time.saturating_elapsed() < TEST_DURATION {
         // Restart nodes.
         random_node_restart(&mut cluster);
     }
@@ -110,7 +114,11 @@ fn test_random_with_tidb() {
 
     // Verify.
     info!("verify cluster");
-    let verified_records_count = runtime.block_on(verify_cluster(&mut cluster));
+    let verified_records_count = runtime.block_on(async {
+        tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
+        tc.tidb.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
+        verify_cluster(&mut cluster).await
+    });
 
     // Stop cluster.
     info!("stopping cluster");
@@ -179,7 +187,7 @@ fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
         INITIAL_KEYSPACE_COUNT as u16,
         security_config,
     );
-    block_on(tc.start_pd(PD_COUNT as u16, Duration::from_secs(30)));
+    block_on(tc.start_pd(PD_COUNT as u16, PD_HEALTHY_TIMEOUT));
     tc
 }
 
@@ -283,7 +291,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
         .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0)
         .unwrap_or_else(|err| {
             // TODO: fix the error.
-            error!("check_buckets failed"; "err" => ?err);
+            panic!("check_buckets failed, err {:?}", err);
         });
 
     check_tpc();

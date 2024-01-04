@@ -18,7 +18,7 @@ use kvproto::{
     kvrpcpb::{Mutation, Op},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
-use pd_client::PdClient;
+use pd_client::{pd_control::check_regions_boundary, PdClient};
 use rfstore::{
     store::{cmd_resp::message_error, Callback, CustomBuilder},
     RaftStoreRouter,
@@ -504,8 +504,8 @@ impl ServerCluster {
             },
             10,
         );
-        let data_stats = self.get_data_stats();
         if !ok {
+            let data_stats = self.get_data_stats();
             data_stats.check_region_version_match(pd_client).unwrap();
         }
     }
@@ -816,9 +816,16 @@ impl ClusterDataStats {
 
     pub fn check_region_version_match(&self, pd_client: &dyn PdClientExt) -> Result<(), String> {
         let regions = pd_client.get_all_regions();
-        for region in regions {
+        check_regions_boundary(&[], &[], &regions)
+            .map_err(|e| format!("check_regions_boundary failed: {:?}", e))?;
+        for region in &regions {
             let region_id = region.get_id();
-            let region_shard_stats = self.get_region_shard_stats(region_id).unwrap();
+            let region_shard_stats = self.get_region_shard_stats(region_id).ok_or_else(|| {
+                format!(
+                    "region {} not found in cluster, regions {:?}, stats {:?}",
+                    region_id, regions, self.regions
+                )
+            })?;
             if region_shard_stats.total_size == 0 {
                 continue;
             }
@@ -841,9 +848,16 @@ impl ClusterDataStats {
         bucket_size: u64,
     ) -> Result<(), String> {
         let regions = pd_client.get_all_regions();
-        for region in regions {
+        check_regions_boundary(&[], &[], &regions)
+            .map_err(|e| format!("check_regions_boundary failed: {:?}", e))?;
+        for region in &regions {
             let region_id = region.get_id();
-            let region_shard_stats = self.get_region_shard_stats(region_id).unwrap();
+            let region_shard_stats = self.get_region_shard_stats(region_id).ok_or_else(|| {
+                format!(
+                    "region {} not found in cluster, regions {:?}, stats {:?}",
+                    region_id, regions, self.regions
+                )
+            })?;
             let shard_size = region_shard_stats.total_size;
             if shard_size == 0 {
                 continue;

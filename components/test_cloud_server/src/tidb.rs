@@ -317,7 +317,7 @@ impl TidbServers {
         info!("TiDB-{idx} is ready");
     }
 
-    pub async fn must_all_health(&self, timeout: Duration) {
+    pub async fn must_all_healthy(&self, timeout: Duration) {
         let all = self.get_all_indexes();
         for idx in all {
             self.must_healthy(idx, timeout).await;
@@ -428,7 +428,7 @@ impl TidbClusterCore {
         for idx in 1..=count {
             self.tidb.start(idx, &pd_endpoints);
         }
-        self.tidb.must_all_health(timeout).await;
+        self.tidb.must_all_healthy(timeout).await;
     }
 }
 
