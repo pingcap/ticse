@@ -289,6 +289,8 @@ fn unflatten(
                     FieldTypeTp::String,
                     FieldTypeTp::NewDecimal,
                     FieldTypeTp::Json,
+                    FieldTypeTp::TiDBVectorFloat32,
+                    FieldTypeTp::TiDBVectorFloat64,
                 ]
                 .contains(&t),
                 "unknown type {} {}",
