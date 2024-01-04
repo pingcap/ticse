@@ -37,6 +37,7 @@ pub enum ScalarValue {
     Json(Option<super::Json>),
     Enum(Option<super::Enum>),
     Set(Option<super::Set>),
+    VectorFloat32(Option<super::VectorFloat32>),
 }
 
 impl ScalarValue {
@@ -61,6 +62,9 @@ impl ScalarValue {
             ScalarValue::Json(x) => ScalarValueRef::Json(x.as_ref().map(|x| x.as_ref())),
             ScalarValue::Enum(x) => ScalarValueRef::Enum(x.as_ref().map(|x| x.as_ref())),
             ScalarValue::Set(x) => ScalarValueRef::Set(x.as_ref().map(|x| x.as_ref())),
+            ScalarValue::VectorFloat32(x) => {
+                ScalarValueRef::VectorFloat32(x.as_ref().map(|x| x.as_ref()))
+            }
         }
     }
 
@@ -185,6 +189,7 @@ pub enum ScalarValueRef<'a> {
     Json(Option<JsonRef<'a>>),
     Enum(Option<EnumRef<'a>>),
     Set(Option<SetRef<'a>>),
+    VectorFloat32(Option<VectorFloat32Ref<'a>>),
 }
 
 impl<'a> ScalarValueRef<'a> {
@@ -201,6 +206,7 @@ impl<'a> ScalarValueRef<'a> {
             ScalarValueRef::Json(x) => ScalarValue::Json(x.map(|x| x.to_owned())),
             ScalarValueRef::Enum(x) => ScalarValue::Enum(x.map(|x| x.to_owned())),
             ScalarValueRef::Set(x) => ScalarValue::Set(x.map(|x| x.to_owned())),
+            ScalarValueRef::VectorFloat32(x) => ScalarValue::VectorFloat32(x.map(|x| x.to_owned())),
         }
     }
 
@@ -302,6 +308,7 @@ impl<'a> ScalarValueRef<'a> {
                 }
                 Ok(())
             }
+            ScalarValueRef::VectorFloat32(_) => unimplemented!(),
             // TODO: we should implement enum/set encode
             ScalarValueRef::Enum(_) => unimplemented!(),
             ScalarValueRef::Set(_) => unimplemented!(),
@@ -406,11 +413,21 @@ impl ScalarValue {
     pub fn as_json(&self) -> Option<JsonRef<'_>> {
         EvaluableRef::borrow_scalar_value(self)
     }
+
+    #[inline]
+    pub fn as_vector_float32(&self) -> Option<VectorFloat32Ref<'_>> {
+        EvaluableRef::borrow_scalar_value(self)
+    }
 }
 
 impl<'a> ScalarValueRef<'a> {
     #[inline]
     pub fn as_json(&'a self) -> Option<JsonRef<'a>> {
+        EvaluableRef::borrow_scalar_value_ref(*self)
+    }
+
+    #[inline]
+    pub fn as_vector_float32(&'a self) -> Option<VectorFloat32Ref<'a>> {
         EvaluableRef::borrow_scalar_value_ref(*self)
     }
 }

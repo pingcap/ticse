@@ -47,12 +47,15 @@ pub enum FieldTypeTp {
     VarString = 0xfd,
     String = 0xfe,
     Geometry = 0xff,
+    TiDBVectorFloat32 = 0xe1,
+	TiDBVectorFloat64 = 0xe2,
 }
 
 impl FieldTypeTp {
     fn from_i32(i: i32) -> Option<FieldTypeTp> {
         if (i >= FieldTypeTp::Unspecified as i32 && i <= FieldTypeTp::Bit as i32)
             || (i >= FieldTypeTp::Json as i32 && i <= FieldTypeTp::Geometry as i32)
+            || (i >= FieldTypeTp::TiDBVectorFloat32 as i32 && i <= FieldTypeTp::TiDBVectorFloat64 as i32)
         {
             Some(unsafe { ::std::mem::transmute::<i32, FieldTypeTp>(i) })
         } else {
