@@ -843,7 +843,14 @@ impl ClusterDataStats {
         let regions = pd_client.get_all_regions();
         for region in regions {
             let region_id = region.get_id();
-            let region_shard_stats = self.get_region_shard_stats(region_id).unwrap();
+            let region_shard_stats = match self.get_region_shard_stats(region_id) {
+                Some(stats) => stats,
+                None => {
+                    // TODO: refresh stats on demand.
+                    warn!("check_buckets: region not found in cluster, skip"; "region_id" => region_id, "region" => ?region);
+                    continue;
+                }
+            };
             // Concern about write cf L1+ only. See `Peer::update_bucket`.
             let shard_size_for_bucket: u64 = region_shard_stats.cfs[WRITE_CF]
                 .levels
