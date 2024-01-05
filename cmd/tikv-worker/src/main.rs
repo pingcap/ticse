@@ -7,8 +7,8 @@ mod metrics;
 mod native_br;
 mod remote_cop;
 mod server;
-mod worker_scaler;
 mod txn_chunk;
+mod worker_scaler;
 
 use std::{
     io,

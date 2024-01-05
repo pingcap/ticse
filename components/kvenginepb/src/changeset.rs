@@ -1923,6 +1923,7 @@ pub struct Flush {
     pub properties: ::protobuf::SingularPtrField<Properties>,
     pub version: u64,
     pub max_ts: u64,
+    pub l0_creates: ::protobuf::RepeatedField<L0Create>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -2034,6 +2035,31 @@ impl Flush {
     pub fn set_max_ts(&mut self, v: u64) {
         self.max_ts = v;
     }
+
+    // repeated .enginepb.L0Create l0Creates = 6;
+
+
+    pub fn get_l0_creates(&self) -> &[L0Create] {
+        &self.l0_creates
+    }
+    pub fn clear_l0_creates(&mut self) {
+        self.l0_creates.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_l0_creates(&mut self, v: ::protobuf::RepeatedField<L0Create>) {
+        self.l0_creates = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_l0_creates(&mut self) -> &mut ::protobuf::RepeatedField<L0Create> {
+        &mut self.l0_creates
+    }
+
+    // Take field
+    pub fn take_l0_creates(&mut self) -> ::protobuf::RepeatedField<L0Create> {
+        ::std::mem::replace(&mut self.l0_creates, ::protobuf::RepeatedField::new())
+    }
 }
 
 impl ::protobuf::Message for Flush {
@@ -2044,6 +2070,11 @@ impl ::protobuf::Message for Flush {
             }
         };
         for v in &self.properties {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        for v in &self.l0_creates {
             if !v.is_initialized() {
                 return false;
             }
@@ -2075,6 +2106,9 @@ impl ::protobuf::Message for Flush {
                     let tmp = is.read_uint64()?;
                     self.max_ts = tmp;
                 },
+                6 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.l0_creates)?;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -2101,6 +2135,10 @@ impl ::protobuf::Message for Flush {
         if self.max_ts != 0 {
             my_size += ::protobuf::rt::value_size(5, self.max_ts, ::protobuf::wire_format::WireTypeVarint);
         }
+        for value in &self.l0_creates {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -2123,6 +2161,11 @@ impl ::protobuf::Message for Flush {
         if self.max_ts != 0 {
             os.write_uint64(5, self.max_ts)?;
         }
+        for v in &self.l0_creates {
+            os.write_tag(6, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -2185,6 +2228,11 @@ impl ::protobuf::Message for Flush {
                     |m: &Flush| { &m.max_ts },
                     |m: &mut Flush| { &mut m.max_ts },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<L0Create>>(
+                    "l0Creates",
+                    |m: &Flush| { &m.l0_creates },
+                    |m: &mut Flush| { &mut m.l0_creates },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<Flush>(
                     "Flush",
                     fields,
@@ -2211,6 +2259,7 @@ impl ::protobuf::Clear for Flush {
         self.properties.clear();
         self.version = 0;
         self.max_ts = 0;
+        self.l0_creates.clear();
         self.unknown_fields.clear();
     }
 }
@@ -2224,6 +2273,7 @@ impl ::protobuf::PbPrint for Flush {
         ::protobuf::PbPrint::fmt(&self.properties, "properties", buf);
         ::protobuf::PbPrint::fmt(&self.version, "version", buf);
         ::protobuf::PbPrint::fmt(&self.max_ts, "max_ts", buf);
+        ::protobuf::PbPrint::fmt(&self.l0_creates, "l0_creates", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -2238,6 +2288,7 @@ impl ::std::fmt::Debug for Flush {
         ::protobuf::PbPrint::fmt(&self.properties, "properties", &mut s);
         ::protobuf::PbPrint::fmt(&self.version, "version", &mut s);
         ::protobuf::PbPrint::fmt(&self.max_ts, "max_ts", &mut s);
+        ::protobuf::PbPrint::fmt(&self.l0_creates, "l0_creates", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -5279,7 +5330,7 @@ impl ::protobuf::reflect::ProtobufValue for TxnFileRefs {
 pub struct TxnFileRef {
     // message fields
     pub start_ts: u64,
-    pub chunk_ids: ::std::vec::Vec<u32>,
+    pub chunk_ids: ::std::vec::Vec<u64>,
     pub version: u64,
     pub user_meta: ::std::vec::Vec<u8>,
     pub lock_val_prefix: ::std::vec::Vec<u8>,
@@ -5315,10 +5366,10 @@ impl TxnFileRef {
         self.start_ts = v;
     }
 
-    // repeated uint32 chunk_ids = 2;
+    // repeated uint64 chunk_ids = 2;
 
 
-    pub fn get_chunk_ids(&self) -> &[u32] {
+    pub fn get_chunk_ids(&self) -> &[u64] {
         &self.chunk_ids
     }
     pub fn clear_chunk_ids(&mut self) {
@@ -5326,17 +5377,17 @@ impl TxnFileRef {
     }
 
     // Param is passed by value, moved
-    pub fn set_chunk_ids(&mut self, v: ::std::vec::Vec<u32>) {
+    pub fn set_chunk_ids(&mut self, v: ::std::vec::Vec<u64>) {
         self.chunk_ids = v;
     }
 
     // Mutable pointer to the field.
-    pub fn mut_chunk_ids(&mut self) -> &mut ::std::vec::Vec<u32> {
+    pub fn mut_chunk_ids(&mut self) -> &mut ::std::vec::Vec<u64> {
         &mut self.chunk_ids
     }
 
     // Take field
-    pub fn take_chunk_ids(&mut self) -> ::std::vec::Vec<u32> {
+    pub fn take_chunk_ids(&mut self) -> ::std::vec::Vec<u64> {
         ::std::mem::replace(&mut self.chunk_ids, ::std::vec::Vec::new())
     }
 
@@ -5440,7 +5491,7 @@ impl ::protobuf::Message for TxnFileRef {
                     self.start_ts = tmp;
                 },
                 2 => {
-                    ::protobuf::rt::read_repeated_uint32_into(wire_type, is, &mut self.chunk_ids)?;
+                    ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.chunk_ids)?;
                 },
                 3 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
@@ -5502,7 +5553,7 @@ impl ::protobuf::Message for TxnFileRef {
             os.write_uint64(1, self.start_ts)?;
         }
         for v in &self.chunk_ids {
-            os.write_uint32(2, *v)?;
+            os.write_uint64(2, *v)?;
         };
         if self.version != 0 {
             os.write_uint64(3, self.version)?;
@@ -5563,7 +5614,7 @@ impl ::protobuf::Message for TxnFileRef {
                     |m: &TxnFileRef| { &m.start_ts },
                     |m: &mut TxnFileRef| { &mut m.start_ts },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "chunk_ids",
                     |m: &TxnFileRef| { &m.chunk_ids },
                     |m: &mut TxnFileRef| { &mut m.chunk_ids },
@@ -5684,16 +5735,17 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \n\x0fMajorCompaction\x12.\n\rsstableChange\x18\x01\x20\x01(\x0b2\x15.en\
     ginepb.TableChangeB\0\x12-\n\rnewBlobTables\x18\x02\x20\x03(\x0b2\x14.en\
     ginepb.BlobCreateB\0\x12\x17\n\roldBlobTables\x18\x03\x20\x03(\x04B\0\
-    \x12\x14\n\nconflicted\x18\x04\x20\x01(\x08B\0:\0\"\x82\x01\n\x05Flush\
+    \x12\x14\n\nconflicted\x18\x04\x20\x01(\x08B\0:\0\"\xab\x01\n\x05Flush\
     \x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.enginepb.L0CreateB\0\x12*\
     \n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\x11\
     \n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\x06max_ts\x18\x05\x20\
-    \x01(\x04B\0:\0\"\xc4\x02\n\x08Snapshot\x12\x15\n\x0bouter_start\x18\x01\
-    \x20\x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\x0cB\0\x12*\n\npr\
-    operties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12'\n\tl0Crea\
-    tes\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreate\
-    s\x18\x06\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x15\n\x0bbaseVer\
-    sion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_sequence\x18\x08\x20\x01(\
+    \x01(\x04B\0\x12'\n\tl0Creates\x18\x06\x20\x03(\x0b2\x12.enginepb.L0Crea\
+    teB\0:\0\"\xc4\x02\n\x08Snapshot\x12\x15\n\x0bouter_start\x18\x01\x20\
+    \x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\x0cB\0\x12*\n\nproper\
+    ties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12'\n\tl0Creates\
+    \x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreates\
+    \x18\x06\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x15\n\x0bbaseVers\
+    ion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_sequence\x18\x08\x20\x01(\
     \x04B\0\x12+\n\x0bBlobCreates\x18\t\x20\x03(\x0b2\x14.enginepb.BlobCreat\
     eB\0\x12\x10\n\x06max_ts\x18\n\x20\x01(\x04B\0\x12\x17\n\rinner_key_off\
     \x18\x0b\x20\x01(\rB\0:\0\"A\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\
@@ -5719,8 +5771,8 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreate\
     B\0:\0\">\n\x0bTxnFileRefs\x12-\n\rtxn_file_refs\x18\x01\x20\x03(\x0b2\
     \x14.enginepb.TxnFileRefB\0:\0\"\x8f\x01\n\nTxnFileRef\x12\x12\n\x08star\
-    t_ts\x18\x01\x20\x01(\x04B\0\x12\x13\n\tchunk_ids\x18\x02\x20\x03(\rB\0\
-    \x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x13\n\tuser_meta\x18\
+    t_ts\x18\x01\x20\x01(\x04B\0\x12\x13\n\tchunk_ids\x18\x02\x20\x03(\x04B\
+    \0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x13\n\tuser_meta\x18\
     \x04\x20\x01(\x0cB\0\x12\x19\n\x0flock_val_prefix\x18\x05\x20\x01(\x0cB\
     \0\x12\x13\n\tshard_ver\x18\x06\x20\x01(\x04B\0:\0B\0b\x06proto3\
 ";

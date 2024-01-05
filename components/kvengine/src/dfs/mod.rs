@@ -29,8 +29,6 @@ use thiserror::Error;
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
-use crate::table::txn_file::TxnChunkId;
-
 // DFS represents a distributed file system.
 #[async_trait]
 pub trait Dfs: Sync + Send {
@@ -52,11 +50,11 @@ pub trait Dfs: Sync + Send {
     /// Remove the file from DFS permanently.
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> Result<()>;
 
-    async fn read_txn_chunk(&self, id: TxnChunkId) -> Result<Bytes>;
+    async fn read_txn_chunk(&self, id: u64) -> Result<Bytes>;
 
-    async fn create_txn_chunk(&self, id: TxnChunkId, data: Bytes) -> Result<()>;
+    async fn create_txn_chunk(&self, id: u64, data: Bytes) -> Result<()>;
 
-    async fn remove_txn_chunk(&self, id: TxnChunkId);
+    async fn remove_txn_chunk(&self, id: u64);
 
     /// get_runtime gets the tokio runtime for the DFS.
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
@@ -69,7 +67,7 @@ const REMOVE_DELAY: Duration = Duration::from_secs(90);
 
 pub struct InMemFs {
     files: dashmap::DashMap<u64, Bytes>,
-    txn_chunks: dashmap::DashMap<TxnChunkId, Bytes>,
+    txn_chunks: dashmap::DashMap<u64, Bytes>,
     pending_remove: dashmap::DashMap<u64, Instant>,
     runtime: tokio::runtime::Runtime,
     delay: Arc<Mutex<Duration>>,
@@ -141,19 +139,19 @@ impl Dfs for InMemFs {
         Ok(())
     }
 
-    async fn read_txn_chunk(&self, id: TxnChunkId) -> Result<Bytes> {
+    async fn read_txn_chunk(&self, id: u64) -> Result<Bytes> {
         if let Some(chunk) = self.txn_chunks.get(&id).as_deref() {
             return Ok(chunk.clone());
         }
         Err(Error::TxnChunkNotExists(id))
     }
 
-    async fn create_txn_chunk(&self, id: TxnChunkId, data: Bytes) -> Result<()> {
+    async fn create_txn_chunk(&self, id: u64, data: Bytes) -> Result<()> {
         self.txn_chunks.insert(id, data);
         Ok(())
     }
 
-    async fn remove_txn_chunk(&self, id: TxnChunkId) {
+    async fn remove_txn_chunk(&self, id: u64) {
         self.txn_chunks.remove(&id);
     }
 
@@ -220,15 +218,15 @@ impl Dfs for CacheFs {
         panic!("Do not call");
     }
 
-    async fn read_txn_chunk(&self, id: TxnChunkId) -> Result<Bytes> {
+    async fn read_txn_chunk(&self, id: u64) -> Result<Bytes> {
         self.s3_fs.read_txn_chunk(id).await
     }
 
-    async fn create_txn_chunk(&self, _id: TxnChunkId, _data: Bytes) -> Result<()> {
+    async fn create_txn_chunk(&self, _id: u64, _data: Bytes) -> Result<()> {
         panic!("Do not call");
     }
 
-    async fn remove_txn_chunk(&self, _id: TxnChunkId) {
+    async fn remove_txn_chunk(&self, _id: u64) {
         panic!("Do not call");
     }
 
@@ -268,12 +266,12 @@ impl LocalFs {
     pub fn new_tmp_filename(&self, file_id: u64, tmp_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.{}.tmp", file_id, tmp_id))
     }
-    pub fn local_txn_chunk_path(&self, id: TxnChunkId) -> PathBuf {
-        self.dir.join("txn").join(id.to_string())
+    pub fn local_txn_chunk_path(&self, id: u64) -> PathBuf {
+        self.dir.join("txn").join(format!("{:016x}.txn", id))
     }
 
-    pub fn local_tmp_txn_chunk_path(&self, id: TxnChunkId) -> PathBuf {
-        self.dir.join("txn").join(format!("{}.tmp", id))
+    pub fn local_tmp_txn_chunk_path(&self, id: u64) -> PathBuf {
+        self.dir.join("txn").join(format!("{:016x}.txn.tmp", id))
     }
 }
 
@@ -357,20 +355,20 @@ impl Dfs for LocalFs {
         Ok(())
     }
 
-    async fn read_txn_chunk(&self, id: TxnChunkId) -> Result<Bytes> {
+    async fn read_txn_chunk(&self, id: u64) -> Result<Bytes> {
         let local_txn_chunk_name = self.local_txn_chunk_path(id);
         let data = fs::read(local_txn_chunk_name)?;
         Ok(data.into())
     }
 
-    async fn create_txn_chunk(&self, id: TxnChunkId, data: Bytes) -> Result<()> {
+    async fn create_txn_chunk(&self, id: u64, data: Bytes) -> Result<()> {
         let local_tmp_txn_name = self.local_tmp_txn_chunk_path(id);
         fs::write(&local_tmp_txn_name, data)?;
         fs::rename(&local_tmp_txn_name, self.local_txn_chunk_path(id))?;
         Ok(())
     }
 
-    async fn remove_txn_chunk(&self, id: TxnChunkId) {
+    async fn remove_txn_chunk(&self, id: u64) {
         if let Err(err) = fs::remove_file(self.local_tmp_txn_chunk_path(id)) {
             error!("failed to remove local txn file {} {:?}", id, err);
         }
@@ -404,8 +402,8 @@ pub enum Error {
     Io(String),
     #[error("File {0} not exists")]
     NotExists(u64),
-    #[error("Txn File {0} not exists")]
-    TxnChunkNotExists(TxnChunkId),
+    #[error("Txn Chunk {0} not exists")]
+    TxnChunkNotExists(u64),
     #[error("S3 error {0}")]
     S3(String),
     #[error("Other error {0}")]

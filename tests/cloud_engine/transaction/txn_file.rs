@@ -5,11 +5,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use kvengine::{
     dfs::Dfs,
-    table::txn_file::{TxnChunkBuilder, TxnChunkId},
+    table::txn_file::{TxnChunkBuilder, OP_PUT},
 };
 use kvproto::kvrpcpb::{
-    BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest,
-    PrewriteRequest, ResolveLockRequest, TxnHeartBeatRequest,
+    BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest, PrewriteRequest,
+    ResolveLockRequest, TxnHeartBeatRequest,
 };
 use test_cloud_server::{
     client::{ClusterClient, RequestOptions},
@@ -138,23 +138,23 @@ fn test_txn_file() {
     cluster.stop();
 }
 
-fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u32> {
+fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u64> {
     let mut chunk_ids = vec![];
     let mut txn_chunk_builder = TxnChunkBuilder::new(10);
+    let mut chunk_id = start_ts + 1;
     for i in start..end {
         let key = i_to_key(i);
         let val = i_to_val(i);
-        txn_chunk_builder.add_entry(&key, &val);
+        txn_chunk_builder.add_entry(&key, OP_PUT, &val);
         if (i + 1) % 100 == 0 {
             let mut data_buf = vec![];
             txn_chunk_builder.finish(&mut data_buf);
             txn_chunk_builder = TxnChunkBuilder::new(10);
-            let chunk_id = ((i + 1) / 100) as u32;
-            let txn_chunk_id = TxnChunkId::new(start_ts, chunk_id);
             dfs.get_runtime()
-                .block_on(dfs.create_txn_chunk(txn_chunk_id, Bytes::from(data_buf)))
+                .block_on(dfs.create_txn_chunk(chunk_id, Bytes::from(data_buf)))
                 .unwrap();
             chunk_ids.push(chunk_id);
+            chunk_id += 1;
         }
     }
     chunk_ids

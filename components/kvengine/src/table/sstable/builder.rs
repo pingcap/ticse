@@ -21,6 +21,8 @@ pub const PROP_KEY_TOMBS: &str = "tombs";
 pub const PROP_KEY_KV_SIZE: &str = "kv_size";
 pub const PROP_KEY_IN_USE_TOTAL_BLOB_SIZE: &str = "in_use_total_blob_size";
 pub const PROP_KEY_ENCRYPTION_VER: &str = "encryption_ver";
+
+pub const PROP_KEY_L0_VERSION: &str = "l0_ver";
 pub const AUX_INDEX_BINARY_FUSE8: u32 = 1;
 pub const INDEX_FORMAT_V1: u32 = 1;
 pub const BLOCK_FORMAT_V1: u32 = 1;
@@ -126,6 +128,7 @@ pub struct Builder {
     /// Total size of the in use values stored in the blob table.
     total_blob_size: u64,
     encryption_key: Option<EncryptionKey>,
+    l0_version: Option<u64>,
 }
 
 impl Builder {
@@ -351,6 +354,13 @@ impl Builder {
                 &encryption_key.current_ver.to_le_bytes(),
             );
         }
+        if let Some(l0_version) = self.l0_version {
+            Builder::add_property(
+                buf,
+                PROP_KEY_L0_VERSION.as_bytes(),
+                &l0_version.to_le_bytes(),
+            );
+        }
         if self.checksum_tp == CRC32C {
             let checksum = crc32c::crc32c(&buf[(origin_len + 4)..]);
             LittleEndian::write_u32(&mut buf[origin_len..], checksum);
@@ -379,6 +389,10 @@ impl Builder {
 
     pub fn get_total_blob_size(&self) -> u64 {
         self.total_blob_size
+    }
+
+    pub fn set_l0_version(&mut self, l0_version: u64) {
+        self.l0_version = Some(l0_version);
     }
 }
 

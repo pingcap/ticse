@@ -40,6 +40,7 @@ pub use atomic_store::RawAtomicStore;
 pub use check_secondary_locks::CheckSecondaryLocks;
 pub use check_txn_status::CheckTxnStatus;
 pub use cleanup::Cleanup;
+use collections::HashMap;
 pub use commit::Commit;
 pub use compare_and_swap::RawCompareAndSwap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
@@ -341,6 +342,12 @@ impl From<ResolveLockRequest> for TypedCommand<()> {
             .iter()
             .map(|key| Key::from_raw(key))
             .collect();
+        let txn_file_status: HashMap<TimeStamp, TimeStamp> = req
+            .get_txn_infos()
+            .iter()
+            .filter(|info| info.is_txn_file)
+            .map(|info| (info.txn.into(), info.status.into()))
+            .collect();
         let txn_status = if req.get_start_version() > 0 {
             iter::once((
                 req.get_start_version().into(),
@@ -350,11 +357,19 @@ impl From<ResolveLockRequest> for TypedCommand<()> {
         } else {
             req.take_txn_infos()
                 .into_iter()
+                .filter(|info| !info.is_txn_file)
                 .map(|info| (info.txn.into(), info.status.into()))
                 .collect()
         };
-
-        if resolve_keys.is_empty() && !req.get_is_txn_file() {
+        if !txn_file_status.is_empty() {
+            ResolveLock::new(
+                txn_status,
+                None,
+                vec![],
+                txn_file_status,
+                req.take_context(),
+            )
+        } else if resolve_keys.is_empty() && !req.get_is_txn_file() {
             ResolveLockReadPhase::new(txn_status, None, req.take_context())
         } else {
             let start_ts: TimeStamp = req.get_start_version().into();

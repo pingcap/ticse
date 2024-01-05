@@ -25,7 +25,7 @@ use crate::{
     dfs::InMemFs,
     table::{
         memtable::CfTable,
-        sstable::{File, InMemFile, L0Builder, L0Table, SsTable},
+        sstable::{File, InMemFile, L0Builder, L0Table, SsTable, NO_COMPRESSION},
         InnerKey, BIT_DELETE,
     },
     *,
@@ -1477,7 +1477,7 @@ fn new_l0table_file(
     let block_size = engine.opts.table_builder_options.block_size;
     let fs = engine.fs.clone();
 
-    let mut builder = L0Builder::new(id, block_size, version, None);
+    let mut builder = L0Builder::new(id, block_size, version, None, NO_COMPRESSION, false);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
             let key = i_to_key(i as i32, 0);

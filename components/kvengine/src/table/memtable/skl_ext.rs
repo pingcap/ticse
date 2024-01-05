@@ -7,7 +7,7 @@ use crate::{
         encode_val_to_outer_val_owner,
         memtable::{Hint, SkipList, WriteBatch},
         new_merge_iterator,
-        txn_file::{TxnFile, TxnFileIterator},
+        txn_file::{SkipOpTxnFileIterator, TxnFile, TxnFileIterator, OP_CHECK_NOT_EXIST, OP_LOCK},
         InnerKey, Value,
     },
     Iterator, SnapAccess,
@@ -61,11 +61,25 @@ impl SkipListExt {
         if self.txn_file.is_none() {
             return skl_iter;
         }
-        let txn_file_iter = Box::new(TxnFileIterator::new(
-            self.txn_file.clone().unwrap(),
-            reverse,
-        ));
-        new_merge_iterator(vec![txn_file_iter, skl_iter], reverse)
+        let txn_file_iter = TxnFileIterator::new(self.txn_file.clone().unwrap(), reverse);
+        let skip_op_iter = Box::new(SkipOpTxnFileIterator::new(txn_file_iter, true, true));
+        new_merge_iterator(vec![skip_op_iter, skl_iter], reverse)
+    }
+
+    fn try_get_from_txn_file(
+        &self,
+        key: InnerKey<'_>,
+        version: u64,
+        outer_owner: &mut Vec<u8>,
+    ) -> Option<Value> {
+        if let Some(txn_file) = self.txn_file.as_ref() {
+            let (op, val) = txn_file.get_value(key, outer_owner);
+            if val.is_valid() && val.version <= version && op != OP_LOCK && op != OP_CHECK_NOT_EXIST
+            {
+                return Some(val);
+            }
+        }
+        None
     }
 
     pub fn get_with_hint(
@@ -75,11 +89,8 @@ impl SkipListExt {
         h: &mut Hint,
         outer_owner: &mut Vec<u8>,
     ) -> Value {
-        if let Some(txn_file) = self.txn_file.as_ref() {
-            let val = txn_file.get_value(key, outer_owner);
-            if val.is_valid() {
-                return val;
-            }
+        if let Some(v) = self.try_get_from_txn_file(key, version, outer_owner) {
+            return encode_val_to_outer_val_owner(v, outer_owner);
         }
         let v = self.skl.get_with_hint(key.deref(), version, h);
         if v.is_valid() {
@@ -89,11 +100,8 @@ impl SkipListExt {
     }
 
     pub fn get(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
-        if let Some(txn_file) = self.txn_file.as_ref() {
-            let val = txn_file.get_value(key, outer_owner);
-            if val.is_valid() {
-                return val;
-            }
+        if let Some(v) = self.try_get_from_txn_file(key, version, outer_owner) {
+            return encode_val_to_outer_val_owner(v, outer_owner);
         }
         let v = self.skl.get(key.deref(), version);
         if v.is_valid() {
@@ -104,8 +112,9 @@ impl SkipListExt {
 
     pub fn get_newer(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
         if let Some(txn_file) = self.txn_file.as_ref() {
-            let val = txn_file.get_value(key, outer_owner);
-            if val.is_valid() && val.version > version {
+            let (op, val) = txn_file.get_value(key, outer_owner);
+            if val.is_valid() && val.version > version && op != OP_LOCK && op != OP_CHECK_NOT_EXIST
+            {
                 return val;
             }
         }
@@ -134,7 +143,7 @@ mod tests {
     use crate::{
         table::{
             memtable::{skl_ext::SkipListExt, SkipList, WriteBatch},
-            txn_file::{TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId},
+            txn_file::{TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_PUT},
             InnerKey,
         },
         UserMeta, WRITE_CF,
@@ -169,7 +178,7 @@ mod tests {
         for i in keys {
             let key = new_key(i);
             let val = new_val(i);
-            batch_builder.add_entry(key.as_bytes(), val.as_bytes());
+            batch_builder.add_entry(key.as_bytes(), OP_PUT, val.as_bytes());
         }
         let mut data_buf = vec![];
         batch_builder.finish(&mut data_buf);

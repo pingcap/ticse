@@ -51,6 +51,7 @@ command! {
             txn_status: HashMap<TimeStamp, TimeStamp>,
             scan_key: Option<Key>,
             key_locks: Vec<(Key, Lock)>,
+            txn_file_status: HashMap<TimeStamp, TimeStamp>,
         }
 }
 

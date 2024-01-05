@@ -44,6 +44,9 @@ impl EngineCore {
                     FileMeta::from_l0_table(flush.get_l0_create()),
                 );
             }
+            for l0_create in flush.get_l0_creates() {
+                ids.insert(l0_create.get_id(), FileMeta::from_l0_table(l0_create));
+            }
         }
         if cs.has_compaction() {
             let comp = cs.get_compaction();

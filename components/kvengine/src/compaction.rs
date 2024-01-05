@@ -30,7 +30,9 @@ use crate::{
             builder::{BlobTableBuildOptions, BlobTableBuilder},
         },
         get_tables_in_range,
-        sstable::{self, builder::TableBuilderOptions, InMemFile, L0Builder, SsTable},
+        sstable::{
+            self, builder::TableBuilderOptions, InMemFile, L0Builder, SsTable, NO_COMPRESSION,
+        },
         table::TableExt,
         InnerKey,
     },
@@ -2094,8 +2096,14 @@ fn compact_destroy_range(
             let t = sstable::L0Table::new(Arc::new(file), None, false, ctx.encryption_key.clone())
                 .unwrap()
                 .unwrap();
-            let mut builder =
-                L0Builder::new(new_id, block_size, t.version(), ctx.encryption_key.clone());
+            let mut builder = L0Builder::new(
+                new_id,
+                block_size,
+                t.version(),
+                ctx.encryption_key.clone(),
+                NO_COMPRESSION,
+                false,
+            );
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
@@ -2213,8 +2221,14 @@ fn compact_truncate_ts(
             let t = sstable::L0Table::new(Arc::new(file), None, false, ctx.encryption_key.clone())
                 .unwrap()
                 .unwrap();
-            let mut builder =
-                L0Builder::new(new_id, block_size, t.version(), ctx.encryption_key.clone());
+            let mut builder = L0Builder::new(
+                new_id,
+                block_size,
+                t.version(),
+                ctx.encryption_key.clone(),
+                NO_COMPRESSION,
+                false,
+            );
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
@@ -2336,8 +2350,14 @@ fn compact_trim_over_bound(
             let t = sstable::L0Table::new(Arc::new(file), None, false, ctx.encryption_key.clone())
                 .unwrap()
                 .unwrap();
-            let mut builder =
-                L0Builder::new(new_id, block_size, t.version(), ctx.encryption_key.clone());
+            let mut builder = L0Builder::new(
+                new_id,
+                block_size,
+                t.version(),
+                ctx.encryption_key.clone(),
+                NO_COMPRESSION,
+                false,
+            );
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);

@@ -29,10 +29,7 @@ use rusoto_s3::{
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
-use crate::{
-    dfs::{self, metrics::*, Dfs, Error, Options},
-    table::txn_file::TxnChunkId,
-};
+use crate::dfs::{self, metrics::*, Dfs, Error, Options};
 
 const MAX_RETRY_COUNT: u32 = 9;
 const RETRY_SLEEP_MS: u64 = 500;
@@ -191,8 +188,8 @@ impl S3FsCore {
         format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
     }
 
-    pub fn txn_chunk_key(&self, id: TxnChunkId) -> String {
-        format!("{}/txn/{}", self.prefix, id)
+    pub fn txn_chunk_key(&self, id: u64) -> String {
+        format!("{}/txn/{}.txn", self.prefix, id)
     }
 
     pub fn get_prefix(&self) -> String {
@@ -990,7 +987,7 @@ impl Dfs for S3Fs {
             .await
     }
 
-    async fn read_txn_chunk(&self, id: TxnChunkId) -> dfs::Result<Bytes> {
+    async fn read_txn_chunk(&self, id: u64) -> dfs::Result<Bytes> {
         self.get_object(
             self.txn_chunk_key(id),
             id.to_string(),
@@ -999,12 +996,12 @@ impl Dfs for S3Fs {
         .await
     }
 
-    async fn create_txn_chunk(&self, id: TxnChunkId, data: Bytes) -> dfs::Result<()> {
+    async fn create_txn_chunk(&self, id: u64, data: Bytes) -> dfs::Result<()> {
         self.put_object(self.txn_chunk_key(id), data, id.to_string())
             .await
     }
 
-    async fn remove_txn_chunk(&self, id: TxnChunkId) {
+    async fn remove_txn_chunk(&self, id: u64) {
         // Only AWS supports storage class.
         let target_storage_class = if self.is_on_aws() {
             Some(STORAGE_CLASS_STANDARD_IA)

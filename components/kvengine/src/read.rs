@@ -22,7 +22,7 @@ use crate::{
         memtable::{CfTable, Hint, WriteBatch},
         sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
         table,
-        txn_file::{TxnFile, TxnFileIterator},
+        txn_file::{SkipOpTxnFileIterator, TxnFile, TxnFileIterator},
         InnerKey, TableExt,
     },
     *,
@@ -470,7 +470,7 @@ impl SnapAccessCore {
     ) -> table::Value {
         if cf == LOCK_CF {
             for txn_file in &self.data.lock_txn_files {
-                let val = txn_file.get_value(inner_key, out_val_owner);
+                let (_, val) = txn_file.get_value(inner_key, out_val_owner);
                 if val.is_valid() {
                     return val;
                 }
@@ -533,7 +533,9 @@ impl SnapAccessCore {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
             for txn_file in &self.data.lock_txn_files {
-                iters.push(Box::new(TxnFileIterator::new(txn_file.clone(), false)))
+                let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
+                let skip_op_iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
+                iters.push(Box::new(skip_op_iter))
             }
         }
         for mem_tbl in &self.data.mem_tbls {
@@ -924,6 +926,7 @@ impl SnapAccessCore {
             if !lock_iter_val.is_deleted()
                 && txn_file
                     .get_value(lock_iter.key(), &mut outer_val_buf)
+                    .1
                     .is_valid()
             {
                 let conflict_lock = Lock::parse(lock_iter_val.get_value()).unwrap();
@@ -948,6 +951,7 @@ impl SnapAccessCore {
             }
             if txn_file
                 .get_value(write_iter.key(), &mut outer_val_buf)
+                .1
                 .is_valid()
             {
                 let write_iter_val = write_iter.value();

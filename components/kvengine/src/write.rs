@@ -10,7 +10,7 @@ use slog_global::info;
 use crate::{
     table::{
         self, memtable,
-        txn_file::{TxnChunkId, TxnCtx, TxnFile, TxnFileId},
+        txn_file::{TxnCtx, TxnFile, TxnFileId},
         InnerKey,
     },
     *,
@@ -269,9 +269,8 @@ impl Engine {
 
         let mut chunks = vec![];
         for &chunk_id in &txn_file_ref.chunk_ids {
-            let txn_chunk_id = TxnChunkId::new(txn_file_ref.start_ts, chunk_id);
-            self.txn_chunk_mgr.prepare(txn_chunk_id).unwrap();
-            let data = self.txn_chunk_mgr.get(txn_chunk_id).unwrap();
+            self.txn_chunk_mgr.prepare(chunk_id).unwrap();
+            let data = self.txn_chunk_mgr.get(chunk_id).unwrap();
             chunks.push((chunk_id, data));
         }
         let txn_ctx = TxnCtx::new(

@@ -331,6 +331,10 @@ pub fn is_trigger_trim_over_bound(data: &[u8]) -> bool {
     data[0] == TYPE_TRIGGER_TRIM_OVER_BOUND
 }
 
+pub fn is_txn_file_ref(data: &[u8]) -> bool {
+    data[0] == TYPE_TXN_FILE_REF
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct TrimOverBoundParameter {
     pub source_shard: Option<IdVer>, // `None` means no trim.

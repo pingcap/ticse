@@ -62,6 +62,7 @@ message Flush {
   Properties properties = 2;
   uint64 version = 3;
   uint64 max_ts = 5;
+  repeated L0Create l0Creates = 6;
 }
 
 message Snapshot {
@@ -135,7 +136,7 @@ message TxnFileRefs {
 
 message TxnFileRef {
   uint64 start_ts = 1;
-  repeated uint32 chunk_ids = 2;
+  repeated uint64 chunk_ids = 2;
   uint64 version = 3;
   bytes user_meta = 4;
   bytes lock_val_prefix = 5;

@@ -23,8 +23,7 @@ use crate::{
     table::{
         memtable,
         memtable::CfTable,
-        sstable,
-        sstable::{L0Builder, L0Table, SsTable},
+        sstable::{L0Builder, L0Table, SsTable, LZ4_COMPRESSION, NO_COMPRESSION},
         InnerKey,
     },
     *,
@@ -152,27 +151,19 @@ impl Engine {
             }
             flush.set_properties(filtered_props);
         }
-        let l0_builder = self.build_l0_table(
+        let l0_builders = self.build_l0_table(
             m,
             task.inner_start(),
             task.inner_end(),
             task.encryption_key.clone(),
         );
-        if l0_builder.is_empty() {
+        if l0_builders.is_empty() {
             return Ok(cs);
         }
         let (tx, rx) = tikv_util::mpsc::bounded(2);
-        self.persist_tables(l0_builder, tx, task.id_ver);
-        let mut errs = vec![];
-        match rx.recv().unwrap() {
-            Ok(l0_create) => {
-                flush.set_l0_create(l0_create);
-            }
-            Err(err) => {
-                errs.push(err);
-            }
-        }
-        assert!(errs.is_empty());
+        self.persist_tables(l0_builders, tx, task.id_ver);
+        let l0_creates = rx.recv().unwrap()?;
+        flush.set_l0_creates(l0_creates.into());
         Ok(cs)
     }
 
@@ -243,35 +234,22 @@ impl Engine {
         }
         let mut builders = vec![];
         for m in &flush.mem_tbls {
-            let l0_builder = self.build_l0_table(
+            let mut l0_builders = self.build_l0_table(
                 m,
                 task.inner_start(),
                 task.inner_end(),
                 task.encryption_key.clone(),
             );
-            builders.push(l0_builder);
+            builders.extend(l0_builders.drain(..));
         }
         let num_mem_tables = builders.len();
         let (tx, rx) = tikv_util::mpsc::bounded(num_mem_tables);
-        for l0_builder in builders {
-            self.persist_tables(l0_builder, tx.clone(), task.id_ver);
+        self.persist_tables(builders, tx.clone(), task.id_ver);
+        let l0_creates = rx.recv().unwrap()?;
+        for l0_create in l0_creates {
+            initial_flush.mut_l0_creates().push(l0_create);
         }
-        let mut errs = vec![];
-        for _ in 0..num_mem_tables {
-            match rx.recv().unwrap() {
-                Ok(l0_create) => {
-                    initial_flush.mut_l0_creates().push(l0_create);
-                }
-                Err(err) => {
-                    errs.push(err);
-                    break;
-                }
-            }
-        }
-        if errs.is_empty() {
-            return Ok(cs);
-        }
-        Err(errs.pop().unwrap())
+        Ok(cs)
     }
 
     pub(crate) fn build_l0_table(
@@ -280,15 +258,15 @@ impl Engine {
         start: InnerKey<'_>,
         end: InnerKey<'_>,
         encryption_key: Option<EncryptionKey>,
-    ) -> L0Builder {
-        let sst_fid = self.id_allocator.alloc_id(1).unwrap().pop().unwrap();
-        let mut l0_builder = sstable::L0Builder::new(
-            sst_fid,
-            self.opts.table_builder_options.block_size,
-            m.get_version(),
-            encryption_key,
-        );
-        for cf in 0..NUM_CFS {
+    ) -> Vec<L0Builder> {
+        let (mut builders, start_cf) = if m.size() > self.opts.max_mem_table_size {
+            (self.build_l0_write_cf(m, start, end, &encryption_key), 1)
+        } else {
+            (vec![], 0)
+        };
+        let mut l0_builder =
+            self.new_l0_builder(m.get_version(), &encryption_key, NO_COMPRESSION, false);
+        for cf in start_cf..NUM_CFS {
             let skl = m.get_cf(cf);
             if skl.is_empty() {
                 continue;
@@ -317,34 +295,115 @@ impl Engine {
                 it.next_all_version();
             }
         }
+        if !l0_builder.is_empty() {
+            builders.push(l0_builder);
+        }
+        builders
+    }
+
+    fn new_l0_builder(
+        &self,
+        version: u64,
+        encryption_key: &Option<EncryptionKey>,
+        compression_tp: u8,
+        write_cf_only: bool,
+    ) -> L0Builder {
+        let sst_fid = self.id_allocator.alloc_id(1).unwrap().pop().unwrap();
+        let l0_builder = L0Builder::new(
+            sst_fid,
+            self.opts.table_builder_options.block_size,
+            version,
+            encryption_key.clone(),
+            compression_tp,
+            write_cf_only,
+        );
         l0_builder
+    }
+
+    pub(crate) fn build_l0_write_cf(
+        &self,
+        m: &CfTable,
+        start: InnerKey<'_>,
+        end: InnerKey<'_>,
+        encryption_key: &Option<EncryptionKey>,
+    ) -> Vec<L0Builder> {
+        let skl = m.get_cf(WRITE_CF);
+        let mut it = skl.new_iterator(false);
+        it.seek(start);
+        let mut builders = vec![];
+        let mut builder =
+            self.new_l0_builder(m.get_version(), encryption_key, LZ4_COMPRESSION, true);
+        let mut kv_size = 0;
+        while it.valid() {
+            let key = it.key();
+            if key >= end {
+                break;
+            }
+            let v = it.value();
+            builder.add(WRITE_CF, key, &v, None);
+            kv_size += key.len() + v.get_value().len();
+            if kv_size as u64 > self.opts.max_mem_table_size / 2 {
+                builders.push(builder);
+                builder =
+                    self.new_l0_builder(m.get_version(), encryption_key, LZ4_COMPRESSION, true);
+                kv_size = 0;
+            }
+            it.next_all_version();
+        }
+        if kv_size > 0 {
+            builders.push(builder);
+        }
+        builders
     }
 
     pub(crate) fn persist_tables(
         &self,
-        mut l0_builder: L0Builder,
-        tx: tikv_util::mpsc::Sender<Result<pb::L0Create>>,
+        l0_builders: Vec<L0Builder>,
+        tx: mpsc::Sender<Result<Vec<pb::L0Create>>>,
         id_ver: IdVer,
     ) {
-        let fs_clone = self.fs.clone();
-        self.fs.get_runtime().spawn(async move {
-            let res = fs_clone
-                .create(
-                    l0_builder.get_fid(),
-                    l0_builder.finish(),
-                    dfs::Options::new(id_ver.id, id_ver.ver),
-                )
-                .await;
-            if let Err(e) = res {
-                tx.send(Err(e.into())).unwrap();
-                return;
+        let mut handles = vec![];
+        let runtime = self.fs.get_runtime();
+        for mut l0_builder in l0_builders {
+            let fs_clone = self.fs.clone();
+            let handle = runtime.spawn(async move {
+                let res = fs_clone
+                    .create(
+                        l0_builder.get_fid(),
+                        l0_builder.finish(),
+                        dfs::Options::new(id_ver.id, id_ver.ver),
+                    )
+                    .await;
+                res.map(|_| {
+                    let mut l0_create = pb::L0Create::new();
+                    let (smallest_key, biggest_key) = l0_builder.smallest_biggest();
+                    l0_create.set_id(l0_builder.get_fid());
+                    l0_create.set_smallest(smallest_key.to_vec());
+                    l0_create.set_biggest(biggest_key.to_vec());
+                    l0_create
+                })
+            });
+            handles.push(handle);
+        }
+        runtime.spawn(async move {
+            let mut l0_creates = vec![];
+            let mut errors = vec![];
+            for handle in handles {
+                let res = handle.await.unwrap();
+                match res {
+                    Err(e) => {
+                        errors.push(e);
+                    }
+                    Ok(l0_create) => {
+                        l0_creates.push(l0_create);
+                    }
+                }
             }
-            let mut l0_create = pb::L0Create::new();
-            let (smallest_key, biggest_key) = l0_builder.smallest_biggest();
-            l0_create.set_id(l0_builder.get_fid());
-            l0_create.set_smallest(smallest_key.to_vec());
-            l0_create.set_biggest(biggest_key.to_vec());
-            tx.send(Ok(l0_create)).unwrap();
+            if !errors.is_empty() {
+                tx.send(Err(errors.pop().unwrap().into())).unwrap();
+            } else {
+                tx.send(Ok(l0_creates)).unwrap();
+            }
         });
     }
 }

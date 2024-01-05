@@ -73,7 +73,7 @@ command! {
             /// Assertions is a mechanism to check the constraint on the previous version of data
             /// that must be satisfied as long as data is consistent.
             assertion_level: AssertionLevel,
-            txn_file_chunks: Vec<u32>,
+            txn_file_chunks: Vec<u64>,
         }
 }
 

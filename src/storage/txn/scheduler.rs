@@ -550,7 +550,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .get(priority_tag)
             .inc();
 
-        let cmd = TxnFileCommand::try_from(cmd, self.inner.engine.as_ref().unwrap());
+        let engine = self.inner.engine.as_ref().unwrap().clone();
+        let (cmd, load_chunks) = TxnFileCommand::try_from(cmd, &engine);
+        if !load_chunks.is_empty() {
+            let cloned_sched = self.clone();
+            std::thread::spawn(move || {
+                let manager = engine.get_txn_chunk_manager();
+                for chunk_id in load_chunks {
+                    if let Err(err) = manager.prepare(chunk_id) {
+                        callback.execute(ProcessResult::Failed {
+                            err: StorageErrorInner::Other(box_err!(err)).into(),
+                        });
+                        return;
+                    }
+                }
+                cloned_sched.schedule_command(Some(cid), cmd, callback, prepared_latches);
+            });
+            return;
+        }
         let ts = cmd.ts().into_inner();
         let region_id = cmd.ctx().get_region_id();
         let mut task_slot = self.inner.get_task_slot(cid);

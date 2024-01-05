@@ -82,6 +82,9 @@ impl L0TableCore {
         let mut footer = L0Footer::default();
         let footer_buf = file.read(footer_off, L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
+        if footer.num_cfs as usize > NUM_CFS {
+            return Self::new_write_cf_only(file, cache, encryption_key);
+        }
         let cf_offs_off = footer_off - 4 * NUM_CFS as u64;
         let cf_offs_buf = file.read(cf_offs_off, 4 * NUM_CFS)?;
         let mut cf_offs = [0u32; NUM_CFS];
@@ -134,6 +137,33 @@ impl L0TableCore {
             smallest,
             biggest,
             total_blob_size,
+        }))
+    }
+
+    fn new_write_cf_only(
+        file: Arc<dyn File>,
+        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Option<Self>> {
+        let write_cf_tbl =
+            sstable::SsTable::new(file.clone(), cache.clone(), false, encryption_key.clone())?;
+        let version = write_cf_tbl.l0_version.unwrap();
+        let footer = L0Footer {
+            version,
+            num_cfs: NUM_CFS as u32,
+            magic: MAGIC_NUMBER,
+        };
+        let cfs: [Option<SsTable>; NUM_CFS] = [Some(write_cf_tbl.clone()), None, None];
+        Ok(Some(Self {
+            footer,
+            file,
+            cfs,
+            max_ts: write_cf_tbl.max_ts,
+            entries: write_cf_tbl.entries as u64,
+            kv_size: write_cf_tbl.kv_size,
+            smallest: write_cf_tbl.smallest().to_vec().into(),
+            biggest: write_cf_tbl.biggest().to_vec().into(),
+            total_blob_size: write_cf_tbl.total_blob_size(),
         }))
     }
 
@@ -238,6 +268,7 @@ pub struct L0Builder {
     version: u64,
     count: usize,
     fid: u64,
+    write_cf_only: bool,
 }
 
 impl L0Builder {
@@ -246,10 +277,12 @@ impl L0Builder {
         block_size: usize,
         version: u64,
         encryption_key: Option<EncryptionKey>,
+        compression_tp: u8,
+        write_cf_only: bool,
     ) -> Self {
         let mut builders = Vec::with_capacity(4);
         for _ in 0..NUM_CFS {
-            let builder = Builder::new(fid, block_size, NO_COMPRESSION, 0, encryption_key.clone());
+            let builder = Builder::new(fid, block_size, compression_tp, 0, encryption_key.clone());
             builders.push(builder);
         }
         Self {
@@ -257,6 +290,7 @@ impl L0Builder {
             version,
             count: 0,
             fid,
+            write_cf_only,
         }
     }
 
@@ -272,6 +306,13 @@ impl L0Builder {
     }
 
     pub fn finish(&mut self) -> Bytes {
+        if self.write_cf_only {
+            let write_cf_builder = &mut self.builders[0];
+            let mut buf = Vec::with_capacity(write_cf_builder.estimated_size());
+            write_cf_builder.set_l0_version(self.version);
+            let _ = write_cf_builder.finish(0, &mut buf);
+            return buf.into();
+        }
         let mut estimated_size = 0;
         for builder in &self.builders {
             estimated_size += builder.estimated_size();

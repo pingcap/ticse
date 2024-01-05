@@ -1,10 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
-use std::{
-    collections::{VecDeque},
-    usize,
-};
+use std::{collections::VecDeque, usize};
 
 use crossbeam::utils::CachePadded;
 use kvengine::table::txn_file::TxnFile;
@@ -154,8 +151,9 @@ impl Lock {
     pub fn hash(key: &Key) -> u64 {
         let raw_key = key.to_raw().unwrap();
         if let Some(keyspace_prefix) = api_version::ApiV2::get_keyspace_prefix(&raw_key) {
-            // TODO: it's possible different keyspace update the same key and block each other,
-            // we can add the keyspace_id along with key_hash to avoid it.
+            // TODO: it's possible different keyspace update the same key and block each
+            // other, we can add the keyspace_id along with key_hash to avoid
+            // it.
             farmhash::fingerprint64(&raw_key[keyspace_prefix.len()..])
         } else {
             farmhash::fingerprint64(&raw_key)

@@ -20,7 +20,7 @@ use kvengine::{
     UserMeta, ENCRYPTION_KEY, EXTRA_CF, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE,
     TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
 };
-use kvenginepb::TxnFileRefs;
+use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
     metapb,
     metapb::{PeerRole, Region},
@@ -1513,6 +1513,52 @@ impl Applier {
         }
     }
 
+    fn handle_prepare_txn_file(
+        &mut self,
+        ctx: &mut ApplyContext,
+        txn_file_ref: TxnFileRef,
+        entry_index: u64,
+    ) {
+        self.paused_apply_queue
+            .pause(entry_index, &format!("{} txn file", self.tag()));
+        let txn_chunk_manager = ctx.engine.get_txn_chunk_manager();
+        let router = ctx.router.clone().unwrap();
+        let id = self.region_id();
+        std::thread::spawn(move || {
+            tikv_util::set_current_region(id);
+            for chunk_id in txn_file_ref.chunk_ids {
+                txn_chunk_manager.prepare(chunk_id).unwrap();
+            }
+            router.send(id, PeerMsg::PrepareTxnFileResult(entry_index));
+        });
+    }
+
+    fn handle_resume_txn_file(&mut self, ctx: &mut ApplyContext, commit_index: u64) {
+        // Resume txn file would be stale after restore snapshot.
+        if self.apply_state.applied_index >= commit_index {
+            info!(
+                "{} ignore stale resume txn file, applied_index {}, commit_index {}",
+                self.tag(),
+                self.apply_state.applied_index,
+                commit_index
+            );
+            return;
+        }
+
+        if !self
+            .paused_apply_queue
+            .pick_unpause(commit_index, &format!("{} txn file", self.tag()))
+        {
+            panic!(
+                "{} txn file unpause seq {} not found",
+                self.tag(),
+                commit_index
+            )
+        }
+        self.resume_handle_apply(ctx);
+        self.apply_prepared_change_set(ctx);
+    }
+
     pub(crate) fn handle_msg(&mut self, ctx: &mut ApplyContext, msg: ApplyMsg) {
         if self.stopped {
             info!("{} skip apply msg {:?}", self.tag(), msg);
@@ -1561,6 +1607,12 @@ impl Applier {
             }
             ApplyMsg::PrepareRollbackMerge(initial_flush_seq) => {
                 self.handle_prepare_rollback_merge(ctx, initial_flush_seq);
+            }
+            ApplyMsg::PrepareTxnFile(txn_file_ref, commit_index) => {
+                self.handle_prepare_txn_file(ctx, txn_file_ref, commit_index);
+            }
+            ApplyMsg::ResumeTxnFile(commit_index) => {
+                self.handle_resume_txn_file(ctx, commit_index);
             }
         }
     }

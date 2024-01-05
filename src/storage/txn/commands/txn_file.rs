@@ -1,9 +1,12 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{cmp::Ordering, iter::Iterator as StdIterator, mem, ops::Deref};
+
+use api_version::ApiV2;
 use bytes::Bytes;
 use kvengine::{
-    table::txn_file::{TxnChunkId, TxnCtx, TxnFile, TxnFileId},
-    SnapAccess, UserMeta, LOCK_CF,
+    table::txn_file::{TxnCtx, TxnFile, TxnFileId, TxnFileIterator, OP_CHECK_NOT_EXIST, OP_INSERT},
+    Iterator, SnapAccess, UserMeta, LOCK_CF, WRITE_CF,
 };
 use kvenginepb::TxnFileRef;
 use kvproto::kvrpcpb::Context;
@@ -15,8 +18,8 @@ use crate::storage::{
     mvcc::{CloudReader, ErrorInner, TxnCommitRecord},
     txn::{
         commands::{
-            CommandExt, Prewrite, ReleasedLocks, ResponsePolicy, WriteCommand, WriteContext,
-            WriteResult,
+            CommandExt, Prewrite, ReleasedLocks, ResolveLock, ResolveLockReadPhase, ResponsePolicy,
+            WriteCommand, WriteContext, WriteResult,
         },
         Command, Lock,
     },
@@ -28,7 +31,7 @@ pub struct TxnFileCommand {
     modified: bool,
     pub lock_prefix: Option<txn_types::Lock>,
     pub txn_file: TxnFile,
-    pub inner_cmd: Box<Command>,
+    pub inner_cmd: Option<Box<Command>>,
 }
 
 impl TxnFileCommand {
@@ -45,7 +48,7 @@ impl TxnFileCommand {
             txn_file_ref, lock_prefix
         );
         Command::TxnFile(TxnFileCommand {
-            inner_cmd: Box::new(inner_cmd),
+            inner_cmd: Some(Box::new(inner_cmd)),
             modified: false,
             txn_file_ref,
             lock_prefix,
@@ -156,11 +159,29 @@ impl TxnFileCommand {
                     return Some(txn_file_ref);
                 }
             }
+            Command::ResolveLock(req) => {
+                if !req.txn_file_status.is_empty() {
+                    // If there are multiple txn file transactions to resolve, we resolve them one
+                    // by one until txn_file_status map is empty.
+                    let (txn_id, commit_ts) = req.txn_file_status.iter().next().unwrap();
+                    let mut txn_file_ref = TxnFileRef::new();
+                    txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
+                    txn_file_ref.set_start_ts(req.ts().into_inner());
+                    let user_meta = UserMeta::new(txn_id.into_inner(), commit_ts.into_inner());
+                    txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
+                    let chunk_ids = Self::get_region_txn_file_chunks(
+                        engine,
+                        req.get_ctx(),
+                        req.ts().into_inner(),
+                    );
+                    txn_file_ref.set_chunk_ids(chunk_ids);
+                    return Some(txn_file_ref);
+                }
+            }
             Command::AcquirePessimisticLock(_) => {}
             Command::AcquirePessimisticLockResumed(_) => {}
             Command::PrewritePessimistic(_) => {}
             Command::PessimisticRollback(_) => {}
-            Command::ResolveLock(_) => {}
             Command::Cleanup(_) => {}
             Command::CheckSecondaryLocks(_) => {}
             Command::ResolveLockReadPhase(_) => {}
@@ -176,25 +197,27 @@ impl TxnFileCommand {
         None
     }
 
-    pub fn try_from(cmd: Command, engine: &kvengine::Engine) -> Command {
+    pub(crate) fn try_from(cmd: Command, engine: &kvengine::Engine) -> (Command, Vec<u64>) {
         if let Some(txn_file_ref) = Self::try_build_txn_file_ref(&cmd, engine) {
             let txn_file_manager = engine.get_txn_chunk_manager();
+            if !txn_file_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+                return (cmd, txn_file_ref.get_chunk_ids().to_vec());
+            }
             let mut txn_chunks = vec![];
             let start_ts = txn_file_ref.start_ts;
             let user_meta = Bytes::copy_from_slice(&txn_file_ref.user_meta);
             let lock_val_prefix = Bytes::copy_from_slice(&txn_file_ref.lock_val_prefix);
             let txn_ctx = TxnCtx::new(user_meta, lock_val_prefix, 0, txn_file_ref.shard_ver);
             for &chunk_id in &txn_file_ref.chunk_ids {
-                let txn_chunk_id = TxnChunkId::new(start_ts, chunk_id);
-                txn_file_manager.prepare(txn_chunk_id).unwrap();
-                let bytes = txn_file_manager.get(txn_chunk_id).unwrap();
+                txn_file_manager.prepare(chunk_id).unwrap();
+                let bytes = txn_file_manager.get(chunk_id).unwrap();
                 txn_chunks.push((chunk_id, bytes));
             }
             let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
             let txn_file = TxnFile::new(txn_file_id, txn_chunks, txn_ctx);
-            return Self::new(cmd, txn_file_ref, txn_file);
+            return (Self::new(cmd, txn_file_ref, txn_file), vec![]);
         }
-        cmd
+        (cmd, vec![])
     }
 
     // if the txn file chunks not found, it's ok that we
@@ -202,7 +225,7 @@ impl TxnFileCommand {
         engine: &kvengine::Engine,
         ctx: &Context,
         start_ts: u64,
-    ) -> Vec<u32> {
+    ) -> Vec<u64> {
         let region_id = ctx.get_region_id();
         let snap = engine.get_snap_access(region_id);
         if snap.is_none() {
@@ -227,6 +250,50 @@ impl TxnFileCommand {
         None
     }
 
+    fn check_constraint(&self, snap_access: &SnapAccess) -> crate::storage::mvcc::Result<()> {
+        let mut txn_file_iter = TxnFileIterator::new(self.txn_file.clone(), false);
+        let (mut start_key, prefix_len) = if snap_access.get_keyspace_id() > 0 {
+            let prefix = ApiV2::get_keyspace_prefix(snap_access.get_start_key()).unwrap();
+            (prefix.to_vec(), prefix.len())
+        } else {
+            (vec![], 0)
+        };
+        let mut end_key = start_key.clone();
+        start_key.extend_from_slice(self.txn_file.smallest().deref());
+        end_key.extend_from_slice(self.txn_file.biggest().deref());
+        end_key.push(0);
+        let mut snap_iter =
+            snap_access.new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true);
+        snap_iter.set_range(start_key.into(), end_key.into());
+        txn_file_iter.rewind();
+        while txn_file_iter.valid() && snap_iter.valid() {
+            let txn_key = txn_file_iter.key();
+            let snap_key = snap_iter.key();
+            let txn_op = txn_file_iter.get_op();
+            match &snap_key[prefix_len..].cmp(txn_key.deref()) {
+                Ordering::Less => {
+                    snap_iter.next();
+                }
+                Ordering::Equal => {
+                    if !snap_iter.val().is_empty()
+                        && (txn_op == OP_INSERT || txn_op == OP_CHECK_NOT_EXIST)
+                    {
+                        return Err(ErrorInner::AlreadyExist {
+                            key: snap_iter.key().to_vec(),
+                        }
+                        .into());
+                    }
+                    snap_iter.next();
+                    txn_file_iter.next();
+                }
+                Ordering::Greater => {
+                    txn_file_iter.next();
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn process_prewrite(
         &mut self,
         snap_access: &SnapAccess,
@@ -239,6 +306,9 @@ impl TxnFileCommand {
             // already locked, do not modify.
         } else {
             self.modified = true;
+        }
+        if self.txn_file.get_inserts() + self.txn_file.get_check_not_exists() > 0 {
+            self.check_constraint(snap_access)?;
         }
         if let Some((key, conflict_um)) = self.get_conflict_write(snap_access) {
             return Err(ErrorInner::WriteConflict {
@@ -442,7 +512,7 @@ impl TxnFileCommand {
         })
     }
 
-    fn process_resolve_lock(
+    fn process_resolve_txn_lock(
         &mut self,
         snap_access: &SnapAccess,
         commit_ts: TimeStamp,
@@ -453,17 +523,47 @@ impl TxnFileCommand {
         self.process_commit(snap_access, commit_ts)?;
         Ok(ProcessResult::Res)
     }
+
+    fn process_resolve_lock(
+        &mut self,
+        snap_access: &SnapAccess,
+        mut resolve_lock: ResolveLock,
+    ) -> crate::storage::mvcc::Result<ProcessResult> {
+        let um = UserMeta::from_slice(self.txn_file_ref.get_user_meta());
+        self.process_resolve_txn_lock(snap_access, um.commit_ts.into())?;
+        resolve_lock.txn_file_status.remove(&self.ts());
+        if resolve_lock.txn_file_status.is_empty() && resolve_lock.txn_status.is_empty() {
+            // All locks are resolved.
+            return Ok(ProcessResult::Res);
+        }
+        if resolve_lock.txn_file_status.is_empty() {
+            // Only non-txn-file locks.
+            let next_cmd = ResolveLockReadPhase {
+                ctx: resolve_lock.ctx.clone(),
+                deadline: resolve_lock.deadline,
+                txn_status: resolve_lock.txn_status,
+                scan_key: None,
+            };
+            return Ok(ProcessResult::NextCommand {
+                cmd: Command::ResolveLockReadPhase(next_cmd),
+            });
+        }
+        // More locks to resolve,
+        Ok(ProcessResult::NextCommand {
+            cmd: Command::ResolveLock(resolve_lock),
+        })
+    }
 }
 
 impl CommandExt for TxnFileCommand {
     fn get_ctx(&self) -> &crate::storage::Context {
-        self.inner_cmd.ctx()
+        self.inner_cmd.as_ref().unwrap().ctx()
     }
     fn get_ctx_mut(&mut self) -> &mut crate::storage::Context {
-        self.inner_cmd.ctx_mut()
+        self.inner_cmd.as_mut().unwrap().ctx_mut()
     }
     fn deadline(&self) -> ::tikv_util::deadline::Deadline {
-        self.inner_cmd.deadline()
+        self.inner_cmd.as_ref().unwrap().deadline()
     }
     tag!(txn_file);
 
@@ -479,7 +579,7 @@ impl CommandExt for TxnFileCommand {
         Lock {
             required_hashes: vec![],
             owned_count: 0,
-            region_id: self.inner_cmd.ctx().region_id,
+            region_id: self.inner_cmd.as_ref().unwrap().ctx().region_id,
             start_ts: self.txn_file_ref.start_ts,
             checked_txn_cid: 0,
             txn_file: Some(self.txn_file.clone()),
@@ -497,7 +597,9 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
     ) -> crate::storage::txn::Result<WriteResult> {
         let snap = snapshot.get_kvengine_snap().unwrap();
         let modified = false;
-        let pr = match &*self.inner_cmd {
+        let cmd = mem::take(&mut self.inner_cmd).unwrap();
+        let ctx = cmd.ctx().clone();
+        let pr = match *cmd {
             Command::Prewrite(_) => self.process_prewrite(snap)?,
             Command::Commit(commit) => self.process_commit(snap, commit.commit_ts)?,
             Command::Rollback(_) => self.process_rollback(snap)?,
@@ -505,17 +607,15 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
                 let primary_key = txn_heartbeat.primary_key.to_raw().unwrap();
                 self.process_txn_heartbeat(snap, primary_key, txn_heartbeat.advise_ttl)?
             }
-            Command::CheckTxnStatus(check_txn_status) => {
-                let primary_key = check_txn_status.primary_key.clone();
-                self.process_check_txn_status(
-                    snap,
-                    primary_key,
-                    check_txn_status.current_ts,
-                    check_txn_status.caller_start_ts,
-                )?
-            }
+            Command::CheckTxnStatus(check_txn_status) => self.process_check_txn_status(
+                snap,
+                check_txn_status.primary_key,
+                check_txn_status.current_ts,
+                check_txn_status.caller_start_ts,
+            )?,
+            Command::ResolveLock(resolve) => self.process_resolve_lock(snap, resolve)?,
             Command::ResolveLockLite(resolve) => {
-                self.process_resolve_lock(snap, resolve.commit_ts)?
+                self.process_resolve_txn_lock(snap, resolve.commit_ts)?
             }
             _ => {
                 return Err(box_err!("unsupported txn file command"));
@@ -526,7 +626,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
             write_data.txn_file = Some(self.txn_file_ref.clone());
         }
         let result = WriteResult {
-            ctx: self.get_ctx().clone(),
+            ctx,
             to_be_write: write_data,
             rows: 1,
             pr,
@@ -545,7 +645,10 @@ impl std::fmt::Display for TxnFileCommand {
             f,
             "kv::command::txn_file {:?} {:?}",
             self.txn_file_ref,
-            self.inner_cmd.to_string(),
+            self.inner_cmd
+                .as_ref()
+                .map(|cmd| cmd.to_string())
+                .unwrap_or_default(),
         )
     }
 }
