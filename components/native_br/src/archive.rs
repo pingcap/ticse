@@ -124,7 +124,7 @@ pub fn archive_with_cfg(config: ArchiveConfig) {
         end_archive_date,
         None,
     ) {
-        error!("failed to archive cluster backup, err {:?}", e)
+        panic!("failed to archive cluster backup, err {:?}", e)
     }
 }
 
@@ -331,7 +331,12 @@ fn get_cluster_backup_keyspace_ids(cluster_backup: &ClusterBackupMeta) -> Vec<u3
             keyspace_meta.clear();
             let res = keyspace_meta.merge_from_bytes(v);
             if res.is_ok() && keyspace_meta.state == KeyspaceState::Enabled {
-                keyspace_ids.push(keyspace_meta.id);
+                if keyspace_meta.id == 0 {
+                    // The default keyspace does not have a specified keyspace prefix.
+                    info!("skip default keyspace id");
+                } else {
+                    keyspace_ids.push(keyspace_meta.id);
+                }
             }
         }
     }
