@@ -87,15 +87,13 @@ pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64
 
 pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: Duration) {
     if !name.is_empty() {
-        error!("Don't support non-empty name for incremental backup.");
-        return;
+        panic!("Don't support non-empty name for incremental backup.");
     }
 
     if interval.is_zero() {
-        error!(
+        panic!(
             "Interval must be positive for incremental backup. Use full or lightweight instead to backup once."
         );
-        return;
     }
 
     let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -147,7 +145,7 @@ pub fn execute_full_backup(config: BackupConfig, name: String) {
     // TODO: Set safepoint before backup and delete it after backup.
     let pd_client = create_pd_client(&config.security, &config.pd);
     if let Err(e) = backup_cluster(config, BackupType::Full, name, &pd_client, None) {
-        error!("Full backup fail, {:?}", e)
+        panic!("Full backup fail, {:?}", e)
     }
 }
 
@@ -158,7 +156,7 @@ pub fn execute_lightweight_backup(config: BackupConfig, name: String, interval: 
     // Once lightweight backup.
     if interval.is_zero() {
         if let Err(e) = backup_cluster(config, BackupType::Lightweight, name, &pd_client, None) {
-            error!("lightweight backup fail, {:?}", e)
+            panic!("lightweight backup fail, {:?}", e)
         }
         return;
     }
