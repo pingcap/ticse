@@ -19,6 +19,7 @@ kvengine = { path = "../kvengine" }
 kvenginepb = { path = "../../components/kvenginepb" }
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
 lazy_static = { version = "1.4", features = [] }
+md5 = { version = "0.7.0", features = [] }
 pd_client = { path = "../pd_client" }
 protobuf = "2.8"
 rfstore = { path = "../rfstore" }
@@ -37,4 +38,3 @@ tidb_query_datatype = { path = "../tidb_query_datatype" }
 tikv-client = { workspace = true }
 tikv_util = { path = "../tikv_util" }
 tokio = { version = "1.12", features = ["full"] }
-md5 = { version = "0.7.0", features = [] }

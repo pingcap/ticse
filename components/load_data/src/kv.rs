@@ -11,7 +11,6 @@ use bytes::Bytes;
 use encryption::DecrypterReader;
 use kvengine::{table::Value, UserMeta};
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::info;
 
 use crate::{check_point_storage::ReaderOffset, error::Error};
 
@@ -39,7 +38,13 @@ pub struct KvPairsReader {
 }
 
 impl KvPairsReader {
-    pub fn new(start_ts: u64, commit_ts: u64, count: usize, reader: DecrypterReader<File>, path: PathBuf) -> Self {
+    pub fn new(
+        start_ts: u64,
+        commit_ts: u64,
+        count: usize,
+        reader: DecrypterReader<File>,
+        path: PathBuf,
+    ) -> Self {
         let buf_reader = BufReader::with_capacity(64 * 1024, reader);
         let um = UserMeta::new(start_ts, commit_ts);
         let val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
@@ -54,8 +59,6 @@ impl KvPairsReader {
             file_path: path,
         }
     }
-
-
 
     pub fn new_reader_by_idx(
         start_ts: u64,
@@ -111,11 +114,11 @@ impl KvPairsReader {
     }
 
     pub fn get_idx(&self) -> usize {
-        return self.idx;
+        self.idx
     }
 
     pub fn get_offset(&mut self) -> u64 {
-        return self.buf_reader.stream_position().unwrap();
+        self.buf_reader.stream_position().unwrap()
     }
 
     pub fn get_file_path(&self) -> PathBuf {
@@ -143,6 +146,8 @@ pub struct MergeIterator {
     pub(crate) duplicated_entries: Vec<DuplicateEntry>,
     pub(crate) duplicated_entries_size: usize,
     last_dup_entry_key: Vec<u8>,
+    reader_offset_map:
+        HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -168,6 +173,7 @@ impl MergeIterator {
             duplicated_entries: vec![],
             duplicated_entries_size: 0,
             last_dup_entry_key: vec![],
+            reader_offset_map: HashMap::new(),
         };
         it.init_heap();
         it.prev_key = it.key().to_vec();
@@ -229,23 +235,24 @@ impl MergeIterator {
         }
     }
 
-    pub fn get_readers_offset(
-        &mut self,
-    ) -> HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */> {
+    pub fn update_readers_offset(&mut self) {
         let mut reader_offset_map: HashMap<
             PathBuf,      // local_file_path
             ReaderOffset, // reader_offset
         > = HashMap::new();
         for reader in self.heap.iter_mut() {
-
             let reader_offset = ReaderOffset {
                 idx: reader.get_idx(),
                 position: reader.get_offset(),
             };
-            info!("[test-yjy]reader.file_path:{:?}",reader.file_path.clone());
             reader_offset_map.insert(reader.file_path.clone(), reader_offset);
         }
-        return reader_offset_map;
+        self.reader_offset_map = reader_offset_map.clone();
+    }
+    pub fn get_readers_offset(
+        &mut self,
+    ) -> HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */> {
+        self.reader_offset_map.clone()
     }
 
     pub fn next_maybe_dup(&mut self) -> crate::Result<bool> {
@@ -301,7 +308,7 @@ impl MergeIterator {
 
 #[cfg(test)]
 mod tests {
-    use std::{fmt::format, fs, io::Write, path::PathBuf};
+    use std::{fs, io::Write, path::PathBuf};
 
     use bytes::{Buf, BufMut};
     use encryption::{EncrypterWriter, Iv};
@@ -315,23 +322,20 @@ mod tests {
         let (method, key) = (EncryptionMethod::Plaintext, "".as_bytes());
         let iv = Iv::Empty;
         let kv_count = 100;
-        let expectIdx = 20;
+        let expect_idx = 20;
 
         // Write file.
         write_file(path.clone(), method, key, iv, kv_count);
         // Read file from beginning and get idx.
         let file = fs::File::open(path.clone()).unwrap();
         let file_reader = DecrypterReader::new(file, method, key, iv).unwrap();
-        let mut kv_reader = KvPairsReader::new(1_u64, 1_u64, kv_count, file_reader, path.clone());
+        let kv_reader = KvPairsReader::new(1_u64, 1_u64, kv_count, file_reader, path.clone());
 
         // Read part of file.
         let reader = &mut Box::new(kv_reader);
 
-        for i in 0..expectIdx {
+        for _i in 0..expect_idx {
             reader.next();
-            let k1 = reader.key();
-            let idx = reader.get_idx();
-            let offset = reader.get_offset();
         }
 
         // Get reader offset.
@@ -352,7 +356,7 @@ mod tests {
             file_reader2,
             idx,
             offset,
-            path.clone(),
+            path,
         );
 
         let reader2 = &mut Box::new(kv_reader2);

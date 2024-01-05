@@ -3,15 +3,14 @@
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
+    fs::File,
+    io::{BufReader, Read, Write},
     mem,
     ops::Deref,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
-use std::fs::File;
-use std::io::{BufReader, Read};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
@@ -773,7 +772,7 @@ impl LoadTaskWorker {
         }
     }
 
-    fn get_file_md5( &self,path: &str) {
+    fn get_file_md5(&self, path: &str) {
         // 打开文件
         let file = File::open(path).expect("无法打开文件");
 
@@ -791,10 +790,6 @@ impl LoadTaskWorker {
 
             md5_context.consume(&buffer[..read_size]);
         }
-
-        let md5_str=format!("{:x}", md5_context.compute());
-        info!("[test-yjy] file:{},md5_str:{}",path.clone(),md5_str);
-
     }
 
     fn reload_reader(
@@ -822,7 +817,10 @@ impl LoadTaskWorker {
 
         let reader = DecrypterReader::new(file, method, key, iv).unwrap();
         if let Some(offset) = reader_offset {
-            info!("[test-yjy] KvPairsReader::new_reader_by_idx");
+            info!(
+                "[test-yjy] KvPairsReader::new_reader_by_idx,offset.idx:{},offset.position:{}",
+                offset.idx, offset.position
+            );
             KvPairsReader::new_reader_by_idx(
                 task_ctx.clone().start_ts,
                 task_ctx.clone().commit_ts,
@@ -877,7 +875,7 @@ impl LoadTaskWorker {
             //     sst_metas = check_point_store_guard.get_sst_meta();
             // }
 
-            info!("[test-yjy] sst_metas:{}",sst_metas.len());
+            info!("[test-yjy] sst_metas:{}", sst_metas.len());
             let res = self.ingest(
                 sst_metas,
                 check_point_store_guard
@@ -1031,11 +1029,9 @@ impl LoadTaskWorker {
                         sst_metas.push(sst_meta.clone());
 
                         let readers_offset = merge_iter.get_readers_offset();
-                        info!("[test-yjy]sst_metas push01:{:?}", readers_offset.clone());
                         check_point_store_guard
                             .update_sst_building_info(readers_offset.clone(), sst_meta.clone())?;
                         self.scheduler.add_created_files_count();
-                        std::thread::sleep(Duration::from_secs(1))
                     }
                 }
             }
@@ -1087,7 +1083,13 @@ impl LoadTaskWorker {
         self.ctx.runtime.spawn(async move {
             let size = mem::size_of_val(&batch);
 
-            info!("{} start build sst file {},batch_size:{},batch_len:{}", task_id, file_id,size,batch.clone().len());
+            info!(
+                "{} start build sst file {},batch_size:{},batch_len:{}",
+                task_id,
+                file_id,
+                size,
+                batch.clone().len()
+            );
             let mut builder = Builder::new(
                 file_id,
                 block_size,
@@ -1147,6 +1149,12 @@ impl LoadTaskWorker {
             let val = merge_iter.value();
             let val_len = val.len();
             if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
+                info!(
+                    "[test-yjy] read_batch return 01.buf.len():{},key_len:{},val_len:{}",
+                    buf.len(),
+                    key_len,
+                    val_len
+                );
                 return Ok(buf);
             }
             let table_id = if key.starts_with(table::TABLE_PREFIX) {
@@ -1155,6 +1163,7 @@ impl LoadTaskWorker {
                 table::decode_table_id(&key[KEYSPACE_PREFIX_LEN..]).unwrap()
             };
             if pre_table_id != 0 && pre_table_id != table_id {
+                info!("[test-yjy] read_batch return 02");
                 return Ok(buf);
             }
             pre_table_id = table_id;
@@ -1162,6 +1171,7 @@ impl LoadTaskWorker {
             buf.extend_from_slice(key);
             buf.put_u32_le(val_len as u32);
             buf.extend_from_slice(val);
+            merge_iter.update_readers_offset();
             merge_iter.next()?;
         }
         Ok(buf)
@@ -1433,8 +1443,8 @@ impl LoadTaskWorker {
         //     .clean_check_point_data();
         //
         // if let Err(err) = fs::remove_dir_all(&self.task_dir) {
-        //     error!("failed to remove task {}, {:?}", self.task_ctx.task_id, err);
-        // } else {
+        //     error!("failed to remove task {}, {:?}", self.task_ctx.task_id,
+        // err); } else {
         //     info!("removed local files for task {}", self.task_ctx.task_id);
         // }
     }
@@ -1723,7 +1733,7 @@ fn flush_to_local_file(
         task_ctx.commit_ts,
         kv_pairs.len(),
         reader,
-        path.clone(),
+        path,
     ))
 }
 
