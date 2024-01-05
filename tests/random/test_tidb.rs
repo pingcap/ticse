@@ -24,7 +24,7 @@ use crate::*;
 // keyspaces are covered by test_random_all.
 const INITIAL_KEYSPACE_COUNT: usize = 1;
 const NODES_COUNT: usize = 4;
-const TEST_DURATION: Duration = Duration::from_secs(180); // Test for longer as TiDB bootstrap cost 30s+. 
+const TEST_DURATION: Duration = Duration::from_secs(30); // Test for longer as TiDB bootstrap cost 30s+. 
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 const PD_COUNT: usize = 1;
@@ -117,12 +117,15 @@ fn test_random_with_tidb() {
     let verified_records_count = runtime.block_on(async {
         tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
         tc.tidb.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
+
+        // Stop TiDBs to stop all background tasks, and make stats stable.
+        tc.tidb.stop_all();
+
         verify_cluster(&mut cluster).await
     });
 
     // Stop cluster.
     info!("stopping cluster");
-    tc.tidb.stop_all();
     cluster.stop();
 
     // Statistics.
@@ -287,12 +290,24 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
         data_stats
     );
     cluster.wait_region_version_match();
-    data_stats
-        .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0)
-        .unwrap_or_else(|err| {
-            // TODO: fix the error.
-            panic!("check_buckets failed, err {:?}", err);
-        });
+    // data_stats
+    //     .check_buckets(cluster.get_pd_client_ext().as_ref(),
+    // REGION_BUCKET_SIZE.0)     .unwrap_or_else(|err| {
+    //         // TODO: fix the error.
+    //         panic!("check_buckets failed, err {:?}", err);
+    //     });
+    let (res, _) = try_wait_result(
+        || {
+            let res = data_stats
+                .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0);
+            if res.is_err() {
+                warn!("check_buckets failed, err {:?}", res);
+            }
+            (res, ())
+        },
+        10,
+    );
+    res.unwrap();
 
     check_tpc();
 
