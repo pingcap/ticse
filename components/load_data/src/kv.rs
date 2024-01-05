@@ -11,6 +11,7 @@ use bytes::Bytes;
 use encryption::DecrypterReader;
 use kvengine::{table::Value, UserMeta};
 use serde_derive::{Deserialize, Serialize};
+use tikv_util::info;
 
 use crate::{check_point_storage::ReaderOffset, error::Error};
 
@@ -38,7 +39,7 @@ pub struct KvPairsReader {
 }
 
 impl KvPairsReader {
-    pub fn new(start_ts: u64, commit_ts: u64, count: usize, reader: DecrypterReader<File>) -> Self {
+    pub fn new(start_ts: u64, commit_ts: u64, count: usize, reader: DecrypterReader<File>, path: PathBuf) -> Self {
         let buf_reader = BufReader::with_capacity(64 * 1024, reader);
         let um = UserMeta::new(start_ts, commit_ts);
         let val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
@@ -50,9 +51,11 @@ impl KvPairsReader {
             count,
             idx: 0,
             buf_reader,
-            file_path: Default::default(),
+            file_path: path,
         }
     }
+
+
 
     pub fn new_reader_by_idx(
         start_ts: u64,
@@ -95,7 +98,7 @@ impl KvPairsReader {
         let mut key_len_buf = [0u8; 2];
         self.buf_reader.read_exact(&mut key_len_buf[..]).unwrap();
         let key_len = u16::from_le_bytes(key_len_buf);
-        println!("[test-yjy]key_len:{}", key_len);
+        // println!("[test-yjy]key_len:{}", key_len);
         self.key_buf.resize(key_len as usize, 0);
         self.buf_reader.read_exact(&mut self.key_buf[..]).unwrap();
         let mut val_len_buf = [0u8; 4];
@@ -234,10 +237,12 @@ impl MergeIterator {
             ReaderOffset, // reader_offset
         > = HashMap::new();
         for reader in self.heap.iter_mut() {
+
             let reader_offset = ReaderOffset {
                 idx: reader.get_idx(),
                 position: reader.get_offset(),
             };
+            info!("[test-yjy]reader.file_path:{:?}",reader.file_path.clone());
             reader_offset_map.insert(reader.file_path.clone(), reader_offset);
         }
         return reader_offset_map;
@@ -317,7 +322,7 @@ mod tests {
         // Read file from beginning and get idx.
         let file = fs::File::open(path.clone()).unwrap();
         let file_reader = DecrypterReader::new(file, method, key, iv).unwrap();
-        let mut kv_reader = KvPairsReader::new(1_u64, 1_u64, kv_count, file_reader);
+        let mut kv_reader = KvPairsReader::new(1_u64, 1_u64, kv_count, file_reader, path.clone());
 
         // Read part of file.
         let reader = &mut Box::new(kv_reader);
@@ -347,7 +352,7 @@ mod tests {
             file_reader2,
             idx,
             offset,
-            path,
+            path.clone(),
         );
 
         let reader2 = &mut Box::new(kv_reader2);

@@ -3748,6 +3748,7 @@ dependencies = [
  "kvenginepb",
  "kvproto",
  "lazy_static",
+ "md5",
  "pd_client",
  "protobuf",
  "rfstore",
