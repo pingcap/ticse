@@ -95,7 +95,8 @@ pub(crate) fn spawn_backup(
             // See https://github.com/tidbcloud/cloud-storage-engine/issues/1094.
             let shared_guard = guard.downgrade();
 
-            let do_lightweight_backup = keyspace_id % 2 == 0;
+            // let do_lightweight_backup = keyspace_id % 2 == 0;
+            let do_lightweight_backup = true;
 
             if do_lightweight_backup {
                 info!("spawn lightweight backup");
