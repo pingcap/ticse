@@ -151,12 +151,13 @@ impl<'a> VectorFloat32Ref<'a> {
             norma += va[i].0 * va[i].0;
             normb += vb[i].0 * vb[i].0;
         }
-        let similarity = (distance as f64) / (norma as f64).sqrt() * (normb as f64).sqrt();
+        let similarity = (distance as f64) / ((norma as f64).sqrt() * (normb as f64).sqrt());
         if similarity.is_nan() {
             // Divide by zero
             return Ok(std::f64::NAN);
         }
-        let similarity = similarity.min(1.0).max(-1.0);
+        let similarity = similarity.clamp(-1.0, 1.0);
+
         Ok(1.0 - similarity)
     }
 
