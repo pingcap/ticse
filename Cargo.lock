@@ -8186,7 +8186,7 @@ dependencies = [
 [[package]]
 name = "tipb"
 version = "0.0.1"
-source = "git+https://github.com/pingcap/tipb.git#955fbdc879517f16b7a2f5967f143b92a6ab03dd"
+source = "git+https://github.com/pingcap/tipb.git?branch=wenxuan/vector#b9a18051c2d0d9b33474a1eb62f4cc8e56729ae8"
 dependencies = [
  "futures 0.3.28",
  "grpcio",

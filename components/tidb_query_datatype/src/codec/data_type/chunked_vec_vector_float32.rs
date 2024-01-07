@@ -1,7 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use super::{bit_vec::BitVec, ChunkRef, ChunkedVec, VectorFloat32, VectorFloat32Ref, UnsafeRefInto};
-use crate::impl_chunked_vec_common;
+use crate::{impl_chunked_vec_common, codec::mysql::{VectorFloat32Decoder, VectorFloat32Encoder}};
 
 /// A vector storing `Option<VectorFloat32>` with a compact layout.
 ///
@@ -24,8 +24,13 @@ impl ChunkedVecVectorFloat32 {
     pub fn get(&self, idx: usize) -> Option<VectorFloat32Ref<'_>> {
         assert!(idx < self.len());
         if self.bitmap.get(idx) {
-            let sliced_data = &self.data[self.var_offset[idx]..self.var_offset[idx + 1]];
-            Some(VectorFloat32Ref::new(sliced_data))
+            let mut sliced_data = &self.data[self.var_offset[idx]..self.var_offset[idx + 1]];
+            let v = sliced_data.read_vector_float32_ref().unwrap();
+            unsafe {
+                // Cast away lifetime. We are actually referencing &self.
+                let v2 = std::mem::transmute(v);
+                Some(v2)
+            }
         } else {
             None
         }
@@ -45,9 +50,9 @@ impl ChunkedVec<VectorFloat32> for ChunkedVecVectorFloat32 {
     }
 
     #[inline]
-    fn push_data(&mut self, mut value: VectorFloat32) {
+    fn push_data(&mut self, value: VectorFloat32) {
         self.bitmap.push(true);
-        self.data.append(&mut value.value);
+        self.data.write_vector_float32(value.as_ref()).unwrap();
         self.var_offset.push(self.data.len());
         self.length += 1;
     }
