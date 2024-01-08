@@ -575,7 +575,12 @@ impl Client {
                     .inc();
                 return Ok(());
             }
-            Ok(Some(tuple)) => tuple,
+            Ok(Some(tuple)) => {
+                PD_RECONNECT_COUNTER_VEC
+                    .with_label_values(&["success"])
+                    .inc();
+                tuple
+            }
         };
 
         fail_point!("pd_client_reconnect", |_| Ok(()));
@@ -778,13 +783,13 @@ impl PdConnector {
 
         match members {
             Some(members) => {
-                let (pd_client, target_info, members, tso) = self
+                let res = self
                     .reconnect_pd(members, true, true, cfg.enable_forwarding, build_tso)
                     .await?
                     .unwrap();
                 info!("all PD endpoints are consistent"; "endpoints" => ?cfg.endpoints);
 
-                Ok((pd_client, target_info, members, tso))
+                Ok(res)
             }
             _ => Err(box_err!("PD cluster failed to respond")),
         }

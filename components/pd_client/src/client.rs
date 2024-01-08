@@ -174,6 +174,7 @@ impl RpcClient {
                         while let Some(cli) = client.upgrade() {
                             let closed_fut = cli.inner.rl().tso.closed();
                             closed_fut.await;
+                            info!("TSO stream is closed, reconnect to PD");
                             while let Err(e) = cli.reconnect(true).await {
                                 warn!("failed to update PD client"; "error"=> ?e);
                                 let _ = GLOBAL_TIMER_HANDLE
@@ -194,6 +195,7 @@ impl RpcClient {
                                 if tso_exists {
                                     let closed_fut = cli.new_tso.rl().as_ref().unwrap().closed();
                                     closed_fut.await;
+                                    info!("Legacy TSO stream is closed, reconnect to PD");
                                 }
                                 // Try to build the new tso. If build failure, just update the
                                 // client new_tso to None and wait for retry.
