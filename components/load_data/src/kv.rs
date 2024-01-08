@@ -12,7 +12,7 @@ use encryption::DecrypterReader;
 use kvengine::{table::Value, UserMeta};
 use serde_derive::{Deserialize, Serialize};
 
-use crate::{check_point_storage::ReaderOffset, error::Error};
+use crate::{check_point_storage::LocalFileReaderOffset, error::Error};
 
 const MAX_DUP_SIZE: usize = 64 * 1024 * 1024;
 
@@ -147,7 +147,7 @@ pub struct MergeIterator {
     pub(crate) duplicated_entries_size: usize,
     last_dup_entry_key: Vec<u8>,
     reader_offset_map:
-        HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */>,
+        HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -237,11 +237,11 @@ impl MergeIterator {
 
     pub fn update_readers_offset(&mut self) {
         let mut reader_offset_map: HashMap<
-            PathBuf,      // local_file_path
-            ReaderOffset, // reader_offset
+            PathBuf,               // local_file_path
+            LocalFileReaderOffset, // reader_offset
         > = HashMap::new();
         for reader in self.heap.iter_mut() {
-            let reader_offset = ReaderOffset {
+            let reader_offset = LocalFileReaderOffset {
                 idx: reader.get_idx(),
                 position: reader.get_offset(),
             };
@@ -251,7 +251,7 @@ impl MergeIterator {
     }
     pub fn get_readers_offset(
         &mut self,
-    ) -> HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */> {
+    ) -> HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */> {
         self.reader_offset_map.clone()
     }
 

@@ -44,7 +44,7 @@ use tikv_util::{
 use crate::{
     check_point_storage::{
         LoadDataCheckPointCtx, LoadDataWorkerState, LocalFileCheckPointStorage, LocalFileInfo,
-        ReaderOffset,
+        LocalFileReaderOffset,
     },
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
@@ -838,7 +838,7 @@ impl LoadTaskWorker {
         &self,
         local_file_info: &LocalFileInfo,
         task_ctx: TaskContext,
-        reader_offset: Option<&ReaderOffset>,
+        reader_offset: Option<&LocalFileReaderOffset>,
     ) -> KvPairsReader {
         let file = fs::File::open(local_file_info.clone().path).unwrap();
 

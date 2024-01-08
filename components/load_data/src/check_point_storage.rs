@@ -100,10 +100,10 @@ pub struct LoadDataCheckPointCtx {
 
     tmp_sst_building_info_list: HashMap<
         u64, // sst_file_id
-        HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */>,
+        HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */>,
     >,
     latest_reader_offset_map:
-        HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */>,
+        HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -111,11 +111,11 @@ pub struct SstBuildiingInfo {
     // just store the last sst building info.
     pub sst_file_id: u64,
     pub reader_offset_map:
-        HashMap<PathBuf /* local_file_path */, ReaderOffset /* reader_offset */>,
+        HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq)]
-pub struct ReaderOffset {
+pub struct LocalFileReaderOffset {
     pub idx: usize,
     pub position: u64,
 }
@@ -346,8 +346,8 @@ impl LocalFileCheckPointStorage {
     pub fn update_finished_sst_build_info(
         &mut self,
         reader_offset_map: HashMap<
-            PathBuf,      // local_file_path
-            ReaderOffset, // reader_offset
+            PathBuf,               // local_file_path
+            LocalFileReaderOffset, // reader_offset
         >,
         sst_meta: SstMeta,
     ) -> Result<()> {
@@ -365,8 +365,8 @@ impl LocalFileCheckPointStorage {
         &mut self,
         sst_file_id: u64,
         reader_offset_map: HashMap<
-            PathBuf,      // local_file_path
-            ReaderOffset, // reader_offset
+            PathBuf,               // local_file_path
+            LocalFileReaderOffset, // reader_offset
         >,
     ) -> Result<()> {
         self.check_point_ctx
@@ -376,13 +376,13 @@ impl LocalFileCheckPointStorage {
         Ok(())
     }
 
-    pub fn get_latest_reader_offset_map(&mut self) -> HashMap<PathBuf, ReaderOffset> {
+    pub fn get_latest_reader_offset_map(&mut self) -> HashMap<PathBuf, LocalFileReaderOffset> {
         self.check_point_ctx.latest_reader_offset_map.clone()
     }
 
     pub fn get_tmp_sst_building_info_list(
         &mut self,
-    ) -> HashMap<u64, HashMap<PathBuf, ReaderOffset>> {
+    ) -> HashMap<u64, HashMap<PathBuf, LocalFileReaderOffset>> {
         self.check_point_ctx.tmp_sst_building_info_list.clone()
     }
 
