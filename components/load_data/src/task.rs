@@ -756,9 +756,9 @@ impl LoadTaskWorker {
         &mut self,
         check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
         check_point_ctx: LoadDataCheckPointCtx,
-    ) {
+    ) -> Result<()> {
         let paths = check_point_ctx.get_local_file_infos();
-        let reader_offset_map = check_point_store_guard.get_sst_building_info();
+        let reader_offset_map = check_point_store_guard.get_latest_reader_offset_map();
         self.sst_metas = check_point_store_guard.get_sst_meta();
         for local_file_info in paths.iter() {
             let path = local_file_info.path.clone();
@@ -770,6 +770,48 @@ impl LoadTaskWorker {
             );
             self.readers.push(reader);
         }
+
+        // rebuild sst.
+        // If we expect to generate sst1,sst2, sst3.
+        // However, after sst1 and sst3 are successfully built, the worker restarts, but
+        // sst2 is not successfully built yet. sst2 need rebuild after restart
+        // worker.
+        let tmp_sst_building_info_list = check_point_store_guard.get_tmp_sst_building_info_list();
+        let latest_map = check_point_store_guard.get_latest_reader_offset_map();
+        for (sst_file_id, reader_offset_map) in tmp_sst_building_info_list.iter() {
+            if *reader_offset_map == latest_map {
+                break;
+            }
+            let mut readers = vec![];
+            for local_file_info in paths.iter() {
+                let path = local_file_info.path.clone();
+                let reader = self.reload_reader(
+                    local_file_info,
+                    self.task_ctx.clone(),
+                    reader_offset_map.get(&path),
+                );
+                readers.push(reader);
+            }
+            self.rebuild_specified_sst(check_point_store_guard, sst_file_id, readers)?;
+        }
+        Ok(())
+    }
+
+    fn rebuild_specified_sst(
+        &mut self,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
+        sst_file_id: &u64,
+        readers: Vec<KvPairsReader>,
+    ) -> Result<()> {
+        // sst id, readers
+        let compression_type = check_point_store_guard.check_point_ctx.get_compression();
+        info!("[test-yjy] rebuild_specified_sst:{}", sst_file_id);
+        self.internal_build_sst(
+            check_point_store_guard,
+            compression_type,
+            Some(sst_file_id),
+            readers,
+        )
     }
 
     fn get_file_md5(&self, path: &str) {
@@ -852,7 +894,7 @@ impl LoadTaskWorker {
         // before build. TODO: remove it after all remote backend upgraded.
         self.flush(&mut check_point_store_guard)?;
 
-        let mut sst_metas = self.sst_metas.clone();
+        let sst_metas = self.sst_metas.clone();
 
         if check_point_store_guard.get_state() < LoadDataWorkerState::BuildingSst {
             check_point_store_guard.update_build_msg(compression_type)?;
@@ -860,24 +902,15 @@ impl LoadTaskWorker {
 
         if check_point_store_guard.get_state() == LoadDataWorkerState::BuildingSst {
             // Begin to build sst.
-            self.build_sst(
-                &mut check_point_store_guard,
-                &mut sst_metas,
-                compression_type,
-            )?;
+            self.build_sst(&mut check_point_store_guard, compression_type)?;
             check_point_store_guard
                 .flush_check_point_ctx_with_state(LoadDataWorkerState::IngestingSst)?;
         }
 
         // Begin ingest sst.
         if check_point_store_guard.get_state() == LoadDataWorkerState::IngestingSst {
-            // if check_point_store_guard.check_point_ctx.get_is_recover() {
-            //     sst_metas = check_point_store_guard.get_sst_meta();
-            // }
-
             info!("[test-yjy] sst_metas:{}", sst_metas.len());
             let res = self.ingest(
-                sst_metas,
                 check_point_store_guard
                     .check_point_ctx
                     .get_duplicated_entries(),
@@ -963,7 +996,6 @@ impl LoadTaskWorker {
     fn build_sst(
         &mut self,
         check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
-        sst_metas: &mut Vec<SstMeta>,
         compression_type: u8,
     ) -> Result<()> {
         if !self.kv_pairs.is_empty() || self.readers.len() < self.file_idx {
@@ -987,11 +1019,24 @@ impl LoadTaskWorker {
             return Ok(());
         }
 
-        info!("{} start build sst.", self.task_ctx.task_id);
+        let readers = mem::take(&mut self.readers);
+        self.internal_build_sst(check_point_store_guard, compression_type, None, readers)
+    }
+
+    fn internal_build_sst(
+        &mut self,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
+        compression_type: u8,
+        sst_file_id_opt: Option<&u64>,
+        readers: Vec<KvPairsReader>,
+    ) -> Result<()> {
+        info!(
+            "{} start build sst.sst_file_id_opt:{:?}",
+            self.task_ctx.task_id, sst_file_id_opt
+        );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
-        let readers = mem::take(&mut self.readers);
 
         for reader in &readers {
             self.get_file_md5(reader.get_file_path().to_str().unwrap());
@@ -1002,6 +1047,7 @@ impl LoadTaskWorker {
         let mut errs = vec![];
 
         while merge_iter.valid() {
+            let readers_offset = merge_iter.get_readers_offset();
             let batch = self.read_batch(&mut merge_iter)?;
             if self.scheduler.is_canceled() {
                 break;
@@ -1009,29 +1055,54 @@ impl LoadTaskWorker {
             if batch.is_empty() {
                 break;
             }
-            let sst_file_id_res = self.alloc_file_id();
-            if let Err(err) = sst_file_id_res {
-                errs.push(err);
-                break;
-            }
-            let sst_file_id = sst_file_id_res.unwrap();
+
+            let mut is_rebuild_sst = false;
+            let sst_file_id = if let Some(id) = sst_file_id_opt {
+                is_rebuild_sst = true;
+                *id
+            } else {
+                let sst_file_id_res = self.alloc_file_id();
+                if let Err(err) = sst_file_id_res {
+                    errs.push(err);
+                    break;
+                }
+                sst_file_id_res.unwrap()
+            };
+
+            check_point_store_guard
+                .update_tmp_sst_building_info(sst_file_id, readers_offset.clone())?;
+            info!(
+                "[test-yjy]before spawn_build_file readers_offset:{:?}",
+                readers_offset.clone()
+            );
             self.spawn_build_file(sst_file_id, batch, tx.clone(), compression_type);
             sent_count += 1;
             info!("[test-yjy] sent_count++");
             if sent_count > CREATE_FILE_CONCURRENCY {
                 recv_count += 1;
+
                 match rx.recv().unwrap() {
                     Err(err) => {
                         errs.push(err);
                         break;
                     }
                     Ok(sst_meta) => {
-                        sst_metas.push(sst_meta.clone());
-
+                        if recv_count % 2 == 0 {
+                            info!("[test-yjy] before add into sst_metas:{}", sst_meta.id);
+                            std::thread::sleep(Duration::from_secs(10));
+                            info!("[test-yjy] after add into sst_metas:{}", sst_meta.id);
+                        }
+                        self.sst_metas.push(sst_meta.clone());
                         let readers_offset = merge_iter.get_readers_offset();
-                        check_point_store_guard
-                            .update_sst_building_info(readers_offset.clone(), sst_meta.clone())?;
+                        check_point_store_guard.update_finished_sst_build_info(
+                            readers_offset.clone(),
+                            sst_meta.clone(),
+                        )?;
                         self.scheduler.add_created_files_count();
+                        info!("[test-yjy]sst_metas push01:{:?}", readers_offset.clone());
+                        if is_rebuild_sst {
+                            break;
+                        }
                     }
                 }
             }
@@ -1043,10 +1114,10 @@ impl LoadTaskWorker {
                     errs.push(err);
                 }
                 Ok(sst_meta) => {
-                    sst_metas.push(sst_meta.clone());
+                    self.sst_metas.push(sst_meta.clone());
                     let readers_offset = merge_iter.get_readers_offset();
                     check_point_store_guard
-                        .update_sst_building_info(readers_offset.clone(), sst_meta.clone())?;
+                        .update_finished_sst_build_info(readers_offset.clone(), sst_meta.clone())?;
                     info!("[test-yjy]sst_metas push02:{:?}", readers_offset.clone());
                     self.scheduler.add_created_files_count();
                 }
@@ -1064,7 +1135,7 @@ impl LoadTaskWorker {
         }
         info!("{} finish build", self.task_ctx.task_id);
         check_point_store_guard
-            .update_build_result(sst_metas.clone(), merge_iter.duplicated_entries)?;
+            .update_build_result(self.sst_metas.clone(), merge_iter.duplicated_entries)?;
         Ok(())
     }
 
@@ -1234,19 +1305,22 @@ impl LoadTaskWorker {
 
     fn ingest(
         &mut self,
-        mut sst_metas: Vec<SstMeta>,
         dup_entries: Vec<DuplicateEntry>,
         check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
     ) -> Result<()> {
-        if sst_metas.is_empty() {
+        if self.sst_metas.is_empty() {
             return Ok(());
         }
         info!("{} start ingest", self.task_ctx.task_id);
-        sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
+        self.sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
         let key_prefix = self.task_ctx.key_prefix.to_vec();
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
-        let coarse_split_keys =
-            gen_split_keys(&key_prefix, &sst_metas, self.config.coarse_split_size, true);
+        let coarse_split_keys = gen_split_keys(
+            &key_prefix,
+            &self.sst_metas,
+            self.config.coarse_split_size,
+            true,
+        );
         let new_regions_id = self.split_regions(&coarse_split_keys)?;
         let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
         if let Err(err) = result {
@@ -1259,7 +1333,7 @@ impl LoadTaskWorker {
             let raw_end_key = decode_bytes(&mut encoded_end_key, false).unwrap();
             let inner_start_key = InnerKey::from_outer_key(&raw_start_key, inner_key_off);
             let inner_end_key = InnerKey::from_outer_end_key(&raw_end_key, inner_key_off);
-            let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
+            let group_ssts = get_ssts_in_range(&self.sst_metas, inner_start_key, inner_end_key);
             assert!(
                 !group_ssts.is_empty(),
                 "raw start {:?}, raw end {:?}, inner start {:?}, inner end {:?}, ssts {:?}",
@@ -1267,7 +1341,7 @@ impl LoadTaskWorker {
                 raw_end_key,
                 inner_start_key,
                 inner_end_key,
-                sst_metas
+                self.sst_metas
             );
             self.ingest_group(group_ssts)?;
         }
@@ -1431,7 +1505,12 @@ impl LoadTaskWorker {
                 {
                     self.scheduler.cancel(format!("{:?}", err))
                 }
-                self.recover_readers(&mut check_point_store_guard, check_point_ctx);
+
+                if let Err(err) =
+                    self.recover_readers(&mut check_point_store_guard, check_point_ctx)
+                {
+                    self.scheduler.cancel(format!("{:?}", err))
+                }
             }
         }
     }
