@@ -11,11 +11,12 @@ use futures::executor::block_on;
 use kvengine::dfs::DFSConfig;
 use kvproto::pdpb::CheckPolicy;
 use load_data::task::LoadDataConfig;
-use native_br::{backup, backup_worker};
+use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::Rng;
 use security::SecurityConfig;
-use test_cloud_server::{oss::prepare_dfs, try_wait_result, ServerCluster};
+use test_cloud_server::{oss::prepare_dfs, tidb::TidbCluster, try_wait_result, ServerCluster};
+use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -82,6 +83,7 @@ fn test_random_all() {
             sst_file_size: tikv_config.rocksdb.writecf.target_file_size_base.0 as usize,
             region_size,
             coarse_split_size: region_size * 4,
+            enable_check_point: false,
         }
     };
 
@@ -102,12 +104,20 @@ fn test_random_all() {
         ),
         spawn_major_compact(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
     ];
+
+    let restore_config = RestoreConfig {
+        dfs: dfs_config.clone(),
+        security: security_conf.clone(),
+        timeout_wait_flush: ReadableDuration::secs(30),
+        timeout_restore_snapshot: ReadableDuration::secs(30),
+        max_retry: 20,
+        ..Default::default()
+    };
     for _ in 0..RESTORE_CONCURRENCY {
         handles.push(spawn_restore_keyspace(
             cluster.get_pd_client(),
             runtime.block_on(cluster.new_keyspace_client()),
-            dfs_config.clone(),
-            security_conf.clone(),
+            restore_config.clone(),
             keyspace_manager.clone(),
             TIMEOUT,
         ));
@@ -263,8 +273,8 @@ fn prepare_cluster(
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
     };
-    let mut cluster = ServerCluster::new(nodes, update_conf_fn);
-    cluster.start_pd_server(1);
+    let pd_wrapper = PdWrapper::new_test(1, security_conf);
+    let cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
@@ -274,8 +284,9 @@ fn prepare_cluster(
     let mut keys = vec![];
     let mut keyspaces: Vec<u32> = vec![];
     let mut data_keys = vec![];
-    for keyspace_id in 0..initial_keyspace_count {
-        let keyspace_id = keyspace_id as u32;
+    for _ in 0..initial_keyspace_count {
+        // New keyspace must allocated by keyspace manager to avoid conflicts.
+        let keyspace_id = cluster.keyspace_manager().new_keyspace_id(1);
         keyspaces.push(keyspace_id);
         keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id));
         let i_to_key = generate_keyspace_key(keyspace_id);
@@ -302,8 +313,13 @@ fn prepare_cluster(
         .collect();
     pd_client.must_split_region(region0, CheckPolicy::Usekey, encoded_keys);
     cluster.wait_pd_region_min_count(keys.len() + 1);
+    let keyspace_names = keyspaces
+        .iter()
+        .map(|&keyspace_id| TidbCluster::keyspace_name(keyspace_id as u16))
+        .collect();
     cluster.keyspace_manager().create_keyspaces(
         &keyspaces,
+        keyspace_names,
         DEFAULT_INNER_KEY_OFFSET,
         INITIAL_TABLE_COUNT,
         Some(&mut rng),
@@ -368,7 +384,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     );
     cluster.wait_region_version_match();
     data_stats
-        .check_buckets(&cluster.get_pd_client(), REGION_BUCKET_SIZE.0)
+        .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0)
         .unwrap();
 
     check_br();
