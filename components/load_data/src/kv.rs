@@ -60,7 +60,7 @@ impl KvPairsReader {
         }
     }
 
-    pub fn new_reader_by_idx(
+    pub fn new_reader_by_idx_and_offset(
         start_ts: u64,
         commit_ts: u64,
         count: usize,
@@ -101,7 +101,6 @@ impl KvPairsReader {
         let mut key_len_buf = [0u8; 2];
         self.buf_reader.read_exact(&mut key_len_buf[..]).unwrap();
         let key_len = u16::from_le_bytes(key_len_buf);
-        // println!("[test-yjy]key_len:{}", key_len);
         self.key_buf.resize(key_len as usize, 0);
         self.buf_reader.read_exact(&mut self.key_buf[..]).unwrap();
         let mut val_len_buf = [0u8; 4];
@@ -249,6 +248,7 @@ impl MergeIterator {
         }
         self.reader_offset_map = reader_offset_map.clone();
     }
+
     pub fn get_readers_offset(
         &mut self,
     ) -> HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */> {
@@ -349,7 +349,7 @@ mod tests {
         // read file by idx.
         let file2 = fs::File::open(path.clone()).unwrap();
         let file_reader2 = DecrypterReader::new(file2, method, key, iv).unwrap();
-        let kv_reader2 = KvPairsReader::new_reader_by_idx(
+        let kv_reader2 = KvPairsReader::new_reader_by_idx_and_offset(
             1_u64,
             1_u64,
             kv_count,

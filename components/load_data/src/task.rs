@@ -3,8 +3,7 @@
 use std::{
     collections::HashMap,
     fs,
-    fs::File,
-    io::{BufReader, Read, Write},
+    io::Write,
     mem,
     ops::Deref,
     path::PathBuf,
@@ -762,7 +761,6 @@ impl LoadTaskWorker {
         self.sst_metas = check_point_store_guard.get_sst_meta();
         for local_file_info in paths.iter() {
             let path = local_file_info.path.clone();
-            self.get_file_md5(path.to_str().unwrap());
             let reader = self.reload_reader(
                 local_file_info,
                 self.task_ctx.clone(),
@@ -797,6 +795,8 @@ impl LoadTaskWorker {
         Ok(())
     }
 
+    // If the build process of the file fails, it needs to be rebuilt with the
+    // original id.
     fn rebuild_specified_sst(
         &mut self,
         check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
@@ -812,26 +812,6 @@ impl LoadTaskWorker {
             Some(sst_file_id),
             readers,
         )
-    }
-
-    fn get_file_md5(&self, path: &str) {
-        // 打开文件
-        let file = File::open(path).expect("无法打开文件");
-
-        // 使用 BufReader 计算文件 MD5
-        let mut buf_reader = BufReader::new(file);
-        let mut md5_context = md5::Context::new();
-        let mut buffer = [0; 1024];
-
-        loop {
-            let read_size = buf_reader.read(&mut buffer).expect("读取文件时出错");
-
-            if read_size == 0 {
-                break;
-            }
-
-            md5_context.consume(&buffer[..read_size]);
-        }
     }
 
     fn reload_reader(
@@ -863,7 +843,7 @@ impl LoadTaskWorker {
                 "[test-yjy] KvPairsReader::new_reader_by_idx,offset.idx:{},offset.position:{}",
                 offset.idx, offset.position
             );
-            KvPairsReader::new_reader_by_idx(
+            KvPairsReader::new_reader_by_idx_and_offset(
                 task_ctx.clone().start_ts,
                 task_ctx.clone().commit_ts,
                 local_file_info.kv_count,
@@ -1037,10 +1017,6 @@ impl LoadTaskWorker {
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
-
-        for reader in &readers {
-            self.get_file_md5(reader.get_file_path().to_str().unwrap());
-        }
 
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
 
