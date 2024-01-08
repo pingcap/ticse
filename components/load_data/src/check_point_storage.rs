@@ -98,19 +98,15 @@ pub struct LoadDataCheckPointCtx {
     flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     flushed_file_idx: usize,
 
+    // Information about the sst file being built.
     tmp_sst_building_info_list: HashMap<
         u64, // sst_file_id
         HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */>,
     >,
-    latest_reader_offset_map:
-        HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */>,
-}
 
-#[derive(Clone, Serialize, Deserialize, Debug, Default)]
-pub struct SstBuildiingInfo {
-    // just store the last sst building info.
-    pub sst_file_id: u64,
-    pub reader_offset_map:
+    // The local file offset that has been built as sst.
+    // If restart the TiKV worker, it will continue to build the sst file from this offset.
+    latest_reader_offset_map:
         HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */>,
 }
 

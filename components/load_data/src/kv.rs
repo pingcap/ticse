@@ -96,6 +96,7 @@ impl KvPairsReader {
     fn next(&mut self) {
         self.idx += 1;
         if self.idx > self.count {
+            println!("self.idx > self.count");
             return;
         }
         let mut key_len_buf = [0u8; 2];
@@ -341,6 +342,64 @@ mod tests {
         // Get reader offset.
         let idx = reader.get_idx();
         let offset = reader.get_offset();
+
+        // Get expect key.
+        reader.next();
+        let expect_key = reader.key();
+
+        // read file by idx.
+        let file2 = fs::File::open(path.clone()).unwrap();
+        let file_reader2 = DecrypterReader::new(file2, method, key, iv).unwrap();
+        let kv_reader2 = KvPairsReader::new_reader_by_idx_and_offset(
+            1_u64,
+            1_u64,
+            kv_count,
+            file_reader2,
+            idx,
+            offset,
+            path,
+        );
+
+        let reader2 = &mut Box::new(kv_reader2);
+
+        // Get key by reader which is open by offset.
+        reader2.next();
+        let offset_reader_key = reader2.key();
+
+        assert_eq!(expect_key, offset_reader_key);
+    }
+
+    #[test]
+    fn test_read_kv_pair_by_idx2() {
+        let path = PathBuf::from("test.txt");
+        let (method, key) = (EncryptionMethod::Plaintext, "".as_bytes());
+        let iv = Iv::Empty;
+        let kv_count = 10;
+        let expect_idx = 10;
+
+        // Write file.
+        write_file(path.clone(), method, key, iv, kv_count);
+        // Read file from beginning and get idx.
+        let file = fs::File::open(path.clone()).unwrap();
+        let file_reader = DecrypterReader::new(file, method, key, iv).unwrap();
+        let kv_reader = KvPairsReader::new(1_u64, 1_u64, kv_count, file_reader, path.clone());
+
+        // Read part of file.
+        let reader = &mut Box::new(kv_reader);
+
+        // let mut readers =vec![];
+        // readers.push(kv_reader);
+        // let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
+
+        for _i in 0..expect_idx {
+            reader.next();
+        }
+
+        // Get reader offset.
+        let idx = reader.get_idx();
+        let offset = reader.get_offset();
+        println!("idx:{}", idx);
+        println!("offset:{}", offset);
 
         // Get expect key.
         reader.next();

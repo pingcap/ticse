@@ -19,7 +19,6 @@ kvengine = { path = "../kvengine" }
 kvenginepb = { path = "../../components/kvenginepb" }
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
 lazy_static = { version = "1.4", features = [] }
-md5 = { version = "0.7.0", features = [] }
 pd_client = { path = "../pd_client" }
 protobuf = "2.8"
 rfstore = { path = "../rfstore" }
