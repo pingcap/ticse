@@ -52,11 +52,10 @@ pub struct TimestampOracle {
     /// channel sender, is used to send back the timestamp result.
     request_tx: mpsc::Sender<TimestampRequest>,
     close_rx: watch::Receiver<()>,
-    legacy: bool,
 }
 
 macro_rules! define_new_tso {
-    ($name:ident, $client:ty, $run_tso:expr, $legacy:literal) => {
+    ($name:ident, $client:ty, $run_tso:expr) => {
         pub(crate) fn $name(
             cluster_id: u64,
             client: &$client,
@@ -83,15 +82,14 @@ macro_rules! define_new_tso {
             Ok(TimestampOracle {
                 request_tx,
                 close_rx,
-                legacy: $legacy,
             })
         }
     };
 }
 
 impl TimestampOracle {
-    define_new_tso!(new, TsoClient, run_tso, false);
-    define_new_tso!(new_legacy, PdClient, run_tso_legacy, true);
+    define_new_tso!(new, TsoClient, run_tso);
+    define_new_tso!(new_legacy, PdClient, run_tso_legacy);
 
     pub(crate) fn get_timestamp(
         &self,
@@ -111,10 +109,6 @@ impl TimestampOracle {
         }
     }
 
-    pub(crate) fn legacy_mode(&self) -> bool {
-        self.legacy
-    }
-
     pub(crate) fn closed(&self) -> impl Future<Output = ()> {
         let mut close_rx = self.close_rx.clone();
         async move {
@@ -124,7 +118,7 @@ impl TimestampOracle {
 }
 
 macro_rules! define_run_tso {
-    ($name:ident, $request:ty, $response:ty, $request_stream:ty, $allocate_timestamps:ident) => {
+    ($name:ident, $request:ty, $response:ty, $request_stream:ty, $allocate_timestamps:ident, $legacy:literal) => {
         async fn $name(
             cluster_id: u64,
             mut rpc_sender: impl Sink<($request, WriteFlags), Error = Error> + Unpin,
@@ -174,11 +168,19 @@ macro_rules! define_run_tso {
             let (send_res, recv_res): (Result<()>, Result<()>) =
                 join!(send_requests, receive_and_handle_responses);
             let _ = close_tx.send(());
-            info!(
-                "TSO worker terminated";
-                "sender_cause" => ?send_res.err(),
-                "receiver_cause" => ?recv_res.err()
-            );
+            if $legacy {
+                info!(
+                    "Legacy TSO worker terminated";
+                    "sender_cause" => ?send_res.err(),
+                    "receiver_cause" => ?recv_res.err()
+                );
+            } else {
+                info!(
+                    "TSO worker terminated";
+                    "sender_cause" => ?send_res.err(),
+                    "receiver_cause" => ?recv_res.err()
+                );
+            }
         }
     };
 }
@@ -188,7 +190,8 @@ define_run_tso!(
     TsoRequest,
     TsoResponse,
     TsoRequestStream<'_>,
-    allocate_timestamps
+    allocate_timestamps,
+    false
 );
 
 define_run_tso!(
@@ -196,7 +199,8 @@ define_run_tso!(
     LegacyTsoRequest,
     LegacyTsoResponse,
     LegacyTsoRequestStream<'_>,
-    allocate_timestamps_legacy
+    allocate_timestamps_legacy,
+    true
 );
 
 macro_rules! define_tso_request_stream {
