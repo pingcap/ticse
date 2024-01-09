@@ -7,6 +7,8 @@ use bytes::Bytes;
 use http::{Method, Request};
 use hyper::Body;
 use security::SecurityManager;
+use serde::Deserialize;
+use serde_repr::{Deserialize_repr, Serialize_repr};
 use slog_global::debug;
 use tikv_util::{box_err, info};
 
@@ -22,6 +24,7 @@ const PD_PLACEMENT_RULE_PATH: &str = "pd/api/v1/config/rule";
 const PD_STATS_REGION: &str = "pd/api/v1/stats/region";
 const PD_HEALTH_PATH: &str = "health";
 const PD_SCHEDULERS_PATH: &str = "pd/api/v1/schedulers";
+const PD_OPERATORS_PATH: &str = "pd/api/v1/operators";
 
 const TIFLASH_GROUP: &str = "tiflash";
 
@@ -78,10 +81,11 @@ impl PdControl {
 
     async fn request_pd_restful(
         &self,
-        path: String,
+        path: impl AsRef<str>,
         method: Method,
         body_data: Option<Vec<u8>>,
     ) -> Result<Bytes> {
+        let path = path.as_ref();
         let client = self.security_mgr.http_client(hyper::Client::builder())?;
         let mut err = None;
         for endpoint in self.endpoints.iter() {
@@ -121,9 +125,59 @@ impl PdControl {
         Err(err.expect("there must be error"))
     }
 
+    async fn get<T>(&self, path: impl AsRef<str>) -> Result<T>
+    where
+        T: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
+    {
+        let path = path.as_ref();
+        match self.request_pd_restful(path, Method::GET, None).await {
+            Ok(resp) => {
+                let t: T = serde_json::from_slice(&resp)?;
+                debug!("pd_control::get"; "path" => path, "resp" => ?t);
+                Ok(t)
+            }
+            Err(err) => Err(box_err!(
+                "pd_control::get failed: path: {}, err: {:?}",
+                path,
+                err
+            )),
+        }
+    }
+
+    async fn post_raw<Req>(&self, path: impl AsRef<str>, data: &Req) -> Result<Bytes>
+    where
+        Req: serde::ser::Serialize,
+    {
+        let body_data = serde_json::to_vec(data)?;
+        self.request_pd_restful(path.as_ref(), Method::POST, Some(body_data))
+            .await
+    }
+
+    async fn post<Req, Resp>(&self, path: impl AsRef<str>, data: &Req) -> Result<Resp>
+    where
+        Req: serde::ser::Serialize,
+        Resp: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
+    {
+        let path = path.as_ref();
+        match self.post_raw(path, data).await {
+            Ok(resp) => {
+                let t: Resp = serde_json::from_slice(&resp)?;
+                debug!("pd_control::post"; "path" => path, "resp" => ?t);
+                Ok(t)
+            }
+            Err(err) => Err(box_err!(
+                "pd_control::post failed: path: {}, err: {:?}",
+                path,
+                err
+            )),
+        }
+    }
+
     pub async fn get_config(&self) -> Result<PdConfigFromApi> {
-        let query = PD_CONFIG_PATH.to_string();
-        match self.request_pd_restful(query, Method::GET, None).await {
+        match self
+            .request_pd_restful(PD_CONFIG_PATH, Method::GET, None)
+            .await
+        {
             Ok(resp) => {
                 let pd_config = serde_json::from_slice(&resp)?;
                 debug!("pd_config: {:?}", pd_config);
@@ -199,47 +253,30 @@ impl PdControl {
     // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/stats.go
     pub async fn get_regions_number(&self) -> Result<i32> {
         let path = format!("{PD_STATS_REGION}?start_key=&end_key=&count=true");
-        match self.request_pd_restful(path, Method::GET, None).await {
-            Ok(resp) => {
-                let region_stats: RegionStats = serde_json::from_slice(&resp)?;
-                debug!("get_regions_number: {}", region_stats.count);
-                Ok(region_stats.count)
-            }
-            Err(err) => Err(box_err!("get_regions_number error: {:?}", err)),
-        }
+        let region_stats: RegionStats = self.get(path).await?;
+        Ok(region_stats.count)
     }
 
     // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/health.go
     pub async fn health(&self) -> Result<bool> {
-        match self
-            .request_pd_restful(PD_HEALTH_PATH.to_string(), Method::GET, None)
-            .await
-        {
-            Ok(resp) => {
-                let health: Health = serde_json::from_slice(&resp)?;
-                debug!("health: {:?}", health);
-                Ok(health.health == "true")
-            }
-            Err(err) => Err(box_err!("health error: {:?}", err)),
-        }
+        let health: Health = self.get(PD_HEALTH_PATH).await?;
+        Ok(health.health == "true")
     }
 
     // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/scheduler.go
     // `scheduler_name` can be "all" to pause or resume all schedulers.
     // Pass `dur` as `Duration::ZERO` to resume the scheduler.
-    pub async fn pause_or_resume_scheduler(&self, scheduler_name: &str, dur: Duration) -> Result<()> {
-        let params = SchedulerDelay { delay: dur.as_secs() as i64 };
-        let body_data = serde_json::to_vec(&params)?;
-        match self
-            .request_pd_restful(format!("{PD_SCHEDULERS_PATH}/{scheduler_name}"), Method::POST, Some(body_data))
-            .await
-        {
-            Ok(resp) => {
-                debug!("pause_or_resume_scheduler: {}", String::from_utf8_lossy(&resp));
-                Ok(())
-            }
-            Err(err) => Err(box_err!("pause_or_resume_scheduler error: {:?}", err)),
-        }
+    pub async fn pause_or_resume_scheduler(
+        &self,
+        scheduler_name: &str,
+        dur: Duration,
+    ) -> Result<()> {
+        let path = format!("{PD_SCHEDULERS_PATH}/{scheduler_name}");
+        let params = SchedulerDelay {
+            delay: dur.as_secs() as i64,
+        };
+        let _ = self.post_raw(path, &params).await?;
+        Ok(())
     }
 
     pub async fn list_schedulers(&self, status: Option<SchedulerStatus>) -> Result<Vec<Scheduler>> {
@@ -249,10 +286,7 @@ impl PdControl {
             None => "",
         };
         let query = format!("{PD_SCHEDULERS_PATH}?status={status_str}&timestamp=1");
-        match self
-            .request_pd_restful(query, Method::GET, None)
-            .await
-        {
+        match self.request_pd_restful(query, Method::GET, None).await {
             Ok(resp) => {
                 let schedulers: Vec<Scheduler> = match status {
                     Some(SchedulerStatus::Paused) => {
@@ -261,10 +295,13 @@ impl PdControl {
                     }
                     Some(SchedulerStatus::Disabled) | None => {
                         let scheduler_names: Vec<String> = serde_json::from_slice(&resp)?;
-                        scheduler_names.into_iter().map(|name| Scheduler {
-                            name,
-                            ..Default::default()
-                        }).collect()
+                        scheduler_names
+                            .into_iter()
+                            .map(|name| Scheduler {
+                                name,
+                                ..Default::default()
+                            })
+                            .collect()
                     }
                 };
                 debug!("list_schedulers: {:?}", schedulers);
@@ -272,6 +309,11 @@ impl PdControl {
             }
             Err(err) => Err(box_err!("list_schedulers error: {:?}", err)),
         }
+    }
+
+    // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/operator.go
+    pub async fn get_operators(&self) -> Result<Vec<Operator>> {
+        self.get(format!("{PD_OPERATORS_PATH}")).await
     }
 }
 
@@ -376,4 +418,48 @@ pub struct Scheduler {
     pub name: String,
     pub paused_at: String,
     pub resume_at: String,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Operator {
+    desc: String,
+    brief: String,
+    region_id: u64,
+    kind: OpKind,
+    timeout: i64, // ns
+}
+
+#[derive(Serialize_repr, Deserialize_repr, PartialEq, Debug)]
+#[repr(u8)]
+pub enum OpKind {
+    OpUnknown = 0,
+    OpAdmin = 1,
+    // Initiated by merge checker or merge scheduler. Note that it may not include region merge.
+    // the order describe the operator's producer and is very helpful to decouple scheduler or
+    // checker limit
+    OpMerge = 2,
+    // Initiated by range scheduler.
+    OpRange = 3,
+    // Initiated by replica checker.
+    OpReplica = 4,
+    // Include region split. Initiated by rule checker if `kind & OpAdmin == 0`.
+    OpSplit = 5,
+    // Initiated by hot region scheduler.
+    OpHotRegion = 6,
+    // Include peer addition or removal or switch witness. This means that this operator may take
+    // a long time.
+    OpRegion = 7,
+    // Include leader transfer.
+    OpLeader = 8,
+    // Include witness leader transfer.
+    OpWitnessLeader = 9,
+    // Include witness transfer.
+    OpWitness = 10,
+}
+
+impl Default for OpKind {
+    fn default() -> Self {
+        OpKind::OpUnknown
+    }
 }
