@@ -195,7 +195,7 @@ impl RpcClient {
                                 if tso_exists {
                                     let closed_fut = cli.new_tso.rl().as_ref().unwrap().closed();
                                     closed_fut.await;
-                                    info!("Legacy TSO stream is closed, reconnect to PD");
+                                    info!("New TSO stream is closed, reconnect to PD");
                                 }
                                 // Try to build the new tso. If build failure, just update the
                                 // client new_tso to None and wait for retry.

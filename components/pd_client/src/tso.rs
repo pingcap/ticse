@@ -176,7 +176,7 @@ macro_rules! define_run_tso {
                 );
             } else {
                 info!(
-                    "TSO worker terminated";
+                    "New TSO worker terminated";
                     "sender_cause" => ?send_res.err(),
                     "receiver_cause" => ?recv_res.err()
                 );
