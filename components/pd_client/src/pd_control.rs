@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bstr::ByteSlice;
 use bytes::Bytes;
@@ -22,6 +22,7 @@ const PD_PLACEMENT_RULE_GROUP_PATH: &str = "pd/api/v1/config/placement-rule";
 const PD_PLACEMENT_RULE_PATH: &str = "pd/api/v1/config/rule";
 const PD_STATS_REGION: &str = "pd/api/v1/stats/region";
 const PD_HEALTH_PATH: &str = "health";
+const PD_SCHEDULERS_PATH: &str = "pd/api/v1/schedulers";
 
 const TIFLASH_GROUP: &str = "tiflash";
 
@@ -107,6 +108,7 @@ impl PdControl {
                     let status = resp.status();
                     let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
                     if status.is_success() {
+                        debug!("request_pd_restful success: {}", body.to_str_lossy());
                         return Ok(body);
                     } else {
                         err = Some(box_err!(
@@ -222,6 +224,69 @@ impl PdControl {
             Err(err) => Err(box_err!("health error: {:?}", err)),
         }
     }
+
+    // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/scheduler.go
+    // `scheduler_name` can be "all" to pause or resume all schedulers.
+    // Pass `dur` as `Duration::ZERO` to resume the scheduler.
+    pub async fn pause_or_resume_scheduler(
+        &self,
+        scheduler_name: &str,
+        dur: Duration,
+    ) -> Result<()> {
+        let params = SchedulerDelay {
+            delay: dur.as_secs() as i64,
+        };
+        let body_data = serde_json::to_vec(&params)?;
+        match self
+            .request_pd_restful(
+                format!("{PD_SCHEDULERS_PATH}/{scheduler_name}"),
+                Method::POST,
+                Some(body_data),
+            )
+            .await
+        {
+            Ok(resp) => {
+                debug!(
+                    "pause_or_resume_scheduler: {}",
+                    String::from_utf8_lossy(&resp)
+                );
+                Ok(())
+            }
+            Err(err) => Err(box_err!("pause_or_resume_scheduler error: {:?}", err)),
+        }
+    }
+
+    pub async fn list_schedulers(&self, status: Option<SchedulerStatus>) -> Result<Vec<Scheduler>> {
+        let status_str = match status {
+            Some(SchedulerStatus::Paused) => "paused",
+            Some(SchedulerStatus::Disabled) => "disabled",
+            None => "",
+        };
+        let query = format!("{PD_SCHEDULERS_PATH}?status={status_str}&timestamp=1");
+        match self.request_pd_restful(query, Method::GET, None).await {
+            Ok(resp) => {
+                let schedulers: Vec<Scheduler> = match status {
+                    Some(SchedulerStatus::Paused) => {
+                        debug!("paused schedulers: {}", String::from_utf8_lossy(&resp));
+                        serde_json::from_slice(&resp)?
+                    }
+                    Some(SchedulerStatus::Disabled) | None => {
+                        let scheduler_names: Vec<String> = serde_json::from_slice(&resp)?;
+                        scheduler_names
+                            .into_iter()
+                            .map(|name| Scheduler {
+                                name,
+                                ..Default::default()
+                            })
+                            .collect()
+                    }
+                };
+                debug!("list_schedulers: {:?}", schedulers);
+                Ok(schedulers)
+            }
+            Err(err) => Err(box_err!("list_schedulers error: {:?}", err)),
+        }
+    }
 }
 
 pub fn check_regions_boundary(
@@ -265,9 +330,8 @@ pub fn check_regions_boundary(
     Ok(())
 }
 
-#[derive(Default, Serialize, Deserialize, Debug)]
+#[derive(Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct KeyspaceMeta {
     pub id: u32,
     pub name: String,
@@ -279,7 +343,6 @@ pub struct KeyspaceMeta {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct RegionInfo {
     pub id: u64,
     pub start_key: String,
@@ -288,7 +351,6 @@ pub struct RegionInfo {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct RegionsInfo {
     pub count: u64,
     pub regions: Vec<RegionInfo>,
@@ -310,21 +372,18 @@ pub struct PdConfigFromApi {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct RegionStats {
     pub count: i32,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct Health {
     pub health: String, // Note: not a boolean.
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct CreateKeyspaceParams {
     pub name: String,
     pub config: HashMap<String, String>,
@@ -351,9 +410,27 @@ pub const KEYSPACE_CONFIG_ENCRYPTION_KEY: &str = "encryption";
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct KeyspaceConfigEncryption {
     pub enabled: bool,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct SchedulerDelay {
+    pub delay: i64,
+}
+
+pub enum SchedulerStatus {
+    Paused,
+    Disabled,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Scheduler {
+    pub name: String,
+    pub paused_at: String,
+    pub resume_at: String,
 }
 
 #[cfg(test)]
