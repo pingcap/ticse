@@ -107,6 +107,12 @@ where
     }
 }
 
+impl AsMySqlBool for VectorFloat32 {
+    fn as_mysql_bool(&self, _context: &mut EvalContext) -> Result<bool> {
+        Ok(!self.as_ref().is_empty())
+    }
+}
+
 impl<'a> AsMySqlBool for JsonRef<'a> {
     fn as_mysql_bool(&self, _context: &mut EvalContext) -> Result<bool> {
         Ok(!self.is_zero())
@@ -115,7 +121,7 @@ impl<'a> AsMySqlBool for JsonRef<'a> {
 
 impl<'a> AsMySqlBool for VectorFloat32Ref<'a> {
     fn as_mysql_bool(&self, _context: &mut EvalContext) -> Result<bool> {
-        unimplemented!()
+        Ok(!self.is_empty())
     }
 }
 

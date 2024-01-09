@@ -32,13 +32,6 @@ impl std::fmt::Debug for VectorFloat32 {
     }
 }
 
-impl crate::codec::data_type::AsMySqlBool for VectorFloat32 {
-    #[inline]
-    fn as_mysql_bool(&self, _context: &mut crate::expr::EvalContext) -> crate::codec::Result<bool> {
-        unimplemented!()
-    }
-}
-
 pub trait VectorFloat32DatumPayloadChunkEncoder: BufferWriter {
     fn write_vector_float32_to_chunk_by_datum_payload(&mut self, src_payload: &[u8]) -> Result<()> {
         // VectorFloat32's chunk format is same as binary format.
@@ -100,6 +93,10 @@ impl<'a> VectorFloat32Ref<'a> {
 
     pub fn len(&self) -> usize {
         self.value.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     fn check_dims(&self, b: VectorFloat32Ref<'a>) -> Result<()> {
