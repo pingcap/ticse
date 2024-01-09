@@ -204,7 +204,8 @@ impl TsoServiceDiscovery {
         let req = GetClusterInfoRequest::default();
         let mut resp = self
             .pd_client
-            .get_cluster_info_async_opt(&req, self.call_option.clone())?.await?;
+            .get_cluster_info_async_opt(&req, self.call_option.clone())?
+            .await?;
         if resp.get_header().has_error() {
             return Err(box_err!(
                 "failed to get cluster info: {:?}",
