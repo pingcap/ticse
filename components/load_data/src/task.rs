@@ -84,7 +84,6 @@ pub struct LoadTaskWorker {
     file_rx: Receiver<UnhandledReader>,
     check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
     sst_metas: Vec<SstMeta>,
-    is_skip_flush_build: bool,
 }
 
 pub struct UnhandledReader {
@@ -388,7 +387,6 @@ impl LoadTaskWorker {
             file_rx,
             check_point_store: Arc::clone(&check_point_store_arc),
             sst_metas: vec![],
-            is_skip_flush_build: false,
         }
     }
 
@@ -763,7 +761,6 @@ impl LoadTaskWorker {
         let reader_offset_map = check_point_store_guard.get_latest_reader_offset_map();
         self.sst_metas = check_point_store_guard.get_sst_meta();
 
-        let mut is_reading_local_file = false;
         for local_file_info in paths.iter() {
             let path = local_file_info.path.clone();
             let offset = reader_offset_map.get(&path);
@@ -772,7 +769,6 @@ impl LoadTaskWorker {
                     // continue;
                 }
             }
-            is_reading_local_file = true;
             let reader = self.reload_reader(
                 local_file_info,
                 self.task_ctx.clone(),
@@ -795,6 +791,7 @@ impl LoadTaskWorker {
                     "{} current sst {} start offset is equals latest reader offset,skip rebuild it. It will build by build_sst.",
                     self.task_ctx.task_id, sst_file_id
                 );
+                check_point_store_guard.remove_skip_sst_building_info(*sst_file_id)?;
                 continue;
             }
             let mut readers = vec![];
@@ -1054,7 +1051,6 @@ impl LoadTaskWorker {
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
 
         let mut errs = vec![];
-        let mut flag = 0;
         while merge_iter.valid() {
             let readers_offset = merge_iter.get_readers_offset();
             let batch = self.read_batch(&mut merge_iter)?;
@@ -1084,8 +1080,7 @@ impl LoadTaskWorker {
                 "[test-yjy]before spawn_build_file readers_offset:{:?}",
                 readers_offset.clone()
             );
-            flag += 1;
-            self.spawn_build_file(sst_file_id, batch, tx.clone(), compression_type, flag);
+            self.spawn_build_file(sst_file_id, batch, tx.clone(), compression_type);
             sent_count += 1;
 
             let mut create_file_concurrency = CREATE_FILE_CONCURRENCY;
@@ -1165,7 +1160,6 @@ impl LoadTaskWorker {
         mut batch: Vec<u8>,
         sender: Sender<Result<SstMeta>>,
         compression_type: u8,
-        flag: i32,
     ) {
         let ctx = self.ctx.clone();
         let block_size = self.config.block_size;
@@ -1215,15 +1209,6 @@ impl LoadTaskWorker {
                 .await
                 .map(|_| sst_meta.clone())
                 .map_err(|e| Error::from(e));
-
-            if flag == 2 {
-                info!(
-                    "{} [test-yjy] flag:{},file_id:{} sleep 10s.",
-                    task_id, flag, file_id
-                );
-                std::thread::sleep(Duration::from_secs(10));
-            }
-
             sender.send(res).unwrap();
             debug!(
                 "{} finish dfs create sst file {:?}",

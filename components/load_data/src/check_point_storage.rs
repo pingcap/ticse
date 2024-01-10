@@ -357,6 +357,15 @@ impl LocalFileCheckPointStorage {
         Ok(())
     }
 
+    pub fn remove_skip_sst_building_info(&mut self, sst_file_id: u64) -> Result<()> {
+        self.check_point_ctx
+            .tmp_sst_building_info_list
+            .remove(&sst_file_id);
+
+        self.flush_check_point_ctx()?;
+        Ok(())
+    }
+
     pub fn update_tmp_sst_building_info(
         &mut self,
         sst_file_id: u64,
