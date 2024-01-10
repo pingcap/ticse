@@ -1,13 +1,14 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    ops::Div,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
 use kvengine::dfs::DFSConfig;
-use pd_client::pd_control;
+use pd_client::pd_control::PdScheduleConfig;
 use rand::Rng;
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -23,16 +24,18 @@ use tikv_util::{
 
 use crate::*;
 
+const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
+// TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
+// size to 256kb.
+const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(256);
+// Ref: https://docs.pingcap.com/tidb/stable/pd-configuration-file#split-merge-interval
+const SPLIT_MERGE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
+
 // Test on only one keyspace to simulate a heavy tenant. Scenes of multiple
 // keyspaces are covered by test_random_all.
 const INITIAL_KEYSPACE_COUNT: usize = 1;
 const NODES_COUNT: usize = 4;
 const TEST_DURATION: Duration = Duration::from_secs(30); // Test for longer as TiDB bootstrap cost 30s+. 
-
-const REGION_SIZE: ReadableSize = ReadableSize::kb(768);
-// TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
-// size to 256kb.
-const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(256);
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
@@ -240,10 +243,19 @@ fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
         .map(|s| s.parse().unwrap())
         .unwrap_or(TIDB_STATUS_PORT_DEFAULT);
 
+    let max_merge_region_size = REGION_SIZE.div(5);
+    let max_merge_region_keys = max_merge_region_size.0 / 100; // Assume 100 bytes per key, about 2000 keys.
+    let pd_scheduler_config = PdScheduleConfig {
+        max_merge_region_size: max_merge_region_size.as_mb().max(1),
+        max_merge_region_keys,
+        split_merge_interval: SPLIT_MERGE_INTERVAL,
+        ..Default::default()
+    };
+
     let tc = TidbCluster::new(
         PathBuf::from(pd_bin),
         pd_port_base,
-        PdConfigSchedule::default(),
+        pd_scheduler_config,
         PathBuf::from(tidb_bin),
         tidb_port_base,
         tidb_status_port_base,
