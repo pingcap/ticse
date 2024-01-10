@@ -111,7 +111,7 @@ impl PdControl {
                     let status = resp.status();
                     let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
                     if status.is_success() {
-                        info!("request_pd_restful success: {}", body.to_str_lossy());
+                        debug!("request_pd_restful success: {}", body.to_str_lossy());
                         return Ok(body);
                     } else {
                         err = Some(box_err!(

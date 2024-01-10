@@ -1213,7 +1213,7 @@ impl PdRunner {
             .report_region_buckets(&delta, Duration::from_secs(interval_second));
         let f = async move {
             if let Err(e) = resp.await {
-                error!(
+                warn!(
                     "failed to send buckets";
                     "region_id" => region_id,
                     "version" => delta.meta.version,
@@ -1221,7 +1221,7 @@ impl PdRunner {
                     "err" => ?e
                 );
             } else {
-                info!("report buckets: {} {}", region_id, delta.count());
+                debug!("report buckets: {} {}", region_id, delta.count());
             }
         };
         self.remote.spawn(f);

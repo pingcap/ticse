@@ -8,7 +8,7 @@ use std::{
 };
 
 use kvengine::dfs::DFSConfig;
-use pd_client::pd_control::PdScheduleConfig;
+use pd_client::{pd_control, pd_control::PdScheduleConfig};
 use rand::Rng;
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -123,12 +123,8 @@ fn test_random_with_tidb() {
         }
     });
 
-    {
-        let stats = cluster.get_data_stats();
-        info!("stats {:?}", stats);
-    }
     // Verify.
-    std::thread::sleep(Duration::from_secs(3600));
+    // std::thread::sleep(Duration::from_secs(3600));
     info!("verify cluster");
     let verified_records_count = runtime.block_on(async {
         tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
@@ -362,14 +358,11 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
         data_stats
     );
     cluster.wait_region_version_match();
-    // data_stats
-    //     .check_buckets(cluster.get_pd_client_ext().as_ref(),
-    // REGION_BUCKET_SIZE.0)     .unwrap_or_else(|err| {
-    //         // TODO: fix the error.
-    //         panic!("check_buckets failed, err {:?}", err);
-    //     });
     let (res, _) = try_wait_result(
         || {
+            // There are still region changes after all schedulers & operators stopped, as
+            // tikv-server can also initiate region splits. So during retry, get cluster
+            // stats again.
             let data_stats = cluster.get_data_stats();
             let res = data_stats
                 .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0);
@@ -383,7 +376,6 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
     res.expect("check_buckets failed");
 
     check_tpc();
-
     0
 }
 

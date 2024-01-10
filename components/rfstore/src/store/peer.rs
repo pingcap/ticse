@@ -1406,7 +1406,7 @@ impl Peer {
             let bucket_size = ctx.cfg.region_bucket_size.0;
             let size_diff = estimated_size.abs_diff(self.last_bucket_split_region_size);
             if size_diff < bucket_size && self.buckets.is_some() {
-                info!("{} update_buckets: ignore", self.tag(); "size_diff" => size_diff,
+                debug!("{} update_buckets: ignore", self.tag(); "size_diff" => size_diff,
                     "estimated_size" => estimated_size,
                     "last_bucket_split_region_size" => self.last_bucket_split_region_size,
                     "bucket_size" => bucket_size);
