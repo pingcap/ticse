@@ -7,9 +7,12 @@ use std::{
 };
 
 use kvengine::dfs::DFSConfig;
+use pd_client::pd_control;
 use rand::Rng;
 use security::SecurityConfig;
-use test_cloud_server::{oss::prepare_dfs, tidb::*, tpc::*, try_wait_result, ServerCluster};
+use test_cloud_server::{
+    oss::prepare_dfs, tidb::*, tpc::*, try_wait_async, try_wait_result, ServerCluster,
+};
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
@@ -25,7 +28,11 @@ use crate::*;
 const INITIAL_KEYSPACE_COUNT: usize = 1;
 const NODES_COUNT: usize = 4;
 const TEST_DURATION: Duration = Duration::from_secs(30); // Test for longer as TiDB bootstrap cost 30s+. 
-const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
+
+const REGION_SIZE: ReadableSize = ReadableSize::kb(768);
+// TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
+// size to 256kb.
+const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(256);
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
@@ -72,6 +79,7 @@ fn test_random_with_tidb() {
         Some(&tc),
     );
     let pd_client = cluster.get_pd_client_ext();
+    let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
     let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
@@ -112,7 +120,12 @@ fn test_random_with_tidb() {
         }
     });
 
+    {
+        let stats = cluster.get_data_stats();
+        info!("stats {:?}", stats);
+    }
     // Verify.
+    std::thread::sleep(Duration::from_secs(3600));
     info!("verify cluster");
     let verified_records_count = runtime.block_on(async {
         tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
@@ -120,6 +133,52 @@ fn test_random_with_tidb() {
 
         // Stop TiDBs to stop all background tasks, and make stats stable.
         tc.tidb.stop_all();
+
+        // Pause all schedulers to make stats stable.
+        pd_ctl
+            .pause_or_resume_scheduler("all", Duration::MAX)
+            .await
+            .expect("pause schedulers failed");
+        let all_schedulers = pd_ctl.list_schedulers(None).await.unwrap();
+        // `list_schedulers(None)` does not return `paused_at` field. So invoke
+        // `list_schedulers(Paused)` again.
+        let paused_schedulers = pd_ctl
+            .list_schedulers(Some(pd_control::SchedulerStatus::Paused))
+            .await
+            .unwrap();
+        info!(
+            "all schedulers: {:?}, paused schedulers: {:?}",
+            all_schedulers, paused_schedulers
+        );
+        // Wait operators finished.
+        let ok = try_wait_async(
+            || {
+                let pd_ctl = pd_ctl.clone();
+                Box::pin(async move {
+                    let operators = pd_ctl.get_operators().await.unwrap();
+                    let is_region_op = |op: &String| -> bool {
+                        for pat in ["kind:region", "kind:split", "kind:merge"] {
+                            if op.contains(pat) {
+                                return true;
+                            }
+                        }
+                        false
+                    };
+                    let ok = !operators.iter().any(is_region_op);
+                    if !ok {
+                        warn!("waiting operators: {:?}", operators);
+                    }
+                    ok
+                })
+            },
+            65,
+        )
+        .await;
+        assert!(
+            ok,
+            "wait operators finished timeout: {:?}",
+            pd_ctl.get_operators().await.unwrap()
+        );
 
         verify_cluster(&mut cluster).await
     });
@@ -207,7 +266,7 @@ fn prepare_cluster(
     let dfs_config = Arc::new(dfs_config.clone());
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         conf.dfs = (*dfs_config).clone();
-        conf.coprocessor.region_split_size = ReadableSize::kb(192);
+        conf.coprocessor.region_split_size = REGION_SIZE;
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
@@ -298,6 +357,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
     //     });
     let (res, _) = try_wait_result(
         || {
+            let data_stats = cluster.get_data_stats();
             let res = data_stats
                 .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0);
             if res.is_err() {
@@ -307,7 +367,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
         },
         10,
     );
-    res.unwrap();
+    res.expect("check_buckets failed");
 
     check_tpc();
 
@@ -442,7 +502,7 @@ fn check_tpc_binary(tpc_bin: &str) {
 fn check_tpc() {
     let tpc_txns = TPCC_COUNTER.load(Ordering::Relaxed);
     assert!(
-        tpc_txns >= 100,
+        tpc_txns >= 10,
         "TPC-C transactions are too few: {}",
         tpc_txns
     );

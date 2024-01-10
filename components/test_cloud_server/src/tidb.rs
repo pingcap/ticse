@@ -137,7 +137,7 @@ impl PdServers {
                     }
                 })
             },
-            timeout,
+            timeout.as_secs() as usize,
         )
         .await
         .unwrap_or_else(|e| panic!("wait PD healthy timeout: {:?}", e));
@@ -160,7 +160,7 @@ impl PdServers {
                     }
                 })
             },
-            timeout,
+            timeout.as_secs() as usize,
         )
         .await
         .unwrap_or_else(|e| panic!("wait PD get_tso timeout: {:?}", e));
@@ -310,7 +310,7 @@ impl TidbServers {
                     }
                 })
             },
-            timeout,
+            timeout.as_secs() as usize,
         )
         .await
         .unwrap_or_else(|e| panic!("wait TiDB-{} healthy timeout: {:?}", idx, e));

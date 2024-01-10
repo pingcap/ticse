@@ -170,8 +170,14 @@ fn extract_metrics(tag: &str, stdout: &[u8]) -> Result<HashMap<String, f64>> {
             Regex::new(r"([a-zA-Z]+): ([0-9.]+)").unwrap();
     }
     let stdout = String::from_utf8_lossy(stdout);
+    let final_line = stdout
+        .split('\n')
+        .into_iter()
+        .rev()
+        .find(|x| x.starts_with("tpmC:"))
+        .ok_or_else(|| format!("{} tpmC line not found in stdout {:?}", tag, stdout))?;
     let mut metrics: HashMap<String, f64> = HashMap::new();
-    for cap in TPMC_RE.captures_iter(stdout.as_ref()) {
+    for cap in TPMC_RE.captures_iter(final_line) {
         let name = &cap[1].to_string();
         let value = &cap[2].parse::<f64>().map_err(|err| {
             format!(

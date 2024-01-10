@@ -389,6 +389,7 @@ impl Shard {
         let (max_level, left, right) = data.get_max_level_by_overlapping_tables_count()?;
         let tables = &max_level.tables.as_slice()[left..right];
         if tables.is_empty() {
+            info!("{} get_evenly_split_keys: no tables", self.tag(); "count" => count);
             return None;
         }
 
@@ -400,7 +401,13 @@ impl Shard {
             for (i, (tbl, count_in_table)) in tables.iter().zip(counts_in_table).enumerate() {
                 let start = (i == 0).then_some(data.inner_start());
                 let end = (i == tables.len() - 1).then_some(data.inner_end());
-                inner_keys.extend(tbl.get_evenly_split_keys(start, end, count_in_table));
+                let keys = tbl.get_evenly_split_keys(start, end, count_in_table);
+                info!("{} tbl.get_evenly_split_keys", self.tag();
+                    "keys" => keys.len(),
+                    "tbl.id" => tbl.id(),
+                    "count_in_table" => count_in_table,
+                    "count" => count);
+                inner_keys.extend(keys);
             }
             return Some(
                 inner_keys
