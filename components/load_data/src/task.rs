@@ -800,7 +800,6 @@ impl LoadTaskWorker {
                 let offset = reader_offset_map.get(&path);
                 if let Some(off) = offset {
                     if off.idx == local_file_info.kv_count {
-                        info!("[test-yjy]recover_readers skip 02");
                         continue;
                     }
                 }
@@ -862,10 +861,6 @@ impl LoadTaskWorker {
         let reader = DecrypterReader::new(file, method, key, iv).unwrap();
 
         if let Some(offset) = reader_offset {
-            info!(
-                "{} [test-yjy] KvPairsReader::new_reader_by_idx,offset.idx:{},offset.position:{},local_file_info.kv_count:{}",
-                self.task_ctx.task_id, offset.idx, offset.position, local_file_info.kv_count
-            );
             KvPairsReader::new_reader_by_idx_and_offset(
                 task_ctx.clone().start_ts,
                 task_ctx.clone().commit_ts,
@@ -876,7 +871,6 @@ impl LoadTaskWorker {
                 local_file_info.path.clone(),
             )
         } else {
-            info!("{} [test-yjy] KvPairsReader::new", self.task_ctx.task_id);
             KvPairsReader::new(
                 task_ctx.clone().start_ts,
                 task_ctx.clone().commit_ts,
@@ -897,7 +891,6 @@ impl LoadTaskWorker {
         // before build. TODO: remove it after all remote backend upgraded.
         self.flush(&mut check_point_store_guard)?;
 
-        info!("{} start build01.", self.task_ctx.task_id);
         if check_point_store_guard.get_state() < LoadDataWorkerState::BuildingSst {
             check_point_store_guard.update_build_msg(compression_type)?;
         }
@@ -971,14 +964,6 @@ impl LoadTaskWorker {
         if !self.kv_pairs.is_empty() {
             self.flush_mem_buf();
         }
-        info!(
-            "{} [test-yjy]flush, file_idx:{},self.readers.len():{},self.reader_errs.len():{},self.unhandled_readers.len():{}",
-            self.task_ctx.task_id,
-            self.file_idx,
-            self.readers.len(),
-            self.reader_errs.len(),
-            self.unhandled_readers.len()
-        );
         if self.readers.len() + self.reader_errs.len() < self.file_idx {
             let recv_count = self.file_idx
                 - self.readers.len()
@@ -1076,10 +1061,6 @@ impl LoadTaskWorker {
 
             check_point_store_guard
                 .update_tmp_sst_building_info(sst_file_id, readers_offset.clone())?;
-            info!(
-                "[test-yjy]before spawn_build_file readers_offset:{:?}",
-                readers_offset.clone()
-            );
             self.spawn_build_file(sst_file_id, batch, tx.clone(), compression_type);
             sent_count += 1;
 
@@ -1096,14 +1077,6 @@ impl LoadTaskWorker {
                         break;
                     }
                     Ok(sst_meta) => {
-                        if recv_count == 2 {
-                            info!(
-                                "[test-yjy] before add into sst_metas:{},recv_count:{}",
-                                sst_meta.id, recv_count
-                            );
-                            std::thread::sleep(Duration::from_secs(3));
-                            info!("[test-yjy] after add into sst_metas:{}", sst_meta.id);
-                        }
                         self.sst_metas.push(sst_meta.clone());
                         let readers_offset = merge_iter.get_readers_offset();
                         check_point_store_guard.update_finished_sst_build_info(
@@ -1111,12 +1084,8 @@ impl LoadTaskWorker {
                             sst_meta.clone(),
                         )?;
                         self.scheduler.add_created_files_count();
-                        info!("[test-yjy]sst_metas push01:{:?}", readers_offset.clone());
                         if is_rebuild_sst {
-                            info!("[test-yjy]is_rebuild_sst=true");
                             break;
-                        } else {
-                            info!("[test-yjy]is_rebuild_sst=false");
                         }
                     }
                 }
@@ -1133,7 +1102,6 @@ impl LoadTaskWorker {
                     let readers_offset = merge_iter.get_readers_offset();
                     check_point_store_guard
                         .update_finished_sst_build_info(readers_offset.clone(), sst_meta.clone())?;
-                    info!("[test-yjy]sst_metas push02:{:?}", readers_offset.clone());
                     self.scheduler.add_created_files_count();
                 }
             }
@@ -1224,14 +1192,12 @@ impl LoadTaskWorker {
         while merge_iter.valid() {
             let key = merge_iter.key();
             let key_len = key.len();
-            // info!("[test-yjy]key_len:{}",key_len);
 
             if key_len == 0 {
                 return Ok(buf);
             }
             let val = merge_iter.value();
             let val_len = val.len();
-            // info!("[test-yjy]val_len:{}",val_len);
             if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
                 return Ok(buf);
             }
@@ -1818,7 +1784,6 @@ fn flush_to_local_file(
     writer.flush()?;
     let file = fs::File::open(path.clone())?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    info!("[test-yjy]KvPairsReader::new:{}", kv_pairs.len());
     Ok(KvPairsReader::new(
         task_ctx.start_ts,
         task_ctx.commit_ts,
