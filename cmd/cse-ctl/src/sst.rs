@@ -39,10 +39,9 @@ pub struct ShowSstConfig {
 }
 
 fn get_file_data_from_local(local: PathBuf) -> bytes::Bytes {
-    let data = std::fs::read(&local).expect(&format!(
-        "failed to read local file from {}",
-        local.as_os_str()
-    ));
+    let data = std::fs::read(&local).unwrap_or_else(|err| {
+        panic!("failed to read local file from {:?}: {:?}", local, err);
+    });
     bytes::Bytes::from(data)
 }
 
