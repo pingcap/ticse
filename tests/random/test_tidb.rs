@@ -9,7 +9,11 @@ use std::{
 use kvengine::dfs::DFSConfig;
 use rand::Rng;
 use security::SecurityConfig;
-use test_cloud_server::{oss::prepare_dfs, tidb::TidbCluster, try_wait_result, ServerCluster};
+use test_cloud_server::{
+    oss::prepare_dfs,
+    tidb::{PdConfigSchedule, TidbCluster},
+    try_wait_result, ServerCluster,
+};
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
@@ -135,6 +139,7 @@ fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
     let tc = TidbCluster::new(
         PathBuf::from(pd_bin),
         pd_port_base,
+        PdConfigSchedule::default(),
         PathBuf::from(tidb_bin),
         tidb_port_base,
         tidb_status_port_base,

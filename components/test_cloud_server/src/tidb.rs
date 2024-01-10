@@ -20,7 +20,7 @@ use pd_client::{pd_control::PdControl, PdClient};
 use security::{HttpClient, SecurityConfig, SecurityManager};
 use serde_derive::Serialize;
 use tempfile::TempDir;
-use tikv_util::{box_err, debug, info};
+use tikv_util::{box_err, config::ReadableDuration, debug, info};
 
 use crate::try_wait_result_async;
 
@@ -32,6 +32,7 @@ pub struct PdServers {
     data_path: PathBuf,
     port_base: u16,
     pre_alloc_keyspaces: u16,
+    schedule_config: PdConfigSchedule,
 
     security_mgr: Arc<SecurityManager>,
 
@@ -44,6 +45,7 @@ impl PdServers {
         data_path: PathBuf,
         port_base: u16,
         pre_alloc_keyspaces: u16,
+        schedule_config: PdConfigSchedule,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
         Self {
@@ -51,6 +53,7 @@ impl PdServers {
             data_path,
             port_base,
             pre_alloc_keyspaces,
+            schedule_config,
             security_mgr,
             children: DashMap::new(),
         }
@@ -77,6 +80,7 @@ impl PdServers {
                     .map(|i| keyspace_name_by_idx(i))
                     .collect(),
             },
+            schedule: self.schedule_config.clone(),
             ..Default::default()
         };
         let toml = toml::to_string(&config).unwrap();
@@ -361,6 +365,7 @@ impl TidbCluster {
     pub fn new(
         pd_bin: PathBuf,
         pd_port_base: u16,
+        pd_schedule_config: PdConfigSchedule,
         tidb_bin: PathBuf,
         tidb_port_base: u16,
         tidb_status_port_base: u16,
@@ -378,6 +383,7 @@ impl TidbCluster {
             base_path.path().to_owned(),
             pd_port_base,
             pre_alloc_keyspaces,
+            pd_schedule_config,
             security_mgr.clone(),
         );
         let tidb = TidbServers::new(
@@ -454,6 +460,7 @@ impl ConnParams {
 struct PdConfig {
     replication: PdConfigReplication,
     keyspace: PdConfigKeyspace,
+    schedule: PdConfigSchedule,
 }
 
 #[derive(Serialize)]
@@ -465,6 +472,24 @@ struct PdConfigReplication {
 impl Default for PdConfigReplication {
     fn default() -> Self {
         Self { max_replicas: 3 }
+    }
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "kebab-case")]
+pub struct PdConfigSchedule {
+    pub max_merge_region_keys: u64,
+    pub max_merge_region_size: u64, // in MB.
+    pub split_merge_interval: ReadableDuration,
+}
+
+impl Default for PdConfigSchedule {
+    fn default() -> Self {
+        Self {
+            max_merge_region_keys: 200000,
+            max_merge_region_size: 96,
+            split_merge_interval: ReadableDuration::hours(1),
+        }
     }
 }
 
