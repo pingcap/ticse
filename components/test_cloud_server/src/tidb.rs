@@ -16,11 +16,14 @@ use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
 use hyper::{Body, Method, Request};
-use pd_client::{pd_control::PdControl, PdClient};
+use pd_client::{
+    pd_control::{PdControl, PdScheduleConfig},
+    PdClient,
+};
 use security::{HttpClient, SecurityConfig, SecurityManager};
 use serde_derive::Serialize;
 use tempfile::TempDir;
-use tikv_util::{box_err, config::ReadableDuration, debug, info};
+use tikv_util::{box_err, debug, info};
 
 use crate::try_wait_result_async;
 
@@ -32,7 +35,7 @@ pub struct PdServers {
     data_path: PathBuf,
     port_base: u16,
     pre_alloc_keyspaces: u16,
-    schedule_config: PdConfigSchedule,
+    schedule_config: PdScheduleConfig,
 
     security_mgr: Arc<SecurityManager>,
 
@@ -45,7 +48,7 @@ impl PdServers {
         data_path: PathBuf,
         port_base: u16,
         pre_alloc_keyspaces: u16,
-        schedule_config: PdConfigSchedule,
+        schedule_config: PdScheduleConfig,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
         Self {
@@ -75,7 +78,7 @@ impl PdServers {
 
         let config_file = self.data_path.join(format!("pd-{idx}.toml"));
         let config = PdConfig {
-            keyspace: PdConfigKeyspace {
+            keyspace: PdKeyspaceConfig {
                 pre_alloc: (1..=self.pre_alloc_keyspaces)
                     .map(|i| keyspace_name_by_idx(i))
                     .collect(),
@@ -365,7 +368,7 @@ impl TidbCluster {
     pub fn new(
         pd_bin: PathBuf,
         pd_port_base: u16,
-        pd_schedule_config: PdConfigSchedule,
+        pd_schedule_config: PdScheduleConfig,
         tidb_bin: PathBuf,
         tidb_port_base: u16,
         tidb_status_port_base: u16,
@@ -458,44 +461,26 @@ impl ConnParams {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct PdConfig {
-    replication: PdConfigReplication,
-    keyspace: PdConfigKeyspace,
-    schedule: PdConfigSchedule,
+    replication: PdReplicationConfig,
+    keyspace: PdKeyspaceConfig,
+    schedule: PdScheduleConfig,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
-struct PdConfigReplication {
+struct PdReplicationConfig {
     max_replicas: usize,
 }
 
-impl Default for PdConfigReplication {
+impl Default for PdReplicationConfig {
     fn default() -> Self {
         Self { max_replicas: 3 }
     }
 }
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "kebab-case")]
-pub struct PdConfigSchedule {
-    pub max_merge_region_keys: u64,
-    pub max_merge_region_size: u64, // in MB.
-    pub split_merge_interval: ReadableDuration,
-}
-
-impl Default for PdConfigSchedule {
-    fn default() -> Self {
-        Self {
-            max_merge_region_keys: 200000,
-            max_merge_region_size: 96,
-            split_merge_interval: ReadableDuration::hours(1),
-        }
-    }
-}
-
 #[derive(Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
-struct PdConfigKeyspace {
+struct PdKeyspaceConfig {
     pre_alloc: Vec<String>,
 }
 
