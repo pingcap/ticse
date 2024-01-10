@@ -13,14 +13,15 @@ use kvengine::{
 use load_data::{
     check_point_storage,
     check_point_storage::{
-        LoadDataCheckPointCtx, LoadDataWorkerState::BuildingSst, LocalFileCheckPointStorage,
+        LoadDataCheckPointCtx,
+        LoadDataWorkerState::{BuildingSst, IngestedSst},
+        LocalFileCheckPointStorage,
     },
     task::{
         FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
         LoadTaskStates, LoadTaskWorker, PutChunkResult, TaskContext,
     },
 };
-use load_data::check_point_storage::LoadDataWorkerState::IngestedSst;
 use pd_client::PdClient;
 use tikv_util::{debug, info};
 
@@ -117,7 +118,6 @@ pub(crate) async fn handle_load_data(
                 if !manager.has_task(&task_id) {
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
-                    info!("[test-yjy] http build:{:?}",query_pairs);
                     let compression = query_pairs
                         .get("compression")
                         .map(|x| x.to_string())
