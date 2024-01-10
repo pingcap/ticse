@@ -287,8 +287,10 @@ fn test_txn_client() {
 }
 
 // Start pd-server to run this test:
+// ```
 //   bin/pd-server --client-urls http://127.0.0.1:4379 --peer-urls http://127.0.0.1:4380 --config pd-cse.toml
 //   PD_ADDRS=127.0.0.1:4379 cargo test -p test_cloud_server test_on_real_pd
+// ```
 // Note the pd-server must be cleared before test, otherwise cluster will fail
 // when put store.
 #[test]
@@ -340,8 +342,10 @@ fn test_on_real_pd() {
 }
 
 // Start pd-server to run this test:
+// ```
 //   bin/pd-server --client-urls http://127.0.0.1:4379 --peer-urls http://127.0.0.1:4380 --config pd-cse.toml
 //   PD_ADDRS=127.0.0.1:4379 cargo test -p test_cloud_server test_pd_control
+// ```
 // Note the pd-server must be cleared before test, otherwise cluster will fail
 // when put store.
 #[test]
@@ -374,6 +378,7 @@ fn test_pd_control() {
             .await
             .unwrap();
         info!("pd_control::create_keyspace: {:?}", keyspace);
+        assert!(keyspace.created_at > 0);
 
         let keyspace_get = pd_ctl.get_keyspace_by_name(ks_name).await.unwrap();
         info!("pd_control::get_keyspace_by_name: {:?}", keyspace_get);
@@ -400,6 +405,7 @@ fn test_pd_control() {
 
         let config = pd_ctl.get_config().await.unwrap();
         info!("pd_control::get_config: {:?}", config);
+        assert!(!config.schedule.max_store_down_time.is_empty());
 
         for store_id in cluster.get_stores() {
             let store_regions = pd_ctl.get_store_regions(store_id).await.unwrap();
@@ -407,10 +413,14 @@ fn test_pd_control() {
                 "pd_control::get_store_regions: store_id {}, regions: {:?}",
                 store_id, store_regions
             );
+            if let Some(region) = store_regions.regions.first() {
+                assert!(!region.start_key.is_empty() || !region.end_key.is_empty())
+            }
         }
 
         let regions_num = pd_ctl.get_regions_number().await.unwrap();
         info!("pd_control::get_regions_number: {:?}", regions_num);
+        assert!(regions_num > 0);
 
         let health = pd_ctl.health().await.unwrap();
         info!("pd_control::get_health: {:?}", health);
@@ -427,6 +437,9 @@ fn test_pd_control() {
             "pd_control::list_schedulers after pause {:?}: {:?}",
             pause_dur, schedulers
         );
+        if let Some(scheduler) = schedulers.first() {
+            assert!(!scheduler.paused_at.is_empty());
+        }
 
         tokio::time::sleep(pause_dur + Duration::from_secs(1)).await;
         let paused_schedulers = pd_ctl
