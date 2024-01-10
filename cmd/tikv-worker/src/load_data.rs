@@ -20,6 +20,7 @@ use load_data::{
         LoadTaskStates, LoadTaskWorker, PutChunkResult, TaskContext,
     },
 };
+use load_data::check_point_storage::LoadDataWorkerState::IngestedSst;
 use pd_client::PdClient;
 use tikv_util::{debug, info};
 
@@ -116,6 +117,7 @@ pub(crate) async fn handle_load_data(
                 if !manager.has_task(&task_id) {
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
+                    info!("[test-yjy] http build:{:?}",query_pairs);
                     let compression = query_pairs
                         .get("compression")
                         .map(|x| x.to_string())
@@ -292,7 +294,7 @@ impl LoadDataManager {
         );
         self.exec_task_by_check_point(check_point_ctx.clone());
 
-        if check_point_ctx.get_state() >= BuildingSst {
+        if check_point_ctx.get_state() >= BuildingSst && check_point_ctx.get_state() < IngestedSst {
             self.build(
                 check_point_ctx.get_task_id().as_str(),
                 LoadDataManager::compression_num_to_str(check_point_ctx.clone().get_compression()),

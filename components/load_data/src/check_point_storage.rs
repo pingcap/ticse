@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, path::PathBuf, sync::Mutex};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use serde_derive::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use crate::{
     task::TaskContext,
     Error,
 };
+use crate::task::LoadTaskStates;
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
@@ -97,6 +99,9 @@ pub struct LoadDataCheckPointCtx {
 
     flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     flushed_file_idx: usize,
+
+    // Used to get finished, then lightning service start index build sst.
+    task_states: LoadTaskStates,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -120,6 +125,7 @@ impl LoadDataCheckPointCtx {
             first_key: Default::default(),
             flushed_chunk_ids: Default::default(),
             flushed_file_idx: 0,
+            task_states: LoadTaskStates::default(),
         }
     }
 
@@ -137,6 +143,10 @@ impl LoadDataCheckPointCtx {
 
     pub fn get_state(&self) -> LoadDataWorkerState {
         self.state
+    }
+
+    pub fn get_task_state(&self) -> LoadTaskStates {
+        self.task_states.clone()
     }
 
     pub fn get_sst_metas(&self) -> Vec<SstMeta> {
@@ -225,13 +235,13 @@ impl LocalFileCheckPointStorage {
     }
 
     pub fn clean_check_point_data(&self) {
-        let file_path = self.get_file_path();
-        info!("remove check point data :{:?}", file_path);
-        if let Err(e) = fs::remove_file(file_path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                error!("failed to delete check point file: {}", e);
-            }
-        }
+        // let file_path = self.get_file_path();
+        // info!("remove check point data :{:?}", file_path);
+        // if let Err(e) = fs::remove_file(file_path) {
+        //     if e.kind() != std::io::ErrorKind::NotFound {
+        //         error!("failed to delete check point file: {}", e);
+        //     }
+        // }
     }
 
     fn get_file_path(&self) -> PathBuf {
@@ -300,6 +310,14 @@ impl LocalFileCheckPointStorage {
         }
 
         self.flush_check_point_ctx_with_state(LoadDataWorkerState::AddingChunks)?;
+        Ok(())
+    }
+
+    pub fn update_task_state (&mut self,
+                              load_task_states: LoadTaskStates,
+    ) -> Result<()>  {
+        self.check_point_ctx.task_states=load_task_states;
+        self.flush_check_point_ctx()?;
         Ok(())
     }
 

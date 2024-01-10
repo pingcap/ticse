@@ -208,13 +208,17 @@ pub struct LoadTaskScheduler {
 impl LoadTaskScheduler {
     pub fn cancel(&self, err: String) {
         warn!("canceled {}", err);
+        std::thread::sleep(Duration::from_secs(10));
         let mut states = self.states.lock().unwrap();
-        self.check_point_store
-            .lock()
-            .unwrap()
+
+        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+        let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
+
+        check_point_store_guard
             .clean_check_point_data();
         states.canceled = true;
         states.error = err;
+        self.update_check_point_task_states(&mut check_point_store_guard, states);
     }
 
     pub fn check_task_thread_finished(&self) {
@@ -245,20 +249,23 @@ impl LoadTaskScheduler {
         states.clone()
     }
 
-    pub(crate) fn add_created_files_count(&self) {
+    pub(crate) fn add_created_files_count(&self, check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>) {
         let mut states = self.states.lock().unwrap();
         states.created_files += 1;
+        self.update_check_point_task_states(check_point_store_guard, states);
     }
 
-    pub(crate) fn add_ingested_regions(&self) {
+    pub(crate) fn add_ingested_regions(&self, check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>) {
         let mut states = self.states.lock().unwrap();
         states.ingested_regions += 1;
+        self.update_check_point_task_states(check_point_store_guard, states);
     }
 
-    pub(crate) fn set_finished(&self, dup_entries: Vec<DuplicateEntry>) {
+    pub(crate) fn set_finished(&self, dup_entries: Vec<DuplicateEntry>, check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>) {
         let mut states = self.states.lock().unwrap();
         states.finished = true;
         states.duplicated_entries = dup_entries;
+        self.update_check_point_task_states(check_point_store_guard, states);
     }
 
     pub fn is_finished(&self) -> bool {
@@ -266,9 +273,18 @@ impl LoadTaskScheduler {
         states.finished
     }
 
-    pub(crate) fn set_flushed_files(&self, flushed_files: usize) {
+    pub(crate) fn set_flushed_files(&self, flushed_files: usize, check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>) {
         let mut states = self.states.lock().unwrap();
         states.flushed_files = flushed_files;
+        self.update_check_point_task_states(check_point_store_guard,states);
+    }
+
+    pub(crate) fn update_check_point_task_states(&self, check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>, states: MutexGuard<LoadTaskStates>) {
+        info!("[test-yjy] update_check_point_task_states01");
+        let inner_states = states.deref();
+        info!("[test-yjy] update_check_point_task_states03");
+        check_point_store_guard.update_task_state((*inner_states).clone());
+        info!("[test-yjy] update_check_point_task_states04");
     }
 
     pub(crate) fn get_handled_chunks(&self) -> HashMap<u64, u64> {
@@ -353,9 +369,11 @@ impl LoadTaskWorker {
             check_point_store.flush_check_point_ctx().unwrap();
             check_point_store.print_log();
         }
+        states=check_point_store.check_point_ctx.get_task_state();
         let check_point_store_arc = Arc::new(Mutex::new(check_point_store));
 
-        states.task_id = task_ctx.task_id.clone();
+        //states.task_id = task_ctx.task_id.clone();
+
         let scheduler = LoadTaskScheduler {
             sender,
             states: Arc::new(Mutex::new(states)),
@@ -620,7 +638,7 @@ impl LoadTaskWorker {
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
         if self.in_mem_size > self.ctx.max_in_mem_size {
-            self.flush_mem_buf();
+            self.flush_mem_buf(&mut check_point_store_guard);
             if self.file_idx
                 > self.readers.len()
                     + self.reader_errs.len()
@@ -796,12 +814,13 @@ impl LoadTaskWorker {
                 &mut check_point_store_guard,
             );
             info!("{} ingest end.", self.task_ctx.task_id);
+            std::thread::sleep(Duration::from_secs(10));
             return res;
         }
         Ok(())
     }
 
-    fn flush_mem_buf(&mut self) {
+    fn flush_mem_buf(&mut self,check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,) {
         info!(
             "{} flush to local file on in_mem_size {}",
             self.task_ctx.task_id, self.in_mem_size
@@ -815,7 +834,7 @@ impl LoadTaskWorker {
         let handled_chunk_ids = self.scheduler.get_handled_chunks();
         let file_idx = self.file_idx;
         self.file_idx += 1;
-        self.scheduler.set_flushed_files(self.file_idx);
+        self.scheduler.set_flushed_files(self.file_idx,check_point_store_guard);
         std::thread::spawn(move || {
             let start = Instant::now();
             let task_id = task_ctx.task_id.clone();
@@ -846,7 +865,7 @@ impl LoadTaskWorker {
         }
 
         if !self.kv_pairs.is_empty() {
-            self.flush_mem_buf();
+            self.flush_mem_buf(check_point_store_guard);
         }
         if self.readers.len() + self.reader_errs.len() < self.file_idx {
             let recv_count = self.file_idx
@@ -895,7 +914,7 @@ impl LoadTaskWorker {
 
         if self.readers.is_empty() {
             info!("{} build empty data", self.task_ctx.task_id);
-            self.scheduler.set_finished(vec![]);
+            self.scheduler.set_finished(vec![],check_point_store_guard);
             return Ok(());
         }
 
@@ -931,7 +950,7 @@ impl LoadTaskWorker {
                     }
                     Ok(sst_meta) => {
                         sst_metas.push(sst_meta);
-                        self.scheduler.add_created_files_count();
+                        self.scheduler.add_created_files_count(check_point_store_guard);
                     }
                 }
             }
@@ -944,7 +963,7 @@ impl LoadTaskWorker {
                 }
                 Ok(sst_meta) => {
                     sst_metas.push(sst_meta);
-                    self.scheduler.add_created_files_count();
+                    self.scheduler.add_created_files_count(check_point_store_guard);
                 }
             }
         }
@@ -1149,9 +1168,9 @@ impl LoadTaskWorker {
                 inner_end_key,
                 sst_metas
             );
-            self.ingest_group(group_ssts)?;
+            self.ingest_group(group_ssts,check_point_store_guard)?;
         }
-        self.scheduler.set_finished(dup_entries);
+        self.scheduler.set_finished(dup_entries,check_point_store_guard);
         info!("{} finished ingest", self.task_ctx.task_id);
         check_point_store_guard
             .flush_check_point_ctx_with_state(LoadDataWorkerState::IngestedSst)?;
@@ -1171,7 +1190,7 @@ impl LoadTaskWorker {
         }
     }
 
-    fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
+    fn ingest_group(&self, sst_metas: Vec<SstMeta>, check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>) -> Result<()> {
         let key_prefix = self.task_ctx.key_prefix.to_vec();
         let split_keys = gen_split_keys(&key_prefix, &sst_metas, self.config.region_size, false);
         if !split_keys.is_empty() {
@@ -1194,6 +1213,7 @@ impl LoadTaskWorker {
                 outer_first_key.clone(),
                 outer_last_key.clone(),
                 &mut success_ranges,
+                check_point_store_guard
             ) {
                 Ok(_) => {
                     debug_assert!(success_ranges.covered(&outer_first_key, &outer_last_key));
@@ -1223,6 +1243,7 @@ impl LoadTaskWorker {
         outer_first_key: Vec<u8>,
         outer_last_key: Vec<u8>,
         success_ranges: &mut MergeRanges,
+        check_point_store_guard: &mut MutexGuard<LocalFileCheckPointStorage>,
     ) -> Result<()> {
         let mut regions = self.ctx.runtime.block_on(self.ctx.pd.scan_regions(
             outer_first_key.clone(),
@@ -1242,7 +1263,7 @@ impl LoadTaskWorker {
         let mut handle_ingest_res = |res: Result<metapb::Region>| match res {
             Ok(mut region) => {
                 success_ranges.insert(region.take_start_key(), region.take_end_key());
-                self.scheduler.add_ingested_regions();
+                self.scheduler.add_ingested_regions(check_point_store_guard);
             }
             Err(err) => errors.push(err),
         };
@@ -1317,16 +1338,16 @@ impl LoadTaskWorker {
     }
 
     fn remove_local_files(&self) {
-        self.check_point_store
-            .lock()
-            .unwrap()
-            .clean_check_point_data();
-
-        if let Err(err) = fs::remove_dir_all(&self.task_dir) {
-            error!("failed to remove task {}, {:?}", self.task_ctx.task_id, err);
-        } else {
-            info!("removed local files for task {}", self.task_ctx.task_id);
-        }
+        // self.check_point_store
+        //     .lock()
+        //     .unwrap()
+        //     .clean_check_point_data();
+        //
+        // if let Err(err) = fs::remove_dir_all(&self.task_dir) {
+        //     error!("failed to remove task {}, {:?}", self.task_ctx.task_id, err);
+        // } else {
+        //     info!("removed local files for task {}", self.task_ctx.task_id);
+        // }
     }
 }
 
