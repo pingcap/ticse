@@ -110,9 +110,10 @@ pub struct LoadDataCheckPointCtx {
         HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */>,
 }
 
+// The
 #[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq)]
 pub struct LocalFileReaderOffset {
-    pub idx: usize,
+    pub reader_idx: usize,
     pub position: u64,
 }
 
@@ -244,13 +245,13 @@ impl LocalFileCheckPointStorage {
     }
 
     pub fn clean_check_point_data(&self) {
-        // let file_path = self.get_file_path();
-        // info!("remove check point data :{:?}", file_path);
-        // if let Err(e) = fs::remove_file(file_path) {
-        //     if e.kind() != std::io::ErrorKind::NotFound {
-        //         error!("failed to delete check point file: {}", e);
-        //     }
-        // }
+        let file_path = self.get_file_path();
+        info!("remove check point data :{:?}", file_path);
+        if let Err(e) = fs::remove_file(file_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                error!("failed to delete check point file: {}", e);
+            }
+        }
     }
 
     fn get_file_path(&self) -> PathBuf {

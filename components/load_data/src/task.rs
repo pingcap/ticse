@@ -765,7 +765,7 @@ impl LoadTaskWorker {
             let path = local_file_info.path.clone();
             let offset = reader_offset_map.get(&path);
             if let Some(off) = offset {
-                if off.idx == local_file_info.kv_count {
+                if off.reader_idx == local_file_info.kv_count {
                     // continue;
                 }
             }
@@ -799,7 +799,7 @@ impl LoadTaskWorker {
                 let path = local_file_info.path.clone();
                 let offset = reader_offset_map.get(&path);
                 if let Some(off) = offset {
-                    if off.idx == local_file_info.kv_count {
+                    if off.reader_idx == local_file_info.kv_count {
                         continue;
                     }
                 }
@@ -866,7 +866,7 @@ impl LoadTaskWorker {
                 task_ctx.clone().commit_ts,
                 local_file_info.kv_count,
                 reader,
-                offset.idx,
+                offset.reader_idx,
                 offset.position,
                 local_file_info.path.clone(),
             )

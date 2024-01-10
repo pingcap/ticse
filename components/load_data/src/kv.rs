@@ -96,7 +96,6 @@ impl KvPairsReader {
     fn next(&mut self) {
         self.idx += 1;
         if self.idx > self.count {
-            println!("self.idx > self.count");
             return;
         }
         let mut key_len_buf = [0u8; 2];
@@ -242,7 +241,7 @@ impl MergeIterator {
         > = HashMap::new();
         for reader in self.heap.iter_mut() {
             let reader_offset = LocalFileReaderOffset {
-                idx: reader.get_idx(),
+                reader_idx: reader.get_idx(),
                 position: reader.get_offset(),
             };
             reader_offset_map.insert(reader.file_path.clone(), reader_offset);
