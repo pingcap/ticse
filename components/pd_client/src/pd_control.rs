@@ -9,9 +9,8 @@ use hyper::Body;
 use kvproto::metapb;
 use security::SecurityManager;
 use serde::Deserialize;
-use serde_repr::{Deserialize_repr, Serialize_repr};
 use slog_global::debug;
-use tikv_util::{box_err, info};
+use tikv_util::box_err;
 
 use crate::Config;
 
@@ -213,19 +212,7 @@ impl PdControl {
     }
 
     pub async fn create_keyspace(&self, params: CreateKeyspaceParams) -> Result<KeyspaceMeta> {
-        let query = PD_KEYSPACE_PATH.to_string();
-        let body_data = serde_json::to_vec(&params)?;
-        match self
-            .request_pd_restful(query, Method::POST, Some(body_data))
-            .await
-        {
-            Ok(resp) => {
-                let keyspace = serde_json::from_slice(&resp)?;
-                info!("create_keyspace: {:?}", keyspace);
-                Ok(keyspace)
-            }
-            Err(err) => Err(box_err!("create_keyspace error: {:?}", err)),
-        }
+        self.post(PD_KEYSPACE_PATH, &params).await
     }
 
     pub async fn get_tiflash_placement_rule_group(&self) -> Result<Option<RuleGroup>> {
@@ -313,12 +300,11 @@ impl PdControl {
     }
 
     // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/operator.go
-    // Return array of strings, e.g.:
-    // "balance-leader {transfer leader: store 5 to 6} (kind:leader, region:179(42,
-    // 29), createAt:2024-01-09 08:31 :45.749305225 +0000 UTC m=+110.335827093,
-    // startAt:2024-01-09 08:31:45.749636244 +0000 UTC m=+110.336158110, c
-    // urrentStep:0, size:1, steps:[0:{transfer leader from store 5 to store 6}],
-    // timeout:[1m0s])"
+    // Return array of strings, see https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/operator.go, Operator.MarshalJSON
+    // E.g.:
+    // ```
+    // "balance-leader {transfer leader: store 5 to 6} (kind:leader, region:179(42,29), createAt:2024-01-09 08:31 :45.749305225 +0000 UTC m=+110.335827093,startAt:2024-01-09 08:31:45.749636244 +0000 UTC m=+110.336158110, currentStep:0, size:1, steps:[0:{transfer leader from store 5 to store 6}],timeout:[1m0s])"
+    // ````
     pub async fn get_operators(&self) -> Result<Vec<String>> {
         self.get(PD_OPERATORS_PATH).await
     }
@@ -466,50 +452,6 @@ pub struct Scheduler {
     pub name: String,
     pub paused_at: String,
     pub resume_at: String,
-}
-
-#[derive(Default, Serialize, Deserialize, Debug)]
-#[serde(default)]
-pub struct Operator {
-    pub desc: String,
-    pub brief: String,
-    pub region_id: u64,
-    pub kind: OpKind,
-    pub timeout: i64, // ns
-}
-
-#[derive(Serialize_repr, Deserialize_repr, PartialEq, Debug)]
-#[repr(u8)]
-pub enum OpKind {
-    OpUnknown = 0,
-    OpAdmin = 1,
-    // Initiated by merge checker or merge scheduler. Note that it may not include region merge.
-    // the order describe the operator's producer and is very helpful to decouple scheduler or
-    // checker limit
-    OpMerge = 2,
-    // Initiated by range scheduler.
-    OpRange = 3,
-    // Initiated by replica checker.
-    OpReplica = 4,
-    // Include region split. Initiated by rule checker if `kind & OpAdmin == 0`.
-    OpSplit = 5,
-    // Initiated by hot region scheduler.
-    OpHotRegion = 6,
-    // Include peer addition or removal or switch witness. This means that this operator may take
-    // a long time.
-    OpRegion = 7,
-    // Include leader transfer.
-    OpLeader = 8,
-    // Include witness leader transfer.
-    OpWitnessLeader = 9,
-    // Include witness transfer.
-    OpWitness = 10,
-}
-
-impl Default for OpKind {
-    fn default() -> Self {
-        OpKind::OpUnknown
-    }
 }
 
 #[cfg(test)]
