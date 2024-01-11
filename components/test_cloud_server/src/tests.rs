@@ -431,8 +431,15 @@ fn test_pd_control() {
             tiflash_rule_group
         );
 
-        for scheduler_name in &["shuffle-leader-scheduler", "shuffle-region-scheduler", "random-merge-scheduler"] {
-            pd_ctl.create_scheduler(scheduler_name).await.unwrap();
+        for scheduler_name in &[
+            "shuffle-leader-scheduler",
+            "shuffle-region-scheduler",
+            "random-merge-scheduler",
+        ] {
+            pd_ctl
+                .create_scheduler(scheduler_name.to_string())
+                .await
+                .unwrap();
         }
 
         let operators = pd_ctl.get_operators().await.unwrap();

@@ -268,12 +268,12 @@ impl PdControl {
         }
     }
 
-    pub async fn create_scheduler(&self, name: &str) -> Result<()> {
-        let param = CreateSchedulerParam {
-            name: name.to_string(),
-        };
+    pub async fn create_scheduler(&self, name: String) -> Result<()> {
+        let param = CreateSchedulerParam { name };
         let body_data = serde_json::to_vec(&param)?;
-        let resp = self.request_pd_restful(PD_SCHEDULERS_PATH, Method::POST, Some(body_data)).await?;
+        let resp = self
+            .request_pd_restful(PD_SCHEDULERS_PATH, Method::POST, Some(body_data))
+            .await?;
         debug!("pd_control::create_scheduler"; "resp" => resp.to_str_lossy().as_ref());
         Ok(())
     }
@@ -459,7 +459,7 @@ impl FromStr for Operator {
         };
         let kind_str = caps.name("kind").unwrap().as_str();
         let kinds = kind_str
-            .split(",")
+            .split(',')
             .into_iter()
             .map(|x| OpKind::from_str(x))
             .collect::<Result<Vec<_>>>()?;
