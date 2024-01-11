@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 use bstr::ByteSlice;
 use bytes::Bytes;
@@ -168,6 +168,21 @@ impl PdControl {
         }
     }
 
+    async fn delete(&self, path: impl AsRef<str>) -> Result<Bytes> {
+        let path = path.as_ref();
+        match self.request_pd_restful(path, Method::DELETE, None).await {
+            Ok(resp) => {
+                debug!("pd_control::delete"; "path" => path, "resp" => resp.to_str_lossy().as_ref());
+                Ok(resp)
+            }
+            Err(err) => Err(box_err!(
+                "pd_control::delete failed: path: {}, err: {:?}",
+                path,
+                err
+            )),
+        }
+    }
+
     pub async fn get_config(&self) -> Result<PdConfigFromApi> {
         self.get(PD_CONFIG_PATH).await
     }
@@ -193,13 +208,8 @@ impl PdControl {
 
     pub async fn remove_tiflash_placement_rule_by_id(&self, rule_id: &str) -> Result<()> {
         let path = format!("{PD_PLACEMENT_RULE_PATH}/{TIFLASH_GROUP}/{rule_id}");
-        match self.request_pd_restful(path, Method::DELETE, None).await {
-            Ok(_) => {
-                debug!("delete tiflash rule {}-{}", TIFLASH_GROUP, rule_id);
-                Ok(())
-            }
-            Err(err) => Err(box_err!("delete tiflash rule error: {:?}", err)),
-        }
+        let _ = self.delete(path).await?;
+        Ok(())
     }
 
     // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/stats.go
@@ -258,14 +268,31 @@ impl PdControl {
         }
     }
 
+    pub async fn create_scheduler(&self, name: &str) -> Result<()> {
+        let param = CreateSchedulerParam {
+            name: name.to_string(),
+        };
+        let body_data = serde_json::to_vec(&param)?;
+        let resp = self
+            .request_pd_restful(PD_SCHEDULERS_PATH, Method::POST, Some(body_data))
+            .await?;
+        debug!("pd_control::create_scheduler"; "resp" => resp.to_str_lossy().as_ref());
+        Ok(())
+    }
+
     // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/operator.go
-    // Return array of strings, see https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/operator.go, Operator.MarshalJSON
-    // E.g.:
-    // ```
-    // "balance-leader {transfer leader: store 5 to 6} (kind:leader, region:179(42,29), createAt:2024-01-09 08:31 :45.749305225 +0000 UTC m=+110.335827093,startAt:2024-01-09 08:31:45.749636244 +0000 UTC m=+110.336158110, currentStep:0, size:1, steps:[0:{transfer leader from store 5 to store 6}],timeout:[1m0s])"
-    // ````
-    pub async fn get_operators(&self) -> Result<Vec<String>> {
-        self.get(PD_OPERATORS_PATH).await
+    pub async fn get_operators(&self) -> Result<Vec<Operator>> {
+        let operators_str: Vec<String> = self.get(PD_OPERATORS_PATH).await?;
+        operators_str
+            .into_iter()
+            .map(|s| Operator::from_str(s.as_str()))
+            .collect()
+    }
+
+    pub async fn cancel_operator_by_region(&self, region_id: u64) -> Result<()> {
+        let query = format!("{PD_OPERATORS_PATH}/{region_id}");
+        let _ = self.delete(query).await?;
+        Ok(())
     }
 }
 
@@ -386,45 +413,116 @@ pub struct Scheduler {
     pub resume_at: String,
 }
 
-pub fn check_regions_boundary(
-    start_key: &[u8],
-    end_key: &[u8],
-    regions: &[metapb::Region],
-) -> Result<()> {
-    if !end_key.is_empty() && start_key >= end_key && regions.is_empty() {
-        return Ok(());
-    }
-    if regions.is_empty() {
-        return Err(box_err!("no region"));
-    }
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct CreateSchedulerParam {
+    pub name: String,
+}
 
-    let first_region = regions.first().unwrap();
-    let last_region = regions.last().unwrap();
-    if first_region.get_start_key() != start_key {
-        return Err(box_err!(
-            "unexpected start key of first region: {:?}, start_key: {:?}",
-            first_region,
-            start_key
-        ));
-    } else if last_region.get_end_key() != end_key {
-        return Err(box_err!(
-            "unexpected end key of last region: {:?}, end_key: {:?}",
-            last_region,
-            end_key
-        ));
-    }
+// Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/operator.go
+#[derive(Debug, PartialEq)]
+pub struct Operator {
+    pub desc: String,
+    pub brief: String,
+    pub region_id: u64,
+    pub region_epoch: metapb::RegionEpoch,
+    pub kind: u32, // bit mask of OpKind
+}
 
-    for region in regions.windows(2) {
-        if region[0].get_end_key() != region[1].get_start_key() {
-            return Err(box_err!(
-                "region boundary not match: {:?}, {:?}",
-                region[0],
-                region[1]
-            ));
+impl FromStr for Operator {
+    type Err = Box<dyn std::error::Error + Sync + Send>;
+
+    // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/operator.go, Operator.MarshalJSON
+    // Examples:
+    // ```
+    // balance-leader {transfer leader: store 5 to 6} (kind:leader, region:179(42,29), createAt:2024-01-09 08:31 :45.749305225 +0000 UTC m=+110.335827093,startAt:2024-01-09 08:31:45.749636244 +0000 UTC m=+110.336158110, currentStep:0, size:1, steps:[0:{transfer leader from store 5 to store 6}],timeout:[1m0s])
+    // merge-region {merge: region 49 to 45} (kind:merge,region, region:49(13, 17), createAt:2024-01-10 11:31:44.690335914 +0000 UTC m=+16.983879755, startAt:2024-01-10 11:31:44.692925773 +0000 UTC m=+16.986469506, currentStep:4, size:1, steps:[0:{add learner peer 217 on store 4}, 1:{use joint consensus, promote learner peer 217 on store 4 to voter, demote voter peer 125 on store 6 to learner}, 2:{leave joint state, promote learner peer 217 on store 4 to voter, demote voter peer 125 on store 6 to learner}, 3:{remove peer on store 6}, 4:{merge region 49 into region 45}], timeout:[27m0s])
+    // ```
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        lazy_static::lazy_static! {
+            static ref RE: regex::Regex =
+                regex::Regex::new(r"(?P<desc>[a-z\-]+)? \{(?P<brief>.+)?\}.+kind:(?P<kind>[a-z,]+),.* region:(?P<region_id>\d+)\((?P<version>\d+), (?P<conf_ver>\d+)\)")
+                    .unwrap();
         }
+        let caps = RE.captures(s).unwrap();
+        let desc = caps
+            .name("desc")
+            .map(|x| x.as_str().to_string())
+            .unwrap_or_default();
+        let brief = caps
+            .name("brief")
+            .map(|x| x.as_str().to_string())
+            .unwrap_or_default();
+        let region_id = caps.name("region_id").unwrap().as_str().parse::<u64>()?;
+        let region_epoch = metapb::RegionEpoch {
+            conf_ver: caps.name("conf_ver").unwrap().as_str().parse::<u64>()?,
+            version: caps.name("version").unwrap().as_str().parse::<u64>()?,
+            ..Default::default()
+        };
+        let kind_str = caps.name("kind").unwrap().as_str();
+        let kinds = kind_str
+            .split(",")
+            .into_iter()
+            .map(|x| OpKind::from_str(x))
+            .collect::<Result<Vec<_>>>()?;
+        let kind = kinds.into_iter().fold(0, |acc, x| acc | x as u32);
+        Ok(Operator {
+            desc,
+            brief,
+            region_id,
+            region_epoch,
+            kind,
+        })
     }
+}
 
-    Ok(())
+// Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/kind.go
+#[derive(Debug, PartialEq)]
+#[repr(u32)]
+pub enum OpKind {
+    OpUnknown = 0,
+    OpAdmin = 1 << 0,
+    // Initiated by merge checker or merge scheduler. Note that it may not include region merge.
+    // the order describe the operator's producer and is very helpful to decouple scheduler or
+    // checker limit
+    OpMerge = 1 << 1,
+    // Initiated by range scheduler.
+    OpRange = 1 << 2,
+    // Initiated by replica checker.
+    OpReplica = 1 << 3,
+    // Include region split. Initiated by rule checker if `kind & OpAdmin == 0`.
+    OpSplit = 1 << 4,
+    // Initiated by hot region scheduler.
+    OpHotRegion = 1 << 5,
+    // Include peer addition or removal or switch witness. This means that this operator may take
+    // a long time.
+    OpRegion = 1 << 6,
+    // Include leader transfer.
+    OpLeader = 1 << 7,
+    // Include witness leader transfer.
+    OpWitnessLeader = 1 << 8,
+    // Include witness transfer.
+    OpWitness = 1 << 9,
+}
+
+impl std::str::FromStr for OpKind {
+    type Err = Box<dyn std::error::Error + Sync + Send>;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let kind = match s {
+            "leader" => OpKind::OpLeader,
+            "region" => OpKind::OpRegion,
+            "split" => OpKind::OpSplit,
+            "admin" => OpKind::OpAdmin,
+            "hot-region" => OpKind::OpHotRegion,
+            "replica" => OpKind::OpReplica,
+            "merge" => OpKind::OpMerge,
+            "range" => OpKind::OpRange,
+            "witness-leader" => OpKind::OpWitnessLeader,
+            _ => OpKind::OpUnknown,
+        };
+        Ok(kind)
+    }
 }
 
 #[cfg(test)]
@@ -432,76 +530,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_check_regions_boundary() {
-        let mk_key = |i: i32| -> Vec<u8> {
-            if i == i32::MIN || i == i32::MAX {
-                vec![]
-            } else {
-                format!("{:04}", i).into_bytes()
-            }
-        };
-        let mk_region = |start: i32, end: i32| -> metapb::Region {
-            let mut region = metapb::Region::default();
-            region.set_start_key(mk_key(start));
-            region.set_end_key(mk_key(end));
-            region
-        };
-        let mk_regions = |regions: Vec<(i32, i32)>| -> Vec<metapb::Region> {
-            regions
-                .into_iter()
-                .map(|(start, end)| mk_region(start, end))
-                .collect()
-        };
-
-        let cases: Vec<(
-            i32, // start_key
-            i32, // end_key
-            Vec<metapb::Region>,
-            bool, // expect success
-        )> = vec![
-            (i32::MIN, i32::MAX, vec![], false),
+    fn test_operator_from_str() {
+        let cases = vec![
             (
-                i32::MIN,
-                i32::MAX,
-                mk_regions(vec![(i32::MIN, i32::MAX)]),
-                true,
+                "balance-leader {transfer leader: store 5 to 6} (kind:leader, region:179(42, 29), createAt:2024-01-09 08:31:45.749305225 +0000 UTC m=+110.335827093, startAt:2024-01-09 08:31:45.749636244 +0000 UTC m=+110.336158110, currentStep:0, size:1, steps:[0:{transfer leader from store 5 to store 6}], timeout:[1m0s]",
+                Operator {
+                    desc: "balance-leader".to_string(),
+                    brief: "transfer leader: store 5 to 6".to_string(),
+                    region_id: 179,
+                    region_epoch: metapb::RegionEpoch {
+                        conf_ver: 29,
+                        version: 42,
+                        ..Default::default()
+                    },
+                    kind: OpKind::OpLeader as u32,
+                },
             ),
             (
-                i32::MIN,
-                i32::MAX,
-                mk_regions(vec![(i32::MIN, 1), (1, 2), (2, 10), (10, i32::MAX)]),
-                true,
+                "merge-region {merge: region 49 to 45} (kind:merge,region, region:49(13, 17), createAt:2024-01-10 11:31:44.690335914 +0000 UTC m=+16.983879755, startAt:2024-01-10 11:31:44.692925773 +0000 UTC m=+16.986469506, currentStep:4, size:1, steps:[0:{add learner peer 217 on store 4}, 1:{use joint consensus, promote learner peer 217 on store 4 to voter, demote voter peer 125 on store 6 to learner}, 2:{leave joint state, promote learner peer 217 on store 4 to voter, demote voter peer 125 on store 6 to learner}, 3:{remove peer on store 6}, 4:{merge region 49 into region 45}], timeout:[27m0s])",
+                Operator {
+                    desc: "merge-region".to_string(),
+                    brief: "merge: region 49 to 45".to_string(),
+                    region_id: 49,
+                    region_epoch: metapb::RegionEpoch {
+                        conf_ver: 17,
+                        version: 13,
+                        ..Default::default()
+                    },
+                    kind: OpKind::OpMerge as u32 | OpKind::OpRegion as u32,
+                },
             ),
-            (
-                i32::MIN,
-                i32::MAX,
-                mk_regions(vec![(1, 2), (2, 10), (10, i32::MAX)]),
-                false,
-            ),
-            (
-                i32::MIN,
-                i32::MAX,
-                mk_regions(vec![(i32::MIN, 1), (1, 2), (2, 10)]),
-                false,
-            ),
-            (
-                i32::MIN,
-                i32::MAX,
-                mk_regions(vec![(i32::MIN, 1), (1, 2), (10, i32::MAX)]),
-                false,
-            ),
-            (i32::MIN, 2, vec![], false),
-            (i32::MIN, 2, mk_regions(vec![(i32::MIN, 2)]), true),
-            (2, 2, vec![], true),
-            (2, 10, mk_regions(vec![(2, 5), (6, 10)]), false),
-            (2, 10, mk_regions(vec![(2, 5), (5, 6), (6, 10)]), true),
-            (10, i32::MAX, vec![], false),
-            (10, i32::MAX, mk_regions(vec![(10, i32::MAX)]), true),
         ];
-
-        for (idx, (start, end, regions, expect_success)) in cases.into_iter().enumerate() {
-            let result = check_regions_boundary(&mk_key(start), &mk_key(end), &regions);
-            assert_eq!(result.is_ok(), expect_success, "case {}", idx);
+        for (s, expected) in cases {
+            let op = Operator::from_str(s).unwrap();
+            assert_eq!(op, expected);
         }
     }
 }
