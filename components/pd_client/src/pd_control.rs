@@ -10,7 +10,7 @@ use kvproto::metapb;
 use security::SecurityManager;
 use serde::Deserialize;
 use slog_global::debug;
-use tikv_util::{box_err, config::ReadableDuration, info};
+use tikv_util::{box_err, config::ReadableDuration};
 
 use crate::Config;
 
@@ -144,22 +144,17 @@ impl PdControl {
         }
     }
 
-    async fn post_raw<Req>(&self, path: impl AsRef<str>, data: &Req) -> Result<Bytes>
-    where
-        Req: serde::ser::Serialize,
-    {
-        let body_data = serde_json::to_vec(data)?;
-        self.request_pd_restful(path.as_ref(), Method::POST, Some(body_data))
-            .await
-    }
-
     async fn post<Req, Resp>(&self, path: impl AsRef<str>, data: &Req) -> Result<Resp>
     where
         Req: serde::ser::Serialize,
         Resp: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
     {
         let path = path.as_ref();
-        match self.post_raw(path, data).await {
+        let body_data = serde_json::to_vec(data)?;
+        match self
+            .request_pd_restful(path, Method::POST, Some(body_data))
+            .await
+        {
             Ok(resp) => {
                 let t: Resp = serde_json::from_slice(&resp)?;
                 debug!("pd_control::post"; "path" => path, "resp" => ?t);
@@ -174,41 +169,17 @@ impl PdControl {
     }
 
     pub async fn get_config(&self) -> Result<PdConfigFromApi> {
-        match self
-            .request_pd_restful(PD_CONFIG_PATH, Method::GET, None)
-            .await
-        {
-            Ok(resp) => {
-                let pd_config = serde_json::from_slice(&resp)?;
-                debug!("pd_config: {:?}", pd_config);
-                Ok(pd_config)
-            }
-            Err(err) => Err(box_err!("get_config error: {:?}", err)),
-        }
+        self.get(PD_CONFIG_PATH).await
     }
 
     pub async fn get_store_regions(&self, store_id: u64) -> Result<RegionsInfo> {
         let query = format!("{}/{}", PD_REGIONS_STORE_PATH, store_id);
-        match self.request_pd_restful(query, Method::GET, None).await {
-            Ok(resp) => {
-                let regions_info = serde_json::from_slice(&resp)?;
-                debug!("regions_info: {:?}", regions_info);
-                Ok(regions_info)
-            }
-            Err(err) => Err(box_err!("get_store_regions error: {:?}", err)),
-        }
+        self.get(query).await
     }
 
     pub async fn get_keyspace_by_name(&self, keyspace_name: &str) -> Result<KeyspaceMeta> {
         let query = format!("{PD_KEYSPACE_PATH}/{}", keyspace_name);
-        match self.request_pd_restful(query, Method::GET, None).await {
-            Ok(resp) => {
-                let keyspace = serde_json::from_slice(&resp)?;
-                debug!("get_keyspace: {:?}", keyspace);
-                Ok(keyspace)
-            }
-            Err(err) => Err(box_err!("get_keyspace_by_name error: {:?}", err)),
-        }
+        self.get(query).await
     }
 
     pub async fn create_keyspace(&self, params: CreateKeyspaceParams) -> Result<KeyspaceMeta> {
@@ -217,14 +188,7 @@ impl PdControl {
 
     pub async fn get_tiflash_placement_rule_group(&self) -> Result<Option<RuleGroup>> {
         let path = format!("{PD_PLACEMENT_RULE_GROUP_PATH}/{TIFLASH_GROUP}");
-        match self.request_pd_restful(path, Method::GET, None).await {
-            Ok(resp) => {
-                let tiflash_rule_group = serde_json::from_slice(&resp)?;
-                debug!("get tiflash rule group: {:?}", tiflash_rule_group);
-                Ok(tiflash_rule_group)
-            }
-            Err(err) => Err(box_err!("get tiflash rule group error: {:?}", err)),
-        }
+        self.get(path).await
     }
 
     pub async fn remove_tiflash_placement_rule_by_id(&self, rule_id: &str) -> Result<()> {
@@ -263,10 +227,15 @@ impl PdControl {
         let params = SchedulerDelay {
             delay: dur.as_secs() as i64,
         };
-        let _ = self.post_raw(path, &params).await?;
+        let body_data = serde_json::to_vec(&params)?;
+        let _ = self
+            .request_pd_restful(path, Method::POST, Some(body_data))
+            .await?;
         Ok(())
     }
 
+    // Note: only when `status` is `Some(SchedulerStatus::Paused)` will return
+    // schedulers with timestamps.
     pub async fn list_schedulers(&self, status: Option<SchedulerStatus>) -> Result<Vec<Scheduler>> {
         let status_str = match status {
             Some(SchedulerStatus::Paused) => "paused",
@@ -274,28 +243,18 @@ impl PdControl {
             None => "",
         };
         let query = format!("{PD_SCHEDULERS_PATH}?status={status_str}&timestamp=1");
-        match self.request_pd_restful(query, Method::GET, None).await {
-            Ok(resp) => {
-                let schedulers: Vec<Scheduler> = match status {
-                    Some(SchedulerStatus::Paused) => {
-                        debug!("paused schedulers: {}", String::from_utf8_lossy(&resp));
-                        serde_json::from_slice(&resp)?
-                    }
-                    Some(SchedulerStatus::Disabled) | None => {
-                        let scheduler_names: Vec<String> = serde_json::from_slice(&resp)?;
-                        scheduler_names
-                            .into_iter()
-                            .map(|name| Scheduler {
-                                name,
-                                ..Default::default()
-                            })
-                            .collect()
-                    }
-                };
-                debug!("list_schedulers: {:?}", schedulers);
-                Ok(schedulers)
+        match status {
+            Some(SchedulerStatus::Paused) => self.get(query).await,
+            Some(SchedulerStatus::Disabled) | None => {
+                let scheduler_names: Vec<String> = self.get(query).await?;
+                Ok(scheduler_names
+                    .into_iter()
+                    .map(|name| Scheduler {
+                        name,
+                        ..Default::default()
+                    })
+                    .collect())
             }
-            Err(err) => Err(box_err!("list_schedulers error: {:?}", err)),
         }
     }
 
@@ -308,47 +267,6 @@ impl PdControl {
     pub async fn get_operators(&self) -> Result<Vec<String>> {
         self.get(PD_OPERATORS_PATH).await
     }
-}
-
-pub fn check_regions_boundary(
-    start_key: &[u8],
-    end_key: &[u8],
-    regions: &[metapb::Region],
-) -> Result<()> {
-    if !end_key.is_empty() && start_key >= end_key && regions.is_empty() {
-        return Ok(());
-    }
-    if regions.is_empty() {
-        return Err(box_err!("no region"));
-    }
-
-    let first_region = regions.first().unwrap();
-    let last_region = regions.last().unwrap();
-    if first_region.get_start_key() != start_key {
-        return Err(box_err!(
-            "unexpected start key of first region: {:?}, start_key: {:?}",
-            first_region,
-            start_key
-        ));
-    } else if last_region.get_end_key() != end_key {
-        return Err(box_err!(
-            "unexpected end key of last region: {:?}, end_key: {:?}",
-            last_region,
-            end_key
-        ));
-    }
-
-    for region in regions.windows(2) {
-        if region[0].get_end_key() != region[1].get_start_key() {
-            return Err(box_err!(
-                "region boundary not match: {:?}, {:?}",
-                region[0],
-                region[1]
-            ));
-        }
-    }
-
-    Ok(())
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -466,6 +384,47 @@ pub struct Scheduler {
     pub name: String,
     pub paused_at: String,
     pub resume_at: String,
+}
+
+pub fn check_regions_boundary(
+    start_key: &[u8],
+    end_key: &[u8],
+    regions: &[metapb::Region],
+) -> Result<()> {
+    if !end_key.is_empty() && start_key >= end_key && regions.is_empty() {
+        return Ok(());
+    }
+    if regions.is_empty() {
+        return Err(box_err!("no region"));
+    }
+
+    let first_region = regions.first().unwrap();
+    let last_region = regions.last().unwrap();
+    if first_region.get_start_key() != start_key {
+        return Err(box_err!(
+            "unexpected start key of first region: {:?}, start_key: {:?}",
+            first_region,
+            start_key
+        ));
+    } else if last_region.get_end_key() != end_key {
+        return Err(box_err!(
+            "unexpected end key of last region: {:?}, end_key: {:?}",
+            last_region,
+            end_key
+        ));
+    }
+
+    for region in regions.windows(2) {
+        if region[0].get_end_key() != region[1].get_start_key() {
+            return Err(box_err!(
+                "region boundary not match: {:?}, {:?}",
+                region[0],
+                region[1]
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

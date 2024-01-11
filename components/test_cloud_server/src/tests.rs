@@ -425,6 +425,12 @@ fn test_pd_control() {
         let health = pd_ctl.health().await.unwrap();
         info!("pd_control::get_health: {:?}", health);
 
+        let tiflash_rule_group = pd_ctl.get_tiflash_placement_rule_group().await.unwrap();
+        info!(
+            "pd_control::get_tiflash_placement_rule_group: {:?}",
+            tiflash_rule_group
+        );
+
         pd_ctl
             .pause_or_resume_scheduler("all", pause_dur)
             .await
