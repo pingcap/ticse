@@ -7,10 +7,13 @@ pub struct PtrWrapper(pub RawCppPtr);
 unsafe impl Send for PtrWrapper {}
 unsafe impl Sync for PtrWrapper {}
 
+// Previously we use SnapKey, however, region_id is enough here.
+pub type PreHandleKey = u64;
+
 #[derive(Default, Debug)]
 pub struct PrehandleContext {
     // tracer holds ptr of snapshot prehandled by TiFlash side.
-    pub tracer: HashMap<SnapKey, Arc<PrehandleTask>>,
+    pub tracer: HashMap<PreHandleKey, Arc<PrehandleTask>>,
 }
 
 #[derive(Debug)]
