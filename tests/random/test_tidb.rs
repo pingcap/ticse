@@ -119,84 +119,21 @@ fn test_random_with_tidb() {
     }
 
     // Finish.
-    info!("test finished, stopping all workers");
-    runtime.block_on(async move {
+    runtime.block_on(async {
+        info!("test finished, stopping all workers");
         for handle in async_handles {
             handle.await.unwrap();
         }
-    });
 
-    // Verify.
-    // std::thread::sleep(Duration::from_secs(3600));
-    info!("verify cluster");
-    let verified_records_count = runtime.block_on(async {
+        // Make stats stable
+        info!("stop TiDB and schedulers");
         tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
         tc.tidb.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
+        tc.tidb.stop_all(); // To stop background tasks.
+        stop_schedulers(pd_ctl).await;
 
-        // Stop TiDBs to stop all background tasks, and make stats stable.
-        tc.tidb.stop_all();
-
-        // Pause all schedulers to make stats stable.
-        pd_ctl
-            .pause_or_resume_scheduler("all", Duration::MAX)
-            .await
-            .expect("pause schedulers failed");
-        let all_schedulers = pd_ctl.list_schedulers(None).await.unwrap();
-        // `list_schedulers(None)` does not return `paused_at` field. So invoke
-        // `list_schedulers(Paused)` again.
-        let paused_schedulers = pd_ctl
-            .list_schedulers(Some(pd_control::SchedulerStatus::Paused))
-            .await
-            .unwrap();
-        info!(
-            "all schedulers: {:?}, paused schedulers: {:?}",
-            all_schedulers, paused_schedulers
-        );
-        // Wait operators finished.
-        let ok = try_wait_async(
-            || {
-                let pd_ctl = pd_ctl.clone();
-                Box::pin(async move {
-                    let is_region_op = |op: &pd_control::Operator| -> bool {
-                        for kind in [OpKind::OpMerge, OpKind::OpSplit, OpKind::OpRegion] {
-                            if op.kind & kind as u32 != 0 {
-                                return true;
-                            }
-                        }
-                        false
-                    };
-                    let operators = pd_ctl
-                        .get_operators()
-                        .await
-                        .unwrap()
-                        .into_iter()
-                        .filter(is_region_op)
-                        .collect::<Vec<_>>();
-                    if operators.is_empty() {
-                        return true;
-                    }
-
-                    for op in operators {
-                        if let Err(err) = pd_ctl.cancel_operator_by_region(op.region_id).await {
-                            // May fail because the operator has finished.
-                            warn!("cancel operator failed"; "op" => ?op, "err" => ?err);
-                        } else {
-                            info!("operator canceled"; "op" => ?op);
-                        }
-                    }
-                    false
-                })
-            },
-            30,
-        )
-        .await;
-        assert!(
-            ok,
-            "wait operators finished timeout: {:?}",
-            pd_ctl.get_operators().await.unwrap()
-        );
-
-        verify_cluster(&mut cluster).await
+        info!("verify cluster");
+        verify_cluster(&mut cluster).await;
     });
 
     // Stop cluster.
@@ -220,7 +157,7 @@ fn test_random_with_tidb() {
     let total_tpcc_txns = TPCC_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, verified_records {}, gc {}, tpcc {}",
+        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}",
         total_write_count,
         total_keyspace_count,
         total_table_count,
@@ -234,7 +171,6 @@ fn test_random_with_tidb() {
         total_restore_count,
         total_load_data_count,
         total_manual_major_compact,
-        verified_records_count,
         total_gc_resolved_locks,
         total_tpcc_txns,
     );
@@ -357,8 +293,71 @@ fn prepare_cluster(
     cluster
 }
 
+async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
+    // Pause all schedulers to make stats stable.
+    pd_ctl
+        .pause_or_resume_scheduler("all", Duration::MAX)
+        .await
+        .expect("pause schedulers failed");
+    let all_schedulers = pd_ctl.list_schedulers(None).await.unwrap();
+    // `list_schedulers(None)` does not return `paused_at` field. So invoke
+    // `list_schedulers(Paused)` again.
+    let paused_schedulers = pd_ctl
+        .list_schedulers(Some(pd_control::SchedulerStatus::Paused))
+        .await
+        .unwrap();
+    info!(
+        "all schedulers: {:?}, paused schedulers: {:?}",
+        all_schedulers, paused_schedulers
+    );
+
+    // Wait operators finished.
+    let ok = try_wait_async(
+        || {
+            let pd_ctl = pd_ctl.clone();
+            Box::pin(async move {
+                let is_region_op = |op: &pd_control::Operator| -> bool {
+                    for kind in [OpKind::OpMerge, OpKind::OpSplit, OpKind::OpRegion] {
+                        if op.kind & kind as u32 != 0 {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                let operators = pd_ctl
+                    .get_operators()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(is_region_op)
+                    .collect::<Vec<_>>();
+                if operators.is_empty() {
+                    return true;
+                }
+
+                for op in operators {
+                    if let Err(err) = pd_ctl.cancel_operator_by_region(op.region_id).await {
+                        // May fail because the operator has finished.
+                        warn!("cancel operator failed"; "op" => ?op, "err" => ?err);
+                    } else {
+                        info!("operator canceled"; "op" => ?op);
+                    }
+                }
+                false
+            })
+        },
+        30,
+    )
+    .await;
+    assert!(
+        ok,
+        "wait operators finished timeout: {:?}",
+        pd_ctl.get_operators().await.unwrap()
+    );
+}
+
 // TODO: merge to `verify_cluster` in `test_all.rs`.
-async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
+async fn verify_cluster(cluster: &mut ServerCluster) {
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
@@ -381,6 +380,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
             // There are still region changes after all schedulers & operators stopped, as
             // tikv-server can also initiate region splits. So during retry, get cluster
             // stats again.
+            // TODO: retry from last failed region.
             let data_stats = cluster.get_data_stats();
             let res = data_stats
                 .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0);
@@ -394,7 +394,6 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize {
     res.expect("check_buckets failed");
 
     check_tpc();
-    0
 }
 
 async fn prepare_tpcc(

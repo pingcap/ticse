@@ -1326,10 +1326,8 @@ pub fn check_regions_boundary(
 mod test {
     use kvproto::{metapb, metapb::BucketStats};
 
-    use crate::{
-        merge_bucket_stats,
-        util::{check_regions_boundary, find_bucket_index},
-    };
+    use super::*;
+    use crate::merge_bucket_stats;
 
     #[test]
     fn test_merge_bucket_stats() {

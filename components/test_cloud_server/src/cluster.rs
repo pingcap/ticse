@@ -844,8 +844,8 @@ impl ClusterDataStats {
             let region_id = region.get_id();
             let region_shard_stats = self.get_region_shard_stats(region_id).ok_or_else(|| {
                 format!(
-                    "region {} not found in cluster, regions {:?}, stats {:?}",
-                    region_id, regions, self.regions
+                    "region not found in cluster, region:{:?}, cluster:{:?}",
+                    region, self.regions
                 )
             })?;
             if region_shard_stats.total_size == 0 {
@@ -876,8 +876,8 @@ impl ClusterDataStats {
             let region_id = region.get_id();
             let region_shard_stats = self.get_region_shard_stats(region_id).ok_or_else(|| {
                 format!(
-                    "region {} not found in cluster, regions {:?}, stats {:?}",
-                    region_id, regions, self.regions
+                    "region not found in cluster, region:{:?}, cluster:{:?}",
+                    region, self.regions
                 )
             })?;
             // Concern about write cf L1+ only. See `Peer::update_bucket`.
