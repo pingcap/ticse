@@ -866,7 +866,7 @@ impl ClusterDataStats {
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
                     return Err(format!(
-                        "region {} buckets {:?}, shard size for bucket {}, expected {}, actual {}, region {:?}, shard stats {:?}",
+                        "region {} buckets {:?}, shard_size_for_bucket {}, expected {}, actual {}, region {:?}, shard stats {:?}",
                         region_id,
                         buckets,
                         shard_size_for_bucket,
@@ -878,7 +878,7 @@ impl ClusterDataStats {
                 };
             } else {
                 return Err(format!(
-                    "region {} no buckets, shard size for bucket {}, region {:?}",
+                    "region {} no buckets, shard_size_for_bucket {}, region {:?}",
                     region_id, shard_size_for_bucket, region,
                 ));
             }
