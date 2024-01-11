@@ -249,6 +249,7 @@ fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
     };
 
     let tc = TidbCluster::new(
+        PdServerMode::MicroServices { tso_count: 1 },
         PathBuf::from(pd_bin),
         pd_port_base,
         pd_scheduler_config,
