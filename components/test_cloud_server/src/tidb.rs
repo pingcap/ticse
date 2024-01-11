@@ -132,14 +132,17 @@ impl PdServers {
         let log_file = self.data_path.join(format!("pd-tso-{idx}.log"));
         let mut cmd = Command::new(&self.bin_path);
         cmd.arg("services")
-            .arg("api")
+            .arg("tso")
             .arg(format!(
                 "--backend-endpoints={}",
-                self.endpoints().join(",")
+                self.endpoints_with_scheme().join(",")
             ))
-            .arg(format!("--listen-addr={}", self.tso_svc_port(idx)))
             .arg(format!(
-                "--advertise-listen-addr={}",
+                "--listen-addr=http://127.0.0.1:{}",
+                self.tso_svc_port(idx)
+            ))
+            .arg(format!(
+                "--advertise-listen-addr=http://127.0.0.1:{}",
                 self.tso_svc_port(idx)
             ))
             .arg(format!("--log-file={}", log_file.display()));
@@ -167,6 +170,16 @@ impl PdServers {
             .map(|kv| {
                 let idx = *kv.key();
                 format!("127.0.0.1:{}", self.client_port(idx))
+            })
+            .collect()
+    }
+
+    pub fn endpoints_with_scheme(&self) -> Vec<String> {
+        self.servers
+            .iter()
+            .map(|kv| {
+                let idx = *kv.key();
+                format!("http://127.0.0.1:{}", self.client_port(idx))
             })
             .collect()
     }
