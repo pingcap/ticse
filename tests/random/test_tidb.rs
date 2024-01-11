@@ -8,7 +8,10 @@ use std::{
 };
 
 use kvengine::dfs::DFSConfig;
-use pd_client::{pd_control, pd_control::PdScheduleConfig};
+use pd_client::{
+    pd_control,
+    pd_control::{OpKind, PdScheduleConfig},
+};
 use rand::Rng;
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -154,23 +157,37 @@ fn test_random_with_tidb() {
             || {
                 let pd_ctl = pd_ctl.clone();
                 Box::pin(async move {
-                    let operators = pd_ctl.get_operators().await.unwrap();
-                    let is_region_op = |op: &String| -> bool {
-                        for pat in ["kind:region", "kind:split", "kind:merge"] {
-                            if op.contains(pat) {
+                    let is_region_op = |op: &pd_control::Operator| -> bool {
+                        for kind in [OpKind::OpMerge, OpKind::OpSplit, OpKind::OpRegion] {
+                            if op.kind & kind as u32 != 0 {
                                 return true;
                             }
                         }
                         false
                     };
-                    let ok = !operators.iter().any(is_region_op);
-                    if !ok {
-                        warn!("waiting operators: {:?}", operators);
+                    let operators = pd_ctl
+                        .get_operators()
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .filter(is_region_op)
+                        .collect::<Vec<_>>();
+                    if operators.is_empty() {
+                        return true;
                     }
-                    ok
+
+                    for op in operators {
+                        if let Err(err) = pd_ctl.cancel_operator_by_region(op.region_id).await {
+                            // May fail because the operator has finished.
+                            warn!("cancel operator failed"; "op" => ?op, "err" => ?err);
+                        } else {
+                            info!("operator canceled"; "op" => ?op);
+                        }
+                    }
+                    false
                 })
             },
-            65,
+            30,
         )
         .await;
         assert!(

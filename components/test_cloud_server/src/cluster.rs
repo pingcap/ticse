@@ -18,7 +18,7 @@ use kvproto::{
     kvrpcpb::{Mutation, Op},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
-use pd_client::{pd_control, pd_control::check_regions_boundary, PdClient};
+use pd_client::{check_regions_boundary, pd_control, PdClient};
 use rfstore::{
     store::{cmd_resp::message_error, Callback, CustomBuilder},
     RaftStoreRouter,
