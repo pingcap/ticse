@@ -9,7 +9,7 @@ use hyper::Body;
 use security::SecurityManager;
 use serde::Deserialize;
 use slog_global::debug;
-use tikv_util::{box_err, config::ReadableDuration, info};
+use tikv_util::{box_err, config::ReadableDuration};
 
 use crate::Config;
 
