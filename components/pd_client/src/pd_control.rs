@@ -1,11 +1,12 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 use bstr::ByteSlice;
 use bytes::Bytes;
 use http::{Method, Request};
 use hyper::Body;
+use kvproto::metapb;
 use security::SecurityManager;
 use serde::Deserialize;
 use slog_global::debug;
@@ -410,4 +411,99 @@ pub struct Scheduler {
     pub name: String,
     pub paused_at: String,
     pub resume_at: String,
+}
+
+pub struct Operator {
+    pub region_id: u64,
+    pub region_epoch: metapb::RegionEpoch,
+    pub kind: Vec<OpKind>,
+    pub timeout: String,
+}
+
+impl FromStr for Operator {
+    type Err = Box<dyn std::error::Error + Sync + Send>;
+
+    // write a function to parse operator string by regex
+    // example: "merge-region {merge: region 49 to 45} (kind:merge,region,
+    // region:49(13, 17), createAt:2024-01-10 11:31:44.690335914 +0000 UTC
+    // m=+16.983879755, startAt:2024-01-10 11:31:44.692925773 +0000 UTC
+    // m=+16.986469506, currentStep:4, size:1, steps:[0:{add learner peer 217 on
+    // store 4}, 1:{use joint consensus, promote learner peer 217 on store 4 to
+    // voter, demote voter peer 125 on store 6 to learner}, 2:{leave joint state,
+    // promote learner peer 217 on store 4 to voter, demote voter peer 125 on store
+    // 6 to learner}, 3:{remove peer on store 6}, 4:{merge region 49 into region
+    // 45}], timeout:[27m0s])" output: Operator {region_id: 49, version: 13,
+    // kind: ["merge", "region"]}
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        lazy_static::lazy_static! {
+            static ref RE: regex::Regex =
+                regex::Regex::new(r"(?P<kind>\w+).*region:(?P<region_id>\d+)\((?P<version>\d+),\s*(?P<conf_ver>\d+)\).*timeout:\[?P<timeout>.+?\]")
+                    .unwrap();
+        }
+        let caps = RE.captures(s).unwrap();
+        let region_id = caps.name("region_id").unwrap().as_str().parse::<u64>()?;
+        let region_epoch = metapb::RegionEpoch {
+            conf_ver: caps.name("conf_ver").unwrap().as_str().parse::<u64>()?,
+            version: caps.name("version").unwrap().as_str().parse::<u64>()?,
+            ..Default::default()
+        };
+        let kind_str = caps.name("kind").unwrap().as_str();
+        let kind = OpKind::from_str(kind_str.split(",").collect())?;
+        let timeout = caps.name("timeout").unwrap().as_str().to_string();
+        Ok(Operator {
+            region_id: region_epoch,
+            kind,
+            timeout,
+        })
+    }
+}
+
+fn parse_operator(operator_str: &str) -> Result<Operator> {}
+
+#[repr(u16)]
+pub enum OpKind {
+    OpAdmin = 1 << 0,
+    // Initiated by merge checker or merge scheduler. Note that it may not include region merge.
+    // the order describe the operator's producer and is very helpful to decouple scheduler or
+    // checker limit
+    OpMerge = 1 << 1,
+    // Initiated by range scheduler.
+    OpRange = 1 << 2,
+    // Initiated by replica checker.
+    OpReplica = 1 << 3,
+    // Include region split. Initiated by rule checker if `kind & OpAdmin == 0`.
+    OpSplit = 1 << 4,
+    // Initiated by hot region scheduler.
+    OpHotRegion = 1 << 5,
+    // Include peer addition or removal or switch witness. This means that this operator may take
+    // a long time.
+    OpRegion = 1 << 6,
+    // Include leader transfer.
+    OpLeader = 1 << 7,
+    // Include witness leader transfer.
+    OpWitnessLeader = 1 << 8,
+    // Include witness transfer.
+    OpWitness = 1 << 9,
+
+    OpUnknown = 1 << 15,
+}
+
+impl std::str::FromStr for OpKind {
+    type Err = Box<dyn std::error::Error + Sync + Send>;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let kind = match s {
+            "leader" => OpKind::OpLeader,
+            "region" => OpKind::OpRegion,
+            "split" => OpKind::OpSplit,
+            "admin" => OpKind::OpAdmin,
+            "hot-region" => OpKind::OpHotRegion,
+            "replica" => OpKind::OpReplica,
+            "merge" => OpKind::OpMerge,
+            "range" => OpKind::OpRange,
+            "witness-leader" => OpKind::OpWitnessLeader,
+            _ => OpKind::OpUnknown,
+        };
+        Ok(kind)
+    }
 }
