@@ -439,10 +439,10 @@ impl FromStr for Operator {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         lazy_static::lazy_static! {
             static ref RE: regex::Regex =
-                regex::Regex::new(r"(?P<desc>[a-z\-]+)? \{(?P<brief>.+)?\}.+kind:(?P<kind>[a-z,]+),.* region:(?P<region_id>\d+)\((?P<version>\d+), (?P<conf_ver>\d+)\)")
+                regex::Regex::new(r"(?P<desc>[a-z\-]+)? \{(?P<brief>.+)?\}.+kind:(?P<kind>[a-z,\-]+),.* region:(?P<region_id>\d+)\((?P<version>\d+), (?P<conf_ver>\d+)\)")
                     .unwrap();
         }
-        let caps = RE.captures(s).unwrap();
+        let caps = RE.captures(s).ok_or_else(|| -> Self::Err { box_err!("invalid operator string: {}", s) })?;
         let desc = caps
             .name("desc")
             .map(|x| x.as_str().to_string())
@@ -556,6 +556,20 @@ mod tests {
                         ..Default::default()
                     },
                     kind: OpKind::OpMerge as u32 | OpKind::OpRegion as u32,
+                },
+            ),
+            (
+                "move-hot-write-peer {mv peer: store [6] to [4]} (kind:hot-region,region, region:300(77, 29), createAt:2024-01-12 06:28:47.234953181 +0000 UTC m=+122.581085216, startAt:2024-01-12 06:28:47.235141094 +0000 UTC m=+122.581273128, currentStep:3, size:1, steps:[0:{add learner peer 1379 on store 4},1:{use joint consensus, promote learner peer 1379 on store 4 to voter, demote voter peer 303 on store 6 to learner}, 2:{leave joint state, promote learner peer 1379 on store 4 to voter, demote voter peer 303 on store 6 to learner}, 3:{remove peer on store 6}], timeout:[17m0s])",
+                Operator {
+                    desc: "move-hot-write-peer".to_string(),
+                    brief: "mv peer: store [6] to [4]".to_string(),
+                    region_id: 300,
+                    region_epoch: metapb::RegionEpoch {
+                        conf_ver: 29,
+                        version: 77,
+                        ..Default::default()
+                    },
+                    kind: OpKind::OpHotRegion as u32 | OpKind::OpRegion as u32,
                 },
             ),
         ];
