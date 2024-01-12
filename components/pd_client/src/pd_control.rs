@@ -442,7 +442,9 @@ impl FromStr for Operator {
                 regex::Regex::new(r"(?P<desc>[a-z\-]+)? \{(?P<brief>.+)?\}.+kind:(?P<kind>[a-z,\-]+),.* region:(?P<region_id>\d+)\((?P<version>\d+), (?P<conf_ver>\d+)\)")
                     .unwrap();
         }
-        let caps = RE.captures(s).ok_or_else(|| -> Self::Err { box_err!("invalid operator string: {}", s) })?;
+        let caps = RE
+            .captures(s)
+            .ok_or_else(|| -> Self::Err { box_err!("invalid operator string: {}", s) })?;
         let desc = caps
             .name("desc")
             .map(|x| x.as_str().to_string())
