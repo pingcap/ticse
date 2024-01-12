@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bstr::ByteSlice;
 use bytes::Bytes;
@@ -280,11 +280,8 @@ impl PdControl {
 
     // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/operator.go
     pub async fn get_operators(&self) -> Result<Vec<Operator>> {
-        let operators_str: Vec<String> = self.get(PD_OPERATORS_PATH).await?;
-        operators_str
-            .into_iter()
-            .map(|s| Operator::from_str(s.as_str()))
-            .collect()
+        let query = format!("{PD_OPERATORS_PATH}?object=1");
+        self.get(query).await
     }
 
     pub async fn cancel_operator_by_region(&self, region_id: u64) -> Result<()> {
@@ -417,63 +414,29 @@ pub struct CreateSchedulerParam {
     pub name: String,
 }
 
+#[derive(Default, Deserialize, Debug)]
+pub struct RegionEpoch {
+    pub conf_ver: u64,
+    pub version: u64,
+}
+
+impl From<&RegionEpoch> for metapb::RegionEpoch {
+    fn from(epoch: &RegionEpoch) -> Self {
+        let mut region_epoch = metapb::RegionEpoch::default();
+        region_epoch.set_conf_ver(epoch.conf_ver);
+        region_epoch.set_version(epoch.version);
+        region_epoch
+    }
+}
+
 // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/operator.go
-#[derive(Debug, PartialEq)]
+#[derive(Default, Deserialize, Debug)]
 pub struct Operator {
     pub desc: String,
     pub brief: String,
     pub region_id: u64,
-    pub region_epoch: metapb::RegionEpoch,
+    pub region_epoch: RegionEpoch,
     pub kind: u32, // bit mask of OpKind
-}
-
-impl FromStr for Operator {
-    type Err = Box<dyn std::error::Error + Sync + Send>;
-
-    // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/operator.go, Operator.MarshalJSON
-    // Examples:
-    // ```
-    // balance-leader {transfer leader: store 5 to 6} (kind:leader, region:179(42,29), createAt:2024-01-09 08:31 :45.749305225 +0000 UTC m=+110.335827093,startAt:2024-01-09 08:31:45.749636244 +0000 UTC m=+110.336158110, currentStep:0, size:1, steps:[0:{transfer leader from store 5 to store 6}],timeout:[1m0s])
-    // merge-region {merge: region 49 to 45} (kind:merge,region, region:49(13, 17), createAt:2024-01-10 11:31:44.690335914 +0000 UTC m=+16.983879755, startAt:2024-01-10 11:31:44.692925773 +0000 UTC m=+16.986469506, currentStep:4, size:1, steps:[0:{add learner peer 217 on store 4}, 1:{use joint consensus, promote learner peer 217 on store 4 to voter, demote voter peer 125 on store 6 to learner}, 2:{leave joint state, promote learner peer 217 on store 4 to voter, demote voter peer 125 on store 6 to learner}, 3:{remove peer on store 6}, 4:{merge region 49 into region 45}], timeout:[27m0s])
-    // ```
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        lazy_static::lazy_static! {
-            static ref RE: regex::Regex =
-                regex::Regex::new(r"(?P<desc>[a-z\-]+)? \{(?P<brief>.+)?\}.+kind:(?P<kind>[a-z,\-]+),.* region:(?P<region_id>\d+)\((?P<version>\d+), (?P<conf_ver>\d+)\)")
-                    .unwrap();
-        }
-        let caps = RE
-            .captures(s)
-            .ok_or_else(|| -> Self::Err { box_err!("invalid operator string: {}", s) })?;
-        let desc = caps
-            .name("desc")
-            .map(|x| x.as_str().to_string())
-            .unwrap_or_default();
-        let brief = caps
-            .name("brief")
-            .map(|x| x.as_str().to_string())
-            .unwrap_or_default();
-        let region_id = caps.name("region_id").unwrap().as_str().parse::<u64>()?;
-        let region_epoch = metapb::RegionEpoch {
-            conf_ver: caps.name("conf_ver").unwrap().as_str().parse::<u64>()?,
-            version: caps.name("version").unwrap().as_str().parse::<u64>()?,
-            ..Default::default()
-        };
-        let kind_str = caps.name("kind").unwrap().as_str();
-        let kinds = kind_str
-            .split(',')
-            .into_iter()
-            .map(|x| OpKind::from_str(x))
-            .collect::<Result<Vec<_>>>()?;
-        let kind = kinds.into_iter().fold(0, |acc, x| acc | x as u32);
-        Ok(Operator {
-            desc,
-            brief,
-            region_id,
-            region_epoch,
-            kind,
-        })
-    }
 }
 
 // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/kind.go
@@ -522,62 +485,5 @@ impl std::str::FromStr for OpKind {
             _ => OpKind::OpUnknown,
         };
         Ok(kind)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_operator_from_str() {
-        let cases = vec![
-            (
-                "balance-leader {transfer leader: store 5 to 6} (kind:leader, region:179(42, 29), createAt:2024-01-09 08:31:45.749305225 +0000 UTC m=+110.335827093, startAt:2024-01-09 08:31:45.749636244 +0000 UTC m=+110.336158110, currentStep:0, size:1, steps:[0:{transfer leader from store 5 to store 6}], timeout:[1m0s]",
-                Operator {
-                    desc: "balance-leader".to_string(),
-                    brief: "transfer leader: store 5 to 6".to_string(),
-                    region_id: 179,
-                    region_epoch: metapb::RegionEpoch {
-                        conf_ver: 29,
-                        version: 42,
-                        ..Default::default()
-                    },
-                    kind: OpKind::OpLeader as u32,
-                },
-            ),
-            (
-                "merge-region {merge: region 49 to 45} (kind:merge,region, region:49(13, 17), createAt:2024-01-10 11:31:44.690335914 +0000 UTC m=+16.983879755, startAt:2024-01-10 11:31:44.692925773 +0000 UTC m=+16.986469506, currentStep:4, size:1, steps:[0:{add learner peer 217 on store 4}, 1:{use joint consensus, promote learner peer 217 on store 4 to voter, demote voter peer 125 on store 6 to learner}, 2:{leave joint state, promote learner peer 217 on store 4 to voter, demote voter peer 125 on store 6 to learner}, 3:{remove peer on store 6}, 4:{merge region 49 into region 45}], timeout:[27m0s])",
-                Operator {
-                    desc: "merge-region".to_string(),
-                    brief: "merge: region 49 to 45".to_string(),
-                    region_id: 49,
-                    region_epoch: metapb::RegionEpoch {
-                        conf_ver: 17,
-                        version: 13,
-                        ..Default::default()
-                    },
-                    kind: OpKind::OpMerge as u32 | OpKind::OpRegion as u32,
-                },
-            ),
-            (
-                "move-hot-write-peer {mv peer: store [6] to [4]} (kind:hot-region,region, region:300(77, 29), createAt:2024-01-12 06:28:47.234953181 +0000 UTC m=+122.581085216, startAt:2024-01-12 06:28:47.235141094 +0000 UTC m=+122.581273128, currentStep:3, size:1, steps:[0:{add learner peer 1379 on store 4},1:{use joint consensus, promote learner peer 1379 on store 4 to voter, demote voter peer 303 on store 6 to learner}, 2:{leave joint state, promote learner peer 1379 on store 4 to voter, demote voter peer 303 on store 6 to learner}, 3:{remove peer on store 6}], timeout:[17m0s])",
-                Operator {
-                    desc: "move-hot-write-peer".to_string(),
-                    brief: "mv peer: store [6] to [4]".to_string(),
-                    region_id: 300,
-                    region_epoch: metapb::RegionEpoch {
-                        conf_ver: 29,
-                        version: 77,
-                        ..Default::default()
-                    },
-                    kind: OpKind::OpHotRegion as u32 | OpKind::OpRegion as u32,
-                },
-            ),
-        ];
-        for (s, expected) in cases {
-            let op = Operator::from_str(s).unwrap();
-            assert_eq!(op, expected);
-        }
     }
 }
