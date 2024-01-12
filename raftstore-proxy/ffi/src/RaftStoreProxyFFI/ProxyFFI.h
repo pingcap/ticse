@@ -174,6 +174,24 @@ struct SSTReaderPtr {
   SSTFormatKind kind;
 };
 
+struct RustStrWithView {
+  // It is a view of something inside `inner`.
+  BaseBuffView buff;
+  // Should never be accessed on C++ side.
+  // Call fn_gc_rust_ptr to this after `buffs` is no longer used.
+  RawRustPtr inner;
+};
+
+struct RustStrWithViewVec {
+  // It is a view of something inside `inner`.
+  const BaseBuffView *buffs;
+  // It is the length of view.
+  uint64_t len;
+  // Should never be accessed on C++ side.
+  // Call fn_gc_rust_ptr to this after `buffs` is no longer used.
+  RawRustPtr inner;
+};
+
 struct SSTReaderInterfaces {
   SSTReaderPtr (*fn_get_sst_reader)(SSTView, RaftStoreProxyPtr);
   uint8_t (*fn_remained)(SSTReaderPtr, ColumnFamilyType);

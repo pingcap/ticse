@@ -65,7 +65,7 @@ hex = "0.4"
 hyper = { version = "0.14", features = ["full"] }
 itertools = "0.10"
 keys = { workspace = true, default-features = false }
-kvengine = { path = "../components/kvengine" }
+kvengine = { path = "../../components/kvengine" }
 kvproto = { workspace = true }
 lazy_static = "1.3"
 libc = "0.2"
