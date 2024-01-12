@@ -323,7 +323,7 @@ async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
             let pd_ctl = pd_ctl.clone();
             Box::pin(async move {
                 let is_region_op = |op: &pd_control::Operator| -> bool {
-                    for kind in [OpKind::OpMerge, OpKind::OpSplit, OpKind::OpRegion] {
+                    for kind in [OpKind::OpMerge, OpKind::OpSplit] {
                         if op.kind & kind as u32 != 0 {
                             return true;
                         }
@@ -352,14 +352,16 @@ async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
                 false
             })
         },
-        30,
+        10,
     )
     .await;
-    assert!(
-        ok,
-        "wait operators finished timeout: {:?}",
-        pd_ctl.get_operators().await.unwrap()
-    );
+    if !ok {
+        // It's OK to fail here. `verify_cluster` will retry.
+        warn!(
+            "wait operators finished timeout: {:?}",
+            pd_ctl.get_operators().await.unwrap()
+        );
+    }
 }
 
 // TODO: merge to `verify_cluster` in `test_all.rs`.
