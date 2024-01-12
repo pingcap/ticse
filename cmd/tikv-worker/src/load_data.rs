@@ -294,7 +294,10 @@ impl LoadDataManager {
         );
         self.exec_task_by_check_point(check_point_ctx.clone());
 
-        if check_point_ctx.get_state() >= BuildingSst && check_point_ctx.get_state() < IngestedSst {
+        if check_point_ctx.get_state() >= BuildingSst
+            && check_point_ctx.get_state() < IngestedSst
+            && !check_point_ctx.canceled
+        {
             self.build(
                 check_point_ctx.get_task_id().as_str(),
                 LoadDataManager::compression_num_to_str(check_point_ctx.clone().get_compression()),

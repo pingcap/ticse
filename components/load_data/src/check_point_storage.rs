@@ -9,7 +9,7 @@ use tikv_util::{debug, error, info};
 
 use crate::{
     kv::{DuplicateEntry, SstMeta},
-    task::{LoadTaskStates, TaskContext},
+    task::TaskContext,
     Error,
 };
 
@@ -84,7 +84,7 @@ pub struct LoadDataCheckPointCtx {
 
     local_file_infos: Vec<LocalFileInfo>, // Used to recover readers.
 
-    first_key: Bytes,
+    first_key: Bytes, // Used to update inner_key_off and encrytion_key.
 
     compression: u8, // Comes from build request, Used to build sst.
 
@@ -98,8 +98,10 @@ pub struct LoadDataCheckPointCtx {
     flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     flushed_file_idx: usize,
 
-    // lightning service keeps get states from LoadTaskStates.
-    task_states: LoadTaskStates,
+    // Used to recover LoadTaskStates.The lightning service periodically obtains the execution
+    // progress from LoadTaskStates.
+    pub canceled: bool,
+    pub error: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -123,7 +125,8 @@ impl LoadDataCheckPointCtx {
             first_key: Default::default(),
             flushed_chunk_ids: Default::default(),
             flushed_file_idx: 0,
-            task_states: LoadTaskStates::default(),
+            canceled: false,
+            error: "".to_string(),
         }
     }
 
@@ -141,10 +144,6 @@ impl LoadDataCheckPointCtx {
 
     pub fn get_state(&self) -> LoadDataWorkerState {
         self.state
-    }
-
-    pub fn get_task_state(&self) -> LoadTaskStates {
-        self.task_states.clone()
     }
 
     pub fn get_sst_metas(&self) -> Vec<SstMeta> {
@@ -242,6 +241,13 @@ impl LocalFileCheckPointStorage {
         }
     }
 
+    pub fn update_cancel_and_errmsg(&mut self, canceled: bool, errmsg: String) -> Result<()> {
+        self.check_point_ctx.canceled = canceled;
+        self.check_point_ctx.error = errmsg;
+        self.flush_check_point_ctx()?;
+        Ok(())
+    }
+
     fn get_file_path(&self) -> PathBuf {
         self.data_path.join(self.file_name.clone())
     }
@@ -308,12 +314,6 @@ impl LocalFileCheckPointStorage {
         }
 
         self.flush_check_point_ctx_with_state(LoadDataWorkerState::AddingChunks)?;
-        Ok(())
-    }
-
-    pub fn update_task_state(&mut self, load_task_states: LoadTaskStates) -> Result<()> {
-        self.check_point_ctx.task_states = load_task_states;
-        self.flush_check_point_ctx()?;
         Ok(())
     }
 
