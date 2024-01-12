@@ -436,7 +436,10 @@ fn test_pd_control() {
             "shuffle-region-scheduler",
             "random-merge-scheduler",
         ] {
-            pd_ctl.create_scheduler(scheduler_name).await.unwrap();
+            pd_ctl
+                .create_scheduler(scheduler_name.to_string())
+                .await
+                .unwrap();
         }
 
         let operators = pd_ctl.get_operators().await.unwrap();
