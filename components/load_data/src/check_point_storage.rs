@@ -397,6 +397,8 @@ impl LocalFileCheckPointStorage {
     }
 }
 
+// try_clean_check_point_files scan the check point files under the directory
+// and clean up the cancel status files which have exceeded the waiting time.
 pub fn try_clean_check_point_files(check_point_dir: PathBuf) {
     std::thread::spawn(move || {
         loop {
@@ -425,6 +427,7 @@ pub fn try_clean_check_point_files(check_point_dir: PathBuf) {
     });
 }
 
+// Clean up files that have exceeded the wait time.
 pub fn try_clean_check_point_file(path: PathBuf, wait_sec: u64) {
     let metadata = fs::metadata(path.clone()).unwrap();
     let modified_time = metadata.modified().unwrap();

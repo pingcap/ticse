@@ -356,6 +356,7 @@ impl LoadTaskWorker {
             }
             states.error = check_point_ctx.error.clone();
             states.flushed_files = check_point_ctx.get_flushed_file_idx();
+            states.created_files = file_idx;
             states.duplicated_entries = check_point_ctx.get_duplicated_entries();
         }
         // Init checkpoint info.
