@@ -386,7 +386,7 @@ impl LoadTaskWorker {
             file_tx,
             file_rx,
             check_point_store: Arc::clone(&check_point_store_arc),
-            sst_metas: vec![],
+            sst_metas: check_point_ctx.get_sst_metas(),
         }
     }
 
@@ -752,43 +752,58 @@ impl LoadTaskWorker {
     }
 
     // Recover readers from checkpoint.
-    fn recover_readers(
+    fn recover_build_sst(
         &mut self,
         check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
         check_point_ctx: LoadDataCheckPointCtx,
     ) -> Result<()> {
         let paths = check_point_ctx.get_local_file_infos();
-        let reader_offset_map = check_point_store_guard.get_latest_reader_offset_map();
-        self.sst_metas = check_point_store_guard.get_sst_meta();
 
+        // Rebuild the sst file that was being built before the restart.
+        self.rebuild_started_sst_files(check_point_store_guard, paths.clone())?;
+
+        // Get the current latest_reader_offset_map.
+        let latest_reader_offset_map = check_point_store_guard.get_latest_reader_offset_map();
+
+        // Continue building the following sst file from latest_reader_offset_map.
         for local_file_info in paths.iter() {
             let path = local_file_info.path.clone();
-            let offset = reader_offset_map.get(&path);
-            if let Some(off) = offset {
-                if off.reader_idx == local_file_info.kv_count {
-                    // continue;
-                }
-            }
             let reader = self.reload_reader(
                 local_file_info,
                 self.task_ctx.clone(),
-                reader_offset_map.get(&path),
+                latest_reader_offset_map.get(&path),
             );
             self.readers.push(reader);
         }
+        Ok(())
+    }
 
+    fn rebuild_started_sst_files(
+        &mut self,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
+        paths: Vec<LocalFileInfo>,
+    ) -> Result<()> {
         // rebuild sst.
         // If we expect to generate sst1,sst2, sst3.
         // However, after sst1 and sst3 are successfully built, the worker restarts, but
-        // sst2 is not successfully built yet. sst2 need rebuild after restart
+        // sst2 is not successfully built yet. sst2 need rebuild after restart TiKV
         // worker.
-        let tmp_sst_building_info_list = check_point_store_guard.get_tmp_sst_building_info_list();
+        let latest_reader_offset_map = check_point_store_guard.get_latest_reader_offset_map();
 
-        let latest_map = check_point_store_guard.get_latest_reader_offset_map();
-        for (sst_file_id, reader_offset_map) in tmp_sst_building_info_list.iter() {
-            if *reader_offset_map == latest_map {
+        if latest_reader_offset_map.is_empty() {
+            info!(
+                "{} [check point] skip rebuild sst by latest_reader_offset_map.",
+                self.task_ctx.task_id
+            );
+            check_point_store_guard.clear_start_reader_offset_map();
+            return Ok(());
+        }
+        let start_reader_offset_map = check_point_store_guard.get_start_reader_offset_map();
+
+        for (sst_file_id, reader_offset_map) in start_reader_offset_map.iter() {
+            if *reader_offset_map == latest_reader_offset_map || reader_offset_map.is_empty() {
                 info!(
-                    "{} current sst {} start offset is equals latest reader offset,skip rebuild it. It will build by build_sst.",
+                    "{} [check point] current sst {} start offset is equals latest reader offset,skip rebuild it. It will build by build_sst.",
                     self.task_ctx.task_id, sst_file_id
                 );
                 check_point_store_guard.remove_skip_sst_building_info(*sst_file_id)?;
@@ -1029,13 +1044,23 @@ impl LoadTaskWorker {
             "{} start build sst.sst_file_id_opt:{:?}",
             self.task_ctx.task_id, sst_file_id_opt
         );
+
+        let mut errs = vec![];
+
+        let mut is_rebuild_sst = false;
+        let mut sst_file_id = 0;
+
+        if let Some(sst_id) = sst_file_id_opt {
+            is_rebuild_sst = true;
+            sst_file_id = *sst_id;
+        }
+
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
 
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.key_prefix);
 
-        let mut errs = vec![];
         while merge_iter.valid() {
             let readers_offset = merge_iter.get_readers_offset();
             let batch = self.read_batch(&mut merge_iter)?;
@@ -1046,18 +1071,14 @@ impl LoadTaskWorker {
                 break;
             }
 
-            let mut is_rebuild_sst = false;
-            let sst_file_id = if let Some(id) = sst_file_id_opt {
-                is_rebuild_sst = true;
-                *id
-            } else {
+            if !is_rebuild_sst {
                 let sst_file_id_res = self.alloc_file_id();
                 if let Err(err) = sst_file_id_res {
                     errs.push(err);
                     break;
                 }
-                sst_file_id_res.unwrap()
-            };
+                sst_file_id = sst_file_id_res.unwrap();
+            }
 
             check_point_store_guard
                 .update_tmp_sst_building_info(sst_file_id, readers_offset.clone())?;
@@ -1069,7 +1090,7 @@ impl LoadTaskWorker {
                 create_file_concurrency = 0;
             }
 
-            if sent_count > create_file_concurrency {
+            if sent_count >= create_file_concurrency {
                 recv_count += 1;
                 match rx.recv().unwrap() {
                     Err(err) => {
@@ -1177,6 +1198,7 @@ impl LoadTaskWorker {
                 .await
                 .map(|_| sst_meta.clone())
                 .map_err(|e| Error::from(e));
+            std::thread::sleep(Duration::from_secs(5));
             sender.send(res).unwrap();
             debug!(
                 "{} finish dfs create sst file {:?}",
@@ -1192,7 +1214,7 @@ impl LoadTaskWorker {
         while merge_iter.valid() {
             let key = merge_iter.key();
             let key_len = key.len();
-
+            // If you can't read any key from the reader, return buf directly.
             if key_len == 0 {
                 return Ok(buf);
             }
@@ -1285,7 +1307,7 @@ impl LoadTaskWorker {
         }
 
         info!(
-            "{} start ingest,self.sst_metas:{}",
+            "{} start ingest, self.sst_metas.len():{}",
             self.task_ctx.task_id,
             self.sst_metas.len()
         );
@@ -1484,7 +1506,7 @@ impl LoadTaskWorker {
                 }
 
                 if let Err(err) =
-                    self.recover_readers(&mut check_point_store_guard, check_point_ctx)
+                    self.recover_build_sst(&mut check_point_store_guard, check_point_ctx)
                 {
                     self.scheduler.cancel(format!("{:?}", err))
                 }

@@ -99,7 +99,7 @@ pub struct LoadDataCheckPointCtx {
     flushed_file_idx: usize,
 
     // Information about the sst file being built.
-    tmp_sst_building_info_list: HashMap<
+    start_reader_offset_map: HashMap<
         u64, // sst_file_id
         HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */>,
     >,
@@ -110,7 +110,7 @@ pub struct LoadDataCheckPointCtx {
         HashMap<PathBuf /* local_file_path */, LocalFileReaderOffset /* reader_offset */>,
 }
 
-// The
+// The KvPairsReader offset
 #[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq)]
 pub struct LocalFileReaderOffset {
     pub reader_idx: usize,
@@ -139,7 +139,7 @@ impl LoadDataCheckPointCtx {
             flushed_chunk_ids: Default::default(),
             flushed_file_idx: 0,
             latest_reader_offset_map: Default::default(),
-            tmp_sst_building_info_list: Default::default(),
+            start_reader_offset_map: Default::default(),
         }
     }
 
@@ -245,13 +245,13 @@ impl LocalFileCheckPointStorage {
     }
 
     pub fn clean_check_point_data(&self) {
-        let file_path = self.get_file_path();
-        info!("remove check point data :{:?}", file_path);
-        if let Err(e) = fs::remove_file(file_path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                error!("failed to delete check point file: {}", e);
-            }
-        }
+        // let file_path = self.get_file_path();
+        // info!("remove check point data :{:?}", file_path);
+        // if let Err(e) = fs::remove_file(file_path) {
+        //     if e.kind() != std::io::ErrorKind::NotFound {
+        //         error!("failed to delete check point file: {}", e);
+        //     }
+        // }
     }
 
     fn get_file_path(&self) -> PathBuf {
@@ -348,19 +348,38 @@ impl LocalFileCheckPointStorage {
         >,
         sst_meta: SstMeta,
     ) -> Result<()> {
+        if !self.compare_offset(
+            &reader_offset_map,
+            &self.check_point_ctx.latest_reader_offset_map,
+        ) {
+            return Ok(());
+        }
         self.check_point_ctx.latest_reader_offset_map = reader_offset_map;
         self.check_point_ctx.sst_metas.push(sst_meta.clone());
         self.check_point_ctx
-            .tmp_sst_building_info_list
+            .start_reader_offset_map
             .remove(&sst_meta.id);
-
         self.flush_check_point_ctx()?;
         Ok(())
     }
 
+    fn compare_offset(
+        &self,
+        map1: &HashMap<PathBuf, LocalFileReaderOffset>,
+        map2: &HashMap<PathBuf, LocalFileReaderOffset>,
+    ) -> bool {
+        map1.iter().all(|(key, value_a)| {
+            if let Some(value_b) = map2.get(key) {
+                value_a.position >= value_b.position
+            } else {
+                true
+            }
+        })
+    }
+
     pub fn remove_skip_sst_building_info(&mut self, sst_file_id: u64) -> Result<()> {
         self.check_point_ctx
-            .tmp_sst_building_info_list
+            .start_reader_offset_map
             .remove(&sst_file_id);
 
         self.flush_check_point_ctx()?;
@@ -376,7 +395,7 @@ impl LocalFileCheckPointStorage {
         >,
     ) -> Result<()> {
         self.check_point_ctx
-            .tmp_sst_building_info_list
+            .start_reader_offset_map
             .insert(sst_file_id, reader_offset_map);
         self.flush_check_point_ctx()?;
         Ok(())
@@ -386,10 +405,14 @@ impl LocalFileCheckPointStorage {
         self.check_point_ctx.latest_reader_offset_map.clone()
     }
 
-    pub fn get_tmp_sst_building_info_list(
+    pub fn get_start_reader_offset_map(
         &mut self,
     ) -> HashMap<u64, HashMap<PathBuf, LocalFileReaderOffset>> {
-        self.check_point_ctx.tmp_sst_building_info_list.clone()
+        self.check_point_ctx.start_reader_offset_map.clone()
+    }
+
+    pub fn clear_start_reader_offset_map(&mut self) {
+        self.check_point_ctx.start_reader_offset_map.clear();
     }
 
     pub fn get_local_file_infos(&self) -> Vec<LocalFileInfo> {
