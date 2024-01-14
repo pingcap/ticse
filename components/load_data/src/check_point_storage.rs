@@ -348,12 +348,14 @@ impl LocalFileCheckPointStorage {
         >,
         sst_meta: SstMeta,
     ) -> Result<()> {
+        // In the concurrent scenario, only the latest offset is updated.
         if !self.compare_offset(
             &reader_offset_map,
             &self.check_point_ctx.latest_reader_offset_map,
         ) {
             return Ok(());
         }
+
         self.check_point_ctx.latest_reader_offset_map = reader_offset_map;
         self.check_point_ctx.sst_metas.push(sst_meta.clone());
         self.check_point_ctx
@@ -363,14 +365,15 @@ impl LocalFileCheckPointStorage {
         Ok(())
     }
 
+    // If the offset of map1 is older than the offset of map2, false is returned.
     fn compare_offset(
         &self,
         map1: &HashMap<PathBuf, LocalFileReaderOffset>,
         map2: &HashMap<PathBuf, LocalFileReaderOffset>,
     ) -> bool {
-        map1.iter().all(|(key, value_a)| {
-            if let Some(value_b) = map2.get(key) {
-                value_a.position >= value_b.position
+        map1.iter().all(|(key, value1)| {
+            if let Some(value2) = map2.get(key) {
+                value1.position >= value2.position
             } else {
                 true
             }
