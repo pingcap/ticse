@@ -598,6 +598,8 @@ mod tests {
         assert_eq!(false, is_succ);
     }
 
+
+    // Test whether the file can be cleaned properly after the wait time is exceeded.
     #[test]
     fn test_clean_file() {
         let check_point_dir = String::from("/tmp/");
