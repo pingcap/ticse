@@ -1,6 +1,14 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, path::PathBuf, sync::Mutex};
+use std::{
+    collections::HashMap,
+    fs,
+    fs::OpenOptions,
+    io::Write,
+    path::PathBuf,
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
 
 use bytes::Bytes;
 use serde_derive::{Deserialize, Serialize};
@@ -8,6 +16,7 @@ use tikv_client::Value;
 use tikv_util::{debug, error, info};
 
 use crate::{
+    check_point_storage,
     kv::{DuplicateEntry, SstMeta},
     task::TaskContext,
     Error,
@@ -15,6 +24,8 @@ use crate::{
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
+
+pub(crate) const CLEAN_CHECK_POINT_SEC: u64 = 30 * 60;
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
 }
@@ -386,8 +397,52 @@ impl LocalFileCheckPointStorage {
     }
 }
 
+pub fn try_clean_check_point_files(check_point_dir: PathBuf) {
+    std::thread::spawn(move || {
+        loop {
+            let files = fs::read_dir(check_point_dir.clone()).unwrap();
+            let files_vec: Vec<_> = files.collect();
+            let dir_entries: Vec<fs::DirEntry> =
+                files_vec.into_iter().filter_map(|r| r.ok()).collect();
+            for file in &dir_entries {
+                let file_name = file.file_name();
+                let str_file_name = file_name.to_string_lossy();
+
+                if str_file_name.starts_with(check_point_storage::CHECKPOINT_WORKER_PREFIX) {
+                    let path = file.path();
+
+                    let file_data = LocalFileCheckPointStorage::read_file(path.clone());
+                    let check_point_ctx =
+                        LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
+
+                    if check_point_ctx.canceled {
+                        try_clean_check_point_file(path.clone(), 7200);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(CLEAN_CHECK_POINT_SEC));
+        }
+    });
+}
+
+pub fn try_clean_check_point_file(path: PathBuf, wait_sec: u64) {
+    let metadata = fs::metadata(path.clone()).unwrap();
+    let modified_time = metadata.modified().unwrap();
+    let time_since_modified = SystemTime::now().duration_since(modified_time).unwrap();
+    let time_since_modified = time_since_modified.as_secs();
+    if time_since_modified > wait_sec {
+        fs::remove_file(path.clone()).unwrap();
+        info!(
+            "[check point store] {:?} check point file has been removed due to being modified over {} sec ago.",
+            path, wait_sec
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
 
     #[test]
@@ -538,5 +593,35 @@ mod tests {
 
         let is_succ = state.transition(LoadDataWorkerState::IngestingSst);
         assert_eq!(false, is_succ);
+    }
+
+    #[test]
+    fn test_clean_file() {
+        let check_point_dir = String::from("/tmp/");
+        let wait_time = 60;
+
+        let path1 = PathBuf::from(check_point_dir.clone() + "/test_cp_f1");
+        // Create file
+        File::create(path1.clone()).unwrap();
+
+        // Sleep a while, wait file update time exceeds the expected wait time.
+        std::thread::sleep(Duration::from_secs(61));
+
+        try_clean_check_point_file(path1.clone(), wait_time);
+
+        // The file corresponding to path1 should be deleted.
+        assert_eq!(false, path1.exists());
+
+        // The file corresponding to path2 did not pass the wait time and was not
+        // cleaned
+        let path2 = PathBuf::from(check_point_dir + "/test_cp_f2");
+        // Create file
+        File::create(path2.clone()).unwrap();
+
+        // Immediately check if file2 is going to be cleaned.
+        try_clean_check_point_file(path2.clone(), wait_time);
+
+        // file2 was not cleaned up because the wait time was not reached.
+        assert_eq!(true, path2.exists());
     }
 }

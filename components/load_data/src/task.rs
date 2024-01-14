@@ -216,7 +216,6 @@ impl LoadTaskScheduler {
             .unwrap();
         states.canceled = true;
         states.error = err;
-        check_point_store_guard.clean_check_point_data();
     }
 
     pub fn check_task_thread_finished(&self) {
