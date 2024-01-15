@@ -90,7 +90,7 @@ impl Scheduler {
                     1,
                 )
             },
-            20,
+            10,
             format!(
                 "failed to add learner, region id {}, store id {}, peer id {}, region {:?}",
                 region_id,
@@ -130,7 +130,7 @@ impl Scheduler {
                     1,
                 )
             },
-            20,
+            10,
             format!(
                 "failed to promote learner, region id {}, store id {}, peer id {}, region {:?}",
                 region_id,
@@ -200,9 +200,7 @@ impl Scheduler {
                     3,
                 )
             },
-            // There may be no leader for a few seconds if the peer store is down and in
-            // election. So we should wait for a longer time to wait the peer be removed.
-            30,
+            15,
             format!(
                 "failed to remove peer id {} region id {} leader id {}",
                 to_remove.id, region_id, old_leader.id
