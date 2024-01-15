@@ -7,8 +7,8 @@ use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use super::{
     interfaces_ffi,
     interfaces_ffi::{
-        BaseBuffView, ColumnFamilyType, RaftCmdHeader, RawRustPtr, RawVoidPtr, SSTView, SSTViewVec,
-        WriteCmdType, WriteCmdsView,
+        BaseBuffView, ColumnFamilyType, RaftCmdHeader, RawRustPtr, RawVoidPtr, RustStrWithView,
+        RustStrWithViewVec, SSTView, SSTViewVec, WriteCmdType, WriteCmdsView,
     },
     read_index_helper, utils,
 };
@@ -130,6 +130,8 @@ pub enum RawRustPtrType {
     ReadIndexTask = 1,
     ArcFutureWaker = 2,
     TimerTask = 3,
+    String = 4,
+    VecOfString = 5,
 }
 
 impl From<u32> for RawRustPtrType {
@@ -177,5 +179,118 @@ impl Default for RawRustPtr {
 impl RawRustPtr {
     pub fn is_null(&self) -> bool {
         self.ptr.is_null()
+    }
+}
+
+impl Default for RustStrWithViewVec {
+    fn default() -> Self {
+        RustStrWithViewVec {
+            buffs: std::ptr::null_mut(),
+            len: 0,
+            inner: RawRustPtr::default(),
+        }
+    }
+}
+struct RustStrWithViewVecInner {
+    // Hold the Vec of String.
+    #[allow(clippy::box_collection)]
+    _data: Pin<Box<Vec<Vec<u8>>>>,
+    // Hold the BaseBuffView array.
+    #[allow(clippy::box_collection)]
+    buff_view_vec: Pin<Box<Vec<BaseBuffView>>>,
+}
+
+impl Drop for RustStrWithViewVecInner {
+    fn drop(&mut self) {
+        #[cfg(any(test, feature = "testexport"))]
+        {
+            TEST_GC_OBJ_MONITOR.add_rust(&RawRustPtrType::VecOfString.into(), -1);
+        }
+    }
+}
+
+pub fn build_from_vec_string(s: Vec<Vec<u8>>) -> RustStrWithViewVec {
+    let vec_len = s.len();
+    let vec_len_64: u64 = vec_len as u64;
+    let inner_vec_of_string = Box::pin(s);
+    let mut buff_view_vec: Vec<BaseBuffView> = Vec::with_capacity(vec_len);
+    for i in 0..vec_len {
+        buff_view_vec.push(BaseBuffView {
+            data: inner_vec_of_string[i].as_ptr() as *const _,
+            len: inner_vec_of_string[i].len() as u64,
+        });
+    }
+    let inner = Box::new(RustStrWithViewVecInner {
+        _data: inner_vec_of_string,
+        buff_view_vec: Box::pin(buff_view_vec),
+    });
+    #[cfg(any(test, feature = "testexport"))]
+    {
+        TEST_GC_OBJ_MONITOR.add_rust(&RawRustPtrType::VecOfString.into(), 1);
+    }
+    let inner_wrapped = RawRustPtr {
+        ptr: inner.as_ref() as *const _ as RawVoidPtr,
+        type_: RawRustPtrType::VecOfString.into(),
+    };
+    let buff_view_vec_ptr = inner.buff_view_vec.as_ptr();
+    std::mem::forget(inner);
+
+    RustStrWithViewVec {
+        buffs: buff_view_vec_ptr,
+        len: vec_len_64,
+        inner: inner_wrapped,
+    }
+}
+
+impl Default for RustStrWithView {
+    fn default() -> Self {
+        RustStrWithView {
+            buff: BaseBuffView {
+                data: std::ptr::null(),
+                len: 0,
+            },
+            inner: RawRustPtr::default(),
+        }
+    }
+}
+
+struct RustStrWithViewInner {
+    // Hold the String.
+    #[allow(clippy::box_collection)]
+    _data: Pin<Box<Vec<u8>>>,
+}
+
+impl Drop for RustStrWithViewInner {
+    fn drop(&mut self) {
+        #[cfg(any(test, feature = "testexport"))]
+        {
+            TEST_GC_OBJ_MONITOR.add_rust(&RawRustPtrType::String.into(), -1);
+        }
+    }
+}
+
+pub fn build_from_string(s: Vec<u8>) -> RustStrWithView {
+    let str_len = s.len();
+    let inner_string = Box::pin(s);
+    let buff = BaseBuffView {
+        data: inner_string.as_ptr() as *const _,
+        len: str_len as u64,
+    };
+    let inner = Box::new(RustStrWithViewInner {
+        _data: inner_string,
+    });
+    #[cfg(any(test, feature = "testexport"))]
+    {
+        TEST_GC_OBJ_MONITOR.add_rust(&RawRustPtrType::String.into(), 1);
+    }
+    let inner_wrapped = RawRustPtr {
+        ptr: inner.as_ref() as *const _ as RawVoidPtr,
+        type_: RawRustPtrType::String.into(),
+    };
+    std::mem::forget(inner);
+
+    RustStrWithView {
+        buff,
+        inner: inner_wrapped,
     }
 }

@@ -468,6 +468,12 @@ pub mod root {
                     applied_index: u64,
                 ),
             >,
+            pub fn_get_config_json: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: root::DB::RaftStoreProxyPtr,
+                    kind: root::DB::ConfigJsonType,
+                ) -> root::DB::RustStrWithView,
+            >,
         }
         #[repr(C)]
         #[derive(Debug)]
@@ -724,7 +730,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 14448366292943242080;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 8958094716815524383;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }
