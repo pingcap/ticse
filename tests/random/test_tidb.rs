@@ -324,7 +324,7 @@ async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
             Box::pin(async move {
                 let is_region_op = |op: &pd_control::Operator| -> bool {
                     for kind in [OpKind::OpMerge, OpKind::OpSplit] {
-                        if op.kind & kind as u32 != 0 {
+                        if op.kind_mask & kind as u32 != 0 {
                             return true;
                         }
                     }
@@ -343,7 +343,7 @@ async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
 
                 for op in operators {
                     if let Err(err) = pd_ctl.cancel_operator_by_region(op.region_id).await {
-                        // May fail because the operator has finished.
+                        // Would fail when the operator has finished.
                         warn!("cancel operator failed"; "op" => ?op, "err" => ?err);
                     } else {
                         info!("operator canceled"; "op" => ?op);
