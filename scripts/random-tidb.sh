@@ -18,9 +18,7 @@ do
         echo -n "$i "
         grep 'TEST SUCCEED' random_logs/random_tidb_"$i".log;
         rm random_logs/random_tidb_"$i".log
-
-        rm -rf "$TMPDIR" || true
     fi
 
-#    rm -rf "$TMPDIR" || true
+    rm -rf "$TMPDIR" || true
 done

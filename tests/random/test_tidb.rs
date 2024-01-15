@@ -38,7 +38,7 @@ const SPLIT_MERGE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 // keyspaces are covered by test_random_all.
 const INITIAL_KEYSPACE_COUNT: usize = 1;
 const NODES_COUNT: usize = 4;
-const TEST_DURATION: Duration = Duration::from_secs(30); // Test for longer as TiDB bootstrap cost 30s+. 
+const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as TiDB bootstrap may cost 30s+.
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
@@ -532,7 +532,7 @@ fn check_tpc_binary(tpc_bin: &str) {
 fn check_tpc() {
     let tpc_txns = TPCC_COUNTER.load(Ordering::Relaxed);
     assert!(
-        tpc_txns >= 10,
+        tpc_txns >= 100,
         "TPC-C transactions are too few: {}",
         tpc_txns
     );
