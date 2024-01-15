@@ -620,6 +620,7 @@ mod tests {
     #[test]
     fn test_clean_file() {
         let check_point_dir = String::from("/tmp/test_check_point/");
+        fs::create_dir(check_point_dir.clone()).unwrap();
         let cancelled_task_check_point_file_expire_sec = 10;
 
         let task_id1 = "task_id_001".to_string();
