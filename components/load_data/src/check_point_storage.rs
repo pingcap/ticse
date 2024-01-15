@@ -24,8 +24,11 @@ use crate::{
 pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
 
-pub const WAIT_TIME_FOR_CLEAN_CHECK_POINT_SEC: u64 = 30 * 60;
-pub const CANCELLED_TASK_CHECK_POINT_LIFTTIME_SEC: u64 = 30 * 60;
+// The expiration time of the canceled task file.
+pub const CANCELLED_CHECK_POINT_FILE_EXPIRE_SEC: u64 = 30 * 60;
+
+// The interval between each attempt to clean the checkpoint file.
+pub const CLEAN_CHECK_POINT_FILE_INTERVAL_SEC: u64 = 30 * 60;
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
 }
@@ -401,21 +404,21 @@ impl LocalFileCheckPointStorage {
 // and clean up the cancel status files which have exceeded the waiting time.
 pub fn spawn_clean_check_point_files_worker(
     check_point_dir: PathBuf,
-    cancelled_task_check_point_lifetime_sec: u64,
-    wait_time_for_clean_check_point_sec: u64,
+    cancelled_task_check_point_file_expire_sec: u64,
+    clean_check_point_file_interval_sec: u64,
 ) {
     std::thread::spawn(move || {
         loop {
             try_clean_check_point_files(
                 check_point_dir.clone(),
-                cancelled_task_check_point_lifetime_sec,
+                cancelled_task_check_point_file_expire_sec,
             );
-            std::thread::sleep(Duration::from_secs(wait_time_for_clean_check_point_sec));
+            std::thread::sleep(Duration::from_secs(clean_check_point_file_interval_sec));
         }
     });
 }
 
-fn try_clean_check_point_files(check_point_dir: PathBuf, sleep_time: u64) {
+fn try_clean_check_point_files(check_point_dir: PathBuf, expire_sec: u64) {
     let files = fs::read_dir(check_point_dir).unwrap();
     let dir_entries: Vec<fs::DirEntry> = files.filter_map(|r| r.ok()).collect();
     for file in &dir_entries {
@@ -429,7 +432,7 @@ fn try_clean_check_point_files(check_point_dir: PathBuf, sleep_time: u64) {
                 LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
 
             if check_point_ctx.canceled {
-                try_clean_check_point_file(path.clone(), sleep_time);
+                try_clean_check_point_file(path.clone(), expire_sec);
             }
         }
     }
@@ -605,18 +608,18 @@ mod tests {
         assert_eq!(false, is_succ);
     }
 
-    // Test whether the file can be cleaned properly after the wait time is
+    // Test whether the file can be cleaned properly after the expire time is
     // exceeded.
     #[test]
     fn test_clean_file() {
         let check_point_dir = String::from("/tmp/test_check_point/");
-        let cancelled_task_check_point_lifetime_sec = 10;
+        let cancelled_task_check_point_file_expire_sec = 10;
 
         let task_id1 = "task_id_001".to_string();
         let store1 = make_test_check_point_storage(check_point_dir.clone(), task_id1);
 
         // Sleep a while, wait file update time exceeds the expected wait time.
-        std::thread::sleep(Duration::from_secs(11));
+        std::thread::sleep(Duration::from_secs(cancelled_task_check_point_file_expire_sec+1));
 
         // The file corresponding to path2 did not pass the wait time and was not
         // cleaned
@@ -625,12 +628,13 @@ mod tests {
 
         try_clean_check_point_files(
             PathBuf::from(check_point_dir),
-            cancelled_task_check_point_lifetime_sec,
+            cancelled_task_check_point_file_expire_sec,
         );
 
-        // The file corresponding to task_id1 should be deleted.
+        // The file of task_id1 should be deleted.
         assert_eq!(false, store1.get_file_path().exists());
-        // file of task_id2 was not cleaned up because the wait time was not reached.
+        // The file of task_id2 was not cleaned up because the wait time was not
+        // reached.
         assert_eq!(true, store2.get_file_path().exists());
     }
 
