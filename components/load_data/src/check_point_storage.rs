@@ -419,7 +419,10 @@ pub fn spawn_clean_check_point_files_worker(
     });
 }
 
-fn try_clean_check_point_files(check_point_dir: PathBuf, expire_sec: u64) {
+fn try_clean_check_point_files(
+    check_point_dir: PathBuf,
+    cancelled_task_check_point_file_expire_sec: u64,
+) {
     let files = fs::read_dir(check_point_dir).unwrap();
     let dir_entries: Vec<fs::DirEntry> = files.filter_map(|r| r.ok()).collect();
     for file in &dir_entries {
@@ -433,23 +436,26 @@ fn try_clean_check_point_files(check_point_dir: PathBuf, expire_sec: u64) {
                 LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
 
             if check_point_ctx.canceled {
-                try_clean_check_point_file(path.clone(), expire_sec);
+                try_clean_check_point_file(
+                    path.clone(),
+                    cancelled_task_check_point_file_expire_sec,
+                );
             }
         }
     }
 }
 
 // Clean up files that have exceeded the wait time.
-pub fn try_clean_check_point_file(path: PathBuf, wait_sec: u64) {
+pub fn try_clean_check_point_file(path: PathBuf, cancelled_task_check_point_file_expire_sec: u64) {
     let metadata = fs::metadata(path.clone()).unwrap();
     let modified_time = metadata.modified().unwrap();
     let time_since_modified = SystemTime::now().duration_since(modified_time).unwrap();
     let time_since_modified = time_since_modified.as_secs();
-    if time_since_modified > wait_sec {
+    if time_since_modified > cancelled_task_check_point_file_expire_sec {
         fs::remove_file(path.clone()).unwrap();
         info!(
             "[check point store] {:?} check point file has been removed due to being modified over {} sec ago.",
-            path, wait_sec
+            path, cancelled_task_check_point_file_expire_sec
         );
     }
 }
