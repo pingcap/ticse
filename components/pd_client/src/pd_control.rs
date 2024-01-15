@@ -540,7 +540,7 @@ mod tests {
 
         op.kind_mask = OpKind::OpRegion as u32;
         assert_eq!(op.kind(), vec![OpKind::OpRegion]);
-        
+
         op.kind_mask = (OpKind::OpAdmin as u32) | (OpKind::OpReplica as u32);
         assert_eq!(op.kind(), vec![OpKind::OpAdmin, OpKind::OpReplica]);
     }
