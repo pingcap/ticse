@@ -13,7 +13,7 @@ use kvengine::{
 use load_data::{
     check_point_storage,
     check_point_storage::{
-        try_clean_check_point_files, LoadDataCheckPointCtx,
+        spawn_clean_check_point_files_worker, LoadDataCheckPointCtx,
         LoadDataWorkerState::{BuildingSst, IngestedSst},
         LocalFileCheckPointStorage, CANCELLED_TASK_CHECK_POINT_LIFTTIME_SEC,
         WAIT_TIME_FOR_CLEAN_CHECK_POINT_SEC,
@@ -321,7 +321,7 @@ impl LoadDataManager {
 
         let files = fs::read_dir(check_point_dir.clone()).unwrap();
 
-        try_clean_check_point_files(
+        spawn_clean_check_point_files_worker(
             check_point_dir,
             CANCELLED_TASK_CHECK_POINT_LIFTTIME_SEC,
             WAIT_TIME_FOR_CLEAN_CHECK_POINT_SEC,

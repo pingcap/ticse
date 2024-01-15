@@ -399,14 +399,14 @@ impl LocalFileCheckPointStorage {
 
 // try_clean_check_point_files scan the check point files under the directory
 // and clean up the cancel status files which have exceeded the waiting time.
-pub fn try_clean_check_point_files(
+pub fn spawn_clean_check_point_files_worker(
     check_point_dir: PathBuf,
     cancelled_task_check_point_lifetime_sec: u64,
     wait_time_for_clean_check_point_sec: u64,
 ) {
     std::thread::spawn(move || {
         loop {
-            collect_canceled_check_point_paths(
+            try_clean_check_point_files(
                 check_point_dir.clone(),
                 cancelled_task_check_point_lifetime_sec,
             );
@@ -415,7 +415,7 @@ pub fn try_clean_check_point_files(
     });
 }
 
-fn collect_canceled_check_point_paths(check_point_dir: PathBuf, sleep_time: u64) {
+fn try_clean_check_point_files(check_point_dir: PathBuf, sleep_time: u64) {
     let files = fs::read_dir(check_point_dir).unwrap();
     let dir_entries: Vec<fs::DirEntry> = files.filter_map(|r| r.ok()).collect();
     for file in &dir_entries {
@@ -623,7 +623,7 @@ mod tests {
         let task_id2 = "task_id_002".to_string();
         let store2 = make_test_check_point_storage(check_point_dir.clone(), task_id2);
 
-        collect_canceled_check_point_paths(
+        try_clean_check_point_files(
             PathBuf::from(check_point_dir),
             cancelled_task_check_point_lifetime_sec,
         );
