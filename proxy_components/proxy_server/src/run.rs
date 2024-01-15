@@ -149,6 +149,8 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     let runtime = tikv.dfs.get_runtime();
 
     let master_key = runtime.block_on(security_config.new_master_key());
+
+    let proxy_config_str = serde_json::to_string(&tikv.proxy_config).unwrap_or_default();
     let mut proxy = RaftStoreProxy::new(
         AtomicU8::new(RaftProxyStatus::Idle as u8),
         tikv.encryption_key_manager.clone(),
@@ -159,6 +161,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         None,
         tikv.dfs.clone(),
         Some(master_key.clone()),
+        proxy_config_str,
     );
 
     let proxy_ref = &proxy;
@@ -266,6 +269,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
             .unwrap()
             .map(Arc::new);
 
+    let proxy_config_str = serde_json::to_string(&proxy_config).unwrap_or_default();
     let engine_store_server_helper_ptr = engine_store_server_helper as *const _ as isize;
     let mut security_config = config.security.clone();
     security_config.master_key.override_from_env();
@@ -280,6 +284,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
         None,
         tikv.dfs.clone(),
         Some(master_key),
+        proxy_config_str,
     );
 
     let proxy_ref = &proxy;

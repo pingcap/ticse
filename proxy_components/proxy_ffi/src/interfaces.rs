@@ -235,6 +235,19 @@ pub mod root {
         }
         #[repr(C)]
         #[derive(Debug)]
+        pub struct RustStrWithView {
+            pub buff: root::DB::BaseBuffView,
+            pub inner: root::DB::RawRustPtr,
+        }
+        #[repr(C)]
+        #[derive(Debug)]
+        pub struct RustStrWithViewVec {
+            pub buffs: *const root::DB::BaseBuffView,
+            pub len: u64,
+            pub inner: root::DB::RawRustPtr,
+        }
+        #[repr(C)]
+        #[derive(Debug)]
         pub struct SSTReaderInterfaces {
             pub fn_get_sst_reader: ::std::option::Option<
                 unsafe extern "C" fn(
@@ -317,6 +330,11 @@ pub mod root {
             pub status: root::DB::FastAddPeerStatus,
             pub apply_state: root::DB::CppStrWithView,
             pub region: root::DB::CppStrWithView,
+        }
+        #[repr(u64)]
+        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        pub enum ConfigJsonType {
+            ProxyConfigAddressed = 1,
         }
         #[repr(C)]
         #[derive(Debug)]
@@ -434,6 +452,12 @@ pub mod root {
                     compact_term: u64,
                     applied_index: u64,
                 ),
+            >,
+            pub fn_get_config_json: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: root::DB::RaftStoreProxyPtr,
+                    kind: root::DB::ConfigJsonType,
+                ) -> root::DB::RustStrWithView,
             >,
         }
         #[repr(C)]
@@ -667,7 +691,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 8142728127937313804;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 15489716676968204877;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }
