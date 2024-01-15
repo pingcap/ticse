@@ -429,14 +429,69 @@ impl From<&RegionEpoch> for metapb::RegionEpoch {
     }
 }
 
+pub type OpKindMask = u32; // bit mask of OpKind
+
 // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/operator.go
-#[derive(Default, Deserialize, Debug)]
+#[derive(Default, Deserialize)]
 pub struct Operator {
     pub desc: String,
     pub brief: String,
     pub region_id: u64,
     pub region_epoch: RegionEpoch,
-    pub kind: u32, // bit mask of OpKind
+    #[serde(rename = "kind")]
+    pub kind_mask: OpKindMask,
+}
+
+impl std::fmt::Debug for Operator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Operator")
+            .field("desc", &self.desc)
+            .field("brief", &self.brief)
+            .field("region_id", &self.region_id)
+            .field("region_epoch", &self.region_epoch)
+            .field("kind", &self.kind())
+            .finish()
+    }
+}
+
+impl Operator {
+    pub fn kind(&self) -> Vec<OpKind> {
+        let mut v = vec![];
+        if self.kind_mask & OpKind::OpAdmin as u32 != 0 {
+            v.push(OpKind::OpAdmin);
+        }
+        if self.kind_mask & OpKind::OpMerge as u32 != 0 {
+            v.push(OpKind::OpMerge);
+        }
+        if self.kind_mask & OpKind::OpRange as u32 != 0 {
+            v.push(OpKind::OpRange);
+        }
+        if self.kind_mask & OpKind::OpReplica as u32 != 0 {
+            v.push(OpKind::OpReplica);
+        }
+        if self.kind_mask & OpKind::OpSplit as u32 != 0 {
+            v.push(OpKind::OpSplit);
+        }
+        if self.kind_mask & OpKind::OpHotRegion as u32 != 0 {
+            v.push(OpKind::OpHotRegion);
+        }
+        if self.kind_mask & OpKind::OpRegion as u32 != 0 {
+            v.push(OpKind::OpRegion);
+        }
+        if self.kind_mask & OpKind::OpLeader as u32 != 0 {
+            v.push(OpKind::OpLeader);
+        }
+        if self.kind_mask & OpKind::OpWitnessLeader as u32 != 0 {
+            v.push(OpKind::OpWitnessLeader);
+        }
+        if self.kind_mask & OpKind::OpWitness as u32 != 0 {
+            v.push(OpKind::OpWitness);
+        }
+        if v.is_empty() {
+            v.push(OpKind::OpUnknown);
+        }
+        v
+    }
 }
 
 // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/kind.go
@@ -468,22 +523,25 @@ pub enum OpKind {
     OpWitness = 1 << 9,
 }
 
-impl std::str::FromStr for OpKind {
-    type Err = Box<dyn std::error::Error + Sync + Send>;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        let kind = match s {
-            "leader" => OpKind::OpLeader,
-            "region" => OpKind::OpRegion,
-            "split" => OpKind::OpSplit,
-            "admin" => OpKind::OpAdmin,
-            "hot-region" => OpKind::OpHotRegion,
-            "replica" => OpKind::OpReplica,
-            "merge" => OpKind::OpMerge,
-            "range" => OpKind::OpRange,
-            "witness-leader" => OpKind::OpWitnessLeader,
-            _ => OpKind::OpUnknown,
-        };
-        Ok(kind)
+    #[test]
+    fn test_op_kind() {
+        let mut op = Operator::default();
+        assert_eq!(op.kind(), vec![OpKind::OpUnknown]);
+
+        op.kind_mask = OpKind::OpMerge as u32;
+        assert_eq!(op.kind(), vec![OpKind::OpMerge]);
+
+        op.kind_mask = OpKind::OpSplit as u32;
+        assert_eq!(op.kind(), vec![OpKind::OpSplit]);
+
+        op.kind_mask = OpKind::OpRegion as u32;
+        assert_eq!(op.kind(), vec![OpKind::OpRegion]);
+
+        op.kind_mask = (OpKind::OpAdmin as u32) | (OpKind::OpReplica as u32);
+        assert_eq!(op.kind(), vec![OpKind::OpAdmin, OpKind::OpReplica]);
     }
 }
