@@ -202,6 +202,8 @@ struct SSTReaderInterfaces {
   SSTFormatKind (*fn_kind)(SSTReaderPtr, ColumnFamilyType);
   void (*fn_seek)(SSTReaderPtr, ColumnFamilyType, EngineIteratorSeekType,
                   BaseBuffView);
+  uint64_t (*fn_approx_size)(SSTReaderPtr, ColumnFamilyType);
+  RustStrWithViewVec (*fn_get_split_keys)(SSTReaderPtr, uint64_t splits_count);
 };
 
 enum class MsgPBType : uint32_t {

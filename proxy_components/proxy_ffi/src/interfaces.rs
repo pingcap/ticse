@@ -299,6 +299,18 @@ pub mod root {
                     arg4: root::DB::BaseBuffView,
                 ),
             >,
+            pub fn_approx_size: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: root::DB::SSTReaderPtr,
+                    arg2: root::DB::ColumnFamilyType,
+                ) -> u64,
+            >,
+            pub fn_get_split_keys: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: root::DB::SSTReaderPtr,
+                    splits_count: u64,
+                ) -> root::DB::RustStrWithViewVec,
+            >,
         }
         #[repr(u32)]
         #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -691,7 +703,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 15489716676968204877;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 15310536129252306072;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }
