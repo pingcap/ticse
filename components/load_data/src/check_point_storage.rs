@@ -400,8 +400,9 @@ impl LocalFileCheckPointStorage {
     }
 }
 
-// spawn_clean_check_point_files_worker scan the check point files under the directory
-// and clean up the cancel status files which have exceeded the waiting time.
+// spawn_clean_check_point_files_worker scan the check point files under the
+// directory and clean up the cancel status files which have exceeded the
+// waiting time.
 pub fn spawn_clean_check_point_files_worker(
     check_point_dir: PathBuf,
     cancelled_task_check_point_file_expire_sec: u64,
