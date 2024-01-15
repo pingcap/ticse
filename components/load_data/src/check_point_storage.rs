@@ -619,7 +619,9 @@ mod tests {
         let store1 = make_test_check_point_storage(check_point_dir.clone(), task_id1);
 
         // Sleep a while, wait file update time exceeds the expected wait time.
-        std::thread::sleep(Duration::from_secs(cancelled_task_check_point_file_expire_sec+1));
+        std::thread::sleep(Duration::from_secs(
+            cancelled_task_check_point_file_expire_sec + 1,
+        ));
 
         // The file corresponding to path2 did not pass the wait time and was not
         // cleaned
