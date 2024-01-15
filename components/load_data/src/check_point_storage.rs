@@ -16,7 +16,6 @@ use tikv_client::Value;
 use tikv_util::{debug, error, info};
 
 use crate::{
-    check_point_storage,
     kv::{DuplicateEntry, SstMeta},
     task::TaskContext,
     Error,
@@ -25,7 +24,8 @@ use crate::{
 pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
 
-pub(crate) const CLEAN_CHECK_POINT_SEC: u64 = 30 * 60;
+pub const WAIT_TIME_FOR_CLEAN_CHECK_POINT_SEC: u64 = 30 * 60;
+pub const CANCELLED_TASK_CHECK_POINT_LIFTTIME_SEC: u64 = 30 * 60;
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
 }
@@ -399,32 +399,40 @@ impl LocalFileCheckPointStorage {
 
 // try_clean_check_point_files scan the check point files under the directory
 // and clean up the cancel status files which have exceeded the waiting time.
-pub fn try_clean_check_point_files(check_point_dir: PathBuf) {
+pub fn try_clean_check_point_files(
+    check_point_dir: PathBuf,
+    cancelled_task_check_point_lifetime_sec: u64,
+    wait_time_for_clean_check_point_sec: u64,
+) {
     std::thread::spawn(move || {
         loop {
-            let files = fs::read_dir(check_point_dir.clone()).unwrap();
-            let files_vec: Vec<_> = files.collect();
-            let dir_entries: Vec<fs::DirEntry> =
-                files_vec.into_iter().filter_map(|r| r.ok()).collect();
-            for file in &dir_entries {
-                let file_name = file.file_name();
-                let str_file_name = file_name.to_string_lossy();
-
-                if str_file_name.starts_with(check_point_storage::CHECKPOINT_WORKER_PREFIX) {
-                    let path = file.path();
-
-                    let file_data = LocalFileCheckPointStorage::read_file(path.clone());
-                    let check_point_ctx =
-                        LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
-
-                    if check_point_ctx.canceled {
-                        try_clean_check_point_file(path.clone(), 7200);
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_secs(CLEAN_CHECK_POINT_SEC));
+            collect_canceled_check_point_paths(
+                check_point_dir.clone(),
+                cancelled_task_check_point_lifetime_sec,
+            );
+            std::thread::sleep(Duration::from_secs(wait_time_for_clean_check_point_sec));
         }
     });
+}
+
+fn collect_canceled_check_point_paths(check_point_dir: PathBuf, sleep_time: u64) {
+    let files = fs::read_dir(check_point_dir).unwrap();
+    let dir_entries: Vec<fs::DirEntry> = files.filter_map(|r| r.ok()).collect();
+    for file in &dir_entries {
+        let file_name = file.file_name();
+        let str_file_name = file_name.to_string_lossy();
+        if str_file_name.starts_with(CHECKPOINT_WORKER_PREFIX) {
+            let path = file.path();
+
+            let file_data = LocalFileCheckPointStorage::read_file(path.clone());
+            let check_point_ctx =
+                LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
+
+            if check_point_ctx.canceled {
+                try_clean_check_point_file(path.clone(), sleep_time);
+            }
+        }
+    }
 }
 
 // Clean up files that have exceeded the wait time.
@@ -444,7 +452,6 @@ pub fn try_clean_check_point_file(path: PathBuf, wait_sec: u64) {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
 
     use super::*;
 
@@ -598,35 +605,53 @@ mod tests {
         assert_eq!(false, is_succ);
     }
 
-
-    // Test whether the file can be cleaned properly after the wait time is exceeded.
+    // Test whether the file can be cleaned properly after the wait time is
+    // exceeded.
     #[test]
     fn test_clean_file() {
-        let check_point_dir = String::from("/tmp/");
-        let wait_time = 60;
+        let check_point_dir = String::from("/tmp/test_check_point/");
+        let cancelled_task_check_point_lifetime_sec = 10;
 
-        let path1 = PathBuf::from(check_point_dir.clone() + "/test_cp_f1");
-        // Create file
-        File::create(path1.clone()).unwrap();
+        let task_id1 = "task_id_001".to_string();
+        let store1 = make_test_check_point_storage(check_point_dir.clone(), task_id1);
 
         // Sleep a while, wait file update time exceeds the expected wait time.
-        std::thread::sleep(Duration::from_secs(61));
-
-        try_clean_check_point_file(path1.clone(), wait_time);
-
-        // The file corresponding to path1 should be deleted.
-        assert_eq!(false, path1.exists());
+        std::thread::sleep(Duration::from_secs(11));
 
         // The file corresponding to path2 did not pass the wait time and was not
         // cleaned
-        let path2 = PathBuf::from(check_point_dir + "/test_cp_f2");
-        // Create file
-        File::create(path2.clone()).unwrap();
+        let task_id2 = "task_id_002".to_string();
+        let store2 = make_test_check_point_storage(check_point_dir.clone(), task_id2);
 
-        // Immediately check if file2 is going to be cleaned.
-        try_clean_check_point_file(path2.clone(), wait_time);
+        collect_canceled_check_point_paths(
+            PathBuf::from(check_point_dir),
+            cancelled_task_check_point_lifetime_sec,
+        );
 
-        // file2 was not cleaned up because the wait time was not reached.
-        assert_eq!(true, path2.exists());
+        // The file corresponding to task_id1 should be deleted.
+        assert_eq!(false, store1.get_file_path().exists());
+        // file of task_id2 was not cleaned up because the wait time was not reached.
+        assert_eq!(true, store2.get_file_path().exists());
+    }
+
+    fn make_test_check_point_storage(
+        check_point_dir: String,
+        task_id: String,
+    ) -> LocalFileCheckPointStorage {
+        let task_ctx = TaskContext {
+            task_id,
+            start_ts: 1_u64,
+            commit_ts: 1_u64,
+            inner_key_off: None,
+            key_prefix: vec![],
+            encryption_key: None,
+        };
+
+        let mut check_point = LoadDataCheckPointCtx::new(task_ctx);
+        check_point.canceled = true;
+        let mut store =
+            LocalFileCheckPointStorage::new(check_point, PathBuf::from(check_point_dir)).unwrap();
+        store.flush_check_point_ctx().unwrap();
+        store
     }
 }

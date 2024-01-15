@@ -15,7 +15,8 @@ use load_data::{
     check_point_storage::{
         try_clean_check_point_files, LoadDataCheckPointCtx,
         LoadDataWorkerState::{BuildingSst, IngestedSst},
-        LocalFileCheckPointStorage,
+        LocalFileCheckPointStorage, CANCELLED_TASK_CHECK_POINT_LIFTTIME_SEC,
+        WAIT_TIME_FOR_CLEAN_CHECK_POINT_SEC,
     },
     task::{
         FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
@@ -320,7 +321,11 @@ impl LoadDataManager {
 
         let files = fs::read_dir(check_point_dir.clone()).unwrap();
 
-        try_clean_check_point_files(check_point_dir);
+        try_clean_check_point_files(
+            check_point_dir,
+            CANCELLED_TASK_CHECK_POINT_LIFTTIME_SEC,
+            WAIT_TIME_FOR_CLEAN_CHECK_POINT_SEC,
+        );
 
         let dir_entries: Vec<fs::DirEntry> = files.filter_map(|r| r.ok()).collect();
         for file in dir_entries {
