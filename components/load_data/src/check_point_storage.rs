@@ -620,6 +620,9 @@ mod tests {
     #[test]
     fn test_clean_file() {
         let check_point_dir = String::from("/tmp/test_check_point/");
+        if PathBuf::from(check_point_dir.clone()).is_dir() {
+            fs::remove_dir_all(check_point_dir.clone()).unwrap();
+        }
         fs::create_dir(check_point_dir.clone()).unwrap();
         let cancelled_task_check_point_file_expire_sec = 10;
 
@@ -637,7 +640,7 @@ mod tests {
         let store2 = make_test_check_point_storage(check_point_dir.clone(), task_id2);
 
         try_clean_check_point_files(
-            PathBuf::from(check_point_dir),
+            PathBuf::from(check_point_dir.clone()),
             cancelled_task_check_point_file_expire_sec,
         );
 
@@ -646,6 +649,8 @@ mod tests {
         // The file of task_id2 was not cleaned up because the wait time was not
         // reached.
         assert_eq!(true, store2.get_file_path().exists());
+
+        fs::remove_dir_all(check_point_dir).unwrap();
     }
 
     fn make_test_check_point_storage(
