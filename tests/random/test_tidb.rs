@@ -58,7 +58,7 @@ const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
-const TPCC_WORKLOAD_CONCURRENCY: usize = 2;
+const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
 
 const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(10);
 
