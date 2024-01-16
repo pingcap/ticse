@@ -419,7 +419,7 @@ impl WorkerScaler {
         spec.replicas = Some(1);
         let pod_template = &mut spec.template;
         let pod_metadata = pod_template.metadata.as_mut().unwrap();
-        let mut labels = pod_metadata.labels.take().unwrap_or_else(BTreeMap::default);
+        let mut labels = pod_metadata.labels.take().unwrap_or_default();
         labels.insert(APP_LABEL.to_string(), self.config.name.clone());
         labels.insert(K8S_LABEL_NAME.to_string(), self.config.name.clone());
         labels.insert(K8S_LABEL_COMPONENT.to_string(), self.config.name.clone());
