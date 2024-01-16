@@ -377,7 +377,7 @@ impl WorkerScaler {
                         sts_name.clone(),
                         self.config.worker_port as i32,
                     )
-                        .await?;
+                    .await?;
                     info!("created sts {:?} with svc {:?}", sts_name, svc_name);
                     let mut worker_pod = WorkerPod::default();
                     worker_pod.name = new_worker_pod_name(task_id);
@@ -408,14 +408,14 @@ impl WorkerScaler {
                 K8S_LABEL_NAME: self.config.name.clone()
             },
         }))
-            .unwrap();
+        .unwrap();
         let spec = sts.spec.as_mut().unwrap();
         spec.selector = serde_json::from_value(json!({
             "matchLabels": {
                 K8S_LABEL_NAME: self.config.name.clone()
             }
         }))
-            .unwrap();
+        .unwrap();
         spec.replicas = Some(1);
         let pod_template = &mut spec.template;
         let pod_metadata = pod_template.metadata.as_mut().unwrap();
@@ -442,7 +442,7 @@ impl WorkerScaler {
                     "memory": limit_memory
                 },
             }))
-                .unwrap(),
+            .unwrap(),
         );
         // disable liveness probe because we don't want the pod to be restarted by k8s.
         pod_container.liveness_probe = None;
@@ -464,7 +464,7 @@ impl WorkerScaler {
             serde_json::from_value(json!({
                 K8S_LABEL_NAME: self.config.name.clone()
             }))
-                .unwrap(),
+            .unwrap(),
         );
         let pvc_template_spec = pvc_template.spec.as_mut().unwrap();
         pvc_template_spec.resources = Some(
@@ -473,7 +473,7 @@ impl WorkerScaler {
                     "storage": format!("{}Gi", storage_size_gb)
                 }
             }))
-                .unwrap(),
+            .unwrap(),
         );
         info!("create sts {:?}", sts_name);
         self.sts_api.create(&PostParams::default(), &sts).await?;
@@ -643,9 +643,9 @@ impl WorkerScaler {
                         (K8S_LABEL_NAME.to_string(), self.config.name.to_string()),
                         (K8S_LABEL_SERVICE.to_string(), service.to_string()),
                     ]
-                        .iter()
-                        .cloned()
-                        .collect(),
+                    .iter()
+                    .cloned()
+                    .collect(),
                 ),
                 ports: Some(vec![ServicePort {
                     name: Some(format!("{}-port", name)),
