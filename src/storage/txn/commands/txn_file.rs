@@ -93,6 +93,7 @@ impl TxnFileCommand {
                     txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
                     txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
                     txn_file_ref.set_start_ts(user_meta.start_ts);
+                    txn_file_ref.set_version(user_meta.commit_ts);
                     let chunk_ids =
                         Self::get_region_txn_file_chunks(engine, req.get_ctx(), user_meta.start_ts);
                     txn_file_ref.set_chunk_ids(chunk_ids);
@@ -210,11 +211,11 @@ impl TxnFileCommand {
             let txn_ctx = TxnCtx::new(user_meta, lock_val_prefix, 0, txn_file_ref.shard_ver);
             for &chunk_id in &txn_file_ref.chunk_ids {
                 txn_file_manager.prepare(chunk_id).unwrap();
-                let bytes = txn_file_manager.get(chunk_id).unwrap();
-                txn_chunks.push((chunk_id, bytes));
+                let txn_chunk = txn_file_manager.get(chunk_id).unwrap();
+                txn_chunks.push(txn_chunk);
             }
             let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
-            let txn_file = TxnFile::new(txn_file_id, txn_chunks, txn_ctx);
+            let txn_file = TxnFile::new(txn_file_id, txn_chunks, txn_ctx).unwrap();
             return (Self::new(cmd, txn_file_ref, txn_file), vec![]);
         }
         (cmd, vec![])
@@ -578,6 +579,7 @@ impl CommandExt for TxnFileCommand {
     fn gen_lock(&self) -> Lock {
         Lock {
             required_hashes: vec![],
+            keyspace_id: self.get_ctx().get_keyspace_id(),
             owned_count: 0,
             region_id: self.inner_cmd.as_ref().unwrap().ctx().region_id,
             start_ts: self.txn_file_ref.start_ts,

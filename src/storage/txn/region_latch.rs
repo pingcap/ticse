@@ -52,18 +52,18 @@ impl GlobalLatches {
         }
         let mut acquired_count: usize = 0;
         for &key_hash in &lock.required_hashes[lock.owned_count..] {
-            let mut latch = self.lock_latch(key_hash);
-            match latch.get_first_req_by_hash(key_hash) {
+            let mut latch = self.lock_latch(lock.keyspace_id, key_hash);
+            match latch.get_first_req_by_hash(lock.keyspace_id, key_hash) {
                 Some(cid) => {
                     if cid == who {
                         acquired_count += 1;
                     } else {
-                        latch.wait_for_wake(key_hash, who);
+                        latch.wait_for_wake(lock.keyspace_id, key_hash, who);
                         break;
                     }
                 }
                 None => {
-                    latch.wait_for_wake(key_hash, who);
+                    latch.wait_for_wake(lock.keyspace_id, key_hash, who);
                     acquired_count += 1;
                 }
             }
@@ -102,11 +102,11 @@ impl GlobalLatches {
             guard.before_txn_cmd_count -= 1;
         }
         for &key_hash in &lock.required_hashes[..lock.owned_count] {
-            let mut latch = self.lock_latch(key_hash);
-            let (v, front) = latch.pop_front(key_hash).unwrap();
+            let mut latch = self.lock_latch(lock.keyspace_id, key_hash);
+            let (ks, v, front) = latch.pop_front(lock.keyspace_id, key_hash).unwrap();
             assert_eq!(front, who);
             assert_eq!(v, key_hash);
-            if let Some(wakeup) = latch.get_first_req_by_hash(key_hash) {
+            if let Some(wakeup) = latch.get_first_req_by_hash(ks, key_hash) {
                 wakeup_list.push(wakeup);
             }
         }
@@ -114,8 +114,8 @@ impl GlobalLatches {
     }
 
     #[inline]
-    fn lock_latch(&self, hash: u64) -> MutexGuard<'_, Latch> {
-        self.slots[(hash as usize) & (self.size - 1)].lock()
+    fn lock_latch(&self, keyspace_id: u32, hash: u64) -> MutexGuard<'_, Latch> {
+        self.slots[(keyspace_id as usize ^ hash as usize) & (self.size - 1)].lock()
     }
 }
 
@@ -157,12 +157,13 @@ impl RegionTxnLatch {
 
     fn conflict_with_txn_latch(&mut self, lock: &mut Lock, who: u64) -> bool {
         if let Some(txn_file_latch) = self.txn_file_latch.as_mut() {
-            for key_hash in &lock.required_hashes {
-                if txn_file_latch.txn_file.key_hash_exists(*key_hash) {
-                    // If the lock conflict with the txn latch, it waits for the txn file.
-                    txn_file_latch.waiting_tasks.push_back(who);
-                    return true;
-                }
+            if txn_file_latch
+                .txn_file
+                .key_hash_exists(&lock.required_hashes)
+            {
+                // If the lock conflict with the txn latch, it waits for the txn file.
+                txn_file_latch.waiting_tasks.push_back(who);
+                return true;
             }
         }
         false

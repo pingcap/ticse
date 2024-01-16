@@ -270,8 +270,8 @@ impl Engine {
         let mut chunks = vec![];
         for &chunk_id in &txn_file_ref.chunk_ids {
             self.txn_chunk_mgr.prepare(chunk_id).unwrap();
-            let data = self.txn_chunk_mgr.get(chunk_id).unwrap();
-            chunks.push((chunk_id, data));
+            let txn_chunk = self.txn_chunk_mgr.get(chunk_id).unwrap();
+            chunks.push(txn_chunk);
         }
         let txn_ctx = TxnCtx::new(
             txn_file_ref.user_meta.clone().into(),
@@ -287,7 +287,7 @@ impl Engine {
             is_rollback = !is_commit;
         }
         let txn_file_id = TxnFileId::new(shard.id, shard.ver, txn_file_ref.start_ts);
-        let txn_file = TxnFile::new(txn_file_id, chunks, txn_ctx);
+        let txn_file = TxnFile::new(txn_file_id, chunks, txn_ctx).unwrap();
 
         Self::merge_txn_file_ref(shard, txn_file_ref);
 
@@ -365,10 +365,16 @@ impl Engine {
         if let Some(txn_file_refs_bin) = wb.get_property(TXN_FILE_REF) {
             let mut txn_file_refs = TxnFileRefs::new();
             txn_file_refs.merge_from_bytes(txn_file_refs_bin).unwrap();
+            let mut modified = false;
             for txn_file_ref in txn_file_refs.mut_txn_file_refs().iter_mut() {
-                txn_file_ref.version = version;
+                if txn_file_ref.version == 0 {
+                    txn_file_ref.version = version;
+                    modified = true;
+                }
             }
-            wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
+            if modified {
+                wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
+            }
         }
     }
 

@@ -110,7 +110,8 @@ impl Engine {
         let allow_fallback_local = opts.allow_fallback_local;
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
-        let txn_chunk_mgr = TxnChunkManager::new(opts.local_dir.join("txn"), fs.clone());
+        let txn_chunk_mgr =
+            TxnChunkManager::new(opts.local_dir.join("txn"), fs.clone(), cache.clone());
         let (metas, files_in_blacklist) = EngineCore::read_meta(meta_iter)?;
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
@@ -847,9 +848,14 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
     loop {
         let cnt = free_rx.len();
         let mut tables = Vec::with_capacity(cnt);
+        let mut txn_files = vec![];
         for _ in 0..cnt {
             match free_rx.recv().unwrap() {
                 FreeMemMsg::FreeMem(tbl) => {
+                    if let Some(txn_file) = tbl.get_cf(WRITE_CF).get_txn_file() {
+                        txn_file.expire_ttl_cache();
+                        txn_files.push(txn_file);
+                    }
                     tables.push(tbl);
                 }
                 FreeMemMsg::Stop => {
@@ -861,5 +867,8 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
         }
         drop(tables);
         thread::sleep(Duration::from_secs(5));
+        for txn_file in txn_files {
+            txn_file.expire_ttl_cache();
+        }
     }
 }

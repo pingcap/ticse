@@ -883,10 +883,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         // TODO: Update lock wait relationships after acquiring some locks.
 
         if do_wake_up {
+            let keyspace_id = tctx.lock.keyspace_id;
             let woken_up_resumable_lock_requests = tctx.woken_up_resumable_lock_requests;
             let next_cid = self.inner.gen_id();
-            let mut next_latches =
-                Self::gen_latches_for_lock_wait_entries(woken_up_resumable_lock_requests.iter());
+            let mut next_latches = Self::gen_latches_for_lock_wait_entries(
+                keyspace_id,
+                woken_up_resumable_lock_requests.iter(),
+            );
 
             self.release_latches(tctx.lock, cid, Some((next_cid, &next_latches)));
 
@@ -905,9 +908,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     fn gen_latches_for_lock_wait_entries<'a>(
+        keyspace_id: u32,
         entries: impl IntoIterator<Item = &'a Box<LockWaitEntry>>,
     ) -> Lock {
-        Lock::new(entries.into_iter().map(|entry| &entry.key))
+        Lock::new(keyspace_id, entries.into_iter().map(|entry| &entry.key))
     }
 
     /// Event handler for the request of waiting for lock

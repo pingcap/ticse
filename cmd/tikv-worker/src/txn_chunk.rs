@@ -61,5 +61,5 @@ pub(crate) async fn handle_txn_chunk(
             format!("failed to create txn chunk file {:?}", err),
         ));
     }
-    Ok(make_response(StatusCode::OK, ""))
+    Ok(make_response(StatusCode::OK, chunk_id.to_string()))
 }

@@ -3,6 +3,7 @@
 // #[PerformanceCriticalPath]
 use std::{collections::VecDeque, usize};
 
+use api_version::ApiV2;
 use crossbeam::utils::CachePadded;
 use kvengine::table::txn_file::TxnFile;
 use parking_lot::{Mutex, MutexGuard};
@@ -24,7 +25,7 @@ const WAITING_LIST_MAX_CAPACITY: usize = 16;
 #[derive(Clone)]
 pub struct Latch {
     // store hash value of the key and command ID which requires this key.
-    pub waiting: VecDeque<Option<(u64, u64)>>,
+    pub waiting: VecDeque<Option<(u32, u64, u64)>>,
 }
 
 impl Latch {
@@ -37,9 +38,9 @@ impl Latch {
 
     /// Find the first command ID in the queue whose hash value is equal to
     /// hash.
-    pub fn get_first_req_by_hash(&self, hash: u64) -> Option<u64> {
-        for (h, cid) in self.waiting.iter().flatten() {
-            if *h == hash {
+    pub fn get_first_req_by_hash(&self, keyspace_id: u32, hash: u64) -> Option<u64> {
+        for (ks, h, cid) in self.waiting.iter().flatten() {
+            if *ks == keyspace_id && *h == hash {
                 return Some(*cid);
             }
         }
@@ -51,10 +52,10 @@ impl Latch {
     /// front of the queue, it will leave a hole in the queue. So we must remove
     /// consecutive hole when remove the head of the queue to make the queue not
     /// too long.
-    pub fn pop_front(&mut self, key_hash: u64) -> Option<(u64, u64)> {
+    pub fn pop_front(&mut self, keyspace_id: u32, key_hash: u64) -> Option<(u32, u64, u64)> {
         if let Some(item) = self.waiting.pop_front() {
-            if let Some((k, _)) = item.as_ref() {
-                if *k == key_hash {
+            if let Some((ks, k, _)) = item.as_ref() {
+                if *ks == keyspace_id && *k == key_hash {
                     self.maybe_shrink();
                     return item;
                 }
@@ -63,8 +64,8 @@ impl Latch {
             // FIXME: remove this clippy attribute once https://github.com/rust-lang/rust-clippy/issues/6784 is fixed.
             #[allow(clippy::manual_flatten)]
             for it in self.waiting.iter_mut() {
-                if let Some((v, _)) = it {
-                    if *v == key_hash {
+                if let Some((ks, v, _)) = it {
+                    if *ks == keyspace_id && *v == key_hash {
                         return it.take();
                     }
                 }
@@ -73,13 +74,13 @@ impl Latch {
         None
     }
 
-    pub fn wait_for_wake(&mut self, key_hash: u64, cid: u64) {
-        self.waiting.push_back(Some((key_hash, cid)));
+    pub fn wait_for_wake(&mut self, keyspace_id: u32, key_hash: u64, cid: u64) {
+        self.waiting.push_back(Some((keyspace_id, key_hash, cid)));
     }
 
     /// Pushes the cid to the front of the queue. Be careful when using it.
-    pub(crate) fn push_preemptive(&mut self, key_hash: u64, cid: u64) {
-        self.waiting.push_front(Some((key_hash, cid)));
+    pub(crate) fn push_preemptive(&mut self, keyspace_id: u32, key_hash: u64, cid: u64) {
+        self.waiting.push_front(Some((keyspace_id, key_hash, cid)));
     }
 
     /// For some hot keys, the waiting list maybe very long, so we should shrink
@@ -107,6 +108,8 @@ pub struct Lock {
     /// to be processed.
     pub required_hashes: Vec<u64>,
 
+    pub keyspace_id: u32,
+
     /// The number of latches that the command has acquired.
     pub owned_count: usize,
 
@@ -124,7 +127,7 @@ pub struct Lock {
 
 impl Lock {
     /// Creates a lock specifing all the required latches for a command.
-    pub fn new<'a, I>(keys: I) -> Lock
+    pub fn new<'a, I>(keyspace_id: u32, keys: I) -> Lock
     where
         I: IntoIterator<Item = &'a Key>,
     {
@@ -134,6 +137,7 @@ impl Lock {
         required_hashes.dedup();
         Lock {
             required_hashes,
+            keyspace_id,
             owned_count: 0,
             txn_file: None,
             region_id: 0,
@@ -158,6 +162,10 @@ impl Lock {
         } else {
             farmhash::fingerprint64(&raw_key)
         }
+    }
+
+    pub fn keyspace_id(key: &Key) -> u32 {
+        ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(key.as_encoded()))
     }
 
     /// Returns true if all the required latches have be acquired, false
@@ -208,18 +216,18 @@ impl Latches {
     pub fn acquire(&self, lock: &mut Lock, who: u64) -> bool {
         let mut acquired_count: usize = 0;
         for &key_hash in &lock.required_hashes[lock.owned_count..] {
-            let mut latch = self.lock_latch(key_hash);
-            match latch.get_first_req_by_hash(key_hash) {
+            let mut latch = self.lock_latch(lock.keyspace_id, key_hash);
+            match latch.get_first_req_by_hash(lock.keyspace_id, key_hash) {
                 Some(cid) => {
                     if cid == who {
                         acquired_count += 1;
                     } else {
-                        latch.wait_for_wake(key_hash, who);
+                        latch.wait_for_wake(lock.keyspace_id, key_hash, who);
                         break;
                     }
                 }
                 None => {
-                    latch.wait_for_wake(key_hash, who);
+                    latch.wait_for_wake(lock.keyspace_id, key_hash, who);
                     acquired_count += 1;
                 }
             }
@@ -259,8 +267,8 @@ impl Latches {
 
         let mut wakeup_list: Vec<u64> = vec![];
         for &key_hash in &lock.required_hashes[..lock.owned_count] {
-            let mut latch = self.lock_latch(key_hash);
-            let (v, front) = latch.pop_front(key_hash).unwrap();
+            let mut latch = self.lock_latch(lock.keyspace_id, key_hash);
+            let (ks, v, front) = latch.pop_front(lock.keyspace_id, key_hash).unwrap();
             assert_eq!(front, who);
             assert_eq!(v, key_hash);
 
@@ -277,11 +285,11 @@ impl Latches {
             };
 
             if !keep_for_next_cmd {
-                if let Some(wakeup) = latch.get_first_req_by_hash(key_hash) {
+                if let Some(wakeup) = latch.get_first_req_by_hash(ks, key_hash) {
                     wakeup_list.push(wakeup);
                 }
             } else {
-                latch.push_preemptive(key_hash, keep_latches_for_cid.unwrap());
+                latch.push_preemptive(ks, key_hash, keep_latches_for_cid.unwrap());
             }
         }
 
@@ -291,8 +299,8 @@ impl Latches {
     }
 
     #[inline]
-    fn lock_latch(&self, hash: u64) -> MutexGuard<'_, Latch> {
-        self.slots[(hash as usize) & (self.size - 1)].lock()
+    fn lock_latch(&self, keyspace_id: u32, hash: u64) -> MutexGuard<'_, Latch> {
+        self.slots[(keyspace_id as usize ^ hash as usize) & (self.size - 1)].lock()
     }
 }
 
@@ -307,9 +315,9 @@ mod tests {
         let latches = Latches::new(256);
 
         let keys_a = vec!["k1", "k3", "k5"];
-        let mut lock_a = Lock::new(keys_a.iter());
+        let mut lock_a = Lock::new(0, keys_a.iter());
         let keys_b = vec!["k4", "k5", "k6"];
-        let mut lock_b = Lock::new(keys_b.iter());
+        let mut lock_b = Lock::new(0, keys_b.iter());
         let cid_a: u64 = 1;
         let cid_b: u64 = 2;
 
@@ -337,9 +345,9 @@ mod tests {
         let keys_a = vec!["k1", "k2", "k3"];
         let keys_b = vec!["k4", "k5", "k6"];
         let keys_c = vec!["k3", "k4"];
-        let mut lock_a = Lock::new(keys_a.iter());
-        let mut lock_b = Lock::new(keys_b.iter());
-        let mut lock_c = Lock::new(keys_c.iter());
+        let mut lock_a = Lock::new(0, keys_a.iter());
+        let mut lock_b = Lock::new(0, keys_b.iter());
+        let mut lock_c = Lock::new(0, keys_c.iter());
         let cid_a: u64 = 1;
         let cid_b: u64 = 2;
         let cid_c: u64 = 3;
@@ -381,10 +389,10 @@ mod tests {
         let keys_b = vec!["k6", "k7", "k8"];
         let keys_c = vec!["k3", "k4"];
         let keys_d = vec!["k7", "k10"];
-        let mut lock_a = Lock::new(keys_a.iter());
-        let mut lock_b = Lock::new(keys_b.iter());
-        let mut lock_c = Lock::new(keys_c.iter());
-        let mut lock_d = Lock::new(keys_d.iter());
+        let mut lock_a = Lock::new(0, keys_a.iter());
+        let mut lock_b = Lock::new(0, keys_b.iter());
+        let mut lock_c = Lock::new(0, keys_c.iter());
+        let mut lock_d = Lock::new(0, keys_d.iter());
         let cid_a: u64 = 1;
         let cid_b: u64 = 2;
         let cid_c: u64 = 3;
@@ -424,13 +432,13 @@ mod tests {
 
     fn check_latch_holder(latches: &Latches, key: &[u8], expected_holder_cid: Option<u64>) {
         let hash = farmhash::fingerprint64(key);
-        let actual_holder = latches.lock_latch(hash).get_first_req_by_hash(hash);
+        let actual_holder = latches.lock_latch(0, hash).get_first_req_by_hash(0, hash);
         assert_eq!(actual_holder, expected_holder_cid);
     }
 
     fn is_latches_empty(latches: &Latches) -> bool {
         for i in 0..(latches.size as u64) {
-            if !latches.lock_latch(i).waiting.iter().all(|x| x.is_none()) {
+            if !latches.lock_latch(0, i).waiting.iter().all(|x| x.is_none()) {
                 return false;
             }
         }
@@ -442,10 +450,10 @@ mod tests {
 
         // Single key.
         let key = b"k1";
-        let mut lock = Lock::new(once(key));
+        let mut lock = Lock::new(0, once(key));
         assert!(latches.acquire(&mut lock, 1));
         assert!(!is_latches_empty(&latches));
-        let mut lock2 = Lock::new(once(key));
+        let mut lock2 = Lock::new(0, once(key));
         let wakeup = latches.release(&lock, 1, Some((2, &lock2)));
         assert!(wakeup.is_empty());
         check_latch_holder(&latches, key, Some(2));
@@ -455,11 +463,11 @@ mod tests {
         assert!(is_latches_empty(&latches));
 
         // Single key with queueing commands.
-        let mut lock = Lock::new(once(key));
-        let mut queueing_lock = Lock::new(once(key));
+        let mut lock = Lock::new(0, once(key));
+        let mut queueing_lock = Lock::new(0, once(key));
         assert!(latches.acquire(&mut lock, 3));
         assert!(!latches.acquire(&mut queueing_lock, 4));
-        let mut lock2 = Lock::new(once(key));
+        let mut lock2 = Lock::new(0, once(key));
         let wakeup = latches.release(&lock, 3, Some((5, &lock2)));
         assert!(wakeup.is_empty());
         check_latch_holder(&latches, key, Some(5));
@@ -473,9 +481,9 @@ mod tests {
 
         // Multi keys, keep all.
         let keys = vec![b"k1", b"k2", b"k3", b"k4"];
-        let mut lock = Lock::new(keys.iter());
+        let mut lock = Lock::new(0, keys.iter());
         assert!(latches.acquire(&mut lock, 11));
-        let mut lock2 = Lock::new(keys.iter());
+        let mut lock2 = Lock::new(0, keys.iter());
         let wakeup = latches.release(&lock, 11, Some((12, &lock2)));
         assert!(wakeup.is_empty());
         for &key in &keys {
@@ -488,13 +496,13 @@ mod tests {
         assert!(is_latches_empty(&latches));
 
         // Multi keys, keep all, with queueing command.
-        let mut lock = Lock::new(keys.iter());
+        let mut lock = Lock::new(0, keys.iter());
         assert!(latches.acquire(&mut lock, 11));
-        let mut queueing_locks: Vec<_> = keys.iter().map(|k| Lock::new(once(k))).collect();
+        let mut queueing_locks: Vec<_> = keys.iter().map(|k| Lock::new(0, once(k))).collect();
         for (cid, lock) in (12..16).zip(queueing_locks.iter_mut()) {
             assert!(!latches.acquire(lock, cid));
         }
-        let mut lock2 = Lock::new(keys.iter());
+        let mut lock2 = Lock::new(0, keys.iter());
         let wakeup = latches.release(&lock, 11, Some((17, &lock2)));
         assert!(wakeup.is_empty());
         for &key in &keys {
@@ -516,9 +524,9 @@ mod tests {
         // 4 keys, keep 2 of them.
         for (i1, &k1) in keys[0..3].iter().enumerate() {
             for &k2 in keys[i1 + 1..4].iter() {
-                let mut lock = Lock::new(keys.iter());
+                let mut lock = Lock::new(0, keys.iter());
                 assert!(latches.acquire(&mut lock, 21));
-                let mut lock2 = Lock::new(vec![k1, k2]);
+                let mut lock2 = Lock::new(0, vec![k1, k2]);
                 let wakeup = latches.release(&lock, 21, Some((22, &lock2)));
                 assert!(wakeup.is_empty());
                 check_latch_holder(&latches, k1, Some(22));
@@ -533,15 +541,16 @@ mod tests {
         // 4 keys keep 2 of them, with queueing commands.
         for (i1, &k1) in keys[0..3].iter().enumerate() {
             for (i2, &k2) in keys[i1 + 1..4].iter().enumerate() {
-                let mut lock = Lock::new(keys.iter());
+                let mut lock = Lock::new(0, keys.iter());
                 assert!(latches.acquire(&mut lock, 21));
 
-                let mut queueing_locks: Vec<_> = keys.iter().map(|k| Lock::new(once(k))).collect();
+                let mut queueing_locks: Vec<_> =
+                    keys.iter().map(|k| Lock::new(0, once(k))).collect();
                 for (cid, lock) in (22..26).zip(queueing_locks.iter_mut()) {
                     assert!(!latches.acquire(lock, cid));
                 }
 
-                let mut lock2 = Lock::new(vec![k1, k2]);
+                let mut lock2 = Lock::new(0, vec![k1, k2]);
                 let mut wakeup = latches.release(&lock, 21, Some((27, &lock2)));
                 assert_eq!(wakeup.len(), 2);
 

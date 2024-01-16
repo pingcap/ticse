@@ -257,6 +257,7 @@ impl EngineCore {
                     new_l0_tbls.push(l0_tbl);
                 }
             }
+            new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
 
             let new_data = ShardData::new(
                 old_data.range.clone(),

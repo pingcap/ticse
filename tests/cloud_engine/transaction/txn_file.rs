@@ -54,7 +54,12 @@ fn test_txn_file() {
     let resp = kv_client.kv_check_txn_status(&req).unwrap();
     let lock_info = resp.get_lock_info();
     // verify that min commit ts is pushed.
-    assert_eq!(lock_info.min_commit_ts, start_ts + 6);
+    assert_eq!(
+        lock_info.min_commit_ts,
+        start_ts + 6,
+        "lock info {:?}",
+        lock_info
+    );
 
     let mut req = TxnHeartBeatRequest::new();
     req.set_context(ctx.clone());

@@ -475,6 +475,11 @@ impl Shard {
         data.get_all_files()
     }
 
+    pub fn get_txn_chunks(&self) -> Vec<u64> {
+        let data = self.get_data();
+        data.get_txn_chunks()
+    }
+
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
         let mut new_mem_tbls = vec![CfTable::new()];
         for old_mem_tbl in parent_mem_tbls {
@@ -888,6 +893,21 @@ impl ShardDataCore {
             }
             false
         });
+        files.sort_unstable();
+        files
+    }
+
+    pub(crate) fn get_txn_chunks(&self) -> Vec<u64> {
+        let mut files = Vec::new();
+        for txn_file in &self.lock_txn_files {
+            files.extend_from_slice(&txn_file.chunk_ids());
+        }
+        for mem_tbl in &self.mem_tbls {
+            let skl = mem_tbl.get_cf(WRITE_CF);
+            if let Some(txn_file) = skl.get_txn_file() {
+                files.extend_from_slice(&txn_file.chunk_ids());
+            }
+        }
         files.sort_unstable();
         files
     }

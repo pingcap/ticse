@@ -73,9 +73,11 @@ impl SkipListExt {
         outer_owner: &mut Vec<u8>,
     ) -> Option<Value> {
         if let Some(txn_file) = self.txn_file.as_ref() {
+            if txn_file.version() > version {
+                return None;
+            }
             let (op, val) = txn_file.get_value(key, outer_owner);
-            if val.is_valid() && val.version <= version && op != OP_LOCK && op != OP_CHECK_NOT_EXIST
-            {
+            if val.is_valid() && op != OP_LOCK && op != OP_CHECK_NOT_EXIST {
                 return Some(val);
             }
         }
@@ -132,18 +134,23 @@ impl SkipListExt {
         }
         max_ts
     }
+
+    pub fn get_txn_file(&self) -> Option<TxnFile> {
+        self.txn_file.clone()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Deref;
+    use std::{ops::Deref, sync::Arc};
 
     use bytes::Bytes;
 
     use crate::{
         table::{
             memtable::{skl_ext::SkipListExt, SkipList, WriteBatch},
-            txn_file::{TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_PUT},
+            sstable::InMemFile,
+            txn_file::{TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_PUT},
             InnerKey,
         },
         UserMeta, WRITE_CF,
@@ -192,10 +199,12 @@ mod tests {
         // write CF skip list data will always written before txn file data, because
         // mem-table will instantly switch after apply TxnFile commit.
         let txn_file_chunk_data = build_txn_file_chunk_data(vec![10, 12, 18]);
+        let txn_file_chunk_file = Arc::new(InMemFile::new(1, txn_file_chunk_data.into()));
+        let txn_file_chunk = TxnChunk::new(txn_file_chunk_file, None).unwrap();
         let user_meta = UserMeta::new(102, 103).to_array().to_vec();
         let txn_ctx = TxnCtx::new(user_meta.into(), Bytes::new(), 103, 1);
         let txn_file_id = TxnFileId::new(1, 1, 102);
-        let txn_file = TxnFile::new(txn_file_id, vec![(1, txn_file_chunk_data)], txn_ctx);
+        let txn_file = TxnFile::new(txn_file_id, vec![txn_file_chunk], txn_ctx).unwrap();
         let skl_ext = SkipListExt::new(skl).add_txn_file(txn_file);
 
         // test find key in skl.

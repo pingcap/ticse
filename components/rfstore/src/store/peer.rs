@@ -1768,6 +1768,7 @@ impl<'a> PreprocessRef<'a> {
                         preprocess_err = Some(e);
                     }
                 } else if is_txn_file_ref(custom_req.get_data()) {
+                    no_kv = false;
                     if let Err(e) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
                         preprocess_err = Some(e);
                     }
