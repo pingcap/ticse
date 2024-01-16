@@ -27,6 +27,8 @@ use tikv_util::{box_err, debug, info};
 
 use crate::try_wait_result_async;
 
+const LOG_LEVEL: &str = "debug";
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
 pub enum PdServerMode {
@@ -343,7 +345,7 @@ impl TidbServers {
         fs::write(&config_file, toml).unwrap();
 
         let mut cmd = Command::new(&self.bin_path);
-        cmd.arg("-L=info")
+        cmd.arg(format!("-L={}", LOG_LEVEL))
             .arg("--store=tikv")
             .arg("--host=127.0.0.1")
             .arg(format!("--path={}", pd_endpoints))
