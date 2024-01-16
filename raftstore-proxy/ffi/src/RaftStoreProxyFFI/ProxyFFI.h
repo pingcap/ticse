@@ -238,6 +238,7 @@ struct FastAddPeerRes {
   FastAddPeerStatus status;
   CppStrWithView apply_state;
   CppStrWithView region;
+  CppStrWithView custom_region_info;
 };
 
 enum class FapSnapshotState : uint32_t {
