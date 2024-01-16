@@ -2,7 +2,7 @@
 
 use std::{
     cmp::max,
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, BTreeMap, HashMap},
     default::Default,
     fs,
     ops::Deref,
@@ -19,7 +19,7 @@ use k8s_openapi::{
         core::v1::{EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec},
     },
     apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
-    serde_json, DeepMerge,
+    serde_json,
 };
 use kube::{
     api::{Api, AttachParams, AttachedProcess, ListParams, PostParams, ResourceExt},
@@ -41,7 +41,7 @@ const DEFAULT_SPAWN_RUNNING_TASKS: usize = 8;
 const DEFAULT_WORKER_MAX_CORES: f64 = 4.0;
 const DEFAULT_EXPIRE_SECONDS: i64 = 60 * 10;
 const DEFAULT_NAMESPACE: &str = "tidb-serverless";
-const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
+const DEFAULT_TEMPLATE_STS_NAME: &str = "load-data-worker";
 const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
 
 const APP_LABEL: &str = "app";
@@ -377,7 +377,7 @@ impl WorkerScaler {
                         sts_name.clone(),
                         self.config.worker_port as i32,
                     )
-                    .await?;
+                        .await?;
                     info!("created sts {:?} with svc {:?}", sts_name, svc_name);
                     let mut worker_pod = WorkerPod::default();
                     worker_pod.name = new_worker_pod_name(task_id);
@@ -408,26 +408,23 @@ impl WorkerScaler {
                 K8S_LABEL_NAME: self.config.name.clone()
             },
         }))
-        .unwrap();
+            .unwrap();
         let spec = sts.spec.as_mut().unwrap();
         spec.selector = serde_json::from_value(json!({
             "matchLabels": {
                 K8S_LABEL_NAME: self.config.name.clone()
             }
         }))
-        .unwrap();
+            .unwrap();
         spec.replicas = Some(1);
         let pod_template = &mut spec.template;
         let pod_metadata = pod_template.metadata.as_mut().unwrap();
-        pod_metadata.labels = Some(
-            serde_json::from_value(json!({
-                APP_LABEL: self.config.name.clone(),
-                K8S_LABEL_NAME: self.config.name.clone(),
-                K8S_LABEL_COMPONENT: self.config.name.clone(),
-                K8S_LABEL_SERVICE: sts_name.clone(),
-            }))
-            .unwrap(),
-        );
+        let mut labels = pod_metadata.labels.take().unwrap_or_else(BTreeMap::default);
+        labels.insert(APP_LABEL.to_string(), self.config.name.clone());
+        labels.insert(K8S_LABEL_NAME.to_string(), self.config.name.clone());
+        labels.insert(K8S_LABEL_COMPONENT.to_string(), self.config.name.clone());
+        labels.insert(K8S_LABEL_SERVICE.to_string(), sts_name.clone());
+        pod_metadata.labels = Some(labels);
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
         let request_cpu = format!("{}", num_cores);
@@ -445,7 +442,7 @@ impl WorkerScaler {
                     "memory": limit_memory
                 },
             }))
-            .unwrap(),
+                .unwrap(),
         );
         // disable liveness probe because we don't want the pod to be restarted by k8s.
         pod_container.liveness_probe = None;
@@ -467,7 +464,7 @@ impl WorkerScaler {
             serde_json::from_value(json!({
                 K8S_LABEL_NAME: self.config.name.clone()
             }))
-            .unwrap(),
+                .unwrap(),
         );
         let pvc_template_spec = pvc_template.spec.as_mut().unwrap();
         pvc_template_spec.resources = Some(
@@ -476,14 +473,10 @@ impl WorkerScaler {
                     "storage": format!("{}Gi", storage_size_gb)
                 }
             }))
-            .unwrap(),
+                .unwrap(),
         );
         info!("create sts {:?}", sts_name);
-        let mut final_sts = self.sts_template.clone();
-        final_sts.merge_from(sts);
-        self.sts_api
-            .create(&PostParams::default(), &final_sts)
-            .await?;
+        self.sts_api.create(&PostParams::default(), &sts).await?;
         Ok(())
     }
 
@@ -650,9 +643,9 @@ impl WorkerScaler {
                         (K8S_LABEL_NAME.to_string(), self.config.name.to_string()),
                         (K8S_LABEL_SERVICE.to_string(), service.to_string()),
                     ]
-                    .iter()
-                    .cloned()
-                    .collect(),
+                        .iter()
+                        .cloned()
+                        .collect(),
                 ),
                 ports: Some(vec![ServicePort {
                     name: Some(format!("{}-port", name)),
